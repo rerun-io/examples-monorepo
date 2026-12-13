@@ -9,6 +9,7 @@ const LANES: usize = 8;
 pub struct DenseBlock<'a, S: Scalar> {
     qr: &'a LandmarkQr<S>,
     storage: &'a [S],
+    compact: bool,
 }
 impl<'a, S: Scalar> DenseBlock<'a, S> {
     /// Borrow storage belonging to this validated landmark layout.
@@ -17,7 +18,23 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
     #[inline]
     pub fn new(qr: &'a LandmarkQr<S>, storage: &'a [S]) -> Self {
         debug_assert_eq!(storage.len(), qr.rows() * qr.columns());
-        Self { qr, storage }
+        Self {
+            qr,
+            storage,
+            compact: false,
+        }
+    }
+    /// Borrow compact `[active_cols | J_l(3) | r(1)]` storage belonging to this landmark layout.
+    /// # Panics
+    /// The compact storage length must match `qr.rows() * qr.compact_columns()`.
+    #[inline]
+    pub fn new_compact(qr: &'a LandmarkQr<S>, storage: &'a [S]) -> Self {
+        debug_assert_eq!(storage.len(), qr.rows() * qr.compact_columns());
+        Self {
+            qr,
+            storage,
+            compact: true,
+        }
     }
     #[inline]
     fn q2(&self, row: usize, column: usize) -> S {
@@ -28,20 +45,35 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
         let stride = (live + 1).div_ceil(LANES) * LANES;
         rows.clear();
         rows.resize(self.rows() * stride, S::zero());
-        for (slot, column) in columns.enumerate() {
-            for r in 0..self.rows() {
-                rows[r * stride + slot] = self.q2(r, column);
+        if self.compact {
+            let active = self.qr.active_columns();
+            for (slot, column) in columns.enumerate() {
+                if let Ok(local) = active.binary_search(&column) {
+                    for r in 0..self.rows() {
+                        rows[r * stride + slot] = self.q2(r, local);
+                    }
+                }
             }
-        }
-        for r in 0..self.rows() {
-            rows[r * stride + live] = self.q2(r, self.qr.residual_column());
+            let res_col = self.qr.compact_residual_column();
+            for r in 0..self.rows() {
+                rows[r * stride + live] = self.q2(r, res_col);
+            }
+        } else {
+            for (slot, column) in columns.enumerate() {
+                for r in 0..self.rows() {
+                    rows[r * stride + slot] = self.q2(r, column);
+                }
+            }
+            for r in 0..self.rows() {
+                rows[r * stride + live] = self.q2(r, self.qr.residual_column());
+            }
         }
         stride
     }
     /// Copy active columns + residual into row-major `rows`, returning `None` if any active or
     /// residual entry is non-finite (or inactive columns are non-zero when `used_full_width()`).
     fn fill_rows_checked(&self, columns: &[usize], rows: &mut Vec<S>) -> Option<usize> {
-        if self.qr.used_full_width() {
+        if !self.compact && self.qr.used_full_width() {
             if !self.active_writeback_is_exact() {
                 return None;
             }
@@ -55,18 +87,34 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
         rows.resize(nrows * stride, S::zero());
         // `v * 0.0` is `NaN` iff `v` is NaN or ±Inf, fusing finiteness detection into the transpose pass.
         let mut finite_acc = S::zero();
-        for (slot, &column) in columns.iter().enumerate() {
-            let src = &self.storage[3 + column * col_stride..3 + nrows + column * col_stride];
-            for (r, &v) in src.iter().enumerate() {
-                finite_acc += v * S::zero();
-                rows[r * stride + slot] = v;
+        if self.compact {
+            for slot in 0..live {
+                let src = &self.storage[3 + slot * col_stride..3 + nrows + slot * col_stride];
+                for (r, &v) in src.iter().enumerate() {
+                    finite_acc += v * S::zero();
+                    rows[r * stride + slot] = v;
+                }
             }
-        }
-        let res_col = self.qr.residual_column();
-        let res_src = &self.storage[3 + res_col * col_stride..3 + nrows + res_col * col_stride];
-        for (r, &v) in res_src.iter().enumerate() {
-            finite_acc += v * S::zero();
-            rows[r * stride + live] = v;
+            let res_col = self.qr.compact_residual_column();
+            let res_src = &self.storage[3 + res_col * col_stride..3 + nrows + res_col * col_stride];
+            for (r, &v) in res_src.iter().enumerate() {
+                finite_acc += v * S::zero();
+                rows[r * stride + live] = v;
+            }
+        } else {
+            for (slot, &column) in columns.iter().enumerate() {
+                let src = &self.storage[3 + column * col_stride..3 + nrows + column * col_stride];
+                for (r, &v) in src.iter().enumerate() {
+                    finite_acc += v * S::zero();
+                    rows[r * stride + slot] = v;
+                }
+            }
+            let res_col = self.qr.residual_column();
+            let res_src = &self.storage[3 + res_col * col_stride..3 + nrows + res_col * col_stride];
+            for (r, &v) in res_src.iter().enumerate() {
+                finite_acc += v * S::zero();
+                rows[r * stride + live] = v;
+            }
         }
         finite_acc.is_finite().then_some(stride)
     }
@@ -91,12 +139,21 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
     ) {
         let rows = self.rows();
         let stride = self.qr.rows();
-        let res_col = self.qr.residual_column();
+        let res_col = if self.compact {
+            self.qr.compact_residual_column()
+        } else {
+            self.qr.residual_column()
+        };
         residual.as_mut_slice()[start..start + rows]
             .copy_from_slice(&self.storage[3 + res_col * stride..3 + rows + res_col * stride]);
         let out_rows = output.nrows();
         let out_slice = output.as_mut_slice();
-        if !self.qr.used_full_width() {
+        if self.compact {
+            for (slot, &k) in self.qr.active_columns().iter().enumerate() {
+                out_slice[k * out_rows + start..k * out_rows + start + rows]
+                    .copy_from_slice(&self.storage[3 + slot * stride..3 + rows + slot * stride]);
+            }
+        } else if !self.qr.used_full_width() {
             for &k in self.qr.active_columns() {
                 out_slice[k * out_rows + start..k * out_rows + start + rows]
                     .copy_from_slice(&self.storage[3 + k * stride..3 + rows + k * stride]);
@@ -115,6 +172,19 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
     pub fn active_writeback_is_exact(&self) -> bool {
         let rows: usize = self.qr.rows() - 3;
         let stride = self.qr.rows();
+        if self.compact {
+            let live = self.qr.active_columns().len();
+            for slot in 0..live {
+                let col_slice = &self.storage[3 + slot * stride..3 + rows + slot * stride];
+                if !col_slice.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
+            }
+            let res_col = self.qr.compact_residual_column();
+            return self.storage[3 + res_col * stride..3 + rows + res_col * stride]
+                .iter()
+                .all(|v| v.is_finite());
+        }
         if !self.qr.used_full_width() {
             // Finite-axis Householder QR never writes inactive columns, so only active + residual need finiteness checks.
             for &column in self.qr.active_columns() {

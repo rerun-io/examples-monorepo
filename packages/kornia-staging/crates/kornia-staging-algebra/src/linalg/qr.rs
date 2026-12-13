@@ -99,6 +99,66 @@ pub(crate) unsafe fn axpy4_f32(dst: *mut f32, a: *const f32, factor: f32, n: usi
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn apply_householder_avx2_f32(
+    mat: *mut f32,
+    ax: *const f32,
+    rows: usize,
+    cols: usize,
+    stride: usize,
+) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_loadu_ps,
+        _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm_add_ps,
+        _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps,
+    };
+    for col in 0..cols {
+        let cptr = mat.add(col * stride);
+        let mut i = 0usize;
+        let mut acc8 = _mm256_setzero_ps();
+        while i + 8 <= rows {
+            acc8 = _mm256_add_ps(acc8, _mm256_mul_ps(_mm256_loadu_ps(ax.add(i)), _mm256_loadu_ps(cptr.add(i))));
+            i += 8;
+        }
+        // Match `nalgebra::dotx`'s 8-way accumulator fold order bit-for-bit.
+        let s4 = _mm_add_ps(_mm256_castps256_ps128(acc8), _mm256_extractf128_ps(acc8, 1));
+        let mut lanes = [0.0f32; 4];
+        _mm_storeu_ps(lanes.as_mut_ptr(), s4);
+        let mut dot = 0.0f32;
+        dot += lanes[0];
+        dot += lanes[1];
+        dot += lanes[2];
+        dot += lanes[3];
+        while i < rows {
+            dot += *ax.add(i) * *cptr.add(i);
+            i += 1;
+        }
+        if dot == 0.0f32 {
+            continue;
+        }
+        let factor = dot * -2.0f32;
+        let vf8 = _mm256_set1_ps(factor);
+        let mut j = 0usize;
+        while j + 8 <= rows {
+            let v = _mm256_add_ps(_mm256_loadu_ps(cptr.add(j)), _mm256_mul_ps(vf8, _mm256_loadu_ps(ax.add(j))));
+            _mm256_storeu_ps(cptr.add(j), v);
+            j += 8;
+        }
+        if j + 4 <= rows {
+            let vf4 = _mm_set1_ps(factor);
+            let v = _mm_add_ps(_mm_loadu_ps(cptr.add(j)), _mm_mul_ps(vf4, _mm_loadu_ps(ax.add(j))));
+            _mm_storeu_ps(cptr.add(j), v);
+            j += 4;
+        }
+        while j < rows {
+            *cptr.add(j) += factor * *ax.add(j);
+            j += 1;
+        }
+    }
+}
+
 /// Reflect a strided column-major submatrix on the left, without allocating.
 ///
 /// # Arguments
@@ -123,7 +183,7 @@ pub fn apply_householder_unchecked<S: Scalar>(
     }
     #[cfg(target_arch = "aarch64")]
     #[allow(unsafe_code)]
-    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() && rows >= 8 {
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() && rows >= 4 {
         assert!(
             axis.len() >= rows
                 && (cols == 0
@@ -148,11 +208,41 @@ pub fn apply_householder_unchecked<S: Scalar>(
             return;
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>()
+        && rows >= 4
+        && std::is_x86_feature_detected!("avx2")
+    {
+        assert!(
+            axis.len() >= rows
+                && (cols == 0
+                    || (cols - 1)
+                        .checked_mul(stride)
+                        .and_then(|off| off.checked_add(rows))
+                        .is_some_and(|end| end <= matrix.len())),
+            "insufficient matrix/axis storage"
+        );
+        // SAFETY: TypeId guarantees S == f32, bounds are checked above, and AVX2 was detected.
+        unsafe {
+            apply_householder_avx2_f32(
+                matrix.as_mut_ptr().cast::<f32>(),
+                axis.as_ptr().cast::<f32>(),
+                rows,
+                cols,
+                stride,
+            );
+            return;
+        }
+    }
     let axis = DVectorView::from_slice(&axis[..rows], rows);
     for col in 0..cols {
         let start = col * stride;
         let mut column = DVectorViewMut::from_slice(&mut matrix[start..start + rows], rows);
         let factor = axis.dotc(&column) * S::from_literal(-2.0);
+        if factor == S::zero() {
+            continue;
+        }
         column.axpy(factor, &axis, S::one());
     }
 }

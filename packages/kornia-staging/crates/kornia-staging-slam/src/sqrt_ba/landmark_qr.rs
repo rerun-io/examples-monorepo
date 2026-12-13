@@ -35,7 +35,7 @@ pub struct LandmarkQr<S: Scalar> {
     lm_idx: usize,
     res_idx: usize,
     num_rows: usize,
-    work_essential: Vec<S>,
+    _scalar: std::marker::PhantomData<S>,
 }
 impl<S: Scalar> LandmarkQr<S> {
     /// Validate dimensions and active columns once and allocate reusable scratch.
@@ -87,8 +87,23 @@ impl<S: Scalar> LandmarkQr<S> {
             lm_idx,
             res_idx,
             num_rows,
-            work_essential: vec![S::zero(); num_rows],
+            _scalar: std::marker::PhantomData,
         })
+    }
+    /// Column count of compact storage `[active_cols | J_l(3) | r(1)]`.
+    #[inline]
+    pub fn compact_columns(&self) -> usize {
+        self.active_cols.len() + 4
+    }
+    /// Compact offset of the three landmark columns.
+    #[inline]
+    pub fn compact_landmark_column(&self) -> usize {
+        self.active_cols.len()
+    }
+    /// Compact offset of the residual column.
+    #[inline]
+    pub fn compact_residual_column(&self) -> usize {
+        self.active_cols.len() + 3
     }
     /// Total rows, including the three zero damping rows.
     #[inline]
@@ -130,6 +145,14 @@ impl<S: Scalar> LandmarkQr<S> {
     /// Storage must match the validated layout. Initial inactive columns must be zero.
     pub fn eliminate_householder_unchecked(&mut self, packed: &mut [S]) {
         self.qr_full_width = false;
+        let mut stack_axis = [S::zero(); 64];
+        let mut heap_axis: Vec<S> = Vec::new();
+        let work: &mut [S] = if self.num_rows <= stack_axis.len() {
+            &mut stack_axis[..self.num_rows]
+        } else {
+            heap_axis.resize(self.num_rows, S::zero());
+            &mut heap_axis
+        };
         for k in 0..3 {
             // Exclude damping rows from reflection. Skip an empty reflection when fewer
             // than two observations leave insufficient rows; malformed sparse blocks must
@@ -141,12 +164,11 @@ impl<S: Scalar> LandmarkQr<S> {
             let (tau, _beta) = make_householder_unchecked(
                 &packed[(self.lm_idx + k) * self.num_rows + k
                     ..(self.lm_idx + k) * self.num_rows + k + remaining_rows],
-                &mut self.work_essential,
+                work,
             );
-            let axis = &self.work_essential[..remaining_rows];
+            let axis = &work[..remaining_rows];
             if axis.iter().all(|value| value.is_finite()) {
                 // A finite reflection leaves an untouched zero column at zero.
-                // Each live column still uses nalgebra's original dot/update.
                 for column in self
                     .active_cols
                     .iter()
@@ -174,6 +196,117 @@ impl<S: Scalar> LandmarkQr<S> {
                     tau,
                 );
             }
+        }
+    }
+
+    /// Three reflections over compact `[active_cols | J_l(3) | r(1)]` storage in one contiguous
+    /// pass per reflection. Returns `false` if any reflection axis is non-finite (caller should
+    /// expand to full width and call [`Self::eliminate_householder_unchecked`] for NaN propagation).
+    pub fn eliminate_householder_compact(&mut self, compact: &mut [S]) -> bool {
+        self.qr_full_width = false;
+        let compact_cols = self.compact_columns();
+        let lm_col = self.compact_landmark_column();
+        debug_assert_eq!(compact.len(), self.num_rows * compact_cols);
+        let mut stack_axis = [S::zero(); 64];
+        let mut heap_axis: Vec<S> = Vec::new();
+        let work: &mut [S] = if self.num_rows <= stack_axis.len() {
+            &mut stack_axis[..self.num_rows]
+        } else {
+            heap_axis.resize(self.num_rows, S::zero());
+            &mut heap_axis
+        };
+        for k in 0..3 {
+            let remaining_rows: usize = self.num_rows.saturating_sub(k + 3);
+            if remaining_rows == 0 {
+                continue;
+            }
+            let (tau, _beta) = make_householder_unchecked(
+                &compact[(lm_col + k) * self.num_rows + k
+                    ..(lm_col + k) * self.num_rows + k + remaining_rows],
+                work,
+            );
+            let axis = &work[..remaining_rows];
+            if !axis.iter().all(|value| value.is_finite()) {
+                return false;
+            }
+            apply_householder_unchecked(
+                &mut compact[k..],
+                remaining_rows,
+                compact_cols,
+                self.num_rows,
+                axis,
+                tau,
+            );
+        }
+        true
+    }
+
+    /// Back-substitute directly over compact `[active_cols | J_l(3) | r(1)]` storage.
+    pub fn back_substitute_compact(
+        &self,
+        compact: &[S],
+        pose_inc: &[S],
+        pose_inc_is_finite: bool,
+    ) -> BackSubstitution<S> {
+        let compact_cols = self.compact_columns();
+        let lm_col = self.compact_landmark_column();
+        let res_col = self.compact_residual_column();
+        debug_assert_eq!(compact.len(), self.num_rows * compact_cols);
+        let storage = DMatrixView::from_slice(compact, self.num_rows, compact_cols);
+        let mut q1jl: Matrix3<S> = Matrix3::zeros();
+        for r in 0..3 {
+            for col in r..3 {
+                q1jl[(r, col)] = storage[(r, lm_col + col)];
+            }
+        }
+        let det: S = (q1jl[(0, 0)] * q1jl[(1, 1)] * q1jl[(2, 2)]).abs();
+        if det == S::zero() {
+            return BackSubstitution::Singular;
+        }
+        if !pose_inc_is_finite {
+            return BackSubstitution::NonFinite;
+        }
+        let mut rhs: Vector3<S> = Vector3::zeros();
+        for r in 0..3 {
+            let mut acc: S = S::zero();
+            for (slot, &col) in self.active_cols.iter().enumerate() {
+                acc += storage[(r, slot)] * pose_inc[col];
+            }
+            rhs[r] = storage[(r, res_col)] + acc;
+        }
+        let mut inc: Vector3<S> = Vector3::zeros();
+        for r in (0..3usize).rev() {
+            let mut acc: S = S::zero();
+            for k in (r + 1)..3 {
+                acc += q1jl[(r, k)] * inc[k];
+            }
+            inc[r] = (rhs[r] - acc) / q1jl[(r, r)];
+        }
+        inc = -inc;
+        let q2_rows: usize = self.num_rows - 3;
+        let half = S::from_literal(0.5);
+        let mut diff: S = S::zero();
+        for r in 0..q2_rows {
+            let mut qj: S = S::zero();
+            for (slot, &col) in self.active_cols.iter().enumerate() {
+                qj += storage[(r, slot)] * pose_inc[col];
+            }
+            if r < 3 {
+                let mut lm = S::zero();
+                for k in r..3 {
+                    lm += storage[(r, lm_col + k)] * inc[k];
+                }
+                qj += lm;
+            }
+            diff += qj * (half * qj + storage[(r, res_col)]);
+        }
+        if !inc.iter().all(|v| v.is_finite()) || !diff.is_finite() {
+            return BackSubstitution::NonFinite;
+        }
+        BackSubstitution::Solved {
+            increment: inc.into(),
+            determinant: det,
+            cost_term: diff,
         }
     }
 

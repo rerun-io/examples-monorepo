@@ -75,30 +75,26 @@ struct BlockObservation<S: Scalar> {
     abs_h_idx: usize,
     /// Column offset of the target frame's pose block.
     abs_t_idx: usize,
+    /// Compact slot of `abs_h_idx` inside `qr.active_columns()`.
+    local_h_slot: usize,
+    /// Compact slot of `abs_t_idx` inside `qr.active_columns()`.
+    local_t_slot: usize,
 }
 
 /// One landmark's block of the linear system.
 ///
-/// Layout (architecture §1.3):
-///
-/// ```text
-/// num_rows    = 2 * observations + 3          // 3 landmark-damping rows ()
-/// padding_idx = aom.total_size                // ()
-/// padding_size= (4 - padding_idx % 4) % 4     // 16-byte alignment ()
-/// lm_idx      = padding_idx + padding_size    // ()
-/// res_idx     = lm_idx + 3                    // ()
-/// num_cols    = res_idx + 1, asserted % 4 == 0 ()
-/// ```
-///
-/// Storage is column major. Each reflection updates views of the existing
-/// matrix using a preallocated unit-axis buffer.
+/// Compact layout stores `[ active_cols | J_l(3) | r(1) ]` in column-major order (`num_rows` x `(live + 4)`),
+/// keeping the active window ~6x smaller and L1/L2-resident. A full-width `DMatrix` is materialized
+/// lazily only if Givens QR or a non-finite Householder reflector requests full-width propagation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LandmarkBlock<S: Scalar> {
-    /// `storage` : `[ J_p | pad | J_l | r ]`, `num_rows` x `num_cols`.
-    storage: DMatrix<S>,
+    /// Compact column-major buffer `[ active_cols | J_l(3) | r(1) ]`, `num_rows` x `(live + 4)`.
+    compact: Vec<S>,
+    /// Lazy full-width `[ J_p | pad | J_l(3) | r ]` buffer for Givens or non-finite reflector fallback.
+    full: Option<DMatrix<S>>,
     /// One entry per observation, in `lm.obs` order.
     observations: Vec<BlockObservation<S>>,
-    /// Numerical layout, active columns and elimination scratch.
+    /// Numerical layout and active columns.
     qr: LandmarkQr<S>,
     /// The landmark this block belongs to.
     lm_id: LandmarkId,
@@ -179,6 +175,8 @@ impl<S: Scalar> LandmarkBlock<S> {
                 rel_pose,
                 abs_h_idx,
                 abs_t_idx,
+                local_h_slot: 0,
+                local_t_slot: 0,
             });
         }
 
@@ -216,9 +214,18 @@ impl<S: Scalar> LandmarkBlock<S> {
         active_cols.sort_unstable();
         active_cols.dedup();
 
+        for obs in &mut observations {
+            if obs.rel_pose.is_some() {
+                obs.local_h_slot = active_cols.binary_search(&obs.abs_h_idx).unwrap_or(0);
+                obs.local_t_slot = active_cols.binary_search(&obs.abs_t_idx).unwrap_or(0);
+            }
+        }
+
         let qr = LandmarkQr::new(observations.len(), padding_idx, active_cols)?;
+        let compact = vec![S::zero(); qr.rows() * qr.compact_columns()];
         Ok(Self {
-            storage: DMatrix::zeros(qr.rows(), qr.columns()),
+            compact,
+            full: None,
             observations,
             qr,
             lm_id,
@@ -246,19 +253,11 @@ impl<S: Scalar> LandmarkBlock<S> {
         cameras: &[SlamCamera<S>],
         options: &LandmarkBlockOptions<S>,
     ) -> Result<S, LinearizeError> {
-        // Only active pose columns, landmark columns, and residual are ever written while
-        // `used_full_width()` is false; zeroing only those avoids touching ~70 inactive columns.
-        if !self.qr.used_full_width() {
-            let stride = self.qr.rows();
-            let slice = self.storage.as_mut_slice();
-            for &col in self.qr.active_columns() {
-                slice[col * stride..(col + 1) * stride].fill(S::zero());
-            }
-            let lm_col = self.qr.landmark_column();
-            slice[lm_col * stride..(lm_col + 4) * stride].fill(S::zero());
-        } else {
-            self.storage.fill(S::zero());
-        }
+        self.full = None;
+        self.compact.fill(S::zero());
+        let stride = self.qr.rows();
+        let lm_col = self.qr.compact_landmark_column();
+        let res_col = self.qr.compact_residual_column();
 
         let mut error_sum: S = S::zero();
 
@@ -340,31 +339,46 @@ impl<S: Scalar> LandmarkBlock<S> {
 
             for r in 0..2 {
                 for col in 0..3 {
-                    self.storage[(obs_idx + r, self.qr.landmark_column() + col)] =
+                    self.compact[(lm_col + col) * stride + obs_idx + r] =
                         sqrt_weight * d_res_d_p[(r, col)];
                 }
-                self.storage[(obs_idx + r, self.qr.residual_column())] = sqrt_weight * res[r];
+                self.compact[res_col * stride + obs_idx + r] = sqrt_weight * res[r];
             }
 
             if !same_image {
                 d_res_d_xi *= sqrt_weight;
                 let host_block: Matrix2x6<S> = d_res_d_xi * rel.d_rel_d_h;
                 let target_block: Matrix2x6<S> = d_res_d_xi * rel.d_rel_d_t;
-                for r in 0..2 {
-                    for col in 0..POSE_SIZE {
-                        self.storage[(obs_idx + r, obs.abs_h_idx + col)] += host_block[(r, col)];
-                    }
+                for col in 0..POSE_SIZE {
+                    let h_off = (obs.local_h_slot + col) * stride + obs_idx;
+                    self.compact[h_off] += host_block[(0, col)];
+                    self.compact[h_off + 1] += host_block[(1, col)];
                 }
-                for r in 0..2 {
-                    for col in 0..POSE_SIZE {
-                        self.storage[(obs_idx + r, obs.abs_t_idx + col)] += target_block[(r, col)];
-                    }
+                for col in 0..POSE_SIZE {
+                    let t_off = (obs.local_t_slot + col) * stride + obs_idx;
+                    self.compact[t_off] += target_block[(0, col)];
+                    self.compact[t_off + 1] += target_block[(1, col)];
                 }
             }
         }
 
         self.state = LandmarkBlockState::Linearized;
         Ok(error_sum)
+    }
+
+    fn expand_compact_to_full(&self) -> DMatrix<S> {
+        let rows = self.qr.rows();
+        let mut full = DMatrix::zeros(rows, self.qr.columns());
+        let dst = full.as_mut_slice();
+        for (slot, &col) in self.qr.active_columns().iter().enumerate() {
+            dst[col * rows..(col + 1) * rows]
+                .copy_from_slice(&self.compact[slot * rows..(slot + 1) * rows]);
+        }
+        let c_lm = self.qr.compact_landmark_column();
+        let f_lm = self.qr.landmark_column();
+        dst[f_lm * rows..(f_lm + 4) * rows]
+            .copy_from_slice(&self.compact[c_lm * rows..(c_lm + 4) * rows]);
+        full
     }
 
     /// `performQR` : eliminate the three landmark columns.
@@ -376,11 +390,15 @@ impl<S: Scalar> LandmarkBlock<S> {
             });
         }
         if options.use_householder {
-            self.qr
-                .eliminate_householder_unchecked(self.storage.as_mut_slice());
+            if !self.qr.eliminate_householder_compact(&mut self.compact) {
+                let mut full = self.expand_compact_to_full();
+                self.qr.eliminate_householder_unchecked(full.as_mut_slice());
+                self.full = Some(full);
+            }
         } else {
-            self.qr
-                .eliminate_givens_unchecked(self.storage.as_mut_slice());
+            let mut full = self.expand_compact_to_full();
+            self.qr.eliminate_givens_unchecked(full.as_mut_slice());
+            self.full = Some(full);
         }
         self.state = LandmarkBlockState::Marginalized;
         Ok(())
@@ -431,11 +449,19 @@ impl<S: Scalar> LandmarkBlock<S> {
             });
         }
 
-        let (inc, det, cost_term) = match self.qr.back_substitute_unchecked(
-            self.storage.as_slice(),
-            pose_inc.as_slice(),
-            pose_inc_is_finite,
-        ) {
+        let outcome = match &self.full {
+            Some(full) => self.qr.back_substitute_unchecked(
+                full.as_slice(),
+                pose_inc.as_slice(),
+                pose_inc_is_finite,
+            ),
+            None => self.qr.back_substitute_compact(
+                &self.compact,
+                pose_inc.as_slice(),
+                pose_inc_is_finite,
+            ),
+        };
+        let (inc, det, cost_term) = match outcome {
             BackSubstitution::Singular => {
                 log::warn!(
                     "det(Q1Jl) == 0, skipping backsubstitution for lm: Landmark(id={:?}, host_kf_id={:?})",
@@ -523,7 +549,10 @@ impl<S: Scalar> LandmarkBlock<S> {
 
     /// Borrow numerical storage without copying the landmark or its state.
     pub(super) fn dense_block(&self) -> DenseBlock<'_, S> {
-        DenseBlock::new(&self.qr, self.storage.as_slice())
+        match &self.full {
+            Some(full) => DenseBlock::new(&self.qr, full.as_slice()),
+            None => DenseBlock::new_compact(&self.qr, &self.compact),
+        }
     }
 
     /// Stored row count minus the three reserved damping rows; includes the `Q₁` rows.
@@ -560,9 +589,12 @@ impl<S: Scalar> LandmarkBlock<S> {
         )
     }
 
-    /// The block buffer, `storage`, row `r`, column `c`.
-    pub fn storage(&self) -> &DMatrix<S> {
-        &self.storage
+    /// The full-width block buffer `[ J_p | pad | J_l | r ]`, materialized on demand for inspection/tests.
+    pub fn storage(&self) -> DMatrix<S> {
+        match &self.full {
+            Some(full) => full.clone(),
+            None => self.expand_compact_to_full(),
+        }
     }
 }
 
@@ -622,16 +654,17 @@ mod tests {
             let mut j = DMatrix::zeros(rows + extra, aom.total_size());
             let mut r = DVector::zeros(rows + 2 - extra);
             block.get_dense_q2jp_q2r(&mut j, &mut r, 0).unwrap();
+            let storage = block.storage();
             for row in 0..rows {
                 for col in 0..aom.total_size() {
                     assert_eq!(
                         j[(row, col)].to_bits(),
-                        block.storage[(row + 3, col)].to_bits()
+                        storage[(row + 3, col)].to_bits()
                     );
                 }
                 assert_eq!(
                     r[row].to_bits(),
-                    block.storage[(row + 3, block.qr.residual_column())].to_bits()
+                    storage[(row + 3, block.qr.residual_column())].to_bits()
                 );
             }
         }
@@ -687,7 +720,7 @@ mod tests {
             for column in POSE_SIZE..block.qr.pose_columns() {
                 for row in 0..block.qr.rows() {
                     assert_eq!(
-                        block.storage[(row, column)],
+                        block.storage()[(row, column)],
                         0.0,
                         "column {column} moved off zero at {stage}"
                     );
@@ -720,19 +753,20 @@ mod tests {
                 }
             },
         );
+        let storage = block.storage();
         let rows: usize = block.num_q2rows();
         for i in 0..block.qr.pose_columns() {
             for j in 0..block.qr.pose_columns() {
                 let mut acc: f64 = 0.0;
                 for r in 0..rows {
-                    acc += block.storage[(3 + r, i)] * block.storage[(3 + r, j)];
+                    acc += storage[(3 + r, i)] * storage[(3 + r, j)];
                 }
                 assert_eq!(h[(i, j)].to_bits(), acc.to_bits(), "H({i}, {j})");
             }
             let mut acc: f64 = 0.0;
             for r in 0..rows {
                 acc +=
-                    block.storage[(3 + r, i)] * block.storage[(3 + r, block.qr.residual_column())];
+                    storage[(3 + r, i)] * storage[(3 + r, block.qr.residual_column())];
             }
             assert_eq!(b[i].to_bits(), acc.to_bits(), "b({i})");
         }
@@ -807,7 +841,7 @@ mod tests {
             "a NaN block must not take the skip"
         );
         let spread: bool = (POSE_SIZE..block.qr.pose_columns()).any(|column| {
-            (0..block.num_q2rows()).any(|r| !block.storage[(3 + r, column)].is_finite())
+            (0..block.num_q2rows()).any(|r| !block.storage()[(3 + r, column)].is_finite())
         });
         assert!(
             spread,
@@ -852,7 +886,7 @@ mod tests {
         for column in (0..block.qr.pose_columns()).filter(|column| !live.contains(column)) {
             for row in 0..block.qr.rows() {
                 assert_eq!(
-                    block.storage[(row, column)],
+                    block.storage()[(row, column)],
                     0.0,
                     "column {column} moved off zero"
                 );
@@ -947,10 +981,13 @@ mod tests {
         let mut block =
             LandmarkBlock::allocate(landmark.id, &landmark, &index, &aom, false).unwrap();
         block.state = LandmarkBlockState::Marginalized;
+        let stride = block.qr.rows();
+        let lm_col = block.qr.compact_landmark_column();
+        let res_col = block.qr.compact_residual_column();
         for i in 0..3 {
-            block.storage[(i, block.qr.landmark_column() + i)] = 1.0;
+            block.compact[(lm_col + i) * stride + i] = 1.0;
         }
-        block.storage[(0, block.qr.residual_column())] = f64::NAN;
+        block.compact[res_col * stride] = f64::NAN;
         let mut cost = 5.0;
         assert!(matches!(
             block.back_substitute(&mut landmark, &DVector::zeros(POSE_SIZE), &mut cost),
