@@ -2612,18 +2612,9 @@ slam-rs = { path = "packages/slam-rs", editable = true }
 
 [feature.slam-rs.target.linux-64.dependencies]
 dav1d = "1.2.*"
-# dataforge (below) imports these at module load (transports, gen_humanego_depth, insta360), and slam-rs-register runs its register tool.
-requests = "*"
-httpx = "*"
-depth-png = { path = "packages/depth-png" }
-insta360-io = { path = "packages/insta360-io" }
 
 [feature.slam-rs.target.linux-aarch64.dependencies]
 dav1d = "1.2.*"
-requests = "*"
-httpx = "*"
-depth-png = { path = "packages/depth-png" }
-insta360-io = { path = "packages/insta360-io" }
 
 # Catalog result-layer publishing imports dataforge; dataforge is a linux-only
 # member, so the osx lane leaves it out.
@@ -2650,13 +2641,8 @@ cwd = "packages/slam-rs"
 description = "Start the local in-memory Rerun catalog on :51235 (own shell; keep it running)"
 
 [feature.slam-rs.tasks.slam-rs-register]
-# dataforge owns registration; the download mirrors its layer-major layout, so its
-# register tool works on the tree unchanged (Linux: dataforge is a linux-only dep).
-# A headset with no downloaded files is skipped; dataforge refuses an empty device.
-cmd = "bash -c 'for d in index g2 odyssey; do compgen -G \"data/msd-rrd/base/msd-${d}__*.rrd\" > /dev/null || continue; python ../dataforge/tools/apps/register.py msd --device $d || exit 1; done'"
-cwd = "packages/slam-rs"
-depends-on = ["slam-rs-catalog-up"]
-env = { DATAFORGE_OUTPUT_ROOT = "data/msd-rrd", RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
+# Delegate registration to dataforge's own env so slam-rs does not pull dataforge's dataset deps.
+depends-on = ["slam-rs-catalog-up", { task = "_dataforge-register-msd", environment = "dataforge" }]
 description = "Register downloaded MSD recordings in the catalog (dataforge-register per headset)"
 
 [feature.slam-rs.tasks.slam-rs-gate]
@@ -3579,6 +3565,13 @@ cmd = "python tools/apps/register.py"
 cwd = "packages/dataforge"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
 description = "Register every layer's rrds into a local Rerun catalog (<dataset> --sequences <key> ... for a subset)"
+
+[feature.dataforge.tasks._dataforge-register-msd]
+# A headset with no downloaded files is skipped; dataforge refuses an empty device.
+cmd = "bash -c 'for d in index g2 odyssey; do compgen -G \"data/msd-rrd/base/msd-${d}__*.rrd\" > /dev/null || continue; python ../dataforge/tools/apps/register.py msd --device $d || exit 1; done'"
+cwd = "packages/slam-rs"
+env = { DATAFORGE_OUTPUT_ROOT = "data/msd-rrd", RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
+description = "Register downloaded MSD recordings in packages/slam-rs/data/msd-rrd (invoked by slam-rs-register)"
 
 [feature.dataforge.tasks.dataforge-tier]
 cmd = "python tools/apps/tier.py"
