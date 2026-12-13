@@ -1,0 +1,19 @@
+[package]
+name = "slam-rs-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Thin browser (wasm-bindgen) wrapper over the slam-rs VIO core, CPU lane, one thread."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+slam-rs.workspace = true
+serde_json.workspace = true
+nalgebra.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Pinned to the wasm-bindgen-cli the toolchain pixi project ships (0.2.130).
+wasm-bindgen = "=0.2.130"
