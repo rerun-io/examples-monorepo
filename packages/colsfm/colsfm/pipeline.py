@@ -441,7 +441,7 @@ def _run_stages(
         rounds_run = refinement.rounds_run
 
     vi_report = run_vi_ba_stage(
-        options, PosedModel(mapping.reconstruction, mapping.reference), mapped_meta, depth_threshold=config.vision_mapping.depth_threshold
+        options, PosedModel(mapping.reconstruction, mapping.reference), mapped_meta, resolved.imu, depth_threshold=config.vision_mapping.depth_threshold
     )
     if vi_report is not None:
         print(f"[colsfm] VI-BA {to_json(vi_report)}")

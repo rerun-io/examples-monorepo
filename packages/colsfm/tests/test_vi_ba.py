@@ -109,8 +109,10 @@ def test_legacy_options_bytes() -> None:
 def test_visual_only_model_is_byte_identical(capsys: pytest.CaptureFixture[str], tmp_path: Path, disabled: bool, synthetic_rig: SyntheticRig) -> None:
     from dataclasses import replace
 
-    from colsfm.export import write_colmap_model
+    from conftest import colmap_model_bytes  # pyrefly: ignore[missing-import]
+
     from colsfm.reconstruction import build_reconstruction
+    from colsfm.run_config import resolve_imu
     from colsfm.stages import run_vi_ba_stage
 
     baseline = PipelineOptions(input_dir=tmp_path, output_dir=tmp_path / "out")
@@ -118,49 +120,40 @@ def test_visual_only_model_is_byte_identical(capsys: pytest.CaptureFixture[str],
         (tmp_path / "frame_source.json").write_text("must never be opened")
     meta = synthetic_rig.frames_meta
     model = build_reconstruction(meta)
-    before = write_colmap_model(tmp_path / "main", model.reconstruction)
-    report = run_vi_ba_stage(replace(baseline, imu="off" if disabled else "auto"), model, meta)
-    after = write_colmap_model(tmp_path / "candidate", model.reconstruction)
-    assert report is None
+    before = colmap_model_bytes(tmp_path, "main", model.reconstruction)
+    options = replace(baseline, imu="off" if disabled else "auto")
+    track = resolve_imu(options)
+    report = run_vi_ba_stage(options, model, meta, track)
+    after = colmap_model_bytes(tmp_path, "candidate", model.reconstruction)
+    assert track is None and report is None
     expected = "off: disabled (--options.imu off)" if disabled else "off (auto): not a catalog input"
     assert f"[colsfm] IMU {expected}" in capsys.readouterr().out.splitlines()
-    assert {f.name: f.read_bytes() for f in before.iterdir()} == {f.name: f.read_bytes() for f in after.iterdir()}
+    assert before == after
 
 
-@pytest.mark.parametrize(("missing", "reason"), [
-    ("samples", "no IMU samples"),
-    ("transform", "no rig_T_imu"),
-    ("noise", "no noise model (ImuCalibration)"),
-    ("shift", "no time shift (ImuTimeShift)"),
-    ("nothing", ""),
-    ("legacy", ""),
-])
-def test_catalog_imu_decision(tmp_path: Path, synthetic_rig: SyntheticRig, capsys: pytest.CaptureFixture[str], missing: str, reason: str) -> None:
-    from dataclasses import replace
-    from unittest.mock import Mock, patch
-
+@pytest.mark.parametrize(
+    ("missing", "reason"),
+    [
+        ("samples", "no IMU samples"),
+        ("transform", "no rig_T_imu"),
+        ("noise", "no noise model (ImuCalibration)"),
+        ("shift", "no time shift (ImuTimeShift)"),
+        ("nothing", ""),
+        ("legacy", ""),
+    ],
+)
+def test_imu_from_tables_decision(missing: str, reason: str) -> None:
     import pyarrow as pa
-    from rerun.catalog import DatasetEntry
 
-    from colsfm.export import write_colmap_model
-    from colsfm.frame_manifest import FRAME_SOURCE_FILE, FrameSourceManifest, write_manifest
-    from colsfm.imu import IMU
-    from colsfm.reconstruction import build_reconstruction
-    from colsfm.run_report import ViBaReport
-    from colsfm.stages import run_vi_ba_stage
+    from colsfm.imu import IMU, ImuTrack, ImuUnavailable, imu_from_tables
 
-    options = PipelineOptions(input_dir=tmp_path, output_dir=tmp_path / "out")
-    write_manifest(tmp_path / FRAME_SOURCE_FILE, FrameSourceManifest("local", "test", "seg", "video_time", []))
-    meta = synthetic_rig.frames_meta
-    model = build_reconstruction(meta)
-    before = write_colmap_model(tmp_path / "main", model.reconstruction)
-    vectors = [[1., 2., 3.], [4., 5., 6.]]
+    vectors = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
     samples = pa.table({"video_time": [0, 1], f"{IMU}/gyro:Scalars:scalars": vectors, f"{IMU}/accel:Scalars:scalars": vectors})
     if missing == "samples":
         samples = pa.table({})
     columns: dict[str, pa.Array] = {}
     if missing != "transform":
-        columns[f"{IMU}:Transform3D:translation"] = pa.array([[[0., 0., 0.]]])
+        columns[f"{IMU}:Transform3D:translation"] = pa.array([[[0.0, 0.0, 0.0]]])
     for name in ("gyro_noise_density", "accel_noise_density", "gyro_bias_random_walk", "accel_bias_random_walk"):
         if missing != "noise" or name != "gyro_bias_random_walk":
             columns[f"{IMU}:simplecv.ImuCalibration:{name}"] = pa.array([[0.01]])
@@ -168,39 +161,58 @@ def test_catalog_imu_decision(tmp_path: Path, synthetic_rig: SyntheticRig, capsy
         columns[f"{IMU}:applied_time_shift_ns"] = pa.array([[-12]])
     elif missing != "shift":
         columns[f"{IMU}:simplecv.ImuTimeShift:applied_ns"] = pa.array([[0]])
-    dataset = Mock(spec=DatasetEntry)
-    reader = dataset.filter_segments.return_value.filter_contents.return_value.reader
-    reader.side_effect = lambda index: Mock(to_arrow_table=lambda: samples if index else pa.table(columns))
-    with patch("rerun.catalog.CatalogClient") as client, patch("colsfm.vi_ba.refine_visual_inertial") as refine:
-        refine.return_value = Mock(spec=ViBaReport)
-        client.return_value.get_dataset.return_value = dataset
-        report = run_vi_ba_stage(options, model, meta)
-        lines = capsys.readouterr().out.splitlines()
-        if reason:
-            assert f"[colsfm] IMU off (auto): {reason}" in lines
-            assert report is None
-            refine.assert_not_called()
-            if missing in ("samples", "transform"):
-                with pytest.raises(ValueError, match=f"unavailable: {reason}"):
-                    run_vi_ba_stage(replace(options, imu="on"), model, meta)
-            else:
-                refine.return_value = None
-                report = run_vi_ba_stage(replace(options, imu="on"), model, meta)
-                assert report is None
-                forced = capsys.readouterr().out.splitlines()
-                assert "[colsfm] IMU off (on): no covered rig intervals" in forced
-                if missing == "noise":
-                    assert "[colsfm] IMU on (on): 2 samples, rig_T_imu, default noise model, applied_ns=0" in forced
+    statics = pa.table(columns)
+
+    auto_outcome = imu_from_tables(samples, statics, require_full_metadata=True)
+    if reason:
+        assert auto_outcome == ImuUnavailable(reason)
+        forced_outcome = imu_from_tables(samples, statics, require_full_metadata=False)
+        if missing in ("samples", "transform"):
+            assert forced_outcome == ImuUnavailable(reason)
         else:
-            shift = -12 if missing == "legacy" else 0
-            assert f"[colsfm] IMU on (auto): 2 samples, rig_T_imu, ImuCalibration, applied_ns={shift}" in lines
-            assert report is refine.return_value
-            client.reset_mock()
-            with patch("colsfm.frame_manifest.read_manifest") as read:
-                report = run_vi_ba_stage(replace(options, imu="off"), model, meta)
-                read.assert_not_called()
-            client.assert_not_called()
-            assert report is None
-            assert "[colsfm] IMU off: disabled (--options.imu off)" in capsys.readouterr().out.splitlines()
-    after = write_colmap_model(tmp_path / "candidate", model.reconstruction)
-    assert {f.name: f.read_bytes() for f in before.iterdir()} == {f.name: f.read_bytes() for f in after.iterdir()}
+            assert isinstance(forced_outcome, ImuTrack)
+            if missing == "noise":
+                assert forced_outcome.description == "2 samples, rig_T_imu, default noise model, applied_ns=0"
+    else:
+        shift = -12 if missing == "legacy" else 0
+        assert isinstance(auto_outcome, ImuTrack)
+        assert auto_outcome.description == f"2 samples, rig_T_imu, ImuCalibration, applied_ns={shift}"
+
+
+def test_resolve_run_rejects_imu_on_before_creating_workspace(tmp_path: Path) -> None:
+    """`--options.imu on` fails inside `resolve_run`, before any workspace or visual stage starts."""
+    from colsfm.run_config import resolve_run
+
+    output_dir = tmp_path / "never_created"
+    options = PipelineOptions(
+        input_dir=tmp_path,
+        output_dir=output_dir,
+        features_backend="pycolmap",
+        matching_backend="pycolmap",
+        imu="on",
+    )
+    with pytest.raises(ValueError, match="unavailable: not a catalog input"):
+        resolve_run(options)
+    assert not output_dir.exists()
+
+
+def test_probe_catalog_imu_skips_sample_query_when_static_metadata_missing() -> None:
+    """Static metadata is checked before querying high-rate gyro/accel streams."""
+    from unittest.mock import Mock
+
+    import pyarrow as pa
+    from rerun.catalog import DatasetEntry
+
+    from colsfm.catalog import probe_catalog_imu
+    from colsfm.imu import ImuUnavailable
+
+    dataset = Mock(spec=DatasetEntry)
+    queried_indexes: list[str | None] = []
+
+    def fake_reader(*, index: str | None) -> Mock:
+        queried_indexes.append(index)
+        return Mock(to_arrow_table=lambda: pa.table({}))
+
+    dataset.filter_segments.return_value.filter_contents.return_value.reader.side_effect = fake_reader
+    assert probe_catalog_imu(dataset, "seg") == ImuUnavailable("no rig_T_imu")
+    assert queried_indexes == [None]

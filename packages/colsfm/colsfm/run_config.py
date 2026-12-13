@@ -28,10 +28,12 @@ from serde import serde
 
 from colsfm import RESOURCES_DIR
 from colsfm.ba_backend import BaBackend, BaExecutionPlan, resolve_ba_plan
+from colsfm.catalog import probe_catalog_input_imu
 from colsfm.config import CusfmConfig
 from colsfm.features import DeviceChoice, FeatureBackend, FeatureOptions
 from colsfm.frame_manifest import is_catalog_input
 from colsfm.frames_meta import FRAMES_META_NAME
+from colsfm.imu import ImuTrack, ImuUnavailable
 from colsfm.inference import InferenceRuntime
 from colsfm.mapping import MappingOptions
 from colsfm.matching import (
@@ -342,6 +344,8 @@ class ResolvedRun:
     """Threads for extraction and matching; -1 lets COLMAP use every core."""
     verify: VerifyChunking
     """Stages 4 and 5: how two-view verification is chunked and overlapped."""
+    imu: ImuTrack | None = None
+    """Probed catalog IMU track when VI-BA will run, or None for visual-only runs."""
 
     def matching_options(self, config: CusfmConfig) -> MatchingOptions:
         """The matcher's settings, once the config profile's verification block is known.
@@ -376,6 +380,26 @@ def plan_runs_extrinsic_stage(options: PipelineOptions) -> bool:
         True when the run refines its extrinsics after mapping.
     """
     return options.optimize_extrinsics and not options.refine_camera_model
+
+
+def resolve_imu(options: PipelineOptions) -> ImuTrack | None:
+    """Resolve and validate the IMU track up front so `--options.imu on` fails before any visual stage runs."""
+    if options.imu == "off":
+        print("[colsfm] IMU off: disabled (--options.imu off)")
+        return None
+    if not is_catalog_input(options.input_dir):
+        if options.imu == "on":
+            raise ValueError("IMU requested (--options.imu on) but unavailable: not a catalog input")
+        print("[colsfm] IMU off (auto): not a catalog input")
+        return None
+    outcome: ImuTrack | ImuUnavailable = probe_catalog_input_imu(options.input_dir, require_full_metadata=options.imu == "auto")
+    if isinstance(outcome, ImuUnavailable):
+        if options.imu == "on":
+            raise ValueError(f"IMU requested (--options.imu on) but unavailable: {outcome.reason}")
+        print(f"[colsfm] IMU off (auto): {outcome.reason}")
+        return None
+    print(f"[colsfm] IMU on ({options.imu}): {outcome.description}")
+    return outcome
 
 
 def resolve_run(options: PipelineOptions) -> ResolvedRun:
@@ -433,6 +457,7 @@ def resolve_run(options: PipelineOptions) -> ResolvedRun:
     # Said once, here, where the decision was made. The only thing left to decide is
     # the camera-model check, which needs the reconstruction stage 7 builds.
     ba_plan.announce()
+    imu_track: ImuTrack | None = resolve_imu(options)
     return ResolvedRun(
         selection=options.selection,
         features=FeatureOptions(
@@ -457,4 +482,5 @@ def resolve_run(options: PipelineOptions) -> ResolvedRun:
         device=options.device,
         num_threads=options.num_threads,
         verify=options.verify,
+        imu=imu_track,
     )

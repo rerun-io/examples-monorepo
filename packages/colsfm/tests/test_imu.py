@@ -83,13 +83,10 @@ def test_both_ceres_costs_share_the_colmap_problem() -> None:
     assert problem.num_residual_blocks() == n + 2
 
 
-def test_probe_requires_two_finite_overlapping_samples() -> None:
-    from unittest.mock import Mock
-
+def test_paired_samples_requires_two_finite_overlapping_samples() -> None:
     import pyarrow as pa
-    from rerun.catalog import DatasetEntry
 
-    from colsfm.imu import IMU, probe_catalog_imu
+    from colsfm.imu import IMU, ImuUnavailable, imu_from_tables, paired_samples
 
     vector = [1.0, 2.0, 3.0]
     samples = pa.table({
@@ -97,6 +94,39 @@ def test_probe_requires_two_finite_overlapping_samples() -> None:
         f"{IMU}/gyro:Scalars:scalars": [vector, vector, [np.nan, 0.0, 0.0]],
         f"{IMU}/accel:Scalars:scalars": [None, vector, vector],
     })
-    dataset = Mock(spec=DatasetEntry)
-    dataset.filter_segments.return_value.filter_contents.return_value.reader.return_value.to_arrow_table.return_value = samples
-    assert probe_catalog_imu(dataset, "seg") == (None, "no IMU samples")
+    assert paired_samples(samples) is None
+    statics = pa.table({
+        f"{IMU}:Transform3D:translation": [[[0.0, 0.0, 0.0]]],
+        f"{IMU}:simplecv.ImuCalibration:gyro_noise_density": [[0.01]],
+        f"{IMU}:simplecv.ImuCalibration:accel_noise_density": [[0.01]],
+        f"{IMU}:simplecv.ImuCalibration:gyro_bias_random_walk": [[0.01]],
+        f"{IMU}:simplecv.ImuCalibration:accel_bias_random_walk": [[0.01]],
+        f"{IMU}:simplecv.ImuTimeShift:applied_ns": [[0]],
+    })
+    assert imu_from_tables(samples, statics) == ImuUnavailable("no IMU samples")
+
+
+def test_pure_static_imu_table_parsers() -> None:
+    import pyarrow as pa
+
+    from colsfm.imu import DEFAULT_NOISE, IMU, ImuNoiseModel, ImuUnavailable, applied_shift, noise_model, rig_T_imu
+
+    empty = pa.table({})
+    assert rig_T_imu(empty) is None
+    assert noise_model(empty, require_full_metadata=True) == ImuUnavailable("no noise model (ImuCalibration)")
+    assert noise_model(empty, require_full_metadata=False) == (DEFAULT_NOISE, "default noise model")
+    assert applied_shift(empty) is None
+
+    legacy = pa.table({
+        f"{IMU}:Transform3D:translation": [[[0.1, -0.2, 0.3]]],
+        f"{IMU}:applied_time_shift_ns": [[-12]],
+        f"{IMU}:simplecv.ImuCalibration:gyro_noise_density": [[0.001]],
+        f"{IMU}:simplecv.ImuCalibration:accel_noise_density": [[0.02]],
+        f"{IMU}:simplecv.ImuCalibration:gyro_bias_random_walk": [[0.0005]],
+        f"{IMU}:simplecv.ImuCalibration:accel_bias_random_walk": [[0.01]],
+    })
+    mount = rig_T_imu(legacy)
+    assert mount is not None
+    np.testing.assert_allclose(mount.translation, [0.1, -0.2, 0.3])
+    assert applied_shift(legacy) == -12
+    assert noise_model(legacy, require_full_metadata=True) == (ImuNoiseModel(0.001, 0.02, 0.0005, 0.01), "ImuCalibration")

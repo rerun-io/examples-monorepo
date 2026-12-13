@@ -49,6 +49,7 @@ from colsfm.frame_poses import every_frame_meta
 from colsfm.frames import colour_points
 from colsfm.frames_meta import FRAMES_META_NAME, FramesMeta, RigFrame, read_frames_meta, write_frames_meta
 from colsfm.geometry import TumPose
+from colsfm.imu import ImuTrack
 from colsfm.keyframe_selection import KeyframeSelection, apply_selection, select_keyframes
 from colsfm.loop_closure import (
     LoopClosureConfig,
@@ -673,33 +674,19 @@ def run_extrinsic_refinement_stage(
     )
 
 
-def run_vi_ba_stage(options: PipelineOptions, model: PosedModel, meta: FramesMeta, *, depth_threshold: float = 300.0) -> ViBaReport | None:
-    """Reuse the video manifest while its private catalog is alive. Preserve legacy output on a visual-only run."""
-    if options.imu == "off":
-        print("[colsfm] IMU off: disabled (--options.imu off)")
-        return None
-
-    from rerun.catalog import CatalogClient
-
-    from colsfm.frame_manifest import FRAME_SOURCE_FILE, is_catalog_input, read_manifest
-    from colsfm.imu import probe_catalog_imu
-
-    if is_catalog_input(options.input_dir):
-        source = read_manifest(options.input_dir / FRAME_SOURCE_FILE)
-        dataset = CatalogClient(source.catalog_url).get_dataset(name=source.dataset)
-        track, reason = probe_catalog_imu(dataset, source.segment, source.timeline, require_full_metadata=options.imu == "auto")
-    else:
-        track, reason = None, "not a catalog input"
-
+def run_vi_ba_stage(
+    options: PipelineOptions,
+    model: PosedModel,
+    meta: FramesMeta,
+    track: ImuTrack | None,
+    *,
+    depth_threshold: float = 300.0,
+) -> ViBaReport | None:
+    """Refine the mapped reconstruction with the pre-probed IMU track, performing no catalog I/O."""
     if track is None:
-        if options.imu == "on":
-            raise ValueError(f"IMU requested (--options.imu on) but unavailable: {reason}")
-        print(f"[colsfm] IMU off (auto): {reason}")
         return None
-
     from colsfm.vi_ba import refine_visual_inertial
 
-    print(f"[colsfm] IMU on ({options.imu}): {reason}")
     stamps: dict[int, int] = {f.synced_sample_id: f.timestamp_microseconds * 1000 for f in meta.rig_frames()}
     report: ViBaReport | None = refine_visual_inertial(
         model.reconstruction,
