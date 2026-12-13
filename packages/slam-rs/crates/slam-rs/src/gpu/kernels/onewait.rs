@@ -87,26 +87,14 @@ pub(crate) fn occupancy_and_select(
     sync_cube();
 
     // Fixed tree order keeps the survivor count deterministic across workgroup layouts.
-    if unit < 32usize {
-        surv[unit] += surv[unit + 32usize];
+    #[unroll]
+    for shift in 0..5u32 {
+        let step = 32usize >> shift;
+        if unit < step {
+            surv[unit] += surv[unit + step];
+        }
+        sync_cube();
     }
-    sync_cube();
-    if unit < 16usize {
-        surv[unit] += surv[unit + 16usize];
-    }
-    sync_cube();
-    if unit < 8usize {
-        surv[unit] += surv[unit + 8usize];
-    }
-    sync_cube();
-    if unit < 4usize {
-        surv[unit] += surv[unit + 4usize];
-    }
-    sync_cube();
-    if unit < 2usize {
-        surv[unit] += surv[unit + 2usize];
-    }
-    sync_cube();
     if unit == 0usize {
         let survivors = surv[0usize] + surv[1usize];
         selected[0usize] = 0.0f32;

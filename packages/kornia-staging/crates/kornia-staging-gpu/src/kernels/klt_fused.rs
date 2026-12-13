@@ -189,92 +189,98 @@ fn gradient(
     let w01 = ddx * dy;
     let w10 = dx * ddy;
     let w11 = dx * dy;
-
+    // [0..4]=x{0,1}y{0,1}, [4..8]=xm1/x2 y{0,1}, [8..12]=x{0,1} ym1/y2.
+    let mut p = Array::<f32>::new(12usize);
     if comptime!(packed_u8) {
-        let half_stride = stride / 2usize;
-        let hx = ix / 2usize;
-        let rm1 = base + (iy - 1usize) * half_stride + hx;
-        let r0 = rm1 + half_stride;
-        let r1 = r0 + half_stride;
-        let r2 = r1 + half_stride;
+        let half = stride / 2usize;
+        let rm1 = base + (iy - 1usize) * half + ix / 2usize;
+        let r0 = rm1 + half;
+        let r1 = r0 + half;
+        let r2 = r1 + half;
         let wm1_0 = u32::cast_from(image[rm1]);
         let w0_0 = u32::cast_from(image[r0]);
         let w1_0 = u32::cast_from(image[r1]);
         let w2_0 = u32::cast_from(image[r2]);
         let w0_1 = u32::cast_from(image[r0 + 1usize]);
         let w1_1 = u32::cast_from(image[r1 + 1usize]);
-        let mut pxm1y0_u = w0_0 & 255u32;
-        let mut px0y0_u = (w0_0 >> 8u32) & 255u32;
-        let mut px1y0_u = w0_1 & 255u32;
-        let mut px2y0_u = (w0_1 >> 8u32) & 255u32;
-        let mut pxm1y1_u = w1_0 & 255u32;
-        let mut px0y1_u = (w1_0 >> 8u32) & 255u32;
-        let mut px1y1_u = w1_1 & 255u32;
-        let mut px2y1_u = (w1_1 >> 8u32) & 255u32;
-        let mut px0ym1_u = wm1_0 & 255u32;
-        let mut px1ym1_u = (wm1_0 >> 8u32) & 255u32;
-        let mut px0y2_u = w2_0 & 255u32;
-        let mut px1y2_u = (w2_0 >> 8u32) & 255u32;
+        let mut u = Array::<u32>::new(12usize);
         if (ix & 1usize) == 0usize {
             let w0_m = u32::cast_from(image[r0 - 1usize]);
             let w1_m = u32::cast_from(image[r1 - 1usize]);
-            pxm1y0_u = (w0_m >> 8u32) & 255u32;
-            px0y0_u = w0_0 & 255u32;
-            px1y0_u = (w0_0 >> 8u32) & 255u32;
-            px2y0_u = w0_1 & 255u32;
-            pxm1y1_u = (w1_m >> 8u32) & 255u32;
-            px0y1_u = w1_0 & 255u32;
-            px1y1_u = (w1_0 >> 8u32) & 255u32;
-            px2y1_u = w1_1 & 255u32;
+            u[0usize] = w0_0;
+            u[1usize] = w0_0 >> 8u32;
+            u[2usize] = w1_0;
+            u[3usize] = w1_0 >> 8u32;
+            u[4usize] = w0_m >> 8u32;
+            u[5usize] = w1_m >> 8u32;
+            u[6usize] = w0_1;
+            u[7usize] = w1_1;
+            u[8usize] = wm1_0;
+            u[9usize] = wm1_0 >> 8u32;
+            u[10usize] = w2_0;
+            u[11usize] = w2_0 >> 8u32;
         } else {
             let wm1_1 = u32::cast_from(image[rm1 + 1usize]);
             let w2_1 = u32::cast_from(image[r2 + 1usize]);
-            px0ym1_u = (wm1_0 >> 8u32) & 255u32;
-            px1ym1_u = wm1_1 & 255u32;
-            px0y2_u = (w2_0 >> 8u32) & 255u32;
-            px1y2_u = w2_1 & 255u32;
+            u[0usize] = w0_0 >> 8u32;
+            u[1usize] = w0_1;
+            u[2usize] = w1_0 >> 8u32;
+            u[3usize] = w1_1;
+            u[4usize] = w0_0;
+            u[5usize] = w1_0;
+            u[6usize] = w0_1 >> 8u32;
+            u[7usize] = w1_1 >> 8u32;
+            u[8usize] = wm1_0 >> 8u32;
+            u[9usize] = wm1_1;
+            u[10usize] = w2_0 >> 8u32;
+            u[11usize] = w2_1;
         }
-        let px0y0 = f32::cast_from(px0y0_u << 8u32);
-        let px1y0 = f32::cast_from(px1y0_u << 8u32);
-        let px0y1 = f32::cast_from(px0y1_u << 8u32);
-        let px1y1 = f32::cast_from(px1y1_u << 8u32);
-        output[0usize] = w00 * px0y0 + w01 * px0y1 + w10 * px1y0 + w11 * px1y1;
-        let pxm1y0 = f32::cast_from(pxm1y0_u << 8u32);
-        let pxm1y1 = f32::cast_from(pxm1y1_u << 8u32);
-        let res_mx = w00 * pxm1y0 + w01 * pxm1y1 + w10 * px0y0 + w11 * px0y1;
-        let px2y0 = f32::cast_from(px2y0_u << 8u32);
-        let px2y1 = f32::cast_from(px2y1_u << 8u32);
-        let res_px = w00 * px1y0 + w01 * px1y1 + w10 * px2y0 + w11 * px2y1;
-        output[1usize] = 0.5f32 * (res_px - res_mx);
-        let px0ym1 = f32::cast_from(px0ym1_u << 8u32);
-        let px1ym1 = f32::cast_from(px1ym1_u << 8u32);
-        let res_my = w00 * px0ym1 + w01 * px0y0 + w10 * px1ym1 + w11 * px1y0;
-        let px0y2 = f32::cast_from(px0y2_u << 8u32);
-        let px1y2 = f32::cast_from(px1y2_u << 8u32);
-        let res_py = w00 * px0y1 + w01 * px0y2 + w10 * px1y1 + w11 * px1y2;
-        output[2usize] = 0.5f32 * (res_py - res_my);
+        #[unroll]
+        for k in 0..12usize {
+            p[k] = f32::cast_from((u[k] & 255u32) << 8u32);
+        }
     } else {
-        let px0y0 = at(image, base, stride, ix, iy);
-        let px1y0 = at(image, base, stride, ix + 1usize, iy);
-        let px0y1 = at(image, base, stride, ix, iy + 1usize);
-        let px1y1 = at(image, base, stride, ix + 1usize, iy + 1usize);
-        output[0usize] = w00 * px0y0 + w01 * px0y1 + w10 * px1y0 + w11 * px1y1;
+        p[0usize] = at(image, base, stride, ix, iy);
+        p[1usize] = at(image, base, stride, ix + 1usize, iy);
+        p[2usize] = at(image, base, stride, ix, iy + 1usize);
+        p[3usize] = at(image, base, stride, ix + 1usize, iy + 1usize);
+        p[4usize] = at(image, base, stride, ix - 1usize, iy);
+        p[5usize] = at(image, base, stride, ix - 1usize, iy + 1usize);
+        p[6usize] = at(image, base, stride, ix + 2usize, iy);
+        p[7usize] = at(image, base, stride, ix + 2usize, iy + 1usize);
+        p[8usize] = at(image, base, stride, ix, iy - 1usize);
+        p[9usize] = at(image, base, stride, ix + 1usize, iy - 1usize);
+        p[10usize] = at(image, base, stride, ix, iy + 2usize);
+        p[11usize] = at(image, base, stride, ix + 1usize, iy + 2usize);
+    }
+    output[0usize] = w00 * p[0usize] + w01 * p[2usize] + w10 * p[1usize] + w11 * p[3usize];
+    let res_mx = w00 * p[4usize] + w01 * p[5usize] + w10 * p[0usize] + w11 * p[2usize];
+    let res_px = w00 * p[1usize] + w01 * p[3usize] + w10 * p[6usize] + w11 * p[7usize];
+    output[1usize] = 0.5f32 * (res_px - res_mx);
+    let res_my = w00 * p[8usize] + w01 * p[0usize] + w10 * p[9usize] + w11 * p[1usize];
+    let res_py = w00 * p[2usize] + w01 * p[10usize] + w10 * p[3usize] + w11 * p[11usize];
+    output[2usize] = 0.5f32 * (res_py - res_my);
+}
 
-        let pxm1y0 = at(image, base, stride, ix - 1usize, iy);
-        let pxm1y1 = at(image, base, stride, ix - 1usize, iy + 1usize);
-        let res_mx = w00 * pxm1y0 + w01 * pxm1y1 + w10 * px0y0 + w11 * px0y1;
-        let px2y0 = at(image, base, stride, ix + 2usize, iy);
-        let px2y1 = at(image, base, stride, ix + 2usize, iy + 1usize);
-        let res_px = w00 * px1y0 + w01 * px1y1 + w10 * px2y0 + w11 * px2y1;
-        output[1usize] = 0.5f32 * (res_px - res_mx);
-
-        let px0ym1 = at(image, base, stride, ix, iy - 1usize);
-        let px1ym1 = at(image, base, stride, ix + 1usize, iy - 1usize);
-        let res_my = w00 * px0ym1 + w01 * px0y0 + w10 * px1ym1 + w11 * px1y0;
-        let px0y2 = at(image, base, stride, ix, iy + 2usize);
-        let px1y2 = at(image, base, stride, ix + 1usize, iy + 2usize);
-        let res_py = w00 * px0y1 + w01 * px0y2 + w10 * px1y1 + w11 * px1y2;
-        output[2usize] = 0.5f32 * (res_py - res_my);
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn gradient_pair(
+    even: &[u16],
+    odd: &[u16],
+    base: usize,
+    stride: usize,
+    parity: usize,
+    x: f32,
+    y: f32,
+    out: &mut Array<f32>,
+    #[comptime] packed_level0: bool,
+) {
+    if comptime!(packed_level0) && parity == 2usize {
+        gradient(even, base, stride, x, y, out, true);
+    } else if parity == 0usize {
+        gradient(even, base, stride, x, y, out, false);
+    } else {
+        gradient(odd, base, stride, x, y, out, false);
     }
 }
 
@@ -306,37 +312,24 @@ fn write_slot(arr: &mut Array<f32>, slot: usize, val: f32, #[comptime] slots: us
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments, unused_assignments)]
-fn sample(
-    a: &[u16],
-    b: &[u16],
-    c: &[u16],
-    d: &[u16],
+#[allow(clippy::too_many_arguments)]
+fn sample_pair(
+    even: &[u16],
+    odd: &[u16],
     base: usize,
     width: usize,
     parity: usize,
-    frame: usize,
     x: f32,
     y: f32,
     #[comptime] packed_level0: bool,
 ) -> f32 {
-    let mut value = 0.0f32;
-    if frame == 0usize {
-        if comptime!(packed_level0) && parity == 2usize {
-            value = interp_packed_u8(a, base, width, x, y);
-        } else if parity == 0usize {
-            value = interp(a, base, width, x, y);
-        } else {
-            value = interp(b, base, width, x, y);
-        }
-    } else if comptime!(packed_level0) && parity == 2usize {
-        value = interp_packed_u8(c, base, width, x, y);
+    if comptime!(packed_level0) && parity == 2usize {
+        interp_packed_u8(even, base, width, x, y)
     } else if parity == 0usize {
-        value = interp(c, base, width, x, y);
+        interp(even, base, width, x, y)
     } else {
-        value = interp(d, base, width, x, y);
+        interp(odd, base, width, x, y)
     }
-    value
 }
 
 #[cube]
@@ -633,19 +626,9 @@ fn fused_kernel(
                         if in_bounds(x, y, PATCH_BORDER, sw, sh) {
                             let mut val_grad = Array::<f32>::new(3usize);
                             if pass == 0usize {
-                                if comptime!(packed_level0) && sp == 2usize {
-                                    gradient(prev_a, sb, sw, x, y, &mut val_grad, true);
-                                } else if sp == 0usize {
-                                    gradient(prev_a, sb, sw, x, y, &mut val_grad, false);
-                                } else {
-                                    gradient(prev_b, sb, sw, x, y, &mut val_grad, false);
-                                }
-                            } else if comptime!(packed_level0) && sp == 2usize {
-                                gradient(next_a, sb, sw, x, y, &mut val_grad, true);
-                            } else if sp == 0usize {
-                                gradient(next_a, sb, sw, x, y, &mut val_grad, false);
+                                gradient_pair(prev_a, prev_b, sb, sw, sp, x, y, &mut val_grad, packed_level0);
                             } else {
-                                gradient(next_b, sb, sw, x, y, &mut val_grad, false);
+                                gradient_pair(next_a, next_b, sb, sw, sp, x, y, &mut val_grad, packed_level0);
                             }
                             let v = val_grad[0usize];
                             let gx = val_grad[1usize];
@@ -737,19 +720,11 @@ fn fused_kernel(
                                 let x = s0 * tx + s1 * ty + s4;
                                 let y = s2 * tx + s3 * ty + s5;
                                 if in_bounds(x, y, PATCH_BORDER, dw, dh) {
-                                    let v = sample(
-                                        prev_a,
-                                        prev_b,
-                                        next_a,
-                                        next_b,
-                                        db,
-                                        dw,
-                                        dp,
-                                        1usize - pass,
-                                        x,
-                                        y,
-                                        packed_level0,
-                                    );
+                                    let v = if pass == 0usize {
+                                        sample_pair(next_a, next_b, db, dw, dp, x, y, packed_level0)
+                                    } else {
+                                        sample_pair(prev_a, prev_b, db, dw, dp, x, y, packed_level0)
+                                    };
                                     write_slot(&mut sampled, slot, v, slots);
                                     sum_t += v;
                                     pts_t += 1.0f32;
@@ -783,13 +758,7 @@ fn fused_kernel(
                         let inc1 = -reduce_16(i1_l, plane_is_16);
                         let inc2 = -reduce_16(i2_l, plane_is_16);
                         let residuals = reduce_16(ok_l, plane_is_16);
-                        let mut norm = f32::abs(inc0);
-                        if norm < f32::abs(inc1) {
-                            norm = f32::abs(inc1);
-                        }
-                        if norm < f32::abs(inc2) {
-                            norm = f32::abs(inc2);
-                        }
+                        let norm = max(f32::abs(inc0), max(f32::abs(inc1), f32::abs(inc2)));
                         alive = !(sum < f32::new(f32::EPSILON))
                             && residuals * 2.0f32 > taps as f32
                             && is_finite(inc0)
@@ -859,10 +828,6 @@ fn fused_kernel(
             io[idx + RUN_WARP + 4] = 0.0f32;
             io[idx + RUN_WARP + 5] = 0.0f32;
         }
-        let mut flag = 0.0f32;
-        if alive {
-            flag = 1.0f32;
-        }
-        io[idx + RUN_VALID] = flag;
+        io[idx + RUN_VALID] = select(alive, 1.0f32, 0.0f32);
     }
 }

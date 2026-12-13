@@ -520,46 +520,18 @@ impl<R: Runtime> GpuPyramid<R> {
                         }
                     })?;
                 }
-                if let Some(arena) = self.arena.as_ref().filter(|a| a.packed_level0) {
-                    if !geometry.odd {
-                        let bytes = self
-                            .client
-                            .read_one(arena.even.clone())
-                            .map_err(|error| read_failed("a pyramid level", &error))?;
-                        let expected: usize = arena.even_len * size_of::<u16>();
-                        if bytes.len() != expected {
-                            return Err(GpuError::ShortRead {
-                                what: "a pyramid level",
-                                actual: bytes.len(),
-                                expected,
-                            }
-                            .into());
-                        }
-                        if level == 0 {
-                            let start = self.arena_camera * geometry.width * geometry.height;
-                            let end = start + geometry.width * geometry.height;
-                            for (dst, &src) in out.as_slice_mut().iter_mut().zip(&bytes[start..end])
-                            {
-                                *dst = u16::from(src) << 8;
-                            }
-                        } else {
-                            let pixels: &[u16] = u16::from_bytes(&bytes);
-                            let level0_pixels = self.levels[0].width * self.levels[0].height;
-                            let start = arena.tail_base
-                                + self.arena_camera * arena.tail_stride
-                                + (geometry.base - level0_pixels);
-                            let end = start + geometry.width * geometry.height;
-                            out.as_slice_mut().copy_from_slice(&pixels[start..end]);
-                        }
-                        return Ok(());
-                    }
-                }
-                let (handle, length) = self.buffer_of(&geometry);
+                let packed_even = self
+                    .arena
+                    .as_ref()
+                    .filter(|a| a.packed_level0 && !geometry.odd);
+                let (handle, length) = match packed_even {
+                    Some(arena) => (&arena.even, arena.even_len),
+                    None => self.buffer_of(&geometry),
+                };
                 let bytes = self
                     .client
                     .read_one(handle.clone())
                     .map_err(|error| read_failed("a pyramid level", &error))?;
-
                 let expected: usize = length * size_of::<u16>();
                 if bytes.len() != expected {
                     return Err(GpuError::ShortRead {
@@ -569,10 +541,25 @@ impl<R: Runtime> GpuPyramid<R> {
                     }
                     .into());
                 }
-                let pixels: &[u16] = u16::from_bytes(&bytes);
-                let end = geometry.base + geometry.width * geometry.height;
-                out.as_slice_mut()
-                    .copy_from_slice(&pixels[geometry.base..end]);
+                let n = geometry.width * geometry.height;
+                if let Some(arena) = packed_even {
+                    if level == 0 {
+                        let start = self.arena_camera * n;
+                        for (dst, &src) in out.as_slice_mut().iter_mut().zip(&bytes[start..start + n]) {
+                            *dst = u16::from(src) << 8;
+                        }
+                    } else {
+                        let start = arena.tail_base
+                            + self.arena_camera * arena.tail_stride
+                            + (geometry.base - self.levels[0].width * self.levels[0].height);
+                        out.as_slice_mut()
+                            .copy_from_slice(&u16::from_bytes(&bytes)[start..start + n]);
+                    }
+                } else {
+                    let pixels: &[u16] = u16::from_bytes(&bytes);
+                    out.as_slice_mut()
+                        .copy_from_slice(&pixels[geometry.base..geometry.base + n]);
+                }
                 Ok(())
             },
         )
@@ -704,63 +691,41 @@ impl PyramidLaunch {
             );
         }
         let level0_pixels = levels[0].width * levels[0].height;
-        let even_stride = if arena.packed_level0 {
-            arena.tail_stride
-        } else {
-            strides[0]
-        };
-        for pair in levels.windows(2) {
-            let [source, target] = [pair[0], pair[1]];
-            if let (true, Ingest::Packed { unused_level0 }) = (source == levels[0], &ingest) {
-                if arena.packed_level0 {
-                    kernels::launch_ingest(
-                        client,
-                        (handle, *len),
-                        (unused_level0, 2),
-                        buffers[1],
-                        source.width,
-                        source.height,
-                        false,
-                        strides[1],
-                        cameras,
-                    );
+        let even_stride = if arena.packed_level0 { arena.tail_stride } else { strides[0] };
+        let start_pair = match &ingest {
+            Ingest::Packed { unused_level0 } => {
+                let (l0_buf, write_l0) = if arena.packed_level0 {
+                    ((unused_level0, 2), false)
                 } else {
-                    kernels::launch_ingest(
-                        client,
-                        (handle, *len),
-                        buffers[0],
-                        buffers[1],
-                        source.width,
-                        source.height,
-                        true,
-                        strides[1],
-                        cameras,
-                    );
-                }
-            } else {
-                let adj = |lvl: Level| {
-                    if arena.packed_level0 && !lvl.odd {
-                        Level {
-                            base: arena.tail_base + (lvl.base - level0_pixels),
-                            ..lvl
-                        }
-                    } else {
-                        lvl
-                    }
+                    (buffers[0], true)
                 };
-                let src_lvl = adj(source);
-                let dst_lvl = adj(target);
-                kernels::launch_subsample_batch(
-                    client,
-                    buffers[usize::from(src_lvl.odd)],
-                    buffers[usize::from(dst_lvl.odd)],
-                    src_lvl,
-                    dst_lvl,
-                    if src_lvl.odd { strides[1] } else { even_stride },
-                    if dst_lvl.odd { strides[1] } else { even_stride },
-                    cameras,
+                kernels::launch_ingest(
+                    client, (handle, *len), l0_buf, buffers[1],
+                    levels[0].width, levels[0].height, write_l0, strides[1], cameras,
                 );
+                1
             }
+            _ => 0,
+        };
+        for pair in levels[start_pair..].windows(2) {
+            let adj = |lvl: Level| {
+                if arena.packed_level0 && !lvl.odd {
+                    Level { base: arena.tail_base + (lvl.base - level0_pixels), ..lvl }
+                } else {
+                    lvl
+                }
+            };
+            let (src_lvl, dst_lvl) = (adj(pair[0]), adj(pair[1]));
+            kernels::launch_subsample_batch(
+                client,
+                buffers[usize::from(src_lvl.odd)],
+                buffers[usize::from(dst_lvl.odd)],
+                src_lvl,
+                dst_lvl,
+                if src_lvl.odd { strides[1] } else { even_stride },
+                if dst_lvl.odd { strides[1] } else { even_stride },
+                cameras,
+            );
         }
     }
 }
@@ -1071,31 +1036,17 @@ impl<R: Runtime> GpuPyramidBuilder<R> {
                 };
                 self.prepared.clear();
                 let bytes = packed.len();
-                let packed_input = if packed_level0 {
-                    // Upload gray8 frames directly into the front of `arena.even`, avoiding
-                    // both a staging buffer and the u16 level-0 widen pass. Because this writes
-                    // L0 at prepare time while L1..L3 wait in the LaunchList, any caller that
-                    // drops a prepared batch before launch must rebuild the pyramid before use.
+                let (upload_handle, lease) = if packed_level0 {
+                    // Upload gray8 directly into front of `arena.even` (skipping staging + widen).
                     let tail_bytes = ((even_len - level0_stride_u16 * cameras) * size_of::<u16>()) as u64;
                     let prefix = if tail_bytes > 0 {
                         arena.even.clone().offset_end(tail_bytes)
                     } else {
                         arena.even.clone()
                     };
-                    self.client.write(
-                        &prefix,
-                        cubecl::bytes::Bytes::from_shared(
-                            packed.clone(),
-                            cubecl::bytes::AllocationProperty::Native,
-                        ),
-                    );
-                    (prefix, bytes, Arc::new(()))
+                    (prefix, Arc::new(()))
                 } else {
-                    // CubeCL owns transport bytes; the frameset staging buffer is
-                    // reused by ingestion and also validates retained lookahead.
-                    // A pending launch retains the lease. Reuse needs sole ownership;
-                    // submitted or dropped launches release their lease without waiting.
-                    // Ordinary sequential frames reuse both the buffer and this Arc.
+                    // Reuse frameset staging buffer when no pending launch still holds the lease.
                     let (_, handle, lease) = match &mut self.packed_upload {
                         Some(existing)
                             if existing.0 == bytes && Arc::strong_count(&existing.2) == 1 =>
@@ -1104,43 +1055,38 @@ impl<R: Runtime> GpuPyramidBuilder<R> {
                         }
                         slot => slot.insert((bytes, self.client.empty(bytes), Arc::new(()))),
                     };
-                    self.client.write(
-                        handle,
-                        cubecl::bytes::Bytes::from_shared(
-                            packed.clone(),
-                            cubecl::bytes::AllocationProperty::Native,
-                        ),
-                    );
-                    (handle.clone(), bytes, lease.clone())
+                    (handle.clone(), lease.clone())
                 };
+                self.client.write(
+                    &upload_handle,
+                    cubecl::bytes::Bytes::from_shared(
+                        packed.clone(),
+                        cubecl::bytes::AllocationProperty::Native,
+                    ),
+                );
+                let packed_input = (upload_handle, bytes, lease);
                 self.level0.resize(cameras, None);
                 for (camera, pyramid) in out.iter().enumerate() {
                     let level = pyramid.levels[0];
-                    self.level0[camera] = Some(if packed_level0 {
-                        Level0 {
-                            handle: arena.even.clone(),
-                            handle_len: arena.even_len,
-                            frame_base: camera * arena.level0_stride_u16,
-                            packed_u8: true,
-                            width: level.width,
-                            height: level.height,
-                            arena: Some(arena.clone()),
-                            camera,
-                        }
+                    let (handle, handle_len, frame_base) = if packed_level0 {
+                        (arena.even.clone(), arena.even_len, camera * arena.level0_stride_u16)
                     } else {
-                        Level0 {
-                            handle: pyramid.even.clone().offset_end(
-                                ((pyramid.even_len - level.width * level.height) * size_of::<u16>())
-                                    as u64,
-                            ),
-                            handle_len: level.width * level.height,
-                            frame_base: 0,
-                            packed_u8: false,
-                            width: level.width,
-                            height: level.height,
-                            arena: Some(arena.clone()),
-                            camera,
-                        }
+                        let px = level.width * level.height;
+                        (
+                            pyramid.even.clone().offset_end(((pyramid.even_len - px) * size_of::<u16>()) as u64),
+                            px,
+                            0,
+                        )
+                    };
+                    self.level0[camera] = Some(Level0 {
+                        handle,
+                        handle_len,
+                        frame_base,
+                        packed_u8: packed_level0,
+                        width: level.width,
+                        height: level.height,
+                        arena: Some(arena.clone()),
+                        camera,
                     });
                 }
                 Ok(Some(PyramidLaunch {

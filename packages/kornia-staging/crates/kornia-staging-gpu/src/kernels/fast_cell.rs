@@ -14,6 +14,24 @@ fn tile_pixel(tile: &Shared<[u32]>, slot: usize) -> u32 {
     (tile[slot / 4usize] >> u32::cast_from(8usize * (slot % 4usize))) & 255u32
 }
 
+#[cube]
+fn arc_max(diff: &Array<i32>, #[comptime] sign: i32) -> i32 {
+    let mut m4 = Array::<i32>::new(16usize);
+    #[unroll]
+    for k in 0..16usize {
+        m4[k] = min(
+            min(sign * diff[k], sign * diff[(k + 1usize) % 16usize]),
+            min(sign * diff[(k + 2usize) % 16usize], sign * diff[(k + 3usize) % 16usize]),
+        );
+    }
+    let mut best = 0i32;
+    #[unroll]
+    for k in 0..16usize {
+        best = max(best, min(min(m4[k], m4[(k + 4usize) % 16usize]), sign * diff[(k + 8usize) % 16usize]));
+    }
+    best
+}
+
 /// Scores below the final threshold cannot suppress an admitted corner. Every
 /// nine-point arc contains a point from each antipodal cardinal pair, so the
 /// four-point test rejects only pixels whose score cannot clear the threshold.
@@ -57,43 +75,12 @@ fn score_tile(
                         - center;
             }
         }
-        // Share one 16-entry scratch array across the bright and dark branches so fast_cell
-        // drops 16 live i32 registers on Mali-G610 Valhall and skips the inactive polarity.
-        let mut m4 = Array::<i32>::new(16usize);
         let mut best = 0i32;
         if bright {
-            #[unroll]
-            for k in 0..16usize {
-                m4[k] = min(
-                    min(diff[k], diff[(k + 1usize) % 16usize]),
-                    min(diff[(k + 2usize) % 16usize], diff[(k + 3usize) % 16usize]),
-                );
-            }
-            #[unroll]
-            for k in 0..16usize {
-                let low9 = min(
-                    min(m4[k], m4[(k + 4usize) % 16usize]),
-                    diff[(k + 8usize) % 16usize],
-                );
-                best = max(best, low9);
-            }
+            best = max(best, arc_max(&diff, 1));
         }
         if dark {
-            #[unroll]
-            for k in 0..16usize {
-                m4[k] = max(
-                    max(diff[k], diff[(k + 1usize) % 16usize]),
-                    max(diff[(k + 2usize) % 16usize], diff[(k + 3usize) % 16usize]),
-                );
-            }
-            #[unroll]
-            for k in 0..16usize {
-                let high9 = max(
-                    max(m4[k], m4[(k + 4usize) % 16usize]),
-                    diff[(k + 8usize) % 16usize],
-                );
-                best = max(best, -high9);
-            }
+            best = max(best, arc_max(&diff, -1));
         }
         if best > t {
             score = u32::cast_from(best);
@@ -135,69 +122,45 @@ fn fast_cell_kernel(
     let origin_x = x_start + column * cell;
     let origin_y = y_start + row * cell;
     let side = cell - 2usize * BORDER;
-    // Pack four gray8 pixels and four 8-bit FAST scores per word; for cell > 48 split the score
-    // tile into two overlapping strips so total workgroup memory stays <= 4 KiB on Mali-G610
-    // (3.43 KiB vs 4.33 KiB for cell=50 -> fits the 4 KiB Valhall allocation bucket).
+    // Split score tile into two strips for cell > 48 to stay <= 4 KiB on Mali-G610.
     let side_ct = comptime!(cell - 2 * BORDER);
-    let strip_rows = comptime!(if cell <= 48 {
-        side_ct
-    } else {
-        side_ct.div_ceil(2)
-    });
+    let strip_rows = comptime!(if cell <= 48 { side_ct } else { side_ct.div_ceil(2) });
     let num_strips = comptime!(side_ct.div_ceil(strip_rows));
-    let score_buf_rows = comptime!(if num_strips == 1 {
-        side_ct
-    } else if num_strips == 2 {
-        strip_rows + 1
-    } else {
-        strip_rows + 2
-    });
+    let score_buf_rows = comptime!(if num_strips == 1 { side_ct } else { strip_rows + 1 });
     let mut tile = Shared::<[u32]>::new_slice((cell * cell).div_ceil(4).max(UNITS));
     let mut scores = Shared::<[u32]>::new_slice((score_buf_rows * side_ct).div_ceil(4).max(UNITS));
     for word in range_stepped(unit, (cell * cell).div_ceil(4), UNITS) {
+        let i0 = word * 4usize;
+        let col0 = i0 % cell;
+        let x0 = origin_x + col0;
+        let y0 = origin_y + i0 / cell;
         let mut packed = 0u32;
-        if comptime!(packed_u8) {
-            let i0 = word * 4usize;
-            let col0 = i0 % cell;
-            let row0 = i0 / cell;
-            let x0 = origin_x + col0;
-            let y0 = origin_y + row0;
-            // Fast path: 4 horizontal in-bounds pixels load 2 (even) or 3 (odd) u16 pairs instead of 4.
-            if col0 + 3usize < cell && x0 + 3usize < width && y0 < height {
-                let idx = y0 * width + x0;
-                let base_w = frame_base + idx / 2usize;
-                if (idx & 1usize) == 0usize {
-                    let w0 = u32::cast_from(frame[base_w]);
-                    let w1 = u32::cast_from(frame[base_w + 1usize]);
-                    packed = w0 | (w1 << 16u32);
-                } else {
-                    let w0 = u32::cast_from(frame[base_w]);
-                    let w1 = u32::cast_from(frame[base_w + 1usize]);
-                    let w2 = u32::cast_from(frame[base_w + 2usize]);
-                    packed = (w0 >> 8u32) | (w1 << 8u32) | ((w2 & 255u32) << 24u32);
-                }
+        // Fast path: 4 horizontal in-bounds gray8 pixels load 2 (even) or 3 (odd) u16 pairs.
+        if comptime!(packed_u8) && col0 + 3usize < cell && x0 + 3usize < width && y0 < height {
+            let idx = y0 * width + x0;
+            let base_w = frame_base + idx / 2usize;
+            let w0 = u32::cast_from(frame[base_w]);
+            let w1 = u32::cast_from(frame[base_w + 1usize]);
+            packed = if (idx & 1usize) == 0usize {
+                w0 | (w1 << 16u32)
             } else {
-                #[unroll]
-                for byte in 0..4usize {
-                    let i = i0 + byte;
-                    let x = origin_x + i % cell;
-                    let y = origin_y + i / cell;
-                    if i < cell * cell && x < width && y < height {
-                        let idx = y * width + x;
-                        let pair = u32::cast_from(frame[frame_base + idx / 2usize]);
-                        let value = (pair >> u32::cast_from(8usize * (idx & 1usize))) & 255u32;
-                        packed |= value << u32::cast_from(8usize * byte);
-                    }
-                }
-            }
+                let w2 = u32::cast_from(frame[base_w + 2usize]);
+                (w0 >> 8u32) | (w1 << 8u32) | ((w2 & 255u32) << 24u32)
+            };
         } else {
             #[unroll]
             for byte in 0..4usize {
-                let i = word * 4usize + byte;
+                let i = i0 + byte;
                 let x = origin_x + i % cell;
                 let y = origin_y + i / cell;
                 if i < cell * cell && x < width && y < height {
-                    let value = u32::cast_from(frame[frame_base + y * width + x]) >> 8u32;
+                    let value = if comptime!(packed_u8) {
+                        let idx = y * width + x;
+                        let pair = u32::cast_from(frame[frame_base + idx / 2usize]);
+                        (pair >> u32::cast_from(8usize * (idx & 1usize))) & 255u32
+                    } else {
+                        u32::cast_from(frame[frame_base + y * width + x]) >> 8u32
+                    };
                     packed |= value << u32::cast_from(8usize * byte);
                 }
             }

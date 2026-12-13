@@ -152,8 +152,9 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
                 )?)
             }
         };
-        state.params_buf.clear();
-        state.params_buf.extend([
+        let params = &mut state.params_buf;
+        params.clear();
+        params.extend([
             depth,
             config.port_redetect_survivor_ratio,
             last_detect_count as f32,
@@ -164,20 +165,14 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
                 0.0
             },
         ]);
-        state
-            .params_buf
-            .extend(state.device_cameras[0].device_parameters());
+        params.extend(state.device_cameras[0].device_parameters());
         let mut pairs = Vec::with_capacity(lanes);
         for camera in 1..cameras.len() {
             // Match the host's two inversions and quaternion action exactly.
             let transform = (calib.t_i_c[0].inverse() * calib.t_i_c[camera]).inverse();
-            state
-                .params_buf
-                .extend(transform.rotation.quaternion_xyzw());
-            state.params_buf.extend(transform.translation.iter());
-            state
-                .params_buf
-                .extend(state.device_cameras[camera].device_parameters());
+            params.extend(transform.rotation.quaternion_xyzw());
+            params.extend(transform.translation.iter());
+            params.extend(state.device_cameras[camera].device_parameters());
             pairs.push((&pyramids[0], &pyramids[camera]));
         }
 
@@ -349,6 +344,8 @@ impl StereoLaunch {
         } = self;
         let (columns, rows) = grid.dimensions();
 
+        let keys_len = keys.size_in_used() as usize / size_of::<u32>();
+        let params_len = camera_params_start(model) + per_camera_params(model) * (cameras - 1);
         if cells <= kernels::onewait::FUSED_SELECT_MAX_CELLS {
             // SAFETY: Packed temporal storage has FUSED_RUNS coefficients per point, keys holds
             // one word per cell, and params/selected are sized for this grid and camera count.
@@ -358,14 +355,8 @@ impl StereoLaunch {
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(64),
                     BufferArg::from_raw_parts(temporal_io, temporal_len),
-                    BufferArg::from_raw_parts(
-                        keys.clone(),
-                        keys.size_in_used() as usize / size_of::<u32>(),
-                    ),
-                    BufferArg::from_raw_parts(
-                        stereo_params.clone(),
-                        camera_params_start(model) + per_camera_params(model) * (cameras - 1),
-                    ),
+                    BufferArg::from_raw_parts(keys.clone(), keys_len),
+                    BufferArg::from_raw_parts(stereo_params.clone(), params_len),
                     BufferArg::from_raw_parts(selected.clone(), 1 + cells * 2),
                     temporal_count,
                     columns,
@@ -404,14 +395,8 @@ impl StereoLaunch {
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(1),
                     BufferArg::from_raw_parts(occupied.clone(), 1 + cells),
-                    BufferArg::from_raw_parts(
-                        keys.clone(),
-                        keys.size_in_used() as usize / size_of::<u32>(),
-                    ),
-                    BufferArg::from_raw_parts(
-                        stereo_params.clone(),
-                        camera_params_start(model) + per_camera_params(model) * (cameras - 1),
-                    ),
+                    BufferArg::from_raw_parts(keys.clone(), keys_len),
+                    BufferArg::from_raw_parts(stereo_params.clone(), params_len),
                     BufferArg::from_raw_parts(selected.clone(), 1 + cells * 2),
                     columns,
                     rows,
@@ -429,10 +414,7 @@ impl StereoLaunch {
                 CubeCount::Static(count.div_ceil(64) as u32, 1, 1),
                 CubeDim::new_1d(64),
                 BufferArg::from_raw_parts(selected.clone(), 1 + cells * 2),
-                BufferArg::from_raw_parts(
-                    stereo_params.clone(),
-                    camera_params_start(model) + per_camera_params(model) * (cameras - 1),
-                ),
+                BufferArg::from_raw_parts(stereo_params.clone(), params_len),
                 BufferArg::from_raw_parts(io.clone(), FUSED_RUNS * count),
                 cells,
                 count,
