@@ -446,23 +446,21 @@ impl<S: Scalar> LandmarkBlock<S> {
         )
     }
 
-    /// The window checks the shared pose increment once for all its blocks.
-    pub(super) fn back_substitute_with_finite_pose(
-        &mut self,
-        lm: &mut Landmark<S>,
+    /// Pure read-only landmark back-substitution for parallel execution; caller folds `cost_term`
+    /// and applies `inc` to `lm` in deterministic landmark order.
+    pub(super) fn compute_back_substitute(
+        &self,
         pose_inc: &DVector<S>,
         pose_inc_is_finite: bool,
-        l_diff: &mut S,
-    ) -> Result<(), LinearizeError> {
+    ) -> Result<Option<([S; 3], S)>, LinearizeError> {
         if self.state != LandmarkBlockState::Marginalized {
             return Err(LinearizeError::WrongState {
                 expected: LandmarkBlockState::Marginalized,
                 found: self.state,
             });
         }
-        // `if (is_fixed_) return`.
         if self.is_fixed {
-            return Ok(());
+            return Ok(None);
         }
         if pose_inc.nrows() != self.qr.pose_columns() {
             return Err(LinearizeError::PoseIncrementSize {
@@ -490,7 +488,7 @@ impl<S: Scalar> LandmarkBlock<S> {
                     self.lm_id,
                     self.host_kf_id
                 );
-                return Ok(());
+                return Ok(None);
             }
             BackSubstitution::NonFinite => {
                 return Err(LinearizeError::NonFiniteLandmarkStep { lm_id: self.lm_id });
@@ -509,6 +507,22 @@ impl<S: Scalar> LandmarkBlock<S> {
                 self.host_kf_id
             );
         }
+        Ok(Some((inc, cost_term)))
+    }
+
+    /// The window checks the shared pose increment once for all its blocks.
+    pub(super) fn back_substitute_with_finite_pose(
+        &mut self,
+        lm: &mut Landmark<S>,
+        pose_inc: &DVector<S>,
+        pose_inc_is_finite: bool,
+        l_diff: &mut S,
+    ) -> Result<(), LinearizeError> {
+        let Some((inc, cost_term)) =
+            self.compute_back_substitute(pose_inc, pose_inc_is_finite)?
+        else {
+            return Ok(());
+        };
         *l_diff -= cost_term;
 
         // No column-scale multiplication is needed because Jacobian scaling is absent (D68).

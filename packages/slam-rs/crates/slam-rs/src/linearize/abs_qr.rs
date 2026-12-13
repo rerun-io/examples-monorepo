@@ -630,6 +630,18 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         inputs: &LinearizationInputs<'_, S>,
         pose_inc: &DVector<S>,
     ) -> Result<S, LinearizeError> {
+        self.back_substitute_with_pool(estimator, inputs, pose_inc, None)
+    }
+
+    /// Parallel variant of [`Self::back_substitute`]: computes per-block landmark steps in
+    /// parallel and folds `l_diff` + landmark updates in deterministic landmark order (D31).
+    pub fn back_substitute_with_pool(
+        &mut self,
+        estimator: &mut BundleAdjustmentBase<S>,
+        inputs: &LinearizationInputs<'_, S>,
+        pose_inc: &DVector<S>,
+        pool: Option<&WorkPool>,
+    ) -> Result<S, LinearizeError> {
         if pose_inc.nrows() != self.aom.total_size() {
             return Err(LinearizeError::PoseIncrementSize {
                 expected: self.aom.total_size(),
@@ -637,28 +649,59 @@ impl<S: Scalar> LinearizationAbsQR<S> {
             });
         }
 
-        // This small phase is faster serially on the RK3588: worker handoff and
-        // an ordered update pass cost more than these short block solves save.
         let blocks: &mut [LandmarkBlock<S>] = &mut self.landmark_blocks;
         let ids: &[LandmarkId] = &self.landmark_ids;
         let slots: &[usize] = &self.landmark_slots;
         let lmdb: &mut crate::landmark::LandmarkDatabase<S> = &mut estimator.lmdb;
         let mut l_diff = S::zero();
         let pose_inc_is_finite = pose_inc.iter().all(|value| value.is_finite());
-        for ((block, &lm_id), &slot) in blocks.iter_mut().zip(ids).zip(slots) {
-            let landmarks_mut = lmdb.landmarks_mut();
-            let lm = if landmarks_mut.get(slot).is_some_and(|lm| lm.id == lm_id) {
-                &mut landmarks_mut[slot]
-            } else {
-                lmdb.get_landmark_mut(lm_id)
-                    .ok_or(LinearizeError::UnknownLandmark(lm_id))?
-            };
-            block.back_substitute_with_finite_pose(
-                lm,
-                pose_inc,
-                pose_inc_is_finite,
-                &mut l_diff,
-            )?;
+        if let Some(tp) = pool
+            .and_then(WorkPool::thread_pool)
+            .filter(|tp| tp.current_num_threads() > 1 && blocks.len() >= 64)
+        {
+            let results: Vec<Result<Option<([S; 3], S)>, LinearizeError>> = tp.install(|| {
+                blocks
+                    .par_iter()
+                    .map(|block| block.compute_back_substitute(pose_inc, pose_inc_is_finite))
+                    .collect()
+            });
+            for ((res, &lm_id), &slot) in results.into_iter().zip(ids).zip(slots) {
+                let Some((inc, cost_term)) = res? else {
+                    continue;
+                };
+                l_diff -= cost_term;
+                let landmarks_mut = lmdb.landmarks_mut();
+                let lm = if landmarks_mut.get(slot).is_some_and(|lm| lm.id == lm_id) {
+                    &mut landmarks_mut[slot]
+                } else {
+                    lmdb.get_landmark_mut(lm_id)
+                        .ok_or(LinearizeError::UnknownLandmark(lm_id))?
+                };
+                lm.direction[0] += inc[0];
+                lm.direction[1] += inc[1];
+                let updated: S = lm.inv_dist + inc[2];
+                lm.inv_dist = if updated > S::zero() {
+                    updated
+                } else {
+                    S::zero()
+                };
+            }
+        } else {
+            for ((block, &lm_id), &slot) in blocks.iter_mut().zip(ids).zip(slots) {
+                let landmarks_mut = lmdb.landmarks_mut();
+                let lm = if landmarks_mut.get(slot).is_some_and(|lm| lm.id == lm_id) {
+                    &mut landmarks_mut[slot]
+                } else {
+                    lmdb.get_landmark_mut(lm_id)
+                        .ok_or(LinearizeError::UnknownLandmark(lm_id))?
+                };
+                block.back_substitute_with_finite_pose(
+                    lm,
+                    pose_inc,
+                    pose_inc_is_finite,
+                    &mut l_diff,
+                )?;
+            }
         }
 
         for (block, meta) in self.imu_blocks.iter().zip(self.imu_meta.iter()) {

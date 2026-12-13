@@ -310,7 +310,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 let mark: std::time::Instant = std::time::Instant::now();
                 increment.neg_mut();
                 let inc: &DVector<S> = increment;
-                let l_diff: S = lqr.back_substitute(ba, &inputs, inc)?;
+                let l_diff: S = lqr.back_substitute_with_pool(ba, &inputs, inc, pool)?;
                 timings.back_substitution_ns += duration_ns(mark);
 
                 for (frame_id, state) in &mut ba.frame_poses {

@@ -266,13 +266,26 @@ impl<S: Scalar> LandmarkQr<S> {
         if !pose_inc_is_finite {
             return BackSubstitution::NonFinite;
         }
+        let q2_rows: usize = self.num_rows - 3;
+        let active_rows: usize = q2_rows.max(3);
+        let mut qj_stack = [S::zero(); 64];
+        let mut qj_heap: Vec<S> = Vec::new();
+        let qj_buf: &mut [S] = if active_rows <= qj_stack.len() {
+            &mut qj_stack[..active_rows]
+        } else {
+            qj_heap.resize(active_rows, S::zero());
+            &mut qj_heap
+        };
+        accumulate_compact_qj(
+            compact,
+            self.num_rows,
+            &self.active_cols,
+            pose_inc,
+            qj_buf,
+        );
         let mut rhs: Vector3<S> = Vector3::zeros();
         for r in 0..3 {
-            let mut acc: S = S::zero();
-            for (slot, &col) in self.active_cols.iter().enumerate() {
-                acc += storage[(r, slot)] * pose_inc[col];
-            }
-            rhs[r] = storage[(r, res_col)] + acc;
+            rhs[r] = compact[res_col * self.num_rows + r] + qj_buf[r];
         }
         let mut inc: Vector3<S> = Vector3::zeros();
         for r in (0..3usize).rev() {
@@ -283,22 +296,19 @@ impl<S: Scalar> LandmarkQr<S> {
             inc[r] = (rhs[r] - acc) / q1jl[(r, r)];
         }
         inc = -inc;
-        let q2_rows: usize = self.num_rows - 3;
         let half = S::from_literal(0.5);
+        let res_slice = &compact[res_col * self.num_rows..res_col * self.num_rows + q2_rows];
         let mut diff: S = S::zero();
         for r in 0..q2_rows {
-            let mut qj: S = S::zero();
-            for (slot, &col) in self.active_cols.iter().enumerate() {
-                qj += storage[(r, slot)] * pose_inc[col];
-            }
+            let mut qj: S = qj_buf[r];
             if r < 3 {
                 let mut lm = S::zero();
                 for k in r..3 {
-                    lm += storage[(r, lm_col + k)] * inc[k];
+                    lm += compact[(lm_col + k) * self.num_rows + r] * inc[k];
                 }
                 qj += lm;
             }
-            diff += qj * (half * qj + storage[(r, res_col)]);
+            diff += qj * (half * qj + res_slice[r]);
         }
         if !inc.iter().all(|v| v.is_finite()) || !diff.is_finite() {
             return BackSubstitution::NonFinite;
@@ -422,6 +432,164 @@ impl<S: Scalar> LandmarkQr<S> {
             (&[][..], 0..self.padding_idx)
         };
         active.iter().copied().chain(full)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+unsafe fn accumulate_compact_qj_neon_f32(
+    compact: *const f32,
+    num_rows: usize,
+    xs: &[f32],
+    qj: &mut [f32],
+) {
+    use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+    let m = qj.len();
+    let qp = qj.as_mut_ptr();
+    let ncols = xs.len();
+    let mut r = 0usize;
+    while r + 8 <= m {
+        let mut a0 = vdupq_n_f32(0.0);
+        let mut a1 = vdupq_n_f32(0.0);
+        let mut col_ptr = compact.add(r);
+        for &x in xs {
+            let vx = vdupq_n_f32(x);
+            a0 = vaddq_f32(a0, vmulq_f32(vld1q_f32(col_ptr), vx));
+            a1 = vaddq_f32(a1, vmulq_f32(vld1q_f32(col_ptr.add(4)), vx));
+            col_ptr = col_ptr.add(num_rows);
+        }
+        vst1q_f32(qp.add(r), a0);
+        vst1q_f32(qp.add(r + 4), a1);
+        r += 8;
+    }
+    if r + 4 <= m {
+        let mut a0 = vdupq_n_f32(0.0);
+        let mut col_ptr = compact.add(r);
+        for &x in xs {
+            let vx = vdupq_n_f32(x);
+            a0 = vaddq_f32(a0, vmulq_f32(vld1q_f32(col_ptr), vx));
+            col_ptr = col_ptr.add(num_rows);
+        }
+        vst1q_f32(qp.add(r), a0);
+        r += 4;
+    }
+    while r < m {
+        let mut acc = 0.0f32;
+        let mut col_ptr = compact.add(r);
+        for &x in xs.iter().take(ncols) {
+            acc += *col_ptr * x;
+            col_ptr = col_ptr.add(num_rows);
+        }
+        *qp.add(r) = acc;
+        r += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn accumulate_compact_qj_avx2_f32(
+    compact: *const f32,
+    num_rows: usize,
+    xs: &[f32],
+    qj: &mut [f32],
+) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps,
+        _mm256_storeu_ps, _mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_setzero_ps,
+        _mm_storeu_ps,
+    };
+    let m = qj.len();
+    let qp = qj.as_mut_ptr();
+    let mut r = 0usize;
+    while r + 8 <= m {
+        let mut a0 = _mm256_setzero_ps();
+        let mut col_ptr = compact.add(r);
+        for &x in xs {
+            let vx = _mm256_set1_ps(x);
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_loadu_ps(col_ptr), vx));
+            col_ptr = col_ptr.add(num_rows);
+        }
+        _mm256_storeu_ps(qp.add(r), a0);
+        r += 8;
+    }
+    if r + 4 <= m {
+        let mut a0 = _mm_setzero_ps();
+        let mut col_ptr = compact.add(r);
+        for &x in xs {
+            let vx = _mm_set1_ps(x);
+            a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(col_ptr), vx));
+            col_ptr = col_ptr.add(num_rows);
+        }
+        _mm_storeu_ps(qp.add(r), a0);
+        r += 4;
+    }
+    while r < m {
+        let mut acc = 0.0f32;
+        let mut col_ptr = compact.add(r);
+        for &x in xs {
+            acc += *col_ptr * x;
+            col_ptr = col_ptr.add(num_rows);
+        }
+        *qp.add(r) = acc;
+        r += 1;
+    }
+}
+
+/// Column-major non-FMA `qj[0..m] = compact[0..m, 0..active_cols.len()] * pose_inc[active_cols]`,
+/// bit-exact with left-to-right per-row dot products.
+#[inline]
+fn accumulate_compact_qj<S: Scalar>(
+    compact: &[S],
+    num_rows: usize,
+    active_cols: &[usize],
+    pose_inc: &[S],
+    qj: &mut [S],
+) {
+    let m = qj.len();
+    let ncols = active_cols.len();
+    debug_assert!(m <= num_rows);
+    debug_assert!(ncols * num_rows <= compact.len());
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[allow(unsafe_code)]
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
+        let mut xs_stack = [0.0f32; 128];
+        let mut xs_heap: Vec<f32> = Vec::new();
+        let xs: &mut [f32] = if ncols <= xs_stack.len() {
+            &mut xs_stack[..ncols]
+        } else {
+            xs_heap.resize(ncols, 0.0);
+            &mut xs_heap
+        };
+        // SAFETY: TypeId guarantees S == f32.
+        let pose_f32: &[f32] =
+            unsafe { std::slice::from_raw_parts(pose_inc.as_ptr().cast::<f32>(), pose_inc.len()) };
+        for (dst, &col) in xs.iter_mut().zip(active_cols) {
+            *dst = pose_f32[col];
+        }
+        let compact_ptr = compact.as_ptr().cast::<f32>();
+        let qj_f32: &mut [f32] =
+            unsafe { std::slice::from_raw_parts_mut(qj.as_mut_ptr().cast::<f32>(), m) };
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            accumulate_compact_qj_neon_f32(compact_ptr, num_rows, xs, qj_f32);
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            unsafe {
+                accumulate_compact_qj_avx2_f32(compact_ptr, num_rows, xs, qj_f32);
+            }
+            return;
+        }
+    }
+    qj.fill(S::zero());
+    for (slot, &col) in active_cols.iter().enumerate() {
+        let x = pose_inc[col];
+        let col_slice = &compact[slot * num_rows..slot * num_rows + m];
+        for (acc, &v) in qj.iter_mut().zip(col_slice) {
+            *acc += v * x;
+        }
     }
 }
 

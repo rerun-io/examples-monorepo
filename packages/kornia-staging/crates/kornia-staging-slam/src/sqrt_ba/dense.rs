@@ -595,8 +595,9 @@ unsafe fn accumulate_pose6_neon_f32(
     b: &mut [f32],
 ) {
     use std::arch::aarch64::{
-        vadd_f32, vaddq_f32, vdup_n_f32, vdupq_n_f32, vfma_f32, vfma_lane_f32, vfma_laneq_f32,
-        vfmaq_lane_f32, vfmaq_laneq_f32, vfmaq_n_f32, vld1_f32, vld1q_f32, vst1_f32, vst1q_f32,
+        vadd_f32, vaddq_f32, vcombine_f32, vdup_n_f32, vdupq_n_f32, vfma_f32, vfmaq_f32,
+        vfmaq_lane_f32, vfmaq_laneq_f32, vfmaq_n_f32, vget_high_f32, vget_low_f32, vld1_f32,
+        vld1q_f32, vst1_f32, vst1q_f32, vzip1q_f32, vzip2q_f32,
     };
     let live = columns.len();
     let num_poses = live / 6;
@@ -606,14 +607,16 @@ unsafe fn accumulate_pose6_neon_f32(
         let base_i = *columns.get_unchecked(pi * 6);
         let off_i = pi * 6;
         // Accumulate b[base_i..base_i+6] and diagonal 6x6 tile (pj == pi) in one pass.
+        // Pack the 6x2 tail into 3x 128-bit vectors (`[r0_4, r0_5, r1_4, r1_5]`, ...) to halve tail FMAs.
         let mut b4 = vdupq_n_f32(0.0);
         let mut b2 = vdup_n_f32(0.0);
         let mut d4 = [vdupq_n_f32(0.0); 4];
-        let mut d2 = [vdup_n_f32(0.0); 6];
+        let mut d2 = [vdupq_n_f32(0.0); 3];
         for row in rows.chunks_exact(stride) {
             let rp = row.as_ptr();
             let vi0 = vld1q_f32(rp.add(off_i));
             let vi1 = vld1_f32(rp.add(off_i + 4));
+            let vi1_q = vcombine_f32(vi1, vi1);
             let rv = *rp.add(live);
             b4 = vfmaq_n_f32(b4, vi0, rv);
             b2 = vfma_f32(b2, vi1, vdup_n_f32(rv));
@@ -621,12 +624,9 @@ unsafe fn accumulate_pose6_neon_f32(
             d4[1] = vfmaq_laneq_f32(d4[1], vi0, vi0, 1);
             d4[2] = vfmaq_laneq_f32(d4[2], vi0, vi0, 2);
             d4[3] = vfmaq_laneq_f32(d4[3], vi0, vi0, 3);
-            d2[0] = vfma_laneq_f32(d2[0], vi1, vi0, 0);
-            d2[1] = vfma_laneq_f32(d2[1], vi1, vi0, 1);
-            d2[2] = vfma_laneq_f32(d2[2], vi1, vi0, 2);
-            d2[3] = vfma_laneq_f32(d2[3], vi1, vi0, 3);
-            d2[4] = vfma_lane_f32(d2[4], vi1, vi1, 0);
-            d2[5] = vfma_lane_f32(d2[5], vi1, vi1, 1);
+            d2[0] = vfmaq_f32(d2[0], vi1_q, vzip1q_f32(vi0, vi0));
+            d2[1] = vfmaq_f32(d2[1], vi1_q, vzip2q_f32(vi0, vi0));
+            d2[2] = vfmaq_f32(d2[2], vi1_q, vzip1q_f32(vi1_q, vi1_q));
         }
         vst1q_f32(b_ptr.add(base_i), vaddq_f32(vld1q_f32(b_ptr.add(base_i)), b4));
         vst1_f32(
@@ -636,17 +636,25 @@ unsafe fn accumulate_pose6_neon_f32(
         // Diagonal tile writeback (only lower triangle col <= row: l >= k).
         let mut tmp4 = [0.0f32; 4];
         let mut tmp2 = [0.0f32; 2];
+        let d2_rows = [
+            vget_low_f32(d2[0]),
+            vget_high_f32(d2[0]),
+            vget_low_f32(d2[1]),
+            vget_high_f32(d2[1]),
+            vget_low_f32(d2[2]),
+            vget_high_f32(d2[2]),
+        ];
         for k in 0..4 {
             vst1q_f32(tmp4.as_mut_ptr(), d4[k]);
             let hp = h_ptr.add((base_i + k) * n + base_i);
             for l in k..4 {
                 *hp.add(l) += tmp4[l];
             }
-            vst1_f32(hp.add(4), vadd_f32(vld1_f32(hp.add(4)), d2[k]));
+            vst1_f32(hp.add(4), vadd_f32(vld1_f32(hp.add(4)), d2_rows[k]));
         }
         let hp4 = h_ptr.add((base_i + 4) * n + base_i + 4);
-        vst1_f32(hp4, vadd_f32(vld1_f32(hp4), d2[4]));
-        vst1_f32(tmp2.as_mut_ptr(), d2[5]);
+        vst1_f32(hp4, vadd_f32(vld1_f32(hp4), d2_rows[4]));
+        vst1_f32(tmp2.as_mut_ptr(), d2_rows[5]);
         *h_ptr.add((base_i + 5) * n + base_i + 5) += tmp2[1];
 
         // Off-diagonal 6x6 tiles: all 36 entries lie strictly in the lower triangle (base_i < base_j).
@@ -654,30 +662,37 @@ unsafe fn accumulate_pose6_neon_f32(
             let base_j = *columns.get_unchecked(pj * 6);
             let off_j = pj * 6;
             let mut a4 = [vdupq_n_f32(0.0); 6];
-            let mut a2 = [vdup_n_f32(0.0); 6];
+            let mut a2 = [vdupq_n_f32(0.0); 3];
             for row in rows.chunks_exact(stride) {
                 let rp = row.as_ptr();
                 let vi0 = vld1q_f32(rp.add(off_i));
                 let vi1 = vld1_f32(rp.add(off_i + 4));
+                let vi1_q = vcombine_f32(vi1, vi1);
                 let vj0 = vld1q_f32(rp.add(off_j));
                 let vj1 = vld1_f32(rp.add(off_j + 4));
+                let vj1_q = vcombine_f32(vj1, vj1);
                 a4[0] = vfmaq_laneq_f32(a4[0], vj0, vi0, 0);
-                a2[0] = vfma_laneq_f32(a2[0], vj1, vi0, 0);
                 a4[1] = vfmaq_laneq_f32(a4[1], vj0, vi0, 1);
-                a2[1] = vfma_laneq_f32(a2[1], vj1, vi0, 1);
                 a4[2] = vfmaq_laneq_f32(a4[2], vj0, vi0, 2);
-                a2[2] = vfma_laneq_f32(a2[2], vj1, vi0, 2);
                 a4[3] = vfmaq_laneq_f32(a4[3], vj0, vi0, 3);
-                a2[3] = vfma_laneq_f32(a2[3], vj1, vi0, 3);
                 a4[4] = vfmaq_lane_f32(a4[4], vj0, vi1, 0);
-                a2[4] = vfma_lane_f32(a2[4], vj1, vi1, 0);
                 a4[5] = vfmaq_lane_f32(a4[5], vj0, vi1, 1);
-                a2[5] = vfma_lane_f32(a2[5], vj1, vi1, 1);
+                a2[0] = vfmaq_f32(a2[0], vj1_q, vzip1q_f32(vi0, vi0));
+                a2[1] = vfmaq_f32(a2[1], vj1_q, vzip2q_f32(vi0, vi0));
+                a2[2] = vfmaq_f32(a2[2], vj1_q, vzip1q_f32(vi1_q, vi1_q));
             }
+            let a2_rows = [
+                vget_low_f32(a2[0]),
+                vget_high_f32(a2[0]),
+                vget_low_f32(a2[1]),
+                vget_high_f32(a2[1]),
+                vget_low_f32(a2[2]),
+                vget_high_f32(a2[2]),
+            ];
             for k in 0..6 {
                 let hp = h_ptr.add((base_i + k) * n + base_j);
                 vst1q_f32(hp, vaddq_f32(vld1q_f32(hp), a4[k]));
-                vst1_f32(hp.add(4), vadd_f32(vld1_f32(hp.add(4)), a2[k]));
+                vst1_f32(hp.add(4), vadd_f32(vld1_f32(hp.add(4)), a2_rows[k]));
             }
         }
     }
@@ -986,24 +1001,53 @@ impl<S: Scalar> DenseHbWorkspace<S> {
         }
         let h_slice = h.as_mut_slice();
         let b_slice = b.as_mut_slice();
-        for col in 0..n {
-            let base = col * n;
-            let dst = &mut h_slice[base + col..base + n];
-            dst.copy_from_slice(&active_chunks[0].h[base + col..base + n]);
+        if actual_chunks == 4 {
+            // Single-pass 4-chunk merge keeps exact left-to-right summation order while cutting
+            // destination write traffic 4x.
+            let (h0, h1, h2, h3) = (
+                &active_chunks[0].h,
+                &active_chunks[1].h,
+                &active_chunks[2].h,
+                &active_chunks[3].h,
+            );
+            for col in 0..n {
+                let lo = col * n + col;
+                let hi = col * n + n;
+                let dst = &mut h_slice[lo..hi];
+                let (s0, s1, s2, s3) = (&h0[lo..hi], &h1[lo..hi], &h2[lo..hi], &h3[lo..hi]);
+                for i in 0..dst.len() {
+                    dst[i] = ((s0[i] + s1[i]) + s2[i]) + s3[i];
+                }
+            }
+            let (b0, b1, b2, b3) = (
+                &active_chunks[0].b,
+                &active_chunks[1].b,
+                &active_chunks[2].b,
+                &active_chunks[3].b,
+            );
+            for i in 0..n {
+                b_slice[i] = ((b0[i] + b1[i]) + b2[i]) + b3[i];
+            }
+        } else {
+            for col in 0..n {
+                let base = col * n;
+                let dst = &mut h_slice[base + col..base + n];
+                dst.copy_from_slice(&active_chunks[0].h[base + col..base + n]);
+                for chunk in &active_chunks[1..] {
+                    let src = &chunk.h[base + col..base + n];
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        *d += s;
+                    }
+                }
+            }
+            b_slice.copy_from_slice(&active_chunks[0].b);
             for chunk in &active_chunks[1..] {
-                let src = &chunk.h[base + col..base + n];
-                for (d, &s) in dst.iter_mut().zip(src) {
+                for (d, &s) in b_slice.iter_mut().zip(&chunk.b) {
                     *d += s;
                 }
             }
         }
         mirror_lower_to_upper(h_slice, n);
-        b_slice.copy_from_slice(&active_chunks[0].b);
-        for chunk in &active_chunks[1..] {
-            for (d, &s) in b_slice.iter_mut().zip(&chunk.b) {
-                *d += s;
-            }
-        }
         Ok(())
     }
 
