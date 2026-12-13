@@ -1,0 +1,1671 @@
+diff --git a/crates/utils/re_video/Cargo.toml b/crates/utils/re_video/Cargo.toml
+index 013e58157d..1094d31be4 100644
+--- a/crates/utils/re_video/Cargo.toml
++++ b/crates/utils/re_video/Cargo.toml
+@@ -21,7 +21,7 @@ all-features = true
+ 
+ 
+ [features]
+-default = ["av1", "ffmpeg"]
++default = ["av1", "ffmpeg", "videotoolbox"]
+ 
+ ## Native AV1 decoding.
+ av1 = ["dep:dav1d"]
+@@ -36,6 +36,14 @@ nasm = [
+   "dav1d?/default",
+ ]
+ 
++## Hardware-accelerated H.264 / H.265 decoding on Apple platforms via VideoToolbox.
++videotoolbox = [
++  "dep:objc2-core-foundation",
++  "dep:objc2-core-media",
++  "dep:objc2-core-video",
++  "dep:objc2-video-toolbox",
++]
++
+ 
+ [package.metadata.cargo-shear]
+ ignored = ["getrandom"]
+@@ -72,6 +80,43 @@ image = { workspace = true, default-features = false, features = ["png"] }
+ bytemuck.workspace = true
+ tiff.workspace = true
+ 
++[target.'cfg(target_os = "ios")'.dependencies]
++objc2-core-foundation = { workspace = true, optional = true, features = [
++  "std",
++  "CFBase",
++  "CFDictionary",
++  "CFNumber",
++  "CFString",
++] }
++objc2-core-media = { workspace = true, optional = true, features = [
++  "std",
++  "CMBase",
++  "CMBlockBuffer",
++  "CMFormatDescription",
++  "CMSampleBuffer",
++  "CMTime",
++] }
++objc2-core-video = { workspace = true, optional = true, features = [
++  "std",
++  "CVBase",
++  "CVBuffer",
++  "CVImageBuffer",
++  "CVPixelBuffer",
++  "CVReturn",
++] }
++objc2-video-toolbox = { workspace = true, optional = true, features = [
++  "std",
++  "VTBase",
++  "VTDecompressionProperties",
++  "VTDecompressionSession",
++  "VTErrors",
++  "VTSession",
++  "VTUtilities",
++  "bitflags",
++  "objc2-core-media",
++  "objc2-core-video",
++] }
++
+ [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ # If this package fails to build, install `nasm` locally, or build through `pixi`.
+ # NOTE: we use `dav1d` as an alias for our own re_rav1d crate
+diff --git a/crates/utils/re_video/build.rs b/crates/utils/re_video/build.rs
+index 08531483f8..eafd744786 100644
+--- a/crates/utils/re_video/build.rs
++++ b/crates/utils/re_video/build.rs
+@@ -2,6 +2,7 @@ fn main() {
+     cfg_aliases::cfg_aliases! {
+         native: { not(target_arch = "wasm32") },
+         with_dav1d: { all(feature = "av1", native) },
+-        with_ffmpeg: { all(feature= "ffmpeg", native) }
++        with_ffmpeg: { all(feature= "ffmpeg", native) },
++        with_videotoolbox: { all(feature = "videotoolbox", target_os = "ios") }
+     }
+ }
+diff --git a/crates/utils/re_video/src/decode/av1.rs b/crates/utils/re_video/src/decode/av1.rs
+index 77ad757851..cdaa6c62ff 100644
+--- a/crates/utils/re_video/src/decode/av1.rs
++++ b/crates/utils/re_video/src/decode/av1.rs
+@@ -8,8 +8,8 @@ use re_log::debug_assert;
+ 
+ use super::sync_decoder_wrapper::SyncDecoder;
+ use super::{
+-    Chunk, DecodeError, Frame, FrameContent, FrameInfo, PixelFormat, Result, YuvMatrixCoefficients,
+-    YuvPixelLayout, YuvRange,
++    Chunk, DecodeError, DecodedFrameContent, Frame, FrameInfo, PixelFormat, Result,
++    YuvMatrixCoefficients, YuvPixelLayout, YuvRange,
+ };
+ use crate::decode::FrameResult;
+ use crate::{FrameNumber, Sender, Time, VideoDataDescription, VideoSource};
+@@ -321,12 +321,13 @@ fn create_frame(
+     };
+ 
+     Ok(Frame {
+-        content: FrameContent {
++        content: DecodedFrameContent {
+             data,
+             width: picture.width(),
+             height: picture.height(),
+             format,
+-        },
++        }
++        .into(),
+         info: FrameInfo {
+             is_sync: submitted_chunk.map(|chunk| chunk.is_sync),
+             frame_nr: submitted_chunk.map(|chunk| chunk.frame_nr),
+diff --git a/crates/utils/re_video/src/decode/ffmpeg_cli/ffmpeg.rs b/crates/utils/re_video/src/decode/ffmpeg_cli/ffmpeg.rs
+index b2e315d803..b4c22b9ec8 100644
+--- a/crates/utils/re_video/src/decode/ffmpeg_cli/ffmpeg.rs
++++ b/crates/utils/re_video/src/decode/ffmpeg_cli/ffmpeg.rs
+@@ -17,7 +17,7 @@ use crate::decode::ffmpeg_cli::{
+     FFMPEG_MINIMUM_VERSION_MAJOR, FFMPEG_MINIMUM_VERSION_MINOR, FFmpegVersion,
+ };
+ use crate::decode::{
+-    AsyncDecoder, Chunk, DecodeError, Frame, FrameContent, FrameInfo, FrameResult,
++    AsyncDecoder, Chunk, DecodeError, DecodedFrameContent, Frame, FrameInfo, FrameResult,
+ };
+ use crate::demux::ChromaSubsamplingModes;
+ use crate::h264::write_avc_chunk_to_nalu_stream;
+@@ -662,12 +662,13 @@ impl FrameBuffer {
+         );
+ 
+         Some(Frame {
+-            content: FrameContent {
++            content: DecodedFrameContent {
+                 data,
+                 width,
+                 height,
+                 format: pixel_format.clone(),
+-            },
++            }
++            .into(),
+             info: FrameInfo {
+                 is_sync: Some(frame_info.is_sync),
+                 frame_nr: Some(frame_info.frame_nr),
+@@ -804,14 +805,10 @@ fn read_ffmpeg_output(
+ 
+                 {
+                     // Log
+-                    let FrameContent {
+-                        width,
+-                        height,
+-                        format,
+-                        ..
+-                    } = &frame.content;
++                    let width = frame.content.width();
++                    let height = frame.content.height();
+                     re_log::trace!(
+-                        "{debug_name} received frame {frame_num}: source {source:?} dts {dts:?} pts {pts:?} fmt {format:?} size {width}x{height}. buffered: {num_buffered}, outstanding: {num_outstanding}",
++                        "{debug_name} received frame {frame_num}: source {source:?} dts {dts:?} pts {pts:?} fmt {pixel_format:?} size {width}x{height}. buffered: {num_buffered}, outstanding: {num_outstanding}",
+                         source = frame.info.source,
+                         dts = frame.info.latest_decode_timestamp,
+                         pts = frame.info.presentation_timestamp,
+diff --git a/crates/utils/re_video/src/decode/image_decoder.rs b/crates/utils/re_video/src/decode/image_decoder.rs
+index 859d71f5b9..2cb1dea7cf 100644
+--- a/crates/utils/re_video/src/decode/image_decoder.rs
++++ b/crates/utils/re_video/src/decode/image_decoder.rs
+@@ -57,8 +57,10 @@ impl SyncDecoder for SyncImageDecoder {
+             }
+         };
+ 
+-        let _send_error =
+-            output_sender.send(crate::FrameResult::Ok(crate::Frame { content, info }));
++        let _send_error = output_sender.send(crate::FrameResult::Ok(crate::Frame {
++            content: content.into(),
++            info,
++        }));
+     }
+ 
+     fn reset(&mut self, descr: &crate::VideoDataDescription) {
+diff --git a/crates/utils/re_video/src/decode/mod.rs b/crates/utils/re_video/src/decode/mod.rs
+index 8e2ce1998f..085ffd2774 100644
+--- a/crates/utils/re_video/src/decode/mod.rs
++++ b/crates/utils/re_video/src/decode/mod.rs
+@@ -99,6 +99,12 @@ pub use ffmpeg_cli::{
+     ffmpeg_download_url, ffmpeg_on_path, transcode_mp4,
+ };
+ 
++#[cfg(with_videotoolbox)]
++mod videotoolbox;
++
++#[cfg(with_videotoolbox)]
++pub use videotoolbox::ApplePixelBuffer;
++
+ #[cfg(target_arch = "wasm32")]
+ mod web_image_decoder;
+ #[cfg(target_arch = "wasm32")]
+@@ -152,6 +158,14 @@ pub enum DecodeError {
+     #[error(transparent)]
+     Ffmpeg(#[size_bytes(ignore)] std::sync::Arc<FFmpegError>),
+ 
++    #[cfg(with_videotoolbox)]
++    #[error("VideoToolbox error ({status}): {context}")]
++    VideoToolbox {
++        status: i32,
++        #[size_bytes(ignore)]
++        context: String,
++    },
++
+     #[error("Unsupported bits per component: {0}")]
+     BadBitsPerComponent(#[size_bytes(ignore)] usize),
+ }
+@@ -181,6 +195,10 @@ impl DecodeError {
+             #[cfg(with_ffmpeg)]
+             Self::Ffmpeg(err) => err.should_request_more_frames(),
+ 
++            // Issue with VideoToolbox decoding (recoverable on next keyframe / session reset).
++            #[cfg(with_videotoolbox)]
++            Self::VideoToolbox { .. } => true,
++
+             // Unsupported format.
+             Self::BadBitsPerComponent(_) => false,
+         }
+@@ -200,6 +218,9 @@ impl DecodeError {
+             #[cfg(with_ffmpeg)]
+             Self::Ffmpeg(_) => VideoPlaybackIssueSeverity::Error,
+ 
++            #[cfg(with_videotoolbox)]
++            Self::VideoToolbox { .. } => VideoPlaybackIssueSeverity::Error,
++
+             Self::UnsupportedCodec(_)
+             | Self::Dav1dWithoutNasm
+             | Self::BadBitsPerComponent(_)
+@@ -325,17 +346,41 @@ pub fn new_decoder(
+                     }
+                 }
+ 
++                #[cfg(with_videotoolbox)]
++                crate::VideoCodec::H264 | crate::VideoCodec::H265
++                    if decode_settings.hw_acceleration
++                        != DecodeHardwareAcceleration::PreferSoftware =>
++                {
++                    re_log::trace!("Decoding {:?} via VideoToolbox…", video.codec);
++                    Ok(Box::new(sync_decoder_wrapper::SyncDecoderWrapper::new(
++                        debug_name.to_owned(),
++                        Box::new(videotoolbox::SyncVideoToolboxDecoder::new(
++                            debug_name.to_owned(),
++                            video,
++                            decode_settings.hw_acceleration,
++                        )?),
++                        output_sender,
++                    )))
++                }
++
+                 #[cfg(with_ffmpeg)]
+                 crate::VideoCodec::H264
+                 | crate::VideoCodec::H265
+                 | crate::VideoCodec::VP8
+-                | crate::VideoCodec::VP9 => Ok(Box::new(FFmpegCliDecoder::new(
+-                    debug_name.to_owned(),
+-                    video.encoding_details.as_ref(),
+-                    output_sender,
+-                    decode_settings.ffmpeg_path.clone(),
+-                    &video.codec,
+-                )?)),
++                | crate::VideoCodec::VP9 => {
++                    if cfg!(target_os = "ios") {
++                        return Err(DecodeError::UnsupportedCodec(
++                            video.human_readable_codec_string(),
++                        ));
++                    }
++                    Ok(Box::new(FFmpegCliDecoder::new(
++                        debug_name.to_owned(),
++                        video.encoding_details.as_ref(),
++                        output_sender,
++                        decode_settings.ffmpeg_path.clone(),
++                        &video.codec,
++                    )?))
++                }
+ 
+                 crate::VideoCodec::ImageSequence(codec) => {
+                     if codec.as_deref() == Some("application/rvl") {
+@@ -504,9 +549,50 @@ cfg_select! {
+                 }
+             }
+         }
++        impl From<DecodedFrameContent> for FrameContent {
++            fn from(decoded: DecodedFrameContent) -> Self {
++                Self::Decoded(decoded)
++            }
++        }
++    }
++    with_videotoolbox => {
++        /// Data for a decoded frame on Apple platforms with `VideoToolbox` enabled.
++        ///
++        /// Hardware-decoded frames stay in a retained `CVPixelBuffer` for zero-copy Metal import;
++        /// software-decoded frames (AV1, RVL, TIFF, images, or explicit CPU fallback) use [`DecodedFrameContent`].
++        #[derive(re_byte_size::SizeBytes)]
++        pub enum FrameContent {
++            /// Hardware-decoded `CVPixelBuffer` backed by an `IOSurface`.
++            ApplePixelBuffer(videotoolbox::ApplePixelBuffer),
++
++            /// CPU-side decoded pixel buffer.
++            Decoded(DecodedFrameContent),
++        }
++
++        impl FrameContent {
++            pub fn width(&self) -> u32 {
++                match self {
++                    Self::ApplePixelBuffer(frame) => frame.width(),
++                    Self::Decoded(frame) => frame.width(),
++                }
++            }
++
++            pub fn height(&self) -> u32 {
++                match self {
++                    Self::ApplePixelBuffer(frame) => frame.height(),
++                    Self::Decoded(frame) => frame.height(),
++                }
++            }
++        }
++
++        impl From<DecodedFrameContent> for FrameContent {
++            fn from(decoded: DecodedFrameContent) -> Self {
++                Self::Decoded(decoded)
++            }
++        }
+     }
+     _ => {
+-        /// Data for a decoded frame on native targets.
++        /// Data for a decoded frame on native targets without hardware frame handles.
+         pub type FrameContent = DecodedFrameContent;
+     }
+ }
+@@ -614,7 +700,7 @@ impl PixelFormat {
+             Self::Yuv { layout, .. } => match layout {
+                 YuvPixelLayout::Y_U_V444 => 24,
+                 YuvPixelLayout::Y_U_V422 => 16,
+-                YuvPixelLayout::Y_U_V420 => 12,
++                YuvPixelLayout::Y_U_V420 | YuvPixelLayout::Y_UV420 => 12,
+                 YuvPixelLayout::Y400 => 8,
+             },
+         }
+@@ -630,6 +716,8 @@ pub enum YuvPixelLayout {
+     Y_U_V444,
+     Y_U_V422,
+     Y_U_V420,
++    /// Bi-planar NV12: full-resolution Y plane followed by interleaved half-resolution `CbCr` plane.
++    Y_UV420,
+     Y400,
+ }
+ 
+diff --git a/crates/utils/re_video/src/decode/rvl_decoder.rs b/crates/utils/re_video/src/decode/rvl_decoder.rs
+index 5b3375beb2..f80fb56c6d 100644
+--- a/crates/utils/re_video/src/decode/rvl_decoder.rs
++++ b/crates/utils/re_video/src/decode/rvl_decoder.rs
+@@ -38,13 +38,8 @@ impl SyncDecoder for RvlDecoder {
+             format: super::PixelFormat::R32Float,
+         };
+ 
+-        let content = cfg_select! {
+-            target_arch = "wasm32" => super::FrameContent::Decoded(decoded),
+-            _ => decoded,
+-        };
+-
+         let _send_error = output_sender.send(Ok(super::Frame {
+-            content,
++            content: decoded.into(),
+             info: super::FrameInfo {
+                 // Every image decodes on its own.
+                 is_sync: Some(true),
+diff --git a/crates/utils/re_video/src/decode/tiff_decoder.rs b/crates/utils/re_video/src/decode/tiff_decoder.rs
+index 0721ec3acf..662c67ce60 100644
+--- a/crates/utils/re_video/src/decode/tiff_decoder.rs
++++ b/crates/utils/re_video/src/decode/tiff_decoder.rs
+@@ -24,13 +24,8 @@ impl SyncDecoder for TiffDecoder {
+             }
+         };
+ 
+-        let content = cfg_select! {
+-            target_arch = "wasm32" => super::FrameContent::Decoded(decoded),
+-            _ => decoded,
+-        };
+-
+         let _send_error = output_sender.send(Ok(super::Frame {
+-            content,
++            content: decoded.into(),
+             info: super::FrameInfo {
+                 // Every image decodes on its own.
+                 is_sync: Some(true),
+diff --git a/crates/utils/re_video/src/decode/videotoolbox/bitstream.rs b/crates/utils/re_video/src/decode/videotoolbox/bitstream.rs
+new file mode 100644
+index 0000000000..49f68d1477
+--- /dev/null
++++ b/crates/utils/re_video/src/decode/videotoolbox/bitstream.rs
+@@ -0,0 +1,188 @@
++//! Annex-B NAL unit parsing and Annex-B → AVCC/HVCC conversion for `VideoToolbox`.
++
++use crate::VideoCodec;
++
++/// Iterates over NAL unit payloads (excluding start codes) in an Annex-B byte stream.
++///
++/// Handles both 3-byte (`0x00 0x00 0x01`) and 4-byte (`0x00 0x00 0x00 0x01`) start codes.
++pub(super) fn iter_annexb_nalus(data: &[u8]) -> impl Iterator<Item = &[u8]> {
++    AnnexBNaluIter { data, pos: 0 }
++}
++
++struct AnnexBNaluIter<'a> {
++    data: &'a [u8],
++    pos: usize,
++}
++
++impl AnnexBNaluIter<'_> {
++    fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
++        let len = data.len();
++        let mut i = from;
++        while i + 2 < len {
++            if data[i] == 0x00 && data[i + 1] == 0x00 {
++                if data[i + 2] == 0x01 {
++                    return Some((i, 3));
++                }
++                if i + 3 < len && data[i + 2] == 0x00 && data[i + 3] == 0x01 {
++                    return Some((i, 4));
++                }
++            }
++            i += 1;
++        }
++        None
++    }
++}
++
++impl<'a> Iterator for AnnexBNaluIter<'a> {
++    type Item = &'a [u8];
++
++    fn next(&mut self) -> Option<Self::Item> {
++        loop {
++            let (sc_pos, sc_len) = Self::find_start_code(self.data, self.pos)?;
++            let nalu_start = sc_pos + sc_len;
++            let nalu_end = match Self::find_start_code(self.data, nalu_start) {
++                Some((next_sc_pos, _)) => next_sc_pos,
++                None => self.data.len(),
++            };
++            self.pos = nalu_end;
++
++            let nalu = &self.data[nalu_start..nalu_end];
++            if !nalu.is_empty() {
++                return Some(nalu);
++            }
++        }
++    }
++}
++
++/// Strip trailing zero padding bytes from a parameter set NAL unit.
++fn trim_trailing_zeros(mut nalu: &[u8]) -> &[u8] {
++    while let [rest @ .., 0x00] = nalu {
++        nalu = rest;
++    }
++    nalu
++}
++
++/// Extract H.264 SPS (type 7) and PPS (type 8) NAL units from an Annex-B sample.
++pub(super) fn extract_h264_param_sets(data: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
++    let mut sps = Vec::new();
++    let mut pps = Vec::new();
++
++    for nalu in iter_annexb_nalus(data) {
++        let nal_type = nalu[0] & 0x1F;
++        match nal_type {
++            7 => {
++                let trimmed = trim_trailing_zeros(nalu);
++                if !trimmed.is_empty() {
++                    sps.push(trimmed.to_vec());
++                }
++            }
++            8 => {
++                let trimmed = trim_trailing_zeros(nalu);
++                if !trimmed.is_empty() {
++                    pps.push(trimmed.to_vec());
++                }
++            }
++            _ => {}
++        }
++    }
++
++    (sps, pps)
++}
++
++/// Extracted H.265 VPS, SPS, and PPS NAL units.
++pub(super) struct H265ParamSets {
++    pub vps: Vec<Vec<u8>>,
++    pub sps: Vec<Vec<u8>>,
++    pub pps: Vec<Vec<u8>>,
++}
++
++/// Extract H.265 VPS (type 32), SPS (type 33), and PPS (type 34) NAL units from an Annex-B sample.
++pub(super) fn extract_h265_param_sets(data: &[u8]) -> H265ParamSets {
++    let mut vps = Vec::new();
++    let mut sps = Vec::new();
++    let mut pps = Vec::new();
++
++    for nalu in iter_annexb_nalus(data) {
++        let nal_type = (nalu[0] >> 1) & 0x3F;
++        match nal_type {
++            32 => {
++                let trimmed = trim_trailing_zeros(nalu);
++                if !trimmed.is_empty() {
++                    vps.push(trimmed.to_vec());
++                }
++            }
++            33 => {
++                let trimmed = trim_trailing_zeros(nalu);
++                if !trimmed.is_empty() {
++                    sps.push(trimmed.to_vec());
++                }
++            }
++            34 => {
++                let trimmed = trim_trailing_zeros(nalu);
++                if !trimmed.is_empty() {
++                    pps.push(trimmed.to_vec());
++                }
++            }
++            _ => {}
++        }
++    }
++
++    H265ParamSets { vps, sps, pps }
++}
++
++/// Convert an Annex-B byte stream into 4-byte big-endian length-prefixed AVCC/HVCC format.
++///
++/// Parameter sets and access unit delimiters (AUD) are stripped because `VideoToolbox` receives
++/// parameter sets via `CMVideoFormatDescription`.
++pub(super) fn annexb_to_avcc(codec: &VideoCodec, data: &[u8], out: &mut Vec<u8>) {
++    out.clear();
++    out.reserve(data.len());
++
++    for nalu in iter_annexb_nalus(data) {
++        let should_skip = match codec {
++            VideoCodec::H264 => {
++                let nal_type = nalu[0] & 0x1F;
++                // Skip SPS (7), PPS (8), AUD (9).
++                matches!(nal_type, 7..=9)
++            }
++            VideoCodec::H265 => {
++                let nal_type = (nalu[0] >> 1) & 0x3F;
++                // Skip VPS (32), SPS (33), PPS (34), AUD (35).
++                matches!(nal_type, 32..=35)
++            }
++            _ => false,
++        };
++
++        if should_skip {
++            continue;
++        }
++
++        let Ok(len_u32) = u32::try_from(nalu.len()) else {
++            continue;
++        };
++        out.extend_from_slice(&len_u32.to_be_bytes());
++        out.extend_from_slice(nalu);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_mixed_3_and_4_byte_start_codes() {
++        let stream = [
++            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0x00, // SPS + trailing 0
++            0x00, 0x00, 0x01, 0x68, 0xCE, 0x38, 0x80, // PPS (3-byte start code)
++            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, // IDR slice
++        ];
++
++        let (sps, pps) = extract_h264_param_sets(&stream);
++        assert_eq!(sps, vec![vec![0x67, 0x42, 0x00, 0x1E]]);
++        assert_eq!(pps, vec![vec![0x68, 0xCE, 0x38, 0x80]]);
++
++        let mut avcc = Vec::new();
++        annexb_to_avcc(&VideoCodec::H264, &stream, &mut avcc);
++        assert_eq!(avcc, vec![0x00, 0x00, 0x00, 0x03, 0x65, 0x88, 0x84]);
++    }
++}
+diff --git a/crates/utils/re_video/src/decode/videotoolbox/format.rs b/crates/utils/re_video/src/decode/videotoolbox/format.rs
+new file mode 100644
+index 0000000000..ca13669ded
+--- /dev/null
++++ b/crates/utils/re_video/src/decode/videotoolbox/format.rs
+@@ -0,0 +1,198 @@
++//! `CMVideoFormatDescription` construction from MP4 `stsd` boxes and Annex-B keyframes.
++
++#![expect(unsafe_code)]
++
++use std::ffi::c_int;
++use std::ptr::NonNull;
++
++use objc2_core_foundation::CFRetained;
++use objc2_core_media::{
++    CMFormatDescription, CMVideoFormatDescriptionCreateFromH264ParameterSets,
++    CMVideoFormatDescriptionCreateFromHEVCParameterSets,
++};
++
++use super::bitstream::{extract_h264_param_sets, extract_h265_param_sets};
++use crate::{DecodeError, DecodeResult, VideoCodec};
++
++/// Builds a `CMVideoFormatDescription` from H.264 parameter sets (SPS/PPS).
++pub(super) fn create_h264_format_description(
++    sps_list: &[Vec<u8>],
++    pps_list: &[Vec<u8>],
++    nal_length_size: u8,
++) -> DecodeResult<CFRetained<CMFormatDescription>> {
++    if sps_list.is_empty() || pps_list.is_empty() {
++        return Err(DecodeError::WaitingForCodecDetails);
++    }
++
++    let mut ptrs: Vec<NonNull<u8>> = Vec::with_capacity(sps_list.len() + pps_list.len());
++    let mut sizes: Vec<usize> = Vec::with_capacity(sps_list.len() + pps_list.len());
++
++    for ps in sps_list.iter().chain(pps_list.iter()) {
++        if let Some(ptr) = NonNull::new(ps.as_ptr().cast_mut())
++            && !ps.is_empty()
++        {
++            ptrs.push(ptr);
++            sizes.push(ps.len());
++        }
++    }
++
++    if ptrs.is_empty() {
++        return Err(DecodeError::WaitingForCodecDetails);
++    }
++
++    let mut fmt_out: *const CMFormatDescription = std::ptr::null();
++    // SAFETY: `ptrs` and `sizes` have identical length and point to valid parameter set slices for
++    // the duration of this call; `fmt_out` is a valid out-pointer.
++    let status = unsafe {
++        CMVideoFormatDescriptionCreateFromH264ParameterSets(
++            None,
++            ptrs.len(),
++            NonNull::new(ptrs.as_mut_ptr()).expect("non-empty Vec has non-null pointer"),
++            NonNull::new(sizes.as_mut_ptr()).expect("non-empty Vec has non-null pointer"),
++            c_int::from(nal_length_size),
++            NonNull::from(&mut fmt_out),
++        )
++    };
++
++    if status != 0 || fmt_out.is_null() {
++        return Err(DecodeError::VideoToolbox {
++            status,
++            context: "CMVideoFormatDescriptionCreateFromH264ParameterSets failed".to_owned(),
++        });
++    }
++
++    // SAFETY: CoreMedia follows the Create Rule; we own the returned `+1` reference.
++    Ok(unsafe { CFRetained::from_raw(NonNull::new_unchecked(fmt_out.cast_mut())) })
++}
++
++/// Builds a `CMVideoFormatDescription` from H.265/HEVC parameter sets (VPS/SPS/PPS).
++pub(super) fn create_h265_format_description(
++    vps_list: &[Vec<u8>],
++    sps_list: &[Vec<u8>],
++    pps_list: &[Vec<u8>],
++    nal_length_size: u8,
++) -> DecodeResult<CFRetained<CMFormatDescription>> {
++    if vps_list.is_empty() || sps_list.is_empty() || pps_list.is_empty() {
++        return Err(DecodeError::WaitingForCodecDetails);
++    }
++
++    let total = vps_list.len() + sps_list.len() + pps_list.len();
++    let mut ptrs: Vec<NonNull<u8>> = Vec::with_capacity(total);
++    let mut sizes: Vec<usize> = Vec::with_capacity(total);
++
++    for ps in vps_list
++        .iter()
++        .chain(sps_list.iter())
++        .chain(pps_list.iter())
++    {
++        if let Some(ptr) = NonNull::new(ps.as_ptr().cast_mut())
++            && !ps.is_empty()
++        {
++            ptrs.push(ptr);
++            sizes.push(ps.len());
++        }
++    }
++
++    if ptrs.is_empty() {
++        return Err(DecodeError::WaitingForCodecDetails);
++    }
++
++    let mut fmt_out: *const CMFormatDescription = std::ptr::null();
++    // SAFETY: `ptrs` and `sizes` have identical length and point to valid parameter set slices for
++    // the duration of this call; `fmt_out` is a valid out-pointer.
++    let status = unsafe {
++        CMVideoFormatDescriptionCreateFromHEVCParameterSets(
++            None,
++            ptrs.len(),
++            NonNull::new(ptrs.as_mut_ptr()).expect("non-empty Vec has non-null pointer"),
++            NonNull::new(sizes.as_mut_ptr()).expect("non-empty Vec has non-null pointer"),
++            c_int::from(nal_length_size),
++            None,
++            NonNull::from(&mut fmt_out),
++        )
++    };
++
++    if status != 0 || fmt_out.is_null() {
++        return Err(DecodeError::VideoToolbox {
++            status,
++            context: "CMVideoFormatDescriptionCreateFromHEVCParameterSets failed".to_owned(),
++        });
++    }
++
++    // SAFETY: CoreMedia follows the Create Rule; we own the returned `+1` reference.
++    Ok(unsafe { CFRetained::from_raw(NonNull::new_unchecked(fmt_out.cast_mut())) })
++}
++
++/// Builds a `CMVideoFormatDescription` from an MP4 `stsd` box (`avcC` or `hvcC`).
++pub(super) fn format_description_from_stsd(
++    codec: &VideoCodec,
++    stsd: &re_mp4::StsdBox,
++) -> DecodeResult<(CFRetained<CMFormatDescription>, u8)> {
++    match (&stsd.contents, codec) {
++        (re_mp4::StsdBoxContent::Avc1(avc1), VideoCodec::H264) => {
++            let avcc = &avc1.avcc;
++            let nal_length_size = avcc.length_size_minus_one + 1;
++            let sps: Vec<Vec<u8>> = avcc
++                .sequence_parameter_sets
++                .iter()
++                .map(|s| s.bytes.clone())
++                .collect();
++            let pps: Vec<Vec<u8>> = avcc
++                .picture_parameter_sets
++                .iter()
++                .map(|p| p.bytes.clone())
++                .collect();
++            let fmt = create_h264_format_description(&sps, &pps, nal_length_size)?;
++            Ok((fmt, nal_length_size))
++        }
++        (
++            re_mp4::StsdBoxContent::Hvc1(hevc) | re_mp4::StsdBoxContent::Hev1(hevc),
++            VideoCodec::H265,
++        ) => {
++            let hvcc = &hevc.hvcc;
++            let nal_length_size = hvcc.length_size_minus_one + 1;
++            let mut vps = Vec::new();
++            let mut sps = Vec::new();
++            let mut pps = Vec::new();
++            for arr in &hvcc.arrays {
++                match arr.nal_unit_type {
++                    32 => vps.extend(arr.nalus.iter().map(|n| n.data.clone())),
++                    33 => sps.extend(arr.nalus.iter().map(|n| n.data.clone())),
++                    34 => pps.extend(arr.nalus.iter().map(|n| n.data.clone())),
++                    _ => {}
++                }
++            }
++            let fmt = create_h265_format_description(&vps, &sps, &pps, nal_length_size)?;
++            Ok((fmt, nal_length_size))
++        }
++        _ => Err(DecodeError::UnsupportedCodec(format!("{codec:?}"))),
++    }
++}
++
++/// Extracts parameter sets from an Annex-B keyframe and builds a `CMVideoFormatDescription`.
++///
++/// Returns `Ok(None)` if the chunk does not carry complete parameter sets.
++pub(super) fn format_description_from_annexb(
++    codec: &VideoCodec,
++    data: &[u8],
++) -> DecodeResult<Option<CFRetained<CMFormatDescription>>> {
++    match codec {
++        VideoCodec::H264 => {
++            let (sps, pps) = extract_h264_param_sets(data);
++            if sps.is_empty() || pps.is_empty() {
++                return Ok(None);
++            }
++            Ok(Some(create_h264_format_description(&sps, &pps, 4)?))
++        }
++        VideoCodec::H265 => {
++            let ps = extract_h265_param_sets(data);
++            if ps.vps.is_empty() || ps.sps.is_empty() || ps.pps.is_empty() {
++                return Ok(None);
++            }
++            Ok(Some(create_h265_format_description(
++                &ps.vps, &ps.sps, &ps.pps, 4,
++            )?))
++        }
++        _ => Err(DecodeError::UnsupportedCodec(format!("{codec:?}"))),
++    }
++}
+diff --git a/crates/utils/re_video/src/decode/videotoolbox/frame.rs b/crates/utils/re_video/src/decode/videotoolbox/frame.rs
+new file mode 100644
+index 0000000000..d403b99413
+--- /dev/null
++++ b/crates/utils/re_video/src/decode/videotoolbox/frame.rs
+@@ -0,0 +1,213 @@
++//! Retained `CVPixelBuffer` wrapper and CPU NV12 fallback copy.
++
++#![expect(unsafe_code)]
++
++use objc2_core_foundation::{CFEqual, CFRetained, CFType};
++use objc2_core_video::{
++    CVBuffer, CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane,
++    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane,
++    CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth,
++    CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
++    CVPixelBufferUnlockBaseAddress, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
++    kCVImageBufferYCbCrMatrixKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
++};
++
++use crate::{
++    DecodeError, DecodeResult, DecodedFrameContent, PixelFormat, YuvMatrixCoefficients,
++    YuvPixelLayout, YuvRange,
++};
++
++/// A hardware-decoded Apple `CVPixelBuffer` (bi-planar NV12) ready for zero-copy Metal import.
++///
++/// The underlying `CVPixelBuffer` is backed by an `IOSurface` with
++/// `kCVPixelBufferMetalCompatibilityKey = true`, allowing `re_renderer` to bind plane 0 (Y) and
++/// plane 1 (`CbCr`) directly via `CVMetalTextureCache` with no CPU pixel copy.
++pub struct ApplePixelBuffer {
++    pixel_buffer: CFRetained<CVPixelBuffer>,
++    width: u32,
++    height: u32,
++    range: YuvRange,
++    coefficients: YuvMatrixCoefficients,
++}
++
++// SAFETY: `CVPixelBuffer` is an immutable, reference-counted CoreFoundation object once output by
++// `VTDecompressionSession`. Concurrent read-only access (Metal texture import / read-only lock) is
++// safe across threads.
++unsafe impl Send for ApplePixelBuffer {}
++// SAFETY: Read-only access to an immutable, reference-counted `CVPixelBuffer` is safe from any
++// thread.
++unsafe impl Sync for ApplePixelBuffer {}
++
++impl re_byte_size::SizeBytes for ApplePixelBuffer {
++    fn heap_size_bytes(&self) -> u64 {
++        // Approximate NV12 buffer size (12 bits/pixel) so `re_quota_channel` accounts for
++        // in-flight IOSurface buffers.
++        u64::from(self.width) * u64::from(self.height) * 3 / 2
++    }
++}
++
++impl ApplePixelBuffer {
++    /// Wraps a retained `CVPixelBuffer`, inspecting its dimensions and color metadata.
++    pub fn new(pixel_buffer: CFRetained<CVPixelBuffer>) -> Self {
++        let width = CVPixelBufferGetWidth(&pixel_buffer) as u32;
++        let height = CVPixelBufferGetHeight(&pixel_buffer) as u32;
++        let (range, coefficients) = detect_color_info(&pixel_buffer);
++
++        Self {
++            pixel_buffer,
++            width,
++            height,
++            range,
++            coefficients,
++        }
++    }
++
++    pub fn width(&self) -> u32 {
++        self.width
++    }
++
++    pub fn height(&self) -> u32 {
++        self.height
++    }
++
++    pub fn range(&self) -> YuvRange {
++        self.range
++    }
++
++    pub fn coefficients(&self) -> YuvMatrixCoefficients {
++        self.coefficients
++    }
++
++    /// `CoreVideo` `OSType` pixel format (`CVPixelBufferGetPixelFormatType`).
++    pub fn pixel_format(&self) -> u32 {
++        CVPixelBufferGetPixelFormatType(&self.pixel_buffer)
++    }
++
++    /// Four-character code of the underlying `CoreVideo` pixel format (e.g. `"420v"`, `"x420"`).
++    pub fn pixel_format_fourcc(&self) -> String {
++        let bytes = self.pixel_format().to_be_bytes();
++        String::from_utf8_lossy(&bytes).into_owned()
++    }
++
++    /// Borrow the underlying `CVPixelBuffer` (for zero-copy `CVMetalTextureCache` import).
++    pub fn cv_pixel_buffer(&self) -> &CVPixelBuffer {
++        &self.pixel_buffer
++    }
++
++    /// Clone a strong reference to the underlying `CVPixelBuffer` (for GPU lifetime tracking).
++    pub fn retained_cv_pixel_buffer(&self) -> CFRetained<CVPixelBuffer> {
++        self.pixel_buffer.clone()
++    }
++
++    /// Copies the bi-planar NV12 `CVPixelBuffer` to a tightly-packed CPU `DecodedFrameContent`.
++    ///
++    /// Used as fallback when a non-Metal backend is active or when CPU-copy mode is explicitly
++    /// requested for comparison.
++    pub fn to_decoded_nv12(&self) -> DecodeResult<DecodedFrameContent> {
++        re_tracing::profile_function!();
++
++        let pb = &self.pixel_buffer;
++        let plane_count = CVPixelBufferGetPlaneCount(pb);
++        if plane_count < 2 {
++            return Err(DecodeError::VideoToolbox {
++                status: 0,
++                context: format!("Expected bi-planar NV12 CVPixelBuffer, got {plane_count} planes"),
++            });
++        }
++
++        // SAFETY: `pb` is a valid retained `CVPixelBuffer`; unlocked unconditionally below.
++        let lock_status =
++            unsafe { CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly) };
++        if lock_status != 0 {
++            return Err(DecodeError::VideoToolbox {
++                status: lock_status,
++                context: "CVPixelBufferLockBaseAddress failed".to_owned(),
++            });
++        }
++
++        let copy_result = (|| -> DecodeResult<Vec<u8>> {
++            let y_w = CVPixelBufferGetWidthOfPlane(pb, 0);
++            let y_h = CVPixelBufferGetHeightOfPlane(pb, 0);
++            let y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
++            let y_ptr = CVPixelBufferGetBaseAddressOfPlane(pb, 0).cast::<u8>();
++
++            let uv_w = CVPixelBufferGetWidthOfPlane(pb, 1);
++            let uv_h = CVPixelBufferGetHeightOfPlane(pb, 1);
++            let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
++            let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(pb, 1).cast::<u8>();
++
++            if y_ptr.is_null() || uv_ptr.is_null() {
++                return Err(DecodeError::VideoToolbox {
++                    status: 0,
++                    context: "CVPixelBufferGetBaseAddressOfPlane returned null".to_owned(),
++                });
++            }
++
++            let y_row_bytes = y_w;
++            let uv_row_bytes = uv_w * 2; // Interleaved CbCr (2 bytes per chroma sample).
++            let mut out = Vec::with_capacity(y_row_bytes * y_h + uv_row_bytes * uv_h);
++
++            for row in 0..y_h {
++                // SAFETY: Locked read-only; `row * y_stride + y_row_bytes` is within plane 0.
++                let src =
++                    unsafe { std::slice::from_raw_parts(y_ptr.add(row * y_stride), y_row_bytes) };
++                out.extend_from_slice(src);
++            }
++
++            for row in 0..uv_h {
++                // SAFETY: Locked read-only; `row * uv_stride + uv_row_bytes` is within plane 1.
++                let src = unsafe {
++                    std::slice::from_raw_parts(uv_ptr.add(row * uv_stride), uv_row_bytes)
++                };
++                out.extend_from_slice(src);
++            }
++
++            Ok(out)
++        })();
++
++        // SAFETY: Matches the successful `CVPixelBufferLockBaseAddress` call above.
++        unsafe {
++            CVPixelBufferUnlockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly);
++        }
++
++        let data = copy_result?;
++
++        Ok(DecodedFrameContent {
++            data,
++            width: self.width,
++            height: self.height,
++            format: PixelFormat::Yuv {
++                layout: YuvPixelLayout::Y_UV420,
++                range: self.range,
++                coefficients: self.coefficients,
++            },
++        })
++    }
++}
++
++fn detect_color_info(pb: &CVPixelBuffer) -> (YuvRange, YuvMatrixCoefficients) {
++    let pixel_format = CVPixelBufferGetPixelFormatType(pb);
++    let range = if pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
++        YuvRange::Full
++    } else {
++        YuvRange::Limited
++    };
++
++    // SAFETY: `pb` is a valid `CVPixelBuffer` and `kCVImageBufferYCbCrMatrixKey` is a static CFString.
++    let matrix_attachment: Option<CFRetained<CFType>> =
++        unsafe { CVBuffer::attachment(pb, kCVImageBufferYCbCrMatrixKey, std::ptr::null_mut()) };
++
++    let coefficients = match matrix_attachment {
++        Some(matrix) => {
++            // SAFETY: Both `matrix` and `kCVImageBufferYCbCrMatrix_ITU_R_601_4` are valid CF objects.
++            if unsafe { CFEqual(Some(&*matrix), Some(kCVImageBufferYCbCrMatrix_ITU_R_601_4)) } {
++                YuvMatrixCoefficients::Bt601
++            } else {
++                YuvMatrixCoefficients::Bt709
++            }
++        }
++        None => YuvMatrixCoefficients::Bt709,
++    };
++
++    (range, coefficients)
++}
+diff --git a/crates/utils/re_video/src/decode/videotoolbox/mod.rs b/crates/utils/re_video/src/decode/videotoolbox/mod.rs
+new file mode 100644
+index 0000000000..2c506ae9d3
+--- /dev/null
++++ b/crates/utils/re_video/src/decode/videotoolbox/mod.rs
+@@ -0,0 +1,616 @@
++//! Apple `VideoToolbox` hardware H.264 / H.265 decoder.
++
++#![expect(unsafe_code)]
++
++mod bitstream;
++mod format;
++mod frame;
++
++use std::ffi::c_void;
++use std::ptr::NonNull;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use objc2_core_foundation::{
++    CFBoolean, CFDictionary, CFEqual, CFNumber, CFRetained, CFString, CFType, kCFAllocatorNull,
++};
++use objc2_core_media::{
++    CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime,
++};
++use objc2_core_video::{
++    CVImageBuffer, CVPixelBuffer, kCVPixelBufferIOSurfacePropertiesKey,
++    kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
++    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
++};
++use objc2_video_toolbox::{
++    VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionOutputCallbackRecord,
++    VTDecompressionSession, VTSessionCopyProperty,
++    kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, kVTInvalidSessionErr,
++    kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
++    kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
++};
++use web_time::{Duration, Instant};
++
++use self::bitstream::annexb_to_avcc;
++use self::format::{format_description_from_annexb, format_description_from_stsd};
++pub use self::frame::ApplePixelBuffer;
++use super::sync_decoder::SyncDecoder;
++use crate::{
++    Chunk, DecodeError, DecodeHardwareAcceleration, DecodeResult, Frame, FrameContent, FrameInfo,
++    FrameResult, Sender, VideoCodec, VideoDataDescription,
++};
++
++/// Context passed into the synchronous `VTDecompressionSession` output callback.
++struct CallbackSlot {
++    result: Option<DecodeResult<ApplePixelBuffer>>,
++}
++
++/// `VideoToolbox` output callback. Invoked synchronously on the decoder thread while
++/// `VTDecompressionSession::decode_frame` runs with `VTDecodeFrameFlags::empty()`.
++unsafe extern "C-unwind" fn decompression_output_callback(
++    _decompression_output_ref_con: *mut c_void,
++    source_frame_ref_con: *mut c_void,
++    status: i32,
++    info_flags: VTDecodeInfoFlags,
++    image_buffer: *mut CVImageBuffer,
++    _presentation_time_stamp: CMTime,
++    _presentation_duration: CMTime,
++) {
++    if source_frame_ref_con.is_null() {
++        return;
++    }
++
++    // SAFETY: `source_frame_ref_con` points to a stack-allocated `CallbackSlot` owned by
++    // `SyncVideoToolboxDecoder::submit_chunk` during synchronous `decode_frame`.
++    let slot = unsafe { &mut *source_frame_ref_con.cast::<CallbackSlot>() };
++
++    if info_flags.contains(VTDecodeInfoFlags::FrameDropped) {
++        return;
++    }
++
++    if status != 0 {
++        slot.result = Some(Err(DecodeError::VideoToolbox {
++            status,
++            context: "VideoToolbox decode callback error".to_owned(),
++        }));
++        return;
++    }
++
++    let Some(pb_ptr) = NonNull::new(image_buffer.cast::<CVPixelBuffer>()) else {
++        return;
++    };
++
++    // SAFETY: VideoToolbox passes a borrowed `CVImageBuffer` (actually `CVPixelBuffer`) valid only
++    // for the duration of the callback; retain it to take ownership.
++    let retained = unsafe { CFRetained::retain(pb_ptr) };
++    slot.result = Some(Ok(ApplePixelBuffer::new(retained)));
++}
++
++/// Blocking `VideoToolbox` decoder driven by [`super::sync_decoder_wrapper::SyncDecoderWrapper`].
++pub(super) struct SyncVideoToolboxDecoder {
++    debug_name: String,
++    codec: VideoCodec,
++    hw_acceleration: DecodeHardwareAcceleration,
++    cpu_copy_mode: bool,
++
++    session: Option<CFRetained<VTDecompressionSession>>,
++    using_hardware: bool,
++    format_desc: Option<CFRetained<CMFormatDescription>>,
++    is_annexb_stream: bool,
++    needs_keyframe: bool,
++    avcc_scratch: Vec<u8>,
++
++    // Decode telemetry
++    decode_times_ms: Vec<f64>,
++    frames_decoded: u64,
++    last_log: Instant,
++}
++
++// SAFETY: `SyncVideoToolboxDecoder` is moved once to its dedicated `SyncDecoderWrapper` thread
++// and exclusively accessed from that thread afterwards.
++unsafe impl Send for SyncVideoToolboxDecoder {}
++
++impl Drop for SyncVideoToolboxDecoder {
++    fn drop(&mut self) {
++        self.destroy_session();
++    }
++}
++
++impl SyncVideoToolboxDecoder {
++    pub fn new(
++        debug_name: String,
++        video: &VideoDataDescription,
++        hw_acceleration: DecodeHardwareAcceleration,
++    ) -> DecodeResult<Self> {
++        if !matches!(video.codec, VideoCodec::H264 | VideoCodec::H265) {
++            return Err(DecodeError::UnsupportedCodec(
++                video.human_readable_codec_string(),
++            ));
++        }
++
++        let cpu_copy_mode = std::env::var_os("RERUN_VIDEOTOOLBOX_CPU_COPY")
++            .is_some_and(|v| v != "0" && !v.is_empty());
++
++        let mut decoder = Self {
++            debug_name,
++            codec: video.codec.clone(),
++            hw_acceleration,
++            cpu_copy_mode,
++            session: None,
++            using_hardware: false,
++            format_desc: None,
++            is_annexb_stream: true,
++            needs_keyframe: true,
++            avcc_scratch: Vec::new(),
++            decode_times_ms: Vec::with_capacity(128),
++            frames_decoded: 0,
++            last_log: Instant::now(),
++        };
++
++        decoder.configure_from_description(video);
++        Ok(decoder)
++    }
++
++    fn destroy_session(&mut self) {
++        if let Some(session) = self.session.take() {
++            // SAFETY: `session` is a valid retained `VTDecompressionSession` owned exclusively by
++            // this decoder thread.
++            unsafe {
++                session.invalidate();
++            }
++        }
++        self.using_hardware = false;
++    }
++
++    fn configure_from_description(&mut self, video: &VideoDataDescription) {
++        if let Some(stsd) = video
++            .encoding_details
++            .as_ref()
++            .and_then(|d| d.stsd.as_ref())
++        {
++            self.is_annexb_stream = false;
++            match format_description_from_stsd(&self.codec, stsd) {
++                Ok((new_fmt, _nal_len)) => {
++                    self.update_format_desc(new_fmt);
++                }
++                Err(err) => {
++                    re_log::warn!(
++                        "{}: failed building VideoToolbox format description from stsd: {err}",
++                        self.debug_name
++                    );
++                    self.format_desc = None;
++                    self.destroy_session();
++                }
++            }
++        } else {
++            self.is_annexb_stream = true;
++        }
++    }
++
++    fn update_format_desc(&mut self, new_fmt: CFRetained<CMFormatDescription>) {
++        if self
++            .format_desc
++            .as_ref()
++            .is_some_and(|old| CFEqual(Some(&**old), Some(&*new_fmt)))
++        {
++            return;
++        }
++
++        let needs_new_session = match self.session.as_ref() {
++            // SAFETY: Both `session` and `new_fmt` are valid retained CoreFoundation objects.
++            Some(session) => !unsafe { session.can_accept_format_description(&new_fmt) },
++            None => false,
++        };
++        self.format_desc = Some(new_fmt);
++        if needs_new_session {
++            self.destroy_session();
++        }
++    }
++
++    fn ensure_session(&mut self) -> DecodeResult<()> {
++        if self.session.is_some() {
++            return Ok(());
++        }
++
++        let Some(fmt) = self.format_desc.as_ref() else {
++            return Err(DecodeError::WaitingForCodecDetails);
++        };
++
++        // Destination pixel buffer attributes: NV12 + Metal-compatible IOSurface.
++        let pixel_format_num = CFNumber::new_i32(i32::from_ne_bytes(
++            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange.to_ne_bytes(),
++        ));
++        let empty_dict: CFRetained<CFDictionary<CFString, CFType>> =
++            CFDictionary::from_slices(&[], &[]);
++
++        // SAFETY: All `kCVPixelBuffer*` keys are static CoreVideo CFString constants.
++        let dest_attrs = unsafe {
++            CFDictionary::<CFString, CFType>::from_slices(
++                &[
++                    kCVPixelBufferPixelFormatTypeKey,
++                    kCVPixelBufferMetalCompatibilityKey,
++                    kCVPixelBufferIOSurfacePropertiesKey,
++                ],
++                &[
++                    pixel_format_num.as_ref(),
++                    CFBoolean::new(true).as_ref(),
++                    empty_dict.as_ref(),
++                ],
++            )
++        };
++
++        let require_hw_env = std::env::var_os("RERUN_VIDEOTOOLBOX_REQUIRE_HW")
++            .is_some_and(|v| v != "0" && !v.is_empty());
++
++        // Decoder specification (hardware acceleration hint/requirement).
++        let decoder_spec = if require_hw_env
++            || self.hw_acceleration == DecodeHardwareAcceleration::PreferHardware
++        {
++            // SAFETY: `kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder` is a
++            // static VideoToolbox CFString constant.
++            Some(unsafe {
++                CFDictionary::<CFString, CFType>::from_slices(
++                    &[kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder],
++                    &[CFBoolean::new(true).as_ref()],
++                )
++            })
++        } else {
++            match self.hw_acceleration {
++                DecodeHardwareAcceleration::Auto => {
++                    // On macOS, explicitly enable hardware acceleration; on iOS it is default.
++                    #[cfg(target_os = "macos")]
++                    {
++                        // SAFETY: `kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder`
++                        // is a static VideoToolbox CFString constant.
++                        Some(unsafe {
++                            CFDictionary::<CFString, CFType>::from_slices(
++                                &[
++                                    kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
++                                ],
++                                &[CFBoolean::new(true).as_ref()],
++                            )
++                        })
++                    }
++                    #[cfg(not(target_os = "macos"))]
++                    {
++                        // SAFETY: Reading a static extern symbol reference solely to silence
++                        // unused-import warnings on iOS.
++                        let _ = unsafe {
++                            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder
++                        };
++                        None
++                    }
++                }
++                DecodeHardwareAcceleration::PreferHardware
++                | DecodeHardwareAcceleration::PreferSoftware => None,
++            }
++        };
++
++        let callback_record = VTDecompressionOutputCallbackRecord {
++            decompressionOutputCallback: Some(decompression_output_callback),
++            decompressionOutputRefCon: std::ptr::null_mut(),
++        };
++
++        let mut session_ptr: *mut VTDecompressionSession = std::ptr::null_mut();
++        // SAFETY: `fmt`, `decoder_spec`, `dest_attrs`, `callback_record`, and `session_ptr` are
++        // valid for the duration of `VTDecompressionSession::create`.
++        let status = unsafe {
++            VTDecompressionSession::create(
++                None,
++                fmt,
++                decoder_spec.as_deref().map(|d| d.as_opaque()),
++                Some(dest_attrs.as_opaque()),
++                &raw const callback_record,
++                NonNull::from(&mut session_ptr),
++            )
++        };
++
++        if status != 0 || session_ptr.is_null() {
++            return Err(DecodeError::VideoToolbox {
++                status,
++                context: "VTDecompressionSessionCreate failed".to_owned(),
++            });
++        }
++
++        // SAFETY: `VTDecompressionSession::create` follows the Create Rule (+1 retained).
++        let session = unsafe { CFRetained::from_raw(NonNull::new_unchecked(session_ptr)) };
++        let using_hw = query_using_hardware_decoder(&session);
++        self.using_hardware = using_hw;
++
++        #[expect(clippy::print_stderr)]
++        {
++            eprintln!(
++                "[videotoolbox] session created: stream={:?} codec={:?} using_hw={} mode={}",
++                self.debug_name,
++                self.codec,
++                using_hw,
++                if self.cpu_copy_mode {
++                    "cpu_nv12"
++                } else {
++                    "zero_copy_metal"
++                },
++            );
++        }
++
++        self.session = Some(session);
++        Ok(())
++    }
++
++    fn decode_payload(
++        &mut self,
++        payload: &[u8],
++        frame_info: FrameInfo,
++    ) -> DecodeResult<Option<Frame>> {
++        let Some(session) = self.session.as_ref() else {
++            return Err(DecodeError::WaitingForCodecDetails);
++        };
++        let Some(fmt) = self.format_desc.as_ref() else {
++            return Err(DecodeError::WaitingForCodecDetails);
++        };
++
++        if payload.is_empty() {
++            return Ok(None);
++        }
++
++        // Wrap `payload` without copying; `kCFAllocatorNull` prevents CoreMedia from freeing our
++        // Rust slice, which remains live for the full synchronous `decode_frame` call below.
++        let mut block_ptr: *mut CMBlockBuffer = std::ptr::null_mut();
++        // SAFETY: `payload` outlives `block_buf` and `sample_buf` within this function, and
++        // `kCFAllocatorNull` prevents CoreMedia from freeing `payload`.
++        let block_status = unsafe {
++            CMBlockBuffer::create_with_memory_block(
++                None,
++                payload.as_ptr().cast_mut().cast::<c_void>(),
++                payload.len(),
++                kCFAllocatorNull,
++                std::ptr::null(),
++                0,
++                payload.len(),
++                0,
++                NonNull::from(&mut block_ptr),
++            )
++        };
++        if block_status != 0 || block_ptr.is_null() {
++            return Err(DecodeError::VideoToolbox {
++                status: block_status,
++                context: "CMBlockBufferCreateWithMemoryBlock failed".to_owned(),
++            });
++        }
++        // SAFETY: `CMBlockBuffer::create_with_memory_block` follows the Create Rule (+1 retained).
++        let block_buf = unsafe { CFRetained::from_raw(NonNull::new_unchecked(block_ptr)) };
++
++        let timing = CMSampleTimingInfo {
++            duration: CMTime {
++                value: frame_info.duration.map_or(0, |d| d.0),
++                timescale: 1_000_000,
++                flags: objc2_core_media::CMTimeFlags::Valid,
++                epoch: 0,
++            },
++            presentationTimeStamp: CMTime {
++                value: frame_info.presentation_timestamp.0,
++                timescale: 1_000_000,
++                flags: objc2_core_media::CMTimeFlags::Valid,
++                epoch: 0,
++            },
++            decodeTimeStamp: CMTime {
++                value: frame_info
++                    .latest_decode_timestamp
++                    .unwrap_or(frame_info.presentation_timestamp)
++                    .0,
++                timescale: 1_000_000,
++                flags: objc2_core_media::CMTimeFlags::Valid,
++                epoch: 0,
++            },
++        };
++
++        let sample_size = payload.len();
++        let mut sb_ptr: *mut CMSampleBuffer = std::ptr::null_mut();
++        // SAFETY: `block_buf`, `fmt`, `timing`, and `sample_size` are valid for the duration of
++        // `CMSampleBuffer::create_ready`.
++        let sb_status = unsafe {
++            CMSampleBuffer::create_ready(
++                None,
++                Some(&block_buf),
++                Some(fmt),
++                1,
++                1,
++                &raw const timing,
++                1,
++                &raw const sample_size,
++                NonNull::from(&mut sb_ptr),
++            )
++        };
++        if sb_status != 0 || sb_ptr.is_null() {
++            return Err(DecodeError::VideoToolbox {
++                status: sb_status,
++                context: "CMSampleBufferCreateReady failed".to_owned(),
++            });
++        }
++        // SAFETY: `CMSampleBuffer::create_ready` follows the Create Rule (+1 retained).
++        let sample_buf = unsafe { CFRetained::from_raw(NonNull::new_unchecked(sb_ptr)) };
++
++        let mut slot = CallbackSlot { result: None };
++        let mut info_flags = VTDecodeInfoFlags::empty();
++
++        let t0 = Instant::now();
++        // SAFETY: With `VTDecodeFrameFlags::empty()`, `decode_frame` invokes
++        // `decompression_output_callback` synchronously before returning, so `&raw mut slot`
++        // remains valid for the entire callback lifetime.
++        let decode_status = unsafe {
++            session.decode_frame(
++                &sample_buf,
++                VTDecodeFrameFlags::empty(),
++                (&raw mut slot).cast::<c_void>(),
++                &raw mut info_flags,
++            )
++        };
++        let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
++
++        if decode_status != 0 {
++            return Err(DecodeError::VideoToolbox {
++                status: decode_status,
++                context: "VTDecompressionSessionDecodeFrame failed".to_owned(),
++            });
++        }
++
++        let Some(cb_res) = slot.result else {
++            return Ok(None);
++        };
++        let apple_pb = cb_res?;
++
++        self.frames_decoded += 1;
++        self.decode_times_ms.push(decode_ms);
++        if self.frames_decoded == 1
++            || self.decode_times_ms.len() >= 120
++            || self.last_log.elapsed() >= Duration::from_secs(3)
++        {
++            let win_s = self.last_log.elapsed().as_secs_f64().max(1e-6);
++            self.decode_times_ms.sort_by(f64::total_cmp);
++            let n = self.decode_times_ms.len();
++            let win_fps = n as f64 / win_s;
++            let p50 = self.decode_times_ms[n / 2];
++            let p95 = self.decode_times_ms[(n * 95 / 100).min(n - 1)];
++            #[expect(clippy::print_stderr)]
++            {
++                eprintln!(
++                    "[videotoolbox-perf] stream={:?} frames={} win_fps={win_fps:.1} dims={}x{} using_hw={} mode={} decode_p50_ms={p50:.2} decode_p95_ms={p95:.2}",
++                    self.debug_name,
++                    self.frames_decoded,
++                    apple_pb.width(),
++                    apple_pb.height(),
++                    self.using_hardware,
++                    if self.cpu_copy_mode {
++                        "cpu_nv12"
++                    } else {
++                        "zero_copy_metal"
++                    },
++                );
++            }
++            self.decode_times_ms.clear();
++            self.last_log = Instant::now();
++        }
++
++        let content = if self.cpu_copy_mode {
++            FrameContent::Decoded(apple_pb.to_decoded_nv12()?)
++        } else {
++            FrameContent::ApplePixelBuffer(apple_pb)
++        };
++
++        Ok(Some(Frame {
++            content,
++            info: frame_info,
++        }))
++    }
++}
++
++impl SyncDecoder for SyncVideoToolboxDecoder {
++    fn submit_chunk(
++        &mut self,
++        should_stop: &AtomicBool,
++        chunk: Chunk,
++        output_sender: &Sender<FrameResult>,
++    ) {
++        re_tracing::profile_function!();
++
++        if should_stop.load(Ordering::Relaxed) {
++            return;
++        }
++
++        if self.needs_keyframe && !chunk.is_sync {
++            return;
++        }
++
++        let frame_info = chunk.frame_info();
++
++        if self.is_annexb_stream && (chunk.is_sync || self.format_desc.is_none()) {
++            match format_description_from_annexb(&self.codec, &chunk.data) {
++                Ok(Some(new_fmt)) => {
++                    self.update_format_desc(new_fmt);
++                }
++                Ok(None) => {
++                    if self.format_desc.is_none() {
++                        return;
++                    }
++                }
++                Err(err) => {
++                    output_sender.send(Err(err)).ok();
++                    return;
++                }
++            }
++        }
++
++        if let Err(err) = self.ensure_session() {
++            output_sender.send(Err(err)).ok();
++            return;
++        }
++
++        let decode_result = if self.is_annexb_stream {
++            let mut avcc = std::mem::take(&mut self.avcc_scratch);
++            annexb_to_avcc(&self.codec, &chunk.data, &mut avcc);
++            let res = self.decode_payload(&avcc, frame_info);
++            self.avcc_scratch = avcc;
++            res
++        } else {
++            self.decode_payload(&chunk.data, frame_info)
++        };
++
++        match decode_result {
++            Ok(Some(frame)) => {
++                self.needs_keyframe = false;
++                output_sender.send(Ok(frame)).ok();
++            }
++            Ok(None) => {}
++            Err(err) => {
++                // On iOS background/foreground transitions, VideoToolbox invalidates existing
++                // sessions with `kVTInvalidSessionErr` (-12903). Drop the dead session and resume
++                // cleanly on the next keyframe.
++                if matches!(
++                    err,
++                    DecodeError::VideoToolbox { status, .. } if status == kVTInvalidSessionErr
++                ) {
++                    re_log::warn!(
++                        "{}: VideoToolbox session invalidated (-12903); resetting until next keyframe",
++                        self.debug_name
++                    );
++                    self.destroy_session();
++                    self.needs_keyframe = true;
++                }
++                output_sender.send(Err(err)).ok();
++            }
++        }
++    }
++
++    fn reset(&mut self, video_data_description: &VideoDataDescription) {
++        re_tracing::profile_function!();
++        // Keep the existing `VTDecompressionSession` warm across live-edge resets and seeks;
++        // only flush any delayed frames and re-sync on the next keyframe (session is only
++        // recreated if the stream format description actually changes).
++        if let Some(session) = self.session.as_ref() {
++            // SAFETY: `session` is a valid retained `VTDecompressionSession` owned by this thread.
++            unsafe {
++                let _ = session.finish_delayed_frames();
++            }
++        }
++        self.needs_keyframe = true;
++        self.configure_from_description(video_data_description);
++    }
++}
++
++fn query_using_hardware_decoder(session: &VTDecompressionSession) -> bool {
++    let mut val_ptr: *const CFType = std::ptr::null();
++    // SAFETY: `session` is a valid `VTDecompressionSession`, the property key is a static CFString,
++    // and `val_ptr` is a valid out-pointer.
++    let status = unsafe {
++        VTSessionCopyProperty(
++            session,
++            kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
++            None,
++            (&raw mut val_ptr).cast::<c_void>(),
++        )
++    };
++    if status != 0 || val_ptr.is_null() {
++        return false;
++    }
++    // SAFETY: `VTSessionCopyProperty` follows the Copy Rule (+1 retained).
++    let val = unsafe { CFRetained::from_raw(NonNull::new_unchecked(val_ptr.cast_mut())) };
++    CFEqual(Some(&*val), Some(CFBoolean::new(true)))
++}
+diff --git a/crates/utils/re_video/src/lib.rs b/crates/utils/re_video/src/lib.rs
+index 0751ccfca6..909ec00545 100644
+--- a/crates/utils/re_video/src/lib.rs
++++ b/crates/utils/re_video/src/lib.rs
+@@ -18,6 +18,8 @@ mod vp9;
+ pub use av1::{AV1_TEST_INTER_FRAME, AV1_TEST_KEYFRAME};
+ #[cfg(target_arch = "wasm32")]
+ pub use decode::WebVideoFrame;
++#[cfg(with_videotoolbox)]
++pub use decode::ApplePixelBuffer;
+ pub use decode::{
+     AsyncDecoder, Chunk, DecodeError, DecodeHardwareAcceleration, DecodeSettings,
+     DecodedFrameContent, Frame, FrameContent, FrameInfo, FrameResult, PixelFormat,
+@@ -64,6 +66,8 @@ pub fn enabled_features() -> &'static [&'static str] {
+         "ffmpeg",
+         #[cfg(feature = "nasm")]
+         "nasm",
++        #[cfg(feature = "videotoolbox")]
++        "videotoolbox",
+     ]
+ }
+ 
+diff --git a/crates/viewer_support/re_viewer_context/src/cache/video_stream_cache/test_player/mod.rs b/crates/viewer_support/re_viewer_context/src/cache/video_stream_cache/test_player/mod.rs
+index 6a70a7e674..efd22ce7ee 100644
+--- a/crates/viewer_support/re_viewer_context/src/cache/video_stream_cache/test_player/mod.rs
++++ b/crates/viewer_support/re_viewer_context/src/cache/video_stream_cache/test_player/mod.rs
+@@ -59,12 +59,13 @@ impl AsyncDecoder for TestDecoder {
+         re_quota_channel::send_crossbeam(&self.sample_tx, chunk.sample_idx).unwrap();
+ 
+         let frame = re_video::Frame {
+-            content: re_video::FrameContent {
++            content: re_video::DecodedFrameContent {
+                 data: Vec::new(),
+                 width: 0,
+                 height: 0,
+                 format: re_video::PixelFormat::Rgb8Unorm,
+-            },
++            }
++            .into(),
+             info: chunk.frame_info(),
+         };
+ 

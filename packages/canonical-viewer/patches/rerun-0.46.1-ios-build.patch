@@ -1,0 +1,303 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index fbd0a58f39..dfb0ece0aa 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -228,13 +228,10 @@ dav1d = { package = "re_rav1d", version = "0.1.3", default-features = false }
+ ecolor = "0.38.0"
+ eframe = { version = "0.38.0", default-features = false, features = [
+   "accesskit",
+-  "clipboard",
+   "experimental",
+   "inspection",
+   "links",
+   "system_fonts",
+-  "wayland",
+-  "x11",
+ ] }
+ egui = { version = "0.38.0", default-features = false, features = [
+   "callstack",
+@@ -407,12 +404,17 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+ ] }
+ objc2-audio-toolbox = { version = "0.3.2", default-features = false }
+ objc2-core-audio-types = { version = "0.3.2", default-features = false }
++objc2-core-foundation = { version = "0.3.2", default-features = false }
++objc2-core-media = { version = "0.3.2", default-features = false }
++objc2-core-video = { version = "0.3.2", default-features = false }
+ objc2-foundation = { version = "0.3.2", default-features = false, features = [
+   "std",
+   "NSArray",
+   "NSObject",
+   "NSString",
+ ] }
++objc2-metal = { version = "0.3.2", default-features = false }
++objc2-video-toolbox = { version = "0.3.2", default-features = false }
+ opentelemetry = { version = "0.32.0", features = ["metrics"] }
+ opentelemetry-appender-tracing = "0.32.0"
+ opentelemetry-http = "0.32.0"
+diff --git a/crates/panels/re_redap_browser/Cargo.toml b/crates/panels/re_redap_browser/Cargo.toml
+index 7c5a9e4b12..d8e44f5daf 100644
+--- a/crates/panels/re_redap_browser/Cargo.toml
++++ b/crates/panels/re_redap_browser/Cargo.toml
+@@ -49,7 +49,6 @@ egui_extras.workspace = true
+ egui_table.workspace = true
+ egui.workspace = true
+ futures.workspace = true
+-rfd = { workspace = true, features = ["file-handle-inner"] }
+ serde_json.workspace = true
+ serde.workspace = true
+ thiserror.workspace = true
+@@ -67,6 +66,9 @@ egui_kittest.workspace = true
+ serde_json.workspace = true
+ tempfile.workspace = true
+ 
++[target.'cfg(not(target_os = "ios"))'.dependencies]
++rfd = { workspace = true, features = ["file-handle-inner"] }
++
+ [target.'cfg(target_arch = "wasm32")'.dependencies]
+ re_web.workspace = true
+ wasm-bindgen.workspace = true
+diff --git a/crates/panels/re_redap_browser/src/source_field.rs b/crates/panels/re_redap_browser/src/source_field.rs
+index ee836ed050..fa5c3ba231 100644
+--- a/crates/panels/re_redap_browser/src/source_field.rs
++++ b/crates/panels/re_redap_browser/src/source_field.rs
+@@ -10,6 +10,7 @@ use re_ui::{UiExt as _, icons};
+ #[derive(Clone, Copy, Debug)]
+ pub struct FileKind {
+     /// The name of the file dialog filter, like "Rerun recording".
++    #[cfg_attr(target_os = "ios", expect(dead_code))]
+     pub name: &'static str,
+ 
+     /// The extension of the file, without the dot.
+@@ -70,6 +71,10 @@ impl FileDialog {
+                     }
+                 });
+             }
++            target_os = "ios" => {
++                let _ = (egui_ctx, kind);
++                re_log::warn!("File picker dialog is not supported on iOS yet.");
++            }
+             _ => {
+                 let Some(path) = rfd::FileDialog::new()
+                     .add_filter(kind.name, &[kind.extension])
+@@ -142,6 +147,9 @@ impl SourceCapabilities {
+     /// In the native viewer, a server on this machine that reads `file://` reads the file where it
+     /// is. Any other server gets the file uploaded, if it takes uploads.
+     fn file_picker(&self) -> Option<FilePicker> {
++        if cfg!(target_os = "ios") {
++            return None;
++        }
+         // A browser gives the file contents, never a path the server could read.
+         if cfg!(not(target_arch = "wasm32"))
+             && self.is_localhost
+diff --git a/crates/top/re_viewer/Cargo.toml b/crates/top/re_viewer/Cargo.toml
+index c7ef7fbccf..6cc83a013a 100644
+--- a/crates/top/re_viewer/Cargo.toml
++++ b/crates/top/re_viewer/Cargo.toml
+@@ -188,7 +188,6 @@ jiff.workspace = true
+ num-traits.workspace = true
+ parking_lot.workspace = true
+ rand.workspace = true
+-rfd = { workspace = true, features = ["file-handle-inner"] }
+ ron.workspace = true
+ serde = { workspace = true, features = ["derive"] }
+ serde_json.workspace = true
+@@ -213,6 +212,16 @@ re_perf_telemetry = { workspace = true, optional = true }
+ tempfile.workspace = true
+ tokio.workspace = true
+ 
++[target.'cfg(not(target_os = "ios"))'.dependencies]
++eframe = { workspace = true, default-features = false, features = ["clipboard"] }
++rfd = { workspace = true, features = ["file-handle-inner"] }
++
++[target.'cfg(target_os = "linux")'.dependencies]
++eframe = { workspace = true, default-features = false, features = [
++  "wayland",
++  "x11",
++] }
++
+ [target.'cfg(target_os = "macos")'.dependencies]
+ objc2.workspace = true
+ objc2-app-kit.workspace = true
+diff --git a/crates/top/re_viewer/src/app/command_handling.rs b/crates/top/re_viewer/src/app/command_handling.rs
+index bbb815e2bd..04463855af 100644
+--- a/crates/top/re_viewer/src/app/command_handling.rs
++++ b/crates/top/re_viewer/src/app/command_handling.rs
+@@ -1469,6 +1469,9 @@ impl AppCore {
+                         }
+                     } else {
+                         // Save all selected recordings to a folder:
++                        #[cfg(target_os = "ios")]
++                        re_log::warn!("Saving multiple recordings to a folder is not supported on iOS yet.");
++                        #[cfg(not(target_os = "ios"))]
+                         if let Some(folder) = rfd::FileDialog::new()
+                             .set_title("Save recordings to folder")
+                             .pick_folder()
+@@ -1606,7 +1609,7 @@ impl AppCore {
+         }
+     }
+ 
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
+     fn save_many_recordings(&mut self, stores: &[&EntityDb], folder: &std::path::Path) {
+         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ 
+@@ -1983,7 +1986,13 @@ pub(super) fn handle_time_ctrl_event(
+ }
+ 
+ /// [This may only be called on the main thread](https://docs.rs/rfd/latest/rfd/#macos-non-windowed-applications-async-and-threading).
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(target_os = "ios")]
++fn open_file_dialog_native(_: crate::MainThreadToken) -> Vec<std::path::PathBuf> {
++    re_log::warn!("Opening files via a system dialog is not supported on iOS yet.");
++    Vec::new()
++}
++
++#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
+ fn open_file_dialog_native(_: crate::MainThreadToken) -> Vec<std::path::PathBuf> {
+     re_tracing::profile_function!();
+ 
+@@ -2101,6 +2110,10 @@ fn save_entity_db(
+                 }
+             });
+         }
++        target_os = "ios" => {
++            let _ = (version, file_name, title, messages);
++            re_log::warn!("Saving recordings via a system dialog is not supported on iOS yet.");
++        }
+         _ => {
+             // Native
+             let path = {
+diff --git a/crates/top/re_viewer/src/app/profile_capture.rs b/crates/top/re_viewer/src/app/profile_capture.rs
+index ba4a25686b..0f94c60e06 100644
+--- a/crates/top/re_viewer/src/app/profile_capture.rs
++++ b/crates/top/re_viewer/src/app/profile_capture.rs
+@@ -126,6 +126,11 @@ enum ProfileTraceTarget {
+ impl ProfileTraceTarget {
+     fn save(self, view: &FrameView) {
+         match self {
++            #[cfg(target_os = "ios")]
++            Self::SaveDialog => {
++                re_log::warn!("Saving profile traces via a system dialog is not supported on iOS yet.");
++            }
++            #[cfg(not(target_os = "ios"))]
+             Self::SaveDialog => {
+                 let Some(path) = rfd::FileDialog::new()
+                     .set_file_name("rerun.puffin")
+diff --git a/crates/ui_tools/re_renderer/src/device_caps.rs b/crates/ui_tools/re_renderer/src/device_caps.rs
+index 669b0b644c..47ca3cb219 100644
+--- a/crates/ui_tools/re_renderer/src/device_caps.rs
++++ b/crates/ui_tools/re_renderer/src/device_caps.rs
+@@ -624,8 +624,8 @@ pub fn validate_graphics_backend_applicability(backend: wgpu::Backend) -> Result
+             // Using Angle Mac might actually run GL, but we don't enable this.
+             // TODO(gfx-rs/wgpu#5166): But if we get this wrong we might crash.
+             // TODO(gfx-rs/wgpu#5167): And we also can't query the config.
+-            if cfg!(target_os = "macos") {
+-                return Err("Cannot run with GL backend on Mac.");
++            if cfg!(target_os = "macos") || cfg!(target_os = "ios") {
++                return Err("Cannot run with GL backend on Apple platforms.");
+             }
+         }
+         wgpu::Backend::BrowserWebGpu => {
+diff --git a/crates/ui_tools/re_ui/Cargo.toml b/crates/ui_tools/re_ui/Cargo.toml
+index 7d1584ec45..95317f29f2 100644
+--- a/crates/ui_tools/re_ui/Cargo.toml
++++ b/crates/ui_tools/re_ui/Cargo.toml
+@@ -84,10 +84,17 @@ raw-window-handle.workspace = true
+ 
+ # Linux-specific
+ [target.'cfg(target_os = "linux")'.dependencies]
++eframe = { workspace = true, default-features = false, features = [
++  "wayland",
++  "x11",
++] }
+ thiserror.workspace = true
+ wayland-client.workspace = true
+ wayland-protocols = { workspace = true, features = ["client", "unstable"] }
+ 
++[target.'cfg(not(target_os = "ios"))'.dependencies]
++eframe = { workspace = true, default-features = false, features = ["clipboard"] }
++
+ 
+ [dev-dependencies]
+ egui_kittest.workspace = true
+diff --git a/crates/utils/re_capabilities/src/main_thread_token.rs b/crates/utils/re_capabilities/src/main_thread_token.rs
+index 58cf2fc264..0d59a372d2 100644
+--- a/crates/utils/re_capabilities/src/main_thread_token.rs
++++ b/crates/utils/re_capabilities/src/main_thread_token.rs
+@@ -26,10 +26,12 @@ impl MainThreadToken {
+     /// Only call this from `fn main`, or you may get weird runtime errors!
+     pub fn i_promise_i_am_on_the_main_thread() -> Self {
+         // On web there is no thread name.
+-        // On native the thread-name is always "main" in Rust,
++        // On iOS apps linked as a staticlib with a C/Swift `main()`, Rust's runtime did not
++        // name the main thread `"main"`, so `std::thread::current().name()` is `None`.
++        // On desktop native the thread-name is always "main" in Rust,
+         // but there is nothing preventing a user from also naming another thread "main".
+         // In any case, since `MainThreadToken` is just best-effort, we only check this in debug builds.
+-        #[cfg(not(target_arch = "wasm32"))]
++        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
+         re_log::debug_assert_eq!(
+             std::thread::current().name(),
+             Some("main"),
+diff --git a/crates/utils/re_tracing/Cargo.toml b/crates/utils/re_tracing/Cargo.toml
+index 624a00d7f4..8b82bddc39 100644
+--- a/crates/utils/re_tracing/Cargo.toml
++++ b/crates/utils/re_tracing/Cargo.toml
+@@ -40,6 +40,8 @@ puffin.workspace = true
+ # Optional dependencies:
+ puffin_http = { workspace = true, optional = true }
+ re_log = { workspace = true, optional = true }
++
++[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))'.dependencies]
+ rfd = { workspace = true, optional = true }
+ 
+ [target.'cfg(target_os = "linux")'.dependencies]
+diff --git a/crates/utils/re_tracing/src/server.rs b/crates/utils/re_tracing/src/server.rs
+index 4b5a4d1052..8277e2d42c 100644
+--- a/crates/utils/re_tracing/src/server.rs
++++ b/crates/utils/re_tracing/src/server.rs
+@@ -54,6 +54,7 @@ fn start_puffin_viewer() {
+         let cmd = format!("cargo install puffin_viewer && puffin_viewer --url {url}");
+         re_log::warn!("Failed to start puffin_viewer: {err}. Try connecting manually with:  {cmd}");
+ 
++        #[cfg(not(target_os = "ios"))]
+         rfd::MessageDialog::new()
+             .set_level(rfd::MessageLevel::Info)
+             .set_title("puffin_viewer required")
+diff --git a/crates/viewer_support/re_viewer_context/Cargo.toml b/crates/viewer_support/re_viewer_context/Cargo.toml
+index 2a0f64611a..c38ab4c3a1 100644
+--- a/crates/viewer_support/re_viewer_context/Cargo.toml
++++ b/crates/viewer_support/re_viewer_context/Cargo.toml
+@@ -80,7 +80,6 @@ ndarray.workspace = true
+ nohash-hasher.workspace = true
+ parking_lot = { workspace = true, features = ["serde"] }
+ rayon.workspace = true
+-rfd.workspace = true
+ serde.workspace = true
+ slotmap.workspace = true
+ smallvec.workspace = true
+@@ -98,6 +97,9 @@ wgpu.workspace = true
+ [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ tokio.workspace = true
+ 
++[target.'cfg(not(target_os = "ios"))'.dependencies]
++rfd.workspace = true
++
+ [target.'cfg(target_arch = "wasm32")'.dependencies]
+ re_async.workspace = true
+ re_web.workspace = true
+diff --git a/crates/viewer_support/re_viewer_context/src/file_dialog.rs b/crates/viewer_support/re_viewer_context/src/file_dialog.rs
+index 72579492e6..4b9a17707e 100644
+--- a/crates/viewer_support/re_viewer_context/src/file_dialog.rs
++++ b/crates/viewer_support/re_viewer_context/src/file_dialog.rs
+@@ -36,6 +36,10 @@ impl CommandSender {
+                     }
+                 });
+             }
++            target_os = "ios" => {
++                let _ = (file_name, title, data);
++                re_log::warn!("Saving files via a system dialog is not supported on iOS yet.");
++            }
+             _ => {
+                 // Native
+                 let path = {

@@ -1,0 +1,891 @@
+diff --git a/crates/ui_tools/re_renderer/Cargo.toml b/crates/ui_tools/re_renderer/Cargo.toml
+index 379082a7f8..78637eda80 100644
+--- a/crates/ui_tools/re_renderer/Cargo.toml
++++ b/crates/ui_tools/re_renderer/Cargo.toml
+@@ -102,6 +102,23 @@ tobj = { workspace = true, optional = true }
+ [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ notify.workspace = true
+ 
++[target.'cfg(target_os = "ios")'.dependencies]
++objc2.workspace = true
++objc2-core-foundation = { workspace = true, features = ["std", "CFBase"] }
++objc2-core-video = { workspace = true, features = [
++  "std",
++  "objc2",
++  "objc2-metal",
++  "CVBase",
++  "CVBuffer",
++  "CVImageBuffer",
++  "CVMetalTexture",
++  "CVMetalTextureCache",
++  "CVPixelBuffer",
++  "CVReturn",
++] }
++objc2-metal = { workspace = true, features = ["std", "MTLDevice", "MTLPixelFormat", "MTLTexture"] }
++
+ # web
+ [target.'cfg(target_arch = "wasm32")'.dependencies]
+ getrandom = { workspace = true, features = [
+diff --git a/crates/ui_tools/re_renderer/build.rs b/crates/ui_tools/re_renderer/build.rs
+index 68d9858717..7563b51844 100644
+--- a/crates/ui_tools/re_renderer/build.rs
++++ b/crates/ui_tools/re_renderer/build.rs
+@@ -125,6 +125,7 @@ fn main() {
+ 
+     // DO NOT USE `cfg!` for this, that would give you the host's platform!
+     let targets_wasm = get_and_track_env_var("CARGO_CFG_TARGET_FAMILY").unwrap() == "wasm";
++    let targets_ios = get_and_track_env_var("CARGO_CFG_TARGET_OS").unwrap() == "ios";
+ 
+     cfg_aliases::cfg_aliases! {
+         native: { not(target_arch = "wasm32") },
+@@ -132,7 +133,11 @@ fn main() {
+     }
+ 
+     println!("cargo::rustc-check-cfg=cfg(load_shaders_from_disk)");
+-    if environment == Environment::DeveloperInWorkspace && !is_release && !targets_wasm {
++    if environment == Environment::DeveloperInWorkspace
++        && !is_release
++        && !targets_wasm
++        && !targets_ios
++    {
+         // Enable hot shader reloading:
+         println!("cargo:rustc-cfg=load_shaders_from_disk");
+     }
+@@ -189,13 +194,16 @@ pub fn init() {
+ "#
+     .to_owned();
+ 
+-    let walker = WalkDir::new(shader_dir).into_iter();
++    let walker = WalkDir::new(&shader_dir).into_iter();
+     let entries = {
+-        let mut entries = walker
+-            .filter_entry(is_wgsl_or_dir)
+-            .filter_map(|entry| entry.ok())
+-            .filter(|entry| entry.file_type().is_file())
+-            .collect::<Vec<_>>();
++        let mut entries = Vec::new();
++        for entry in walker.filter_entry(is_wgsl_or_dir).filter_map(|e| e.ok()) {
++            if entry.file_type().is_dir() {
++                rerun_if_changed(entry.path());
++            } else if entry.file_type().is_file() {
++                entries.push(entry);
++            }
++        }
+         entries.sort_by(|a, b| a.path().cmp(b.path()));
+         entries
+     };
+diff --git a/crates/ui_tools/re_renderer/shader/conversions/yuv_converter_nv12_biplanar.wgsl b/crates/ui_tools/re_renderer/shader/conversions/yuv_converter_nv12_biplanar.wgsl
+new file mode 100644
+index 0000000000..17d3aea551
+--- /dev/null
++++ b/crates/ui_tools/re_renderer/shader/conversions/yuv_converter_nv12_biplanar.wgsl
+@@ -0,0 +1,94 @@
++#import <../types.wgsl>
++#import <../screen_triangle_vertex.wgsl>
++
++struct UniformBuffer {
++    yuv_layout: u32,
++    yuv_matrix_coefficients: u32,
++    target_texture_size: vec2u,
++    yuv_range: u32,
++
++    _padding: vec3f, // Satisfy `DownlevelFlags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED`
++};
++
++@group(0) @binding(0)
++var<uniform> uniform_buffer: UniformBuffer;
++
++@group(0) @binding(1)
++var y_texture: texture_2d<f32>;
++
++@group(0) @binding(2)
++var uv_texture: texture_2d<f32>;
++
++// see `enum YuvMatrixCoefficients`.
++const COEFFS_IDENTITY = 0u;
++const COEFFS_BT601 = 1u;
++const COEFFS_BT709 = 2u;
++
++// see `enum YuvRange`.
++const YUV_RANGE_LIMITED = 0u;
++const YUV_RANGE_FULL = 1u;
++
++fn srgb_from_yuv(yuv: vec3f, yuv_matrix_coefficients: u32, range: u32) -> vec3f {
++    var y: f32;
++    var u: f32;
++    var v: f32;
++
++    switch (range) {
++        case YUV_RANGE_LIMITED: {
++            y = (yuv[0] - 16.0) / 219.0;
++            u = (yuv[1] - 128.0) / 224.0;
++            v = (yuv[2] - 128.0) / 224.0;
++        }
++
++        case YUV_RANGE_FULL: {
++            y = yuv[0] / 255.0;
++            u = (yuv[1] - 128.0) / 255.0;
++            v = (yuv[2] - 128.0) / 255.0;
++        }
++
++        default: {
++            return ERROR_RGBA.rgb;
++        }
++    }
++
++    var rgb: vec3f;
++
++    switch (yuv_matrix_coefficients) {
++        case COEFFS_IDENTITY: {
++            rgb = vec3f(v + 0.5, y, u + 0.5);
++        }
++
++        case COEFFS_BT601: {
++            rgb.r = y + 1.402 * v;
++            rgb.g = y - 0.344 * u - 0.714 * v;
++            rgb.b = y + 1.772 * u;
++        }
++
++        case COEFFS_BT709: {
++            rgb.r = y + 1.575 * v;
++            rgb.g = y - 0.187 * u - 0.468 * v;
++            rgb.b = y + 1.856 * u;
++        }
++
++        default: {
++            return ERROR_RGBA.rgb;
++        }
++    }
++
++    return clamp(rgb, vec3f(0.0), vec3f(1.0));
++}
++
++@fragment
++fn fs_main(in: FragmentInput) -> @location(0) vec4f {
++    let coords = vec2u(vec2f(uniform_buffer.target_texture_size) * in.texcoord);
++
++    let y = textureLoad(y_texture, coords, 0).r * 255.0;
++    let uv = textureLoad(uv_texture, coords / 2u, 0).rg * 255.0;
++    let rgb = srgb_from_yuv(
++        vec3f(y, uv.x, uv.y),
++        uniform_buffer.yuv_matrix_coefficients,
++        uniform_buffer.yuv_range,
++    );
++
++    return vec4f(rgb, 1.0);
++}
+diff --git a/crates/ui_tools/re_renderer/src/context.rs b/crates/ui_tools/re_renderer/src/context.rs
+index 5b3e2c30fe..401eff550c 100644
+--- a/crates/ui_tools/re_renderer/src/context.rs
++++ b/crates/ui_tools/re_renderer/src/context.rs
+@@ -111,6 +111,10 @@ pub struct RenderContext {
+     pub cpu_write_gpu_read_belt: Mutex<CpuWriteGpuReadBelt>,
+     pub gpu_readback_belt: Mutex<GpuReadbackBelt>,
+ 
++    #[cfg(target_os = "ios")]
++    pub(crate) apple_metal_texture_cache:
++        Mutex<Option<crate::video::apple_metal::AppleMetalTextureCache>>,
++
+     /// List of unfinished queue submission via this context.
+     ///
+     /// This is currently only about submissions we do via the global encoder in [`ActiveFrameContext`]
+@@ -259,6 +263,8 @@ impl RenderContext {
+             texture_manager_3d: Default::default(),
+             cpu_write_gpu_read_belt,
+             gpu_readback_belt,
++            #[cfg(target_os = "ios")]
++            apple_metal_texture_cache: Mutex::new(None),
+             inflight_queue_submissions: Vec::new(),
+             active_frame,
+             frame_index_for_uncaptured_errors,
+diff --git a/crates/ui_tools/re_renderer/src/resource_managers/mod.rs b/crates/ui_tools/re_renderer/src/resource_managers/mod.rs
+index d943a02e14..a5458df266 100644
+--- a/crates/ui_tools/re_renderer/src/resource_managers/mod.rs
++++ b/crates/ui_tools/re_renderer/src/resource_managers/mod.rs
+@@ -24,9 +24,13 @@ pub use texture_3d::{
+ pub use texture_manager::{
+     AlphaChannelUsage, GpuTexture2D, TextureManager2D, TextureManager2DError,
+ };
++#[cfg(target_os = "ios")]
++pub use yuv_converter::Nv12BiplanarConversionTask;
+ pub use yuv_converter::{YuvMatrixCoefficients, YuvPixelLayout, YuvRange};
+ 
+ pub fn register_renderers(renderers: &mut crate::Renderers) {
+     renderers.register::<yuv_converter::YuvFormatConverter>();
++    #[cfg(target_os = "ios")]
++    renderers.register::<yuv_converter::Nv12BiplanarConverter>();
+     renderers.register::<bayer_converter::BayerFormatConverter>();
+ }
+diff --git a/crates/ui_tools/re_renderer/src/resource_managers/yuv_converter.rs b/crates/ui_tools/re_renderer/src/resource_managers/yuv_converter.rs
+index 4da616c43d..8fdbc55be9 100644
+--- a/crates/ui_tools/re_renderer/src/resource_managers/yuv_converter.rs
++++ b/crates/ui_tools/re_renderer/src/resource_managers/yuv_converter.rs
+@@ -589,3 +589,218 @@ impl Renderer for YuvFormatConverter {
+         Ok(())
+     }
+ }
++
++/// Conversion task for bi-planar NV12 textures (`R8Unorm` Y plane + `Rg8Unorm` UV plane),
++/// such as zero-copy `CVMetalTexture` planes imported from Apple `VideoToolbox`.
++#[cfg(target_os = "ios")]
++pub struct Nv12BiplanarConversionTask {
++    bind_group: GpuBindGroup,
++    target_texture: GpuTexture,
++}
++
++#[cfg(target_os = "ios")]
++impl DrawData for Nv12BiplanarConversionTask {
++    type Renderer = Nv12BiplanarConverter;
++
++    fn collect_drawables(
++        &self,
++        _view_info: &crate::renderer::DrawableCollectionViewInfo,
++        _collector: &mut crate::DrawableCollector<'_>,
++    ) {
++    }
++}
++
++#[cfg(target_os = "ios")]
++impl Nv12BiplanarConversionTask {
++    /// Creates a new bi-planar NV12 conversion task.
++    pub fn new(
++        ctx: &RenderContext,
++        yuv_range: YuvRange,
++        yuv_matrix_coefficients: YuvMatrixCoefficients,
++        y_plane: &GpuTexture,
++        uv_plane: &GpuTexture,
++        target_texture: &GpuTexture,
++    ) -> Result<Self, ImageDataToTextureError> {
++        let target_label = target_texture.creation_desc.label.clone();
++        let renderer = ctx.renderer::<Nv12BiplanarConverter>()?;
++
++        let uniform_buffer = create_and_fill_uniform_buffer(
++            ctx,
++            format!("{target_label}_nv12_biplanar_conversion").into(),
++            gpu_data::UniformBuffer {
++                yuv_layout: YuvPixelLayout::Y_UV420 as _,
++                yuv_matrix_coefficients: yuv_matrix_coefficients as _,
++                target_texture_size: [
++                    target_texture.creation_desc.size.width,
++                    target_texture.creation_desc.size.height,
++                ],
++                yuv_range: (yuv_range as u32).into(),
++                _end_padding: Default::default(),
++            },
++        );
++
++        let bind_group = ctx.gpu_resources.bind_groups.alloc(
++            &ctx.device,
++            &ctx.gpu_resources,
++            &BindGroupDesc {
++                label: "Nv12BiplanarConverter::bind_group".into(),
++                entries: smallvec![
++                    uniform_buffer,
++                    BindGroupEntry::DefaultTextureView(y_plane.handle),
++                    BindGroupEntry::DefaultTextureView(uv_plane.handle),
++                ],
++                layout: renderer.bind_group_layout,
++            },
++        );
++
++        Ok(Self {
++            bind_group,
++            target_texture: target_texture.clone(),
++        })
++    }
++
++    /// Runs the bi-planar NV12 → RGBA conversion pass on `before_view_builder_encoder`.
++    pub fn convert_input_data_to_texture(self, ctx: &RenderContext) -> Result<(), DrawError> {
++        let mut encoder = ctx.active_frame.before_view_builder_encoder.lock();
++        let mut pass = encoder
++            .get()
++            .begin_render_pass(&wgpu::RenderPassDescriptor {
++                label: Some(self.target_texture.creation_desc.label.get()),
++                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
++                    view: &self.target_texture.default_view,
++                    depth_slice: None,
++                    resolve_target: None,
++                    ops: wgpu::Operations {
++                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
++                        store: wgpu::StoreOp::Store,
++                    },
++                })],
++                ..Default::default()
++            });
++
++        ctx.renderer::<Nv12BiplanarConverter>()?.draw(
++            &ctx.gpu_resources.render_pipelines.resources(),
++            crate::draw_phases::DrawPhase::Opaque,
++            &mut pass,
++            &[DrawInstruction {
++                draw_data: &self,
++                drawables: &[],
++            }],
++        )
++    }
++}
++
++/// Renderer for bi-planar NV12 (`R8Unorm` Y + `Rg8Unorm` UV) → `Rgba8Unorm` conversion.
++#[cfg(target_os = "ios")]
++pub struct Nv12BiplanarConverter {
++    render_pipeline: GpuRenderPipelineHandle,
++    bind_group_layout: GpuBindGroupLayoutHandle,
++}
++
++#[cfg(target_os = "ios")]
++impl Renderer for Nv12BiplanarConverter {
++    type RendererDrawData = Nv12BiplanarConversionTask;
++
++    fn create_renderer(ctx: &RenderContext) -> Self {
++        let vertex_handle = screen_triangle_vertex_shader(ctx);
++
++        let bind_group_layout = ctx.gpu_resources.bind_group_layouts.get_or_create(
++            &ctx.device,
++            &BindGroupLayoutDesc {
++                label: "Nv12BiplanarConverter".into(),
++                entries: vec![
++                    wgpu::BindGroupLayoutEntry {
++                        binding: 0,
++                        visibility: wgpu::ShaderStages::FRAGMENT,
++                        ty: wgpu::BindingType::Buffer {
++                            ty: wgpu::BufferBindingType::Uniform,
++                            has_dynamic_offset: false,
++                            min_binding_size: (std::mem::size_of::<gpu_data::UniformBuffer>()
++                                as u64)
++                                .try_into()
++                                .ok(),
++                        },
++                        count: None,
++                    },
++                    // Plane 0: Y (`R8Unorm`)
++                    wgpu::BindGroupLayoutEntry {
++                        binding: 1,
++                        visibility: wgpu::ShaderStages::FRAGMENT,
++                        ty: wgpu::BindingType::Texture {
++                            multisampled: false,
++                            view_dimension: wgpu::TextureViewDimension::D2,
++                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
++                        },
++                        count: None,
++                    },
++                    // Plane 1: interleaved CbCr (`Rg8Unorm`)
++                    wgpu::BindGroupLayoutEntry {
++                        binding: 2,
++                        visibility: wgpu::ShaderStages::FRAGMENT,
++                        ty: wgpu::BindingType::Texture {
++                            multisampled: false,
++                            view_dimension: wgpu::TextureViewDimension::D2,
++                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
++                        },
++                        count: None,
++                    },
++                ],
++            },
++        );
++
++        let pipeline_layout = ctx.gpu_resources.pipeline_layouts.get_or_create(
++            ctx,
++            &PipelineLayoutDesc {
++                label: "Nv12BiplanarConverter".into(),
++                entries: vec![bind_group_layout],
++            },
++        );
++
++        let shader_modules = &ctx.gpu_resources.shader_modules;
++        let render_pipeline = ctx.gpu_resources.render_pipelines.get_or_create(
++            ctx,
++            &RenderPipelineDesc {
++                label: "Nv12BiplanarConverter::render_pipeline".into(),
++                pipeline_layout,
++                vertex_entrypoint: "main".into(),
++                vertex_handle,
++                fragment_entrypoint: "fs_main".into(),
++                fragment_handle: shader_modules.get_or_create(
++                    ctx,
++                    &include_shader_module!(
++                        "../../shader/conversions/yuv_converter_nv12_biplanar.wgsl"
++                    ),
++                ),
++                vertex_buffers: smallvec![],
++                render_targets: smallvec![Some(YuvFormatConversionTask::OUTPUT_FORMAT.into())],
++                primitive: wgpu::PrimitiveState::default(),
++                depth_stencil: None,
++                multisample: wgpu::MultisampleState::default(),
++            },
++        );
++
++        Self {
++            render_pipeline,
++            bind_group_layout,
++        }
++    }
++
++    fn draw(
++        &self,
++        render_pipelines: &crate::wgpu_resources::GpuRenderPipelinePoolAccessor<'_>,
++        _phase: crate::draw_phases::DrawPhase,
++        pass: &mut wgpu::RenderPass<'_>,
++        draw_instructions: &[DrawInstruction<'_, Self::RendererDrawData>],
++    ) -> Result<(), DrawError> {
++        let pipeline = render_pipelines.get(self.render_pipeline)?;
++
++        pass.set_pipeline(pipeline);
++
++        for DrawInstruction { draw_data, .. } in draw_instructions {
++            pass.set_bind_group(0, &draw_data.bind_group, &[]);
++            pass.draw(0..3, 0..1);
++        }
++
++        Ok(())
++    }
++}
+diff --git a/crates/ui_tools/re_renderer/src/video/apple_metal.rs b/crates/ui_tools/re_renderer/src/video/apple_metal.rs
+new file mode 100644
+index 0000000000..8e318045ca
+--- /dev/null
++++ b/crates/ui_tools/re_renderer/src/video/apple_metal.rs
+@@ -0,0 +1,286 @@
++//! Zero-copy `CVPixelBuffer` → `CVMetalTextureCache` → `wgpu::Texture` import for Apple Metal.
++
++#![cfg(target_os = "ios")]
++#![expect(unsafe_code)]
++
++use std::ptr::NonNull;
++
++use objc2_core_foundation::CFRetained;
++use objc2_core_video::{
++    CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBuffer,
++    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidthOfPlane,
++};
++use objc2_metal::{MTLPixelFormat, MTLTextureType};
++use re_video::player::VideoPlayerError;
++
++use crate::RenderContext;
++use crate::resource_managers::{
++    Nv12BiplanarConversionTask, SourceImageDataFormat, YuvMatrixCoefficients, YuvPixelLayout,
++    YuvRange,
++};
++use crate::wgpu_resources::{GpuTexture, GpuTexturePool, TextureDesc};
++
++/// Keeps a `CVMetalTexture` and its backing `CVPixelBuffer` alive until `wgpu` finishes executing
++/// every command buffer that referenced the imported `MTLTexture`.
++struct HeldMetalFrame {
++    _cv_tex: CFRetained<CVMetalTexture>,
++    _pixel_buffer: CFRetained<CVPixelBuffer>,
++}
++
++// SAFETY: `CFRetained<CVMetalTexture>` and `CFRetained<CVPixelBuffer>` are reference-counted
++// CoreFoundation objects dropped once GPU work completes.
++unsafe impl Send for HeldMetalFrame {}
++// SAFETY: Read-only GPU lifetime references are safe to share across threads.
++unsafe impl Sync for HeldMetalFrame {}
++
++/// Per-device `CVMetalTextureCache` wrapper owned by [`RenderContext`].
++pub(crate) struct AppleMetalTextureCache {
++    cache: CFRetained<CVMetalTextureCache>,
++}
++
++// SAFETY: Access to `AppleMetalTextureCache` is serialized behind a `Mutex` on `RenderContext`.
++unsafe impl Send for AppleMetalTextureCache {}
++// SAFETY: Access to `AppleMetalTextureCache` is serialized behind a `Mutex` on `RenderContext`.
++unsafe impl Sync for AppleMetalTextureCache {}
++
++impl AppleMetalTextureCache {
++    /// Attempts to create a `CVMetalTextureCache` bound to the `wgpu::Device`'s underlying Metal
++    /// device. Returns `Ok(None)` if the device is not using the Metal backend.
++    pub fn try_new(device: &wgpu::Device) -> Result<Option<Self>, VideoPlayerError> {
++        // SAFETY: `as_hal` returns a guard borrowing the Metal HAL device while alive.
++        let Some(hal_device) = (unsafe { device.as_hal::<wgpu::hal::api::Metal>() }) else {
++            return Ok(None);
++        };
++        let mtl_device = hal_device.raw_device();
++
++        let mut cache_ptr: *mut CVMetalTextureCache = std::ptr::null_mut();
++        // SAFETY: `mtl_device` is a valid `MTLDevice` and `cache_ptr` is a valid out-pointer.
++        let status = unsafe {
++            CVMetalTextureCache::create(None, None, mtl_device, None, NonNull::from(&mut cache_ptr))
++        };
++        if status != 0 || cache_ptr.is_null() {
++            return Err(VideoPlayerError::TextureUploadError(format!(
++                "CVMetalTextureCacheCreate failed with CVReturn {status}"
++            )));
++        }
++
++        // SAFETY: `CVMetalTextureCache::create` follows the Create Rule (+1 retained).
++        let cache = unsafe { CFRetained::from_raw(NonNull::new_unchecked(cache_ptr)) };
++        Ok(Some(Self { cache }))
++    }
++
++    fn import_plane(
++        &self,
++        device: &wgpu::Device,
++        textures: &GpuTexturePool,
++        apple_pb: &re_video::ApplePixelBuffer,
++        plane_index: usize,
++        mtl_format: MTLPixelFormat,
++        wgpu_format: wgpu::TextureFormat,
++        label: &'static str,
++    ) -> Result<GpuTexture, VideoPlayerError> {
++        let pb = apple_pb.cv_pixel_buffer();
++        let width = CVPixelBufferGetWidthOfPlane(pb, plane_index);
++        let height = CVPixelBufferGetHeightOfPlane(pb, plane_index);
++        if width == 0 || height == 0 {
++            return Err(VideoPlayerError::TextureUploadError(format!(
++                "CVPixelBuffer plane {plane_index} has zero dimensions ({width}x{height})"
++            )));
++        }
++
++        let mut cv_tex_ptr: *mut CVMetalTexture = std::ptr::null_mut();
++        // SAFETY: `self.cache` and `pb` are valid retained CoreVideo objects and `plane_index` is
++        // in range for this bi-planar pixel buffer.
++        let status = unsafe {
++            CVMetalTextureCache::create_texture_from_image(
++                None,
++                &self.cache,
++                pb,
++                None,
++                mtl_format,
++                width,
++                height,
++                plane_index,
++                NonNull::from(&mut cv_tex_ptr),
++            )
++        };
++        if status != 0 || cv_tex_ptr.is_null() {
++            return Err(VideoPlayerError::TextureUploadError(format!(
++                "CVMetalTextureCacheCreateTextureFromImage(plane={plane_index}) failed with CVReturn {status}"
++            )));
++        }
++
++        // SAFETY: `create_texture_from_image` follows the Create Rule (+1 retained).
++        let cv_tex = unsafe { CFRetained::from_raw(NonNull::new_unchecked(cv_tex_ptr)) };
++        let Some(mtl_tex) = CVMetalTextureGetTexture(&cv_tex) else {
++            return Err(VideoPlayerError::TextureUploadError(format!(
++                "CVMetalTextureGetTexture(plane={plane_index}) returned null"
++            )));
++        };
++
++        let held = HeldMetalFrame {
++            _cv_tex: cv_tex,
++            _pixel_buffer: apple_pb.retained_cv_pixel_buffer(),
++        };
++
++        let width_u32 = width as u32;
++        let height_u32 = height as u32;
++        // SAFETY: `mtl_tex` matches `wgpu_format`, `MTLTextureType::Type2D`, and `width_u32 x height_u32`;
++        // `held` keeps the `CVMetalTexture` and `CVPixelBuffer` alive until wgpu finishes all GPU work.
++        let hal_tex = unsafe {
++            wgpu::hal::metal::Device::texture_from_raw(
++                mtl_tex,
++                wgpu_format,
++                MTLTextureType::Type2D,
++                1,
++                1,
++                wgpu::hal::CopyExtent {
++                    width: width_u32,
++                    height: height_u32,
++                    depth: 1,
++                },
++                Some(Box::new(move || drop(held))),
++            )
++        };
++
++        let size = wgpu::Extent3d {
++            width: width_u32,
++            height: height_u32,
++            depth_or_array_layers: 1,
++        };
++        let usage = wgpu::TextureUsages::TEXTURE_BINDING;
++        // SAFETY: `hal_tex` was created on `device`'s Metal backend with matching descriptor and
++        // read-only `RESOURCE` usage.
++        let wgpu_tex = unsafe {
++            device.create_texture_from_hal::<wgpu::hal::api::Metal>(
++                hal_tex,
++                &wgpu::TextureDescriptor {
++                    label: Some(label),
++                    size,
++                    mip_level_count: 1,
++                    sample_count: 1,
++                    dimension: wgpu::TextureDimension::D2,
++                    format: wgpu_format,
++                    usage,
++                    view_formats: &[],
++                },
++                wgpu::TextureUses::RESOURCE,
++            )
++        };
++
++        let pool_desc = TextureDesc {
++            label: label.into(),
++            size,
++            mip_level_count: 1,
++            sample_count: 1,
++            dimension: wgpu::TextureDimension::D2,
++            format: wgpu_format,
++            usage,
++        };
++
++        Ok(textures.wrap_external(&pool_desc, wgpu_tex))
++    }
++
++    /// Imports plane 0 (Y, `R8Unorm`) and plane 1 (`CbCr`, `Rg8Unorm`) of an NV12 `CVPixelBuffer`
++    /// with zero CPU pixel copy.
++    pub fn import_nv12_planes(
++        &self,
++        device: &wgpu::Device,
++        textures: &GpuTexturePool,
++        apple_pb: &re_video::ApplePixelBuffer,
++    ) -> Result<(GpuTexture, GpuTexture), VideoPlayerError> {
++        re_tracing::profile_function!();
++
++        let plane_count = CVPixelBufferGetPlaneCount(apple_pb.cv_pixel_buffer());
++        if plane_count < 2 {
++            return Err(VideoPlayerError::TextureUploadError(format!(
++                "Expected bi-planar NV12 CVPixelBuffer, got {plane_count} planes"
++            )));
++        }
++
++        // Flush previously returned textures back to CoreVideo before creating new ones.
++        self.cache.flush(0);
++
++        let y_plane = self.import_plane(
++            device,
++            textures,
++            apple_pb,
++            0,
++            MTLPixelFormat::R8Unorm,
++            wgpu::TextureFormat::R8Unorm,
++            "vt_nv12_y",
++        )?;
++        let uv_plane = self.import_plane(
++            device,
++            textures,
++            apple_pb,
++            1,
++            MTLPixelFormat::RG8Unorm,
++            wgpu::TextureFormat::Rg8Unorm,
++            "vt_nv12_uv",
++        )?;
++
++        Ok((y_plane, uv_plane))
++    }
++}
++
++/// Imports an [`re_video::ApplePixelBuffer`] directly into Metal textures via `CVMetalTextureCache`
++/// and runs the bi-planar NV12 → RGBA conversion shader into `target_texture`.
++///
++/// Falls back to CPU NV12 upload only if the active wgpu backend is not Metal.
++pub(super) fn copy_apple_pixel_buffer_to_texture(
++    ctx: &RenderContext,
++    apple_pb: &re_video::ApplePixelBuffer,
++    target_texture: &GpuTexture,
++) -> Result<SourceImageDataFormat, VideoPlayerError> {
++    re_tracing::profile_function!();
++
++    let (y_plane, uv_plane) = {
++        let mut cache_guard = ctx.apple_metal_texture_cache.lock();
++        if cache_guard.is_none() {
++            *cache_guard = AppleMetalTextureCache::try_new(&ctx.device)?;
++        }
++
++        let Some(cache) = cache_guard.as_ref() else {
++            drop(cache_guard);
++            // Non-Metal backend fallback (e.g. Vulkan/GL on macOS): copy NV12 on CPU.
++            let decoded = apple_pb
++                .to_decoded_nv12()
++                .map_err(|err| VideoPlayerError::TextureUploadError(err.to_string()))?;
++            return super::chunk_decoder::copy_decoded_video_frame_to_texture(
++                ctx,
++                &decoded,
++                target_texture,
++            );
++        };
++
++        cache.import_nv12_planes(&ctx.device, &ctx.gpu_resources.textures, apple_pb)?
++    };
++
++    let range = match apple_pb.range() {
++        re_video::YuvRange::Limited => YuvRange::Limited,
++        re_video::YuvRange::Full => YuvRange::Full,
++    };
++    let coefficients = match apple_pb.coefficients() {
++        re_video::YuvMatrixCoefficients::Identity => YuvMatrixCoefficients::Identity,
++        re_video::YuvMatrixCoefficients::Bt601 => YuvMatrixCoefficients::Bt601,
++        re_video::YuvMatrixCoefficients::Bt709 => YuvMatrixCoefficients::Bt709,
++    };
++
++    Nv12BiplanarConversionTask::new(
++        ctx,
++        range,
++        coefficients,
++        &y_plane,
++        &uv_plane,
++        target_texture,
++    )?
++    .convert_input_data_to_texture(ctx)
++    .map_err(|err| VideoPlayerError::TextureUploadError(err.to_string()))?;
++
++    Ok(SourceImageDataFormat::Yuv {
++        layout: YuvPixelLayout::Y_UV420,
++        coefficients,
++        range,
++    })
++}
+diff --git a/crates/ui_tools/re_renderer/src/video/chunk_decoder.rs b/crates/ui_tools/re_renderer/src/video/chunk_decoder.rs
+index 0d9bf0309e..1ea49abf60 100644
+--- a/crates/ui_tools/re_renderer/src/video/chunk_decoder.rs
++++ b/crates/ui_tools/re_renderer/src/video/chunk_decoder.rs
+@@ -63,6 +63,10 @@ fn gpu_texture_format_for_frame_content(content: &FrameContent) -> wgpu::Texture
+             FrameContent::WebVideoFrame(_) => wgpu::TextureFormat::Rgba8Unorm,
+             FrameContent::Decoded(content) => gpu_texture_format_for_decoded_frame_content(content),
+         },
++        target_os = "ios" => match content {
++            FrameContent::ApplePixelBuffer(_) => wgpu::TextureFormat::Rgba8Unorm,
++            FrameContent::Decoded(content) => gpu_texture_format_for_decoded_frame_content(content),
++        },
+         _ => gpu_texture_format_for_decoded_frame_content(content),
+     }
+ }
+@@ -135,6 +139,14 @@ pub fn copy_frame_to_texture(
+                 copy_decoded_video_frame_to_texture(ctx, frame, target_texture)
+             }
+         },
++        target_os = "ios" => match frame {
++            FrameContent::ApplePixelBuffer(frame) => {
++                super::apple_metal::copy_apple_pixel_buffer_to_texture(ctx, frame, target_texture)
++            }
++            FrameContent::Decoded(frame) => {
++                copy_decoded_video_frame_to_texture(ctx, frame, target_texture)
++            }
++        },
+         _ => copy_decoded_video_frame_to_texture(ctx, frame, target_texture),
+     }
+ }
+@@ -176,7 +188,7 @@ fn copy_web_video_frame_to_texture(
+     ))
+ }
+ 
+-fn copy_decoded_video_frame_to_texture(
++pub(super) fn copy_decoded_video_frame_to_texture(
+     ctx: &RenderContext,
+     frame: &DecodedFrameContent,
+     target_texture: &GpuTexture,
+@@ -228,6 +240,7 @@ fn copy_decoded_video_frame_to_texture(
+                 re_video::YuvPixelLayout::Y_U_V444 => YuvPixelLayout::Y_U_V444,
+                 re_video::YuvPixelLayout::Y_U_V422 => YuvPixelLayout::Y_U_V422,
+                 re_video::YuvPixelLayout::Y_U_V420 => YuvPixelLayout::Y_U_V420,
++                re_video::YuvPixelLayout::Y_UV420 => YuvPixelLayout::Y_UV420,
+                 re_video::YuvPixelLayout::Y400 => YuvPixelLayout::Y400,
+             },
+             coefficients: match coefficients {
+diff --git a/crates/ui_tools/re_renderer/src/video/mod.rs b/crates/ui_tools/re_renderer/src/video/mod.rs
+index 6a56e815d1..086cb09fdf 100644
+--- a/crates/ui_tools/re_renderer/src/video/mod.rs
++++ b/crates/ui_tools/re_renderer/src/video/mod.rs
+@@ -1,3 +1,5 @@
++#[cfg(target_os = "ios")]
++pub(crate) mod apple_metal;
+ mod chunk_decoder;
+ 
+ use std::collections::hash_map::Entry;
+diff --git a/crates/ui_tools/re_renderer/src/wgpu_resources/dynamic_resource_pool.rs b/crates/ui_tools/re_renderer/src/wgpu_resources/dynamic_resource_pool.rs
+index 2b5c2117a6..972da5d5fa 100644
+--- a/crates/ui_tools/re_renderer/src/wgpu_resources/dynamic_resource_pool.rs
++++ b/crates/ui_tools/re_renderer/src/wgpu_resources/dynamic_resource_pool.rs
+@@ -23,6 +23,7 @@ pub struct DynamicResource<Handle, Desc: Debug, Res> {
+     pub inner: Res,
+     pub creation_desc: Desc,
+     pub handle: Handle,
++    allow_reuse: bool,
+ }
+ 
+ impl<Handle, Desc, Res> std::ops::Deref for DynamicResource<Handle, Desc, Res>
+@@ -121,6 +122,35 @@ where
+                 inner: inner_resource,
+                 creation_desc: desc.clone(),
+                 handle,
++                allow_reuse: desc.allow_reuse(),
++            })
++        });
++
++        state.all_resources[handle].clone()
++    }
++
++    /// Inserts an externally created resource into the pool without reusing previously freed
++    /// entries and without ever recycling it on drop.
++    #[cfg(target_os = "ios")]
++    pub fn insert_unpooled(
++        &self,
++        desc: &Desc,
++        inner_resource: Res,
++    ) -> Arc<DynamicResource<Handle, Desc, Res>> {
++        re_tracing::profile_function!();
++        let mut state = self.state.write();
++
++        self.total_resource_size_in_bytes.fetch_add(
++            desc.resource_size_in_bytes(),
++            std::sync::atomic::Ordering::Relaxed,
++        );
++
++        let handle = state.all_resources.insert_with_key(|handle| {
++            Arc::new(DynamicResource {
++                inner: inner_resource,
++                creation_desc: desc.clone(),
++                handle,
++                allow_reuse: false,
+             })
+         });
+ 
+@@ -185,7 +215,7 @@ where
+         // get temporarily get back down to 1 without dropping the last user available copy of the Arc<Handle>.
+         state.all_resources.retain(|_, resource| {
+             if Arc::strong_count(resource) == 1 {
+-                if resource.creation_desc.allow_reuse() {
++                if resource.allow_reuse {
+                     state
+                         .last_frame_deallocated
+                         .entry(resource.creation_desc.clone())
+diff --git a/crates/ui_tools/re_renderer/src/wgpu_resources/texture_pool.rs b/crates/ui_tools/re_renderer/src/wgpu_resources/texture_pool.rs
+index c1617f23f2..b50c997830 100644
+--- a/crates/ui_tools/re_renderer/src/wgpu_resources/texture_pool.rs
++++ b/crates/ui_tools/re_renderer/src/wgpu_resources/texture_pool.rs
+@@ -120,6 +120,22 @@ impl GpuTexturePool {
+         })
+     }
+ 
++    /// Wraps an externally imported `wgpu::Texture` (e.g. a zero-copy `CVMetalTexture`) in a
++    /// non-reusable pool handle so it can be referenced by bind groups without ever being recycled
++    /// across frames.
++    #[cfg(target_os = "ios")]
++    pub fn wrap_external(&self, desc: &TextureDesc, texture: wgpu::Texture) -> GpuTexture {
++        re_tracing::profile_function!();
++        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
++        self.pool.insert_unpooled(
++            desc,
++            GpuTextureInternal {
++                texture,
++                default_view: view,
++            },
++        )
++    }
++
+     /// Called by `RenderContext` every frame. Updates statistics and may free unused textures.
+     pub fn begin_frame(&mut self, frame_index: u64) {
+         self.pool
+diff --git a/crates/ui_tools/re_renderer/src/workspace_shaders.rs b/crates/ui_tools/re_renderer/src/workspace_shaders.rs
+index 458cd9e12b..959326beca 100644
+--- a/crates/ui_tools/re_renderer/src/workspace_shaders.rs
++++ b/crates/ui_tools/re_renderer/src/workspace_shaders.rs
+@@ -37,6 +37,12 @@ pub fn init() {
+         fs.create_file(virtpath, content).unwrap();
+     }
+ 
++    {
++        let virtpath = Path::new("shader/conversions/yuv_converter_nv12_biplanar.wgsl");
++        let content = include_str!("../shader/conversions/yuv_converter_nv12_biplanar.wgsl").into();
++        fs.create_file(virtpath, content).unwrap();
++    }
++
+     {
+         let virtpath = Path::new("shader/copy_depth.wgsl");
+         let content = include_str!("../shader/copy_depth.wgsl").into();

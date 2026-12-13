@@ -1,0 +1,24 @@
+[package]
+name = "rerun-ios"
+description = "The canonical viewer as an iOS static library: rerun_ios_main and a C ABI for a native host app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rerun_ios"
+# staticlib for the Xcode app; rlib so the launch-argument tests run on the host.
+crate-type = ["staticlib", "rlib"]
+
+# The viewer only on iOS: on the host this crate is the launch-argument parser and its tests.
+[target.'cfg(target_os = "ios")'.dependencies]
+canonical-viewer = { path = "../app" }
+re_build_info.workspace = true
+re_log = { workspace = true, features = ["setup"] }
+re_memory.workspace = true
+re_video = { workspace = true, features = ["videotoolbox"] }
+re_viewer.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

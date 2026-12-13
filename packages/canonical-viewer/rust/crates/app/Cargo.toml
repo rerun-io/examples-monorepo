@@ -20,8 +20,8 @@ re_log.workspace = true
 re_viewer.workspace = true
 
 # The `rerun-canonical` binary (main.rs) and its runtime. The library (EXTENSIONS + hooks) also builds for wasm32, where
-# crates/web links it into the web viewer.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# crates/web links it into the web viewer, and for iOS, where crates/ios links it into an app.
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
 mimalloc.workspace = true
 re_build_info.workspace = true
 re_error.workspace = true

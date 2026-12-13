@@ -1,8 +1,8 @@
 #!/bin/zsh
 # Build SlamViewer (slam-rs + the native Rerun viewer in one app), sign it and install it on one device.
 # Two Rust static libraries each carry a copy of std, so slam-rs is first pre-linked (ld -r) into one object whose only
-# global symbols are its C ABI (slam_ios_*); the viewer's librerun_ios.a (rerun-ios-native fork, prebuilt on the Mac
-# mini) then links beside it.
+# global symbols are its C ABI (slam_ios_*); the canonical viewer's librerun_ios.a (packages/canonical-viewer,
+# tools/build_ios.sh) then links beside it. RERUN_IOS_LIB=<path> links a prebuilt library instead.
 # Usage: scripts/build-viewer.sh <device udid>     (signed, installed on the device)
 #        scripts/build-viewer.sh sim <sim udid>    (simulator build, installed in that booted simulator)
 set -eu
@@ -17,7 +17,12 @@ fi
 TARGET=$TARGET "$APPLE/scripts/build-rust.sh" gpu-wgpu,viewer
 OUTDIR="$APPLE/build/viewer-$TARGET"; mkdir -p "$OUTDIR"
 LIB="$ROOT/target/$TARGET/release/libslam_rs_ios.a"
-RERUN_LIB=/Volumes/cvbuild/rerun-ios-native/target/$TARGET/release/librerun_ios.a
+# The Mac mini's rustup toolchain (as build-rust.sh) until the pixi lane canonical-viewer-ios-build is locked.
+export RUSTUP_HOME=${RUSTUP_HOME:-/Volumes/cvbuild/rustup} CARGO_HOME=${CARGO_HOME:-/Volumes/cvbuild/cargo}
+export PATH=$CARGO_HOME/bin:$PATH CARGO_TOOLCHAIN=${CARGO_TOOLCHAIN:-1.98.1}
+if [ -n "${RERUN_IOS_LIB:-}" ]; then RERUN_LIB=$RERUN_IOS_LIB
+else RERUN_LIB=$("$ROOT/packages/canonical-viewer/tools/build_ios.sh" $([ $SIM = 1 ] && echo sim || echo device) | tail -1); fi
+ls -l "$RERUN_LIB" | awk '{print "viewer library bytes", $5}'
 # The C ABI of crates/slam-rs-ios (lib.rs, viewer.rs).
 printf '%s\n' _slam_ios_replay _slam_ios_free _slam_ios_progress _slam_ios_stop _slam_ios_start_viewer \
   _slam_ios_viewer_replay _slam_live_start _slam_live_push_gyro _slam_live_push_accel _slam_live_push_frame \

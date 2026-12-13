@@ -28,6 +28,10 @@ RERUN_PATCHES: tuple[str, ...] = (
     "patches/re_log_encoding-0.46.1-shared-schema-fields.patch",  # catalog index memory: share equal schema Arrow fields
     "patches/rerun-0.46.1-headless-render-every-step.patch",  # headless viewer draws every step so GPU picks never read stale slots
     "patches/re_view_spatial-0.46.1-pickable-rect-exports.patch",  # extension visualizers attach stock pickable rects
+    "patches/rerun-0.46.1-ios-build.patch",  # iOS: no rfd file dialogs, no clipboard/wayland/x11 eframe features, unnamed main thread
+    "patches/re_viewer-0.46.1-ios-host-bridge.patch",  # iOS: safe-area insets for a host overlay, close all recordings, narrow top bar
+    "patches/re_video-0.46.1-videotoolbox.patch",  # iOS: H.264/H.265 through VideoToolbox (no ffmpeg on iOS)
+    "patches/re_renderer-0.46.1-ios-metal-video.patch",  # iOS: VideoToolbox CVPixelBuffer (NV12) to a wgpu texture through Metal
 )
 APPROVED_LARGE_PATCHES: tuple[str, ...] = (
     "patches/rerun-0.46.1-proxy-slow-reader.patch",
@@ -48,6 +52,7 @@ class PatchedCrate:
 
 PATCHED_CRATES: tuple[PatchedCrate, ...] = (
     PatchedCrate("wgpu", "30.0.0", "6d8f4bd44d92da5270f03409dba9f952dab24f128e05d6a554926101d1bf9114", "patches/wgpu-30.0.0-webgpu-subgroups.patch"),
+    PatchedCrate("winit", "0.30.13", "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d", "patches/winit-0.30.13-ios-uiscene.patch"),
     PatchedCrate("re_rav1d", "0.1.3", "e5eb64c43c68024d96d99d52ef0525030d17bdcc6a6b4ddba048ec8f713c91fc", "patches/re_rav1d-0.1.3-wasm-libc.patch"),
 )
 

@@ -1,0 +1,112 @@
+--- a/src/platform_impl/ios/event_loop.rs
++++ b/src/platform_impl/ios/event_loop.rs
+@@ -150,6 +150,7 @@
+     _did_enter_background_observer: Retained<NSObject>,
+     _will_terminate_observer: Retained<NSObject>,
+     _did_receive_memory_warning_observer: Retained<NSObject>,
++    _scene_will_connect_observer: Retained<NSObject>,
+ }
+ 
+ #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+@@ -255,6 +256,15 @@
+             },
+         );
+ 
++        // UIScene life cycle: the window winit made during launch has no
++        // scene yet; hand it the one UIKit is connecting. See `WinitUIWindow::new`.
++        let scene_will_connect = objc2_foundation::NSString::from_str("UISceneWillConnectNotification");
++        let _scene_will_connect_observer = create_observer(&center, &scene_will_connect, move |n| {
++            if let Some(scene) = unsafe { n.object() } {
++                super::window::attach_pending_windows(&scene);
++            }
++        });
++
+         Ok(EventLoop {
+             mtm,
+             sender,
+@@ -267,6 +277,7 @@
+             _did_enter_background_observer,
+             _will_terminate_observer,
+             _did_receive_memory_warning_observer,
++            _scene_will_connect_observer,
+         })
+     }
+ 
+--- a/src/platform_impl/ios/window.rs
++++ b/src/platform_impl/ios/window.rs
+@@ -73,6 +73,59 @@
+     }
+ );
+ 
++thread_local! {
++    /// Windows created before UIKit connected a scene (see `WinitUIWindow::new`).
++    static PENDING_SCENE_WINDOWS: std::cell::RefCell<Vec<Retained<WinitUIWindow>>> =
++        const { std::cell::RefCell::new(Vec::new()) };
++}
++
++/// The first connected `UIWindowScene`, if UIKit has connected one yet.
++fn connected_window_scene() -> Option<Retained<AnyObject>> {
++    unsafe {
++        let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
++        if app.is_null() {
++            return None;
++        }
++        let scenes: Option<Retained<AnyObject>> = msg_send_id![app, connectedScenes];
++        let scenes: Retained<AnyObject> = msg_send_id![&*scenes?, allObjects];
++        let count: usize = msg_send![&scenes, count];
++        (0..count).find_map(|i| {
++            let scene: Retained<AnyObject> = msg_send_id![&scenes, objectAtIndex: i];
++            let is_window_scene: bool =
++                msg_send![&scene, isKindOfClass: class!(UIWindowScene)];
++            is_window_scene.then_some(scene)
++        })
++    }
++}
++
++/// UIKit connected `scene`: give it every window that was waiting for one, and show them.
++pub(crate) fn attach_pending_windows(scene: &AnyObject) {
++    let is_window_scene: bool = unsafe { msg_send![scene, isKindOfClass: class!(UIWindowScene)] };
++    if !is_window_scene {
++        return;
++    }
++    for window in PENDING_SCENE_WINDOWS.with(|p| std::mem::take(&mut *p.borrow_mut())) {
++        join_scene(&window, scene);
++        window.makeKeyAndVisible();
++    }
++}
++
++/// Put `window` in `scene` and make it fill the scene.
++///
++/// A scene's window covers the scene; UIKit does not resize one that was created at another size.
++/// winit takes `inner_size` as the window's frame, and a toolkit that asks for a desktop-sized
++/// window (iced's default is 1024x768) otherwise gets exactly that: wider than the phone, shorter
++/// than it, and a black strip where the window ends. The safe area -- the status bar, the home
++/// indicator -- is still reported through `safeAreaInsets` for the app to respect.
++fn join_scene(window: &WinitUIWindow, scene: &AnyObject) {
++    unsafe {
++        let _: () = msg_send![window, setWindowScene: scene];
++        let space: Retained<AnyObject> = msg_send_id![scene, coordinateSpace];
++        let bounds: CGRect = msg_send![&space, bounds];
++        let _: () = msg_send![window, setFrame: bounds];
++    }
++}
++
+ impl WinitUIWindow {
+     pub(crate) fn new(
+         mtm: MainThreadMarker,
+@@ -82,6 +135,15 @@
+     ) -> Retained<Self> {
+         let this: Retained<Self> = unsafe { msg_send_id![mtm.alloc(), initWithFrame: frame] };
+ 
++        // UIScene life cycle. An app built against a current iOS SDK must
++        // adopt scenes, and a window that belongs to no `UIWindowScene` is never shown. Attach
++        // to the connected scene now, or -- the usual case, since winit creates its window during
++        // `didFinishLaunching`, before UIKit connects one -- park it until the scene arrives.
++        match connected_window_scene() {
++            Some(scene) => join_scene(&this, &scene),
++            None => PENDING_SCENE_WINDOWS.with(|p| p.borrow_mut().push(this.clone())),
++        }
++
+         this.setRootViewController(Some(view_controller));
+ 
+         match window_attributes.fullscreen.clone().map(Into::into) {

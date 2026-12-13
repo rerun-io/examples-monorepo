@@ -3,7 +3,7 @@
 # never reach the extension crates' home workspaces.
 [workspace]
 resolver = "3"
-members = ["crates/app", "crates/extension", "crates/viewer-probe", "crates/web"]
+members = ["crates/app", "crates/extension", "crates/ios", "crates/viewer-probe", "crates/web"]
 
 [workspace.package]
 version = "0.1.0"
@@ -197,6 +197,8 @@ wgpu = { path = "../target/patch/wgpu-30.0.0" }
 # re_rav1d 0.1.3 from the verified crates.io archive, prepared with patches/re_rav1d-0.1.3-wasm-libc.patch so it also
 # builds for wasm32. Rerun's re_video and depth-video-viewer both ask for ^0.1.3, so one copy of rav1d's assembly links.
 re_rav1d = { path = "../target/patch/re_rav1d-0.1.3" }
+# winit 0.30.13 with UIScene adoption on iOS (patches/winit-0.30.13-ios-uiscene.patch); other platforms unchanged.
+winit = { path = "../target/patch/winit-0.30.13" }
 # Every Rerun crate this workspace or an extension crate's library names, from the checkout that tools/prepare_rerun.py
 # patches with ../patches. The checkout's crates reach each other through path dependencies, so no Rerun crate builds
 # twice. It sits outside this directory: inside it, cargo would pass re_renderer's sources as workspace-relative paths.
