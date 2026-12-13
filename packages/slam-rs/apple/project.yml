@@ -68,6 +68,8 @@ targets:
       base:
         PRODUCT_NAME: SlamViewer
         PRODUCT_BUNDLE_IDENTIFIER: com.emve.SlamViewer
+        SWIFT_OBJC_BRIDGING_HEADER: SlamViewer/SlamViewerBridge.h
+        SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: SlamViewer/Info.plist
@@ -129,3 +131,7 @@ targets:
           - "CoreHaptics"
           - "-framework"
           - "Network"
+          - "-framework"
+          - "ARKit"
+          - "-framework"
+          - "CoreMotion"

@@ -1,0 +1,17 @@
+// The C ABI of crates/slam-rs-ios (lib.rs, viewer.rs) and the viewer library's inset hook.
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+uint16_t slam_ios_start_viewer(void);
+bool slam_ios_viewer_replay(void);
+void slam_ios_progress(uint64_t *out);
+void slam_ios_stop(void);
+void slam_ios_free(char *text);
+char *slam_live_start(const char *request_json);
+void slam_live_push_gyro(int64_t t_ns, double x, double y, double z);
+void slam_live_push_accel(int64_t t_ns, double x, double y, double z);
+bool slam_live_push_frame(int64_t t_ns, const uint8_t *plane, size_t width, size_t height, size_t stride,
+                          const double *k, const float *arkit_world_from_camera);
+char *slam_live_status(void);
+char *slam_live_stop(void);
+void rerun_ios_set_extra_insets(float top, float bottom);

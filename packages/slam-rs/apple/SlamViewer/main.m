@@ -1,9 +1,12 @@
-// SlamViewer: slam-rs replays a clip on a background thread and logs to a Rerun gRPC server inside the app; the
-// native Rerun viewer (librerun_ios.a, the rerun-ios-native fork) takes the main thread and shows it.
+// SlamViewer: slam-rs and the native Rerun viewer (librerun_ios.a, the rerun-ios-native fork) in one app. A SwiftUI
+// bar above the viewer starts a replay or a live run on this device's sensors; each run is its own recording in the
+// in-app gRPC server the viewer shows.
 #import <UIKit/UIKit.h>
 #include <mach/mach.h>
 #include <stdint.h>
 #include <stdio.h>
+
+#import "SlamViewer-Swift.h"
 
 extern void rerun_ios_main(void);
 extern uint16_t slam_ios_start_viewer(void);
@@ -14,6 +17,17 @@ extern uint16_t slam_ios_start_viewer(void);
 @end
 
 @implementation RerunSceneDelegate
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+    (void)session;
+    (void)options;
+    if ([scene isKindOfClass:[UIWindowScene class]]) {
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        // After winit attaches its window, so the bar's window sits above it.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[SlamOverlay shared] attachTo:windowScene];
+        });
+    }
+}
 @end
 
 // The telemetry hooks librerun_ios.a calls (the fork's main.m defines the same).

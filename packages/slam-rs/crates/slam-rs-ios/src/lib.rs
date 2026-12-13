@@ -3,6 +3,9 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod clip;
+pub mod live;
+#[cfg(feature = "viewer")]
+pub mod live_run;
 pub mod replay;
 pub mod stream;
 #[cfg(feature = "viewer")]

@@ -3,7 +3,11 @@
 
 use crate::replay::{self, ReplayRequest};
 use crate::viz::{CameraModel, Viz};
+use crate::live::Intrinsics;
+use crate::live_run::{LiveRequest, LiveRun};
 use crate::{PROGRESS, clip, stream};
+use std::ffi::{CStr, CString, c_char};
+use std::sync::Arc;
 use std::path::{Path, PathBuf};
 
 /// The SLAM arguments among the process's (the viewer's own `--url`, `--hide-panels`, ... are skipped).
@@ -91,33 +95,10 @@ impl ViewerArgs {
     }
 }
 
-fn run(args: &ViewerArgs, viz: &mut Viz) -> Result<serde_json::Value, String> {
-    let documents = PathBuf::from(std::env::var_os("HOME").ok_or("no HOME")?).join("Documents");
-    let bundle = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .parent()
-        .map(Path::to_path_buf)
-        .ok_or("no bundle")?;
-    let config = [
-        documents.join("mono_phone_config.json"),
-        bundle.join("mono_phone_config.json"),
-    ]
-    .into_iter()
-    .find(|p| p.exists())
-    .ok_or("mono_phone_config.json is neither in Documents nor in the app bundle")?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let source = if args.stream.is_some() { "-stream" } else { "" };
-    let run_dir = documents.join("runs").join(format!(
-        "{}-{}{source}-viewer-{stamp}",
-        args.clip, args.backend
-    ));
-    std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
-    eprintln!(
-        "SLAMIOS viewer run_dir={}",
-        run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("?")
-    );
+fn run(args: &ViewerArgs, viz: &mut Viz, run_dir: &Path) -> Result<serde_json::Value, String> {
+    let documents = documents()?;
+    let config = config_path()?;
+    let run_dir = run_dir.to_path_buf();
     let request = args.request(&documents, config, &run_dir);
     let summary = match (&request.clip_dir, &request.stream_url, &request.segment) {
         (Some(dir), None, _) => {
@@ -139,45 +120,183 @@ fn run(args: &ViewerArgs, viz: &mut Viz) -> Result<serde_json::Value, String> {
     Ok(summary)
 }
 
-/// Parse the process's arguments, start serving on `127.0.0.1:<port>` and run the replay on a thread. Returns the
-/// port, or 0 when the arguments or the server failed (the viewer then starts empty).
+/// The in-app gRPC server: started once, kept for the life of the app. Each run logs its own recording into it.
+static SERVER: std::sync::OnceLock<Viz> = std::sync::OnceLock::new();
+static PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+static LIVE: std::sync::RwLock<Option<Arc<LiveRun>>> = std::sync::RwLock::new(None);
+
+fn proxy_url() -> String {
+    format!("rerun+http://127.0.0.1:{}/proxy", PORT.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn documents() -> Result<PathBuf, String> {
+    Ok(PathBuf::from(std::env::var_os("HOME").ok_or("no HOME")?).join("Documents"))
+}
+
+fn config_path() -> Result<PathBuf, String> {
+    let bundle = std::env::current_exe().map_err(|e| e.to_string())?.parent().map(Path::to_path_buf).ok_or("no bundle")?;
+    [documents()?.join("mono_phone_config.json"), bundle.join("mono_phone_config.json")]
+        .into_iter()
+        .find(|p| p.exists())
+        .ok_or_else(|| "mono_phone_config.json is neither in Documents nor in the app bundle".to_owned())
+}
+
+fn stamp() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn c_json(value: &serde_json::Value) -> *mut c_char {
+    CString::new(value.to_string()).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// Start the in-app gRPC server on the `-viewer_port` of the process's arguments (default 9877). Returns the port,
+/// or 0 when the server failed (the viewer then starts empty).
 #[unsafe(no_mangle)]
 pub extern "C" fn slam_ios_start_viewer() -> u16 {
     crate::init_logger();
     let all: Vec<String> = std::env::args().skip(1).collect();
-    let args = match ViewerArgs::parse(&all) {
-        Ok(args) => args,
+    let port = ViewerArgs::parse(&all).map_or(9877, |args| args.port);
+    match Viz::serve(port, "slam-rs iPad") {
+        Ok(viz) => {
+            let _ = SERVER.set(viz);
+            PORT.store(port, std::sync::atomic::Ordering::Relaxed);
+            port
+        }
         Err(error) => {
             eprintln!("SLAMIOS error {error}");
-            return 0;
+            0
         }
+    }
+}
+
+/// Replay the clip the process's arguments name (default: Documents/clips/41126458, GPU, 60 fps) as a new recording.
+#[unsafe(no_mangle)]
+pub extern "C" fn slam_ios_viewer_replay() -> bool {
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    let Ok(args) = ViewerArgs::parse(&all) else {
+        return false;
     };
-    let viz = match Viz::serve(
-        args.port,
-        &format!("slam-rs {} {}", args.clip, args.backend),
-    ) {
-        Ok(viz) => viz,
-        Err(error) => {
-            eprintln!("SLAMIOS error {error}");
-            return 0;
-        }
-    };
-    let port = args.port;
     std::thread::spawn(move || {
-        let mut viz = viz;
-        match run(&args, &mut viz) {
-            Ok(summary) => {
+        let outcome = (|| -> Result<(Viz, serde_json::Value), String> {
+            let source = if args.stream.is_some() { "-stream" } else { "" };
+            let run_dir = documents()?.join("runs").join(format!("{}-{}{source}-viewer-{}", args.clip, args.backend, stamp()));
+            std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
+            let name = run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("replay").to_owned();
+            eprintln!("SLAMIOS viewer run_dir={name}");
+            let mut viz = Viz::for_run(&proxy_url(), &name, &run_dir.join("run.rrd"))?;
+            let summary = run(&args, &mut viz, &run_dir)?;
+            Ok((viz, summary))
+        })();
+        match outcome {
+            Ok((viz, summary)) => {
                 let line = replay::summary_line(&summary);
                 eprintln!("{line}");
                 viz.summary(&line);
             }
-            Err(error) => {
-                eprintln!("SLAMIOS error {error}");
-                viz.summary(&format!("error: {error}"));
-            }
+            Err(error) => eprintln!("SLAMIOS error {error}"),
         }
     });
-    port
+    true
+}
+
+/// Start a live run: `{"arkit": bool}`. Returns `{"ok": "<run dir>"}` or `{"error": ...}`. Free with `slam_ios_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn slam_live_start(request_json: *const c_char) -> *mut c_char {
+    let text = if request_json.is_null() { String::new() } else { unsafe { CStr::from_ptr(request_json) }.to_string_lossy().into_owned() };
+    let outcome = (|| -> Result<String, String> {
+        let options: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("request: {e}"))?;
+        let arkit = options["arkit"].as_bool().unwrap_or(false);
+        let run_dir = documents()?.join("runs").join(format!("live-{}-{}", if arkit { "arkit" } else { "slam" }, stamp()));
+        let request = LiveRequest {
+            config: config_path()?,
+            run_dir: run_dir.clone(),
+            arkit,
+            backend: options["backend"].as_str().unwrap_or("gpu").to_owned(),
+            proxy_url: proxy_url(),
+        };
+        let run = LiveRun::start(request)?;
+        let mut live = LIVE.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(previous) = live.take() {
+            previous.stop();
+        }
+        *live = Some(Arc::new(run));
+        Ok(run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_owned())
+    })();
+    match outcome {
+        Ok(dir) => {
+            eprintln!("SLAMIOS live start run_dir={dir}");
+            c_json(&serde_json::json!({ "ok": dir }))
+        }
+        Err(error) => {
+            eprintln!("SLAMIOS error {error}");
+            c_json(&serde_json::json!({ "error": error }))
+        }
+    }
+}
+
+fn live() -> Option<Arc<LiveRun>> {
+    LIVE.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn slam_live_push_gyro(t_ns: i64, x: f64, y: f64, z: f64) {
+    if let Some(run) = live() {
+        run.push_gyro(t_ns, [x, y, z]);
+    }
+}
+
+/// CoreMotion's accelerometer in g, its own sign.
+#[unsafe(no_mangle)]
+pub extern "C" fn slam_live_push_accel(t_ns: i64, x: f64, y: f64, z: f64) {
+    if let Some(run) = live() {
+        run.push_accel(t_ns, [x, y, z]);
+    }
+}
+
+/// One frame's luma plane (`stride * height` bytes) with its intrinsics at that resolution and, with ARKit, ARKit's
+/// world_from_camera (16 column-major floats; null without ARKit). Returns whether the frame went to the tracker.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn slam_live_push_frame(
+    t_ns: i64,
+    plane: *const u8,
+    width: usize,
+    height: usize,
+    stride: usize,
+    k: *const f64,
+    arkit_world_from_camera: *const f32,
+) -> bool {
+    let Some(run) = live() else { return false };
+    if plane.is_null() || k.is_null() {
+        return false;
+    }
+    let plane = unsafe { std::slice::from_raw_parts(plane, stride * height) };
+    let k = unsafe { std::slice::from_raw_parts(k, 4) };
+    let arkit = (!arkit_world_from_camera.is_null())
+        .then(|| unsafe { std::ptr::read_unaligned(arkit_world_from_camera.cast::<[f32; 16]>()) });
+    let k = Intrinsics { fx: k[0], fy: k[1], cx: k[2], cy: k[3] };
+    match run.push_frame(t_ns, plane, (width, height, stride), k, arkit) {
+        Ok(accepted) => accepted,
+        Err(error) => {
+            log::warn!("slam-rs live: {error}");
+            false
+        }
+    }
+}
+
+/// The live run's status as JSON (`{}` without a run). Free with `slam_ios_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn slam_live_status() -> *mut c_char {
+    let value = live().map_or(serde_json::json!({}), |run| serde_json::to_value(run.status()).unwrap_or_default());
+    c_json(&value)
+}
+
+/// Stop the live run; its summary as JSON. Free with `slam_ios_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn slam_live_stop() -> *mut c_char {
+    let run = LIVE.write().unwrap_or_else(|p| p.into_inner()).take();
+    let summary = run.map_or(serde_json::json!({"error": "no live run"}), |run| run.stop());
+    eprintln!("SLAMIOS live stop {summary}");
+    c_json(&summary)
 }
 
 #[cfg(test)]

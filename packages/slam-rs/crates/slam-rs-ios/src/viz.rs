@@ -71,6 +71,64 @@ impl Viz {
         })
     }
 
+    /// One run as its own recording: streamed to the in-app server at `proxy_url` (so the viewer shows it) and saved
+    /// to `rrd` for the desktop.
+    pub fn for_run(proxy_url: &str, name: &str, rrd: &std::path::Path) -> Result<Self, String> {
+        let uri = proxy_url.parse().map_err(|e| format!("rerun url {proxy_url}: {e}"))?;
+        let file = rerun::sink::FileSink::new(rrd).map_err(|e| format!("rerun file {}: {e}", rrd.display()))?;
+        let rec = RecordingStreamBuilder::new("slam_rs_ipad")
+            .recording_id(name.to_owned())
+            .recording_name(name)
+            .set_sinks((rerun::sink::GrpcSink::new(uri), file))
+            .map_err(|e| format!("rerun sinks: {e}"))?;
+        Ok(Self {
+            rec,
+            t0_ns: None,
+            trajectory: Vec::new(),
+        })
+    }
+
+    /// The run's clock: `clip_time` seconds since the first frame.
+    pub fn set_time(&mut self, t_ns: i64) {
+        let t0 = *self.t0_ns.get_or_insert(t_ns);
+        self.rec.set_duration_secs("clip_time", (t_ns - t0) as f64 * 1e-9);
+    }
+
+    pub fn scalar(&self, path: &str, value: f64) {
+        let _ = self.rec.log(path, &rerun::Scalars::single(value));
+    }
+
+    pub fn imu(&self, gyro: [f64; 3], accel: [f64; 3]) {
+        let _ = self.rec.log("imu/gyro", &rerun::Scalars::new(gyro));
+        let _ = self.rec.log("imu/accel", &rerun::Scalars::new(accel));
+    }
+
+    /// A markdown panel with the run's numbers.
+    pub fn readout(&self, markdown: &str) {
+        let _ = self
+            .rec
+            .log("readout", &rerun::TextDocument::from_markdown(markdown.to_owned()));
+    }
+
+    /// ARKit's camera path, already mapped into the slam-rs world.
+    pub fn arkit_trajectory(&self, points: &[[f32; 3]]) {
+        if points.len() >= 2 {
+            let _ = self.rec.log(
+                "world/arkit_trajectory",
+                &rerun::LineStrips3D::new([points.to_vec()])
+                    .with_colors([rerun::Color::from_rgb(255, 150, 40)])
+                    .with_labels(["ARKit"]),
+            );
+        }
+    }
+
+    /// An estimator reset starts a new slam-rs world: the old path no longer lives in it.
+    pub fn clear_trajectory(&mut self) {
+        self.trajectory.clear();
+        let _ = self.rec.log("world/trajectory", &rerun::Clear::flat());
+        let _ = self.rec.log("world/arkit_trajectory", &rerun::Clear::flat());
+    }
+
     pub fn camera(&self, camera: &CameraModel) -> Result<(), String> {
         let fail = |e: rerun::RecordingStreamError| format!("rerun log: {e}");
         // slam-rs' world is gravity-aligned with +z up.
@@ -162,7 +220,8 @@ impl Viz {
                     .log(
                         "world/trajectory",
                         &rerun::LineStrips3D::new([self.trajectory.clone()])
-                            .with_colors([rerun::Color::from_rgb(80, 200, 255)]),
+                            .with_colors([rerun::Color::from_rgb(80, 200, 255)])
+                            .with_labels(["slam-rs"]),
                     )
                     .map_err(fail)?;
             }

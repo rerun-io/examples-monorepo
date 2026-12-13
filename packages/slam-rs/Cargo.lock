@@ -6842,6 +6842,7 @@ name = "slam-rs-ios"
 version = "0.1.0"
 dependencies = [
  "log",
+ "nalgebra",
  "rerun",
  "serde",
  "serde_json",
