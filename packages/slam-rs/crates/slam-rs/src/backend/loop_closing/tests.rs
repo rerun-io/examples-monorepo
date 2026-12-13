@@ -1150,34 +1150,9 @@ fn an_island_landmark_its_keyframe_never_described_matches_nothing() {
     let (_, box_sums) = loops.index(C, &keypoints, &images);
     let validate = |backend: &mut MapBackend| {
         let loops = backend.loops.as_ref().unwrap();
-        let ours = &loops.descriptors[&C];
-        let mut query = LoopQuery::new(C, ours, &keypoints, &images, &box_sums);
+        let mut query = LoopQuery::new(C, &loops.descriptors[&C], &keypoints, &images, &box_sums);
         let initial = loops.initial_matches(&query, A).unwrap();
-        let island: Vec<FrameId> = std::iter::once(A)
-            .chain(backend.graph.top_covisible(A, loops.config.island_size))
-            .collect();
-        let matching = loops.matching();
-        for &kf in &island {
-            if let Some(described) = loops.descriptors.get(&kf) {
-                let sets: Vec<DescriptorSet> = described
-                    .iter()
-                    .enumerate()
-                    .map(|(cam, by_id)| {
-                        let ids = backend.map.landmarks_in_image(TimeCamId::new(kf, cam));
-                        DescriptorSet::from_ordered(
-                            ids.filter_map(|lm| Some((lm.0, *by_id.get(lm.0)?))),
-                        )
-                    })
-                    .collect();
-                query
-                    .island_matches
-                    .insert(kf, match_cameras(ours, &sets, matching));
-            }
-        }
-        backend
-            .validate_readonly(&query, A, initial, &island)
-            .0
-            .unwrap()
+        backend.validate(&mut query, A, initial).unwrap()
     };
     let before = validate(&mut s.backend);
     let loops = s.backend.loops.as_mut().unwrap();

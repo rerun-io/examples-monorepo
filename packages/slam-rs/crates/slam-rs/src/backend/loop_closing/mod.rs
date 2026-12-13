@@ -87,22 +87,6 @@ pub(crate) enum BoxSums {
     U32(Vec<u32>),
 }
 
-/// Borrowed per-camera box-sum slice.
-#[derive(Clone, Copy)]
-pub(crate) enum BoxSumsRef<'a> {
-    U16(&'a [u16]),
-    U32(&'a [u32]),
-}
-
-impl BoxSums {
-    fn as_ref(&self) -> BoxSumsRef<'_> {
-        match self {
-            Self::U16(v) => BoxSumsRef::U16(v),
-            Self::U32(v) => BoxSumsRef::U32(v),
-        }
-    }
-}
-
 struct LoopQuery<'a> {
     current: FrameId,
     current_ids: BTreeSet<u64>,
@@ -338,29 +322,20 @@ impl LoopClosing {
             counts: LoopCounts::default(),
             pgo: PgoState::default(),
             box_sum_scratch: Vec::new(),
-            pool: match config.threads {
-                Some(threads) => Some(
+            pool: config
+                .threads
+                .map(std::num::NonZeroUsize::get)
+                .or_else(crate::sched::little_core_count)
+                .map(|threads| {
                     rayon::ThreadPoolBuilder::new()
-                        .num_threads(threads.get())
+                        .num_threads(threads)
                         .thread_name(|i| format!("slam-rs-loop-{i}"))
                         .start_handler(|_| crate::sched::tune_little_worker_thread())
                         .build()
                         .map(Arc::new)
-                        .map_err(|error| error.to_string())?,
-                ),
-                None => match crate::sched::little_core_count() {
-                    Some(little) => Some(
-                        rayon::ThreadPoolBuilder::new()
-                            .num_threads(little)
-                            .thread_name(|i| format!("slam-rs-loop-{i}"))
-                            .start_handler(|_| crate::sched::tune_little_worker_thread())
-                            .build()
-                            .map(Arc::new)
-                            .map_err(|error| error.to_string())?,
-                    ),
-                    None => None,
-                },
-            },
+                        .map_err(|error| error.to_string())
+                })
+                .transpose()?,
         }))
     }
 
@@ -785,94 +760,13 @@ impl MapBackend {
                 .map(|&candidate| loops.initial_matches(&query, candidate))
                 .collect()
         });
-        // Batch-validate candidates in parallel (chunks of 4) so rejected keyframes scale across A76 cores
-        // while preserving exact score-order first-match semantics.
-        let total_candidates = candidates.len();
-        let passed: Vec<(usize, FrameId, usize)> = candidates
-            .into_iter()
-            .zip(initial_matches)
-            .enumerate()
-            .filter_map(|(idx, (candidate, initial))| Some((idx, candidate, initial?)))
-            .collect();
-        if passed.is_empty() {
-            self.loops.as_mut()?.counts.candidates += total_candidates as u64;
-            return None;
-        }
-        let mut pnp_errors_total = 0u64;
-        for chunk in passed.chunks(4) {
-            // Collect all missing island keyframes for this chunk and compute them once in parallel.
-            let mut missing_set: BTreeSet<FrameId> = BTreeSet::new();
-            let chunk_islands: Vec<Vec<FrameId>> = chunk
-                .iter()
-                .map(|&(_, candidate, _)| {
-                    let island: Vec<FrameId> = std::iter::once(candidate)
-                        .chain(
-                            self.graph
-                                .top_covisible(candidate, self.loops.as_ref().map_or(0, |l| l.config.island_size)),
-                        )
-                        .collect();
-                    for &kf in &island {
-                        if !query.island_matches.contains_key(&kf) {
-                            missing_set.insert(kf);
-                        }
-                    }
-                    island
-                })
-                .collect();
-            if !missing_set.is_empty() {
-                let loops = self.loops.as_ref()?;
-                let ours = loops.descriptors.get(&keyframe)?;
-                let matching = loops.matching();
-                let missing: Vec<FrameId> = missing_set.into_iter().collect();
-                let computed: Vec<(FrameId, Vec<CameraMatch>)> = loops.install(|| {
-                    missing
-                        .par_iter()
-                        .map(|&kf| {
-                            let Some(described) = loops.descriptors.get(&kf) else {
-                                return (kf, Vec::new());
-                            };
-                            let sets: Vec<DescriptorSet> = described
-                                .iter()
-                                .enumerate()
-                                .map(|(cam, by_id)| {
-                                    let ids = self.map.landmarks_in_image(TimeCamId::new(kf, cam));
-                                    DescriptorSet::from_ordered(
-                                        ids.filter_map(|lm| Some((lm.0, *by_id.get(lm.0)?))),
-                                    )
-                                })
-                                .collect();
-                            (kf, match_cameras(ours, &sets, matching))
-                        })
-                        .collect()
-                });
-                for (kf, matches) in computed {
-                    query.island_matches.insert(kf, matches);
-                }
+        for (candidate, initial) in candidates.into_iter().zip(initial_matches) {
+            self.loops.as_mut()?.counts.candidates += 1;
+            if let Some(initial) = initial
+                && let Some(detection) = self.validate(&mut query, candidate, initial)
+            {
+                return Some(detection);
             }
-            let loops = self.loops.as_ref()?;
-            let results: Vec<(Option<LoopDetection>, u64)> = loops.install(|| {
-                chunk
-                    .par_iter()
-                    .zip(chunk_islands.par_iter())
-                    .map(|(&(_, candidate, initial), island)| {
-                        self.validate_readonly(&query, candidate, initial, island)
-                    })
-                    .collect()
-            });
-            for (&(orig_idx, _, _), (det, errs)) in chunk.iter().zip(results) {
-                pnp_errors_total += errs;
-                if let Some(detection) = det {
-                    if let Some(l) = self.loops.as_mut() {
-                        l.counts.candidates += (orig_idx + 1) as u64;
-                        l.counts.pnp_errors += pnp_errors_total;
-                    }
-                    return Some(detection);
-                }
-            }
-        }
-        if let Some(l) = self.loops.as_mut() {
-            l.counts.candidates += total_candidates as u64;
-            l.counts.pnp_errors += pnp_errors_total;
         }
         None
     }
@@ -880,24 +774,40 @@ impl MapBackend {
     /// `validateCandidate` after the covisibility check and keyframe matching,
     /// which `detect_loop` runs across candidates: island matching, PnP, the
     /// reprojection pass and PnP again.
-    fn validate_readonly(
-        &self,
-        query: &LoopQuery<'_>,
+    fn validate(
+        &mut self,
+        query: &mut LoopQuery<'_>,
         candidate: FrameId,
         initial: usize,
-        island: &[FrameId],
-    ) -> (Option<LoopDetection>, u64) {
+    ) -> Option<LoopDetection> {
         let current = query.current;
-        let Some(loops) = self.loops.as_ref() else {
-            return (None, 0);
-        };
-        let config: &LoopClosingConfig = &loops.config;
+        let loops = self.loops.as_ref()?;
+        let config: LoopClosingConfig = loops.config.clone();
+        let matching: MatchConfig = loops.matching();
+        let ours = loops.descriptors.get(&current)?;
 
+        let island: Vec<FrameId> = std::iter::once(candidate)
+            .chain(self.graph.top_covisible(candidate, config.island_size))
+            .collect();
         let mut island_matches: Vec<CameraMatch> = Vec::new();
-        for &kf in island {
-            if let Some(matches) = query.island_matches.get(&kf) {
-                island_matches.extend_from_slice(matches);
-            }
+        for &kf in &island {
+            let matches = query.island_matches.entry(kf).or_insert_with(|| {
+                let Some(described) = loops.descriptors.get(&kf) else {
+                    return Vec::new();
+                };
+                let sets: Vec<DescriptorSet> = described
+                    .iter()
+                    .enumerate()
+                    .map(|(cam, by_id)| {
+                        let ids = self.map.landmarks_in_image(TimeCamId::new(kf, cam));
+                        DescriptorSet::from_ordered(
+                            ids.filter_map(|lm| Some((lm.0, *by_id.get(lm.0)?))),
+                        )
+                    })
+                    .collect();
+                match_cameras(ours, &sets, matching)
+            });
+            island_matches.extend_from_slice(matches);
         }
         let island_matches = consolidate(island_matches);
         let mut stages = LoopStages {
@@ -906,7 +816,7 @@ impl MapBackend {
             ..LoopStages::default()
         };
         if island_matches.len() < config.min_island_matches {
-            return (None, 0);
+            return None;
         }
         let pixel_of = |cam: CamId, id: KeypointId| -> Option<Vector2<f32>> {
             let list = query.keypoints.get(cam)?;
@@ -928,67 +838,46 @@ impl MapBackend {
         // B1 (DESIGN §4): the ratio gate reads the final PnP only; the first
         // keeps its minimum inlier count.
         let ratio: f64 = config.pnp_inliers_ratio;
-        let first_ratio: f64 = if config.reproject_landmarks {
-            0.0
-        } else {
-            ratio
-        };
-        let mut pnp_errors = 0u64;
-        let (pnp1, e1) = self.solve_pnp(
+        let first_ratio: f64 = if config.reproject_landmarks { 0.0 } else { ratio };
+        let (mut pose, mut matches) = self.solve_pnp(
             &matches,
             seed(current, candidate, 0),
             config.pnp_min_inliers,
             first_ratio,
-        );
-        pnp_errors += e1;
-        let Some((mut pose, mut matches)) = pnp1 else {
-            return (None, pnp_errors);
-        };
+        )?;
         stages.inliers = matches.len();
         if config.reproject_landmarks {
             matches.extend(self.reproject(candidate, &matches, &pose, query.images, query.box_sums));
             stages.reprojection_matches = matches.len();
-            let (pnp2, e2) = self.solve_pnp(
+            (pose, matches) = self.solve_pnp(
                 &matches,
                 seed(current, candidate, 1),
                 config.reprojected_pnp_min_inliers,
                 ratio,
-            );
-            pnp_errors += e2;
-            let Some((p, m)) = pnp2 else {
-                return (None, pnp_errors);
-            };
-            pose = p;
-            matches = m;
+            )?;
             stages.reprojection_inliers = matches.len();
         }
-        (
-            Some(LoopDetection {
-                current,
-                candidate,
-                island: island.to_vec(),
-                corrected_pose: pose,
-                matches,
-                stages,
-            }),
-            pnp_errors,
-        )
+        Some(LoopDetection {
+            current,
+            candidate,
+            island,
+            corrected_pose: pose,
+            matches,
+            stages,
+        })
     }
 
     /// GP3P RANSAC of the rig body pose from the matches; the pose and the
     /// inlier matches when they pass [`passes_pnp_gate`] over the matches fed
     /// to RANSAC (those with a landmark and a bearing, B2), else `None`.
-    #[allow(clippy::type_complexity)]
     fn solve_pnp(
-        &self,
+        &mut self,
         matches: &[LoopMatch],
         seed: u64,
         min_inliers: usize,
         ratio: f64,
-    ) -> (Option<(Se3<f64>, Vec<LoopMatch>)>, u64) {
-        let Some(loops) = self.loops.as_ref() else {
-            return (None, 0);
-        };
+    ) -> Option<(Se3<f64>, Vec<LoopMatch>)> {
+        let loops = self.loops.as_ref()?;
         let config: &LoopClosingConfig = &loops.config;
         let mut used: Vec<LoopMatch> = Vec::with_capacity(matches.len());
         let mut correspondences: Vec<GeneralizedCorrespondence> = Vec::with_capacity(matches.len());
@@ -1012,7 +901,7 @@ impl MapBackend {
             used.push(*m);
         }
         if correspondences.len() < 4 || correspondences.len() < min_inliers {
-            return (None, 0);
+            return None;
         }
         // Refine before the PnP gate: rejecting on the unrefined pose drops valid loops.
         let ransac = Gp3pRansacConfig {
@@ -1028,13 +917,16 @@ impl MapBackend {
         };
         let result = match gp3p_ransac(&correspondences, &ransac) {
             Ok(Some(result)) => result,
-            Ok(None) => return (None, 0),
+            Ok(None) => return None,
             Err(error) => {
+                if let Some(loops) = self.loops.as_mut() {
+                    loops.counts.pnp_errors += 1;
+                }
                 log::warn!(
                     "loop closing: GP3P RANSAC refused {} correspondences: {error}",
                     correspondences.len()
                 );
-                return (None, 1);
+                return None;
             }
         };
         let fed: usize = used.len();
@@ -1044,11 +936,7 @@ impl MapBackend {
             .filter(|(_, is_in)| **is_in)
             .map(|(m, _)| m)
             .collect();
-        (
-            passes_pnp_gate(inliers.len(), fed, min_inliers, ratio)
-                .then_some((result.pose, inliers)),
-            0,
-        )
+        passes_pnp_gate(inliers.len(), fed, min_inliers, ratio).then_some((result.pose, inliers))
     }
 
     /// The reprojection pass (`reprojectLandmarks` + `searchInWindow`): every
@@ -1088,7 +976,7 @@ impl MapBackend {
             let (Some(t_i_c), Some(by_id)) = (self.rig.t_i_c.get(cam), described.get(cam)) else {
                 continue;
             };
-            let cam_box = box_sums.get(cam).and_then(|s| s.as_ref().map(BoxSums::as_ref));
+            let cam_box = box_sums.get(cam).and_then(Option::as_ref);
             let matched: BTreeSet<LandmarkId> = matches
                 .iter()
                 .filter(|m| m.cam == cam)

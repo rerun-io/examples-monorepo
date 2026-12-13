@@ -80,36 +80,27 @@ impl<S: Scalar> Vio<S> {
         } else {
             None
         };
+        let run_est = || -> Result<_, estimator::EstimatorError> {
+            let mark = std::time::Instant::now();
+            let deferred = estimator.finish_deferred_keyframe(est_pool)?;
+            let outcome = observations
+                .map(|frame| {
+                    let t_ns = frame.t_ns;
+                    estimator
+                        .process_frame(frame, est_pool)
+                        .map(|result| (t_ns, result))
+                })
+                .transpose()?;
+            Ok((outcome, deferred, duration_ns(mark)))
+        };
         let (flow, estimated, wait_ns) = if let Some(worker_pool) = lag_worker.as_ref() {
-            type LagEstResult<S> = Result<
-                (
-                    Option<(i64, estimator::FrameOutcome<S>)>,
-                    Option<estimator::DeferredKeyframeStats<S>>,
-                    u64,
-                ),
-                estimator::EstimatorError,
-            >;
-            let mut estimated: Option<LagEstResult<S>> = None;
+            let mut estimated = None;
             let mut flow = Ok(());
-            let mut wait_mark: Option<std::time::Instant> = None;
-            let estimated_slot = &mut estimated;
+            let mut wait_mark = None;
             worker_pool.in_place_scope(|scope| {
                 scope.spawn(|_| {
-                    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let mark = std::time::Instant::now();
-                        let deferred = estimator.finish_deferred_keyframe(est_pool)?;
-                        let outcome = observations
-                            .map(|frame| {
-                                let t_ns = frame.t_ns;
-                                estimator
-                                    .process_frame(frame, est_pool)
-                                    .map(|result| (t_ns, result))
-                            })
-                            .transpose()?;
-                        Ok((outcome, deferred, duration_ns(mark)))
-                    }));
-                    if let Ok(run) = caught {
-                        *estimated_slot = Some(run);
+                    if let Ok(run) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_est)) {
+                        estimated = Some(run);
                     }
                 });
                 flow = frontend
@@ -117,26 +108,16 @@ impl<S: Scalar> Vio<S> {
                     .map(|_| ());
                 wait_mark = Some(std::time::Instant::now());
             });
-            let wait_ns = wait_mark.map_or(0, duration_ns);
-            let estimated = estimated.ok_or(VioError::EstimatorPanicked);
-            (flow, estimated, wait_ns)
+            (
+                flow,
+                estimated.ok_or(VioError::EstimatorPanicked),
+                wait_mark.map_or(0, duration_ns),
+            )
         } else {
             std::thread::scope(|scope| -> Result<_, VioError> {
                 let worker = std::thread::Builder::new()
                     .name("slam-rs-estimator".to_owned())
-                    .spawn_scoped(scope, || {
-                        let mark = std::time::Instant::now();
-                        let deferred = estimator.finish_deferred_keyframe(est_pool)?;
-                        let outcome = observations
-                            .map(|frame| {
-                                let t_ns = frame.t_ns;
-                                estimator
-                                    .process_frame(frame, est_pool)
-                                    .map(|result| (t_ns, result))
-                            })
-                            .transpose()?;
-                        Ok::<_, estimator::EstimatorError>((outcome, deferred, duration_ns(mark)))
-                    })
+                    .spawn_scoped(scope, run_est)
                     .map_err(|error| VioError::EstimatorThread(error.to_string()))?;
                 let flow = frontend
                     .process_frame_input(t_ns, frames.view(), prediction, masks)
@@ -189,66 +170,46 @@ impl<S: Scalar> Vio<S> {
         }
         // Single-pass kinematic integration from `latest.t_ns` -> `previous_t_ns` -> `t_ns`.
         // Closing `previous_t_ns` on a clone keeps the common prefix bit-exact with two passes.
-        let t_w_i_previous = if previous_t_ns == latest.t_ns {
-            latest.t_w_i
-        } else if previous_t_ns < latest.t_ns {
-            return Err(crate::imu::AccumulateError::NonMonotonicFrames {
-                t0_ns: latest.t_ns,
-                t1_ns: previous_t_ns,
+        let mut advance_to = |target: i64, clone_tail: bool| -> Result<crate::lie::Se3<f64>, VioError> {
+            if target == latest.t_ns {
+                return Ok(latest.t_w_i);
             }
-            .into());
-        } else {
+            if target < latest.t_ns {
+                return Err(crate::imu::AccumulateError::NonMonotonicFrames {
+                    t0_ns: latest.t_ns,
+                    t1_ns: target,
+                }
+                .into());
+            }
             while let Some((s_t, gyro, accel)) = pending {
-                if s_t > previous_t_ns {
+                if s_t > target {
                     break;
                 }
                 pim.integrate_calibrated_state_only(s_t, &accel, &gyro)
                     .map_err(crate::imu::AccumulateError::from)?;
                 pending = pop();
             }
-            if pim.start_timestamp_ns() + pim.dt_ns() < previous_t_ns {
+            if pim.start_timestamp_ns() + pim.dt_ns() < target {
                 let Some((_, gyro, accel)) = pending else {
                     return Err(crate::imu::AccumulateError::MissingSampleAfterFrame {
-                        t1_ns: previous_t_ns,
+                        t1_ns: target,
                     }
                     .into());
                 };
-                let mut prev_pim = pim;
-                prev_pim
-                    .integrate_calibrated_state_only(previous_t_ns, &accel, &gyro)
-                    .map_err(crate::imu::AccumulateError::from)?;
-                prev_pim.predict_state(&nav0, &g).t_w_i
-            } else {
-                pim.predict_state(&nav0, &g).t_w_i
-            }
-        };
-        let t_w_i_current = if t_ns == latest.t_ns {
-            latest.t_w_i
-        } else if t_ns < latest.t_ns {
-            return Err(crate::imu::AccumulateError::NonMonotonicFrames {
-                t0_ns: latest.t_ns,
-                t1_ns: t_ns,
-            }
-            .into());
-        } else {
-            while let Some((s_t, gyro, accel)) = pending {
-                if s_t > t_ns {
-                    break;
+                if clone_tail {
+                    let mut closed = pim;
+                    closed
+                        .integrate_calibrated_state_only(target, &accel, &gyro)
+                        .map_err(crate::imu::AccumulateError::from)?;
+                    return Ok(closed.predict_state(&nav0, &g).t_w_i);
                 }
-                pim.integrate_calibrated_state_only(s_t, &accel, &gyro)
-                    .map_err(crate::imu::AccumulateError::from)?;
-                pending = pop();
-            }
-            if pim.start_timestamp_ns() + pim.dt_ns() < t_ns {
-                let Some((_, gyro, accel)) = pending else {
-                    return Err(crate::imu::AccumulateError::MissingSampleAfterFrame { t1_ns: t_ns }
-                        .into());
-                };
-                pim.integrate_calibrated_state_only(t_ns, &accel, &gyro)
+                pim.integrate_calibrated_state_only(target, &accel, &gyro)
                     .map_err(crate::imu::AccumulateError::from)?;
             }
-            pim.predict_state(&nav0, &g).t_w_i
+            Ok(pim.predict_state(&nav0, &g).t_w_i)
         };
+        let t_w_i_previous = advance_to(previous_t_ns, true)?;
+        let t_w_i_current = advance_to(t_ns, false)?;
         Ok(frontend::flow::PosePrediction {
             t_w_i_previous: t_w_i_previous.cast(),
             t_w_i_current: t_w_i_current.cast(),

@@ -317,49 +317,31 @@ impl<B: BackendWork> BackendRunner<B> {
             delta_wanted: AtomicBool::new(false),
             since: AtomicU64::new(0),
         });
-        let thread: Option<Thread<B>> = if mode == BackendMode::Realtime {
-            let (sender, receiver) = mpsc::channel::<Message>();
-            let handle = std::thread::Builder::new()
-                .name("slam-rs-backend".into())
-                .spawn({
-                    let state = Arc::clone(&state);
-                    let pending = Arc::clone(&pending);
-                    let board = Arc::clone(&board);
-                    move || {
-                        crate::sched::tune_little_worker_thread();
-                        run_realtime(&state, &board, &receiver, &pending, max_queued_queries)
-                    }
-                })?;
-            Some(Thread {
-                sender: Some(QueueSender::Unbounded(sender)),
-                handle: Some(handle),
-                pending,
-                max_pending: 0,
-                board,
-            })
+        let (sender, handle) = if mode == BackendMode::Realtime {
+            let (tx, rx) = mpsc::channel::<Message>();
+            let (s, p, b) = (Arc::clone(&state), Arc::clone(&pending), Arc::clone(&board));
+            let h = std::thread::Builder::new().name("slam-rs-backend".into()).spawn(move || {
+                crate::sched::tune_little_worker_thread();
+                run_realtime(&s, &b, &rx, &p, max_queued_queries)
+            })?;
+            (QueueSender::Unbounded(tx), h)
         } else {
-            // Run Offline mode on a dedicated bounded zero-drop worker (pinned to idle little cores
-            // on big.LITTLE SoCs) that executes `step` + all its queries in exact sequential order.
-            // Every read/view/delta/counters/flush synchronizes via `flush_sync()`, preserving
-            // bit-exact Offline determinism while hiding loop-closing latency behind VIO.
-            let (sender, receiver) = mpsc::sync_channel::<Message>(OFFLINE_QUEUE_BOUND);
-            let handle = std::thread::Builder::new()
-                .name("slam-rs-backend-offline".into())
-                .spawn({
-                    let state = Arc::clone(&state);
-                    move || {
-                        crate::sched::tune_little_worker_thread();
-                        run_offline(&state, &receiver)
-                    }
-                })?;
-            Some(Thread {
-                sender: Some(QueueSender::Bounded(sender)),
-                handle: Some(handle),
-                pending,
-                max_pending: 0,
-                board,
-            })
+            // Bounded zero-drop worker: preserves Offline determinism and bounds RAM without evicting images.
+            let (tx, rx) = mpsc::sync_channel::<Message>(OFFLINE_QUEUE_BOUND);
+            let s = Arc::clone(&state);
+            let h = std::thread::Builder::new().name("slam-rs-backend-offline".into()).spawn(move || {
+                crate::sched::tune_little_worker_thread();
+                run_offline(&s, &rx)
+            })?;
+            (QueueSender::Bounded(tx), h)
         };
+        let thread = Some(Thread {
+            sender: Some(sender),
+            handle: Some(handle),
+            pending,
+            max_pending: 0,
+            board,
+        });
         Ok(Self {
             mode,
             state,

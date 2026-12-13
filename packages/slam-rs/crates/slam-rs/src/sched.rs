@@ -1,119 +1,55 @@
-//! Big.LITTLE affinity and per-thread `uclamp.min` tuning on Linux ARM SoCs (e.g. RK3588).
-//!
-//! No system-wide governors or services are modified: `sched_setaffinity` and
-//! `SYS_sched_setattr(SCHED_FLAG_UTIL_CLAMP_MIN)` apply only to the calling thread (and any
-//! child threads it later spawns; set `SLAM_RS_NO_PIN=1` to opt out of pinning/uclamp while
-//! keeping big.LITTLE hardware detection intact).
+//! Big.LITTLE thread affinity and `uclamp.min` on Linux ARM SoCs (`SLAM_RS_NO_PIN=1` opts out).
 
 use std::sync::OnceLock;
 
-/// Big/little core groups detected from `/sys/devices/system/cpu/cpu*/cpu_capacity`.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CoreLayout {
-    /// Every core with at least half the top capacity (e.g. RK3588 A76 cores `4..=7`).
     pub(crate) big: Vec<usize>,
-    /// Lower-capacity cores (e.g. RK3588 A55 cores `0..=3`).
+    #[cfg_attr(not(feature = "backend"), allow(dead_code))]
     pub(crate) little: Vec<usize>,
 }
 
-/// Cached big.LITTLE hardware layout, or `None` on symmetric machines and non-Linux.
-///
-/// Independent of `SLAM_RS_NO_PIN`: pool sizes follow the hardware even with pinning opted out.
 pub(crate) fn detect_big_little() -> Option<&'static CoreLayout> {
     static LAYOUT: OnceLock<Option<CoreLayout>> = OnceLock::new();
-    LAYOUT.get_or_init(detect_big_little_uncached).as_ref()
+    LAYOUT.get_or_init(detect_uncached).as_ref()
 }
 
-/// Whether thread pinning and `uclamp.min` tuning are opted out via `SLAM_RS_NO_PIN`.
-#[cfg(target_os = "linux")]
-fn pinning_disabled() -> bool {
-    std::env::var_os("SLAM_RS_NO_PIN").is_some_and(|v| v != "0" && !v.is_empty())
-}
-
-/// Number of big cores on a big.LITTLE machine, or `None` on symmetric hosts.
 pub(crate) fn big_core_count() -> Option<usize> {
-    detect_big_little().map(|layout| layout.big.len())
+    detect_big_little().map(|l| l.big.len())
 }
 
-/// Number of little cores on a big.LITTLE machine, or `None` on symmetric hosts.
 #[cfg(feature = "backend")]
 pub(crate) fn little_core_count() -> Option<usize> {
-    detect_big_little().map(|layout| layout.little.len())
+    detect_big_little().map(|l| l.little.len())
 }
 
 #[cfg(target_os = "linux")]
-fn detect_big_little_uncached() -> Option<CoreLayout> {
-    let mut capacities = Vec::new();
+fn detect_uncached() -> Option<CoreLayout> {
+    let mut caps = Vec::new();
     for cpu in 0..256 {
-        let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
-        match std::fs::read_to_string(&path) {
-            Ok(text) => capacities.push((cpu, text.trim().parse::<u32>().ok()?)),
-            Err(_)
-                if cpu > 0
-                    && !std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{cpu}"))
-                        .exists() =>
-            {
-                break;
-            }
+        match std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity")) {
+            Ok(t) => caps.push((cpu, t.trim().parse::<u32>().ok()?)),
+            Err(_) if cpu > 0 && !std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{cpu}")).exists() => break,
             Err(_) => return None,
         }
     }
-    let max = capacities.iter().map(|(_, c)| *c).max()?;
-    let (big_pairs, little_pairs): (Vec<_>, Vec<_>) =
-        capacities.into_iter().partition(|(_, c)| 2 * *c >= max);
-    let big: Vec<usize> = big_pairs.into_iter().map(|(cpu, _)| cpu).collect();
-    let little: Vec<usize> = little_pairs.into_iter().map(|(cpu, _)| cpu).collect();
+    let max = caps.iter().map(|&(_, c)| c).max()?;
+    let (big, little): (Vec<_>, Vec<_>) = caps.into_iter().partition(|&(_, c)| 2 * c >= max);
+    let big: Vec<usize> = big.into_iter().map(|(c, _)| c).collect();
+    let little: Vec<usize> = little.into_iter().map(|(c, _)| c).collect();
     (!big.is_empty() && !little.is_empty()).then_some(CoreLayout { big, little })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn detect_big_little_uncached() -> Option<CoreLayout> {
+fn detect_uncached() -> Option<CoreLayout> {
     None
 }
 
 #[cfg(target_os = "linux")]
 fn pin_and_boost(pick: fn(&CoreLayout) -> &[usize]) {
-    if !pinning_disabled()
-        && let Some(layout) = detect_big_little()
-    {
-        pin_current_thread(pick(layout));
-        set_uclamp_min(1024);
-    }
-}
-
-/// Pin the calling thread to big cores and request `uclamp.min = 1024` on big.LITTLE Linux hosts.
-/// Best-effort: no-ops on symmetric machines, non-Linux, `SLAM_RS_NO_PIN=1`, or kernels without uclamp.
-pub(crate) fn tune_worker_thread() {
-    #[cfg(target_os = "linux")]
-    pin_and_boost(|layout| &layout.big);
-}
-
-/// Pin the calling thread to idle little cores (e.g. RK3588 A55 `0..=3`) with `uclamp.min = 1024`
-/// for background loop-closing work so it never contends with big A76 Frontend/Estimator cores.
-#[cfg(feature = "backend")]
-pub(crate) fn tune_little_worker_thread() {
-    #[cfg(target_os = "linux")]
-    pin_and_boost(|layout| &layout.little);
-}
-
-#[cfg(target_os = "linux")]
-fn pin_current_thread(cpus: &[usize]) {
-    // SAFETY: zeroed cpu_set_t is valid; every cpu index is bounds-checked against CPU_SETSIZE;
-    // pid 0 targets the calling thread only.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        for &cpu in cpus {
-            if cpu < libc::CPU_SETSIZE as usize {
-                libc::CPU_SET(cpu, &mut set);
-            }
-        }
-        let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn set_uclamp_min(min: u32) {
+    let disabled = std::env::var_os("SLAM_RS_NO_PIN").is_some_and(|v| v != "0" && !v.is_empty());
+    let Some(layout) = (!disabled).then(detect_big_little).flatten() else {
+        return;
+    };
     #[repr(C)]
     struct SchedAttr {
         size: u32,
@@ -127,28 +63,40 @@ fn set_uclamp_min(min: u32) {
         sched_util_min: u32,
         sched_util_max: u32,
     }
-    const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
-    const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
-    const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
     let attr = SchedAttr {
         size: std::mem::size_of::<SchedAttr>() as u32,
         sched_policy: 0,
-        sched_flags: SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN,
+        // KEEP_POLICY (0x08) | KEEP_PARAMS (0x10) | UTIL_CLAMP_MIN (0x20)
+        sched_flags: 0x38,
         sched_nice: 0,
         sched_priority: 0,
         sched_runtime: 0,
         sched_deadline: 0,
         sched_period: 0,
-        sched_util_min: min.min(1024),
+        sched_util_min: 1024,
         sched_util_max: 1024,
     };
-    // SAFETY: sched_setattr(pid 0 = calling thread) only reads the fully initialized SchedAttr.
+    // SAFETY: pid 0 targets the calling thread; cpus are bounds-checked; `attr` is initialized.
     unsafe {
-        let _ = libc::syscall(
-            libc::SYS_sched_setattr,
-            0,
-            std::ptr::addr_of!(attr),
-            0u32,
-        );
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for &cpu in pick(layout) {
+            if cpu < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(cpu, &mut set);
+            }
+        }
+        let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+        let _ = libc::syscall(libc::SYS_sched_setattr, 0, std::ptr::addr_of!(attr), 0u32);
     }
+}
+
+pub(crate) fn tune_worker_thread() {
+    #[cfg(target_os = "linux")]
+    pin_and_boost(|l| &l.big);
+}
+
+#[cfg(feature = "backend")]
+pub(crate) fn tune_little_worker_thread() {
+    #[cfg(target_os = "linux")]
+    pin_and_boost(|l| &l.little);
 }
