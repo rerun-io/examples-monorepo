@@ -140,23 +140,9 @@ def depth_codes_at(samples: Sequence[Buffer], times_ns: Int64[ndarray, "n"], que
     return out
 
 
-@functools.cache
-def _millimetre_code_lut(meter: float) -> UInt16[ndarray, "65536"]:
-    """Every uint16 millimetre value's code at ``meter`` codes per metre, rounded and clamped at ``CODE_MAX``; read-only,
-    as it is shared."""
-    lut: UInt16[ndarray, "65536"] = np.minimum(np.rint(np.arange(65536) / (1000.0 / meter)), CODE_MAX).astype(np.uint16)
-    lut.flags.writeable = False
-    return lut
-
-
 def codes_from_millimetres(depth_mm: UInt16[ndarray, "*batch h w"], meter: float) -> UInt16[ndarray, "*batch h w"]:
-    """uint16 millimetres as the depth-video codes of a stream with ``meter`` codes per metre (``code = round(depth_m *
-    meter)``), so a writer encodes with the very meter it logs (:func:`log_depth_video`) and a reader's ``code / meter`` is
-    the depth. Depth beyond the last code clamps to ``CODE_MAX`` rather than becoming a hole (NVENC smears holes into false
-    near points): it saturates, so a reader sees ``CODE_MAX`` as "at or beyond ``CODE_MAX / meter``" (6.138 m at 6 mm per
-    code), never as that depth."""
-    codes: UInt16[ndarray, "*batch h w"] = np.take(_millimetre_code_lut(meter), depth_mm)
-    return codes
+    """uint16 millimetres as depth-video codes at ``meter`` codes/m, saturating at ``CODE_MAX``."""
+    return codes_from_units(depth_mm, units_per_meter=1000.0, meter=meter)
 
 
 def codes_from_meters(depth_m: Float[ndarray, "*batch h w"], meter: float) -> UInt16[ndarray, "*batch h w"]:

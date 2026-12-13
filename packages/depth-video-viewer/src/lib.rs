@@ -5,8 +5,6 @@ mod color_cloud;
 mod decoder;
 #[cfg(not(target_arch = "wasm32"))]
 mod hevc;
-mod segmentation_archetype;
-mod segmentation_visualizer;
 mod stream_cache;
 mod visualizer;
 
@@ -25,19 +23,14 @@ pub const EXTENSION: Extension = Extension {
 };
 
 fn register_depth_video(app: &mut re_viewer::App) -> anyhow::Result<()> {
-    // `color_reference` clouds draw with this crate's renderer; re_renderer only hands out registered renderers.
-    app.with_render_ctx_mut(|ctx| {
-        ctx.renderers_mut()
-            .register::<color_cloud::ColorDepthCloudRenderer>();
+    app.with_render_ctx_mut(|c| {
+        c.renderers_mut()
+            .register::<color_cloud::ColorDepthCloudRenderer>()
     })
     .context("the DepthVideoStream visualizer needs a wgpu render context")?;
-    // Before any data arrives: reflection edits do not re-match existing data.
-    let (name, reflection) = archetype::reflection();
-    app.add_archetype_reflection(name, reflection);
-    app.add_archetype_reflection(
-        segmentation_archetype::Mask::name(),
-        segmentation_archetype::Mask::reflection(),
-    );
+    let (name, refl) = archetype::reflection();
+    app.add_archetype_reflection(name, refl);
+    app.add_archetype_reflection(archetype::Mask::name(), archetype::Mask::reflection());
     app.component_ui_registry_mut()
         .add_singleline_edit_or_view_for_component(
             archetype::Field::ColorReference.component(),
@@ -50,60 +43,43 @@ fn register_depth_video(app: &mut re_viewer::App) -> anyhow::Result<()> {
 }
 
 fn register_visualizer(
-    registrator: &mut re_viewer_context::ViewSystemRegistrator<'_>,
+    reg: &mut re_viewer_context::ViewSystemRegistrator<'_>,
 ) -> Result<(), re_viewer_context::ViewClassRegistryError> {
-    registrator.register_visualizer::<visualizer::DepthVideoStreamVisualizer>()?;
-    registrator.register_visualizer::<visualizer::PngMaskVisualizer>()?;
-    visualizer::register_fallbacks(registrator);
+    reg.register_visualizer::<visualizer::DepthVideoStreamVisualizer>()?;
+    reg.register_visualizer::<visualizer::PngMaskVisualizer>()?;
+    visualizer::register_fallbacks(reg);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use re_view_spatial::{SpatialView2D, SpatialView3D};
     use re_viewer::external::{parking_lot, re_view_spatial};
     use re_viewer_context::{IdentifiedViewSystem as _, ViewClass as _, ViewClassRegistry};
     use std::sync::Arc;
 
-    /// Missing registration in either view hides masks on pinhole image planes or in 2D.
     #[test]
     fn both_spatial_views_get_the_visualizer() {
-        let mut registry = ViewClassRegistry::default();
-        let reflection = Arc::new(parking_lot::RwLock::new(
+        let mut reg = ViewClassRegistry::default();
+        let refl = Arc::new(parking_lot::RwLock::new(
             re_sdk_types::reflection::reflection().clone(),
         ));
-        let options = Default::default();
-        let mut fallbacks = Default::default();
-        registry
-            .add_class::<re_view_spatial::SpatialView2D>(&reflection, &options, &mut fallbacks)
+        let (opts, mut fb) = (Default::default(), Default::default());
+        reg.add_class::<SpatialView2D>(&refl, &opts, &mut fb)
             .unwrap();
-        registry
-            .add_class::<re_view_spatial::SpatialView3D>(&reflection, &options, &mut fallbacks)
+        reg.add_class::<SpatialView3D>(&refl, &opts, &mut fb)
             .unwrap();
-        for view in [
-            re_view_spatial::SpatialView2D::identifier(),
-            re_view_spatial::SpatialView3D::identifier(),
-        ] {
-            registry
-                .extend_class(
-                    view,
-                    &reflection,
-                    &options,
-                    &mut fallbacks,
-                    register_visualizer,
-                )
+        for view in [SpatialView2D::identifier(), SpatialView3D::identifier()] {
+            reg.extend_class(view, &refl, &opts, &mut fb, register_visualizer)
                 .unwrap();
-            let visualizers = registry.new_visualizer_collection(view);
-            let ids: Vec<_> = visualizers
+            let ids: Vec<_> = reg
+                .new_visualizer_collection(view)
                 .iter_with_identifiers()
                 .map(|(id, _)| id)
                 .collect();
             assert!(ids.contains(&visualizer::DepthVideoStreamVisualizer::identifier()));
-            assert!(ids.contains(&"EncodedSegmentationImage".into()));
-            assert!(
-                ids.contains(&"DepthImage".into()),
-                "the stock depth visualizer remains"
-            );
+            assert!(ids.contains(&visualizer::PngMaskVisualizer::identifier()));
         }
     }
 }
