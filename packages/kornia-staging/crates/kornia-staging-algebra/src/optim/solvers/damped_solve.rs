@@ -67,34 +67,44 @@ fn cholesky_solve_body<const USE_AVX2: bool>(a: &mut [f64], rhs: &mut [f64], n: 
                 )
             };
             let mut i = 0usize;
-            // Explicit SIMD bypasses LLVM alias analysis on disjoint columns while preserving
-            // exact non-FMA left-to-right `((s0*l0 + s1*l1) + s2*l2) + s3*l3` rounding.
             #[cfg(target_arch = "aarch64")]
             unsafe {
-                use std::arch::aarch64::{
-                    vaddq_f64, vdupq_n_f64, vld1q_f64, vmulq_f64, vst1q_f64, vsubq_f64,
-                };
+                use std::arch::aarch64::{vdupq_n_f64, vfmsq_f64, vld1q_f64, vst1q_f64};
                 let (vl0, vl1, vl2, vl3) = (
                     vdupq_n_f64(l0),
                     vdupq_n_f64(l1),
                     vdupq_n_f64(l2),
                     vdupq_n_f64(l3),
                 );
-                while i + 2 <= rem {
-                    let p0 = vmulq_f64(vld1q_f64(s0.add(i)), vl0);
-                    let p1 = vmulq_f64(vld1q_f64(s1.add(i)), vl1);
-                    let p2 = vmulq_f64(vld1q_f64(s2.add(i)), vl2);
-                    let p3 = vmulq_f64(vld1q_f64(s3.add(i)), vl3);
-                    let sum = vaddq_f64(vaddq_f64(vaddq_f64(p0, p1), p2), p3);
-                    vst1q_f64(dst.add(i), vsubq_f64(vld1q_f64(dst.add(i)), sum));
+                while i + 4 <= rem {
+                    let mut d0 = vld1q_f64(dst.add(i));
+                    let mut d1 = vld1q_f64(dst.add(i + 2));
+                    d0 = vfmsq_f64(d0, vld1q_f64(s0.add(i)), vl0);
+                    d1 = vfmsq_f64(d1, vld1q_f64(s0.add(i + 2)), vl0);
+                    d0 = vfmsq_f64(d0, vld1q_f64(s1.add(i)), vl1);
+                    d1 = vfmsq_f64(d1, vld1q_f64(s1.add(i + 2)), vl1);
+                    d0 = vfmsq_f64(d0, vld1q_f64(s2.add(i)), vl2);
+                    d1 = vfmsq_f64(d1, vld1q_f64(s2.add(i + 2)), vl2);
+                    d0 = vfmsq_f64(d0, vld1q_f64(s3.add(i)), vl3);
+                    d1 = vfmsq_f64(d1, vld1q_f64(s3.add(i + 2)), vl3);
+                    vst1q_f64(dst.add(i), d0);
+                    vst1q_f64(dst.add(i + 2), d1);
+                    i += 4;
+                }
+                if i + 2 <= rem {
+                    let mut d0 = vld1q_f64(dst.add(i));
+                    d0 = vfmsq_f64(d0, vld1q_f64(s0.add(i)), vl0);
+                    d0 = vfmsq_f64(d0, vld1q_f64(s1.add(i)), vl1);
+                    d0 = vfmsq_f64(d0, vld1q_f64(s2.add(i)), vl2);
+                    d0 = vfmsq_f64(d0, vld1q_f64(s3.add(i)), vl3);
+                    vst1q_f64(dst.add(i), d0);
                     i += 2;
                 }
             }
             #[cfg(target_arch = "x86_64")]
             if USE_AVX2 {
                 use std::arch::x86_64::{
-                    _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd,
-                    _mm256_storeu_pd, _mm256_sub_pd,
+                    _mm256_fnmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_storeu_pd,
                 };
                 unsafe {
                     let (vl0, vl1, vl2, vl3) = (
@@ -103,13 +113,28 @@ fn cholesky_solve_body<const USE_AVX2: bool>(a: &mut [f64], rhs: &mut [f64], n: 
                         _mm256_set1_pd(l2),
                         _mm256_set1_pd(l3),
                     );
-                    while i + 4 <= rem {
-                        let p0 = _mm256_mul_pd(_mm256_loadu_pd(s0.add(i)), vl0);
-                        let p1 = _mm256_mul_pd(_mm256_loadu_pd(s1.add(i)), vl1);
-                        let p2 = _mm256_mul_pd(_mm256_loadu_pd(s2.add(i)), vl2);
-                        let p3 = _mm256_mul_pd(_mm256_loadu_pd(s3.add(i)), vl3);
-                        let sum = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(p0, p1), p2), p3);
-                        _mm256_storeu_pd(dst.add(i), _mm256_sub_pd(_mm256_loadu_pd(dst.add(i)), sum));
+                    while i + 8 <= rem {
+                        let mut d0 = _mm256_loadu_pd(dst.add(i));
+                        let mut d1 = _mm256_loadu_pd(dst.add(i + 4));
+                        d0 = _mm256_fnmadd_pd(_mm256_loadu_pd(s0.add(i)), vl0, d0);
+                        d1 = _mm256_fnmadd_pd(_mm256_loadu_pd(s0.add(i + 4)), vl0, d1);
+                        d0 = _mm256_fnmadd_pd(_mm256_loadu_pd(s1.add(i)), vl1, d0);
+                        d1 = _mm256_fnmadd_pd(_mm256_loadu_pd(s1.add(i + 4)), vl1, d1);
+                        d0 = _mm256_fnmadd_pd(_mm256_loadu_pd(s2.add(i)), vl2, d0);
+                        d1 = _mm256_fnmadd_pd(_mm256_loadu_pd(s2.add(i + 4)), vl2, d1);
+                        d0 = _mm256_fnmadd_pd(_mm256_loadu_pd(s3.add(i)), vl3, d0);
+                        d1 = _mm256_fnmadd_pd(_mm256_loadu_pd(s3.add(i + 4)), vl3, d1);
+                        _mm256_storeu_pd(dst.add(i), d0);
+                        _mm256_storeu_pd(dst.add(i + 4), d1);
+                        i += 8;
+                    }
+                    if i + 4 <= rem {
+                        let mut d0 = _mm256_loadu_pd(dst.add(i));
+                        d0 = _mm256_fnmadd_pd(_mm256_loadu_pd(s0.add(i)), vl0, d0);
+                        d0 = _mm256_fnmadd_pd(_mm256_loadu_pd(s1.add(i)), vl1, d0);
+                        d0 = _mm256_fnmadd_pd(_mm256_loadu_pd(s2.add(i)), vl2, d0);
+                        d0 = _mm256_fnmadd_pd(_mm256_loadu_pd(s3.add(i)), vl3, d0);
+                        _mm256_storeu_pd(dst.add(i), d0);
                         i += 4;
                     }
                 }
@@ -127,17 +152,64 @@ fn cholesky_solve_body<const USE_AVX2: bool>(a: &mut [f64], rhs: &mut [f64], n: 
         while k < j {
             let l_jk = unsafe { *ap.add(k * n + j) };
             let sk = unsafe { ap.add(k * n + j + 1) };
-            for i in 0..rem {
+            let mut i = 0usize;
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                use std::arch::aarch64::{vdupq_n_f64, vfmsq_f64, vld1q_f64, vst1q_f64};
+                let vl = vdupq_n_f64(l_jk);
+                while i + 2 <= rem {
+                    vst1q_f64(dst.add(i), vfmsq_f64(vld1q_f64(dst.add(i)), vld1q_f64(sk.add(i)), vl));
+                    i += 2;
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if USE_AVX2 {
+                use std::arch::x86_64::{_mm256_fnmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_storeu_pd};
+                unsafe {
+                    let vl = _mm256_set1_pd(l_jk);
+                    while i + 4 <= rem {
+                        _mm256_storeu_pd(
+                            dst.add(i),
+                            _mm256_fnmadd_pd(_mm256_loadu_pd(sk.add(i)), vl, _mm256_loadu_pd(dst.add(i))),
+                        );
+                        i += 4;
+                    }
+                }
+            }
+            while i < rem {
                 unsafe {
                     *dst.add(i) -= *sk.add(i) * l_jk;
                 }
+                i += 1;
             }
             k += 1;
         }
-        for i in 0..rem {
+        let mut i = 0usize;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::{vdupq_n_f64, vld1q_f64, vmulq_f64, vst1q_f64};
+            let vinv = vdupq_n_f64(inv_l_jj);
+            while i + 2 <= rem {
+                vst1q_f64(dst.add(i), vmulq_f64(vld1q_f64(dst.add(i)), vinv));
+                i += 2;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if USE_AVX2 {
+            use std::arch::x86_64::{_mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_storeu_pd};
+            unsafe {
+                let vinv = _mm256_set1_pd(inv_l_jj);
+                while i + 4 <= rem {
+                    _mm256_storeu_pd(dst.add(i), _mm256_mul_pd(_mm256_loadu_pd(dst.add(i)), vinv));
+                    i += 4;
+                }
+            }
+        }
+        while i < rem {
             unsafe {
                 *dst.add(i) *= inv_l_jj;
             }
+            i += 1;
         }
     }
     for j in 0..n {
@@ -171,7 +243,7 @@ fn cholesky_solve_body<const USE_AVX2: bool>(a: &mut [f64], rhs: &mut [f64], n: 
 
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn cholesky_solve_avx2(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
     cholesky_solve_body::<true>(a, rhs, n)
 }
@@ -180,8 +252,8 @@ unsafe fn cholesky_solve_avx2(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool 
 fn cholesky_solve_in_place(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     #[allow(unsafe_code)]
-    if n > 16 && std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 confirmed by runtime feature detection above.
+    if n > 16 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 + FMA confirmed by runtime feature detection above.
         return unsafe { cholesky_solve_avx2(a, rhs, n) };
     }
     cholesky_solve_body::<false>(a, rhs, n)
