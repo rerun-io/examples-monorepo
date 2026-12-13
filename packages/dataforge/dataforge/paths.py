@@ -12,6 +12,7 @@ pixi tasks run with ``cwd = packages/dataforge``):
 from __future__ import annotations
 
 import os
+import shutil
 from collections.abc import Iterable, Sequence, Set
 from datetime import datetime
 from pathlib import Path
@@ -256,6 +257,17 @@ def prune_raw_parents(path: Path, *, root: Path) -> None:
     while parent != base and parent.is_relative_to(base) and parent.is_dir() and not any(parent.iterdir()):
         parent.rmdir()
         parent = parent.parent
+
+
+def remove_raw_tree(directory: Path, *, root: Path) -> Path:
+    """Delete one raw directory below ``root`` and everything in it in one call; return it.
+
+    Raises:
+        ValueError: ``directory`` is ``root``, outside it, or reached through a symlink (``check_confined``).
+    """
+    check_confined(directory, root=root)
+    shutil.rmtree(directory)
+    return directory
 
 
 def remove_raw(path: Path, *, root: Path) -> None:

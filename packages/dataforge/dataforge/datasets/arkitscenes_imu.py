@@ -10,11 +10,21 @@ import numpy as np
 from jaxtyping import Float64
 
 from dataforge.datasets.arkitscenes_mov import split_metadata_items
+from dataforge.world_up import STANDARD_GRAVITY_MS2
 
 
 def gyro_degrees_to_radians(gyro_degs: Float64[np.ndarray, "n 3"]) -> Float64[np.ndarray, "n 3"]:
     """Convert CVACMGyroData angular velocities from degrees/s to radians/s."""
     return gyro_degs * (np.pi / 180.0)
+
+
+def specific_force_ms2(accel_g: Float64[np.ndarray, "n 3"]) -> Float64[np.ndarray, "n 3"]:
+    """Turn CVACMAccelerometerData acceleration in g into specific force in m/s^2.
+
+    CoreMotion reads -1 g along z for a device at rest face up; specific force, the IMU convention of every dataforge
+    writer (``world_up``, exoego schema section 8), reads +1 g up at rest.
+    """
+    return accel_g * -STANDARD_GRAVITY_MS2
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,7 +34,7 @@ class ImuSamples:
     accel_timestamps: Float64[np.ndarray, "na"]
     """Accelerometer uptime timestamps."""
     accel_ms2: Float64[np.ndarray, "na 3"]
-    """Acceleration in metres per second squared."""
+    """Specific force in metres per second squared: +9.81 up at rest, CoreMotion's acceleration negated."""
     gyro_timestamps: Float64[np.ndarray, "ng"]
     """Gyroscope uptime timestamps."""
     gyro_rads: Float64[np.ndarray, "ng 3"]
@@ -87,7 +97,7 @@ def decode_imu(mov_path: Path) -> ImuSamples:
                         )
     accel: Float64[np.ndarray, "na 4"] = np.asarray(vectors[6], dtype=np.float64)
     gyro: Float64[np.ndarray, "ng 4"] = np.asarray(vectors[7], dtype=np.float64)
-    accel_xyz: Float64[np.ndarray, "na 3"] = accel[:, 1:] * 9.80665
+    accel_xyz: Float64[np.ndarray, "na 3"] = specific_force_ms2(accel[:, 1:])
     motion: Float64[np.ndarray, "nm 5"] = np.asarray(motion_rows, dtype=np.float64)
     gyro_xyz: Float64[np.ndarray, "ng 3"] = gyro_degrees_to_radians(gyro[:, 1:])
     return ImuSamples(accel[:, 0], accel_xyz, gyro[:, 0], gyro_xyz, motion[:, 0], motion[:, 1:])

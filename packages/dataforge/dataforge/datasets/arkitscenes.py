@@ -75,6 +75,10 @@ ASSETS: tuple[str, ...] = (
 """The raw assets ``download`` fetches and ``convert`` reads (``docs/arkitscenes.md`` lists the rest)."""
 
 
+BASE_ASSETS: tuple[str, ...] = ("mov", "lowres_wide.traj", "lowres_depth", "lowres_wide_intrinsics", "ultrawide_intrinsics")
+"""What the base layer reads: the MOV, the trajectory, the depth file names (clock recovery) and both pincam folders.
+The mesh, the 3DOD annotation and the confidence maps feed only the gt and depth layers."""
+
 FOLDER_SUFFIXES: dict[str, str] = {"confidence": ".png", "lowres_depth": ".png", "lowres_wide_intrinsics": ".pincam", "ultrawide_intrinsics": ".pincam"}
 """The folders ``convert`` reads and the one file type it reads from each (``read_capture``)."""
 
@@ -82,6 +86,11 @@ FOLDER_SUFFIXES: dict[str, str] = {"confidence": ".png", "lowres_depth": ".png",
 def required_files(video_id: str) -> tuple[str, ...]:
     """The capture-relative files and folders ``convert`` reads."""
     return (f"{video_id}.mov", f"{video_id}_3dod_annotation.json", f"{video_id}_3dod_mesh.ply", "lowres_wide.traj", *FOLDER_SUFFIXES)
+
+
+def base_required_files(video_id: str) -> tuple[str, ...]:
+    """The capture-relative patterns a base-only rebuild reads: each base folder extracted or still zipped."""
+    return (f"{video_id}.mov", "lowres_wide.traj", *(f"{folder}*" for folder in BASE_ASSETS if folder in FOLDER_SUFFIXES))
 
 
 @dataclass
@@ -95,6 +104,9 @@ class ArkitscenesConfig(DataforgeDatasetConfig):
     root: Path = field(default_factory=lambda: paths.raw_root() / "arkitscenes")
     """Raw root, laid out as Apple's ``raw/`` folder: ``metadata.csv`` and ``<fold>/<video_id>/``. ``dataforge-convert``
     deletes a converted capture's files unless ``--keep-raw``."""
+    base_only: bool = False
+    """Rebuild the base layer alone: fetch only ``BASE_ASSETS``, keep their zips packed (the base reads the depth names and
+    the pincam values straight from them) and write no other layer."""
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
@@ -117,6 +129,16 @@ class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
     download_selects = True
     """``download()`` fetches the selected captures, every capture of ``metadata.csv`` when unset."""
 
+    def __init__(self, config: ArkitscenesConfig) -> None:
+        super().__init__(config)
+        if config.base_only:
+            self.layers = (paths.BASE_LAYER,)
+
+    @property
+    def assets(self) -> tuple[str, ...]:
+        """The raw assets this run fetches and reads."""
+        return BASE_ASSETS if self.config.base_only else ASSETS
+
     @cached_property
     def metadata(self) -> dict[str, VideoMetadata]:
         """``metadata.csv`` by video id."""
@@ -137,7 +159,7 @@ class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
         """
         metadata: dict[str, VideoMetadata] = load_metadata(fetch_metadata(self.config.root))
         captures: list[VideoMetadata] = [row for row in metadata.values() if row.video_id not in MISSING_3DOD_VIDEO_IDS]
-        names: list[list[str]] = [[name for asset in ASSETS if (name := asset_to_filename(row.video_id, asset, row)) is not None] for row in captures]
+        names: list[list[str]] = [[name for asset in self.assets if (name := asset_to_filename(row.video_id, asset, row)) is not None] for row in captures]
         self._asset_urls = {row.video_id: [asset_url(row, name) for name in files] for row, files in zip(captures, names, strict=True)}
         return [
             RemoteSequence(
@@ -164,7 +186,11 @@ class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
         for video_id in selected:
             if video_id in MISSING_3DOD_VIDEO_IDS:
                 print(f"skip {video_id}: Apple never released its mesh, annotation and trajectory")
-        return {video_id: plan_video_downloads(metadata[video_id], ASSETS, self.config.root) for video_id in selected if video_id not in MISSING_3DOD_VIDEO_IDS}
+        return {
+            video_id: plan_video_downloads(metadata[video_id], self.assets, self.config.root, packed=self.config.base_only)
+            for video_id in selected
+            if video_id not in MISSING_3DOD_VIDEO_IDS
+        }
 
     def download(self) -> None:
         """Fetch ``metadata.csv`` and each selected capture's ``ASSETS``; rerunning skips what is already there.
@@ -173,7 +199,7 @@ class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
             RuntimeError: Some transfers failed (named per capture), after every capture was tried; rerun to resume.
         """
         plans: list[PlannedDownload] = [plan for captures in self.planned().values() for plan in captures]
-        failed: dict[str, list[str]] = fetch_assets(plans)
+        failed: dict[str, list[str]] = fetch_assets(plans, extract=not self.config.base_only)
         print(f"arkitscenes: {len(plans)} asset(s) fetched, {sum(map(len, failed.values()))} failed")
         if failed:
             raise RuntimeError(f"arkitscenes: transfers failed for {len(failed)} capture(s), rerun to resume: {failed}")
@@ -192,6 +218,8 @@ class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
         rows: dict[str, list[transports.FetchJob]] = {video_id: [] for video_id in planned}
         for job in jobs:
             rows[plans[job.dest].video_id].append(job)
+        if self.config.base_only:  # the base reads its zips packed
+            return transports.RemoteFiles(rows, streams=STREAMS)
         return transports.RemoteFiles(rows, streams=STREAMS, unpack=lambda key: [unpack(plans[job.dest]) for job in rows[key]])
 
     def discover(self) -> list[tuple[SequenceIdentity, Path]]:
@@ -202,7 +230,8 @@ class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
             if not fold_dir.is_dir():
                 continue
             for source in sorted(path for path in fold_dir.iterdir() if path.is_dir()):
-                missing: list[str] = transports.local_verify(source, required=required_files(source.name))
+                required: tuple[str, ...] = base_required_files(source.name) if self.config.base_only else required_files(source.name)
+                missing: list[str] = transports.local_verify(source, required=required)
                 if missing:
                     print(f"skip {source.name}: missing {missing[0]}")
                     continue
@@ -212,9 +241,13 @@ class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
     def raw_files(self, identity: SequenceIdentity, source: Path) -> tuple[Path, ...]:
         """The files ``convert`` reads, nothing else: optional assets (``highres_depth``, ``wide``), unrelated files and the
         shared ``metadata.csv`` stay."""
-        files: list[Path] = [source / name for name in required_files(source.name) if name not in FOLDER_SUFFIXES]
+        names: tuple[str, ...] = base_required_files(source.name) if self.config.base_only else required_files(source.name)
+        files: list[Path] = [source / name for name in names if name.rstrip("*") not in FOLDER_SUFFIXES]
         for folder, suffix in FOLDER_SUFFIXES.items():
-            files.extend(sorted((source / folder).glob(f"*{suffix}")))
+            if self.config.base_only and folder not in BASE_ASSETS:
+                continue
+            packed: Path = source / f"{folder}.zip"
+            files.extend([packed] if packed.is_file() and not (source / folder).is_dir() else sorted((source / folder).glob(f"*{suffix}")))
         return tuple(files)
 
     def convert(self, identity: SequenceIdentity, source: Path, *, force: bool) -> Path:
