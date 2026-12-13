@@ -1,0 +1,96 @@
+//! slam-rs inside an iOS app. The app calls a C ABI with a JSON request; the replay runs on the calling thread
+//! (Swift gives it a background thread) and the app polls [`slam_ios_progress`].
+#![allow(clippy::missing_safety_doc)]
+
+pub mod clip;
+pub mod replay;
+
+use replay::{Progress, ReplayRequest};
+use std::ffi::{CStr, CString, c_char};
+use std::sync::atomic::Ordering;
+
+static PROGRESS: Progress = Progress::new();
+
+/// The adapter the frontend runs on, for the summary: `cpu`, or the wgpu adapter's name and backend.
+pub fn adapter_name(backend: slam_rs::Backend) -> String {
+    match backend {
+        slam_rs::Backend::Cpu => "cpu".to_owned(),
+        slam_rs::Backend::Gpu => "gpu".to_owned(),
+    }
+}
+
+/// Run one replay; `{"ok": <summary>}` or `{"error": "<reason>"}` as JSON. Free with [`slam_ios_free`].
+pub fn run_json(request_json: &str) -> String {
+    let outcome = serde_json::from_str::<ReplayRequest>(request_json)
+        .map_err(|error| format!("request: {error}"))
+        .and_then(|request| {
+            let input = replay::load_dir(&request)?;
+            replay::replay(input, &request, &PROGRESS, |_, _| {})
+        });
+    match outcome {
+        Ok(summary) => {
+            eprintln!("{}", replay::summary_line(&summary));
+            serde_json::json!({ "ok": summary }).to_string()
+        }
+        Err(error) => {
+            eprintln!("SLAMIOS error {error}");
+            serde_json::json!({ "error": error }).to_string()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn slam_ios_replay(request_json: *const c_char) -> *mut c_char {
+    let request = if request_json.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(request_json) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let text = std::panic::catch_unwind(|| run_json(&request))
+        .unwrap_or_else(|_| serde_json::json!({ "error": "panic in the replay" }).to_string());
+    CString::new(text).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn slam_ios_free(text: *mut c_char) {
+    if !text.is_null() {
+        drop(unsafe { CString::from_raw(text) });
+    }
+}
+
+/// `out[0]` framesets done, `out[1]` tracked, `out[2]` last track call in microseconds.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn slam_ios_progress(out: *mut u64) {
+    if out.is_null() {
+        return;
+    }
+    let values = [
+        PROGRESS.frames.load(Ordering::Relaxed) as u64,
+        PROGRESS.tracked.load(Ordering::Relaxed) as u64,
+        PROGRESS.last_track_us.load(Ordering::Relaxed),
+    ];
+    unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), out, 3) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn slam_ios_stop() {
+    PROGRESS.stop.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bad_request_is_an_error_object() {
+        let out: serde_json::Value = serde_json::from_str(&run_json("{}")).unwrap();
+        assert!(out["error"].as_str().unwrap().starts_with("request:"));
+        let out: serde_json::Value =
+            serde_json::from_str(&run_json(r#"{"clip_dir": "/nonexistent", "config": "/x"}"#))
+                .unwrap();
+        assert!(out["error"].as_str().unwrap().contains("clip.json"));
+    }
+}

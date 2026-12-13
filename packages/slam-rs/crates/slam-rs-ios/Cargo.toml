@@ -1,0 +1,22 @@
+[package]
+name = "slam-rs-ios"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "slam-rs inside an iOS app: the `slam-rs replay` loop over a clip directory and a C ABI for Swift."
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[lints]
+workspace = true
+
+[features]
+# The CubeCL frontend through wgpu (Metal on Apple devices).
+gpu-wgpu = ["slam-rs/gpu-wgpu"]
+
+[dependencies]
+slam-rs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
