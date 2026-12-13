@@ -250,31 +250,21 @@ def color_copy_size(width: int, height: int, color_downscale: int) -> tuple[int,
 def decode_gray(
     samples: Sequence[Buffer], codec: CatalogCodecName, downscale: int = 1, threads: int = 1, color_downscale: int | None = None
 ) -> Iterator[tuple[UInt8[ndarray, "h w"], ColorCopy | None]]:
-    """Decode packets (from a keyframe) to C-contiguous ``gray8`` on CPU.
-
-    ``reformat(format="gray8")`` performs limited-to-full range expansion (raw Y shifts by up to 17 LSB on MSD) and
-    combines ``SWS_AREA`` resize in one pass. Visible columns are explicitly copied (``ascontiguousarray`` would return
-    a view into decoder-reused memory when unpadded).
-    """
+    """Decode packets (from a keyframe) to C-contiguous ``gray8`` on CPU (full-range expansion + AREA resize)."""
     if downscale < 1:
         raise ValueError(f"downscale must be at least 1; got {downscale}")
     for frame in decode_on_cpu(samples, codec, threads):
         gray = (
             frame.reformat(format="gray8")
             if downscale == 1
-            else frame.reformat(
-                width=max(frame.width // downscale, 1),
-                height=max(frame.height // downscale, 1),
-                format="gray8",
-                interpolation="AREA",
-            )
+            else frame.reformat(width=max(frame.width // downscale, 1), height=max(frame.height // downscale, 1), format="gray8", interpolation="AREA")
         )
         plane = gray.planes[0]
         padded: UInt8[ndarray, "h stride"] = np.frombuffer(plane, dtype=np.uint8).reshape(gray.height, plane.line_size)
         color: ColorCopy | None = None
         if color_downscale is not None:
-            color_w, color_h = color_copy_size(gray.width, gray.height, color_downscale)
-            color = partial(frame.to_ndarray, width=color_w, height=color_h, format="rgb24", interpolation="AREA")
+            cw, ch = color_copy_size(gray.width, gray.height, color_downscale)
+            color = partial(frame.to_ndarray, width=cw, height=ch, format="rgb24", interpolation="AREA")
         yield padded[:, : gray.width].copy(), color
 
 
@@ -348,17 +338,15 @@ class SegmentFeed:
         return int(self.frame_t_ns[last_index])
 
     def imu_between(self, first_ns: int, last_ns: int) -> ImuStream:
-        offset_ns: int = self.imu.cam_time_offset_ns
-        samples: ImuStream = _read_imu(
-            self.dataset, self.segment_id, self.imu_entity, first_ns - offset_ns, last_ns - offset_ns,
-        )
-        return replace(samples, t_ns=samples.t_ns + offset_ns)
+        off: int = self.imu.cam_time_offset_ns
+        samples: ImuStream = _read_imu(self.dataset, self.segment_id, self.imu_entity, first_ns - off, last_ns - off)
+        return replace(samples, t_ns=samples.t_ns + off)
 
     def ground_truth_between(self, first_ns: int, last_ns: int) -> Trajectory:
         if self.gt_dataset is None:
             return empty_trajectory()
-        offset_ns: int = self.imu.cam_time_offset_ns
-        return shift_clock(_read_ground_truth(self.gt_dataset, self.segment_id, first_ns - offset_ns, last_ns - offset_ns), offset_ns)
+        off: int = self.imu.cam_time_offset_ns
+        return shift_clock(_read_ground_truth(self.gt_dataset, self.segment_id, first_ns - off, last_ns - off), off)
 
     def framesets(self, stop_ns: int | None = None, start_ns: int | None = None) -> Generator[Frameset, None, None]:
         # Prefetch on one worker thread so NVDEC/catalog reads hide behind tracking and stay on one CUDA thread.
@@ -367,9 +355,7 @@ class SegmentFeed:
     def _read_framesets(self, stop_ns: int | None, start_ns: int | None) -> Generator[Frameset, None, None]:
         # Reach past both window ends: forward for one lead sample past frame time, backward by a full frame period
         # so the first frameset of a window owns samples since the previous window's last frameset.
-        frame_period_ns: int = int(1e9 / max(self.index.fps, 1))
-        imu_period_ns: int = int(1e9 / max(self.imu.frequency_hz, 1.0))
-        margin_ns: int = max(2 * frame_period_ns + 2 * imu_period_ns, 2_000_000)
+        margin_ns: int = max(2 * int(1e9 / max(self.index.fps, 1)) + 2 * int(1e9 / max(self.imu.frequency_hz, 1.0)), 2_000_000)
         emitted_imu_t_ns: int = -(2**62)
         bounds: list[tuple[int, int]] = [
             (start, stop)
@@ -379,80 +365,67 @@ class SegmentFeed:
         if not bounds:
             return
         mask_cursor: MaskCursor | None = None if self.masks is None else MaskCursor(self.masks)
-        # Each camera decodes from the first frameset's frame to the last one's, chunk after chunk, across every window.
-        first_frames: list[int] = [int(frame) for frame in self.index.frame_index[bounds[0][0]]]
-        last_frames: list[int] = [int(frame) for frame in self.index.frame_index[bounds[-1][1] - 1]]
+        first_frames: list[int] = [int(f) for f in self.index.frame_index[bounds[0][0]]]
+        last_frames: list[int] = [int(f) for f in self.index.frame_index[bounds[-1][1] - 1]]
         chunks: range = range(
-            min(self.video.chunk_of(position, frame) for position, frame in enumerate(first_frames)),
-            max(self.video.chunk_of(position, frame) for position, frame in enumerate(last_frames)) + 1,
+            min(self.video.chunk_of(p, f) for p, f in enumerate(first_frames)),
+            max(self.video.chunk_of(p, f) for p, f in enumerate(last_frames)) + 1,
         )
         shared: SharedChunks = SharedChunks(self.video, chunks)
         decoders: list[Iterator[tuple[UInt8[ndarray, "h w"], ColorCopy | None]]] = [
-            self._camera_frames(shared.stream(position), self.video.streams[position].codec, camera, first_frames[position])
-            for position, camera in enumerate(self.cameras)
+            self._camera_frames(shared.stream(p), self.video.streams[p].codec, cam, first_frames[p])
+            for p, cam in enumerate(self.cameras)
         ]
-        cursor: list[int] = [frame - 1 for frame in first_frames]
-        # One selected frame and one decode cursor per camera: a
-        # camera that contributes no frame to this frameset still has its own
-        # frames decoded in order, because dropping one breaks the next.
+        cursor: list[int] = [f - 1 for f in first_frames]
         decoded: list[UInt8[ndarray, "h w"] | None] = [None] * len(self.cameras)
         decoded_colors: list[ColorCopy | None] = [None] * len(self.cameras)
         for start, stop in bounds:
-            window_first_ns: int = int(self.frame_t_ns[start])
-            window_last_ns: int = int(self.frame_t_ns[stop - 1])
-            window_imu: ImuStream = self.imu_between(window_first_ns - margin_ns, window_last_ns + margin_ns)
+            w_first, w_last = int(self.frame_t_ns[start]), int(self.frame_t_ns[stop - 1])
+            window_imu: ImuStream = self.imu_between(w_first - margin_ns, w_last + margin_ns)
             if len(window_imu) and emitted_imu_t_ns > -(2**62) and int(window_imu.t_ns[0]) > emitted_imu_t_ns + 1:
                 raise ValueError(
-                    f"{self.segment_id}: inertial gap at the window starting {window_first_ns} ns — "
+                    f"{self.segment_id}: inertial gap at the window starting {w_first} ns — "
                     f"the read begins at {int(window_imu.t_ns[0])} but the last emitted sample was {emitted_imu_t_ns}"
                 )
-            window_gt: Trajectory = self.ground_truth_between(window_first_ns - margin_ns, window_last_ns + margin_ns)
+            window_gt: Trajectory = self.ground_truth_between(w_first - margin_ns, w_last + margin_ns)
             camera_frames: list[Int64[ndarray, " n_window"]] = [
-                self.video.streams[position].t_ns[self.index.frame_index[start:stop, position]] for position in range(len(self.cameras))
+                self.video.streams[p].t_ns[self.index.frame_index[start:stop, p]] for p in range(len(self.cameras))
             ]
-            for frameset_index in range(start, stop):
+            for fi in range(start, stop):
                 images: list[UInt8[ndarray, "h w"]] = []
-                for position, (camera, decoder) in enumerate(zip(self.cameras, decoders, strict=True)):
-                    rig_camera: int = self.camera_positions[position]
-                    wanted: int = int(self.index.frame_index[frameset_index, position])
-                    while cursor[position] < wanted:
-                        pair: tuple[UInt8[ndarray, "h w"], ColorCopy | None] | None = next(decoder, None)
+                for p, (cam, dec) in enumerate(zip(self.cameras, decoders, strict=True)):
+                    rig_cam: int = self.camera_positions[p]
+                    wanted: int = int(self.index.frame_index[fi, p])
+                    while cursor[p] < wanted:
+                        pair: tuple[UInt8[ndarray, "h w"], ColorCopy | None] | None = next(dec, None)
                         if pair is None:
-                            raise ValueError(f"{self.segment_id}: cam_{rig_camera:02d} ran out of frames at its frame {cursor[position] + 1}")
-                        decoded[position], decoded_colors[position] = pair
-                        cursor[position] += 1
-                    current: UInt8[ndarray, "h w"] | None = decoded[position]
-                    assert current is not None, f"cam_{rig_camera:02d} has no frame for frameset {frameset_index}"
-                    if current.shape != (camera.height, camera.width):
-                        raise ValueError(
-                            f"{self.segment_id}: cam_{rig_camera:02d} decoded {current.shape}, calibration says {(camera.height, camera.width)}"
-                        )
+                            raise ValueError(f"{self.segment_id}: cam_{rig_cam:02d} ran out of frames at its frame {cursor[p] + 1}")
+                        decoded[p], decoded_colors[p] = pair
+                        cursor[p] += 1
+                    current: UInt8[ndarray, "h w"] | None = decoded[p]
+                    assert current is not None, f"cam_{rig_cam:02d} has no frame for frameset {fi}"
+                    if current.shape != (cam.height, cam.width):
+                        raise ValueError(f"{self.segment_id}: cam_{rig_cam:02d} decoded {current.shape}, calibration says {(cam.height, cam.width)}")
                     images.append(current)
-                t_ns: int = int(self.frame_t_ns[frameset_index])
-                if frameset_index % self.frame_stride or (start_ns is not None and t_ns < start_ns):
+                t_ns: int = int(self.frame_t_ns[fi])
+                if fi % self.frame_stride or (start_ns is not None and t_ns < start_ns):
                     continue
-                # Only a yielded frameset pays for its RGB copies.
                 colors: list[UInt8[ndarray, "ch cw 3"]] | None = None
                 if self.color_downscale is not None:
-                    copies: list[ColorCopy] = [copy for copy in decoded_colors if copy is not None]
+                    copies: list[ColorCopy] = [c for c in decoded_colors if c is not None]
                     assert len(copies) == len(images), "every camera's decoder pairs its frames with an RGB copy"
-                    colors = [copy() for copy in copies]
-                lead_index: int = int(np.searchsorted(window_imu.t_ns, t_ns, side="right"))
-                lead_ns: int = int(window_imu.t_ns[min(lead_index, len(window_imu) - 1)]) if len(window_imu) else t_ns
+                    colors = [c() for c in copies]
+                lead_idx: int = int(np.searchsorted(window_imu.t_ns, t_ns, side="right"))
+                lead_ns: int = int(window_imu.t_ns[min(lead_idx, len(window_imu) - 1)]) if len(window_imu) else t_ns
                 frame_imu: ImuStream = window_imu.between(emitted_imu_t_ns, max(lead_ns, t_ns))
                 if len(frame_imu):
                     emitted_imu_t_ns = int(frame_imu.t_ns[-1])
-                # Each camera holds the mask at or before its own frame's stamp, not the frameset's reference stamp.
                 masks: list[UInt8[ndarray, "mh mw"] | None] | None = (
-                    None if mask_cursor is None else mask_cursor.at([int(frames[frameset_index - start]) for frames in camera_frames])
+                    None if mask_cursor is None else mask_cursor.at([int(frames[fi - start]) for frames in camera_frames])
                 )
                 yield Frameset(
-                    t_ns=t_ns,
-                    images=blanked(images, self.blank_cameras),
-                    imu=frame_imu,
-                    ground_truth=_nearest_pose(window_gt, t_ns),
-                    masks=masks,
-                    colors=colors,
+                    t_ns=t_ns, images=blanked(images, self.blank_cameras), imu=frame_imu,
+                    ground_truth=_nearest_pose(window_gt, t_ns), masks=masks, colors=colors,
                 )
 
     def _open_decoder(self, codec: CatalogCodecName, camera: CameraCalib) -> ChunkDecoder:
@@ -726,14 +699,12 @@ def open_segment(
         with rr.server.Server(datasets=datasets) as server:
             client: CatalogClient = server.client()
             base: DatasetEntry = client.get_dataset("base")
-            ground_truth: DatasetEntry | None = client.get_dataset("gt") if "gt" in datasets else None
             segment_ids: list[str] = list(base.segment_ids())
             if len(segment_ids) != 1:
                 raise ValueError(f"{source.base_rrd} holds {len(segment_ids)} segments; the feed reads one")
-            mask_dataset: DatasetEntry | None = client.get_dataset("masks") if "masks" in datasets else None
             yield _build_feed(
-                base, ground_truth, segment_ids[0], options, frame_stride, window_s, decode_device,
-                mask_dataset=mask_dataset, mask_entity=mask_entity,
+                base, client.get_dataset("gt") if "gt" in datasets else None, segment_ids[0], options, frame_stride,
+                window_s, decode_device, mask_dataset=client.get_dataset("masks") if "masks" in datasets else None, mask_entity=mask_entity,
             )
     else:
         resolved: CatalogSegment = source if source.dataset is not None else resolve_catalog_segments((source,))[0]
@@ -747,12 +718,9 @@ def open_segment(
                         f"{resolved.segment_id}: registered ground truth {resolved.ground_truth_uri} is not accessible on this worker; "
                         "mount the catalog's input storage at the same path to isolate ground truth from estimated poses"
                     )
-                # The public catalog API merges layers. A GT-only local catalog
-                # keeps estimates on the animated rig out of every scoring read.
-                gt_server: rr.server.Server = stack.enter_context(rr.server.Server())
-                ground_truth = gt_server.client().create_dataset("gt")
+                # Separate GT-only catalog keeps animated-rig estimates out of scoring reads.
+                ground_truth = stack.enter_context(rr.server.Server()).client().create_dataset("gt")
                 ground_truth.register([resolved.ground_truth_uri]).wait()
             yield _build_feed(
-                resolved.dataset, ground_truth,
-                resolved.segment_id, options, frame_stride, window_s, decode_device, mask_entity=mask_entity,
+                resolved.dataset, ground_truth, resolved.segment_id, options, frame_stride, window_s, decode_device, mask_entity=mask_entity,
             )

@@ -72,9 +72,7 @@ pub fn match_framesets(cameras: &[&[i64]], tolerance: i64) -> Result<Vec<Framese
             let (index, cursor) =
                 frame_nearest_anchor(cameras[camera], cursors[camera], anchor, tolerance);
             cursors[camera] = cursor;
-            let Some(index) = index else {
-                break;
-            };
+            let Some(index) = index else { break };
             selected.push(index);
         }
         if selected.len() != cameras.len() {
@@ -84,22 +82,18 @@ pub fn match_framesets(cameras: &[&[i64]], tolerance: i64) -> Result<Vec<Framese
         for camera in 1..cameras.len() {
             cursors[camera] = selected[camera] + 1;
         }
-        let mut times: Vec<i64> = cameras
-            .iter()
-            .zip(&selected)
-            .map(|(times, &index)| times[index])
-            .collect();
+        let mut times: Vec<i64> = cameras.iter().zip(&selected).map(|(t, &i)| t[i]).collect();
         times.sort();
-        let middle = times.len() / 2;
+        let m = times.len() / 2;
         let t = if times.len() % 2 == 1 {
-            times[middle]
+            times[m]
         } else {
-            times[middle - 1] + (times[middle] - times[middle - 1]) / 2
+            times[m - 1] + (times[m] - times[m - 1]) / 2
         };
-        if let Some(previous) = sets.last().filter(|s| s.0 >= t) {
+        if let Some(prev) = sets.last().filter(|s| s.0 >= t) {
             return Err(CatalogError(format!(
                 "frameset timestamps are not strictly increasing: {t} follows {}",
-                previous.0
+                prev.0
             )));
         }
         sets.push((t, selected));
@@ -372,18 +366,11 @@ pub fn select_cameras(
 /// Median gap between consecutive timestamps, or None with fewer than two.
 pub fn median_period_ns(times: &[i64]) -> Option<i64> {
     let mut gaps: Vec<i64> = times.windows(2).map(|w| w[1] - w[0]).collect();
-    if gaps.is_empty() {
-        return None;
-    }
     gaps.sort_unstable();
-    Some(gaps[gaps.len() / 2])
+    gaps.get(gaps.len() / 2).copied()
 }
 
-/// How far a camera's frame may sit from camera zero's and still join its frameset, from the stamps alone.
-///
-/// Cameras with identical stamp lists (hardware sync, or a conversion that kept only shared frames) need exact
-/// matches: 0. Otherwise just under half the shortest median frame period, the widest bound at which one frameset
-/// can never take two frames of the same camera.
+/// Frameset match tolerance from stamps alone: 0 for identical stamp lists, else `(min_period - 1) / 2`.
 pub fn frameset_tolerance_ns(cameras: &[&[i64]]) -> Result<i64, CatalogError> {
     if cameras.iter().all(|times| *times == cameras[0]) {
         return Ok(0);
@@ -406,11 +393,7 @@ pub fn frameset_tolerance_ns(cameras: &[&[i64]]) -> Result<i64, CatalogError> {
     Ok((shortest - 1) / 2)
 }
 
-/// Per-element median of per-frame values (numpy's: the mean of the two middle values for an even count), and the
-/// largest absolute deviation of any row from it.
-///
-/// The estimator needs fixed intrinsics; a camera that ships a K per frame (autofocus, schema section 6.2) is
-/// calibrated by the median over the frames that are replayed.
+/// Per-element median of per-frame values (mean of middle two when even) and max absolute deviation.
 pub fn median_rows(rows: &[Vec<f64>]) -> Result<(Vec<f64>, f64), CatalogError> {
     let width = rows
         .first()
@@ -424,17 +407,18 @@ pub fn median_rows(rows: &[Vec<f64>]) -> Result<(Vec<f64>, f64), CatalogError> {
             "per-frame values differ in length or are not finite".into(),
         ));
     }
-    let mut median = Vec::with_capacity(width);
-    for column in 0..width {
-        let mut values: Vec<f64> = rows.iter().map(|r| r[column]).collect();
-        values.sort_by(f64::total_cmp);
-        let middle = values.len() / 2;
-        median.push(if values.len() % 2 == 1 {
-            values[middle]
-        } else {
-            (values[middle - 1] + values[middle]) / 2.0
-        });
-    }
+    let median: Vec<f64> = (0..width)
+        .map(|col| {
+            let mut vals: Vec<f64> = rows.iter().map(|r| r[col]).collect();
+            vals.sort_by(f64::total_cmp);
+            let m = vals.len() / 2;
+            if vals.len() % 2 == 1 {
+                vals[m]
+            } else {
+                (vals[m - 1] + vals[m]) / 2.0
+            }
+        })
+        .collect();
     let deviation = rows
         .iter()
         .flat_map(|r| r.iter().zip(&median).map(|(a, b)| (a - b).abs()))
@@ -479,15 +463,12 @@ pub(crate) const IDENTITY: [f64; 16] = [
 ];
 
 fn se3_row_major(r: Matrix3<f64>, t: Vector3<f64>) -> [f64; 16] {
-    let mut m = [0.0; 16];
-    for row in 0..3 {
-        for col in 0..3 {
-            m[row * 4 + col] = r[(row, col)];
-        }
-        m[row * 4 + 3] = t[row];
-    }
-    m[15] = 1.0;
-    m
+    std::array::from_fn(|i| match (i / 4, i % 4) {
+        (row, col) if row < 3 && col < 3 => r[(row, col)],
+        (row, 3) if row < 3 => t[row],
+        (3, 3) => 1.0,
+        _ => 0.0,
+    })
 }
 
 impl StoredTransform {

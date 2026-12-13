@@ -193,6 +193,22 @@ impl Segment {
         chunks
     }
 
+    fn temporal_ids_in(
+        &self,
+        queries: &[(&str, &'static str)],
+        (low, high): (i64, i64),
+    ) -> Vec<ChunkId> {
+        let mut ids: Vec<ChunkId> = queries
+            .iter()
+            .flat_map(|&(entity, comp)| self.temporal_chunks(entity, comp))
+            .filter(|(start, end, _, _)| *end >= low && *start <= high)
+            .map(|(_, _, _, id)| id)
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
     async fn fetch(
         &mut self,
         ids: &[ChunkId],
@@ -409,27 +425,17 @@ async fn load_intrinsics(
     let mut result = Vec::with_capacity(cameras.len());
     for camera in cameras {
         let pinhole = format!("{camera}/pinhole");
-        let static_of = |component: &str| statics.contains_key(&format!("{pinhole}:{component}"));
+        let static_of = |c: &str| statics.contains_key(&format!("{pinhole}:{c}"));
         let temporal: Vec<&str> = [K, RESOLUTION, COEFFICIENTS]
             .into_iter()
             .filter(|c| !static_of(c))
             .collect();
-        let mut ids = Vec::new();
-        for component in &temporal {
-            ids.extend(
-                segment
-                    .temporal_chunks(&pinhole, component)
-                    .into_iter()
-                    .filter(|(start, end, _, _)| *end >= window.0 && *start <= window.1)
-                    .map(|(_, _, _, id)| id),
-            );
-        }
-        ids.sort();
-        ids.dedup();
+        let queries: Vec<_> = temporal.iter().map(|&c| (pinhole.as_str(), c)).collect();
+        let ids = segment.temporal_ids_in(&queries, window);
         let mut per_frame: BTreeMap<&str, Vec<Vec<f64>>> = BTreeMap::new();
         segment
             .fetch(&ids, |chunk| {
-                for component in &temporal {
+                for &component in &temporal {
                     for (t, value) in rows(&chunk, component)? {
                         if (window.0..=window.1).contains(&t) {
                             per_frame
@@ -458,8 +464,7 @@ async fn load_intrinsics(
             }
             Ok(median)
         };
-        let k = value(K)?;
-        let resolution = value(RESOLUTION)?;
+        let (k, resolution) = (value(K)?, value(RESOLUTION)?);
         ensure!(
             k.len() == 9 && resolution.len() == 2,
             "{pinhole}: malformed intrinsics"
@@ -475,9 +480,10 @@ async fn load_intrinsics(
 
 fn chunk_span(chunks: &[IndexedChunk]) -> Option<(i64, u64)> {
     let rows: u64 = chunks.iter().map(|c| c.2).sum();
-    let first = chunks.iter().map(|c| c.0).min()?;
-    let last = chunks.iter().map(|c| c.1).max()?;
-    Some((last - first, rows))
+    Some((
+        chunks.iter().map(|c| c.1).max()? - chunks.iter().map(|c| c.0).min()?,
+        rows,
+    ))
 }
 
 fn imu_rate_hz(segment: &Segment, statics: &Statics, imu: &str) -> Result<f64> {
@@ -485,8 +491,9 @@ fn imu_rate_hz(segment: &Segment, statics: &Statics, imu: &str) -> Result<f64> {
     {
         return Ok(rate);
     }
-    let chunks = segment.temporal_chunks(&format!("{imu}/gyro"), "Scalars:scalars");
-    let (span, rows) = chunk_span(&chunks).context("IMU has no gyro samples")?;
+    let (span, rows) =
+        chunk_span(&segment.temporal_chunks(&format!("{imu}/gyro"), "Scalars:scalars"))
+            .context("IMU has no gyro samples")?;
     ensure!(
         rows > 1 && span > 0,
         "{imu}: too few gyro samples to tell their rate"
@@ -504,11 +511,12 @@ async fn load_imu(
     let (first, last) = (sets[0].0, sets[sets.len() - 1].0);
     // The Python feed reads two frame periods and two IMU periods either side.
     let period_ns = if sets.len() > 1 {
-        let fps = (((sets.len() - 1) as f64 * 1e9 / (last - first) as f64).round() as i64).max(1);
-        1_000_000_000 / fps
+        1_000_000_000
+            / (((sets.len() - 1) as f64 * 1e9 / (last - first) as f64).round() as i64).max(1)
     } else {
-        let chunks = segment.temporal_chunks(&video_paths[0], "VideoStream:sample");
-        let (span, rows) = chunk_span(&chunks).unwrap_or((0, 0));
+        let (span, rows) =
+            chunk_span(&segment.temporal_chunks(&video_paths[0], "VideoStream:sample"))
+                .unwrap_or((0, 0));
         ensure!(
             rows > 1 && span > 0,
             "one frame gives no frame period for the IMU window"
@@ -517,20 +525,16 @@ async fn load_imu(
     };
     let margin = (2 * period_ns + 2 * (1e9 / calibration.imu_update_rate) as i64).max(2_000_000);
     let (low, high) = (first - margin, last + margin);
-    let gyro_path = format!("{imu}/gyro");
+    let (gyro_path, accel_path) = (format!("{imu}/gyro"), format!("{imu}/accel"));
     let gyro_entity = EntityPath::from(gyro_path.as_str());
-    let mut ids = Vec::new();
-    for path in [&gyro_path, &format!("{imu}/accel")] {
-        ids.extend(
-            segment
-                .temporal_chunks(path, "Scalars:scalars")
-                .into_iter()
-                .filter(|(start, end, _, _)| *end >= low && *start <= high)
-                .map(|(_, _, _, id)| id),
-        );
-    }
-    let mut gyro = Vec::new();
-    let mut accel = Vec::new();
+    let ids = segment.temporal_ids_in(
+        &[
+            (&gyro_path, "Scalars:scalars"),
+            (&accel_path, "Scalars:scalars"),
+        ],
+        (low, high),
+    );
+    let (mut gyro, mut accel) = (Vec::new(), Vec::new());
     segment
         .fetch(&ids, |chunk| {
             let target = if chunk.entity_path() == &gyro_entity {
@@ -650,8 +654,7 @@ fn numbers<const N: usize>(statics: &Statics, key: &str) -> Result<[f64; N]> {
     let value = statics
         .get(key)
         .with_context(|| format!("missing static {key}"))?;
-    let values = flat_values(value)?;
-    values
+    flat_values(value)?
         .try_into()
         .map_err(|_| anyhow::anyhow!("{key}: expected {N} finite values"))
 }
@@ -684,24 +687,21 @@ fn optional_string(statics: &Statics, key: &str) -> Result<Option<String>> {
         .then(|| string(statics, key))
         .transpose()
 }
-fn refuse_untyped(statics: &Statics, typed: &str, untyped: &[String]) -> Result<()> {
+fn refuse_untyped(statics: &Statics, typed: &str, untyped: &[String]) -> Result<bool> {
     if statics.contains_key(typed) {
-        return Ok(());
+        return Ok(true);
     }
-    if let Some(column) = untyped.iter().find(|column| statics.contains_key(*column)) {
+    if let Some(column) = untyped.iter().find(|c| statics.contains_key(*c)) {
         bail!(
             "{column} is an untyped column from before {}; rewrite this segment's sensor_metadata layer (or reconvert it) to carry the typed record",
-            typed
-                .rsplit_once(':')
-                .map_or(typed, |(archetype, _)| archetype)
+            typed.rsplit_once(':').map_or(typed, |(a, _)| a)
         );
     }
-    Ok(())
+    Ok(false)
 }
 fn gravity_ms2(statics: &Statics, imu: &str) -> Result<Option<f64>> {
     let key = format!("{WORLD}:simplecv.Gravity:magnitude_ms2");
-    refuse_untyped(statics, &key, &[format!("{imu}:gravity_ms2")])?;
-    if !statics.contains_key(&key) {
+    if !refuse_untyped(statics, &key, &[format!("{imu}:gravity_ms2")])? {
         return Ok(None);
     }
     // float64 m/s², as Python reads it; a cast would accept an integer column.
@@ -716,17 +716,13 @@ fn gravity_ms2(statics: &Statics, imu: &str) -> Result<Option<f64>> {
 }
 fn applied_imu_shift_ns(statics: &Statics, imu: &str) -> Result<Option<i64>> {
     let key = format!("{imu}:simplecv.ImuTimeShift:applied_ns");
-    refuse_untyped(
-        statics,
-        &key,
-        &[
-            "applied_time_shift_ns",
-            "time_shift_source",
-            "time_shift_spread_ns",
-        ]
-        .map(|c| format!("{imu}:{c}")),
-    )?;
-    if !statics.contains_key(&key) {
+    let legacy = [
+        "applied_time_shift_ns",
+        "time_shift_source",
+        "time_shift_spread_ns",
+    ]
+    .map(|c| format!("{imu}:{c}"));
+    if !refuse_untyped(statics, &key, &legacy)? {
         return Ok(None);
     }
     // int64 nanoseconds; a cast would round a float or turn a bad value into null.
@@ -821,14 +817,12 @@ fn calibration(
         "gyro_bias_random_walk",
         "accel_bias_random_walk",
     ];
-    let mut noise = [0.0; 4];
-    let mut missing = Vec::new();
-    for (index, name) in noise_fields.iter().enumerate() {
+    let (mut noise, mut missing) = ([0.0; 4], Vec::new());
+    for (i, name) in noise_fields.iter().enumerate() {
         let key = format!("{imu}:simplecv.ImuCalibration:{name}");
-        match (optional_number(statics, &key)?, request.imu_noise) {
-            (Some(value), _) => noise[index] = value,
-            (None, Some(given)) => noise[index] = given[index],
-            (None, None) => missing.push(*name),
+        match optional_number(statics, &key)?.or_else(|| request.imu_noise.map(|g| g[i])) {
+            Some(v) => noise[i] = v,
+            None => missing.push(*name),
         }
     }
     ensure!(
@@ -836,16 +830,13 @@ fn calibration(
         "{imu} states no {}: the segment has no complete noise model; state one with --imu-noise <gyro_noise_density>,<accel_noise_density>,<gyro_bias_random_walk>,<accel_bias_random_walk>",
         missing.join(", ")
     );
-    let shift = match (
-        applied_imu_shift_ns(statics, imu)?,
-        request.imu_time_shift_ns,
-    ) {
-        (Some(shift), _) => shift,
-        (None, Some(given)) => given,
-        (None, None) => bail!(
-            "{imu} states no applied time shift ({imu}:simplecv.ImuTimeShift:applied_ns); state the one its conversion applied with --imu-time-shift-ns (0 when none was)"
-        ),
-    };
+    let shift = applied_imu_shift_ns(statics, imu)?
+        .or(request.imu_time_shift_ns)
+        .with_context(|| {
+            format!(
+                "{imu} states no applied time shift ({imu}:simplecv.ImuTimeShift:applied_ns); state the one its conversion applied with --imu-time-shift-ns (0 when none was)"
+            )
+        })?;
     let imu_parts = ImuParts::from_catalog_statics(&ImuStatics {
         rate_hz: Some(imu_rate_hz),
         gyro_noise_density: Some(noise[0]),
