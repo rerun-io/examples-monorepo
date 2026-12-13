@@ -59,19 +59,24 @@ from colsfm.keypoint_masks import MaskSource, drop_masked_keypoints, open_mask_s
 
 @dataclass(frozen=True, slots=True)
 class ImageFeatures:
-    """One image's extracted keypoints, GPU descriptors and selection scores."""
+    """One image's extracted keypoints, host FP16 descriptors and selection scores."""
 
     keypoints_xy: Float32[ndarray, "k 2"]
+    """Post-mask pixel coordinates in original image space."""
     descriptors_fp16: Float16[Tensor, "k 128"]
+    """L2-normalised FP16 descriptors held in host RAM (never pinned to GPU VRAM)."""
     scores: Float32[ndarray, "k"]
+    """Per-keypoint detection scores used for top-K LightGlue+ selection."""
 
 
 @dataclass(slots=True)
 class ResidentFeatureCache:
-    """In-memory GPU descriptors shared across extraction, matching and loop closure."""
+    """Single host-memory feature store shared across extraction, matching (via a bounded GPU LRU) and loop closure."""
 
     images: dict[int, ImageFeatures] = field(default_factory=dict)
+    """Extracted features keyed by COLMAP `image_id`."""
     retain_for_loops: bool = True
+    """Keep host features past stage 4 until stage 5 retrieval finishes reading them."""
 
 AlikedVariant: TypeAlias = Literal["ALIKED_N16ROT", "ALIKED_N32"]
 """The two ALIKED graphs COLMAP 4.2 can download and run."""

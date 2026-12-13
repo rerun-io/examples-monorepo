@@ -266,10 +266,13 @@ def store_feature_batch(
             if feature_cache is not None:
                 if device_descriptors is None:
                     raise ValueError("Resident extraction needs descriptors")
-                selected: Float16[Tensor, "n 128"] = device_descriptors[index]
-                if not kept.all():
-                    indices: Int64[Tensor, "kept"] = torch.from_numpy(np.flatnonzero(kept)).to(selected.device, non_blocking=True)
-                    selected = selected.index_select(0, indices)
+                row: Float16[Tensor, "n 128"] = device_descriptors[index]
+                if row.is_cuda or row.dtype != torch.float16:
+                    row = row.detach().to(device="cpu", dtype=torch.float16)
+                # Copy out of the pinned batch staging tensor into regular host RAM so GPU VRAM stays O(batch).
+                selected: Float16[Tensor, "kept 128"] = (
+                    row[kept].contiguous() if not kept.all() else row.contiguous().clone()
+                )
                 feature_cache.images[task.image_id] = ImageFeatures(keypoints_xy, selected, scores[kept])
                 continue
             if features.descriptors_bnd is None:
@@ -412,7 +415,9 @@ def run_native_extraction(
                     descriptors: Tensor | None = None
                     for name, tensor in outputs.items():
                         if feature_cache is not None and name == "descriptors":
-                            descriptors = tensor.to(dtype=torch.float16, copy=True).reshape(len(tasks), -1, 128)
+                            fp16: Tensor = tensor.to(dtype=torch.float16).reshape(len(tasks), -1, 128)
+                            descriptors = torch.empty_like(fp16, device="cpu", pin_memory=fp16.is_cuda)
+                            descriptors.copy_(fp16, non_blocking=fp16.is_cuda)
                             continue
                         host[name] = torch.empty_like(tensor, device="cpu", pin_memory=tensor.is_cuda)
                         host[name].copy_(tensor, non_blocking=tensor.is_cuda)

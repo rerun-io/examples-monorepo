@@ -380,26 +380,14 @@ def _warn_about_closed_loop_gates(pose_graph_config: PoseGraphConfig) -> None:
     )
 
 
-def _resident_descriptors_fp32(feature_cache: ResidentFeatureCache, chunk_images: int = 256) -> dict[int, Descriptors]:
-    """Copy GPU-resident FP16 descriptors to host in chunked FP16 transfers and cast to FP32 on CPU."""
-    import torch
-
-    items = list(feature_cache.images.items())
+def _resident_descriptors_fp32(feature_cache: ResidentFeatureCache) -> dict[int, Descriptors]:
+    """Convert host-resident FP16 descriptors to FP32 arrays for retrieval indexing with zero GPU transfers."""
     result: dict[int, Descriptors] = {}
-    for start in range(0, len(items), chunk_images):
-        batch = items[start : start + chunk_images]
-        non_empty = [(image_id, item.descriptors_fp16) for image_id, item in batch if item.descriptors_fp16.shape[0] > 0]
-        for image_id, item in batch:
-            if item.descriptors_fp16.shape[0] == 0:
-                result[image_id] = np.empty((0, ALIKED_DESCRIPTOR_DIM), dtype=np.float32)
-        if not non_empty:
-            continue
-        host_fp16 = torch.cat([tensor for _, tensor in non_empty], dim=0).cpu().numpy()
-        offset: int = 0
-        for image_id, tensor in non_empty:
-            count: int = int(tensor.shape[0])
-            result[image_id] = host_fp16[offset : offset + count].astype(np.float32)
-            offset += count
+    for image_id, item in feature_cache.images.items():
+        if item.descriptors_fp16.shape[0] == 0:
+            result[image_id] = np.empty((0, ALIKED_DESCRIPTOR_DIM), dtype=np.float32)
+        else:
+            result[image_id] = item.descriptors_fp16.detach().cpu().numpy().astype(np.float32)
     return result
 
 
