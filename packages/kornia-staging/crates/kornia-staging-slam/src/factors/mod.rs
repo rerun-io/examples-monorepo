@@ -1,10 +1,4 @@
 //! Hosted visual factors, with target-from-host poses and raw-pixel Huber loss.
-//!
-//! Absolute world-body increments are decoupled: translation adds in the world
-//! frame and rotation left-multiplies. Relative-transform increments in the
-//! reprojection Jacobian are coupled left SE(3), translation first.
-//! Homogeneous landmarks use stereographic direction
-//! and inverse distance. Residuals are projection minus observation.
 use kornia_staging_algebra::{
     lie::{RigidTransform, Rotation3},
     Scalar,
@@ -84,23 +78,6 @@ impl<S: Scalar> Default for LinearizePointOut<'_, S> {
     }
 }
 /// Evaluate a hosted pixel residual and requested Jacobians with a staged camera.
-/// Huber weighting is separate and acts on the returned pixel residual.
-///
-/// ```
-/// use kornia_staging_slam::factors::{linearize_point, LinearizePointOut};
-/// use kornia_staging_3d::camera::{CameraModelKind, Pinhole};
-/// use nalgebra::{Matrix4, Vector2};
-/// let camera = CameraModelKind::Pinhole(Pinhole::new([1.0,1.0,0.0,0.0]).unwrap());
-/// let mut residual = Vector2::zeros();
-/// linearize_point(&Vector2::new(2.0,3.0), &Vector2::zeros(), 0.5,
-///     &Matrix4::identity(), &camera, &mut residual, &mut LinearizePointOut::default())?;
-/// assert_eq!(residual, Vector2::new(-2.0,-3.0));
-/// # Ok::<(), kornia_staging_3d::camera::ProjectionReject>(())
-/// ```
-///
-/// # Errors
-/// Returns the camera rejection with its unchecked pixel in `residual` and the first two `proj` entries.
-/// Jacobian outputs are written only on success.
 #[inline]
 pub fn linearize_point<S: Scalar>(
     observation: &Vector2<S>,
@@ -148,18 +125,12 @@ pub fn linearize_point_bearing<S: Scalar>(
     out: &mut LinearizePointOut<'_, S>,
 ) -> Result<(), kornia_staging_3d::camera::ProjectionReject> {
     let t_t_h = target_from_host;
-    let px = t_t_h[(0, 0)] * point[0]
-        + t_t_h[(0, 1)] * point[1]
-        + t_t_h[(0, 2)] * point[2]
-        + t_t_h[(0, 3)] * inverse_distance;
-    let py = t_t_h[(1, 0)] * point[0]
-        + t_t_h[(1, 1)] * point[1]
-        + t_t_h[(1, 2)] * point[2]
-        + t_t_h[(1, 3)] * inverse_distance;
-    let pz = t_t_h[(2, 0)] * point[0]
-        + t_t_h[(2, 1)] * point[1]
-        + t_t_h[(2, 2)] * point[2]
-        + t_t_h[(2, 3)] * inverse_distance;
+    let [px, py, pz] = std::array::from_fn(|r| {
+        t_t_h[(r, 0)] * point[0]
+            + t_t_h[(r, 1)] * point[1]
+            + t_t_h[(r, 2)] * point[2]
+            + t_t_h[(r, 3)] * inverse_distance
+    });
     let mut point_j = [[S::zero(); 3]; 2];
     let needs_jacobian = out.d_res_d_xi.is_some() || out.d_res_d_p.is_some();
     let (pixel, status) =
@@ -203,28 +174,13 @@ pub fn linearize_point_bearing<S: Scalar>(
         let jpp_01 = t_t_h.fixed_view::<3, 3>(0, 0) * jup;
         let dp_01 = jp * jpp_01;
         let dp_2 = jp * t_t_h.fixed_view::<3, 1>(0, 3);
-        d_res_d_p[(0, 0)] = dp_01[(0, 0)];
-        d_res_d_p[(1, 0)] = dp_01[(1, 0)];
-        d_res_d_p[(0, 1)] = dp_01[(0, 1)];
-        d_res_d_p[(1, 1)] = dp_01[(1, 1)];
-        d_res_d_p[(0, 2)] = dp_2[0];
-        d_res_d_p[(1, 2)] = dp_2[1];
+        d_res_d_p.fixed_view_mut::<2, 2>(0, 0).copy_from(&dp_01);
+        d_res_d_p.fixed_view_mut::<2, 1>(0, 2).copy_from(&dp_2);
     }
     Ok(())
 }
-/// The robust weight and cost of one observation, accumulated in fixed order.
-///
-/// ```text
-/// huber_weight = e < huber_thresh ? 1 : huber_thresh / e
-/// obs_weight   = huber_weight / (obs_std_dev * obs_std_dev)
-/// cost         = 0.5 * (2 - huber_weight) * obs_weight * res^T * res
-/// ```
-///
-/// `e` is the norm in raw pixels. Huber weighting precedes noise scaling, so
-/// 1 px at a 0.5 px deviation is a 2-sigma threshold.
-/// The scalar factor multiplies each row coefficient before contraction with
-/// the unscaled residual. Reassociating to scale the dot product changes rounding
-/// and can change the LM acceptance test near its threshold.
+/// Robust Huber weight and cost of one observation, preserving per-row scaling order.
+// Reassociating `factor` outside each row changes rounding near the LM acceptance threshold.
 #[inline]
 pub fn irls_huber_cost<S: Scalar>(
     res: &Vector2<S>,

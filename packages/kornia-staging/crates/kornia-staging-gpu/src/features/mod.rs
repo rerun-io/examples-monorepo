@@ -445,12 +445,15 @@ impl<R: Runtime> GpuCornerScan<R> {
             );
         } else {
             let (frame, frame_len, frame_base, packed_u8) = self.frame(camera, image)?;
-            kernels::launch_fast_cell::<R>(
+            kernels::launch_fast_cell_batch::<R>(
                 &self.client,
                 (&frame, frame_len),
                 (&best, best_len),
                 geometry,
                 frame_base,
+                0,
+                0,
+                1,
                 packed_u8,
             );
         }

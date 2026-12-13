@@ -20,6 +20,19 @@ pub use pcg::{pcg, BlockJacobi, PcgOptions, PcgSummary, PcgTermination};
 pub use prior::PriorLinearization;
 pub use rel_pose::{apply_left_increment, relative_pose_error, RelPoseConstraint};
 
+#[inline]
+pub(super) fn with_zero_buf<T: Copy, R>(len: usize, zero: T, f: impl FnOnce(&mut [T]) -> R) -> R {
+    let mut stack = [zero; 128];
+    let mut heap;
+    let buf: &mut [T] = if len <= 128 {
+        &mut stack[..len]
+    } else {
+        heap = vec![zero; len];
+        &mut heap
+    };
+    f(buf)
+}
+
 /// An invalid packed buffer or landmark layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SqrtBaError {

@@ -52,64 +52,29 @@ pub enum PyramidError {
     },
 }
 
-/// Where one camera's level 0 sits on the device, for the stage that reads the
-/// same pixels.
-///
-/// The corner scanner and the pyramid builder are handed the *same* frame: the
-/// detector's input is level 0 of the pyramid this builder has just filled
-/// On the host that costs nothing —
-/// the caller still owns the image — but on a device it is a second upload of
-/// the whole frame. So the builder publishes level 0 here under the camera
-/// index [`GpuPyramidBuilder::build`] gives it, and
-/// a corner scanner reads that instead. Cloning a `Handle` keeps the
-/// allocation alive, so a published entry is readable whatever happens to the
-/// pyramid afterwards.
+// Published level-0 view so the corner scanner reuses the pyramid's upload instead of re-uploading.
 #[derive(Debug, Clone)]
 pub(crate) struct Level0 {
-    /// A view of level 0 pixels (`u16`, or packed `u8` when `packed_u8` is true).
     pub handle: cubecl::server::Handle,
-    /// Element count (`u16` elements) of `handle`.
     pub handle_len: usize,
-    /// Starting `u16` offset of this camera's level 0 inside `handle`.
     pub frame_base: usize,
-    /// True when `handle` stores two gray8 pixels per `u16` at `frame_base`.
     pub packed_u8: bool,
-    /// Level 0's width, checked against the frame the scanner was handed.
     pub width: usize,
-    /// Level 0's height, checked the same way.
     pub height: usize,
-    /// Shared all-camera storage, when this view belongs to a packed build.
     pub arena: Option<Arc<FrameArena>>,
-    /// Camera slot in the shared allocation.
     pub camera: usize,
 }
 
-/// One level's place inside a [`GpuPyramid`]'s two buffers.
-///
-/// Visible to [`super::kernels`] because the subsample launcher takes a source
-/// and a target level, and this names exactly the three fields it needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Level {
-    /// Offset of pixel `(0, 0)` inside the buffer this level lives in.
     pub base: usize,
-    /// Row length, which is also the stride: levels are packed without padding.
     pub width: usize,
-    /// Row count.
     pub height: usize,
-    /// `false` for buffer `a`, `true` for buffer `b`; the level index's parity.
     pub(crate) odd: bool,
 }
 
 /// One camera's pyramid, resident on the device.
-///
-/// Two `u16` allocations rather than one, because a subsample that read and
-/// wrote the same allocation would need CubeCL to bind it as both a
-/// `const __restrict__` input and an output, which WGSL refuses; level `l` goes
-/// to `a` when `l` is even and `b` when it is odd, and no kernel ever reads the
-/// buffer it writes.
-///
-/// Zero reductions are refused because the odd-level buffer would be empty,
-/// which wgpu rejects. The CPU plan accepts zero reductions.
+// Two allocations (even/odd) satisfy WGSL's no-aliasing rule on read/write bindings.
 pub struct GpuPyramid<R: Runtime> {
     client: ComputeClient<R>,
     levels: Vec<Level>,
@@ -117,8 +82,6 @@ pub struct GpuPyramid<R: Runtime> {
     even_len: usize,
     odd: cubecl::server::Handle,
     odd_len: usize,
-    /// Equal-geometry cameras share storage when built as a frameset. Per-camera
-    /// handles remain views with local metadata for the unchanged tracker.
     arena: Option<Arc<FrameArena>>,
     arena_camera: usize,
 }
@@ -126,24 +89,14 @@ pub struct GpuPyramid<R: Runtime> {
 /// Aligned allocations shared by equal-geometry camera pyramids.
 #[derive(Debug)]
 pub struct FrameArena {
-    /// Even-level storage for every camera.
     pub(crate) even: cubecl::server::Handle,
-    /// Odd-level storage for every camera.
     pub(crate) odd: cubecl::server::Handle,
-    /// Pixel stride between cameras in each allocation (`u16` units for non-packed layout).
     pub(crate) strides: [usize; 2],
-    /// Number of camera slots.
     pub(crate) cameras: usize,
-    /// Total `u16` elements in `even`.
     pub(crate) even_len: usize,
-    /// True when level 0 is stored as contiguous packed gray8 (2 pixels per `u16`) at the
-    /// front of `even`, skipping the level-0 widen write and halving level-0 GPU bandwidth.
     pub(crate) packed_level0: bool,
-    /// Per-camera `u16` stride of level 0 inside `even` (`w*h/2` when packed, `strides[0]` otherwise).
     pub(crate) level0_stride_u16: usize,
-    /// Starting `u16` offset of levels 2, 4, ... inside `even` when `packed_level0` is true.
     pub(crate) tail_base: usize,
-    /// Per-camera `u16` stride of levels 2, 4, ... inside `even` when `packed_level0` is true.
     pub(crate) tail_stride: usize,
 }
 
@@ -158,23 +111,13 @@ impl FrameArena {
 }
 
 impl<R: Runtime> GpuPyramid<R> {
-    /// Allocate levels zero through `num_levels`.
-    ///
-    /// # Errors
-    /// Refuse geometry below the five-tap kernel's reach, zero requested levels,
-    /// and buffers exceeding the u32 device index range.
     fn new(
         client: ComputeClient<R>,
         width: usize,
         height: usize,
         num_levels: usize,
     ) -> Result<Self, PyramidError> {
-        // A pyramid of level 0 alone leaves the odd buffer with no level in it,
-        // and `client.empty(0)` is a zero-sized allocation wgpu rejects at
-        // validation — on cubecl's worker thread, so the launch would report
-        // success and every read come back as zeros. Refused here rather than
-        // discovered there; the CPU pyramid accepts it because nothing it
-        // allocates can be empty.
+        // wgpu rejects zero-sized odd buffers on the worker thread (silently returning zeros).
         if num_levels == 0 {
             return Err(PyramidPlanError::TooSmall {
                 width,
@@ -205,10 +148,6 @@ impl<R: Runtime> GpuPyramid<R> {
                 .ok_or_else(layout_error)?;
         }
 
-        // Every integer in `meta` is an index into one of these two buffers —
-        // a base, a width, a height — so refusing a buffer longer than a `u32`
-        // refuses every field of every level at once, and the casts below are
-        // exact by that check rather than by hope.
         for pixels in lengths {
             if u32::try_from(pixels).is_err() {
                 return Err(PyramidError::BufferTooLong { pixels });
@@ -275,10 +214,7 @@ impl<R: Runtime> GpuPyramid<R> {
     }
 }
 
-/// The GPU pyramid builder.
-///
-/// Holds the client and reusable staging for packed camera
-/// uploads. Frameset builds share even/odd arenas when camera geometry matches.
+/// GPU pyramid builder with reusable staging and shared frameset arenas.
 pub struct GpuPyramidBuilder<R: Runtime> {
     client: ComputeClient<R>,
     level0: Vec<Option<Level0>>,
@@ -289,24 +225,6 @@ pub struct GpuPyramidBuilder<R: Runtime> {
 
 impl<R: Runtime> GpuPyramidBuilder<R> {
     /// Create a builder with reusable transfer storage on `client`.
-    ///
-    /// # Arguments
-    /// * `client` - Probed runtime client shared by the output pyramids.
-    ///
-    /// ```no_run
-    /// # #[cfg(feature = "wgpu")] {
-    /// use kornia_image::{Image, ImageSize};
-    /// use kornia_staging_gpu::{runtime::gpu_client, pyramid::GpuPyramidBuilder};
-    /// let mut builder = GpuPyramidBuilder::new(gpu_client()?);
-    /// let mut pyramid = builder.allocate(64, 48, 2)?;
-    /// let source = Image::from_size_val(ImageSize { width: 64, height: 48 }, 1234u16)?;
-    /// builder.build(0, &source, &mut pyramid)?;
-    /// let mut level = source.clone();
-    /// pyramid.read_level_into(2, &mut level)?;
-    /// assert!(level.as_slice().iter().all(|&v| v == 1234));
-    /// # }
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn new(client: ComputeClient<R>) -> Self {
         Self {
             client,
@@ -317,13 +235,13 @@ impl<R: Runtime> GpuPyramidBuilder<R> {
         }
     }
 
+    fn unused_level0(&mut self) -> cubecl::server::Handle {
+        self.unused_level0
+            .get_or_insert_with(|| self.client.empty(2 * size_of::<u16>()))
+            .clone()
+    }
+
     /// Prepare uploads for individually built camera pyramids.
-    ///
-    /// # Arguments
-    /// * `images` - Dense source images in camera order. Their pixels are retained.
-    ///
-    /// # Errors
-    /// Returns a typed device error when allocation or upload panics.
     pub fn prepare_images(&mut self, images: &[Image<u16, 1>]) -> Result<(), PyramidError> {
         guarded(
             GpuError::DeviceLost {
@@ -353,13 +271,6 @@ impl<R: Runtime> GpuPyramidBuilder<R> {
 
 impl<R: Runtime> GpuPyramidBuilder<R> {
     /// Allocate level zero and `num_levels` floor-halved reductions.
-    ///
-    /// # Arguments
-    /// * `width`, `height` - Input dimensions in pixels.
-    /// * `num_levels` - Positive number of reductions, following the CPU u16 contract.
-    ///
-    /// # Errors
-    /// Rejects invalid geometry, device-index overflow, and device failures.
     pub fn allocate(
         &self,
         width: usize,
@@ -375,14 +286,6 @@ impl<R: Runtime> GpuPyramidBuilder<R> {
     }
 
     /// Upload level zero and enqueue every reduction without waiting.
-    ///
-    /// # Arguments
-    /// * `camera` - Index of the optional prepared upload and published level-zero view.
-    /// * `img` - Source matching the output geometry.
-    /// * `out` - Persistent pyramid allocated on this client's device.
-    ///
-    /// # Errors
-    /// Returns a geometry mismatch or typed device failure.
     pub fn build(
         &mut self,
         camera: usize,
@@ -485,13 +388,6 @@ impl<R: Runtime> GpuPyramid<R> {
     }
 
     /// Download one level, resizing the destination only when needed.
-    ///
-    /// # Arguments
-    /// * `level` - Zero-based pyramid level.
-    /// * `out` - Caller-owned dense image to fill.
-    ///
-    /// # Errors
-    /// Returns a missing-level, allocation, short-read, or typed device error.
     pub fn read_level_into(
         &self,
         level: usize,
@@ -641,57 +537,6 @@ impl PyramidLaunch {
         let cameras = arena.cameras;
         let buffers = arena.bindings();
         let (handle, len, _lease) = &packed_input;
-        if let Ingest::Lenses(lenses) = &ingest {
-            let LensIngest {
-                lens,
-                table,
-                level1,
-                source,
-                unused_level0,
-            } = &**lenses;
-            kernels::launch_ingest(
-                client,
-                (handle, *len),
-                (unused_level0, 2),
-                (&level1.0, level1.1),
-                lens.width,
-                lens.height,
-                false,
-                source[2],
-                cameras,
-            );
-            // SAFETY: `prepare_lenses` checked the lens, table and tile geometry against the tables it
-            // uploaded; the arena's even allocation holds every tile's level 0 at `strides[0]`.
-            unsafe {
-                kernels::launch_gather(
-                    client,
-                    (&level1.0, level1.1),
-                    (&table.0, table.1),
-                    buffers[0],
-                    *source,
-                    [levels[0].width, levels[0].height],
-                    strides[0],
-                    cameras,
-                );
-            }
-        }
-        if let Ingest::Half {
-            full,
-            unused_level0,
-        } = &ingest
-        {
-            kernels::launch_ingest(
-                client,
-                (handle, *len),
-                (unused_level0, 2),
-                buffers[0],
-                full.width,
-                full.height,
-                false,
-                strides[0],
-                cameras,
-            );
-        }
         let level0_pixels = levels[0].width * levels[0].height;
         let even_stride = if arena.packed_level0 {
             arena.tail_stride
@@ -699,6 +544,57 @@ impl PyramidLaunch {
             strides[0]
         };
         let start_pair = match &ingest {
+            Ingest::Lenses(lenses) => {
+                let LensIngest {
+                    lens,
+                    table,
+                    level1,
+                    source,
+                    unused_level0,
+                } = &**lenses;
+                kernels::launch_ingest(
+                    client,
+                    (handle, *len),
+                    (unused_level0, 2),
+                    (&level1.0, level1.1),
+                    lens.width,
+                    lens.height,
+                    false,
+                    source[2],
+                    cameras,
+                );
+                // SAFETY: `prepare_lenses` validated lens, table and tile geometry.
+                unsafe {
+                    kernels::launch_gather(
+                        client,
+                        (&level1.0, level1.1),
+                        (&table.0, table.1),
+                        buffers[0],
+                        *source,
+                        [levels[0].width, levels[0].height],
+                        strides[0],
+                        cameras,
+                    );
+                }
+                0
+            }
+            Ingest::Half {
+                full,
+                unused_level0,
+            } => {
+                kernels::launch_ingest(
+                    client,
+                    (handle, *len),
+                    (unused_level0, 2),
+                    buffers[0],
+                    full.width,
+                    full.height,
+                    false,
+                    strides[0],
+                    cameras,
+                );
+                0
+            }
             Ingest::Packed { unused_level0 } => {
                 let (l0_buf, write_l0) = if arena.packed_level0 {
                     ((unused_level0, 2), false)
@@ -718,7 +614,6 @@ impl PyramidLaunch {
                 );
                 1
             }
-            _ => 0,
         };
         for pair in levels[start_pair..].windows(2) {
             let adj = |lvl: Level| {
@@ -748,13 +643,6 @@ impl PyramidLaunch {
 
 impl<R: Runtime> GpuPyramidBuilder<R> {
     /// Upload every camera before enqueueing its pyramid reductions.
-    ///
-    /// # Arguments
-    /// * `images` - Dense sources in camera order.
-    /// * `out` - Matching persistent pyramids on this device.
-    ///
-    /// # Errors
-    /// Returns a geometry mismatch or typed device failure.
     pub fn build_images(
         &mut self,
         images: &[Image<u16, 1>],
@@ -773,17 +661,7 @@ impl<R: Runtime> GpuPyramidBuilder<R> {
         Ok(())
     }
 
-    /// Upload retained u8 pixels and prepare an equal-geometry camera batch.
-    /// Returns `None` when the geometry or binding limits require individual builds.
-    /// Each u8 becomes a u16 with the byte in its high half, matching CPU ingestion.
-    ///
-    /// # Arguments
-    /// * `packed` - Contiguous visible camera pixels, padded to a four-byte length.
-    /// * `sizes` - Input dimensions in camera order.
-    /// * `out` - Matching persistent pyramids on this device.
-    ///
-    /// # Errors
-    /// Returns geometry or packed-length mismatches and typed device failures.
+    /// Upload retained u8 pixels and prepare an equal-geometry camera batch; `None` if per-camera needed.
     pub fn prepare_packed(
         &mut self,
         packed: &bytes::Bytes,
@@ -801,10 +679,7 @@ impl<R: Runtime> GpuPyramidBuilder<R> {
         };
         let expected =
             (first.levels[0].width * first.levels[0].height * out.len()).next_multiple_of(4);
-        let unused_level0 = self
-            .unused_level0
-            .get_or_insert_with(|| self.client.empty(2 * size_of::<u16>()))
-            .clone();
+        let unused_level0 = self.unused_level0();
         self.prepare_batch(
             packed,
             sizes,
@@ -814,18 +689,7 @@ impl<R: Runtime> GpuPyramidBuilder<R> {
         )
     }
 
-    /// Upload full-size u8 camera images and prepare pyramids whose level 0 is each image reduced
-    /// by two: the 5x5 reduction the packed ingest gives level 1, so these pyramids equal levels 1
-    /// and up of the full-size ones. Lets a rig with large lenses track at half resolution.
-    /// Returns `None` when the geometry or binding limits require individual builds.
-    ///
-    /// # Arguments
-    /// * `packed` - Contiguous full-size camera pixels, padded to a four-byte length.
-    /// * `full` - The size of every camera image; each pyramid's level 0 is its floor-halved size.
-    /// * `out` - Matching persistent pyramids on this device.
-    ///
-    /// # Errors
-    /// Returns geometry or packed-length mismatches and typed device failures.
+    /// Upload full-size u8 images and prepare pyramids whose level 0 is each image reduced by two.
     pub fn prepare_half(
         &mut self,
         packed: &bytes::Bytes,
@@ -839,7 +703,7 @@ impl<R: Runtime> GpuPyramidBuilder<R> {
         let expected = (full.width * full.height * out.len()).next_multiple_of(4);
         let ingest = Ingest::Half {
             full,
-            unused_level0: self.client.empty(2 * size_of::<u16>()),
+            unused_level0: self.unused_level0(),
         };
         self.prepare_batch(
             packed,
@@ -850,18 +714,7 @@ impl<R: Runtime> GpuPyramidBuilder<R> {
         )
     }
 
-    /// Upload two lens images and prepare the two tile pyramids the stitch fills from them.
-    /// Returns `None` when the arena's binding limits require individual builds; the caller then
-    /// remaps on the host (`kornia_staging_imgproc::panorama`) and builds each tile.
-    ///
-    /// # Arguments
-    /// * `lenses` - Lens 0's then lens 1's u8 pixels, dense rows, padded to a four-byte length.
-    /// * `lens` - The size of each lens image; its floor-halved size must be the tables' source size.
-    /// * `tables` - The two tiles' tables, uploaded once on this client.
-    /// * `out` - Tile 0's and tile 1's persistent pyramids, level 0 of the tables' tile size.
-    ///
-    /// # Errors
-    /// Returns geometry or packed-length mismatches and typed device failures.
+    /// Upload two lens images and prepare the two stitched tile pyramids; `None` if host fallback needed.
     pub fn prepare_lenses(
         &mut self,
         lenses: &bytes::Bytes,
@@ -1021,29 +874,29 @@ impl<R: Runtime> GpuPyramidBuilder<R> {
                             tail_base,
                             tail_stride,
                         });
-                        for (camera, pyramid) in out.iter_mut().enumerate() {
-                            if packed_level0 {
-                                pyramid.even = arena.even.clone();
-                            } else {
-                                let start = camera * strides[0];
-                                pyramid.even = arena
-                                    .even
-                                    .clone()
+                        let subslice_u16 =
+                            |h: &cubecl::server::Handle, start: usize, len: usize, total: usize| {
+                                h.clone()
                                     .offset_start((start * size_of::<u16>()) as u64)
-                                    .offset_end(
-                                        ((lengths[0] - start - pyramid.even_len) * size_of::<u16>())
-                                            as u64,
-                                    );
-                            }
-                            let start = camera * strides[1];
-                            pyramid.odd = arena
-                                .odd
-                                .clone()
-                                .offset_start((start * size_of::<u16>()) as u64)
-                                .offset_end(
-                                    ((lengths[1] - start - pyramid.odd_len) * size_of::<u16>())
-                                        as u64,
-                                );
+                                    .offset_end(((total - start - len) * size_of::<u16>()) as u64)
+                            };
+                        for (camera, pyramid) in out.iter_mut().enumerate() {
+                            pyramid.even = if packed_level0 {
+                                arena.even.clone()
+                            } else {
+                                subslice_u16(
+                                    &arena.even,
+                                    camera * strides[0],
+                                    pyramid.even_len,
+                                    lengths[0],
+                                )
+                            };
+                            pyramid.odd = subslice_u16(
+                                &arena.odd,
+                                camera * strides[1],
+                                pyramid.odd_len,
+                                lengths[1],
+                            );
                             pyramid.arena = Some(arena.clone());
                             pyramid.arena_camera = camera;
                         }

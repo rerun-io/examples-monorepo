@@ -19,7 +19,7 @@ pub(crate) use cell_select::{launch_fast_cell_select, uses_cell_kernel, CellSele
 pub(crate) use fast::{
     launch_fast_localmax, launch_fast_mask, launch_fast_score, MASK_BITS, RING_BIAS,
 };
-pub(crate) use fast_cell::{cell_shared_bytes, launch_fast_cell, launch_fast_cell_batch};
+pub(crate) use fast_cell::{cell_shared_bytes, launch_fast_cell_batch};
 
 /// Low-level fused KLT kernel for callers that supply validated device bindings.
 pub(crate) mod klt_fused;

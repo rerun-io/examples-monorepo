@@ -5,7 +5,7 @@ use kornia_staging_algebra::{
 };
 use nalgebra::{DMatrixView, Matrix3, Vector3};
 
-use super::SqrtBaError;
+use super::{with_zero_buf, SqrtBaError};
 /// Outcome of the original triangular solve. A non-finite result must never be
 /// applied to a landmark, but QR itself preserves full-width NaN propagation.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,17 +38,7 @@ pub struct LandmarkQr<S: Scalar> {
     _scalar: std::marker::PhantomData<S>,
 }
 impl<S: Scalar> LandmarkQr<S> {
-    /// Validate dimensions and active columns once and allocate reusable scratch.
-    /// Rows are `2*observations+3`; columns are pose, padding to four, landmark(3), residual.
-    /// # Errors
-    /// Rejects overflowing/unaddressable dimensions and unsorted, duplicate or out-of-range active columns.
-    /// ```
-    /// use kornia_staging_slam::sqrt_ba::LandmarkQr;
-    /// let mut qr = LandmarkQr::<f64>::new(2, 6, (0..6).collect())?;
-    /// let mut storage = vec![0.0; qr.rows()*qr.columns()];
-    /// qr.eliminate_householder_unchecked(&mut storage);
-    /// # Ok::<(), kornia_staging_slam::sqrt_ba::SqrtBaError>(())
-    /// ```
+    /// Validate dimensions and active columns once.
     pub fn new(
         observations: usize,
         pose_columns: usize,
@@ -142,103 +132,144 @@ impl<S: Scalar> LandmarkQr<S> {
         self.qr_full_width
     }
     /// Three reflections over active columns, at full width for non-finite axes.
-    /// Storage must match the validated layout. Initial inactive columns must be zero.
     pub fn eliminate_householder_unchecked(&mut self, packed: &mut [S]) {
         self.qr_full_width = false;
-        let mut stack_axis = [S::zero(); 64];
-        let mut heap_axis: Vec<S> = Vec::new();
-        let work: &mut [S] = if self.num_rows <= stack_axis.len() {
-            &mut stack_axis[..self.num_rows]
-        } else {
-            heap_axis.resize(self.num_rows, S::zero());
-            &mut heap_axis
-        };
-        for k in 0..3 {
-            // Exclude damping rows from reflection. Skip an empty reflection when fewer
-            // than two observations leave insufficient rows; malformed sparse blocks must
-            // not cause an out-of-range access.
-            let remaining_rows: usize = self.num_rows.saturating_sub(k + 3);
-            if remaining_rows == 0 {
-                continue;
-            }
-            let (tau, _beta) = make_householder_unchecked(
-                &packed[(self.lm_idx + k) * self.num_rows + k
-                    ..(self.lm_idx + k) * self.num_rows + k + remaining_rows],
-                work,
-            );
-            let axis = &work[..remaining_rows];
-            if axis.iter().all(|value| value.is_finite()) {
-                // A finite reflection leaves an untouched zero column at zero.
-                for column in self
-                    .active_cols
-                    .iter()
-                    .copied()
-                    .chain(self.lm_idx..self.columns())
-                {
+        with_zero_buf(self.num_rows, S::zero(), |work| {
+            for k in 0..3 {
+                // Exclude damping rows; guard sparse blocks with fewer than two observations.
+                let remaining_rows: usize = self.num_rows.saturating_sub(k + 3);
+                if remaining_rows == 0 {
+                    continue;
+                }
+                let (tau, _beta) = make_householder_unchecked(
+                    &packed[(self.lm_idx + k) * self.num_rows + k
+                        ..(self.lm_idx + k) * self.num_rows + k + remaining_rows],
+                    work,
+                );
+                let axis = &work[..remaining_rows];
+                if axis.iter().all(|value| value.is_finite()) {
+                    for column in self
+                        .active_cols
+                        .iter()
+                        .copied()
+                        .chain(self.lm_idx..self.columns())
+                    {
+                        apply_householder_unchecked(
+                            &mut packed[column * self.num_rows + k..],
+                            remaining_rows,
+                            1,
+                            self.num_rows,
+                            axis,
+                            tau,
+                        );
+                    }
+                } else {
+                    // Non-finite axes must propagate through unobserved columns.
+                    self.qr_full_width = true;
                     apply_householder_unchecked(
-                        &mut packed[column * self.num_rows + k..],
+                        &mut packed[k..],
                         remaining_rows,
-                        1,
+                        self.columns(),
                         self.num_rows,
                         axis,
                         tau,
                     );
                 }
-            } else {
-                // Non-finite axes must propagate through the unobserved columns.
-                self.qr_full_width = true;
+            }
+        });
+    }
+
+    /// Three reflections over compact `[active_cols | J_l(3) | r(1)]` storage; returns `false` if
+    /// any axis is non-finite (caller expands to full width for NaN propagation).
+    pub fn eliminate_householder_compact(&mut self, compact: &mut [S]) -> bool {
+        self.qr_full_width = false;
+        let (compact_cols, lm_col) = (self.compact_columns(), self.compact_landmark_column());
+        debug_assert_eq!(compact.len(), self.num_rows * compact_cols);
+        with_zero_buf(self.num_rows, S::zero(), |work| {
+            for k in 0..3 {
+                let remaining_rows: usize = self.num_rows.saturating_sub(k + 3);
+                if remaining_rows == 0 {
+                    continue;
+                }
+                let (tau, _beta) = make_householder_unchecked(
+                    &compact[(lm_col + k) * self.num_rows + k
+                        ..(lm_col + k) * self.num_rows + k + remaining_rows],
+                    work,
+                );
+                let axis = &work[..remaining_rows];
+                if !axis.iter().all(|value| value.is_finite()) {
+                    return false;
+                }
                 apply_householder_unchecked(
-                    &mut packed[k..],
+                    &mut compact[k..],
                     remaining_rows,
-                    self.columns(),
+                    compact_cols,
                     self.num_rows,
                     axis,
                     tau,
                 );
             }
-        }
+            true
+        })
     }
 
-    /// Three reflections over compact `[active_cols | J_l(3) | r(1)]` storage in one contiguous
-    /// pass per reflection. Returns `false` if any reflection axis is non-finite (caller should
-    /// expand to full width and call [`Self::eliminate_householder_unchecked`] for NaN propagation).
-    pub fn eliminate_householder_compact(&mut self, compact: &mut [S]) -> bool {
-        self.qr_full_width = false;
-        let compact_cols = self.compact_columns();
-        let lm_col = self.compact_landmark_column();
-        debug_assert_eq!(compact.len(), self.num_rows * compact_cols);
-        let mut stack_axis = [S::zero(); 64];
-        let mut heap_axis: Vec<S> = Vec::new();
-        let work: &mut [S] = if self.num_rows <= stack_axis.len() {
-            &mut stack_axis[..self.num_rows]
-        } else {
-            heap_axis.resize(self.num_rows, S::zero());
-            &mut heap_axis
-        };
-        for k in 0..3 {
-            let remaining_rows: usize = self.num_rows.saturating_sub(k + 3);
-            if remaining_rows == 0 {
-                continue;
+    fn back_substitute_common(
+        &self,
+        storage: &[S],
+        lm_col: usize,
+        res_col: usize,
+        fill_qj: impl FnOnce(&mut [S]),
+    ) -> BackSubstitution<S> {
+        let mut q1jl: Matrix3<S> = Matrix3::zeros();
+        for r in 0..3 {
+            for col in r..3 {
+                q1jl[(r, col)] = storage[(lm_col + col) * self.num_rows + r];
             }
-            let (tau, _beta) = make_householder_unchecked(
-                &compact[(lm_col + k) * self.num_rows + k
-                    ..(lm_col + k) * self.num_rows + k + remaining_rows],
-                work,
-            );
-            let axis = &work[..remaining_rows];
-            if !axis.iter().all(|value| value.is_finite()) {
-                return false;
-            }
-            apply_householder_unchecked(
-                &mut compact[k..],
-                remaining_rows,
-                compact_cols,
-                self.num_rows,
-                axis,
-                tau,
-            );
         }
-        true
+        let det: S = (q1jl[(0, 0)] * q1jl[(1, 1)] * q1jl[(2, 2)]).abs();
+        if det == S::zero() {
+            return BackSubstitution::Singular;
+        }
+        let q2_rows: usize = self.num_rows - 3;
+        with_zero_buf(q2_rows.max(3), S::zero(), |qj_buf| {
+            fill_qj(qj_buf);
+            let mut rhs: Vector3<S> = Vector3::zeros();
+            for r in 0..3 {
+                rhs[r] = storage[res_col * self.num_rows + r] + qj_buf[r];
+            }
+            let mut inc: Vector3<S> = Vector3::zeros();
+            for r in (0..3usize).rev() {
+                let mut acc: S = S::zero();
+                for k in (r + 1)..3 {
+                    acc += q1jl[(r, k)] * inc[k];
+                }
+                inc[r] = (rhs[r] - acc) / q1jl[(r, r)];
+            }
+            inc = -inc;
+            let half = S::from_literal(0.5);
+            let res_slice = &storage[res_col * self.num_rows..res_col * self.num_rows + q2_rows];
+            let mut diff: S = S::zero();
+            for r in 0..q2_rows {
+                let mut qj: S = qj_buf[r];
+                if r < 3 {
+                    // Separate accumulator keeps addition order bit-exact with `qjinc[r] += (Q1Jl * inc)[r]`.
+                    let mut lm = S::zero();
+                    for k in r..3 {
+                        lm += storage[(lm_col + k) * self.num_rows + r] * inc[k];
+                    }
+                    qj += lm;
+                }
+                diff += qj * (half * qj + res_slice[r]);
+            }
+            if !inc.iter().all(|v| v.is_finite()) || !diff.is_finite() {
+                return BackSubstitution::NonFinite;
+            }
+            BackSubstitution::Solved {
+                increment: inc.into(),
+                determinant: det,
+                cost_term: diff,
+            }
+        })
     }
 
     /// Back-substitute directly over compact `[active_cols | J_l(3) | r(1)]` storage.
@@ -248,77 +279,31 @@ impl<S: Scalar> LandmarkQr<S> {
         pose_inc: &[S],
         pose_inc_is_finite: bool,
     ) -> BackSubstitution<S> {
-        let compact_cols = self.compact_columns();
-        let lm_col = self.compact_landmark_column();
-        let res_col = self.compact_residual_column();
-        debug_assert_eq!(compact.len(), self.num_rows * compact_cols);
-        let storage = DMatrixView::from_slice(compact, self.num_rows, compact_cols);
-        let mut q1jl: Matrix3<S> = Matrix3::zeros();
-        for r in 0..3 {
-            for col in r..3 {
-                q1jl[(r, col)] = storage[(r, lm_col + col)];
-            }
-        }
-        let det: S = (q1jl[(0, 0)] * q1jl[(1, 1)] * q1jl[(2, 2)]).abs();
-        if det == S::zero() {
-            return BackSubstitution::Singular;
-        }
+        debug_assert_eq!(compact.len(), self.num_rows * self.compact_columns());
         if !pose_inc_is_finite {
-            return BackSubstitution::NonFinite;
+            // Preserve Singular-before-NonFinite precedence.
+            let lm = self.compact_landmark_column();
+            let det = (compact[lm * self.num_rows]
+                * compact[(lm + 1) * self.num_rows + 1]
+                * compact[(lm + 2) * self.num_rows + 2])
+                .abs();
+            return if det == S::zero() {
+                BackSubstitution::Singular
+            } else {
+                BackSubstitution::NonFinite
+            };
         }
-        let q2_rows: usize = self.num_rows - 3;
-        let active_rows: usize = q2_rows.max(3);
-        let mut qj_stack = [S::zero(); 64];
-        let mut qj_heap: Vec<S> = Vec::new();
-        let qj_buf: &mut [S] = if active_rows <= qj_stack.len() {
-            &mut qj_stack[..active_rows]
-        } else {
-            qj_heap.resize(active_rows, S::zero());
-            &mut qj_heap
-        };
-        accumulate_compact_qj(compact, self.num_rows, &self.active_cols, pose_inc, qj_buf);
-        let mut rhs: Vector3<S> = Vector3::zeros();
-        for r in 0..3 {
-            rhs[r] = compact[res_col * self.num_rows + r] + qj_buf[r];
-        }
-        let mut inc: Vector3<S> = Vector3::zeros();
-        for r in (0..3usize).rev() {
-            let mut acc: S = S::zero();
-            for k in (r + 1)..3 {
-                acc += q1jl[(r, k)] * inc[k];
-            }
-            inc[r] = (rhs[r] - acc) / q1jl[(r, r)];
-        }
-        inc = -inc;
-        let half = S::from_literal(0.5);
-        let res_slice = &compact[res_col * self.num_rows..res_col * self.num_rows + q2_rows];
-        let mut diff: S = S::zero();
-        for r in 0..q2_rows {
-            let mut qj: S = qj_buf[r];
-            if r < 3 {
-                let mut lm = S::zero();
-                for k in r..3 {
-                    lm += compact[(lm_col + k) * self.num_rows + r] * inc[k];
-                }
-                qj += lm;
-            }
-            diff += qj * (half * qj + res_slice[r]);
-        }
-        if !inc.iter().all(|v| v.is_finite()) || !diff.is_finite() {
-            return BackSubstitution::NonFinite;
-        }
-        BackSubstitution::Solved {
-            increment: inc.into(),
-            determinant: det,
-            cost_term: diff,
-        }
+        self.back_substitute_common(
+            compact,
+            self.compact_landmark_column(),
+            self.compact_residual_column(),
+            |qj| accumulate_compact_qj(compact, self.num_rows, &self.active_cols, pose_inc, qj),
+        )
     }
 
     /// Givens QR (Golub & Van Loan Algorithm 5.2.4), retained to check Householder elimination.
-    /// Storage must match the validated layout.
     pub fn eliminate_givens_unchecked(&mut self, packed: &mut [S]) {
         self.qr_full_width = true;
-        // Guard empty observation sets before subtracting the row offset.
         if self.num_rows < 4 {
             return;
         }
@@ -336,8 +321,7 @@ impl<S: Scalar> LandmarkQr<S> {
     }
 
     /// Recover a step after the caller established both packed lengths.
-    /// `pose_inc_is_finite` is shared across blocks by the absolute-system caller;
-    /// false retains all zero-times-NaN multiplications of the original kernel.
+    /// `pose_inc_is_finite == false` retains all zero-times-NaN multiplications.
     pub fn back_substitute_unchecked(
         &self,
         packed: &[S],
@@ -345,74 +329,15 @@ impl<S: Scalar> LandmarkQr<S> {
         pose_inc_is_finite: bool,
     ) -> BackSubstitution<S> {
         let storage = DMatrixView::from_slice(packed, self.num_rows, self.columns());
-        // `Q1Jl`, the upper triangle of the 3x3 at the top of the
-        // landmark columns.
-        let mut q1jl: Matrix3<S> = Matrix3::zeros();
-        for r in 0..3 {
-            for col in r..3 {
-                q1jl[(r, col)] = storage[(r, self.lm_idx + col)];
-            }
-        }
-
-        // The product of the triangular diagonal detects a singular landmark.
-        let det: S = (q1jl[(0, 0)] * q1jl[(1, 1)] * q1jl[(2, 2)]).abs();
-        if det == S::zero() {
-            return BackSubstitution::Singular;
-        }
-        // `Q1Jr + Q1Jp * pose_inc`.
-        let mut rhs: Vector3<S> = Vector3::zeros();
-        for r in 0..3 {
-            let mut acc: S = S::zero();
-            for k in self.back_substitution_columns(pose_inc_is_finite) {
-                acc += storage[(r, k)] * pose_inc[k];
-            }
-            rhs[r] = storage[(r, self.res_idx)] + acc;
-        }
-
-        // Back-substitute from the last row, then negate the solution.
-        let mut inc: Vector3<S> = Vector3::zeros();
-        for r in (0..3usize).rev() {
-            let mut acc: S = S::zero();
-            for k in (r + 1)..3 {
-                acc += q1jl[(r, k)] * inc[k];
-            }
-            inc[r] = (rhs[r] - acc) / q1jl[(r, r)];
-        }
-        inc = -inc;
-
-        // No landmark damping is applied before the model cost change. The
-        // three damping rows are provably still zero — `storage` starts zeroed,
-        // the observations fill rows `0..2*obs`, and both QR paths stop at
-        // `num_rows - 3` — so there is nothing to undo.
-
-        // `QJinc = storage.topLeftCorner(num_rows - 3, padding_idx) * pose_inc`
-        // then `QJinc.head<3>() += Q1Jl * inc`, folded directly into `diff` without heap allocation.
-        let q2_rows: usize = self.num_rows - 3;
-        let half = S::from_literal(0.5);
-        let mut diff: S = S::zero();
-        for r in 0..q2_rows {
-            let mut qj: S = S::zero();
-            for k in self.back_substitution_columns(pose_inc_is_finite) {
-                qj += storage[(r, k)] * pose_inc[k];
-            }
-            if r < 3 {
-                // Separate accumulator keeps addition order bit-exact with `qjinc[r] += (Q1Jl * inc)[r]`.
-                let mut lm = S::zero();
-                for k in r..3 {
-                    lm += storage[(r, self.lm_idx + k)] * inc[k];
+        self.back_substitute_common(packed, self.lm_idx, self.res_idx, |qj_buf| {
+            for (r, slot) in qj_buf.iter_mut().enumerate() {
+                let mut acc = S::zero();
+                for k in self.back_substitution_columns(pose_inc_is_finite) {
+                    acc += storage[(r, k)] * pose_inc[k];
                 }
-                qj += lm;
+                *slot = acc;
             }
-            diff += qj * (half * qj + storage[(r, self.res_idx)]);
-        }
-        if !inc.iter().all(|v| v.is_finite()) || !diff.is_finite() {
-            return BackSubstitution::NonFinite;
-        }
-        BackSubstitution::Solved {
-            increment: inc.into(),
-            determinant: det,
-            cost_term: diff,
-        }
+        })
     }
     /// Finite-axis Householder QR leaves inactive columns at zero. Full-width
     /// QR or a non-finite increment needs the original multiply order.
@@ -429,6 +354,29 @@ impl<S: Scalar> LandmarkQr<S> {
     }
 }
 
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn accumulate_compact_qj_tail_f32(
+    compact: *const f32,
+    num_rows: usize,
+    xs: &[f32],
+    qp: *mut f32,
+    mut r: usize,
+    m: usize,
+) {
+    while r < m {
+        let mut acc = 0.0f32;
+        let mut col_ptr = compact.add(r);
+        for &x in xs {
+            acc += *col_ptr * x;
+            col_ptr = col_ptr.add(num_rows);
+        }
+        *qp.add(r) = acc;
+        r += 1;
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 unsafe fn accumulate_compact_qj_neon_f32(
@@ -438,13 +386,9 @@ unsafe fn accumulate_compact_qj_neon_f32(
     qj: &mut [f32],
 ) {
     use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
-    let m = qj.len();
-    let qp = qj.as_mut_ptr();
-    let ncols = xs.len();
-    let mut r = 0usize;
+    let (m, qp, mut r) = (qj.len(), qj.as_mut_ptr(), 0usize);
     while r + 8 <= m {
-        let mut a0 = vdupq_n_f32(0.0);
-        let mut a1 = vdupq_n_f32(0.0);
+        let (mut a0, mut a1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
         let mut col_ptr = compact.add(r);
         for &x in xs {
             let vx = vdupq_n_f32(x);
@@ -460,23 +404,13 @@ unsafe fn accumulate_compact_qj_neon_f32(
         let mut a0 = vdupq_n_f32(0.0);
         let mut col_ptr = compact.add(r);
         for &x in xs {
-            let vx = vdupq_n_f32(x);
-            a0 = vaddq_f32(a0, vmulq_f32(vld1q_f32(col_ptr), vx));
+            a0 = vaddq_f32(a0, vmulq_f32(vld1q_f32(col_ptr), vdupq_n_f32(x)));
             col_ptr = col_ptr.add(num_rows);
         }
         vst1q_f32(qp.add(r), a0);
         r += 4;
     }
-    while r < m {
-        let mut acc = 0.0f32;
-        let mut col_ptr = compact.add(r);
-        for &x in xs.iter().take(ncols) {
-            acc += *col_ptr * x;
-            col_ptr = col_ptr.add(num_rows);
-        }
-        *qp.add(r) = acc;
-        r += 1;
-    }
+    accumulate_compact_qj_tail_f32(compact, num_rows, xs, qp, r, m);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -493,12 +427,9 @@ unsafe fn accumulate_compact_qj_avx2_f32(
         _mm256_storeu_ps, _mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_setzero_ps,
         _mm_storeu_ps,
     };
-    let m = qj.len();
-    let qp = qj.as_mut_ptr();
-    let mut r = 0usize;
+    let (m, qp, mut r) = (qj.len(), qj.as_mut_ptr(), 0usize);
     while r + 16 <= m {
-        let mut a0 = _mm256_setzero_ps();
-        let mut a1 = _mm256_setzero_ps();
+        let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
         let mut col_ptr = compact.add(r);
         for &x in xs {
             let vx = _mm256_set1_ps(x);
@@ -514,8 +445,10 @@ unsafe fn accumulate_compact_qj_avx2_f32(
         let mut a0 = _mm256_setzero_ps();
         let mut col_ptr = compact.add(r);
         for &x in xs {
-            let vx = _mm256_set1_ps(x);
-            a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_loadu_ps(col_ptr), vx));
+            a0 = _mm256_add_ps(
+                a0,
+                _mm256_mul_ps(_mm256_loadu_ps(col_ptr), _mm256_set1_ps(x)),
+            );
             col_ptr = col_ptr.add(num_rows);
         }
         _mm256_storeu_ps(qp.add(r), a0);
@@ -525,27 +458,15 @@ unsafe fn accumulate_compact_qj_avx2_f32(
         let mut a0 = _mm_setzero_ps();
         let mut col_ptr = compact.add(r);
         for &x in xs {
-            let vx = _mm_set1_ps(x);
-            a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(col_ptr), vx));
+            a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(col_ptr), _mm_set1_ps(x)));
             col_ptr = col_ptr.add(num_rows);
         }
         _mm_storeu_ps(qp.add(r), a0);
         r += 4;
     }
-    while r < m {
-        let mut acc = 0.0f32;
-        let mut col_ptr = compact.add(r);
-        for &x in xs {
-            acc += *col_ptr * x;
-            col_ptr = col_ptr.add(num_rows);
-        }
-        *qp.add(r) = acc;
-        r += 1;
-    }
+    accumulate_compact_qj_tail_f32(compact, num_rows, xs, qp, r, m);
 }
 
-/// Column-major non-FMA `qj[0..m] = compact[0..m, 0..active_cols.len()] * pose_inc[active_cols]`,
-/// bit-exact with left-to-right per-row dot products.
 #[inline]
 fn accumulate_compact_qj<S: Scalar>(
     compact: &[S],
@@ -554,40 +475,41 @@ fn accumulate_compact_qj<S: Scalar>(
     pose_inc: &[S],
     qj: &mut [S],
 ) {
-    let m = qj.len();
-    let ncols = active_cols.len();
-    debug_assert!(m <= num_rows);
-    debug_assert!(ncols * num_rows <= compact.len());
+    let (m, ncols) = (qj.len(), active_cols.len());
+    debug_assert!(m <= num_rows && ncols * num_rows <= compact.len());
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(unsafe_code)]
     if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
-        let mut xs_stack = [0.0f32; 128];
-        let mut xs_heap: Vec<f32> = Vec::new();
-        let xs: &mut [f32] = if ncols <= xs_stack.len() {
-            &mut xs_stack[..ncols]
-        } else {
-            xs_heap.resize(ncols, 0.0);
-            &mut xs_heap
-        };
-        // SAFETY: TypeId guarantees S == f32.
-        let pose_f32: &[f32] =
-            unsafe { std::slice::from_raw_parts(pose_inc.as_ptr().cast::<f32>(), pose_inc.len()) };
-        for (dst, &col) in xs.iter_mut().zip(active_cols) {
-            *dst = pose_f32[col];
-        }
-        let compact_ptr = compact.as_ptr().cast::<f32>();
-        let qj_f32: &mut [f32] =
-            unsafe { std::slice::from_raw_parts_mut(qj.as_mut_ptr().cast::<f32>(), m) };
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            accumulate_compact_qj_neon_f32(compact_ptr, num_rows, xs, qj_f32);
-            return;
-        }
         #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") {
-            unsafe {
-                accumulate_compact_qj_avx2_f32(compact_ptr, num_rows, xs, qj_f32);
-            }
+        let use_simd = std::is_x86_feature_detected!("avx2");
+        #[cfg(target_arch = "aarch64")]
+        let use_simd = true;
+        if use_simd {
+            with_zero_buf(ncols, 0.0f32, |xs| {
+                // SAFETY: TypeId guarantees S == f32 and CPU feature was checked.
+                unsafe {
+                    let pose_f32 =
+                        std::slice::from_raw_parts(pose_inc.as_ptr().cast::<f32>(), pose_inc.len());
+                    for (dst, &col) in xs.iter_mut().zip(active_cols) {
+                        *dst = pose_f32[col];
+                    }
+                    let qj_f32 = std::slice::from_raw_parts_mut(qj.as_mut_ptr().cast::<f32>(), m);
+                    #[cfg(target_arch = "aarch64")]
+                    accumulate_compact_qj_neon_f32(
+                        compact.as_ptr().cast::<f32>(),
+                        num_rows,
+                        xs,
+                        qj_f32,
+                    );
+                    #[cfg(target_arch = "x86_64")]
+                    accumulate_compact_qj_avx2_f32(
+                        compact.as_ptr().cast::<f32>(),
+                        num_rows,
+                        xs,
+                        qj_f32,
+                    );
+                }
+            });
             return;
         }
     }

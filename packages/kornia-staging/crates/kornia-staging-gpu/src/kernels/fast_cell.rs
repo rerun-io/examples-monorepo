@@ -383,18 +383,6 @@ pub(crate) fn cell_shared_bytes(cell: usize) -> usize {
         * size_of::<u32>()
 }
 
-/// One dispatch replaces dense score, candidate copy, and cell selection.
-pub(crate) fn launch_fast_cell<R: Runtime>(
-    client: &ComputeClient<R>,
-    frame: Buffer<'_>,
-    best: Buffer<'_>,
-    g: CellSelectGeometry,
-    frame_base: usize,
-    packed_u8: bool,
-) {
-    launch_fast_cell_batch(client, frame, best, g, frame_base, 0, 0, 1, packed_u8);
-}
-
 /// Packed cell selection across contiguous cameras in a shared pyramid arena.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn launch_fast_cell_batch<R: Runtime>(

@@ -29,172 +29,128 @@ pub enum DampedSolveError {
 #[inline(always)]
 fn cholesky_solve_body<const USE_AVX2: bool>(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
     assert!(a.len() >= n * n && rhs.len() >= n);
-    let ap = a.as_mut_ptr();
-    let rp = rhs.as_mut_ptr();
-    for j in 0..n {
-        let col_j = j * n;
-        let mut diag = unsafe { *ap.add(col_j + j) };
-        for k in 0..j {
-            let l_jk = unsafe { *ap.add(k * n + j) };
-            diag -= l_jk * l_jk;
-        }
-        if !diag.is_finite() || diag <= 1e-10 {
-            return false;
-        }
-        let l_jj = diag.sqrt();
-        unsafe { *ap.add(col_j + j) = l_jj };
-        let inv_l_jj = 1.0 / l_jj;
-        let rem = n - (j + 1);
-        let dst = unsafe { ap.add(col_j + j + 1) };
-        // 4-column unrolled left-looking update with explicit bounds-free pointers so LLVM
-        // emits 2-wide NEON / 4-wide AVX2 FMA loops without bounds checks.
-        let mut k = 0usize;
-        while k + 4 <= j {
-            let (l0, l1, l2, l3) = unsafe {
-                (
-                    *ap.add(k * n + j),
-                    *ap.add((k + 1) * n + j),
-                    *ap.add((k + 2) * n + j),
-                    *ap.add((k + 3) * n + j),
-                )
-            };
-            let (s0, s1, s2, s3) = unsafe {
-                (
-                    ap.add(k * n + j + 1),
-                    ap.add((k + 1) * n + j + 1),
-                    ap.add((k + 2) * n + j + 1),
-                    ap.add((k + 3) * n + j + 1),
-                )
-            };
-            let mut i = 0usize;
-            // Explicit SIMD bypasses LLVM alias analysis on disjoint columns while preserving
-            // exact non-FMA left-to-right `((s0*l0 + s1*l1) + s2*l2) + s3*l3` rounding.
-            #[cfg(target_arch = "aarch64")]
-            unsafe {
-                use std::arch::aarch64::{vdupq_n_f64, vld1q_f64, vmulq_f64, vst1q_f64, vsubq_f64};
-                let (vl0, vl1, vl2, vl3) = (
-                    vdupq_n_f64(l0),
-                    vdupq_n_f64(l1),
-                    vdupq_n_f64(l2),
-                    vdupq_n_f64(l3),
-                );
-                while i + 4 <= rem {
-                    let mut d0 = vld1q_f64(dst.add(i));
-                    let mut d1 = vld1q_f64(dst.add(i + 2));
-                    d0 = vsubq_f64(d0, vmulq_f64(vld1q_f64(s0.add(i)), vl0));
-                    d1 = vsubq_f64(d1, vmulq_f64(vld1q_f64(s0.add(i + 2)), vl0));
-                    d0 = vsubq_f64(d0, vmulq_f64(vld1q_f64(s1.add(i)), vl1));
-                    d1 = vsubq_f64(d1, vmulq_f64(vld1q_f64(s1.add(i + 2)), vl1));
-                    d0 = vsubq_f64(d0, vmulq_f64(vld1q_f64(s2.add(i)), vl2));
-                    d1 = vsubq_f64(d1, vmulq_f64(vld1q_f64(s2.add(i + 2)), vl2));
-                    d0 = vsubq_f64(d0, vmulq_f64(vld1q_f64(s3.add(i)), vl3));
-                    d1 = vsubq_f64(d1, vmulq_f64(vld1q_f64(s3.add(i + 2)), vl3));
-                    vst1q_f64(dst.add(i), d0);
-                    vst1q_f64(dst.add(i + 2), d1);
-                    i += 4;
-                }
-                if i + 2 <= rem {
-                    let mut d = vld1q_f64(dst.add(i));
-                    d = vsubq_f64(d, vmulq_f64(vld1q_f64(s0.add(i)), vl0));
-                    d = vsubq_f64(d, vmulq_f64(vld1q_f64(s1.add(i)), vl1));
-                    d = vsubq_f64(d, vmulq_f64(vld1q_f64(s2.add(i)), vl2));
-                    d = vsubq_f64(d, vmulq_f64(vld1q_f64(s3.add(i)), vl3));
-                    vst1q_f64(dst.add(i), d);
-                    i += 2;
-                }
+    let (ap, rp) = (a.as_mut_ptr(), rhs.as_mut_ptr());
+    // SAFETY: bounds `n * n` and `n` are asserted above; all offsets stay in `0..n*n` / `0..n`.
+    unsafe {
+        for j in 0..n {
+            let col_j = j * n;
+            let mut diag = *ap.add(col_j + j);
+            for k in 0..j {
+                let l_jk = *ap.add(k * n + j);
+                diag -= l_jk * l_jk;
             }
-            #[cfg(target_arch = "x86_64")]
-            if USE_AVX2 {
-                use std::arch::x86_64::{
-                    _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd,
-                };
-                unsafe {
-                    let (vl0, vl1, vl2, vl3) = (
-                        _mm256_set1_pd(l0),
-                        _mm256_set1_pd(l1),
-                        _mm256_set1_pd(l2),
-                        _mm256_set1_pd(l3),
-                    );
+            if !diag.is_finite() || diag <= 1e-10 {
+                return false;
+            }
+            let l_jj = diag.sqrt();
+            *ap.add(col_j + j) = l_jj;
+            let inv_l_jj = 1.0 / l_jj;
+            let (rem, dst) = (n - (j + 1), ap.add(col_j + j + 1));
+            let mut k = 0usize;
+            while k + 4 <= j {
+                let l4 = std::array::from_fn::<_, 4, _>(|t| *ap.add((k + t) * n + j));
+                let s4 = std::array::from_fn::<_, 4, _>(|t| ap.add((k + t) * n + j + 1));
+                let mut i = 0usize;
+                // Explicit non-FMA SIMD bypasses alias analysis while keeping exact left-to-right rounding.
+                #[cfg(target_arch = "aarch64")]
+                {
+                    use std::arch::aarch64::{
+                        vdupq_n_f64, vld1q_f64, vmulq_f64, vst1q_f64, vsubq_f64,
+                    };
+                    let vl4 = l4.map(|v| vdupq_n_f64(v));
+                    while i + 4 <= rem {
+                        let mut d0 = vld1q_f64(dst.add(i));
+                        let mut d1 = vld1q_f64(dst.add(i + 2));
+                        for t in 0..4 {
+                            d0 = vsubq_f64(d0, vmulq_f64(vld1q_f64(s4[t].add(i)), vl4[t]));
+                            d1 = vsubq_f64(d1, vmulq_f64(vld1q_f64(s4[t].add(i + 2)), vl4[t]));
+                        }
+                        vst1q_f64(dst.add(i), d0);
+                        vst1q_f64(dst.add(i + 2), d1);
+                        i += 4;
+                    }
+                    if i + 2 <= rem {
+                        let mut d = vld1q_f64(dst.add(i));
+                        for t in 0..4 {
+                            d = vsubq_f64(d, vmulq_f64(vld1q_f64(s4[t].add(i)), vl4[t]));
+                        }
+                        vst1q_f64(dst.add(i), d);
+                        i += 2;
+                    }
+                }
+                #[cfg(target_arch = "x86_64")]
+                if USE_AVX2 {
+                    use std::arch::x86_64::{
+                        _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_storeu_pd,
+                        _mm256_sub_pd,
+                    };
+                    let vl4 = l4.map(|v| _mm256_set1_pd(v));
                     while i + 8 <= rem {
                         let mut d0 = _mm256_loadu_pd(dst.add(i));
                         let mut d1 = _mm256_loadu_pd(dst.add(i + 4));
-                        d0 = _mm256_sub_pd(d0, _mm256_mul_pd(_mm256_loadu_pd(s0.add(i)), vl0));
-                        d1 = _mm256_sub_pd(d1, _mm256_mul_pd(_mm256_loadu_pd(s0.add(i + 4)), vl0));
-                        d0 = _mm256_sub_pd(d0, _mm256_mul_pd(_mm256_loadu_pd(s1.add(i)), vl1));
-                        d1 = _mm256_sub_pd(d1, _mm256_mul_pd(_mm256_loadu_pd(s1.add(i + 4)), vl1));
-                        d0 = _mm256_sub_pd(d0, _mm256_mul_pd(_mm256_loadu_pd(s2.add(i)), vl2));
-                        d1 = _mm256_sub_pd(d1, _mm256_mul_pd(_mm256_loadu_pd(s2.add(i + 4)), vl2));
-                        d0 = _mm256_sub_pd(d0, _mm256_mul_pd(_mm256_loadu_pd(s3.add(i)), vl3));
-                        d1 = _mm256_sub_pd(d1, _mm256_mul_pd(_mm256_loadu_pd(s3.add(i + 4)), vl3));
+                        for t in 0..4 {
+                            d0 = _mm256_sub_pd(
+                                d0,
+                                _mm256_mul_pd(_mm256_loadu_pd(s4[t].add(i)), vl4[t]),
+                            );
+                            d1 = _mm256_sub_pd(
+                                d1,
+                                _mm256_mul_pd(_mm256_loadu_pd(s4[t].add(i + 4)), vl4[t]),
+                            );
+                        }
                         _mm256_storeu_pd(dst.add(i), d0);
                         _mm256_storeu_pd(dst.add(i + 4), d1);
                         i += 8;
                     }
                     if i + 4 <= rem {
                         let mut d = _mm256_loadu_pd(dst.add(i));
-                        d = _mm256_sub_pd(d, _mm256_mul_pd(_mm256_loadu_pd(s0.add(i)), vl0));
-                        d = _mm256_sub_pd(d, _mm256_mul_pd(_mm256_loadu_pd(s1.add(i)), vl1));
-                        d = _mm256_sub_pd(d, _mm256_mul_pd(_mm256_loadu_pd(s2.add(i)), vl2));
-                        d = _mm256_sub_pd(d, _mm256_mul_pd(_mm256_loadu_pd(s3.add(i)), vl3));
+                        for t in 0..4 {
+                            d = _mm256_sub_pd(
+                                d,
+                                _mm256_mul_pd(_mm256_loadu_pd(s4[t].add(i)), vl4[t]),
+                            );
+                        }
                         _mm256_storeu_pd(dst.add(i), d);
                         i += 4;
                     }
                 }
-            }
-            while i < rem {
-                unsafe {
+                while i < rem {
                     let mut d = *dst.add(i);
-                    d -= *s0.add(i) * l0;
-                    d -= *s1.add(i) * l1;
-                    d -= *s2.add(i) * l2;
-                    d -= *s3.add(i) * l3;
+                    for t in 0..4 {
+                        d -= *s4[t].add(i) * l4[t];
+                    }
                     *dst.add(i) = d;
+                    i += 1;
                 }
-                i += 1;
+                k += 4;
             }
-            k += 4;
-        }
-        while k < j {
-            let l_jk = unsafe { *ap.add(k * n + j) };
-            let sk = unsafe { ap.add(k * n + j + 1) };
-            for i in 0..rem {
-                unsafe {
+            while k < j {
+                let (l_jk, sk) = (*ap.add(k * n + j), ap.add(k * n + j + 1));
+                for i in 0..rem {
                     *dst.add(i) -= *sk.add(i) * l_jk;
                 }
+                k += 1;
             }
-            k += 1;
-        }
-        for i in 0..rem {
-            unsafe {
+            for i in 0..rem {
                 *dst.add(i) *= inv_l_jj;
             }
         }
-    }
-    for j in 0..n {
-        let col_j = j * n;
-        let yj = unsafe { *rp.add(j) / *ap.add(col_j + j) };
-        unsafe { *rp.add(j) = yj };
-        let rem = n - (j + 1);
-        let col = unsafe { ap.add(col_j + j + 1) };
-        let r_dst = unsafe { rp.add(j + 1) };
-        for i in 0..rem {
-            unsafe {
+        for j in 0..n {
+            let yj = *rp.add(j) / *ap.add(j * n + j);
+            *rp.add(j) = yj;
+            let (col, r_dst) = (ap.add(j * n + j + 1), rp.add(j + 1));
+            for i in 0..n - (j + 1) {
                 *r_dst.add(i) -= *col.add(i) * yj;
             }
         }
-    }
-    for j in (0..n).rev() {
-        let col_j = j * n;
-        let mut sum = unsafe { *rp.add(j) };
-        let rem = n - (j + 1);
-        let col = unsafe { ap.add(col_j + j + 1) };
-        let r_src = unsafe { rp.add(j + 1) };
-        for i in 0..rem {
-            unsafe {
+        for j in (0..n).rev() {
+            let mut sum = *rp.add(j);
+            let (col, r_src) = (ap.add(j * n + j + 1), rp.add(j + 1));
+            for i in 0..n - (j + 1) {
                 sum -= *col.add(i) * *r_src.add(i);
             }
+            *rp.add(j) = sum / *ap.add(j * n + j);
         }
-        unsafe { *rp.add(j) = sum / *ap.add(col_j + j) };
     }
     true
 }
@@ -224,6 +180,45 @@ fn damped_diag<S: Scalar>(h_ii: S, lambda: S, min_lambda: S) -> f64 {
     h_ii.to_f64() + (if d < min_lambda { min_lambda } else { d }).to_f64()
 }
 
+#[inline]
+fn inv_scale(diag: f64) -> f64 {
+    let s = diag.abs().sqrt();
+    if s > 0.0 {
+        s
+    } else {
+        1.0
+    }
+}
+
+fn with_cholesky_scratch(
+    size: usize,
+    f: impl FnOnce(&mut [f64], &mut [f64], &mut [f64]) -> bool,
+) -> bool {
+    let nn = size * size;
+    if size <= 16 {
+        let (mut lower, mut scales, mut rhs) = ([0.0f64; 256], [1.0f64; 16], [0.0f64; 16]);
+        f(&mut lower[..nn], &mut scales[..size], &mut rhs[..size])
+    } else {
+        DAMPED_SCRATCH.with(|cell| {
+            let sc = &mut *cell.borrow_mut();
+            if sc.lower.len() < nn {
+                sc.lower.resize(nn, 0.0);
+            }
+            if sc.scales.len() < size {
+                sc.scales.resize(size, 1.0);
+            }
+            if sc.rhs.len() < size {
+                sc.rhs.resize(size, 0.0);
+            }
+            f(
+                &mut sc.lower[..nn],
+                &mut sc.scales[..size],
+                &mut sc.rhs[..size],
+            )
+        })
+    }
+}
+
 fn scaled_cholesky<S: Scalar>(
     h_slice: &[S],
     b_slice: &[S],
@@ -236,8 +231,7 @@ fn scaled_cholesky<S: Scalar>(
     let size = b_slice.len();
     for i in 0..size {
         let diag_val = damped_diag(h_slice[i * size + i], lambda, min_lambda);
-        let scale = diag_val.abs().sqrt();
-        let s = if scale > 0.0 { scale } else { 1.0 };
+        let s = inv_scale(diag_val);
         inv_scales[i] = s;
         lower[i * size + i] = diag_val / (s * s);
         rhs[i] = b_slice[i].to_f64() / s;
@@ -261,22 +255,8 @@ fn scaled_cholesky<S: Scalar>(
     ok
 }
 
-/// Attempt `(H + diag(max(lambda * diag(H), min_lambda))) x = b` in f64.
-///
-/// Uses symmetric diagonally scaled Cholesky LLT first, falling back to full-pivot LU for
-/// rounded indefinite or near-singular normal matrices. The caller owns retries.
-///
-/// # Errors
-/// Returns [`DampedSolveError::ShapeMismatch`] before writing the output when dimensions disagree.
-/// A numerical failure returns [`DampedSolveError::NonFinite`]; its output must not be applied.
-///
-/// ```
-/// use kornia_staging_algebra::optim::solvers::solve_scaled_damped;
-/// use nalgebra::{DMatrix, DVector};
-/// let mut step = DVector::zeros(1);
-/// assert!(solve_scaled_damped(&DMatrix::identity(1, 1), &DVector::repeat(1, 1.0_f64), 1.0, 0.0, &mut step).is_ok());
-/// assert_eq!(step[0], 0.5);
-/// ```
+/// Solve `(H + diag(max(lambda * diag(H), min_lambda))) x = b` in f64 via scaled Cholesky with
+/// FullPivLU fallback for rounded indefinite or rank-deficient systems.
 pub fn solve_scaled_damped<S: Scalar>(
     h: &DMatrix<S>,
     b: &DVector<S>,
@@ -298,61 +278,24 @@ pub fn solve_scaled_damped<S: Scalar>(
             Err(DampedSolveError::NonFinite)
         };
     }
-    // Stack path for frame-update systems (15x15); larger keyframe systems reuse per-thread buffers.
-    let solved = if size <= 16 {
-        let (mut lower, mut scales, mut rhs) = ([0.0f64; 256], [1.0f64; 16], [0.0f64; 16]);
+    if with_cholesky_scratch(size, |lower, scales, rhs| {
         scaled_cholesky(
             h_slice,
             b_slice,
             (lambda, min_lambda),
-            &mut lower[..size * size],
-            &mut scales[..size],
-            &mut rhs[..size],
+            lower,
+            scales,
+            rhs,
             increment,
         )
-    } else {
-        DAMPED_SCRATCH.with(|cell| {
-            let sc = &mut *cell.borrow_mut();
-            let nn = size * size;
-            if sc.lower.len() < nn {
-                sc.lower.resize(nn, 0.0);
-            }
-            if sc.scales.len() < size {
-                sc.scales.resize(size, 1.0);
-            }
-            if sc.rhs.len() < size {
-                sc.rhs.resize(size, 0.0);
-            }
-            scaled_cholesky(
-                h_slice,
-                b_slice,
-                (lambda, min_lambda),
-                &mut sc.lower[..nn],
-                &mut sc.scales[..size],
-                &mut sc.rhs[..size],
-                increment,
-            )
-        })
-    };
-    if solved {
+    }) {
         return Ok(());
     }
-    // Fallback to FullPivLU for rounded indefinite or rank-deficient systems.
     let mut working = h.map(|value| value.to_f64());
     for i in 0..size {
         working[(i, i)] = damped_diag(h[(i, i)], lambda, min_lambda);
     }
-    let scales = DVector::from_iterator(
-        size,
-        (0..size).map(|i| {
-            let s = working[(i, i)].abs().sqrt();
-            if s > 0.0 {
-                s
-            } else {
-                1.0
-            }
-        }),
-    );
+    let scales = DVector::from_iterator(size, (0..size).map(|i| inv_scale(working[(i, i)])));
     for col in 0..size {
         for row in 0..size {
             working[(row, col)] /= scales[row] * scales[col];

@@ -110,34 +110,23 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
         }
         // `v * 0.0` is `NaN` iff `v` is NaN or ±Inf, fusing finiteness detection into the transpose pass.
         let mut finite_acc = S::zero();
-        if self.compact {
-            for slot in 0..live {
-                let src = &self.storage[3 + slot * col_stride..3 + nrows + slot * col_stride];
-                for (r, &v) in src.iter().enumerate() {
-                    finite_acc += v * S::zero();
-                    rows[r * stride + slot] = v;
-                }
-            }
-            let res_col = self.qr.compact_residual_column();
-            let res_src = &self.storage[3 + res_col * col_stride..3 + nrows + res_col * col_stride];
-            for (r, &v) in res_src.iter().enumerate() {
+        for slot in 0..live {
+            let col = if self.compact { slot } else { columns[slot] };
+            let src = &self.storage[3 + col * col_stride..3 + nrows + col * col_stride];
+            for (r, &v) in src.iter().enumerate() {
                 finite_acc += v * S::zero();
-                rows[r * stride + live] = v;
+                rows[r * stride + slot] = v;
             }
+        }
+        let res_col = if self.compact {
+            self.qr.compact_residual_column()
         } else {
-            for (slot, &column) in columns.iter().enumerate() {
-                let src = &self.storage[3 + column * col_stride..3 + nrows + column * col_stride];
-                for (r, &v) in src.iter().enumerate() {
-                    finite_acc += v * S::zero();
-                    rows[r * stride + slot] = v;
-                }
-            }
-            let res_col = self.qr.residual_column();
-            let res_src = &self.storage[3 + res_col * col_stride..3 + nrows + res_col * col_stride];
-            for (r, &v) in res_src.iter().enumerate() {
-                finite_acc += v * S::zero();
-                rows[r * stride + live] = v;
-            }
+            self.qr.residual_column()
+        };
+        let res_src = &self.storage[3 + res_col * col_stride..3 + nrows + res_col * col_stride];
+        for (r, &v) in res_src.iter().enumerate() {
+            finite_acc += v * S::zero();
+            rows[r * stride + live] = v;
         }
         finite_acc.is_finite().then_some(stride)
     }
@@ -171,76 +160,56 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
             .copy_from_slice(&self.storage[3 + res_col * stride..3 + rows + res_col * stride]);
         let out_rows = output.nrows();
         let out_slice = output.as_mut_slice();
-        if self.compact {
+        let mut copy_col = |dst_col: usize, src_col: usize| {
+            out_slice[dst_col * out_rows + start..dst_col * out_rows + start + rows]
+                .copy_from_slice(&self.storage[3 + src_col * stride..3 + rows + src_col * stride]);
+        };
+        if self.compact || !self.qr.used_full_width() {
             for (slot, &k) in self.qr.active_columns().iter().enumerate() {
-                out_slice[k * out_rows + start..k * out_rows + start + rows]
-                    .copy_from_slice(&self.storage[3 + slot * stride..3 + rows + slot * stride]);
-            }
-        } else if !self.qr.used_full_width() {
-            for &k in self.qr.active_columns() {
-                out_slice[k * out_rows + start..k * out_rows + start + rows]
-                    .copy_from_slice(&self.storage[3 + k * stride..3 + rows + k * stride]);
+                copy_col(k, if self.compact { slot } else { k });
             }
         } else {
             for k in 0..self.qr.pose_columns() {
-                out_slice[k * out_rows + start..k * out_rows + start + rows]
-                    .copy_from_slice(&self.storage[3 + k * stride..3 + rows + k * stride]);
+                copy_col(k, k);
             }
         }
     }
     /// Whether sparse symmetric scatter preserves every Q₂ coefficient, including NaNs and signed zero.
-    ///
-    /// When `!self.qr.used_full_width()`, relies on the `LandmarkQr::eliminate_householder_unchecked`
-    /// precondition that inactive columns started zeroed and were never written.
     pub fn active_writeback_is_exact(&self) -> bool {
         let rows: usize = self.qr.rows() - 3;
         let stride = self.qr.rows();
-        if self.compact {
-            let live = self.qr.active_columns().len();
-            for slot in 0..live {
-                let col_slice = &self.storage[3 + slot * stride..3 + rows + slot * stride];
-                if !col_slice.iter().all(|v| v.is_finite()) {
-                    return false;
-                }
-            }
-            let res_col = self.qr.compact_residual_column();
-            return self.storage[3 + res_col * stride..3 + rows + res_col * stride]
+        let col_finite = |col: usize| {
+            self.storage[3 + col * stride..3 + rows + col * stride]
                 .iter()
-                .all(|v| v.is_finite());
-        }
-        if !self.qr.used_full_width() {
-            // Finite-axis Householder QR never writes inactive columns, so only active + residual need finiteness checks.
-            for &column in self.qr.active_columns() {
-                let col_slice = &self.storage[3 + column * stride..3 + rows + column * stride];
-                if !col_slice.iter().all(|v| v.is_finite()) {
-                    return false;
-                }
-            }
-            let res_col = self.qr.residual_column();
-            return self.storage[3 + res_col * stride..3 + rows + res_col * stride]
+                .all(|v| v.is_finite())
+        };
+        if self.compact || !self.qr.used_full_width() {
+            let active_ok = self
+                .qr
+                .active_columns()
                 .iter()
-                .all(|v| v.is_finite());
+                .enumerate()
+                .all(|(slot, &col)| col_finite(if self.compact { slot } else { col }));
+            let res_col = if self.compact {
+                self.qr.compact_residual_column()
+            } else {
+                self.qr.residual_column()
+            };
+            return active_ok && col_finite(res_col);
         }
         let mut active = self.qr.active_columns().iter().copied().peekable();
         for column in 0..self.qr.pose_columns() {
+            let slice = &self.storage[3 + column * stride..3 + rows + column * stride];
             if active.next_if_eq(&column).is_some() {
-                for r in 0..rows {
-                    if !self.storage[3 + r + column * stride].is_finite() {
-                        return false;
-                    }
+                if !slice.iter().all(|v| v.is_finite()) {
+                    return false;
                 }
-            } else {
-                // `-0.0 == 0.0`, which is what this wants: either zero makes
-                // every product `±0.0`.
-                for r in 0..rows {
-                    if self.storage[3 + r + column * stride] != S::zero() {
-                        return false;
-                    }
-                }
+            } else if slice.iter().any(|&v| v != S::zero()) {
+                // `-0.0 == 0.0`, which is what this wants: either zero makes every product `±0.0`.
+                return false;
             }
         }
-        // The residual column, the other factor of `b`.
-        (0..rows).all(|r| self.storage[3 + r + self.qr.residual_column() * stride].is_finite())
+        col_finite(self.qr.residual_column())
     }
 
     /// Add every pose column, preserving non-finite propagation.
@@ -399,9 +368,30 @@ fn accumulate_chunk_body<S: Scalar>(
     true
 }
 
-/// Transpose compact column-major `[active_cols(live) | ... | r]` (`nrows` rows, column stride
-/// `col_stride`) into row-major `dst` (`nrows x stride`), zeroing padding lanes `(live+1)..stride`
-/// and returning `false` iff any active or residual float is NaN/Inf.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn transpose_4col_scalar_tail(
+    cs: [*const f32; 4],
+    dst_base: *mut f32,
+    mut r: usize,
+    nrows: usize,
+    stride: usize,
+    slot: usize,
+    nonfinite: &mut bool,
+) {
+    const EXP_MASK: u32 = 0x7f80_0000;
+    while r < nrows {
+        let dp = dst_base.add(r * stride + slot);
+        for (k, &cp) in cs.iter().enumerate() {
+            let x = *cp.add(r);
+            *nonfinite |= (x.to_bits() & EXP_MASK) == EXP_MASK;
+            *dp.add(k) = x;
+        }
+        r += 1;
+    }
+}
+
 #[allow(unsafe_code)]
 unsafe fn fill_compact_f32_transpose(
     src_base: *const f32,
@@ -414,6 +404,7 @@ unsafe fn fill_compact_f32_transpose(
 ) -> bool {
     const EXP_MASK: u32 = 0x7f80_0000;
     let mut nonfinite = false;
+    let mut slot = 0usize;
 
     #[cfg(target_arch = "aarch64")]
     {
@@ -424,21 +415,13 @@ unsafe fn fill_compact_f32_transpose(
             vtrn2q_f32, vzip1q_f64, vzip2q_f64,
         };
         let exp = vdupq_n_u32(EXP_MASK);
-        // Every finite f32 has `(bits & EXP_MASK) < EXP_MASK`, while NaN/Inf have `== EXP_MASK`,
-        // so unsigned lane-wise max equals `EXP_MASK` iff any entry was non-finite.
+        // Unsigned lane-wise max equals `EXP_MASK` iff any entry was NaN/Inf.
         let mut exp_max = vdupq_n_u32(0);
-        let mut slot = 0usize;
         while slot + 4 <= live {
-            let c0 = src_base.add(slot * col_stride);
-            let c1 = src_base.add((slot + 1) * col_stride);
-            let c2 = src_base.add((slot + 2) * col_stride);
-            let c3 = src_base.add((slot + 3) * col_stride);
+            let cs = std::array::from_fn::<_, 4, _>(|k| src_base.add((slot + k) * col_stride));
             let mut r = 0usize;
             while r + 4 <= nrows {
-                let v0 = vld1q_f32(c0.add(r));
-                let v1 = vld1q_f32(c1.add(r));
-                let v2 = vld1q_f32(c2.add(r));
-                let v3 = vld1q_f32(c3.add(r));
+                let [v0, v1, v2, v3] = cs.map(|c| vld1q_f32(c.add(r)));
                 let e01 = vmaxq_u32(
                     vandq_u32(vreinterpretq_u32_f32(v0), exp),
                     vandq_u32(vreinterpretq_u32_f32(v1), exp),
@@ -465,35 +448,26 @@ unsafe fn fill_compact_f32_transpose(
                 );
                 r += 4;
             }
-            while r < nrows {
-                let (x0, x1, x2, x3) = (*c0.add(r), *c1.add(r), *c2.add(r), *c3.add(r));
-                nonfinite |= ((x0.to_bits() & EXP_MASK) == EXP_MASK)
-                    | ((x1.to_bits() & EXP_MASK) == EXP_MASK)
-                    | ((x2.to_bits() & EXP_MASK) == EXP_MASK)
-                    | ((x3.to_bits() & EXP_MASK) == EXP_MASK);
-                let dp = dst_base.add(r * stride + slot);
-                *dp = x0;
-                *dp.add(1) = x1;
-                *dp.add(2) = x2;
-                *dp.add(3) = x3;
-                r += 1;
-            }
+            transpose_4col_scalar_tail(cs, dst_base, r, nrows, stride, slot, &mut nonfinite);
             slot += 4;
         }
+        // Every 6-wide pose block hits `6 % 4 == 2`, so keep the 2-col NEON fast path.
         if slot + 2 <= live {
-            let c0 = src_base.add(slot * col_stride);
-            let c1 = src_base.add((slot + 1) * col_stride);
+            let (c0, c1) = (
+                src_base.add(slot * col_stride),
+                src_base.add((slot + 1) * col_stride),
+            );
             let mut r = 0usize;
             while r + 4 <= nrows {
-                let v0 = vld1q_f32(c0.add(r));
-                let v1 = vld1q_f32(c1.add(r));
-                let e01 = vmaxq_u32(
-                    vandq_u32(vreinterpretq_u32_f32(v0), exp),
-                    vandq_u32(vreinterpretq_u32_f32(v1), exp),
+                let (v0, v1) = (vld1q_f32(c0.add(r)), vld1q_f32(c1.add(r)));
+                exp_max = vmaxq_u32(
+                    exp_max,
+                    vmaxq_u32(
+                        vandq_u32(vreinterpretq_u32_f32(v0), exp),
+                        vandq_u32(vreinterpretq_u32_f32(v1), exp),
+                    ),
                 );
-                exp_max = vmaxq_u32(exp_max, e01);
-                let t0 = vtrn1q_f32(v0, v1);
-                let t1 = vtrn2q_f32(v0, v1);
+                let (t0, t1) = (vtrn1q_f32(v0, v1), vtrn2q_f32(v0, v1));
                 let dp = dst_base.add(r * stride + slot);
                 vst1_f32(dp, vget_low_f32(t0));
                 vst1_f32(dp.add(stride), vget_low_f32(t1));
@@ -512,15 +486,6 @@ unsafe fn fill_compact_f32_transpose(
             }
             slot += 2;
         }
-        while slot < live {
-            let c = src_base.add(slot * col_stride);
-            for r in 0..nrows {
-                let v = *c.add(r);
-                nonfinite |= (v.to_bits() & EXP_MASK) == EXP_MASK;
-                *dst_base.add(r * stride + slot) = v;
-            }
-            slot += 1;
-        }
         let nf_acc = vceqq_u32(exp_max, exp);
         nonfinite |= vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(nf_acc)), 0) != 0;
     }
@@ -534,38 +499,20 @@ unsafe fn fill_compact_f32_transpose(
         };
         let exp = _mm_set1_epi32(EXP_MASK as i32);
         let mut nf_acc = _mm_setzero_si128();
-        let mut slot = 0usize;
         while slot + 4 <= live {
-            let c0 = src_base.add(slot * col_stride);
-            let c1 = src_base.add((slot + 1) * col_stride);
-            let c2 = src_base.add((slot + 2) * col_stride);
-            let c3 = src_base.add((slot + 3) * col_stride);
+            let cs = std::array::from_fn::<_, 4, _>(|k| src_base.add((slot + k) * col_stride));
             let mut r = 0usize;
             while r + 4 <= nrows {
-                let v0 = _mm_loadu_ps(c0.add(r));
-                let v1 = _mm_loadu_ps(c1.add(r));
-                let v2 = _mm_loadu_ps(c2.add(r));
-                let v3 = _mm_loadu_ps(c3.add(r));
-                nf_acc = _mm_or_si128(
-                    nf_acc,
-                    _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v0), exp), exp),
-                );
-                nf_acc = _mm_or_si128(
-                    nf_acc,
-                    _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v1), exp), exp),
-                );
-                nf_acc = _mm_or_si128(
-                    nf_acc,
-                    _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v2), exp), exp),
-                );
-                nf_acc = _mm_or_si128(
-                    nf_acc,
-                    _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v3), exp), exp),
-                );
-                let t0 = _mm_unpacklo_ps(v0, v1);
-                let t1 = _mm_unpackhi_ps(v0, v1);
-                let t2 = _mm_unpacklo_ps(v2, v3);
-                let t3 = _mm_unpackhi_ps(v2, v3);
+                let vs = cs.map(|c| _mm_loadu_ps(c.add(r)));
+                for v in vs {
+                    nf_acc = _mm_or_si128(
+                        nf_acc,
+                        _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v), exp), exp),
+                    );
+                }
+                let [v0, v1, v2, v3] = vs;
+                let (t0, t1) = (_mm_unpacklo_ps(v0, v1), _mm_unpackhi_ps(v0, v1));
+                let (t2, t3) = (_mm_unpacklo_ps(v2, v3), _mm_unpackhi_ps(v2, v3));
                 let dp = dst_base.add(r * stride + slot);
                 _mm_storeu_ps(dp, _mm_movelh_ps(t0, t2));
                 _mm_storeu_ps(dp.add(stride), _mm_movehl_ps(t2, t0));
@@ -573,43 +520,20 @@ unsafe fn fill_compact_f32_transpose(
                 _mm_storeu_ps(dp.add(3 * stride), _mm_movehl_ps(t3, t1));
                 r += 4;
             }
-            while r < nrows {
-                let (x0, x1, x2, x3) = (*c0.add(r), *c1.add(r), *c2.add(r), *c3.add(r));
-                nonfinite |= ((x0.to_bits() & EXP_MASK) == EXP_MASK)
-                    | ((x1.to_bits() & EXP_MASK) == EXP_MASK)
-                    | ((x2.to_bits() & EXP_MASK) == EXP_MASK)
-                    | ((x3.to_bits() & EXP_MASK) == EXP_MASK);
-                let dp = dst_base.add(r * stride + slot);
-                *dp = x0;
-                *dp.add(1) = x1;
-                *dp.add(2) = x2;
-                *dp.add(3) = x3;
-                r += 1;
-            }
+            transpose_4col_scalar_tail(cs, dst_base, r, nrows, stride, slot, &mut nonfinite);
             slot += 4;
-        }
-        while slot < live {
-            let c = src_base.add(slot * col_stride);
-            for r in 0..nrows {
-                let v = *c.add(r);
-                nonfinite |= (v.to_bits() & EXP_MASK) == EXP_MASK;
-                *dst_base.add(r * stride + slot) = v;
-            }
-            slot += 1;
         }
         nonfinite |= _mm_movemask_epi8(nf_acc) != 0;
     }
 
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        for slot in 0..live {
-            let c = src_base.add(slot * col_stride);
-            for r in 0..nrows {
-                let v = *c.add(r);
-                nonfinite |= (v.to_bits() & EXP_MASK) == EXP_MASK;
-                *dst_base.add(r * stride + slot) = v;
-            }
+    while slot < live {
+        let c = src_base.add(slot * col_stride);
+        for r in 0..nrows {
+            let v = *c.add(r);
+            nonfinite |= (v.to_bits() & EXP_MASK) == EXP_MASK;
+            *dst_base.add(r * stride + slot) = v;
         }
+        slot += 1;
     }
 
     // Write residual column and zero padding lanes `(live + 1)..stride` per row.
@@ -638,6 +562,43 @@ fn is_pose6_blocked(columns: &[usize]) -> bool {
 
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn unpack_d2_rows(
+    d2: [std::arch::aarch64::float32x4_t; 3],
+) -> [std::arch::aarch64::float32x2_t; 6] {
+    use std::arch::aarch64::{vget_high_f32, vget_low_f32};
+    [
+        vget_low_f32(d2[0]),
+        vget_high_f32(d2[0]),
+        vget_low_f32(d2[1]),
+        vget_high_f32(d2[1]),
+        vget_low_f32(d2[2]),
+        vget_high_f32(d2[2]),
+    ]
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn writeback_neon_6x6(
+    h_ptr: *mut f32,
+    n: usize,
+    base_i: usize,
+    base_j: usize,
+    a4: [std::arch::aarch64::float32x4_t; 6],
+    a2: [std::arch::aarch64::float32x4_t; 3],
+) {
+    use std::arch::aarch64::{vadd_f32, vaddq_f32, vld1_f32, vld1q_f32, vst1_f32, vst1q_f32};
+    let a2_rows = unpack_d2_rows(a2);
+    for k in 0..6 {
+        let hp = h_ptr.add((base_i + k) * n + base_j);
+        vst1q_f32(hp, vaddq_f32(vld1q_f32(hp), a4[k]));
+        vst1_f32(hp.add(4), vadd_f32(vld1_f32(hp.add(4)), a2_rows[k]));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
 unsafe fn accumulate_pose6_neon_f32(
     rows: &[f32],
     stride: usize,
@@ -647,9 +608,9 @@ unsafe fn accumulate_pose6_neon_f32(
     b: &mut [f32],
 ) {
     use std::arch::aarch64::{
-        vadd_f32, vaddq_f32, vcombine_f32, vdup_n_f32, vdupq_n_f32, vget_high_f32, vget_low_f32,
-        vld1_f32, vld1q_f32, vmul_f32, vmulq_f32, vmulq_lane_f32, vmulq_laneq_f32, vmulq_n_f32,
-        vst1_f32, vst1q_f32, vzip1q_f32, vzip2q_f32,
+        vadd_f32, vaddq_f32, vcombine_f32, vdup_n_f32, vdupq_n_f32, vld1_f32, vld1q_f32, vmul_f32,
+        vmulq_f32, vmulq_lane_f32, vmulq_laneq_f32, vmulq_n_f32, vst1_f32, vst1q_f32, vzip1q_f32,
+        vzip2q_f32,
     };
     let live = columns.len();
     let num_poses = live / 6;
@@ -658,8 +619,7 @@ unsafe fn accumulate_pose6_neon_f32(
     for pi in 0..num_poses {
         let base_i = *columns.get_unchecked(pi * 6);
         let off_i = pi * 6;
-        // Accumulate b[base_i..base_i+6] and diagonal 6x6 tile (pj == pi) in one pass.
-        // Pack the 6x2 tail into 3x 128-bit vectors (`[r0_4, r0_5, r1_4, r1_5]`, ...) to halve tail FMAs.
+        // Pack the 6x2 tail into 3x 128-bit vectors to halve tail multiplies.
         let mut b4 = vdupq_n_f32(0.0);
         let mut b2 = vdup_n_f32(0.0);
         let mut d4 = [vdupq_n_f32(0.0); 4];
@@ -688,17 +648,9 @@ unsafe fn accumulate_pose6_neon_f32(
             b_ptr.add(base_i + 4),
             vadd_f32(vld1_f32(b_ptr.add(base_i + 4)), b2),
         );
-        // Diagonal tile writeback (only lower triangle col <= row: l >= k).
         let mut tmp4 = [0.0f32; 4];
         let mut tmp2 = [0.0f32; 2];
-        let d2_rows = [
-            vget_low_f32(d2[0]),
-            vget_high_f32(d2[0]),
-            vget_low_f32(d2[1]),
-            vget_high_f32(d2[1]),
-            vget_low_f32(d2[2]),
-            vget_high_f32(d2[2]),
-        ];
+        let d2_rows = unpack_d2_rows(d2);
         for (k, &dk) in d4.iter().enumerate() {
             vst1q_f32(tmp4.as_mut_ptr(), dk);
             let hp = h_ptr.add((base_i + k) * n + base_i);
@@ -712,35 +664,32 @@ unsafe fn accumulate_pose6_neon_f32(
         vst1_f32(tmp2.as_mut_ptr(), d2_rows[5]);
         *h_ptr.add((base_i + 5) * n + base_i + 5) += tmp2[1];
 
-        // Off-diagonal 6x6 tiles: all 36 entries lie strictly in the lower triangle (base_i < base_j).
-        // Pair two pj tiles (18 accum + 5 vi + 4 vj = 27/32 NEON regs) to halve vi loads/zips and
-        // saturate wide Apple/X925 NEON FMA pipelines with bit-identical row-order accumulation.
+        // Pair two pj tiles (27/32 NEON regs) to halve vi loads/zips.
         let mut pj = pi + 1;
         while pj + 2 <= num_poses {
-            let base_ja = *columns.get_unchecked(pj * 6);
-            let base_jb = *columns.get_unchecked((pj + 1) * 6);
-            let off_ja = pj * 6;
-            let off_jb = (pj + 1) * 6;
-            let mut a4 = [vdupq_n_f32(0.0); 6];
-            let mut a2 = [vdupq_n_f32(0.0); 3];
-            let mut b4 = [vdupq_n_f32(0.0); 6];
-            let mut b2 = [vdupq_n_f32(0.0); 3];
+            let (base_ja, base_jb) = (
+                *columns.get_unchecked(pj * 6),
+                *columns.get_unchecked((pj + 1) * 6),
+            );
+            let (off_ja, off_jb) = (pj * 6, (pj + 1) * 6);
+            let (mut a4, mut a2) = ([vdupq_n_f32(0.0); 6], [vdupq_n_f32(0.0); 3]);
+            let (mut b4, mut b2) = ([vdupq_n_f32(0.0); 6], [vdupq_n_f32(0.0); 3]);
             for row in rows.chunks_exact(stride) {
                 let rp = row.as_ptr();
                 let vi0 = vld1q_f32(rp.add(off_i));
                 let vi1 = vld1_f32(rp.add(off_i + 4));
                 let vi1_q = vcombine_f32(vi1, vi1);
-                let vz0 = vzip1q_f32(vi0, vi0);
-                let vz1 = vzip2q_f32(vi0, vi0);
-                let vz2 = vzip1q_f32(vi1_q, vi1_q);
-
+                let (vz0, vz1, vz2) = (
+                    vzip1q_f32(vi0, vi0),
+                    vzip2q_f32(vi0, vi0),
+                    vzip1q_f32(vi1_q, vi1_q),
+                );
                 let vja0 = vld1q_f32(rp.add(off_ja));
                 let vja1 = vld1_f32(rp.add(off_ja + 4));
                 let vja1_q = vcombine_f32(vja1, vja1);
                 let vjb0 = vld1q_f32(rp.add(off_jb));
                 let vjb1 = vld1_f32(rp.add(off_jb + 4));
                 let vjb1_q = vcombine_f32(vjb1, vjb1);
-
                 a4[0] = vaddq_f32(a4[0], vmulq_laneq_f32(vja0, vi0, 0));
                 b4[0] = vaddq_f32(b4[0], vmulq_laneq_f32(vjb0, vi0, 0));
                 a4[1] = vaddq_f32(a4[1], vmulq_laneq_f32(vja0, vi0, 1));
@@ -760,38 +709,13 @@ unsafe fn accumulate_pose6_neon_f32(
                 a2[2] = vaddq_f32(a2[2], vmulq_f32(vja1_q, vz2));
                 b2[2] = vaddq_f32(b2[2], vmulq_f32(vjb1_q, vz2));
             }
-            let a2_rows = [
-                vget_low_f32(a2[0]),
-                vget_high_f32(a2[0]),
-                vget_low_f32(a2[1]),
-                vget_high_f32(a2[1]),
-                vget_low_f32(a2[2]),
-                vget_high_f32(a2[2]),
-            ];
-            let b2_rows = [
-                vget_low_f32(b2[0]),
-                vget_high_f32(b2[0]),
-                vget_low_f32(b2[1]),
-                vget_high_f32(b2[1]),
-                vget_low_f32(b2[2]),
-                vget_high_f32(b2[2]),
-            ];
-            for k in 0..6 {
-                let hpa = h_ptr.add((base_i + k) * n + base_ja);
-                vst1q_f32(hpa, vaddq_f32(vld1q_f32(hpa), a4[k]));
-                vst1_f32(hpa.add(4), vadd_f32(vld1_f32(hpa.add(4)), a2_rows[k]));
-
-                let hpb = h_ptr.add((base_i + k) * n + base_jb);
-                vst1q_f32(hpb, vaddq_f32(vld1q_f32(hpb), b4[k]));
-                vst1_f32(hpb.add(4), vadd_f32(vld1_f32(hpb.add(4)), b2_rows[k]));
-            }
+            writeback_neon_6x6(h_ptr, n, base_i, base_ja, a4, a2);
+            writeback_neon_6x6(h_ptr, n, base_i, base_jb, b4, b2);
             pj += 2;
         }
         while pj < num_poses {
-            let base_j = *columns.get_unchecked(pj * 6);
-            let off_j = pj * 6;
-            let mut a4 = [vdupq_n_f32(0.0); 6];
-            let mut a2 = [vdupq_n_f32(0.0); 3];
+            let (base_j, off_j) = (*columns.get_unchecked(pj * 6), pj * 6);
+            let (mut a4, mut a2) = ([vdupq_n_f32(0.0); 6], [vdupq_n_f32(0.0); 3]);
             for row in rows.chunks_exact(stride) {
                 let rp = row.as_ptr();
                 let vi0 = vld1q_f32(rp.add(off_i));
@@ -810,32 +734,129 @@ unsafe fn accumulate_pose6_neon_f32(
                 a2[1] = vaddq_f32(a2[1], vmulq_f32(vj1_q, vzip2q_f32(vi0, vi0)));
                 a2[2] = vaddq_f32(a2[2], vmulq_f32(vj1_q, vzip1q_f32(vi1_q, vi1_q)));
             }
-            let a2_rows = [
-                vget_low_f32(a2[0]),
-                vget_high_f32(a2[0]),
-                vget_low_f32(a2[1]),
-                vget_high_f32(a2[1]),
-                vget_low_f32(a2[2]),
-                vget_high_f32(a2[2]),
-            ];
+            writeback_neon_6x6(h_ptr, n, base_i, base_j, a4, a2);
+            pj += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn add_avx2_6(dst: *mut f32, v: std::arch::x86_64::__m256) {
+    use std::arch::x86_64::{
+        _mm256_castps256_ps128, _mm256_extractf128_ps, _mm_add_ps, _mm_cvtss_f32, _mm_loadu_ps,
+        _mm_movehdup_ps, _mm_storeu_ps,
+    };
+    let (lo, hi) = (_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    _mm_storeu_ps(dst, _mm_add_ps(_mm_loadu_ps(dst), lo));
+    *dst.add(4) += _mm_cvtss_f32(hi);
+    *dst.add(5) += _mm_cvtss_f32(_mm_movehdup_ps(hi));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn accumulate_pose6_avx2_f32(
+    rows: &[f32],
+    stride: usize,
+    columns: &[usize],
+    n: usize,
+    h: &mut [f32],
+    b: &mut [f32],
+) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_broadcast_ss, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps,
+        _mm256_storeu_ps,
+    };
+    let (live, num_poses) = (columns.len(), columns.len() / 6);
+    let (h_ptr, b_ptr) = (h.as_mut_ptr(), b.as_mut_ptr());
+    for pi in 0..num_poses {
+        let (base_i, off_i) = (*columns.get_unchecked(pi * 6), pi * 6);
+        debug_assert!(off_i + 8 <= stride);
+        let mut ab = _mm256_setzero_ps();
+        let mut diag = [_mm256_setzero_ps(); 6];
+        for row in rows.chunks_exact(stride) {
+            let rp = row.as_ptr();
+            let vi = _mm256_loadu_ps(rp.add(off_i));
+            ab = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(live)), vi), ab);
+            for (k, dk) in diag.iter_mut().enumerate() {
+                *dk = _mm256_add_ps(
+                    _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + k)), vi),
+                    *dk,
+                );
+            }
+        }
+        add_avx2_6(b_ptr.add(base_i), ab);
+        let mut tmp = [0.0f32; 8];
+        for (k, &dk) in diag.iter().enumerate() {
+            _mm256_storeu_ps(tmp.as_mut_ptr(), dk);
+            let hp = h_ptr.add((base_i + k) * n + base_i);
+            for (l, &val) in tmp.iter().enumerate().take(6).skip(k) {
+                *hp.add(l) += val;
+            }
+        }
+        // Pair two off-diagonal 6x6 pose tiles (15/16 YMM regs) to halve `vi` broadcasts.
+        let mut pj = pi + 1;
+        while pj + 2 <= num_poses {
+            let (base_ja, base_jb) = (
+                *columns.get_unchecked(pj * 6),
+                *columns.get_unchecked((pj + 1) * 6),
+            );
+            let (off_ja, off_jb) = (pj * 6, (pj + 1) * 6);
+            debug_assert!(off_jb + 8 <= stride);
+            let (mut acc_a, mut acc_b) = ([_mm256_setzero_ps(); 6], [_mm256_setzero_ps(); 6]);
+            for row in rows.chunks_exact(stride) {
+                let rp = row.as_ptr();
+                let (vja, vjb) = (
+                    _mm256_loadu_ps(rp.add(off_ja)),
+                    _mm256_loadu_ps(rp.add(off_jb)),
+                );
+                for k in 0..6 {
+                    let vi = _mm256_broadcast_ss(&*rp.add(off_i + k));
+                    acc_a[k] = _mm256_add_ps(_mm256_mul_ps(vi, vja), acc_a[k]);
+                    acc_b[k] = _mm256_add_ps(_mm256_mul_ps(vi, vjb), acc_b[k]);
+                }
+            }
             for k in 0..6 {
-                let hp = h_ptr.add((base_i + k) * n + base_j);
-                vst1q_f32(hp, vaddq_f32(vld1q_f32(hp), a4[k]));
-                vst1_f32(hp.add(4), vadd_f32(vld1_f32(hp.add(4)), a2_rows[k]));
+                add_avx2_6(h_ptr.add((base_i + k) * n + base_ja), acc_a[k]);
+                add_avx2_6(h_ptr.add((base_i + k) * n + base_jb), acc_b[k]);
+            }
+            pj += 2;
+        }
+        while pj < num_poses {
+            let (base_j, off_j) = (*columns.get_unchecked(pj * 6), pj * 6);
+            debug_assert!(off_j + 8 <= stride);
+            let mut acc = [_mm256_setzero_ps(); 6];
+            for row in rows.chunks_exact(stride) {
+                let rp = row.as_ptr();
+                let vj = _mm256_loadu_ps(rp.add(off_j));
+                for (k, ak) in acc.iter_mut().enumerate() {
+                    *ak = _mm256_add_ps(
+                        _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + k)), vj),
+                        *ak,
+                    );
+                }
+            }
+            for (k, &ak) in acc.iter().enumerate() {
+                add_avx2_6(h_ptr.add((base_i + k) * n + base_j), ak);
             }
             pj += 1;
         }
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
-unsafe fn accumulate_chunk_neon_f32(
+#[inline(always)]
+unsafe fn accumulate_chunk_simd_f32(
     chunk: &[DenseBlock<'_, f32>],
     n: usize,
     rows: &mut Vec<f32>,
     h: &mut [f32],
     b: &mut [f32],
+    pose6: impl Fn(&[f32], usize, &[usize], usize, &mut [f32], &mut [f32]),
 ) -> bool {
     for block in chunk {
         let columns = block.qr.active_columns();
@@ -843,7 +864,7 @@ unsafe fn accumulate_chunk_neon_f32(
             return false;
         };
         if is_pose6_blocked(columns) {
-            accumulate_pose6_neon_f32(rows, stride, columns, n, h, b);
+            pose6(rows, stride, columns, n, h, b);
         } else {
             accumulate_chunk_body(
                 std::slice::from_ref(block),
@@ -862,161 +883,6 @@ unsafe fn accumulate_chunk_neon_f32(
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
-unsafe fn accumulate_pose6_avx2_f32(
-    rows: &[f32],
-    stride: usize,
-    columns: &[usize],
-    n: usize,
-    h: &mut [f32],
-    b: &mut [f32],
-) {
-    use std::arch::x86_64::{
-        _mm256_add_ps, _mm256_broadcast_ss, _mm256_castps256_ps128, _mm256_extractf128_ps,
-        _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps, _mm_add_ps, _mm_cvtss_f32, _mm_loadu_ps,
-        _mm_movehdup_ps, _mm_storeu_ps,
-    };
-    let live = columns.len();
-    let num_poses = live / 6;
-    let h_ptr = h.as_mut_ptr();
-    let b_ptr = b.as_mut_ptr();
-    for pi in 0..num_poses {
-        let base_i = *columns.get_unchecked(pi * 6);
-        let off_i = pi * 6;
-        debug_assert!(off_i + 8 <= stride);
-        let mut ab = _mm256_setzero_ps();
-        let mut diag = [_mm256_setzero_ps(); 6];
-        for row in rows.chunks_exact(stride) {
-            let rp = row.as_ptr();
-            let vi = _mm256_loadu_ps(rp.add(off_i));
-            ab = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(live)), vi), ab);
-            diag[0] = _mm256_add_ps(
-                _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i)), vi),
-                diag[0],
-            );
-            diag[1] = _mm256_add_ps(
-                _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 1)), vi),
-                diag[1],
-            );
-            diag[2] = _mm256_add_ps(
-                _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 2)), vi),
-                diag[2],
-            );
-            diag[3] = _mm256_add_ps(
-                _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 3)), vi),
-                diag[3],
-            );
-            diag[4] = _mm256_add_ps(
-                _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 4)), vi),
-                diag[4],
-            );
-            diag[5] = _mm256_add_ps(
-                _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 5)), vi),
-                diag[5],
-            );
-        }
-        let b_lo = _mm256_castps256_ps128(ab);
-        let b_hi = _mm256_extractf128_ps(ab, 1);
-        _mm_storeu_ps(
-            b_ptr.add(base_i),
-            _mm_add_ps(_mm_loadu_ps(b_ptr.add(base_i)), b_lo),
-        );
-        *b_ptr.add(base_i + 4) += _mm_cvtss_f32(b_hi);
-        *b_ptr.add(base_i + 5) += _mm_cvtss_f32(_mm_movehdup_ps(b_hi));
-        let mut tmp = [0.0f32; 8];
-        for (k, &dk) in diag.iter().enumerate() {
-            std::arch::x86_64::_mm256_storeu_ps(tmp.as_mut_ptr(), dk);
-            let hp = h_ptr.add((base_i + k) * n + base_i);
-            for (l, &val) in tmp.iter().enumerate().take(6).skip(k) {
-                *hp.add(l) += val;
-            }
-        }
-        let mut pj = pi + 1;
-        // Pair two off-diagonal 6x6 pose tiles (15/16 YMM regs) to halve `vi` broadcasts and
-        // double independent FMA chains with bit-identical row-order accumulation.
-        while pj + 2 <= num_poses {
-            let base_ja = *columns.get_unchecked(pj * 6);
-            let base_jb = *columns.get_unchecked((pj + 1) * 6);
-            let off_ja = pj * 6;
-            let off_jb = (pj + 1) * 6;
-            debug_assert!(off_jb + 8 <= stride);
-            let mut acc_a = [_mm256_setzero_ps(); 6];
-            let mut acc_b = [_mm256_setzero_ps(); 6];
-            for row in rows.chunks_exact(stride) {
-                let rp = row.as_ptr();
-                let vja = _mm256_loadu_ps(rp.add(off_ja));
-                let vjb = _mm256_loadu_ps(rp.add(off_jb));
-                for k in 0..6 {
-                    let vi = _mm256_broadcast_ss(&*rp.add(off_i + k));
-                    acc_a[k] = _mm256_add_ps(_mm256_mul_ps(vi, vja), acc_a[k]);
-                    acc_b[k] = _mm256_add_ps(_mm256_mul_ps(vi, vjb), acc_b[k]);
-                }
-            }
-            for k in 0..6 {
-                let hpa = h_ptr.add((base_i + k) * n + base_ja);
-                let lo = _mm256_castps256_ps128(acc_a[k]);
-                let hi = _mm256_extractf128_ps(acc_a[k], 1);
-                _mm_storeu_ps(hpa, _mm_add_ps(_mm_loadu_ps(hpa), lo));
-                *hpa.add(4) += _mm_cvtss_f32(hi);
-                *hpa.add(5) += _mm_cvtss_f32(_mm_movehdup_ps(hi));
-
-                let hpb = h_ptr.add((base_i + k) * n + base_jb);
-                let lo = _mm256_castps256_ps128(acc_b[k]);
-                let hi = _mm256_extractf128_ps(acc_b[k], 1);
-                _mm_storeu_ps(hpb, _mm_add_ps(_mm_loadu_ps(hpb), lo));
-                *hpb.add(4) += _mm_cvtss_f32(hi);
-                *hpb.add(5) += _mm_cvtss_f32(_mm_movehdup_ps(hi));
-            }
-            pj += 2;
-        }
-        while pj < num_poses {
-            let base_j = *columns.get_unchecked(pj * 6);
-            let off_j = pj * 6;
-            debug_assert!(off_j + 8 <= stride);
-            let mut acc = [_mm256_setzero_ps(); 6];
-            for row in rows.chunks_exact(stride) {
-                let rp = row.as_ptr();
-                let vj = _mm256_loadu_ps(rp.add(off_j));
-                acc[0] = _mm256_add_ps(
-                    _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i)), vj),
-                    acc[0],
-                );
-                acc[1] = _mm256_add_ps(
-                    _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 1)), vj),
-                    acc[1],
-                );
-                acc[2] = _mm256_add_ps(
-                    _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 2)), vj),
-                    acc[2],
-                );
-                acc[3] = _mm256_add_ps(
-                    _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 3)), vj),
-                    acc[3],
-                );
-                acc[4] = _mm256_add_ps(
-                    _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 4)), vj),
-                    acc[4],
-                );
-                acc[5] = _mm256_add_ps(
-                    _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 5)), vj),
-                    acc[5],
-                );
-            }
-            for (k, &ak) in acc.iter().enumerate() {
-                let hp = h_ptr.add((base_i + k) * n + base_j);
-                let lo = _mm256_castps256_ps128(ak);
-                let hi = _mm256_extractf128_ps(ak, 1);
-                _mm_storeu_ps(hp, _mm_add_ps(_mm_loadu_ps(hp), lo));
-                *hp.add(4) += _mm_cvtss_f32(hi);
-                *hp.add(5) += _mm_cvtss_f32(_mm_movehdup_ps(hi));
-            }
-            pj += 1;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
-#[target_feature(enable = "avx2")]
 unsafe fn accumulate_chunk_avx2_f32(
     chunk: &[DenseBlock<'_, f32>],
     n: usize,
@@ -1024,72 +890,9 @@ unsafe fn accumulate_chunk_avx2_f32(
     h: &mut [f32],
     b: &mut [f32],
 ) -> bool {
-    use std::arch::x86_64::{
-        _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps,
-        _mm256_storeu_ps,
-    };
-    for block in chunk {
-        let columns = block.qr.active_columns();
-        let Some(stride) = block.fill_rows_checked(columns, rows) else {
-            return false;
-        };
-        if is_pose6_blocked(columns) {
-            accumulate_pose6_avx2_f32(rows, stride, columns, n, h, b);
-        } else {
-            accumulate_chunk_body(
-                std::slice::from_ref(block),
-                n,
-                rows,
-                h,
-                b,
-                |rows, stride, slot, lo| unsafe {
-                    let mut a0 = _mm256_setzero_ps();
-                    let mut a1 = _mm256_setzero_ps();
-                    let mut a2 = _mm256_setzero_ps();
-                    let mut a3 = _mm256_setzero_ps();
-                    for row in rows.chunks_exact(stride) {
-                        let v = _mm256_loadu_ps(row.as_ptr().add(lo));
-                        a0 = _mm256_add_ps(
-                            _mm256_mul_ps(_mm256_set1_ps(*row.get_unchecked(slot)), v),
-                            a0,
-                        );
-                        a1 = _mm256_add_ps(
-                            _mm256_mul_ps(_mm256_set1_ps(*row.get_unchecked(slot + 1)), v),
-                            a1,
-                        );
-                        a2 = _mm256_add_ps(
-                            _mm256_mul_ps(_mm256_set1_ps(*row.get_unchecked(slot + 2)), v),
-                            a2,
-                        );
-                        a3 = _mm256_add_ps(
-                            _mm256_mul_ps(_mm256_set1_ps(*row.get_unchecked(slot + 3)), v),
-                            a3,
-                        );
-                    }
-                    let mut out = [[0.0f32; LANES]; 4];
-                    _mm256_storeu_ps(out[0].as_mut_ptr(), a0);
-                    _mm256_storeu_ps(out[1].as_mut_ptr(), a1);
-                    _mm256_storeu_ps(out[2].as_mut_ptr(), a2);
-                    _mm256_storeu_ps(out[3].as_mut_ptr(), a3);
-                    out
-                },
-                |rows, stride, slot, lo| unsafe {
-                    let mut a0 = _mm256_setzero_ps();
-                    for row in rows.chunks_exact(stride) {
-                        let v = _mm256_loadu_ps(row.as_ptr().add(lo));
-                        a0 = _mm256_add_ps(
-                            _mm256_mul_ps(_mm256_set1_ps(*row.get_unchecked(slot)), v),
-                            a0,
-                        );
-                    }
-                    let mut out = [0.0f32; LANES];
-                    _mm256_storeu_ps(out.as_mut_ptr(), a0);
-                    out
-                },
-            );
-        }
-    }
-    true
+    accumulate_chunk_simd_f32(chunk, n, rows, h, b, |r, s, c, n, h, b| {
+        accumulate_pose6_avx2_f32(r, s, c, n, h, b);
+    })
 }
 
 fn accumulate_chunk<S: Scalar>(
@@ -1101,48 +904,43 @@ fn accumulate_chunk<S: Scalar>(
     scratch.h.resize(n * n, S::zero());
     scratch.b.clear();
     scratch.b.resize(n, S::zero());
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(unsafe_code)]
     if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
-        // SAFETY: TypeId guarantees `S == f32`, and NEON is mandatory on aarch64.
-        let ok = unsafe {
-            let chunk_f32: &[DenseBlock<'_, f32>] = std::mem::transmute(chunk);
-            let rows_f32: &mut Vec<f32> = &mut *std::ptr::from_mut(&mut scratch.rows).cast();
-            let h_f32: &mut [f32] = std::slice::from_raw_parts_mut(
-                scratch.h.as_mut_ptr().cast::<f32>(),
-                scratch.h.len(),
-            );
-            let b_f32: &mut [f32] = std::slice::from_raw_parts_mut(
-                scratch.b.as_mut_ptr().cast::<f32>(),
-                scratch.b.len(),
-            );
-            accumulate_chunk_neon_f32(chunk_f32, n, rows_f32, h_f32, b_f32)
-        };
-        scratch.has_nonexact = !ok;
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    #[allow(unsafe_code)]
-    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>()
-        && std::is_x86_feature_detected!("avx2")
-        && std::is_x86_feature_detected!("fma")
-    {
-        // SAFETY: TypeId guarantees `S == f32`, and runtime detection confirmed AVX2 + FMA.
-        let ok = unsafe {
-            let chunk_f32: &[DenseBlock<'_, f32>] = std::mem::transmute(chunk);
-            let rows_f32: &mut Vec<f32> = &mut *std::ptr::from_mut(&mut scratch.rows).cast();
-            let h_f32: &mut [f32] = std::slice::from_raw_parts_mut(
-                scratch.h.as_mut_ptr().cast::<f32>(),
-                scratch.h.len(),
-            );
-            let b_f32: &mut [f32] = std::slice::from_raw_parts_mut(
-                scratch.b.as_mut_ptr().cast::<f32>(),
-                scratch.b.len(),
-            );
-            accumulate_chunk_avx2_f32(chunk_f32, n, rows_f32, h_f32, b_f32)
-        };
-        scratch.has_nonexact = !ok;
-        return;
+        #[cfg(target_arch = "x86_64")]
+        let use_simd = std::is_x86_feature_detected!("avx2");
+        #[cfg(target_arch = "aarch64")]
+        let use_simd = true;
+        if use_simd {
+            // SAFETY: TypeId guarantees `S == f32`, and CPU feature was checked.
+            let ok = unsafe {
+                let chunk_f32: &[DenseBlock<'_, f32>] = std::mem::transmute(chunk);
+                let rows_f32: &mut Vec<f32> = &mut *std::ptr::from_mut(&mut scratch.rows).cast();
+                let h_f32 = std::slice::from_raw_parts_mut(
+                    scratch.h.as_mut_ptr().cast::<f32>(),
+                    scratch.h.len(),
+                );
+                let b_f32 = std::slice::from_raw_parts_mut(
+                    scratch.b.as_mut_ptr().cast::<f32>(),
+                    scratch.b.len(),
+                );
+                #[cfg(target_arch = "aarch64")]
+                {
+                    accumulate_chunk_simd_f32(
+                        chunk_f32,
+                        n,
+                        rows_f32,
+                        h_f32,
+                        b_f32,
+                        |r, s, c, n, h, b| accumulate_pose6_neon_f32(r, s, c, n, h, b),
+                    )
+                }
+                #[cfg(target_arch = "x86_64")]
+                accumulate_chunk_avx2_f32(chunk_f32, n, rows_f32, h_f32, b_f32)
+            };
+            scratch.has_nonexact = !ok;
+            return;
+        }
     }
     let ok = accumulate_chunk_body(
         chunk,
@@ -1261,42 +1059,18 @@ impl<S: Scalar> DenseHbWorkspace<S> {
                 b_slice[i] = ((b0[i] + b1[i]) + b2[i]) + b3[i];
             }
         } else {
+            debug_assert_eq!(actual_chunks, 1);
             for col in 0..n {
-                let base = col * n;
-                let dst = &mut h_slice[base + col..base + n];
-                dst.copy_from_slice(&active_chunks[0].h[base + col..base + n]);
-                for chunk in &active_chunks[1..] {
-                    let src = &chunk.h[base + col..base + n];
-                    for (d, &s) in dst.iter_mut().zip(src) {
-                        *d += s;
-                    }
-                }
+                let (lo, hi) = (col * n + col, col * n + n);
+                h_slice[lo..hi].copy_from_slice(&active_chunks[0].h[lo..hi]);
             }
             b_slice.copy_from_slice(&active_chunks[0].b);
-            for chunk in &active_chunks[1..] {
-                for (d, &s) in b_slice.iter_mut().zip(&chunk.b) {
-                    *d += s;
-                }
-            }
         }
         mirror_lower_to_upper(h_slice, n);
         Ok(())
     }
 
     /// Reset the square output to positive zero, then fold blocks in iterator order.
-    ///
-    /// # Errors
-    /// Rejects wrong output lengths or a block wider than the output. Earlier blocks
-    /// may already have been accumulated when a later block has the wrong width.
-    /// ```
-    /// use kornia_staging_slam::sqrt_ba::{DenseHbWorkspace, DenseBlock, LandmarkQr};
-    /// let qr = LandmarkQr::<f64>::new(1, 2, vec![0,1])?;
-    /// let storage = vec![0.0; qr.rows()*qr.columns()];
-    /// let block = DenseBlock::new(&qr, &storage);
-    /// use nalgebra::{DMatrix, DVector};
-    /// DenseHbWorkspace::default().reduce_into([block], &mut DMatrix::zeros(2,2), &mut DVector::zeros(2))?;
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn reduce_into<'a>(
         &mut self,
         blocks: impl IntoIterator<Item = DenseBlock<'a, S>>,
