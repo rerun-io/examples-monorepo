@@ -112,6 +112,15 @@ impl Default for DivergenceLimits {
     }
 }
 
+impl DivergenceLimits {
+    pub(super) const HANDHELD: Self = Self {
+        max_speed_mps: 2.5,
+        max_accel_bias: 0.3,
+        max_gyro_bias: 0.05,
+        max_jump_m: 0.5,
+    };
+}
+
 /// Why [`VioPose::divergence`] rejected a pose; each value is the measured one.
 #[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
 pub enum Divergence {
@@ -370,6 +379,52 @@ mod tests {
 mod recovery_tests {
     use super::*;
     #[test]
+    fn a_handheld_restart_uses_the_last_physical_pose() {
+        let mut guard = MonoRecovery::for_config(&crate::config::VioConfig {
+            vio_handheld: true,
+            ..Default::default()
+        });
+        let mut pose = VioResult {
+            t_ns: 0,
+            status: VioStatus::Tracking,
+            pose: Some(VioPose {
+                world_from_rig: [1., 0., 0., 0., 0., 0., 1.],
+                velocity: [0.; 3],
+                accel_bias: [0.; 3],
+                gyro_bias: [0.; 3],
+            }),
+        };
+        assert_eq!(guard.inspect(&mut pose), None);
+        for i in 1..=10 {
+            guard.push_imu(i * 10_000_000, [0.; 3], [0., 0., 20. * (i % 2) as f64]);
+        }
+        let mut withheld = pose;
+        withheld.t_ns = 100_000_000;
+        if let Some(p) = &mut withheld.pose {
+            p.world_from_rig[0] = 1.02;
+        }
+        assert_eq!(guard.inspect(&mut withheld), None);
+        assert!(withheld.pose.is_none());
+        for (t_ns, speed, bias) in [(110_000_000, 0.1, 0.5), (120_000_000, 3., 0.)] {
+            let mut bad = pose;
+            bad.t_ns = t_ns;
+            if let Some(p) = &mut bad.pose {
+                p.world_from_rig[0] = 1.1;
+                p.accel_bias[0] = bias;
+                p.velocity[0] = speed;
+            }
+            assert!(guard.inspect(&mut bad).is_some());
+            assert!(bad.pose.is_none());
+        }
+        pose.t_ns = 2_000_000_000;
+        if let Some(p) = &mut pose.pose {
+            p.world_from_rig[0] = 0.;
+        }
+        assert_eq!(guard.inspect(&mut pose), None);
+        assert_eq!(pose.pose.map(|p| p.world_from_rig[0]), Some(1.));
+    }
+
+    #[test]
     fn quiet_imu_does_not_hide_steady_translation() {
         let mut guard = MonoRecovery::default();
         let mut report = |t_ns, x, speed| {
@@ -402,27 +457,33 @@ mod recovery_tests {
     #[test]
     fn recovery_anchors_a_new_world_at_the_last_good_pose() {
         let mut guard = MonoRecovery::default();
-        let mut p = VioPose {
-            world_from_rig: [1., 0., 0., 0., 0., 0., 1.],
-            velocity: [0.; 3],
-            accel_bias: [0.; 3],
-            gyro_bias: [0.; 3],
+        let mut report = |x| {
+            let mut result = VioResult {
+                t_ns: 0,
+                status: VioStatus::Tracking,
+                pose: Some(VioPose {
+                    world_from_rig: [x, 0., 0., 0., 0., 0., 1.],
+                    velocity: [0.; 3],
+                    accel_bias: [0.; 3],
+                    gyro_bias: [0.; 3],
+                }),
+            };
+            (
+                guard.inspect(&mut result),
+                result.pose.map(|p| p.world_from_rig[0]),
+            )
         };
-        assert!(guard.check(&mut p).is_ok());
-        p.world_from_rig[0] = 2.;
-        assert!(matches!(guard.check(&mut p), Err(Divergence::Jump(_))));
-        p.world_from_rig[0] = 0.2;
-        assert!(guard.check(&mut p).is_ok());
-        assert_eq!(p.world_from_rig[0], 1.);
-        p.world_from_rig[0] = 0.3;
-        assert!(guard.check(&mut p).is_ok());
-        assert!((p.world_from_rig[0] - 1.1).abs() < 1e-10);
+        assert_eq!(report(1.), (None, Some(1.)));
+        assert!(matches!(report(2.), (Some(Divergence::Jump(_)), None)));
+        assert_eq!(report(0.2), (None, Some(1.)));
+        assert!(report(0.3).1.is_some_and(|x| (x - 1.1).abs() < 1e-10));
     }
 }
 
 /// A reset discards the local estimator, but the replay keeps one world frame.
 #[derive(Debug, Default)]
 pub struct MonoRecovery {
+    limits: DivergenceLimits,
     last: Option<VioPose>,
     last_world: Option<crate::lie::Se3<f64>>,
     align: Option<crate::lie::Se3<f64>>,
@@ -434,6 +495,19 @@ pub struct MonoRecovery {
 }
 
 impl MonoRecovery {
+    pub fn for_config(config: &crate::config::VioConfig) -> Self {
+        Self {
+            // Walking with a phone allows much less speed and residual sensor
+            // bias than the general rig limits, even before a jump is visible.
+            limits: if config.vio_handheld {
+                DivergenceLimits::HANDHELD
+            } else {
+                DivergenceLimits::default()
+            },
+            ..Default::default()
+        }
+    }
+
     pub fn push_imu(&mut self, t: i64, g: [f64; 3], a: [f64; 3]) {
         self.imu.push_back((
             t,
@@ -452,7 +526,7 @@ impl MonoRecovery {
             } else {
                 self.last.as_ref()
             },
-            &DivergenceLimits::default(),
+            &self.limits,
         ) {
             self.restart = true;
             self.hold = None;
@@ -468,7 +542,6 @@ impl MonoRecovery {
             p.world_from_rig = pose_to_xyzw(&(transform * pose));
             p.velocity = (transform.rotation * nalgebra::Vector3::from(p.velocity)).into();
         }
-        self.last_world = pose_from_xyzw(&p.world_from_rig);
         Ok(())
     }
 
@@ -526,9 +599,9 @@ impl MonoRecovery {
             if let Some(position) = self.hold {
                 pose.world_from_rig[..3].copy_from_slice(&position);
                 pose.velocity = [0.; 3];
-                self.last_world = pose_from_xyzw(&pose.world_from_rig);
             }
         }
+        self.last_world = pose_from_xyzw(&pose.world_from_rig);
         None
     }
 }

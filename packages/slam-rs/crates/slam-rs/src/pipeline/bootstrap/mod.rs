@@ -102,6 +102,7 @@ pub fn verdict_name(verdict: &InitVerdict) -> &'static str {
             RejectReason::ResidualTooHigh { .. } => "ResidualTooHigh",
             RejectReason::GravityNormInconsistent { .. } => "GravityNormInconsistent",
             RejectReason::AtRest => "AtRest",
+            RejectReason::BiasInconsistent => "BiasInconsistent",
             RejectReason::NotConverged => "NotConverged",
         },
     }
@@ -271,6 +272,7 @@ pub struct InertialBootstrap {
     report: BootstrapReport,
     gyro_bias_prior: Option<Vector3<f64>>,
     velocity_sigma_factor: f64,
+    handheld: bool,
 }
 
 fn seconds_to_ns(s: f64) -> i64 {
@@ -309,6 +311,7 @@ impl InertialBootstrap {
             report: BootstrapReport::default(),
             gyro_bias_prior: None,
             velocity_sigma_factor: 1.,
+            handheld: false,
         })
     }
 
@@ -410,7 +413,23 @@ impl InertialBootstrap {
             gravity_magnitude: self.gravity_magnitude,
             gyro_bias_prior: self.gyro_bias_prior,
         };
-        let mut outcome = solve_inertial_init(&problem, &self.options.solver)?;
+        let mut solver = self.options.solver;
+        if self.handheld {
+            // KLT observations share a template. Counting each frame as an
+            // independent bearing lets one long track overpower the bias priors.
+            solver.bearing_sigma_rad *= (window.len() as f64).sqrt();
+        }
+        let mut outcome = solve_inertial_init(&problem, &solver)?;
+        if self.handheld
+            && let Some(s) = outcome.accepted()
+        {
+            let limits = super::DivergenceLimits::HANDHELD;
+            if s.bias_accel.norm() > limits.max_accel_bias
+                || s.bias_gyro.norm() > limits.max_gyro_bias
+            {
+                outcome.verdict = InitVerdict::Rejected(RejectReason::BiasInconsistent);
+            }
+        }
         // Rotor vibration can pass both inertial tests without enough translation to triangulate.
         if self.calibration.t_i_c.len() == 1
             && self.window_ns < 1_000_000_000
@@ -630,6 +649,7 @@ impl BootstrapPhase {
         )?;
         if calibration.t_i_c.len() == 1 {
             driver.velocity_sigma_factor = config.vio_velocity_sigma_factor;
+            driver.handheld = config.vio_handheld;
         }
         Ok(Self::Running(Box::new(driver)))
     }

@@ -319,6 +319,8 @@ pub enum InertialInitError {
 /// Why a window was rejected.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RejectReason {
+    /// A short window can trade a gravity error for an implausible sensor bias.
+    BiasInconsistent,
     /// A stationary window gives no metric baseline.
     AtRest,
     /// Too little acceleration beyond gravity: scale is not observable.

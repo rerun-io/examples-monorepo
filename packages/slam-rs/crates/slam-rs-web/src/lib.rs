@@ -163,6 +163,8 @@ impl Session {
         };
         let offset_ns: i64 = calibration.cam_time_offset_ns;
         let inertial = config.vio_bootstrap == slam_rs::config::VioBootstrap::Inertial;
+        let recovery =
+            (cameras == 1 && inertial).then(|| slam_rs::MonoRecovery::for_config(&config));
         let sync_enabled: bool = config.port_online_time_sync;
         let sync = if sync_enabled {
             let camera = SlamCamera::from_model(&calibration.intrinsics[0])
@@ -191,7 +193,7 @@ impl Session {
             replay_pending: false,
             replaying: false,
             sync_steps: 0,
-            recovery: (cameras == 1 && inertial).then(slam_rs::MonoRecovery::default),
+            recovery,
             guard: (cameras == 1 && !inertial).then(Guard::default),
         })
     }

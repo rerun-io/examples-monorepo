@@ -372,10 +372,17 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         let pose_weight_sqrt: S = S::from_literal(config.vio_init_pose_weight).sqrt();
         let ba_weight_sqrt: S = S::from_literal(config.vio_init_ba_weight).sqrt();
         let bg_weight_sqrt: S = S::from_literal(config.vio_init_bg_weight).sqrt();
+        // The state stores gyro first. Preserve the historical reverse
+        // weighting outside the handheld profile for stereo replay parity.
+        let (gyro, accel) = if config.vio_handheld && ba.calib.t_i_c.len() == 1 {
+            (bg_weight_sqrt, ba_weight_sqrt)
+        } else {
+            (ba_weight_sqrt, bg_weight_sqrt)
+        };
         for i in 0..3 {
             marg_data.h[(i, i)] = pose_weight_sqrt;
-            marg_data.h[(9 + i, 9 + i)] = ba_weight_sqrt;
-            marg_data.h[(12 + i, 12 + i)] = bg_weight_sqrt;
+            marg_data.h[(9 + i, 9 + i)] = gyro;
+            marg_data.h[(12 + i, 12 + i)] = accel;
         }
         marg_data.h[(5, 5)] = pose_weight_sqrt;
 

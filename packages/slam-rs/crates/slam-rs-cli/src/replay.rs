@@ -113,7 +113,7 @@ pub(super) fn replay(
         .map_err(|error| format!("{}: {error:?}", config_path.display()))?;
     let mut recovery = (clip.num_cameras == 1
         && config.vio_bootstrap == slam_rs::config::VioBootstrap::Inertial)
-        .then(slam_rs::MonoRecovery::default);
+        .then(|| slam_rs::MonoRecovery::for_config(&config));
     let mut previous_reports = Vec::new();
     let mut corrections = Vec::new();
     let framesets = clip.framesets;
