@@ -88,6 +88,17 @@ fn solve(
     for (i, pose) in poses.iter().enumerate() {
         x.rows_mut(9 + 3 * i, 3).copy_from(&pose.vel_w_i);
     }
+    // Fixed visual poses still carry uncertainty. With IMU covariance alone,
+    // a few millimetres of jitter dominate the short-baseline position residual.
+    let mut weights = Vec::with_capacity(edges.len());
+    for edge in edges {
+        let mut covariance = *edge.cov();
+        for k in 0..3 {
+            covariance[(k, k)] += 2. * 0.003_f64.powi(2);
+            covariance[(3 + k, 3 + k)] += 2. * 0.002_f64.powi(2);
+        }
+        weights.push(covariance.cholesky()?.l().try_inverse()?);
+    }
     let mut sigma = 0.;
     for _ in 0..6 {
         let mut h = DMatrix::<f64>::zeros(x.len(), x.len());
@@ -98,7 +109,7 @@ fn solve(
             b[i] = x[i] * h[(i, i)];
         }
         for (i, edge) in edges.iter().enumerate() {
-            let weight = edge.cov_inv_sqrt();
+            let weight = &weights[i];
             let residual = |x: &DVector<f64>| {
                 let state = |k: usize| {
                     let mut p = poses[k];
@@ -107,14 +118,18 @@ fn solve(
                     p
                 };
                 let g = Vector3::new(x[1], x[2], -1.).normalize() * gravity;
-                weight
+                let mut whitened = weight
                     * edge.residual(
                         &state(i),
                         &g,
                         &state(i + 1),
                         &x.fixed_rows::<3>(3).into_owned(),
                         &x.fixed_rows::<3>(6).into_owned(),
-                    )
+                    );
+                // Position noise is measured in the visual frame. Its metric
+                // standard deviation grows with scale, or jitter favours collapse.
+                whitened.fixed_rows_mut::<3>(0).scale_mut((-x[0]).exp());
+                whitened
             };
             let r = residual(&x);
             // Each edge touches only two velocity blocks.
@@ -189,6 +204,14 @@ mod tests {
             edges.push(edge);
         }
         let (scale, sigma) = solve(&states, &edges, 9.81).expect("excited motion");
-        assert!((scale - 1.15).abs() < 1e-4 && sigma < 0.05);
+        assert!(
+            (scale - 1.15).abs() < 1e-4 && sigma < 0.05,
+            "{scale} {sigma}"
+        );
+        for (i, state) in states.iter_mut().enumerate() {
+            state.t_w_i.translation.y += if i % 2 == 0 { 0.004 } else { -0.004 };
+        }
+        let (noisy, _) = solve(&states, &edges, 9.81).expect("noisy motion");
+        assert!((noisy - 1.15).abs() < 0.04, "{noisy}");
     }
 }
