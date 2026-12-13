@@ -206,7 +206,7 @@ pub fn replay<R: std::io::Read>(
         .map_err(|error| format!("calib: {error:?}"))?;
     let mut recovery = (clip.num_cameras == 1
         && config.vio_bootstrap == slam_rs::config::VioBootstrap::Inertial)
-        .then(slam_rs::MonoRecovery::default);
+        .then(|| slam_rs::MonoRecovery::for_config(&config));
     let backend_request: BackendRequest = request.backend.parse()?;
     let backend: Backend = select_backend(backend_request)
         .map_err(|error| format!("--backend {}: {error}", request.backend))?;
@@ -316,7 +316,11 @@ pub fn replay<R: std::io::Read>(
             .last_track_us
             .store((elapsed_ms * 1e3) as u64, Ordering::Relaxed);
     }
-    if let Some(result) = vio.flush().map_err(|error| format!("flush: {error}"))?
+    if let Some(mut result) = vio.flush().map_err(|error| format!("flush: {error}"))?
+        && recovery
+            .as_mut()
+            .and_then(|g| g.inspect(&mut result))
+            .is_none()
         && let Some(pose) = &result.pose
     {
         raw.push((result.t_ns, pose.world_from_rig));
