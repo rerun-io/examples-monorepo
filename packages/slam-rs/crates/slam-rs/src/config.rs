@@ -201,11 +201,13 @@ pub struct VioConfig {
     /// Non-finite or non-positive values use zero.
     #[serde(rename = "port.redetect_survivor_ratio")]
     pub port_redetect_survivor_ratio: f32,
-    /// LM steps for a non-keyframe update; zero solves the whole window each frameset (D76).
-    /// Above zero, non-keyframes solve only the newest state's 15 unknowns against
-    /// fixed landmarks and its IMU factor. Keyframes still run the joint solve.
-    /// The iteration cap is inclusive and shared with backtracking: five permits six
-    /// trials. `configs/profiles/fast.json` selects this schedule through the `port.` key.
+    /// LM steps for a non-keyframe update (D76).
+    /// Above zero, every non-keyframe solves only the newest state's 15 unknowns against
+    /// fixed landmarks and its IMU factor; keyframes still run the joint solve.
+    /// At zero (default), odd non-keyframes (`frames_after_kf % 2 == 1`) use the 15-DOF
+    /// newest-state update (up to 5 steps) while keyframes and even non-keyframes run the
+    /// full joint solve, ensuring every state in the window is jointly optimized before
+    /// marginalization. `configs/profiles/fast.json` sets this to 5 for every non-keyframe.
     #[serde(rename = "port.frame_update_max_iterations")]
     pub port_frame_update_max_iterations: i32,
     /// Defer a keyframe's joint solve beside the next frameset's frontend (D84).

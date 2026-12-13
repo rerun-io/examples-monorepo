@@ -866,16 +866,27 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             None => {
                 // plus D76's gate: above zero, `port.frame_update_max_iterations`
                 // moves the joint solve to the framesets that took a keyframe and gives
-                // the others the newest state alone. The frame update declines a
-                // frameset it cannot serve, and the joint solve owns the warmup.
+                // all non-keyframes the newest-state update. At zero (default), alternate
+                // the newest-state update on odd non-keyframes (`frames_after_kf % 2 == 1`)
+                // with full joint BA on keyframes and even non-keyframes, so every state in
+                // the 3-state window receives a converged joint BA before marginalization.
                 let optimize_started: std::time::Instant = std::time::Instant::now();
-                let attempt_frame_update: bool = self.config.port_frame_update_max_iterations > 0
-                    && !took_keyframe
-                    && self.opt_started;
-                let updated: Option<FrameUpdateResult<S>> = if attempt_frame_update {
-                    Some(self.frame_update(frame.t_ns)?)
+                let frame_update_iters: Option<i32> = if !took_keyframe && self.opt_started {
+                    if self.config.port_frame_update_max_iterations > 0 {
+                        Some(self.config.port_frame_update_max_iterations)
+                    } else if self.frames_after_kf % 2 == 1 {
+                        Some(5)
+                    } else {
+                        None
+                    }
                 } else {
                     None
+                };
+                let updated: Option<FrameUpdateResult<S>> = match frame_update_iters {
+                    Some(max_iters) => {
+                        Some(self.frame_update_with_max_iterations(frame.t_ns, max_iters)?)
+                    }
+                    None => None,
                 };
                 let frame_update: FrameUpdateOutcome = match &updated {
                     None => FrameUpdateOutcome::NotAttempted,

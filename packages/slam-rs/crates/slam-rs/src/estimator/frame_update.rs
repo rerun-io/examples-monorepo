@@ -179,6 +179,14 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         &mut self,
         t_ns: i64,
     ) -> Result<FrameUpdateResult<S>, EstimatorError> {
+        self.frame_update_with_max_iterations(t_ns, self.config.port_frame_update_max_iterations)
+    }
+
+    pub(super) fn frame_update_with_max_iterations(
+        &mut self,
+        t_ns: i64,
+        max_iterations: i32,
+    ) -> Result<FrameUpdateResult<S>, EstimatorError> {
         // The newest state has to be this frameset's, and it has to have a
         // predecessor and the preintegration that joins them.
         if self.ba.frame_states.keys().next_back() != Some(&t_ns) {
@@ -255,7 +263,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         let mut it: i32 = 0;
         let mut termination: Option<LmTermination> = None;
         let mut backtrack: i32 = 0;
-        while it <= config.port_frame_update_max_iterations && termination.is_none() {
+        while it <= max_iterations && termination.is_none() {
             let mark: std::time::Instant = std::time::Instant::now();
             let (inc_valid, solve_attempts): (bool, u32) = damped_solve(h, b, damping, increment);
             if !inc_valid {
@@ -297,7 +305,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             // When this is the final allowed iteration or `step_norminf` already guarantees
             // convergence on acceptance, neither an accepted nor a rejected trial will ever
             // solve with `(h_trial, b_trial)` again — evaluate only the scalar objective.
-            let skip_hessian: bool = it == config.port_frame_update_max_iterations
+            let skip_hessian: bool = it == max_iterations
                 || step_norminf < S::from_literal(STEP_TOLERANCE);
             let (error_after, imu_after): (S, S) = linearize_state(
                 ba,
