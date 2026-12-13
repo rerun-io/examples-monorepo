@@ -74,12 +74,6 @@ source:
   - path: ../../packages/depth-video-viewer/src/hevc.rs
     target_directory: depth-video-viewer/src
     use_gitignore: false
-  - path: ../../packages/depth-video-viewer/src/segmentation_archetype.rs
-    target_directory: depth-video-viewer/src
-    use_gitignore: false
-  - path: ../../packages/depth-video-viewer/src/segmentation_visualizer.rs
-    target_directory: depth-video-viewer/src
-    use_gitignore: false
   - path: ../../packages/depth-video-viewer/src/stream_cache.rs
     target_directory: depth-video-viewer/src
     use_gitignore: false
