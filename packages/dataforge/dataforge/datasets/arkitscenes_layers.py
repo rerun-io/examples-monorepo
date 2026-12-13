@@ -20,7 +20,6 @@ from PIL import Image
 from simplecv.depth_video import encode_depth_av1, log_depth_video
 from simplecv.rerun_custom_types import CameraDistortion as RerunCameraDistortion
 from simplecv.rig import CameraKind
-from simplecv.segmentation_media import encode_segmentation_png, log_encoded_segmentation_images
 
 from dataforge import paths, schema, writing
 from dataforge.clocks import nearest_framesets
@@ -51,7 +50,6 @@ from dataforge.logging_toolkit import (
     IDENTITY_TRANSFORM,
     ImuChannel,
     annotation_context,
-    frame_index_column,
     log_camera_source,
     log_imu,
     log_pose_track,
@@ -59,6 +57,7 @@ from dataforge.logging_toolkit import (
     log_video_stream,
     time_column,
 )
+from dataforge.masks import write_class_id_masks
 from dataforge.timing import SequenceTimer
 from dataforge.video_encoding import AV1_GOP, encode_concurrently
 
@@ -83,8 +82,6 @@ CONFIDENCE: str = f"/{contract.CONFIDENCE}"
 """The ARKit confidence maps (an EncodedSegmentationImage; the layouts drop its plane from the 3D views)."""
 DECODE_THREADS: int = 8
 """PNG-decoding threads for depth and confidence."""
-CONFIDENCE_CHUNK_FRAMES: int = 1000
-"""Confidence images per ``send_columns`` call (49 KB each before encoding)."""
 CLOCK_SOURCE: str = "ARKit uptime: MOV PTS + per-camera offset recovered from mebx timestamps; video_time 0 = first instant both cameras have a frame"
 """``property:capture:clock_source``."""
 SOURCE_REVISION: str = "ARKitScenes v1 raw (docs-assets.developer.apple.com/ml-research/datasets/arkitscenes/v1)"
@@ -430,29 +427,11 @@ def write_depth(recording: rr.RecordingStream, capture: Capture) -> None:
         color_reference=schema.video_path(RIG, WIDE),
         depth_range=DEPTH_RANGE_CODES,
     )
-    recording.log(
-        CONFIDENCE,
-        rr.AnnotationContext(
-            [
-                rr.AnnotationInfo(id=ArkitDepthConfidence.LOW, label="low", color=(255, 0, 0)),
-                rr.AnnotationInfo(id=ArkitDepthConfidence.MEDIUM, label="medium", color=(255, 255, 0)),
-                rr.AnnotationInfo(id=ArkitDepthConfidence.HIGH, label="high", color=(0, 255, 0)),
-            ]
-        ),
-        static=True,
-    )
-    confidence_paths, confidence_times_s = kept_after_epoch(capture.confidence_paths, epoch)
-    confidence_ns: Int64[ndarray, "c"] = times_ns(confidence_times_s, epoch)
-    with ThreadPoolExecutor(max_workers=DECODE_THREADS) as pool:
-        for start in range(0, len(confidence_paths), CONFIDENCE_CHUNK_FRAMES):
-            rows: slice = slice(start, start + CONFIDENCE_CHUNK_FRAMES)
-            labels: list[UInt8[ndarray, "h w"]] = list(pool.map(read_confidence, [(path, capture.quarter_turns) for path in confidence_paths[rows]]))
-            log_encoded_segmentation_images(
-                recording,
-                CONFIDENCE,
-                [encode_segmentation_png(label) for label in labels],
-                indexes=[time_column(confidence_ns[rows]), frame_index_column(nearest_framesets(wide_ns, confidence_ns[rows]))],
-            )
+    conf_paths, conf_times_s = kept_after_epoch(capture.confidence_paths, epoch)
+    conf_ns: Int64[ndarray, "c"] = times_ns(conf_times_s, epoch)
+    ctx = rr.AnnotationContext([rr.AnnotationInfo(id=ArkitDepthConfidence.LOW, label="low", color=(255, 0, 0)), rr.AnnotationInfo(id=ArkitDepthConfidence.MEDIUM, label="medium", color=(255, 255, 0)), rr.AnnotationInfo(id=ArkitDepthConfidence.HIGH, label="high", color=(0, 255, 0))])
+    with ThreadPoolExecutor(max_workers=DECODE_THREADS) as pool, ThreadPoolExecutor(max_workers=DECODE_THREADS) as enc:
+        write_class_id_masks(recording, CONFIDENCE, ctx, enumerate(pool.map(read_confidence, [(p, capture.quarter_turns) for p in conf_paths])), times_ns=conf_ns, frame_indices=nearest_framesets(wide_ns, conf_ns), pool=enc)
 
 
 def write_gt(recording: rr.RecordingStream, capture: Capture) -> None:

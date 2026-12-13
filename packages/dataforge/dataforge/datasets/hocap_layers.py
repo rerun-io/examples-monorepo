@@ -188,34 +188,12 @@ def write_depth(recording: rr.RecordingStream, scene: SequenceData, subject: Mem
             )
 
 
-def write_masks(
-    recording: rr.RecordingStream, scene: SequenceData, labels: MemberReader, key: str, *, members: frozenset[str], classes: Sequence[str]
-) -> None:
-    """Each label file's ``seg_mask`` as an ``EncodedSegmentationImage`` (lossless indexed PNG) of dataset-wide class ids at
-    its RealSense camera's segmentation entity.
-
-    Each entity carries the classes itself (a static ``AnnotationContext``), so the layer draws over any base. The masks stay
-    640x480: they are renderings of the fitted meshes, so no smaller exact version exists. A frame without a label file
-    gets a ``Clear`` (``write_class_id_masks``). One thread per camera reads its label files.
-    """
+def write_masks(recording: rr.RecordingStream, scene: SequenceData, labels: MemberReader, key: str, *, members: frozenset[str], classes: Sequence[str]) -> None:
     slots: dict[int, str] = mask_slots(scene.meta.object_ids)
     lut: UInt8[ndarray, "256"] = mask_class_lut(slots, classes)
     context: rr.AnnotationContext = rr.AnnotationContext(segmentation_class_descriptions(classes))
     with ThreadPoolExecutor(max_workers=CLASS_ID_ENCODE_THREADS) as encoders, ThreadPoolExecutor(max_workers=len(scene.exo)) as cameras:
-        list(
-            cameras.map(
-                lambda camera: write_class_id_masks(
-                    recording,
-                    schema.segmentation_path(camera.rig, 0),
-                    context,
-                    read_masks(labels, key, camera.serial, scene.count, members=members, slots=slots, lut=lut),
-                    times_ns=scene.times_ns,
-                    frame_indices=scene.frame_indices,
-                    pool=encoders,
-                ),
-                scene.exo,
-            )
-        )
+        list(cameras.map(lambda cam: write_class_id_masks(recording, schema.segmentation_path(cam.rig, 0), context, read_masks(labels, key, cam.serial, scene.count, members=members, slots=slots, lut=lut), times_ns=scene.times_ns, frame_indices=scene.frame_indices, pool=encoders), scene.exo))
 
 
 def write_hands(recording: rr.RecordingStream, scene: SequenceData, archive: ZipFile, key: str, *, members: frozenset[str]) -> None:
