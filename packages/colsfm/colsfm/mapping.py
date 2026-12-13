@@ -159,6 +159,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -574,10 +575,17 @@ def solve_bundle_adjustment(
         num_diverged=num_diverged,
         num_past_pole_before=num_past_pole_before,
         num_past_pole_after=num_past_pole_after,
+    # Ceres normalizes even constant sensor quaternions when constructing the problem.
+    fixed: list[tuple[pycolmap.Rig, pycolmap.sensor_t, pycolmap.Rigid3d]] = []
+    if ba_options.backend == BUNDLE_ADJUSTMENT_BACKEND["ceres"] and not ba_options.refine_sensor_from_rig:
+        for rig in reconstruction.rigs.values():
+            fixed.extend((rig, sensor, copy(pose)) for sensor, pose in rig.non_ref_sensors.items() if pose is not None)
     )
 
 
 def rig_camera_models(reconstruction: pycolmap.Reconstruction) -> tuple[frozenset[str], ...]:
+    for rig, sensor, pose in fixed:
+        rig.set_sensor_from_rig(sensor, pose)
     """The camera model names of each rig's cameras, one set per rig.
 
     Args:
