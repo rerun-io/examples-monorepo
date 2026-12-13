@@ -198,12 +198,12 @@ STAGE_CARDS: Final[dict[StageName, StageCard]] = {
     "matching": StageCard(
         title="4 · Matching",
         computes=(
-            "Runs the selected matcher (FlexGlue by default; LightGlue+ on `--matching-backend raco`) over every selected pair, verifies each match set with COLMAP's two-view geometry "
+            "Runs the selected matcher (hybrid by default; FlexGlue on `--matching-backend flexglue`, LightGlue+ on `--matching-backend raco`) over every selected pair, verifies each match set with COLMAP's two-view geometry "
             "estimator, subsamples the inliers over an image-space grid, and writes both into the database."
         ),
         replaces="`feature_matcher_main`",
         module="`colsfm.matching`",
-        figure="Feature Matching, second row (§3.1) — LightGlue in the paper; FlexGlue here by default.",
+        figure="Feature Matching, second row (§3.1) — LightGlue in the paper; hybrid here by default.",
     ),
     "loop_closure": StageCard(
         title="5 · Loop closure",

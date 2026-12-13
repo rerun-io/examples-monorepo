@@ -398,8 +398,11 @@ def resolve_run(options: PipelineOptions) -> ResolvedRun:
             fractional value; or when a catalog input asks for a backend that reads image files.
     """
     if options.matching_backend == "hybrid" and (options.inference_runtime != "tensorrt" or options.features_backend != "raco"):
-        raise ValueError("GPU-resident matching requires TensorRT and RaCo features")
-    check_raco_graphs(options.features_backend, "flexglue" if options.matching_backend == "hybrid" else options.matching_backend, options.inference_runtime)
+        raise ValueError(
+            "The default hybrid matcher requires --features-backend raco and --inference-runtime tensorrt; "
+            "pass --matching-backend flexglue to run on --inference-runtime onnxruntime, or switch to --inference-runtime tensorrt"
+        )
+    check_raco_graphs(options.features_backend, options.matching_backend, options.inference_runtime)
     if is_catalog_input(options.input_dir):
         # COLMAP's own extractor and its ONNX Runtime FlexGlue read image files; a catalog input has none.
         file_readers: list[str] = [
@@ -413,7 +416,7 @@ def resolve_run(options: PipelineOptions) -> ResolvedRun:
         if file_readers:
             raise ValueError(
                 f"{options.input_dir} is a catalog input (its keyframes live in the segment's video streams, not in files), and "
-                f"{' and '.join(file_readers)} read image files; use --features-backend raco and --matching-backend flexglue"
+                f"{' and '.join(file_readers)} read image files; use --features-backend raco and --matching-backend hybrid (or flexglue)"
             )
     ba_plan: BaExecutionPlan = resolve_ba_plan(
         options.ba_backend,

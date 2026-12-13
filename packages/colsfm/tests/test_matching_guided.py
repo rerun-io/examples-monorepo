@@ -40,7 +40,7 @@ def test_fisheye_near_horizon() -> None:
 def test_guided_rejects_cpu_runtime(tmp_path: Path) -> None:
     from colsfm.run_config import PipelineOptions, resolve_run
 
-    with pytest.raises(ValueError, match="TensorRT"):
+    with pytest.raises(ValueError, match=r"--matching-backend flexglue.*--inference-runtime tensorrt"):
         resolve_run(PipelineOptions(input_dir=tmp_path, output_dir=tmp_path, matching_backend="hybrid", inference_runtime="onnxruntime"))
 
 

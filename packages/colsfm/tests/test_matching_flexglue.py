@@ -40,6 +40,20 @@ def test_a_flexglue_run_requires_its_three_graphs_and_the_fp8_matcher(monkeypatc
     assert FlexGlueOptions().fp8_file() not in [path.name for path in required_raco_graphs("raco", "flexglue_ort", "tensorrt")]
 
 
+def test_a_hybrid_run_requires_flexglue_batched_lightglue_and_fp8_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default hybrid matcher registers FlexGlue and the fixed top-K batched LightGlue+ graph up front."""
+    monkeypatch.setattr(model_assets, "gpu_has_fp8", lambda: True)
+    names = [path.name for path in required_raco_graphs("raco", "hybrid", "tensorrt")]
+    assert names[1:] == [
+        *FLEXGLUE_MODEL_FILES.values(),
+        model_assets.RACO_BATCHED_LIGHTGLUE_ONNX_PATH.name,
+        FlexGlueOptions().fp8_file(),
+    ]
+    monkeypatch.setattr(model_assets, "gpu_has_fp8", lambda: False)
+    names_no_fp8 = [path.name for path in required_raco_graphs("raco", "hybrid", "tensorrt")]
+    assert names_no_fp8[1:] == [*FLEXGLUE_MODEL_FILES.values(), model_assets.RACO_BATCHED_LIGHTGLUE_ONNX_PATH.name]
+
+
 def test_a_gpu_without_fp8_needs_no_fp8_matcher(monkeypatch: pytest.MonkeyPatch) -> None:
     """Below sm_89 (an RTX 3060) TensorRT refuses FP8 Q/DQ graphs: the matcher runs its prepared graph, so the pre-flight
     asks for the three FlexGlue graphs alone."""

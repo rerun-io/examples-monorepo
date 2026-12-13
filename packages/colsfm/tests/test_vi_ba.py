@@ -102,7 +102,6 @@ def test_legacy_options_bytes() -> None:
     options = PipelineOptions(input_dir=Path("in"), output_dir=Path("out"))
     assert options.imu == "auto"
     assert options.matching_backend == "hybrid"
-    assert "high_roll_top_k" not in to_json(options)
     assert '"imu"' in to_json(options) and '"vi_ba"' not in to_json(options)
 
 

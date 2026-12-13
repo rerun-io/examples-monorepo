@@ -18,7 +18,6 @@ from jaxtyping import Bool, Float, Float16, Float32, Int32, Int64
 from torch import Tensor
 from trtkit.tensorrt_runtime import TensorRtDynamicRuntime
 
-from colsfm import MODEL_DIR
 from colsfm.database import Descriptors, ImagePair, Keypoints, MatchIndices, read_descriptors_from_database, read_keypoints_batch
 from colsfm.features import ResidentFeatureCache
 from colsfm.frame_manifest import FrameSource
@@ -35,13 +34,14 @@ from colsfm.matching import (
     write_and_count,
 )
 from colsfm.matching_trt import normalize_keypoints_raco
+from colsfm.model_assets import RACO_BATCHED_LIGHTGLUE_ONNX_PATH, RACO_BATCHED_LIGHTGLUE_TOP_K
 from colsfm.tensorrt_runtime import ShapeProfile, resolve_engine
 from colsfm.verification import ChunkedVerifier, PairToVerify
 
 ROLL_THRESHOLD_DEG: Final[float] = 30.0
 ANCHOR_RIG_STRIDE: Final[int] = 6
 ANCHOR_MIN_PER_CAMERA_PAIR: Final[int] = 12
-HIGH_ROLL_TOP_K: Final[int] = 512
+HIGH_ROLL_TOP_K: Final[int] = RACO_BATCHED_LIGHTGLUE_TOP_K
 EPIPOLAR_TOLERANCE_DEG: Final[float] = 5.0
 MNN_RATIO: Final[float] = 0.92
 MNN_MIN_COSINE: Final[float] = 0.60
@@ -113,20 +113,13 @@ def select_revisit_anchors(
     return [pair for pair in pairs if pair in chosen], [pair for pair in pairs if pair not in chosen]
 
 
-def batched_runtime(k: int = HIGH_ROLL_TOP_K) -> TensorRtDynamicRuntime:
+def batched_runtime() -> TensorRtDynamicRuntime:
     """Build the fixed K-point LightGlue+ TensorRT engine once per machine."""
-    graph: Path = MODEL_DIR / f"raco-lightglue-batched-fp16-v1{'' if k == 2048 else f'-k{k}'}.onnx"
-    if not graph.exists():
-        from simplecv.catalog_layers import atomic_write
-
-        from colsfm.raco_export import ExportConfig, export_batched_matcher
-
-        with atomic_write(graph) as staged, torch.inference_mode(False):
-            export_batched_matcher(ExportConfig(num_keypoints=k), staged)
     profiles: dict[str, ShapeProfile] = {
-        name: ((1, k, d), (16, k, d), (32, k, d)) for name, d in (("kpts0", 2), ("kpts1", 2), ("desc0", 128), ("desc1", 128))
+        name: ((1, HIGH_ROLL_TOP_K, d), (16, HIGH_ROLL_TOP_K, d), (32, HIGH_ROLL_TOP_K, d))
+        for name, d in (("kpts0", 2), ("kpts1", 2), ("desc0", 128), ("desc1", 128))
     }
-    return TensorRtDynamicRuntime(resolve_engine(graph, profiles), direct_binding=True)
+    return TensorRtDynamicRuntime(resolve_engine(RACO_BATCHED_LIGHTGLUE_ONNX_PATH, profiles), direct_binding=True)
 
 
 @dataclass(frozen=True, slots=True)

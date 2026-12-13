@@ -10,8 +10,14 @@ from pathlib import Path
 
 import torch
 
-from colsfm.model_assets import RACO_DYNAMIC_ONNX_PATH, RACO_LIGHTGLUE_ONNX_PATH, RACO_ONNX_PATH
-from colsfm.raco_export import ExportConfig, export_batched_extractor, export_matcher
+from colsfm.model_assets import (
+    RACO_BATCHED_LIGHTGLUE_ONNX_PATH,
+    RACO_BATCHED_LIGHTGLUE_TOP_K,
+    RACO_DYNAMIC_ONNX_PATH,
+    RACO_LIGHTGLUE_ONNX_PATH,
+    RACO_ONNX_PATH,
+)
+from colsfm.raco_export import ExportConfig, export_batched_extractor, export_batched_matcher, export_matcher
 
 
 @dataclass
@@ -38,6 +44,11 @@ def main(config: Config) -> None:
     matcher_dir.mkdir(parents=True, exist_ok=True)
     jobs: list[tuple[str, Path, Callable[[Path], None]]] = [
         ("LightGlue+ matcher", RACO_LIGHTGLUE_ONNX_PATH, lambda path: export_matcher(config.export, path)),
+        (
+            "batched LightGlue+ matcher",
+            RACO_BATCHED_LIGHTGLUE_ONNX_PATH,
+            lambda path: export_batched_matcher(dataclasses.replace(config.export, num_keypoints=RACO_BATCHED_LIGHTGLUE_TOP_K), path),
+        ),
         ("batch-dynamic extractor", RACO_ONNX_PATH, lambda path: export_batched_extractor(config.export, path)),
         (
             "batch- and shape-dynamic extractor",
