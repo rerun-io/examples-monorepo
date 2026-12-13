@@ -112,48 +112,23 @@ fn validate_size(size: ImageSize) -> Result<(), VideoError> {
 }
 
 fn gst_launch_args(size: ImageSize, fps: u32, codec: Codec, encoder: &[&str]) -> Vec<String> {
-    let block = format!("blocksize={}", size.width * size.height * 3 / 2);
-    let raw = format!(
-        "video/x-raw,format=NV12,width={},height={},framerate={fps}/1",
-        size.width, size.height
-    );
     let (parser, caps) = match codec {
-        Codec::H264 => (
-            "h264parse",
-            "video/x-h264,stream-format=byte-stream,alignment=au",
-        ),
-        Codec::H265 => (
-            "h265parse",
-            "video/x-h265,stream-format=byte-stream,alignment=au",
-        ),
+        Codec::H264 => ("h264parse", "video/x-h264"),
+        Codec::H265 => ("h265parse", "video/x-h265"),
     };
     // queue lets filesrc read the next frame while the encoder works on this one.
-    let head = [
-        "-q",
-        "filesrc",
-        "location=/dev/stdin",
-        &block,
-        "!",
-        &raw,
-        "!",
-        "queue",
-        "max-size-buffers=3",
-        "!",
-    ];
-    let tail = [
-        "!",
-        parser,
-        "config-interval=-1",
-        "!",
-        caps,
-        "!",
-        "fdsink",
-        "fd=1",
-        "sync=false",
-    ];
-    head.into_iter()
+    let head = format!(
+        "-q filesrc location=/dev/stdin blocksize={} ! video/x-raw,format=NV12,width={},height={},framerate={fps}/1 ! queue max-size-buffers=3 !",
+        size.width * size.height * 3 / 2,
+        size.width,
+        size.height
+    );
+    let tail = format!(
+        "! {parser} config-interval=-1 ! {caps},stream-format=byte-stream,alignment=au ! fdsink fd=1 sync=false"
+    );
+    head.split_whitespace()
         .chain(encoder.iter().copied())
-        .chain(tail)
+        .chain(tail.split_whitespace())
         .map(str::to_string)
         .collect()
 }
@@ -219,15 +194,14 @@ impl EncoderConfig {
             ],
         )?;
         config.program = "/usr/bin/gst-launch-1.0".into();
-        config.env = vec![
-            ("LD_PRELOAD".into(), None),
-            ("VK_ICD_FILENAMES".into(), None),
-            ("NODEVICE_SELECT".into(), None),
-            (
+        config.env = ["LD_PRELOAD", "VK_ICD_FILENAMES", "NODEVICE_SELECT"]
+            .into_iter()
+            .map(|k| (k.into(), None))
+            .chain([(
                 "GST_PLUGIN_PATH".into(),
                 Some("/usr/lib/gstreamer-1.0".into()),
-            ),
-        ];
+            )])
+            .collect();
         Ok(config)
     }
 }
@@ -329,16 +303,16 @@ impl ProcessEncoder {
         // Its own process group: a Ctrl-C to the runtime's group must not kill the encoder before it flushes; closing its
         // stdin ends it.
         command.process_group(0);
-        let mut child = command.spawn().map_err(|source| VideoError::Spawn {
-            program: config.program.clone(),
-            source,
-        })?;
+        let spawn_err = |program: &str| {
+            let program = program.to_owned();
+            move |source| VideoError::Spawn { program, source }
+        };
+        let mut child = command.spawn().map_err(spawn_err(&config.program))?;
         let stdin = child.stdin.take();
         if let Some(stdin) = &stdin {
             grow_pipe(stdin, PIPE_BYTES);
         }
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
         // Own the child before either fallible thread spawn: every early return kills and reaps it through Drop.
         let mut encoder = Self {
             size: config.size,
@@ -368,26 +342,22 @@ impl ProcessEncoder {
                             }
                         }
                     })
-                    .map_err(|source| VideoError::Spawn {
-                        program: "stderr thread".into(),
-                        source,
-                    })?,
+                    .map_err(spawn_err("stderr thread"))?,
             );
         }
         if let Some(stdout) = stdout {
-            let pending = encoder.pending.clone();
-            let tail = encoder.stderr_tail.clone();
+            let (pending, tail, codec) = (
+                encoder.pending.clone(),
+                encoder.stderr_tail.clone(),
+                encoder.codec,
+            );
             let sink: SampleSink = Box::new(sink);
-            let codec = encoder.codec;
             encoder.reader = Some(
                 start_reader(
                     std::thread::Builder::new().name("encoder-read".into()),
                     Box::new(move || read_units(stdout, codec, &pending, &tail, sink)),
                 )
-                .map_err(|source| VideoError::Spawn {
-                    program: "reader thread".into(),
-                    source,
-                })?,
+                .map_err(spawn_err("reader thread"))?,
             );
         }
         Ok(encoder)
@@ -518,22 +488,17 @@ impl ProcessEncoder {
             }
             let _ = reader.join();
         }
-        let stats = EncoderStats {
-            frames_in: self.frames_in,
-            samples_out,
-            bytes_out,
-            wall_seconds: self.started.elapsed().as_secs_f64(),
-        };
         match status {
-            Some(status) if status.success() => {
-                if samples_out != self.frames_in {
-                    return Err(exit(format!(
-                        "encoded {samples_out} of {} input frames",
-                        self.frames_in
-                    )));
-                }
-                Ok(stats)
-            }
+            Some(status) if status.success() && samples_out == self.frames_in => Ok(EncoderStats {
+                frames_in: self.frames_in,
+                samples_out,
+                bytes_out,
+                wall_seconds: self.started.elapsed().as_secs_f64(),
+            }),
+            Some(status) if status.success() => Err(exit(format!(
+                "encoded {samples_out} of {} input frames",
+                self.frames_in
+            ))),
             Some(status) => Err(exit(status.to_string())),
             None => Err(exit("killed after the flush timeout".into())),
         }
