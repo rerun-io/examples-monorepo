@@ -10,8 +10,7 @@ use kornia_staging_algebra::{
     Scalar,
 };
 use nalgebra::{
-    Matrix2x3, Matrix2x4, Matrix2x6, Matrix3, Matrix4, Matrix4x2, Matrix4x3, Matrix6, Vector2,
-    Vector3, Vector4,
+    Matrix2x3, Matrix2x6, Matrix3, Matrix3x2, Matrix4, Matrix6, Vector2, Vector4,
 };
 
 /// The host-camera to target-camera transform and its two 6x6 Jacobians.
@@ -29,33 +28,35 @@ pub fn compute_rel_pose<S: Scalar>(
     let tmp2: RigidTransform<S> = t_i_c_t.inverse();
 
     // `T_t_i_h_i`.
+    let r_t_inv = t_w_i_t.rotation.inverse();
     let t_t_i_h_i: RigidTransform<S> = RigidTransform::new(
-        t_w_i_t.rotation.inverse() * t_w_i_h.rotation,
-        t_w_i_t.rotation.inverse() * (t_w_i_h.translation - t_w_i_t.translation),
+        r_t_inv * t_w_i_h.rotation,
+        r_t_inv * (t_w_i_h.translation - t_w_i_t.translation),
     );
 
     let tmp: RigidTransform<S> = tmp2 * t_t_i_h_i;
     let res: RigidTransform<S> = tmp * *t_i_c_h;
 
-    let block_diagonal = |r: Matrix3<S>| {
-        let mut rr = Matrix6::zeros();
-        rr.fixed_view_mut::<3, 3>(0, 0).copy_from(&r);
-        rr.fixed_view_mut::<3, 3>(3, 3).copy_from(&r);
-        rr
+    // Ad(T) * blkdiag(R, R) = [[R_t * R, [t_t]_x * (R_t * R)], [0, R_t * R]].
+    let fill_adj_blkdiag = |tf: &RigidTransform<S>, r_inv: &Matrix3<S>, sign: S, out: &mut Matrix6<S>| {
+        let m00 = tf.rotation.matrix() * r_inv;
+        let m01 = Rotation3::hat(&tf.translation) * m00;
+        let m00_s = if sign == S::one() { m00 } else { -m00 };
+        let m01_s = if sign == S::one() { m01 } else { -m01 };
+        *out = Matrix6::zeros();
+        out.fixed_view_mut::<3, 3>(0, 0).copy_from(&m00_s);
+        out.fixed_view_mut::<3, 3>(0, 3).copy_from(&m01_s);
+        out.fixed_view_mut::<3, 3>(3, 3).copy_from(&m00_s);
     };
 
     if let Some(out) = d_rel_d_h {
-        // `RR = blkdiag(R, R)` with `R = T_w_i_h.so3().inverse().matrix()`
         let r: Matrix3<S> = t_w_i_h.rotation.inverse().matrix();
-        let rr = block_diagonal(r);
-        *out = tmp.adjoint() * rr;
+        fill_adj_blkdiag(&tmp, &r, S::one(), out);
     }
 
     if let Some(out) = d_rel_d_t {
-        // `-T_i_c_t.inverse().Adj() * RR`.
-        let r: Matrix3<S> = t_w_i_t.rotation.inverse().matrix();
-        let rr = block_diagonal(r);
-        *out = -(tmp2.adjoint() * rr);
+        let r: Matrix3<S> = r_t_inv.matrix();
+        fill_adj_blkdiag(&tmp2, &r, -S::one(), out);
     }
 
     res
@@ -135,11 +136,6 @@ pub fn linearize_point<S: Scalar>(
         proj[1] = pixel[1];
     }
     status?;
-    let mut jp = Matrix2x4::zeros();
-    if needs_jacobian {
-        jp.fixed_view_mut::<2, 3>(0, 0)
-            .copy_from(&Matrix2x3::from_row_slice(point_j.as_flattened()));
-    }
     if let Some(proj) = out.proj.as_deref_mut() {
         proj[0] = residual[0];
         proj[1] = residual[1];
@@ -147,22 +143,35 @@ pub fn linearize_point<S: Scalar>(
     }
     *residual -= observation;
     if let Some(d_res_d_xi) = out.d_res_d_xi.as_deref_mut() {
-        let mut d_point_d_xi = nalgebra::Matrix4x6::zeros();
-        let mut ident = Matrix3::identity();
-        ident *= inverse_distance;
-        d_point_d_xi.fixed_view_mut::<3, 3>(0, 0).copy_from(&ident);
-        d_point_d_xi
-            .fixed_view_mut::<3, 3>(0, 3)
-            .copy_from(&(-Rotation3::hat(&Vector3::new(p_t_3d[0], p_t_3d[1], p_t_3d[2]))));
-        *d_res_d_xi = jp * d_point_d_xi;
+        let (px, py, pz) = (p_t_3d[0], p_t_3d[1], p_t_3d[2]);
+        for r in 0..2 {
+            let (j0, j1, j2) = (point_j[r][0], point_j[r][1], point_j[r][2]);
+            d_res_d_xi[(r, 0)] = j0 * inverse_distance;
+            d_res_d_xi[(r, 1)] = j1 * inverse_distance;
+            d_res_d_xi[(r, 2)] = j2 * inverse_distance;
+            // `-hat(p_t_3d) = [[0, pz, -py], [-pz, 0, px], [py, -px, 0]]`.
+            d_res_d_xi[(r, 3)] = j2 * py - j1 * pz;
+            d_res_d_xi[(r, 4)] = j0 * pz - j2 * px;
+            d_res_d_xi[(r, 5)] = j1 * px - j0 * py;
+        }
     }
     if let (Some(d_res_d_p), Some(chart_jacobian)) = (out.d_res_d_p.as_deref_mut(), chart_jacobian)
     {
-        let jup = Matrix4x2::from(chart_jacobian);
-        let mut jpp = Matrix4x3::zeros();
-        let top = t_t_h.fixed_view::<3, 4>(0, 0);
-        jpp.fixed_view_mut::<3, 2>(0, 0).copy_from(&(top * jup));
-        jpp.set_column(2, &t_t_h.column(3));
+        // `chart_jacobian` row 3 is identically zero, and `jp` col 3 is identically zero.
+        let jp = Matrix2x3::from_row_slice(point_j.as_flattened());
+        let jup = Matrix3x2::new(
+            chart_jacobian[0][0],
+            chart_jacobian[1][0],
+            chart_jacobian[0][1],
+            chart_jacobian[1][1],
+            chart_jacobian[0][2],
+            chart_jacobian[1][2],
+        );
+        let rot = t_t_h.fixed_view::<3, 3>(0, 0);
+        let jpp_01 = rot * jup;
+        let mut jpp = Matrix3::zeros();
+        jpp.fixed_view_mut::<3, 2>(0, 0).copy_from(&jpp_01);
+        jpp.set_column(2, &t_t_h.fixed_view::<3, 1>(0, 3));
         *d_res_d_p = jp * jpp;
     }
     Ok(())

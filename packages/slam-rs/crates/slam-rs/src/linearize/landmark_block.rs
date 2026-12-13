@@ -154,21 +154,26 @@ impl<S: Scalar> LandmarkBlock<S> {
             })?;
 
         let mut observations: Vec<BlockObservation<S>> = Vec::with_capacity(lm.obs.len());
+        let mut active_poses: Vec<usize> = Vec::with_capacity(lm.obs.len() + 1);
         for (&tcid_t, &pixel) in &lm.obs {
-            let rel_pose: Option<usize> = match aom.get(tcid_t.frame_id) {
+            let (rel_pose, abs_t_idx): (Option<usize>, usize) = match aom.get(tcid_t.frame_id) {
                 //  — in the ordering, so the pair must have a relative pose.
-                Some(_) => Some(rel_pose_index(host, tcid_t).ok_or(
-                    LinearizeError::MissingRelativePose {
-                        host: host.frame_id,
-                        host_cam: host.cam_id,
-                        target: tcid_t.frame_id,
-                        target_cam: tcid_t.cam_id,
-                    },
-                )?),
+                Some((idx, _)) => {
+                    let rp = rel_pose_index(host, tcid_t).ok_or(
+                        LinearizeError::MissingRelativePose {
+                            host: host.frame_id,
+                            host_cam: host.cam_id,
+                            target: tcid_t.frame_id,
+                            target_cam: tcid_t.cam_id,
+                        },
+                    )?;
+                    active_poses.push(abs_h_idx);
+                    active_poses.push(idx);
+                    (Some(rp), idx)
+                }
                 //  — dropped for marginalization.
-                None => None,
+                None => (None, 0),
             };
-            let abs_t_idx: usize = aom.get(tcid_t.frame_id).map_or(0, |(idx, _)| idx);
             observations.push(BlockObservation {
                 tcid_t,
                 pixel,
@@ -181,43 +186,43 @@ impl<S: Scalar> LandmarkBlock<S> {
         }
 
         let padding_idx = aom.total_size();
+        active_poses.sort_unstable();
+        active_poses.dedup();
         // Check that every six-column pose block fits before writing.
-        for obs in &observations {
-            if obs.rel_pose.is_some() {
-                let end: usize = obs
-                    .abs_t_idx
-                    .max(obs.abs_h_idx)
-                    .checked_add(POSE_SIZE)
-                    .ok_or(kornia_staging_slam::sqrt_ba::SqrtBaError::LayoutOverflow)?;
-                if end > padding_idx {
-                    return Err(LinearizeError::PoseBlockOutOfRange {
-                        offset: obs.abs_t_idx.max(obs.abs_h_idx),
-                        total_size: padding_idx,
-                    });
+        for &offset in &active_poses {
+            let end: usize = offset
+                .checked_add(POSE_SIZE)
+                .ok_or(kornia_staging_slam::sqrt_ba::SqrtBaError::LayoutOverflow)?;
+            if end > padding_idx {
+                return Err(LinearizeError::PoseBlockOutOfRange {
+                    offset,
+                    total_size: padding_idx,
+                });
+            }
+        }
+
+        let mut active_cols: Vec<usize> = Vec::with_capacity(active_poses.len() * POSE_SIZE);
+        for &offset in &active_poses {
+            active_cols.extend(offset..offset + POSE_SIZE);
+        }
+        // Handle any overlapping pose offsets if a test constructs non-6-spaced layouts.
+        if active_poses.windows(2).any(|w| w[0] + POSE_SIZE > w[1]) {
+            active_cols.sort_unstable();
+            active_cols.dedup();
+            for obs in &mut observations {
+                if obs.rel_pose.is_some() {
+                    obs.local_h_slot = active_cols.binary_search(&obs.abs_h_idx).unwrap_or(0);
+                    obs.local_t_slot = active_cols.binary_search(&obs.abs_t_idx).unwrap_or(0);
                 }
             }
-        }
-
-        let mut active_cols: Vec<usize> = Vec::with_capacity(2 * POSE_SIZE * observations.len());
-        for obs in &observations {
-            // A dropped observation is skipped at and writes nothing;
-            // its `abs_t_idx` is the `0` sentinel, not a column it owns.
-            if obs.rel_pose.is_none() {
-                continue;
-            }
-            // Both offsets are inside `padding_idx`: the check above refuses
-            // the block otherwise, and it covers exactly these observations.
-            for offset in [obs.abs_h_idx, obs.abs_t_idx] {
-                active_cols.extend(offset..offset + POSE_SIZE);
-            }
-        }
-        active_cols.sort_unstable();
-        active_cols.dedup();
-
-        for obs in &mut observations {
-            if obs.rel_pose.is_some() {
-                obs.local_h_slot = active_cols.binary_search(&obs.abs_h_idx).unwrap_or(0);
-                obs.local_t_slot = active_cols.binary_search(&obs.abs_t_idx).unwrap_or(0);
+        } else {
+            for obs in &mut observations {
+                if obs.rel_pose.is_some() {
+                    obs.local_h_slot =
+                        active_poses.binary_search(&obs.abs_h_idx).unwrap_or(0) * POSE_SIZE;
+                    obs.local_t_slot =
+                        active_poses.binary_search(&obs.abs_t_idx).unwrap_or(0) * POSE_SIZE;
+                }
             }
         }
 
@@ -313,7 +318,7 @@ impl<S: Scalar> LandmarkBlock<S> {
             }
 
             // zeroed, never fatal.
-            if !same_image && !d_res_d_xi.iter().all(|v| v.to_f64().is_finite()) {
+            if !same_image && !d_res_d_xi.iter().all(|v| v.is_finite()) {
                 log::warn!(
                     "d_res_d_xi is not valid, lm = Landmark(id={:?}, host_kf_id={:?})",
                     self.lm_id,
@@ -321,7 +326,7 @@ impl<S: Scalar> LandmarkBlock<S> {
                 );
                 d_res_d_xi.fill(S::zero());
             }
-            if !d_res_d_p.iter().all(|v| v.to_f64().is_finite()) {
+            if !d_res_d_p.iter().all(|v| v.is_finite()) {
                 log::warn!(
                     "d_res_d_p is not valid, lm = Landmark(id={:?}, host_kf_id={:?})",
                     self.lm_id,
@@ -347,18 +352,35 @@ impl<S: Scalar> LandmarkBlock<S> {
 
             if !same_image {
                 d_res_d_xi *= sqrt_weight;
-                let host_block: Matrix2x6<S> = d_res_d_xi * rel.d_rel_d_h;
-                let target_block: Matrix2x6<S> = d_res_d_xi * rel.d_rel_d_t;
-                for col in 0..POSE_SIZE {
-                    let h_off = (obs.local_h_slot + col) * stride + obs_idx;
-                    self.compact[h_off] += host_block[(0, col)];
-                    self.compact[h_off + 1] += host_block[(1, col)];
-                }
-                for col in 0..POSE_SIZE {
-                    let t_off = (obs.local_t_slot + col) * stride + obs_idx;
-                    self.compact[t_off] += target_block[(0, col)];
-                    self.compact[t_off + 1] += target_block[(1, col)];
-                }
+                // Both `d_rel_d_h` and `d_rel_d_t` are block upper-triangular (`rows 3..6, cols 0..3 == 0`).
+                let accum_pose = |compact: &mut [S], local_slot: usize, d_rel: &nalgebra::Matrix6<S>| {
+                    for col in 0..3 {
+                        let mut s0 = S::zero();
+                        let mut s1 = S::zero();
+                        for k in 0..3 {
+                            let m = d_rel[(k, col)];
+                            s0 += d_res_d_xi[(0, k)] * m;
+                            s1 += d_res_d_xi[(1, k)] * m;
+                        }
+                        let off = (local_slot + col) * stride + obs_idx;
+                        compact[off] += s0;
+                        compact[off + 1] += s1;
+                    }
+                    for col in 3..POSE_SIZE {
+                        let mut s0 = S::zero();
+                        let mut s1 = S::zero();
+                        for k in 0..POSE_SIZE {
+                            let m = d_rel[(k, col)];
+                            s0 += d_res_d_xi[(0, k)] * m;
+                            s1 += d_res_d_xi[(1, k)] * m;
+                        }
+                        let off = (local_slot + col) * stride + obs_idx;
+                        compact[off] += s0;
+                        compact[off + 1] += s1;
+                    }
+                };
+                accum_pose(&mut self.compact, obs.local_h_slot, &rel.d_rel_d_h);
+                accum_pose(&mut self.compact, obs.local_t_slot, &rel.d_rel_d_t);
             }
         }
 

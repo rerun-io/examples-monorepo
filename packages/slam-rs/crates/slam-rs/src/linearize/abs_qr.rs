@@ -5,7 +5,7 @@
 
 use kornia_staging_algebra::Scalar;
 use kornia_staging_sensors::imu::IntegratedImuMeasurement;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use kornia_staging_slam::sqrt_ba::{eliminate_blocks, linearize_blocks};
 use nalgebra::{DMatrix, DVector, Matrix4, Matrix6};
@@ -140,8 +140,16 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         // Landmarks already iterate in sorted id order.
         let landmarks_slice = estimator.lmdb.landmarks();
         let filtered = inputs.used_frames.is_some() || inputs.lost_landmarks.is_some();
+        let n_frames = aom.items();
+        let n_cams = estimator.calib.t_i_c.len().max(1);
+        let n_tcids = n_frames * n_cams;
+        // Flat O(1) `(host_tcid, target_tcid) -> rel_pose_idx` table replaces per-obs BTreeMap walks.
+        let mut rel_pose_table: Vec<u32> = vec![u32::MAX; n_tcids * n_tcids];
         let mut rel_pose_pairs: Vec<(TimeCamId, TimeCamId)> = Vec::new();
-        let mut rel_pose_index: BTreeMap<(TimeCamId, TimeCamId), usize> = BTreeMap::new();
+        let tcid_slot = |tcid: TimeCamId| -> Option<usize> {
+            let f = aom.slot(tcid.frame_id)?;
+            (tcid.cam_id < n_cams).then_some(f * n_cams + tcid.cam_id)
+        };
         let init_cap = if filtered { 0 } else { landmarks_slice.len() };
         let mut landmark_ids: Vec<LandmarkId> = Vec::with_capacity(init_cap);
         let mut landmark_slots: Vec<usize> = Vec::with_capacity(init_cap);
@@ -155,15 +163,16 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                 }
             };
             if keep {
-                for &tcid_t in lm.obs.keys() {
-                    if aom.get(tcid_t.frame_id).is_some() {
-                        rel_pose_index
-                            .entry((lm.host_kf_id, tcid_t))
-                            .or_insert_with(|| {
-                                let idx = rel_pose_pairs.len();
+                if let Some(h_slot) = tcid_slot(lm.host_kf_id) {
+                    let row_off = h_slot * n_tcids;
+                    for &tcid_t in lm.obs.keys() {
+                        if let Some(t_slot) = tcid_slot(tcid_t) {
+                            let entry = &mut rel_pose_table[row_off + t_slot];
+                            if *entry == u32::MAX {
+                                *entry = rel_pose_pairs.len() as u32;
                                 rel_pose_pairs.push((lm.host_kf_id, tcid_t));
-                                idx
-                            });
+                            }
+                        }
                     }
                 }
                 let is_fixed: bool = inputs
@@ -174,7 +183,12 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                 landmark_blocks.push(LandmarkBlock::allocate(
                     lm.id,
                     lm,
-                    &|host, target| rel_pose_index.get(&(host, target)).copied(),
+                    &|host, target| {
+                        let h = tcid_slot(host)?;
+                        let t = tcid_slot(target)?;
+                        let idx = rel_pose_table[h * n_tcids + t];
+                        (idx != u32::MAX).then_some(idx as usize)
+                    },
                     aom,
                     is_fixed,
                 )?);
@@ -303,7 +317,9 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         pool: Option<&WorkPool>,
         also_qr: bool,
     ) -> Result<(S, bool), LinearizeError> {
-        // 1. the relative poses.
+        // 1. the relative poses. Resolve each frame state once into a dense array by aom slot.
+        let mut frame_states_cache: Vec<Option<crate::types::PoseStateWithLin<S>>> =
+            vec![None; self.aom.items()];
         for (i, (tcid_h, tcid_t)) in self.rel_pose_pairs.iter().enumerate() {
             let Some(rpl) = self.rel_pose_lin.get_mut(i) else {
                 // Unreachable: the two vectors are built together.
@@ -315,8 +331,28 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                 rpl.d_rel_d_t = Matrix6::zeros();
                 continue;
             }
-            let state_h = estimator.get_pose_state_with_lin(tcid_h.frame_id)?;
-            let state_t = estimator.get_pose_state_with_lin(tcid_t.frame_id)?;
+            let state_h = match self.aom.slot(tcid_h.frame_id) {
+                Some(s) => match frame_states_cache[s] {
+                    Some(st) => st,
+                    None => {
+                        let st = estimator.get_pose_state_with_lin(tcid_h.frame_id)?;
+                        frame_states_cache[s] = Some(st);
+                        st
+                    }
+                },
+                None => estimator.get_pose_state_with_lin(tcid_h.frame_id)?,
+            };
+            let state_t = match self.aom.slot(tcid_t.frame_id) {
+                Some(s) => match frame_states_cache[s] {
+                    Some(st) => st,
+                    None => {
+                        let st = estimator.get_pose_state_with_lin(tcid_t.frame_id)?;
+                        frame_states_cache[s] = Some(st);
+                        st
+                    }
+                },
+                None => estimator.get_pose_state_with_lin(tcid_t.frame_id)?,
+            };
             let t_i_c_h: &Se3<S> =
                 estimator
                     .calib

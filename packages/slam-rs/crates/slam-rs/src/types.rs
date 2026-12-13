@@ -153,6 +153,11 @@ impl AbsOrderMap {
             .map(|(_, offset, size)| (*offset, *size))
     }
 
+    /// Dense `0..items()` slot of a frame in the ordering, if present.
+    pub(crate) fn slot(&self, frame_id: FrameId) -> Option<usize> {
+        self.index.get(&frame_id).copied()
+    }
+
     /// Whether a frame has a block.
     pub fn contains(&self, frame_id: FrameId) -> bool {
         self.index.contains_key(&frame_id)
