@@ -401,7 +401,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                     damping.accept(relative_decrease);
                     it += 1;
 
-                    if lm_converged(f_diff, step_norminf, ba.cameras().len()) {
+                    if lm_converged(f_diff, step_norminf, step_tolerance::<S>(ba.cameras().len())) {
                         termination = Some(LmTermination::Converged);
                     }
                     // leave the inner loop and re-linearize.
