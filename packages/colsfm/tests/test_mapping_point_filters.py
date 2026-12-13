@@ -510,3 +510,12 @@ def test_degeneracy_guard_removes_what_the_per_point_loop_removed(
     assert list(actual_model.points3D) == list(expected_model.points3D)
     for image_id in expected_model.images:
         assert actual_model.image(image_id).num_points3D == expected_model.image(image_id).num_points3D
+
+
+def test_bulk_guard_retains_order_and_flags_empty_tracks(synthetic_rig: SyntheticRig, synthetic_database: Path, isaac_config: CusfmConfig) -> None:
+    from colsfm.bulk import range_candidates
+
+    reconstruction, _, _ = _degenerate_scene(synthetic_rig, synthetic_database, isaac_config, 0, "all_registered")
+    centre = np.zeros(3, dtype=np.float64)
+    expected = [i for i, point in reconstruction.points3D.items() if not point.track.length() or not np.linalg.norm(point.xyz) <= 10]
+    assert range_candidates(reconstruction, centre, 10.0) == expected

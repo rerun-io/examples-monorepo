@@ -39,7 +39,7 @@ from typing import Final
 import numpy as np
 import pycolmap
 import rerun as rr
-from jaxtyping import Float64, Int64, UInt8
+from jaxtyping import Float64, Int64
 from numpy import ndarray
 from simplecv.catalog_layers import atomic_recording
 from simplecv.rerun_growing_points import log_points_by_first_view
@@ -47,6 +47,7 @@ from simplecv.rerun_walk_path import send_walk_path
 from simplecv.run_record import RunRecord, write_run_record
 
 from colsfm.benchmark import ReconstructionMetrics, RunArtifacts, read_run, reconstruction_metrics
+from colsfm.bulk import layer_points
 from colsfm.frame_manifest import FrameSourceManifest
 from colsfm.frame_poses import ViewRigSource, view_rig_poses
 from colsfm.frames_meta import FRAMES_META_NAME, CameraParams, FramesMeta, KeyframeMeta, read_frames_meta
@@ -376,18 +377,12 @@ def write_run_layer(
             log_frame_references(recording, root, posed, frames)
             if view is not None:
                 log_view_rig(recording, root, artifacts.frames_meta, frames, times_ns, world_T_rig, view)
-        points: Float64[ndarray, "p 3"] = artifacts.points_xyz()
-        colors: UInt8[ndarray, "p 3"] = artifacts.points_rgb().astype(np.uint8)
-        recording.log(f"{root}/points", rr.Points3D(points, colors=colors, radii=rr.Radius.ui_points(1.5)), static=True)
         # Each image on its rig frame's clock, the clock of `<root>/rig`: one row per rig frame, not per camera image.
         image_t_ns: dict[int, int] = {
             keyframe_id: rig_frame.timestamp_microseconds * 1000 for rig_frame in artifacts.frames_meta.rig_frames() for keyframe_id in rig_frame.keyframe_ids
         }
-        seen_ns: Int64[ndarray, " p"] = np.fromiter(
-            (min(image_t_ns[element.image_id] for element in point.track.elements) for point in reconstruction.points3D.values()),
-            dtype=np.int64,
-            count=len(reconstruction.points3D),
-        )
+        points, colors, seen_ns = layer_points(reconstruction, image_t_ns)
+        recording.log(f"{root}/points", rr.Points3D(points, colors=colors, radii=rr.Radius.ui_points(1.5)), static=True)
         log_points_by_first_view(recording, f"{root}/points_growing", points, colors, seen_ns, timeline)
         # The keyframes the run selected, with the poses it was given: what the optimisation started from.
         prior_path: Path = run_dir / KEYFRAME_DIR_NAME / FRAMES_META_NAME

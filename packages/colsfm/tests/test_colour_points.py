@@ -137,3 +137,40 @@ def test_colours_on_cuda_frames_match_the_cpu_ones_within_one_level(synthetic_ri
     assert abs(colour_points(cuda_model, frames) - expected) <= 1
     for point_id, point in cpu_model.points3D.items():
         assert np.abs(cuda_model.points3D[point_id].color.astype(int) - point.color.astype(int)).max() <= 1, point_id
+
+
+def test_bulk_observation_rows_preserve_duplicates_and_order(synthetic_rig: SyntheticRig) -> None:
+    from colsfm.bulk import observation_arrays
+
+    reconstruction = _scene_with_awkward_observations(synthetic_rig)
+    for image in reconstruction.images.values():
+        xy, ids = observation_arrays(image)
+        observed = image.get_observation_points2D()
+        np.testing.assert_array_equal(xy, np.asarray([point.xy for point in observed]).reshape(-1, 2))
+        np.testing.assert_array_equal(ids, [point.point3D_id for point in observed])
+
+
+def test_layer_rows_match_point_order_and_first_observer(synthetic_rig: SyntheticRig) -> None:
+    from colsfm.bulk import layer_points
+
+    reconstruction = _scene_with_awkward_observations(synthetic_rig)
+    stamps = {i: 1000 - i for i in reconstruction.images}
+    xyz, colors, times = layer_points(reconstruction, stamps)
+    expected = list(reconstruction.points3D.values())
+    np.testing.assert_array_equal(xyz, [p.xyz for p in expected])
+    np.testing.assert_array_equal(colors, [p.color for p in expected])
+    np.testing.assert_array_equal(times, [min(stamps[e.image_id] for e in p.track.elements) for p in expected])
+
+
+def test_bulk_colours_change_only_the_supplied_ids(synthetic_rig: SyntheticRig) -> None:
+    from colsfm.bulk import set_colours
+
+    model = _scene_with_awkward_observations(synthetic_rig)
+    first, middle, last = list(model.points3D)[:3]
+    original = model.point3D(middle).color.copy()
+    ids = np.array([last, first], dtype=np.int64)
+    colours = np.array([[5, 4, 3], [255, 1, 2]], dtype=np.uint8)
+    set_colours(model, ids, colours)
+    np.testing.assert_array_equal(model.point3D(first).color, colours[1])
+    np.testing.assert_array_equal(model.point3D(middle).color, original)
+    np.testing.assert_array_equal(model.point3D(last).color, colours[0])

@@ -31,6 +31,7 @@ from numpy import ndarray
 from torch import Tensor
 from torchvision.io import ImageReadMode, decode_jpeg
 
+from colsfm.bulk import observation_arrays, set_colours
 from colsfm.frame_manifest import FRAME_SOURCE_FILE, FrameSource, FrameSourceManifest, StreamKeyframes, read_manifest
 
 READ_WORKERS: Final[int] = 4
@@ -290,11 +291,10 @@ def colour_points(reconstruction: pycolmap.Reconstruction, frames: FrameSource) 
     image_ids: list[int] = sorted(int(image_id) for image_id in reconstruction.reg_image_ids())
     names: list[str] = [reconstruction.image(image_id).name for image_id in image_ids]
     for image_id, (_, rgb) in zip(image_ids, frames.frames(names), strict=True):
-        observed: pycolmap.Point2DList = reconstruction.image(image_id).get_observation_points2D()
-        if not observed:
+        xy, ids = observation_arrays(reconstruction.image(image_id))
+        if not len(ids):
             continue
-        xy: ndarray = np.asarray([point2D.xy for point2D in observed], dtype=np.float64)
-        rows: ndarray = np.searchsorted(point_ids, np.fromiter((point2D.point3D_id for point2D in observed), dtype=np.int64, count=len(observed)))
+        rows: ndarray = np.searchsorted(point_ids, ids)
         height, width = int(rgb.shape[1]), int(rgb.shape[2])
         centre: ndarray = xy - 0.5
         inside: ndarray = (centre[:, 0] >= 0) & (centre[:, 0] <= width - 1) & (centre[:, 1] >= 0) & (centre[:, 1] <= height - 1)
@@ -313,10 +313,7 @@ def colour_points(reconstruction: pycolmap.Reconstruction, frames: FrameSource) 
         return 0
     total: ndarray = sums.cpu().numpy()
     seen_counts: ndarray = counts.cpu().numpy()
-    coloured: int = 0
     seen: ndarray = np.flatnonzero(seen_counts)
     colours: ndarray = np.clip(np.rint(total[seen] / seen_counts[seen, None]), 0, 255).astype(np.uint8)
-    for point_id, colour in zip(point_ids[seen], colours, strict=True):
-        reconstruction.points3D[int(point_id)].color = colour
-        coloured += int(colour.any())
-    return coloured
+    set_colours(reconstruction, point_ids[seen], colours)
+    return int(np.count_nonzero(colours.any(axis=1)))
