@@ -5,18 +5,20 @@ pub mod bootstrap;
 mod boundary;
 mod lag;
 mod lane;
+mod recovery;
 mod rolling_shutter;
-mod select;
 mod scale;
+mod select;
 #[cfg(test)]
 mod tests;
 
 pub use boundary::{
-    Backend, MonoRecovery, Divergence, DivergenceLimits, FrontendTimings, ImageView, VioError, VioPose,
+    Backend, Divergence, DivergenceLimits, FrontendTimings, ImageView, VioError, VioPose,
     VioResult, VioStatus, pose_from_xyzw, pose_to_xyzw,
 };
 pub use lane::FrontendLane;
 use lane::build_frontend;
+pub use recovery::MonoRecovery;
 pub use rolling_shutter::RollingShutter;
 pub use select::{BackendRequest, device_probes_run, gpu_adapter_name, gpu_probe, select_backend};
 

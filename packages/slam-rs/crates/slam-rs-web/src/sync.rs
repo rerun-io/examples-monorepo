@@ -149,7 +149,7 @@ impl TimeSync {
         if best == 0 || best + 1 == scores.len() {
             return None;
         }
-        // Parabola through the peak and its neighbours.
+        // Interpolation avoids quantizing the correction to the grid spacing.
         let (l, r) = (scores[best - 1].1, scores[best + 1].1);
         let denom = l - 2.0 * correlation + r;
         let refine = if denom < 0.0 {
@@ -220,7 +220,6 @@ mod tests {
             let t = f64::from(k) / 200.0;
             sync.push_gyro((t * 1e9) as i64, omega(t));
         }
-        // The frame clock runs 30 ms behind the IMU's.
         let (offset, h) = (0.03, 1.0 / 30.0);
         for k in 0..170 {
             let t0 = 1.0 + f64::from(k) * h;

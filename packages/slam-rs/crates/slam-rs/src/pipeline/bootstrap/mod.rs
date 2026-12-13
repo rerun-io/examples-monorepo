@@ -368,39 +368,18 @@ impl InertialBootstrap {
     fn attempt(&mut self) -> Result<(InertialInitOutcome, usize), BootstrapError> {
         if self.calibration.t_i_c.len() == 1
             && let Some(last) = self.frames.back()
+            && let Some(motion) = super::recovery::Motion::recent(&self.imu_calibrated, last.t_ns)
+            && let Some(bias) = motion.stationary_bias()
         {
-            let mut n = 0.;
-            let mut gyro = Vector3::zeros();
-            let (mut energy, mut sum, mut squares) = (0., 0., 0.);
-            let mut oldest = last.t_ns;
-            for sample in self
-                .imu_calibrated
-                .iter()
-                .rev()
-                .filter(|s| s.t_ns <= last.t_ns)
-                .take_while(|s| s.t_ns >= last.t_ns - 500_000_000)
-            {
-                oldest = sample.t_ns;
-                n += 1.;
-                gyro += sample.gyro;
-                energy += sample.gyro.norm_squared();
-                sum += sample.accel.norm();
-                squares += sample.accel.norm_squared();
-            }
-            if last.t_ns - oldest >= 450_000_000
-                && energy / n < 0.05_f64.powi(2)
-                && squares / n - (sum / n).powi(2) < 0.15_f64.powi(2)
-            {
-                self.gyro_bias_prior = Some(gyro / n);
-                return Ok((
-                    InertialInitOutcome {
-                        verdict: InitVerdict::Rejected(RejectReason::AtRest),
-                        quality: Default::default(),
-                        solution: None,
-                    },
-                    0,
-                ));
-            }
+            self.gyro_bias_prior = Some(bias);
+            return Ok((
+                InertialInitOutcome {
+                    verdict: InitVerdict::Rejected(RejectReason::AtRest),
+                    quality: Default::default(),
+                    solution: None,
+                },
+                0,
+            ));
         }
         let window: Vec<Arc<FlowObservations>> = self.frames.iter().cloned().collect();
         let tracks: Vec<FeatureTrack> = prepare_bearings(&window, &self.cameras);
@@ -423,7 +402,7 @@ impl InertialBootstrap {
         if self.handheld
             && let Some(s) = outcome.accepted()
         {
-            let limits = super::DivergenceLimits::HANDHELD;
+            let limits = super::DivergenceLimits::handheld();
             if s.bias_accel.norm() > limits.max_accel_bias
                 || s.bias_gyro.norm() > limits.max_gyro_bias
             {
