@@ -1,6 +1,6 @@
 //! The clip directory the CLI replays (`clip.json`, `calib.json`, `imu.csv`, `frames.u8`), read on the device.
 
-use slam_rs::catalog_timing::ImuRow;
+use slam_rs::catalog::ImuRow;
 use std::path::Path;
 
 /// The fields of `clip.json` the replay reads (the CLI's `clip::Clip`).

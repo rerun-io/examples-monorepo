@@ -109,6 +109,24 @@ enum Command {
         #[command(flatten)]
         outputs: ReplayOutputs,
     },
+    /// Write a catalog segment as a clip directory (`clip.json`, `calib.json`, `imu.csv`, `frames.u8`) with the
+    /// replay's reader and options, for a device that replays the clip instead of reading the catalog.
+    Clip {
+        /// The Rerun catalog, `rerun+http://host:port` (requires the catalog build feature).
+        #[arg(long)]
+        catalog: String,
+        /// Catalog segment ID.
+        #[arg(long)]
+        segment: String,
+        #[command(flatten)]
+        read: CatalogArgs,
+        /// Stop after this many framesets.
+        #[arg(long)]
+        max_framesets: Option<usize>,
+        /// The clip directory; created if missing.
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 /// How a catalog segment is read. None of these is data: the segment states its own rig, calibration and clocks.
@@ -183,32 +201,7 @@ fn main() -> ExitCode {
                 (Some(path), None, None) => {
                     load_clip(path, max_framesets, frames.as_deref(), stream_frames)
                 }
-                (None, Some(url), Some(segment)) => {
-                    #[cfg(feature = "catalog")]
-                    match read.imu_noise.as_deref().map(<[f64; 4]>::try_from) {
-                        Some(Err(_)) => {
-                            Err("--imu-noise takes four comma-separated numbers".into())
-                        }
-                        imu_noise => catalog::load(&catalog::CatalogRequest {
-                            url: url.into(),
-                            dataset: read.dataset.unwrap_or_default(),
-                            segment: segment.into(),
-                            cameras: read.cameras,
-                            downscale: read.downscale,
-                            rig: read.rig,
-                            imu: read.imu,
-                            imu_noise: imu_noise.and_then(Result::ok),
-                            imu_time_shift_ns: read.imu_time_shift_ns,
-                            limit: max_framesets,
-                        })
-                        .map_err(|error| format!("catalog: {error:#}")),
-                    }
-                    #[cfg(not(feature = "catalog"))]
-                    {
-                        let _ = (url, segment, read);
-                        Err("rebuild slam-rs-cli with --features catalog".into())
-                    }
-                }
+                (None, Some(url), Some(segment)) => load_catalog(url, segment, read, max_framesets),
                 _ => Err("choose either --clip or --catalog with --segment".into()),
             };
             let pacing = replay::Pacing {
@@ -234,6 +227,52 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Clip {
+            catalog,
+            segment,
+            read,
+            max_framesets,
+            out,
+        } => match load_catalog(&catalog, &segment, read, max_framesets)
+            .and_then(|input| clip::write_clip(&input, &out))
+        {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+/// Read one catalog segment into memory with the caller's reading options.
+fn load_catalog(
+    url: &str,
+    segment: &str,
+    read: CatalogArgs,
+    limit: Option<usize>,
+) -> Result<clip::ReplayInput, String> {
+    #[cfg(feature = "catalog")]
+    match read.imu_noise.as_deref().map(<[f64; 4]>::try_from) {
+        Some(Err(_)) => Err("--imu-noise takes four comma-separated numbers".into()),
+        imu_noise => catalog::load(&catalog::CatalogRequest {
+            url: url.into(),
+            dataset: read.dataset.unwrap_or_default(),
+            segment: segment.into(),
+            cameras: read.cameras,
+            downscale: read.downscale,
+            rig: read.rig,
+            imu: read.imu,
+            imu_noise: imu_noise.and_then(Result::ok),
+            imu_time_shift_ns: read.imu_time_shift_ns,
+            limit,
+        })
+        .map_err(|error| format!("catalog: {error:#}")),
+    }
+    #[cfg(not(feature = "catalog"))]
+    {
+        let _ = (url, segment, read, limit);
+        Err("rebuild slam-rs-cli with --features catalog".into())
     }
 }
 

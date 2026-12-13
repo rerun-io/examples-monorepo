@@ -5421,8 +5421,9 @@ dependencies = [
 
 [[package]]
 name = "re_grpc_server"
-version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
+version = "0.46.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6d83e1463352507070b9030b4c7f66be5d6bce972054a45dd0bda2bb039e35a"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -5444,6 +5445,7 @@ dependencies = [
  "re_quota_channel",
  "re_sdk_types",
  "re_sorbet",
+ "re_tcp",
  "re_tracing",
  "re_uri",
  "re_workspace_hack",
