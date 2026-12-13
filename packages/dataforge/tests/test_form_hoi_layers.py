@@ -286,11 +286,13 @@ def test_floor_rebuild_succeeds_with_raw_dir_absent_and_checks_collisions(
     shutil.rmtree(raw_root)
     assert not raw_root.exists()
 
+    from dataforge.layer_validation import layer_problem
+
     # 1. Standalone CLI rebuilds floor from base alone.
     form_hoi_floor.main(form_hoi_floor.Config(dataset=FormHoiConfig(root=raw_root), force=False))
     floor_path: Path = paths.rrd_path(out_root, layer=form_hoi_layers.FLOOR_LAYER, identity=identity)
     assert floor_path.is_file()
-    assert form_hoi_layers.floor_layer_problem(floor_path, recording_id=identity.recording_id) is None
+    assert layer_problem(floor_path, recording_id=identity.recording_id, spec=form_hoi_layers.FLOOR_SPEC) is None
 
     # 2. Collision with a valid floor skips cleanly; collision with a wrong recording_id raises.
     ds: FormHoiDataset = FormHoiConfig(root=raw_root).setup()
@@ -312,4 +314,4 @@ def test_floor_rebuild_succeeds_with_raw_dir_absent_and_checks_collisions(
         other.write_bytes(b"existing")
     ds.convert(identity, raw_root / episode.sequence_id, force=False)
     assert floor_path.is_file()
-    assert form_hoi_layers.floor_layer_problem(floor_path, recording_id=identity.recording_id) is None
+    assert layer_problem(floor_path, recording_id=identity.recording_id, spec=form_hoi_layers.FLOOR_SPEC) is None

@@ -128,15 +128,11 @@ def _base_clock(base: Path, recording_id: str, *, need_times: bool) -> tuple[str
     return None, num_frames, clocks_ok[0]
 
 
-_EMPTY_SPEC: LayerSpec = LayerSpec()
-
-
 def layer_problem(
     target: Path,
     *,
     recording_id: str,
-    spec: LayerSpec = _EMPTY_SPEC,
-    expected_frames: int | None = None,
+    spec: LayerSpec,
     expected_times_ns: np.ndarray | None = None,
     base: Path | None = None,
 ) -> str | None:
@@ -144,16 +140,15 @@ def layer_problem(
     if not target.is_file() or not target.stat().st_size:
         return "no file"
     try:
-        n_frames: int | None = expected_frames
-        times_ns: np.ndarray | None = expected_times_ns
-        if base is not None and (n_frames is None or (spec.temporal_components and times_ns is None)):
-            base_err, base_frames, base_times = _base_clock(base, recording_id, need_times=bool(spec.temporal_components and times_ns is None))
+        n_frames: int | None
+        times_ns: np.ndarray | None
+        if base is not None:
+            base_err, n_frames, times_ns = _base_clock(base, recording_id, need_times=bool(spec.temporal_components))
             if base_err is not None:
                 return base_err
-            if n_frames is None:
-                n_frames = base_frames
-            if times_ns is None:
-                times_ns = base_times
+        else:
+            times_ns = expected_times_ns
+            n_frames = None if times_ns is None else len(times_ns)
         scan: RrdScan = scan_rrd(target)
         if scan.recording_id != recording_id:
             return f"wrong recording_id {scan.recording_id!r}, expected {recording_id!r}"

@@ -42,7 +42,6 @@ def main(config: Config) -> None:
             layer_problem,
             recording_id=identity.recording_id,
             spec=spec,
-            expected_frames=episode.count,
             expected_times_ns=episode.times_ns,
         )
         if SOMA_LAYER not in pending:

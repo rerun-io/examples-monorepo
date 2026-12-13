@@ -673,8 +673,9 @@ def test_final_sweep_does_not_unlink_a_raw_file_recreated_after_batch_cleanup(
         _cfg: object, _run_start: object, identity: SequenceIdentity, _source: object, _version: object
     ) -> ConvertRecord:
         if identity.parts == ("s1",) and not recreated[0]:
-            # Batch 0 already unlinked own0; recreate it before batch 1 and the final sweep finish.
+            # Batch 0 already unlinked own0 while deferring shared_file; recreate own0 before batch 1 and the final sweep.
             assert not own0.exists()
+            assert shared_file.is_file(), "shared file must stay deferred until the final sweep"
             own0.parent.mkdir(parents=True, exist_ok=True)
             own0.write_bytes(b"recreated-during-run")
             recreated[0] = True
@@ -699,8 +700,8 @@ def test_final_sweep_does_not_unlink_a_raw_file_recreated_after_batch_cleanup(
     monkeypatch.setattr(tier_api, "convert_in_batch", fake_convert_in_batch)
 
     rows = [
-        RemoteSequence("s0", 10, ("s0/own.bin", "shared.bin"), "g0"),
-        RemoteSequence("s1", 10, ("s1/own.bin", "shared.bin"), "g1"),
+        RemoteSequence("s0", 10, ("s0/own.bin",), "g0"),
+        RemoteSequence("s1", 10, ("s1/own.bin",), "g1"),
     ]
     cfg = tier_api.Config(tier="smoke", catalog_url="rerun+http://127.0.0.1:1", dataset=RobocapConfig(root=raw), batch_gb=1e-9, processes=1)
     run_start = start_run(cfg, source=Path(__file__), environment="test")

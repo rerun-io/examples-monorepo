@@ -76,18 +76,13 @@ def write_floor(recording: rr.RecordingStream, base: Path) -> None:
     rr.log(FLOOR_PATH, floor_mesh(*floor_inputs(base)), static=True, recording=recording)
 
 
-def floor_layer_problem(target: Path, *, recording_id: str) -> str | None:
-    """Return a reason ``target`` is not a valid floor layer for ``recording_id``, or None when valid."""
-    return layer_problem(target, recording_id=recording_id, spec=FLOOR_SPEC)
-
-
 def publish_floor(dataset: DataforgeDataset, identity: SequenceIdentity, base: Path, target: Path) -> bool:
     """Write ``floor`` exclusively from ``base``; return False if a valid concurrent write beat us."""
     try:
         with dataset.layer_recording(identity, FLOOR_LAYER, target, exclusive=True) as rec:
             write_floor(rec, base)
     except FileExistsError:
-        if (problem := floor_layer_problem(target, recording_id=identity.recording_id)) is not None:
+        if (problem := layer_problem(target, recording_id=identity.recording_id, spec=FLOOR_SPEC)) is not None:
             raise RuntimeError(f"{target}: concurrent write left invalid {FLOOR_LAYER} ({problem})") from None
         return False
     return True
