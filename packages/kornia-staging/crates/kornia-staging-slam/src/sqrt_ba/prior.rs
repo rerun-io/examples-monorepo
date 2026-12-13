@@ -138,8 +138,8 @@ unsafe fn add_dense_syrk_neon_f32(
                 let col_j = j + jj;
                 let cj = jp.add(col_j * nrows);
                 let nz_j = col_nz[col_j];
-                for r in i..=col_j {
-                    let k_end = col_nz[r].min(nz_j);
+                for (r, &nz_r) in col_nz.iter().enumerate().take(col_j + 1).skip(i) {
+                    let k_end = nz_r.min(nz_j);
                     let acc = dot(
                         std::slice::from_raw_parts(jp.add(r * nrows), k_end),
                         std::slice::from_raw_parts(cj, k_end),
@@ -223,7 +223,7 @@ unsafe fn add_dense_syrk_neon_f32(
 
 /// Bit-exact non-FMA AVX2 row-major outer-product SYRK for `PriorLinearization::add_dense`.
 #[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, clippy::too_many_arguments)]
 #[target_feature(enable = "avx2")]
 unsafe fn add_dense_syrk_avx2_f32(
     j_slice: &[f32],
@@ -289,11 +289,10 @@ unsafe fn add_dense_syrk_avx2_f32(
                 _mm256_storeu_ps(tmp[1].as_mut_ptr(), a1);
                 _mm256_storeu_ps(tmp[2].as_mut_ptr(), a2);
                 _mm256_storeu_ps(tmp[3].as_mut_ptr(), a3);
-                for jj in 0..4 {
+                for (jj, col_tmp) in tmp.iter().enumerate() {
                     let col_j = j + jj;
                     let dst_col = hp.add(col_j * h_rows + i);
-                    for ii in 0..8 {
-                        let v = tmp[jj][ii];
+                    for (ii, &v) in col_tmp.iter().enumerate() {
                         *dst_col.add(ii) += v;
                         *hp.add((i + ii) * h_rows + col_j) += v;
                     }
@@ -304,8 +303,8 @@ unsafe fn add_dense_syrk_avx2_f32(
                 let col_j = j + jj;
                 let cj = jp.add(col_j * nrows);
                 let nz_j = col_nz[col_j];
-                for r in i..=col_j {
-                    let k_end = col_nz[r].min(nz_j);
+                for (r, &nz_r) in col_nz.iter().enumerate().take(col_j + 1).skip(i) {
+                    let k_end = nz_r.min(nz_j);
                     let acc = dot(
                         std::slice::from_raw_parts(jp.add(r * nrows), k_end),
                         std::slice::from_raw_parts(cj, k_end),
@@ -321,8 +320,8 @@ unsafe fn add_dense_syrk_avx2_f32(
         while j < ncols {
             let cj = jp.add(j * nrows);
             let nz_j = col_nz[j];
-            for i in 0..=j {
-                let k_end = col_nz[i].min(nz_j);
+            for (i, &nz_i) in col_nz.iter().enumerate().take(j + 1) {
+                let k_end = nz_i.min(nz_j);
                 let acc = dot(
                     std::slice::from_raw_parts(jp.add(i * nrows), k_end),
                     std::slice::from_raw_parts(cj, k_end),

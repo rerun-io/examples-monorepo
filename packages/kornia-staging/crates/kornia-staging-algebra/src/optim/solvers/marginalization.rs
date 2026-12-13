@@ -240,7 +240,7 @@ unsafe fn reflect_cols_avx2_f32(
     }
     for col_idx in c..ncols {
         let col_full = &mut data[col_idx * rows..(col_idx + 1) * rows];
-        let mut span = spans.as_deref_mut().map(|s| &mut s[col_idx]);
+        let span = spans.as_deref_mut().map(|s| &mut s[col_idx]);
         let (lo, hi, skip_zero) = match &span {
             Some(s) => {
                 let (raw_lo, raw_hi) = (start_row.max(s.0), end_row.min(s.1));
@@ -288,7 +288,7 @@ unsafe fn reflect_cols_avx2_f32(
             *dst.add(j) += factor * *ax_base.add(j);
             j += 1;
         }
-        if let Some(s) = span.as_deref_mut() {
+        if let Some(s) = span {
             s.0 = s.0.min(start_row);
             s.1 = s.1.max(end_row);
         }

@@ -692,7 +692,8 @@ impl<S: Scalar> LinearizationAbsQR<S> {
             .and_then(WorkPool::thread_pool)
             .filter(|tp| tp.current_num_threads() > 1 && blocks.len() >= 64)
         {
-            let results: Vec<Result<Option<([S; 3], S)>, LinearizeError>> = tp.install(|| {
+            type BackSubStep<T> = Result<Option<([T; 3], T)>, LinearizeError>;
+            let results: Vec<BackSubStep<S>> = tp.install(|| {
                 blocks
                     .par_iter()
                     .map(|block| block.compute_back_substitute(pose_inc, pose_inc_is_finite))

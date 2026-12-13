@@ -369,9 +369,8 @@ fn accumulate_chunk_body<S: Scalar>(
                         let col_base = bases4[k];
                         let i = cols4[k];
                         let p = &partials[k];
-                        for offset in start..end {
+                        for (offset, &val) in p.iter().enumerate().take(end).skip(start) {
                             let j = lo + offset;
-                            let val = p[offset];
                             if j < live {
                                 h[col_base + columns[j]] += val;
                             } else {
@@ -390,9 +389,8 @@ fn accumulate_chunk_body<S: Scalar>(
                 let partial = contract1(rows, stride, slot, lo);
                 let start = slot.saturating_sub(lo);
                 let end = (live + 1 - lo).min(LANES);
-                for offset in start..end {
+                for (offset, &val) in partial.iter().enumerate().take(end).skip(start) {
                     let j = lo + offset;
-                    let val = partial[offset];
                     if j < live {
                         h[col_base + columns[j]] += val;
                     } else {
@@ -888,11 +886,11 @@ unsafe fn accumulate_pose6_avx2_f32(
         *b_ptr.add(base_i + 4) += _mm_cvtss_f32(b_hi);
         *b_ptr.add(base_i + 5) += _mm_cvtss_f32(_mm_movehdup_ps(b_hi));
         let mut tmp = [0.0f32; 8];
-        for k in 0..6 {
-            std::arch::x86_64::_mm256_storeu_ps(tmp.as_mut_ptr(), diag[k]);
+        for (k, &dk) in diag.iter().enumerate() {
+            std::arch::x86_64::_mm256_storeu_ps(tmp.as_mut_ptr(), dk);
             let hp = h_ptr.add((base_i + k) * n + base_i);
-            for l in k..6 {
-                *hp.add(l) += tmp[l];
+            for (l, &val) in tmp.iter().enumerate().take(6).skip(k) {
+                *hp.add(l) += val;
             }
         }
         let mut pj = pi + 1;
@@ -948,10 +946,10 @@ unsafe fn accumulate_pose6_avx2_f32(
                 acc[4] = _mm256_fmadd_ps(_mm256_broadcast_ss(&*rp.add(off_i + 4)), vj, acc[4]);
                 acc[5] = _mm256_fmadd_ps(_mm256_broadcast_ss(&*rp.add(off_i + 5)), vj, acc[5]);
             }
-            for k in 0..6 {
+            for (k, &ak) in acc.iter().enumerate() {
                 let hp = h_ptr.add((base_i + k) * n + base_j);
-                let lo = _mm256_castps256_ps128(acc[k]);
-                let hi = _mm256_extractf128_ps(acc[k], 1);
+                let lo = _mm256_castps256_ps128(ak);
+                let hi = _mm256_extractf128_ps(ak, 1);
                 _mm_storeu_ps(hp, _mm_add_ps(_mm_loadu_ps(hp), lo));
                 *hp.add(4) += _mm_cvtss_f32(hi);
                 *hp.add(5) += _mm_cvtss_f32(_mm_movehdup_ps(hi));

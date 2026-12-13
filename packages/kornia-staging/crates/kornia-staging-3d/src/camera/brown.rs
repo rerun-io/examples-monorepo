@@ -136,7 +136,7 @@ impl<S: Scalar> BrownConrady<S> {
                     std::array::from_fn(|i| m[r][0] * local[0][i] + m[r][1] * local[1][i])
                 });
             }
-            if let Some(intrinsic) = ji.as_deref_mut() {
+            if let Some(intrinsic) = ji {
                 let prev = *intrinsic;
                 *intrinsic = std::array::from_fn(|r| {
                     std::array::from_fn(|i| m[r][0] * prev[0][i] + m[r][1] * prev[1][i])
