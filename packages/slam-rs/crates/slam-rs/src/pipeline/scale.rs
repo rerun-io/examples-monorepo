@@ -6,16 +6,26 @@ use std::collections::VecDeque;
 
 #[derive(Debug, Default)]
 pub(super) struct Window {
-    pub samples: VecDeque<Popped<f64>>,
+    samples: VecDeque<Popped<f64>>,
     poses: Vec<NavState<f64>>,
     start: Option<i64>,
     next: usize,
-    pub corrections: Vec<(i64, f64, f64)>,
 }
 
 impl Window {
     pub fn active(&self, times: &[f64]) -> bool {
         self.next < times.len()
+    }
+
+    pub fn push_imu(&mut self, sample: Popped<f64>) {
+        self.samples.push_back(sample);
+        while self
+            .samples
+            .front()
+            .is_some_and(|s| sample.0 - s.0 > 15_000_000_000)
+        {
+            self.samples.pop_front();
+        }
     }
 
     pub fn observe(
@@ -34,31 +44,27 @@ impl Window {
             return None;
         }
         self.next += 1;
-        let fit = self.fit(calib);
+        let noise = imu::NoiseModel::per_step(calib);
+        let mut samples = self.samples.iter().copied();
+        let mut pending = None;
+        let edges: Option<Vec<_>> = self
+            .poses
+            .windows(2)
+            .map(|pair| {
+                let (t, u) = (pair[0].timestamp_ns, pair[1].timestamp_ns);
+                let mut edge =
+                    IntegratedImuMeasurement::new(t, &Vector3::zeros(), &Vector3::zeros());
+                pending = imu::accumulate(&mut edge, pending, || samples.next(), t, u, Some(noise))
+                    .ok()?;
+                Some(edge)
+            })
+            .collect();
+        let fit = edges.and_then(|e| solve(&self.poses, &e, calib.gravity_ms2));
         // Windows on either side of a correction have different length units.
         self.poses.clear();
         self.samples.retain(|s| s.0 >= state.t_ns);
         let (scale, sigma) = fit?;
-        if scale.ln().abs() > 0.02 && scale.ln().abs() > 3. * sigma {
-            self.corrections.push((state.t_ns, scale, sigma));
-            return Some(scale);
-        }
-        None
-    }
-
-    fn fit(&self, calib: &crate::calib::Calibration<f64>) -> Option<(f64, f64)> {
-        let noise = imu::NoiseModel::per_step(calib);
-        let mut samples = self.samples.iter().copied();
-        let mut pending = None;
-        let mut edges = Vec::new();
-        for pair in self.poses.windows(2) {
-            let (t, u) = (pair[0].timestamp_ns, pair[1].timestamp_ns);
-            let mut edge = IntegratedImuMeasurement::new(t, &Vector3::zeros(), &Vector3::zeros());
-            pending =
-                imu::accumulate(&mut edge, pending, || samples.next(), t, u, Some(noise)).ok()?;
-            edges.push(edge);
-        }
-        solve(&self.poses, &edges, calib.gravity_ms2)
+        (scale.ln().abs() > 0.02 && scale.ln().abs() > 3. * sigma).then_some(scale)
     }
 }
 

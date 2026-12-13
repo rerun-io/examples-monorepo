@@ -243,9 +243,6 @@ pub struct VioConfig {
     /// covariance on the resulting partial steps.
     #[serde(rename = "port.imu_noise_per_step")]
     pub port_imu_noise_per_step: bool,
-    /// Browser frame and motion timestamps can come from different clocks.
-    #[serde(rename = "port.online_time_sync")]
-    pub port_online_time_sync: bool,
     /// The end-of-step hold alone introduces an 8 ms lag at 60 Hz.
     #[serde(rename = "port.imu_centered_hold")]
     pub port_imu_centered_hold: bool,
@@ -481,7 +478,6 @@ impl Default for VioConfig {
             port_frontend_lag: false,
             port_klt_exit_step_px: None,
             port_imu_noise_per_step: false,
-            port_online_time_sync: false,
             port_imu_centered_hold: false,
 
             vio_linearization_type: LinearizationType::AbsQr,

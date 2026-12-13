@@ -94,37 +94,37 @@ impl MonoRecovery {
         }
     }
 
-    fn check(&mut self, p: &mut VioPose) -> Result<(), Divergence> {
-        if let Some(reason) = p.divergence(self.last.as_ref(), &self.limits) {
-            return Err(reason);
-        }
-        let pose = pose_from_xyzw(&p.world_from_rig).ok_or(Divergence::NonFinite)?;
-        if self.last.is_none() {
-            self.align = self.last_world.map(|last| last * pose.inverse());
-        }
-        self.last = Some(*p);
-        if let Some(transform) = self.align {
-            p.world_from_rig = pose_to_xyzw(&(transform * pose));
-            p.velocity = (transform.rotation * Vector3::from(p.velocity)).into();
-        }
-        Ok(())
-    }
-
     pub fn inspect(&mut self, result: &mut VioResult) -> Option<Divergence> {
         let pose = result.pose.as_mut()?;
         let t = result.t_ns;
-        if let Err(reason) = self.check(pose) {
-            // A restart discards the local jump reference but retains the published anchor.
-            self.last = None;
-            self.hold = None;
-            self.resets.push((t, reason));
-            result.pose = None;
-            result.status = VioStatus::NoVisualFeatures;
-            return Some(reason);
+        let checked = pose
+            .divergence(self.last.as_ref(), &self.limits)
+            .map_or_else(
+                || pose_from_xyzw(&pose.world_from_rig).ok_or(Divergence::NonFinite),
+                Err,
+            );
+        let raw_pose = match checked {
+            Ok(p) => p,
+            Err(reason) => {
+                // A restart discards the local jump reference but retains the published anchor.
+                self.last = None;
+                self.hold = None;
+                self.resets.push((t, reason));
+                result.pose = None;
+                result.status = VioStatus::NoVisualFeatures;
+                return Some(reason);
+            }
+        };
+        if self.last.is_none() {
+            self.align = self.last_world.map(|last| last * raw_pose.inverse());
+        }
+        self.last = Some(*pose);
+        if let Some(transform) = self.align {
+            pose.world_from_rig = pose_to_xyzw(&(transform * raw_pose));
+            pose.velocity = (transform.rotation * Vector3::from(pose.velocity)).into();
         }
         if let Some(motion) = Motion::recent(&self.imu, t).filter(|m| m.count >= 5) {
-            let std = motion.accel_std;
-            let rate = motion.gyro_rms;
+            let (std, rate) = (motion.accel_std, motion.gyro_rms);
             if std > 3. {
                 self.shock_until = Some(t + WINDOW_NS);
             }
@@ -160,50 +160,42 @@ impl MonoRecovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tracking(t_ns: i64, x: f64, speed: f64, bias: f64) -> VioResult {
+        VioResult {
+            t_ns,
+            status: VioStatus::Tracking,
+            pose: Some(VioPose {
+                world_from_rig: [x, 0., 0., 0., 0., 0., 1.],
+                velocity: [speed, 0., 0.],
+                accel_bias: [bias, 0., 0.],
+                gyro_bias: [0.; 3],
+            }),
+        }
+    }
+
     #[test]
     fn a_handheld_restart_uses_the_last_physical_pose() {
         let mut guard = MonoRecovery::for_config(&crate::config::VioConfig {
             vio_handheld: true,
             ..Default::default()
         });
-        let mut pose = VioResult {
-            t_ns: 0,
-            status: VioStatus::Tracking,
-            pose: Some(VioPose {
-                world_from_rig: [1., 0., 0., 0., 0., 0., 1.],
-                velocity: [0.; 3],
-                accel_bias: [0.; 3],
-                gyro_bias: [0.; 3],
-            }),
-        };
+        let mut pose = tracking(0, 1., 0., 0.);
         assert_eq!(guard.inspect(&mut pose), None);
         for i in 1..=10 {
             guard.push_imu(i * 10_000_000, [0.; 3], [0., 0., 20. * (i % 2) as f64]);
         }
-        let mut withheld = pose;
-        withheld.t_ns = 100_000_000;
-        if let Some(p) = &mut withheld.pose {
-            p.world_from_rig[0] = 1.02;
-        }
+        let mut withheld = tracking(100_000_000, 1.02, 0., 0.);
         assert_eq!(guard.inspect(&mut withheld), None);
         assert!(withheld.pose.is_none());
         for (t_ns, speed, bias) in [(110_000_000, 0.1, 0.5), (120_000_000, 3., 0.)] {
-            let mut bad = pose;
-            bad.t_ns = t_ns;
-            if let Some(p) = &mut bad.pose {
-                p.world_from_rig[0] = 1.1;
-                p.accel_bias[0] = bias;
-                p.velocity[0] = speed;
-            }
+            let mut bad = tracking(t_ns, 1.1, speed, bias);
             assert!(guard.inspect(&mut bad).is_some());
             assert!(bad.pose.is_none());
         }
-        pose.t_ns = 2_000_000_000;
-        if let Some(p) = &mut pose.pose {
-            p.world_from_rig[0] = 0.;
-        }
-        assert_eq!(guard.inspect(&mut pose), None);
-        assert_eq!(pose.pose.map(|p| p.world_from_rig[0]), Some(1.));
+        let mut recovered = tracking(2_000_000_000, 0., 0., 0.);
+        assert_eq!(guard.inspect(&mut recovered), None);
+        assert_eq!(recovered.pose.map(|p| p.world_from_rig[0]), Some(1.));
     }
 
     #[test]
@@ -211,16 +203,7 @@ mod tests {
         let mut guard = MonoRecovery::default();
         let mut report = |t_ns, x, speed| {
             guard.push_imu(t_ns, [0.; 3], [0., 0., 9.81]);
-            let mut result = VioResult {
-                status: VioStatus::Tracking,
-                t_ns,
-                pose: Some(VioPose {
-                    world_from_rig: [x, 0., 0., 0., 0., 0., 1.],
-                    velocity: [speed, 0., 0.],
-                    accel_bias: [0.; 3],
-                    gyro_bias: [0.; 3],
-                }),
-            };
+            let mut result = tracking(t_ns, x, speed, 0.);
             assert_eq!(guard.inspect(&mut result), None);
             result.pose.map(|pose| pose.world_from_rig[0])
         };
@@ -240,16 +223,7 @@ mod tests {
     fn recovery_anchors_a_new_world_at_the_last_good_pose() {
         let mut guard = MonoRecovery::default();
         let mut report = |x| {
-            let mut result = VioResult {
-                t_ns: 0,
-                status: VioStatus::Tracking,
-                pose: Some(VioPose {
-                    world_from_rig: [x, 0., 0., 0., 0., 0., 1.],
-                    velocity: [0.; 3],
-                    accel_bias: [0.; 3],
-                    gyro_bias: [0.; 3],
-                }),
-            };
+            let mut result = tracking(0, x, 0., 0.);
             (
                 guard.inspect(&mut result),
                 result.pose.map(|p| p.world_from_rig[0]),

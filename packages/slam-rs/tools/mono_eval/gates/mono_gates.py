@@ -62,7 +62,6 @@ class Config:
     euroc_gt: Path | None = None
     arkit: Path | None = None
     cpu: Path | None = None
-    r2: Path | None = None
 
 
 @serde
@@ -100,16 +99,11 @@ class Score:
     diverged: bool = True
 
 
-def score(name: str, clip: Clip, folder: Path, tr: Times, pr: Points, span: int, r2: bool = False) -> Score:
+def score(name: str, clip: Clip, folder: Path, tr: Times, pr: Points, span: int) -> Score:
     rows = np.loadtxt(folder / "poses.csv", delimiter=",", skiprows=1, ndmin=2)
-    if r2:
-        resets = (folder / "log").read_text().count("watchdog restart")
-        wall = float(rows[:, 9].sum() / 1000)
-        rows = rows[rows[:, 1] == 1][:, [0, 2, 3, 4]]
-    else:
-        summary = from_json(Summary, (folder / "summary.json").read_text())
-        resets = len(summary.resets or [])
-        wall = summary.wall_s
+    summary = from_json(Summary, (folder / "summary.json").read_text())
+    resets = len(summary.resets or [])
+    wall = summary.wall_s
     rss = int((folder / "rss").read_text()) if (folder / "rss").exists() else 0
     base = Score(name, clip.framesets, wall, rss, 100 * len(rows) / clip.framesets, resets)
     if len(rows) < 3:
@@ -152,56 +146,25 @@ def whole_test(rows: list[Score]) -> list[Score]:
     return [r for r in rows if r.name in WHOLE_TEST_NAMES]
 
 
-def replay(c: Config, folder: Path, config: Path, clip: Clip, stream, legacy: bool = False, camera: int | None = None) -> None:
+def replay(c: Config, folder: Path, config: Path, clip: Clip, stream, camera: int | None = None) -> None:
     (folder / "clip.json").write_text(to_json(clip))
     args = [
-        str(c.bin),
-        "replay",
-        "--clip",
-        str(folder),
-        "--frames",
-        "-",
-        "--stream-frames",
-        "--config",
-        str(config),
-        "--backend",
-        c.backend,
-        "--threads",
-        "1",
-        "--no-gba",
-        "--out",
-        str(folder / "poses.csv"),
-        "--summary",
-        str(folder / "summary.json"),
+        str(c.bin), "replay", "--clip", str(folder), "--frames", "-", "--stream-frames",
+        "--config", str(config), "--backend", c.backend, "--threads", "1", "--no-gba",
+        "--out", str(folder / "poses.csv"), "--summary", str(folder / "summary.json"),
     ]
     if camera is not None:
         args.extend(["--out-camera", str(camera)])
-    if legacy:
-        root = c.clips.parents[1]
-        args = [
-            str(c.r2),
-            str(root / "mono_msdmg_config.json"),
-            str(root / "mono-phone-web.json"),
-            str(folder / "calib.json"),
-            str(folder / "imu.csv"),
-            str(folder / "clip.json"),
-            "/dev/stdin",
-            str(clip.framesets),
-            "1",
-            "1",
-            str(clip.framesets),
-            str(folder / "poses.csv"),
-        ]
     if sys.platform == "linux":
         args = ["/usr/bin/time", "-f", "%M", "-o", str(folder / "rss"), *args]
     with (folder / "log").open("w") as log:
         subprocess.run(args, stdin=stream, stdout=log, stderr=log, check=True)
 
 
-def phone(c: Config, key: str, offset: int, legacy: bool = False) -> Score:
+def phone(c: Config, key: str, offset: int) -> Score:
     src = c.clips / key
     name = f"{key}_{offset}"
-    folder = c.out / (("r2_" if legacy else "") + name)
+    folder = c.out / name
     folder.mkdir(parents=True, exist_ok=True)
     orig = from_json(Clip, (src / "clip.json").read_text())
     t = orig.frame_t_ns
@@ -217,12 +180,12 @@ def phone(c: Config, key: str, offset: int, legacy: bool = False) -> Score:
     skip = first * int(np.prod(orig.resolution_wh[0]))
     with subprocess.Popen(["tail", "-c", f"+{skip + 1}", src / "frames.u8"], stdout=subprocess.PIPE) as tail:
         try:
-            # ARKit records the camera centre. The two legacy binaries assume coincident origins.
-            replay(c, folder, c.config, clip, tail.stdout, legacy, camera=0 if c.r2 is None else None)
+            # ARKit records the camera centre.
+            replay(c, folder, c.config, clip, tail.stdout, camera=0)
         finally:
             tail.stdout.close()
     tr, pr = reference(c.traj / f"{key}.traj", clip.uptime_epoch_seconds)
-    return score(name, clip, folder, np.rint(tr * 1e9).astype(np.int64), pr, 10, legacy)
+    return score(name, clip, folder, np.rint(tr * 1e9).astype(np.int64), pr, 10)
 
 
 def reference(traj: Path, epoch_s: float) -> tuple[np.ndarray, np.ndarray]:
@@ -282,10 +245,6 @@ def phones(c: Config) -> list[Score]:
         rows = list(pool.map(lambda pair: phone(c, *pair), jobs))
         (c.out / "scores.json").write_text(to_json(rows))
         m = metrics(rows)
-        if c.gate == "G0":
-            legacy = list(pool.map(lambda pair: phone(c, *pair, legacy=True), jobs))
-            (c.out / "r2.json").write_text(to_json(legacy))
-            gate(c, "G0", dict(bootstrap=m, r2=metrics(legacy), test=metrics(whole_test(rows)), r2_test=metrics(whole_test(legacy))), {}, {})
         if c.gate == "all" or "G2" in c.gate:
             gate(c, "G2", m, dict(init=(36, 36), tti=(0, 1.2), p90=(0, 3), maximum=(0, 5)), dict(x1=[1.02, 2.73, 4.47]))
         if c.gate == "all" or "G3" in c.gate:

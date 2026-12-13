@@ -161,7 +161,6 @@ pub struct BootstrapReport {
     pub accepted_at_t_ns: Option<i64>,
     /// Framesets replayed into the fresh estimator.
     pub replayed: usize,
-    pub accept_solve_ms: Option<f64>,
 }
 
 /// Why the bootstrap stopped.
@@ -524,12 +523,9 @@ impl InertialBootstrap {
         if t_ns - first < self.window_ns {
             return Ok(BootstrapStep::Buffering);
         }
-        let start = std::time::Instant::now();
         let (outcome, tracks) = self.attempt()?;
-        let solve_ms = start.elapsed().as_secs_f64() * 1000.;
         self.record(&outcome, tracks);
         if let Some(solution) = outcome.accepted() {
-            self.report.accept_solve_ms = Some(solve_ms);
             let velocity_sigma: f64 = outcome
                 .quality
                 .scale_sigma

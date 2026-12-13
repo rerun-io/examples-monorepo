@@ -112,26 +112,6 @@ pub(super) fn replay(
     let config: VioConfig = VioConfig::from_json_str(&config_text)
         .map_err(|error| format!("{}: {error:?}", config_path.display()))?;
     let mut recovery = (clip.num_cameras == 1).then(|| slam_rs::MonoRecovery::for_config(&config));
-    let mut attempts = 0usize;
-    let mut rejected = std::collections::BTreeMap::new();
-    let mut first_start = None;
-    let mut first_solve_ms = None;
-    let mut corrections = Vec::new();
-    // A reset destroys the estimator report. Keep only the counters and first solve.
-    let mut record_run = |vio: &Vio<f32>| {
-        if let Some(report) = vio.bootstrap_report() {
-            attempts += report.attempts.len();
-            first_start = first_start.or(report.start_t_ns);
-            first_solve_ms = first_solve_ms.or(report.accept_solve_ms);
-            for a in report.attempts.iter().filter(|a| !a.accepted()) {
-                let reason = slam_rs::bootstrap::verdict_name(&a.verdict);
-                *rejected.entry(reason).or_insert(0usize) += 1;
-            }
-        }
-        for (t, s, sigma) in vio.scale_corrections() {
-            corrections.push(serde_json::json!({"t_ns": t, "s": s, "sigma": sigma}));
-        }
-    };
     let framesets = clip.framesets;
     let frameset_bytes: usize = clip.resolution_wh.iter().map(|&(w, h)| w * h).sum();
 
@@ -221,7 +201,6 @@ pub(super) fn replay(
             .and_then(|g| g.inspect(&mut result))
             .is_some()
         {
-            record_run(&vio);
             vio.reset().map_err(|e| e.to_string())?;
         }
         let done: Instant = Instant::now();
@@ -276,7 +255,6 @@ pub(super) fn replay(
             counts.without_images, counts.images_stripped,
         );
     }
-    record_run(&vio);
     let resets: Vec<_> = recovery
         .iter()
         .flat_map(|g| &g.resets)
@@ -321,16 +299,7 @@ pub(super) fn replay(
         "load_s": load_s,
         "io_read_s": io_read_s,
         "setup_s": setup_s,
-        "first_frame_t_ns": clip.frame_t_ns.first(),
-        "first_tracking_t_ns": raw.first().map(|p| p.0),
-        "bootstrap": {
-            "attempts": attempts,
-            "rejected": rejected,
-            "accepted_window_start_t_ns": first_start,
-            "accept_solve_ms": first_solve_ms,
-        },
         "resets": resets,
-        "scale_corrections": corrections,
         "wall_s": wall_s,
         "total_wall_s": total_wall_s,
         "real_time_factor": if wall_s > 0.0 { clip_duration_s / wall_s } else { 0.0 },
