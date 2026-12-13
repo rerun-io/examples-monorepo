@@ -84,3 +84,11 @@ def test_cache_size_preserves_small_cards() -> None:
     assert cache_capacity(6 << 30) == 512
     assert cache_capacity(16 << 30) == 2048
     assert cache_capacity(80 << 30) == 2048
+
+
+def test_reclaimable_unified_memory_keeps_every_image_resident() -> None:
+    from colsfm.flexglue_trt import cache_capacity
+
+    capacity = cache_capacity(5 << 30, shared_available_bytes=32 << 30)
+    pairs = [(i, i + 1) for i in range(1847)] + [(i, i + 900) for i in range(900)]
+    assert _run(pairs, capacity).encoded == 1848

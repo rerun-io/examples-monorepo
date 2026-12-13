@@ -75,9 +75,24 @@ MATCHER_MAX_KEYPOINTS: Final[int] = 4096
 FEATURE_CACHE_IMAGES: Final[int] = 512
 """Dense feature maps kept on the GPU (4 MB each, 2 GB): a few hundred rig frames of sequential pairs stay resident."""
 
-def cache_capacity(free_bytes: int) -> int:
+
+def cache_capacity(free_bytes: int, *, shared_available_bytes: int = 0) -> int:
     """Allow 8 GiB for dense maps only when at least as much remains for inference."""
-    return 2048 if free_bytes >= 16 << 30 else FEATURE_CACHE_IMAGES
+    return 2048 if max(free_bytes, shared_available_bytes) >= 16 << 30 else FEATURE_CACHE_IMAGES
+
+
+def gpu_cache_capacity() -> int:
+    """Account for reclaimable page cache only on systems where CUDA shares host RAM."""
+    free, total = torch.cuda.mem_get_info()
+    available: int = 0
+    if torch.cuda.get_device_properties(torch.cuda.current_device()).is_integrated:
+        # On Linux cudaMemGetInfo can exclude clean file pages, including the input videos.
+        with Path("/proc/meminfo").open() as memory:
+            for line in memory:
+                if line.startswith("MemAvailable:"):
+                    available = min(total, int(line.split()[1]) * 1024)
+                    break
+    return cache_capacity(free, shared_available_bytes=available)
 
 
 DESCRIPTOR_BATCH: Final[int] = 8
@@ -440,7 +455,7 @@ class FlexGlueRunner:
             TensorRtDynamicRuntime(descriptor),
             tuple(TensorRtDynamicRuntime(matcher) for _ in range(MATCHER_STREAMS)),
             device=torch.device("cuda"),
-            cache_images=cache_capacity(torch.cuda.mem_get_info()[0]) if cache_images is None else cache_images,
+            cache_images=gpu_cache_capacity() if cache_images is None else cache_images,
         )
 
     @classmethod
@@ -707,7 +722,7 @@ def _match_pairs_flexglue(
     )
     print(
         f"colsfm.matching[flexglue-{options.inference_runtime}]: {report.summary()} | matching and verification {report.elapsed_seconds:.1f} s for {len(pairs)} pairs, "
-        f"{flexglue.descriptor_images} images in {flexglue.descriptor_runs} descriptor batches, spatial cap dropped "
+        f"{flexglue.descriptor_images} images in {flexglue.descriptor_runs} descriptor batches (cache {flexglue.cache_images}), spatial cap dropped "
         f"{num_capped} inlier matches, {flexglue.nonfinite_pairs} pairs with a non-finite covisibility"
     )
     return report
