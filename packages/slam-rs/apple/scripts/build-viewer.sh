@@ -50,5 +50,5 @@ RC=$(cat "$DONE")
 if [ "$RC" != 0 ]; then grep -E "error:|duplicate symbol|BUILD FAILED|Undefined" "$LOG" | sort | uniq -c | sort -rn | head -30; echo "RESULT: build failed rc=$RC log=$LOG"; exit 1; fi
 APP="$DERIVED/Build/Products/$PRODUCTS/SlamViewer.app"
 ls -l "$APP/SlamViewer" | awk '{print "binary bytes", $5}'
-if [ $SIM = 1 ]; then xcrun simctl install "$UDID" "$APP"; else xcrun devicectl device install app --device "$UDID" "$APP" 2>&1 | tail -1; fi
+if [ $SIM = 1 ]; then xcrun simctl install "$UDID" "$APP"; else xcrun devicectl device install app --device "$UDID" "$APP" > "$DERIVED/install.log" 2>&1 || { tail -3 "$DERIVED/install.log"; echo "RESULT: built, install failed (app: $APP)"; exit 1; }; fi
 echo "RESULT: installed"
