@@ -1,4 +1,9 @@
-//! Big.LITTLE thread affinity and `uclamp.min` on Linux ARM SoCs (`SLAM_RS_NO_PIN=1` opts out).
+//! Big.LITTLE thread affinity and `uclamp.min` on Linux ARM SoCs.
+//!
+//! `SLAM_RS_RESERVED_CPUS` (for example `4,5` or `4-5`) lists CPUs that this
+//! process must never pin to, such as cores a robot reserves for its real-time
+//! control. `SLAM_RS_NO_PIN=1` turns off affinity pinning; the `uclamp.min`
+//! boost does not depend on it.
 
 use std::sync::OnceLock;
 
@@ -37,10 +42,67 @@ fn intersect_cpus(target: &[usize], allowed: &[usize]) -> Vec<usize> {
 
 fn allowed_subset(target: &[usize]) -> Vec<usize> {
     #[cfg(target_os = "linux")]
-    if let Some(allowed) = initial_affinity_cpus() {
-        return intersect_cpus(target, allowed);
+    let target: Vec<usize> = match initial_affinity_cpus() {
+        Some(allowed) => intersect_cpus(target, allowed),
+        None => target.to_vec(),
+    };
+    without_reserved(&target, reserved_cpus())
+}
+
+/// Parse a CPU list such as `4,5` or `0-2,6`. Malformed items are skipped with a warning.
+fn parse_cpu_list(text: &str) -> Vec<usize> {
+    let mut cpus: Vec<usize> = Vec::new();
+    for item in text.split(',').map(str::trim).filter(|item| !item.is_empty()) {
+        let range = match item.split_once('-') {
+            Some((first, last)) => first.trim().parse::<usize>().ok().zip(last.trim().parse::<usize>().ok()),
+            None => item.parse::<usize>().ok().map(|cpu| (cpu, cpu)),
+        };
+        match range {
+            Some((first, last)) if first <= last => cpus.extend(first..=last),
+            _ => log::warn!("slam-rs: ignoring malformed SLAM_RS_RESERVED_CPUS item {item:?}"),
+        }
     }
-    target.to_vec()
+    cpus.sort_unstable();
+    cpus.dedup();
+    cpus
+}
+
+fn reserved_cpus() -> &'static [usize] {
+    static RESERVED: OnceLock<Vec<usize>> = OnceLock::new();
+    RESERVED.get_or_init(|| {
+        std::env::var("SLAM_RS_RESERVED_CPUS")
+            .map(|text| parse_cpu_list(&text))
+            .unwrap_or_default()
+    })
+}
+
+fn without_reserved(target: &[usize], reserved: &[usize]) -> Vec<usize> {
+    target
+        .iter()
+        .copied()
+        .filter(|cpu| !reserved.contains(cpu))
+        .collect()
+}
+
+/// The CPUs a thread that wants `preferred` may be pinned to: `preferred` inside the
+/// allowed mask, or, when none of those is left, the other cluster (`spill`). Never a
+/// reserved CPU. Empty means do not pin.
+#[cfg(any(target_os = "linux", test))]
+fn pin_targets(
+    preferred: &[usize],
+    spill: &[usize],
+    allowed: Option<&[usize]>,
+    reserved: &[usize],
+) -> Vec<usize> {
+    let usable = |cpus: &[usize]| {
+        let inside: Vec<usize> = match allowed {
+            Some(mask) => intersect_cpus(cpus, mask),
+            None => cpus.to_vec(),
+        };
+        without_reserved(&inside, reserved)
+    };
+    let first = usable(preferred);
+    if first.is_empty() { usable(spill) } else { first }
 }
 
 #[cfg(target_os = "linux")]
@@ -113,6 +175,29 @@ fn pin_cpus_within(target: &[usize], allowed: Option<&[usize]>) -> bool {
         );
         return false;
     }
+    // SAFETY: pid 0 targets the calling thread; cpus are bounds-checked.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for &cpu in &effective {
+            if cpu < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(cpu, &mut set);
+            }
+        }
+        let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+    true
+}
+
+/// Ask the scheduler to treat the calling thread as needing a big core (`uclamp.min`).
+///
+/// GPU-lane threads block on the device for part of every frame, so their tracked
+/// utilisation stays low and EAS keeps them on little cores, where the estimator runs
+/// about 3x slower (K1: 2.6 vs 0.8 ms per frame). Some kernels (Android GKI) refuse
+/// this to unprivileged processes; the call then has no effect, and pinning is what
+/// keeps the thread on a big core.
+#[cfg(target_os = "linux")]
+fn boost_calling_thread() {
     #[repr(C)]
     struct SchedAttr {
         size: u32,
@@ -139,30 +224,30 @@ fn pin_cpus_within(target: &[usize], allowed: Option<&[usize]>) -> bool {
         sched_util_min: 1024,
         sched_util_max: 1024,
     };
-    // SAFETY: pid 0 targets the calling thread; cpus are bounds-checked; `attr` is initialized.
+    // SAFETY: pid 0 targets the calling thread; `attr` is initialized.
     unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        for &cpu in &effective {
-            if cpu < libc::CPU_SETSIZE as usize {
-                libc::CPU_SET(cpu, &mut set);
-            }
-        }
-        let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
         let _ = libc::syscall(libc::SYS_sched_setattr, 0, std::ptr::addr_of!(attr), 0u32);
     }
-    true
 }
 
 #[cfg(target_os = "linux")]
-fn pin_and_boost(pick: fn(&CoreLayout) -> &[usize]) {
-    let disabled = std::env::var_os("SLAM_RS_NO_PIN").is_some_and(|v| v != "0" && !v.is_empty());
-    let Some(layout) = (!disabled).then(detect_big_little).flatten() else {
+fn pin_and_boost(pick: fn(&CoreLayout) -> &[usize], spill: fn(&CoreLayout) -> &[usize], boost_unpinned: bool) {
+    let Some(layout) = detect_big_little() else {
         return;
     };
+    let no_pin = std::env::var_os("SLAM_RS_NO_PIN").is_some_and(|v| v != "0" && !v.is_empty());
+    if no_pin {
+        if boost_unpinned {
+            boost_calling_thread();
+        }
+        return;
+    }
     // Snapshot the process's initial allowed affinity once before any thread pins itself.
     let allowed = initial_affinity_cpus();
-    let _ = pin_cpus_within(pick(layout), allowed);
+    let targets = pin_targets(pick(layout), spill(layout), allowed, reserved_cpus());
+    if pin_cpus_within(&targets, allowed) {
+        boost_calling_thread();
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -180,7 +265,7 @@ fn set_darwin_qos(class: u32) {
 
 pub(crate) fn tune_worker_thread() {
     #[cfg(target_os = "linux")]
-    pin_and_boost(|l| &l.big);
+    pin_and_boost(|l| &l.big, |l| &l.little, true);
     // QOS_CLASS_USER_INTERACTIVE (0x21) keeps VIO/frontend/GBA on Apple Silicon P-cores.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     set_darwin_qos(0x21);
@@ -188,8 +273,9 @@ pub(crate) fn tune_worker_thread() {
 
 #[cfg(feature = "backend")]
 pub(crate) fn tune_little_worker_thread() {
+    // Unpinned, a boost would pull these background workers onto the big cores.
     #[cfg(target_os = "linux")]
-    pin_and_boost(|l| &l.little);
+    pin_and_boost(|l| &l.little, |l| &l.big, false);
     // QOS_CLASS_UTILITY (0x11) routes async loop closing to Apple Silicon E-cores.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     set_darwin_qos(0x11);
@@ -221,6 +307,41 @@ mod tests {
             assert_eq!(layout.little, want_little);
         }
         assert!(partition_by_capacity(&[(0, 1024), (1, 1024)]).is_none());
+    }
+
+    #[test]
+    fn parse_cpu_list_reads_items_and_ranges() {
+        assert_eq!(parse_cpu_list("4,5"), vec![4, 5]);
+        assert_eq!(parse_cpu_list(" 5 , 4-5,0-1 "), vec![0, 1, 4, 5]);
+        assert_eq!(parse_cpu_list("x,3,7-6,"), vec![3]);
+        assert!(parse_cpu_list("").is_empty());
+    }
+
+    #[test]
+    fn pin_targets_never_include_reserved_cpus() {
+        // QCS8550 (Booster K1): big = A715/A710 + X3 (3..=7), little = A510 (0..=2);
+        // the robot's real-time control owns cores 4 and 5.
+        let big = [3, 4, 5, 6, 7];
+        let little = [0, 1, 2];
+        let reserved = [4, 5];
+        assert_eq!(pin_targets(&big, &little, None, &reserved), vec![3, 6, 7]);
+        // An allowed mask that still contains the reserved cores does not bring them back.
+        let mask = [0, 1, 2, 3, 4, 5, 6, 7];
+        assert_eq!(pin_targets(&big, &little, Some(&mask), &reserved), vec![3, 6, 7]);
+        // With no usable big core left, the thread spills to the little cluster, never to 4-5.
+        assert_eq!(pin_targets(&[4, 5], &little, Some(&mask), &reserved), vec![0, 1, 2]);
+        assert!(pin_targets(&[4, 5], &[5], Some(&mask), &reserved).is_empty());
+        // Little workers stay off the reserved cores too.
+        assert_eq!(pin_targets(&little, &big, Some(&[0, 3, 4]), &reserved), vec![0]);
+        assert_eq!(pin_targets(&[1, 2], &big, Some(&[0, 3, 4]), &reserved), vec![3]);
+        // Nothing reserved: the previous behaviour.
+        assert_eq!(pin_targets(&big, &little, Some(&[0, 3, 7]), &[]), vec![3, 7]);
+        for targets in [
+            pin_targets(&big, &little, Some(&mask), &reserved),
+            pin_targets(&little, &big, Some(&mask), &reserved),
+        ] {
+            assert!(targets.iter().all(|cpu| !reserved.contains(cpu)), "{targets:?}");
+        }
     }
 
     #[test]
