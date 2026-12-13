@@ -63,9 +63,6 @@ FlexGlue and remaining pairs to batched FP16 LightGlue+ over the top 512 RaCo ke
 
 ### Visual-inertial refinement
 
-For the local Linux build, follow [the pyceres ABI overlay instructions](../../recipes/pyceres-src/README.md)
-before running the IMU tests or enabling the solver. The locked pyceres cannot exchange Ceres objects with this pycolmap.
-
 `--options.imu auto|on|off` (default `auto`) runs joint Ceres visual-inertial BA after visual mapping when overlapping
 `/world/rig_00/imu_00` samples, `rig_T_imu`, `ImuCalibration`, and `ImuTimeShift` are present (`on` allows default noise
 and unknown shift; `off` skips IMU completely). Scale and `rig_T_imu` stay fixed; `summary.json` records the result
@@ -79,7 +76,7 @@ under `vi_ba`.
 | RaCo-ALIKED / LightGlue+ torch modules (export only) | `recipes/lightglue-onnx-src` (fabio-sim/LightGlue-ONNX @ d12b4ba) |
 | TensorRT engine builds | `packages/trtkit` |
 | Catalog rig, calibration and video readers, Umeyama | `packages/simplecv` |
-| Pose graph and extrinsic refinement | pyceres 2.6 |
+| Pose graph, extrinsic refinement, and VI-BA | `recipes/pyceres-src` (cvg/pyceres @ 2eeeca77, pybind11 ABI 12) |
 
 ## Two modes
 

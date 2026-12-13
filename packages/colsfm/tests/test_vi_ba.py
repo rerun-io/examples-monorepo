@@ -83,6 +83,21 @@ def test_joint_solve(camera_reference: bool, model: str, count: int) -> None:
     np.testing.assert_allclose(report.accel_bias, BA, atol=0.022)
 
 
+def test_pyceres_abi_matches_pycolmap_bundle_adjuster() -> None:
+    """Catch pybind11 ABI mismatches between pyceres and pycolmap before VI-BA runs."""
+    import pyceres
+
+    rec = c.synthesize_dataset(c.SyntheticDatasetOptions())
+    cfg = c.BundleAdjustmentConfig()
+    for image_id in rec.reg_image_ids():
+        cfg.add_image(image_id)
+    ba = c.BundleAdjustmentOptions()
+    problem = c.create_default_ceres_bundle_adjuster(ba, cfg, rec).problem
+    assert isinstance(problem, pyceres.Problem)
+    solver = pyceres.SolverOptions(ba.ceres.create_solver_options(cfg, problem))
+    assert isinstance(solver, pyceres.SolverOptions)
+
+
 def test_legacy_options_bytes() -> None:
     options = PipelineOptions(input_dir=Path("in"), output_dir=Path("out"))
     assert options.imu == "auto"

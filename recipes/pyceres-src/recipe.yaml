@@ -1,7 +1,8 @@
-# Local ABI overlay for colmap-caspar 4.3.0. Do not publish.
+# cvg/pyceres @ 2eeeca77 compiled against pybind11 v3.1.0 (ABI 12) so pyceres.Problem and pycolmap's
+# CeresBundleAdjuster.problem share the same pybind11 internals as colmap-caspar 4.3.0.
 package:
-  name: pyceres
-  version: "2.7"
+  name: pyceres-src
+  version: "2.7.0.2eeeca7"
 
 source:
   - git: https://github.com/cvg/pyceres.git
@@ -13,12 +14,13 @@ source:
 
 build:
   number: 0
-  script: bash "$RECIPE_DIR/build.sh"
+  script:
+    file: build.sh
 
 requirements:
   build:
+    # No stdlib('c'): it would pin a sysroot to the workspace's glibc 2.35, which conda-forge lacks.
     - ${{ compiler('cxx') }}
-    - ${{ stdlib('c') }}
   host:
     - python 3.12.*
     - eigen 5.*
@@ -29,3 +31,15 @@ requirements:
     - ceres-solver 2.2.*
     - glog 0.7.*
     - numpy
+
+tests:
+  - python:
+      imports:
+        - pyceres
+      pip_check: false
+
+about:
+  repository: https://github.com/cvg/pyceres
+  license: BSD-3-Clause
+  license_file: pyceres/LICENSE
+  summary: pyceres (2eeeca77) compiled against pybind11 v3.1 (ABI 12) for colmap-caspar 4.3.0 interop.
