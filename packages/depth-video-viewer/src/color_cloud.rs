@@ -1,6 +1,6 @@
 //! A depth cloud coloured from a registered colour frame: `DepthVideoStream:color_reference` in 3D.
 //!
-//! A port of Rerun 0.44.0's `re_renderer::renderer::depth_cloud` (the renderer behind every depth cloud), whose shader
+//! A port of Rerun 0.46.1's `re_renderer::renderer::depth_cloud` (the renderer behind every depth cloud), whose shader
 //! leaves `TODO(cmc): albedo textures`. It adds one texture binding: each point takes the colour of the colour frame's
 //! pixel at the same normalized position instead of the colormap (`shader/color_depth_cloud.wgsl`). Everything else, the
 //! back-projection, point sizes, picking and outlines, is the stock code, so the cloud lines up with a stock cloud of

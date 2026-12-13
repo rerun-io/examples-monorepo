@@ -104,7 +104,7 @@ fn luma_frame(pic: &dav1d::Picture) -> Result<LumaFrame, DecodeError> {
 pub fn is_keyframe(codec: Codec, sample: &[u8]) -> bool {
     match codec {
         Codec::AV1 => re_video::is_start_of_gop(sample, re_video::VideoCodec::AV1).unwrap_or(false),
-        // Rerun 0.44 misses x265 random access points. Both lengths of Annex B start code end in 00 00 01.
+        // Rerun 0.46 misses x265 random access points. Both lengths of Annex B start code end in 00 00 01.
         Codec::H265 => sample
             .windows(5)
             .any(|n| n[..3] == [0, 0, 1] && (16..=21).contains(&(n[3] >> 1))),

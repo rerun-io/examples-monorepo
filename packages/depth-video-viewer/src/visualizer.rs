@@ -224,7 +224,6 @@ fn resolve_transform<T, E: std::fmt::Display>(res: Option<&Result<T, E>>) -> any
 
 fn resolve_latest<'a>(
     ctx: &'a ViewContext<'a>,
-    classes: Option<&'a Annotations>,
     latest: &LatestAtQuery,
     data: &'a re_viewer_context::DataResult,
     instr: &'a re_viewer_context::VisualizerInstruction,
@@ -233,7 +232,6 @@ fn resolve_latest<'a>(
 ) -> Option<re_view::BlueprintResolvedLatestAtResults<'a>> {
     let resolved = re_view::latest_at_with_blueprint_resolved_data(
         ctx,
-        classes,
         latest,
         data,
         fields.iter().copied(),
@@ -436,8 +434,7 @@ fn execute_depth(
             } else {
                 None
             };
-            let Some(props) = resolve_latest(ctx, None, &latest, data, instr, &components, &out)
-            else {
+            let Some(props) = resolve_latest(ctx, &latest, data, instr, &components, &out) else {
                 return Ok(());
             };
             let Some(depth) = decode_depth_frame(ctx, query, path, &props, &out)? else {
@@ -455,7 +452,7 @@ fn execute_depth(
                     outline,
                 );
                 let comp = Field::ColorReference.component();
-                let color = resolve_latest(ctx, None, &latest, data, instr, &[comp], &out)
+                let color = resolve_latest(ctx, &latest, data, instr, &[comp], &out)
                     .and_then(|r| r.get_mono::<EntityPathComp>(comp))
                     .filter(|p| !p.0.as_str().is_empty())
                     .map(|p| EntityPath::from(p.0.as_str()));
@@ -570,8 +567,7 @@ fn execute_masks(
                 .single_transform_required_for_entity(path, Mask::name())
                 .as_affine3a();
             let classes = annotations.find(path);
-            let Some(props) = resolve_latest(ctx, classes, &latest, data, instr, &components, &out)
-            else {
+            let Some(props) = resolve_latest(ctx, &latest, data, instr, &components, &out) else {
                 return Ok(());
             };
             let Some(image) = ctx

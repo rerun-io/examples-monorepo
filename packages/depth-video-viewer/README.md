@@ -1,6 +1,6 @@
 # depth-video-viewer
 
-Rerun viewer extension adding two archetypes to 2D and 3D spatial views:
+Canonical-viewer extension (Rerun `0.46.1`) adding two archetypes to 2D and 3D spatial views:
 
 - **`DepthVideoStream`**: 10-bit AV1 (native + web) and 12-bit H.265 (native) luma depth streams decoded losslessly into `L16` / `F32` textures (linear, log, or LeRobot mappings), with optional `color_reference` RGB point-cloud coloring.
 - **`EncodedSegmentationImage`**: lossless grayscale or indexed PNG class-ID masks rendered through Rerun's `AnnotationContext` with `opacity` and `draw_order`.

@@ -79,7 +79,7 @@ fn read_samples(
             }
         }
     }
-    (out, res.is_partial())
+    (out, res.any_missing_chunks())
 }
 
 impl StreamCache {
@@ -104,10 +104,13 @@ impl StreamCache {
         let comp = Field::Sample.component();
         // Only latest-at resolves separate Clear rows and recursive clears on ancestors.
         let latest = db.latest_at(&LatestAtQuery::new(tl, time), path, [comp]);
-        if latest.is_partial() {
+        // A missing chunk may hold a newer sample, or a Clear that shadows the loaded one.
+        if latest.any_missing_chunks() {
             return Ok(Shown::Loading);
         }
-        let target = latest.get(comp).filter(|c| c.num_instances(comp) > 0);
+        let target = latest
+            .get_if_loaded(comp)
+            .filter(|c| c.num_instances(comp) > 0);
         let Some(target) = target.and_then(|c| c.index(Some(&tl))) else {
             return Ok(Shown::Nothing);
         };
@@ -480,6 +483,10 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[expect(
+        deprecated,
+        reason = "Rerun 0.45 deprecates logging recursive clears but still honours recorded ones"
+    )]
     fn clears_equal_times_empty_samples_and_restarts() {
         for clear in [
             Some((ENTITY, Clear::flat())),
