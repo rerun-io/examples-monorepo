@@ -1,29 +1,94 @@
 //! Annex-B access unit boundary heuristic.
-/// One H.264 access unit (one frame) in Annex-B form.
+/// The video coding standard of an Annex-B stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Codec {
+    /// H.264 / AVC.
+    #[default]
+    H264,
+    /// H.265 / HEVC.
+    H265,
+}
+
+/// What an access unit splitter needs from one NAL unit header.
+struct NalHeader {
+    is_slice: bool,
+    starts_unit: bool,
+    keyframe: bool,
+}
+
+impl Codec {
+    /// Bytes of the NAL unit header.
+    fn header_len(self) -> usize {
+        match self {
+            Self::H264 => 1,
+            Self::H265 => 2,
+        }
+    }
+
+    /// `nal` starts at the NAL header and holds at least `header_len() + 1` bytes.
+    fn parse(self, nal: &[u8]) -> NalHeader {
+        // The first bit after the header is first_mb_in_slice == 0 (ue(v) "1") in H.264 and
+        // first_slice_segment_in_pic_flag in H.265.
+        let first_bit = nal[self.header_len()] & 0x80 != 0;
+        match self {
+            Self::H264 => {
+                let nal_type = nal[0] & 0x1f;
+                let is_slice = nal_type == 1 || nal_type == 5;
+                let first_slice = is_slice && first_bit;
+                NalHeader {
+                    is_slice,
+                    // H.264 section 7.4.1.2.3: SEI, AUD, SPS, PPS, end of sequence, prefix and subset SPS.
+                    starts_unit: matches!(nal_type, 6..=9 | 14..=18) || first_slice,
+                    keyframe: nal_type == 5,
+                }
+            }
+            Self::H265 => {
+                let nal_type = (nal[0] >> 1) & 0x3f;
+                let is_slice = nal_type <= 31;
+                let first_slice = is_slice && first_bit;
+                NalHeader {
+                    is_slice,
+                    // H.265 section 7.4.2.4.4: VPS, SPS, PPS, AUD, prefix SEI and the reserved prefix types.
+                    starts_unit: matches!(nal_type, 32..=35 | 39 | 41..=44 | 48..=55)
+                        || first_slice,
+                    // IRAP pictures: BLA, IDR and CRA.
+                    keyframe: (16..=21).contains(&nal_type),
+                }
+            }
+        }
+    }
+}
+
+/// One access unit (one frame) in Annex-B form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccessUnit {
     /// The access unit's bytes, start codes included, owned by the access unit.
     pub data: Vec<u8>,
-    /// Whether it holds an IDR slice (with `header-mode=each-idr`, also the SPS and PPS).
+    /// Whether it holds an H.264 IDR slice or an H.265 IRAP picture (with headers repeated at each one, also the
+    /// parameter sets).
     pub keyframe: bool,
 }
 
-/// Splits an H.264 Annex-B byte stream into access units as bytes arrive.
+/// Splits an H.264 or H.265 Annex-B byte stream into access units as bytes arrive.
 ///
-/// An access unit ends where the next begins: at an access unit delimiter, SPS, PPS or SEI NAL, or at a slice whose
-/// `first_mb_in_slice` is 0, once the current unit holds a slice (H.264 section 7.4.1.2.3). The last unit of a stream is
-/// complete only at its end ([`AccessUnitSplitter::finish`]), so a live stream is one frame behind.
-/// This is a NAL-boundary heuristic for encoder output with ordered pictures, not a full H.264
-/// picture parser: it does not resolve arbitrary slice groups, field pictures or reordered timestamps.
+/// An access unit ends where the next begins: at a parameter set, delimiter or prefix SEI NAL, or at the first slice
+/// of a picture, once the current unit holds a slice (H.264 section 7.4.1.2.3, H.265 section 7.4.2.4.4). The last unit
+/// of a stream is complete only at its end ([`AccessUnitSplitter::finish`]), so a live stream is one frame behind.
+/// This is a NAL-boundary heuristic for encoder output with ordered pictures, not a full picture parser: it does not
+/// resolve arbitrary slice groups, field pictures or reordered timestamps.
 ///
 /// ```
-/// use kornia_staging_io::video::AccessUnitSplitter;
+/// use kornia_staging_io::video::{AccessUnitSplitter, Codec};
 /// let mut splitter = AccessUnitSplitter::new();
 /// splitter.push(&[0, 0, 1, 0x65, 0x80], &mut Vec::new());
 /// assert!(splitter.finish().unwrap().keyframe);
+/// let mut hevc = AccessUnitSplitter::with_codec(Codec::H265);
+/// hevc.push(&[0, 0, 1, 19 << 1, 1, 0x80], &mut Vec::new());
+/// assert!(hevc.finish().unwrap().keyframe);
 /// ```
 #[derive(Debug, Default)]
 pub struct AccessUnitSplitter {
+    codec: Codec,
     buf: Vec<u8>,
     scan_from: usize,
     has_slice: bool,
@@ -31,9 +96,17 @@ pub struct AccessUnitSplitter {
 }
 
 impl AccessUnitSplitter {
-    /// A splitter with an empty buffer.
+    /// An H.264 splitter with an empty buffer.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A splitter for `codec` with an empty buffer.
+    pub fn with_codec(codec: Codec) -> Self {
+        Self {
+            codec,
+            ..Self::default()
+        }
     }
 
     /// Feed bytes of the stream.
@@ -45,18 +118,15 @@ impl AccessUnitSplitter {
     pub fn push(&mut self, bytes: &[u8], out: &mut Vec<AccessUnit>) {
         self.buf.extend_from_slice(bytes);
         let mut i = self.scan_from;
-        // A start code is 00 00 01; the NAL header byte and the first slice-header byte follow it.
-        while i + 4 < self.buf.len() {
+        let header_len = self.codec.header_len();
+        // A start code is 00 00 01; the NAL header and the first slice-header byte follow it.
+        while i + 3 + header_len < self.buf.len() {
             if !(self.buf[i] == 0 && self.buf[i + 1] == 0 && self.buf[i + 2] == 1) {
                 i += 1;
                 continue;
             }
-            let nal_type = self.buf[i + 3] & 0x1f;
-            let is_slice = nal_type == 1 || nal_type == 5;
-            // first_mb_in_slice is ue(v); its value 0 is the single bit 1.
-            let first_slice = is_slice && self.buf[i + 4] & 0x80 != 0;
-            let starts_unit = matches!(nal_type, 6..=9 | 14..=18) || first_slice;
-            if starts_unit && self.has_slice {
+            let nal = self.codec.parse(&self.buf[i + 3..]);
+            if nal.starts_unit && self.has_slice {
                 // A four-byte start code's leading zero belongs to the new unit.
                 let start = if i > 0 && self.buf[i - 1] == 0 {
                     i - 1
@@ -72,9 +142,9 @@ impl AccessUnitSplitter {
                 self.keyframe = false;
                 i -= start;
             }
-            if is_slice {
+            if nal.is_slice {
                 self.has_slice = true;
-                self.keyframe |= nal_type == 5;
+                self.keyframe |= nal.keyframe;
             }
             i += 3;
         }
@@ -91,7 +161,7 @@ impl AccessUnitSplitter {
     }
 }
 
-/// Whether an Annex-B buffer contains a NAL unit of `kind` (5 = IDR slice, 7 = SPS, 8 = PPS).
+/// Whether an H.264 Annex-B buffer contains a NAL unit of `kind` (5 = IDR slice, 7 = SPS, 8 = PPS).
 // A four-byte start code includes the three-byte suffix. Emulation prevention
 // keeps this delimiter out of an encoded NAL payload.
 pub fn has_nal(bytes: &[u8], kind: u8) -> bool {
@@ -179,6 +249,47 @@ mod tests {
                 && has_nal(&expected[0].data, 5)
         );
         assert!(!has_nal(&expected[1].data, 5));
+    }
+
+    /// One H.265 NAL: a two-byte header, then for a slice its first header byte.
+    fn hevc_nal(kind: u8, first_slice: bool, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0, 0, 0, 1, kind << 1, 1];
+        if kind <= 31 {
+            out.push(if first_slice { 0x80 } else { 0x00 });
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn hevc_units_start_at_parameter_sets_and_first_slices_and_keyframes_are_irap() {
+        let irap = [
+            hevc_nal(32, false, &[0xaa]),
+            hevc_nal(33, false, &[0xbb]),
+            hevc_nal(34, false, &[0xcc]),
+            hevc_nal(19, true, &[0x11; 9]),
+        ]
+        .concat();
+        let p1 = [
+            hevc_nal(1, true, &[0x22; 6]),
+            hevc_nal(1, false, &[0x33; 6]),
+            hevc_nal(40, false, &[0x44]),
+        ]
+        .concat();
+        let p2 = [hevc_nal(39, false, &[0x55]), hevc_nal(1, true, &[0x66; 3])].concat();
+        let cra = hevc_nal(21, true, &[0x77; 4]);
+        let all = [irap.clone(), p1.clone(), p2.clone(), cra.clone()].concat();
+        let expected = [(irap, true), (p1, false), (p2, false), (cra, true)]
+            .map(|(data, keyframe)| AccessUnit { data, keyframe });
+        for chunk in [1, 2, 3, 5, 7, 64, all.len()] {
+            let mut splitter = AccessUnitSplitter::with_codec(Codec::H265);
+            let mut units = Vec::new();
+            for piece in all.chunks(chunk) {
+                splitter.push(piece, &mut units);
+            }
+            units.extend(splitter.finish());
+            assert_eq!(units, expected, "chunk size {chunk}");
+        }
     }
 
     #[test]
