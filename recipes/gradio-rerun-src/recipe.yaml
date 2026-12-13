@@ -65,6 +65,27 @@ source:
   - path: ../../packages/depth-video-viewer/shader
     target_directory: depth-video-viewer/shader
     use_gitignore: false
+  - path: ../../packages/depth-video-viewer/src/codes.rs
+    target_directory: depth-video-viewer/src
+    use_gitignore: false
+  - path: ../../packages/depth-video-viewer/src/color_cloud.rs
+    target_directory: depth-video-viewer/src
+    use_gitignore: false
+  - path: ../../packages/depth-video-viewer/src/hevc.rs
+    target_directory: depth-video-viewer/src
+    use_gitignore: false
+  - path: ../../packages/depth-video-viewer/src/segmentation_archetype.rs
+    target_directory: depth-video-viewer/src
+    use_gitignore: false
+  - path: ../../packages/depth-video-viewer/src/segmentation_visualizer.rs
+    target_directory: depth-video-viewer/src
+    use_gitignore: false
+  - path: ../../packages/depth-video-viewer/src/stream_cache.rs
+    target_directory: depth-video-viewer/src
+    use_gitignore: false
+  - path: ../../packages/depth-video-viewer/shader
+    target_directory: depth-video-viewer/shader
+    use_gitignore: false
   # The stock @rerun-io/web-viewer 0.46.1 package: the shell around the canonical re_viewer.js / re_viewer_bg.wasm.
   - url: https://registry.npmjs.org/@rerun-io/web-viewer/-/web-viewer-0.46.1.tgz
     sha256: e269b2f4d4f9cabcea8a9a9590db978cf1aea96aa596f598c65509915574213a

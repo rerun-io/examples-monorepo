@@ -25,7 +25,7 @@ from canonical_viewer.apis import prepare_rerun
 WASM: Path = PACKAGE_DIR / "target/wasm32-unknown-unknown/web/canonical_viewer_web.wasm"
 """What ``cargo build --profile web -p canonical-viewer-web --target wasm32-unknown-unknown`` writes."""
 
-# Rerun's own npm build (rerun_js/web-viewer/build-wasm.mjs at the release tag) patches these two wasm-bindgen 0.2.129
+# Rerun's own npm build (rerun_js/web-viewer/build-wasm.mjs at the release tag) patches these two wasm-bindgen 0.2.130
 # blocks: after deinit() nulls `wasm`, finalizers and pending callbacks (requestAnimationFrame, setTimeout) may still
 # run, and must not call into it.
 CLOSURE_DTORS: tuple[str, str] = (
@@ -93,27 +93,44 @@ MAKE_MUT_CLOSURE: tuple[str, str] = (
 )
 
 
+LAZY_STATE: re.Pattern[str] = re.compile(r"^ {4}let ([\w, ]+?)( = null)?;$", flags=re.MULTILINE)
+"""The module-level state wasm-bindgen fills in later (instance, memory views, init promise); deinit() puts it back."""
+FINALIZE_INIT: re.Pattern[str] = re.compile(r"function __wbg_finalize_init\([^)]*\) \{([\s\S]*?)return wasm;")
+CLASS_FINALIZER: re.Pattern[str] = re.compile(r"new FinalizationRegistry\(ptr => wasm\.(\w+)\(ptr, 1\)\)")
+
+
 def npm_module(no_modules_js: str) -> str:
     """Turn wasm-bindgen's no-modules output into the ES module with a default factory that npm/index.js imports.
 
-    The same transformation as Rerun's npm build: a factory with `deinit`, and the closure guards it needs.
+    The same transformation as Rerun's npm build: a factory with `deinit`, which resets every lazily filled variable
+    to its initial value, and guards on every closure and class finalizer that may run after it.
     """
     head: str = "let wasm_bindgen = (function(exports) {"
     tail: str = "return Object.assign(__wbg_init, { initSync }, exports);\n})({ __proto__: null });"
     if not no_modules_js.startswith(head) or tail not in no_modules_js:
         raise ValueError("unexpected wasm-bindgen no-modules layout")
     body: str = no_modules_js[len(head) : no_modules_js.rindex(tail)]
+    lazy_state: dict[str, str] = {
+        name: "undefined" if match.group(2) is None else "null" for match in LAZY_STATE.finditer(body) for name in match.group(1).split(", ")
+    }
+    # __wbg_finalize_init assigns the instance and its cached memory views: deinit() must reset each of them.
+    finalize_init: re.Match[str] | None = FINALIZE_INIT.search(body)
+    instance_state: list[str] = re.findall(r"^\s*(\w+) = ", finalize_init.group(1), flags=re.MULTILINE) if finalize_init else []
+    missing: list[str] = [name for name in instance_state if name not in lazy_state]
+    if "wasm" not in instance_state or missing:
+        raise ValueError(f"unexpected wasm-bindgen output: deinit() would miss instance state {missing or ['wasm']}")
     for original, patched in (CLOSURE_DTORS, MAKE_MUT_CLOSURE):
         if original not in body:
             raise ValueError("unexpected wasm-bindgen output: a block Rerun's npm build patches is missing")
         body = body.replace(original, patched)
-    # deinit() drops the module and every cached memory view, as the stock npm build does.
-    resets: list[str] = ["wasmModule", "wasm", *sorted(set(re.findall(r"^\s*let (cached\w*Memory\w*)\b", body, flags=re.MULTILINE)))]
+    body = CLASS_FINALIZER.sub(r"new FinalizationRegistry(ptr => { if (wasm) wasm.\1(ptr, 1); })", body)
+    if len(re.findall(r"new FinalizationRegistry\(", body)) != len(re.findall(r"new FinalizationRegistry\(\w+ => \{\s*if \(wasm\)", body)):
+        raise ValueError("unexpected wasm-bindgen output: a finalizer calls wasm after deinit()")
     return (
         "\nexport default function() {\nconst exports = { __proto__: null };\n"
         + body
-        + "\nfunction deinit() {\n  __wbg_init.__wbindgen_wasm_module = null;\n"
-        + "".join(f"  {name} = null;\n" for name in resets)
+        + "\n\nfunction deinit() {\n"
+        + "".join(f"  {name} = {initial};\n" for name, initial in lazy_state.items())
         + "}\n\nreturn Object.assign(__wbg_init, { initSync, deinit }, exports);\n}\n"
     )
 
