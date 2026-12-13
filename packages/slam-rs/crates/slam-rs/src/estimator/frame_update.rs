@@ -138,8 +138,6 @@ pub(super) struct FrameUpdateScratch<S: Scalar> {
     pair_keys: Vec<(TimeCamId, usize)>,
     /// The evaluated relative poses & target Jacobians aligned 1:1 with `pair_keys`.
     rel_poses: Vec<RelPose<S>>,
-    /// Evaluated `t_t_h` matrices aligned 1:1 with `pair_keys` for error-only trials.
-    rel_mats: Vec<Matrix4<S>>,
     /// Current-frame observations in landmark then camera order, with fixed landmark
     /// geometry resolved once before the LM loop.
     observations: Vec<FrameObs<S>>,
@@ -157,7 +155,6 @@ impl<S: Scalar> Default for FrameUpdateScratch<S> {
             increment: DVector::zeros(POSE_VEL_BIAS_SIZE),
             pair_keys: Vec::new(),
             rel_poses: Vec::new(),
-            rel_mats: Vec::new(),
             observations: Vec::new(),
         }
     }
@@ -228,7 +225,6 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             ref mut increment,
             ref mut pair_keys,
             ref mut rel_poses,
-            ref mut rel_mats,
             ref mut observations,
         } = *frame_scratch;
         let Some(meas) = imu_meas.get(&prev_t_ns) else {
@@ -251,8 +247,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             &options,
             observations,
             pair_keys,
-            h,
-            b,
+            Some((h, b)),
             rel_poses,
         )?;
         timings.linearize_ns += duration_ns(mark);
@@ -304,33 +299,18 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             // solve with `(h_trial, b_trial)` again — evaluate only the scalar objective.
             let skip_hessian: bool = it == config.port_frame_update_max_iterations
                 || step_norminf < S::from_literal(STEP_TOLERANCE);
-            let (error_after, imu_after): (S, S) = if skip_hessian {
-                evaluate_state_error(
-                    ba,
-                    meas,
-                    &imu_lin,
-                    prev_t_ns,
-                    t_ns,
-                    &options,
-                    observations,
-                    pair_keys,
-                    rel_mats,
-                )?
-            } else {
-                linearize_state(
-                    ba,
-                    meas,
-                    &imu_lin,
-                    prev_t_ns,
-                    t_ns,
-                    &options,
-                    observations,
-                    pair_keys,
-                    h_trial,
-                    b_trial,
-                    rel_poses,
-                )?
-            };
+            let (error_after, imu_after): (S, S) = linearize_state(
+                ba,
+                meas,
+                &imu_lin,
+                prev_t_ns,
+                t_ns,
+                &options,
+                observations,
+                pair_keys,
+                (!skip_hessian).then_some((h_trial, b_trial)),
+                rel_poses,
+            )?;
             timings.error_ns += duration_ns(mark);
 
             let f_diff: S = error_total - error_after;
@@ -453,110 +433,8 @@ fn frame_observations<S: Scalar>(
     Ok(())
 }
 
-/// Evaluate only the scalar objective `(total_error, imu_error)` at the trial state without
-/// computing pose Jacobians or `H`/`b`. Bit-exact with [`linearize_state`].
-#[expect(clippy::too_many_arguments, reason = "every buffer is the caller's")]
-fn evaluate_state_error<S: Scalar>(
-    ba: &BundleAdjustmentBase<S>,
-    meas: &IntegratedImuMeasurement<S>,
-    imu_lin: &ImuLinData<S>,
-    prev_t_ns: FrameId,
-    t_ns: FrameId,
-    options: &LandmarkBlockOptions<S>,
-    observations: &[FrameObs<S>],
-    pair_keys: &[(TimeCamId, usize)],
-    rel_mats: &mut Vec<Matrix4<S>>,
-) -> Result<(S, S), EstimatorError> {
-    rel_mats.clear();
-    let state_t = ba.get_pose_state_with_lin(t_ns)?;
-    let cameras = ba.cameras();
-    let t_i_c = &ba.calib.t_i_c;
-    for &(tcid_h, cam_id) in pair_keys {
-        let state_h = ba.get_pose_state_with_lin(tcid_h.frame_id)?;
-        let t_i_c_h: &Se3<S> =
-            t_i_c
-                .get(tcid_h.cam_id)
-                .ok_or(crate::linearize::LinearizeError::UnknownCamera {
-                    cam_id: tcid_h.cam_id,
-                    camera_count: t_i_c.len(),
-                })?;
-        let t_i_c_t: &Se3<S> =
-            t_i_c
-                .get(cam_id)
-                .ok_or(crate::linearize::LinearizeError::UnknownCamera {
-                    cam_id,
-                    camera_count: t_i_c.len(),
-                })?;
-        let rel: Se3<S> = kornia_staging_slam::factors::compute_rel_pose(
-            state_h.pose(),
-            t_i_c_h,
-            state_t.pose(),
-            t_i_c_t,
-            None,
-            None,
-        );
-        rel_mats.push(rel.matrix());
-    }
-
-    let identity = Matrix4::identity();
-    let std2 = options.obs_std_dev * options.obs_std_dev;
-    let mut error: S = S::zero();
-    for obs in observations {
-        let cam_id = obs.tcid_t.cam_id;
-        let camera =
-            cameras
-                .get(cam_id)
-                .ok_or(crate::linearize::LinearizeError::UnknownCamera {
-                    cam_id,
-                    camera_count: cameras.len(),
-                })?;
-        let t_t_h: &Matrix4<S> = if obs.rel_idx == usize::MAX {
-            &identity
-        } else {
-            &rel_mats[obs.rel_idx]
-        };
-        let mut res: Vector2<S> = Vector2::zeros();
-        let valid: bool = kornia_staging_slam::factors::linearize_point(
-            &obs.kpt_obs,
-            &obs.direction,
-            obs.inv_dist,
-            t_t_h,
-            &camera.inner,
-            &mut res,
-            &mut LinearizePointOut::default(),
-        )
-        .is_ok();
-        if options.use_valid_projections_only && !valid {
-            continue;
-        }
-        let res_squared: S = res[0] * res[0] + res[1] * res[1];
-        let (weighted_error, _) = compute_error_weight(res_squared, options);
-        error += weighted_error / std2;
-    }
-
-    let start_state: &PoseVelBiasStateWithLin<S> =
-        ba.frame_states
-            .get(&prev_t_ns)
-            .ok_or(EstimatorError::ImuFactorStateMissing {
-                start_t_ns: prev_t_ns,
-                end_t_ns: t_ns,
-                missing_t_ns: prev_t_ns,
-            })?;
-    let end_state: &PoseVelBiasStateWithLin<S> =
-        ba.frame_states
-            .get(&t_ns)
-            .ok_or(EstimatorError::ImuFactorStateMissing {
-                start_t_ns: prev_t_ns,
-                end_t_ns: t_ns,
-                missing_t_ns: t_ns,
-            })?;
-    let imu_error: S = ImuBlock::error_only(meas, imu_lin, start_state, end_state);
-    error += imu_error;
-    Ok((error, imu_error))
-}
-
-/// Fill `h` and `b` with the newest state's normal equations at its current
-/// value, and return `(the cost there, the IMU factor's share of it)`.
+/// Evaluate `(total_error, imu_error)` at the current newest state, optionally filling its
+/// 15x15 normal equations `hb = Some((h, b))`. Passing `None` skips pose/IMU Jacobians cleanly.
 #[expect(clippy::too_many_arguments, reason = "every buffer is the caller's")]
 fn linearize_state<S: Scalar>(
     ba: &BundleAdjustmentBase<S>,
@@ -567,43 +445,44 @@ fn linearize_state<S: Scalar>(
     options: &LandmarkBlockOptions<S>,
     observations: &[FrameObs<S>],
     pair_keys: &[(TimeCamId, usize)],
-    h: &mut DMatrix<S>,
-    b: &mut DVector<S>,
+    mut hb: Option<(&mut DMatrix<S>, &mut DVector<S>)>,
     rel_poses: &mut Vec<RelPose<S>>,
 ) -> Result<(S, S), EstimatorError> {
-    h.fill(S::zero());
-    b.fill(S::zero());
+    let want_jac = hb.is_some();
+    if let Some((h, b)) = &mut hb {
+        h.fill(S::zero());
+        b.fill(S::zero());
+    }
     rel_poses.clear();
     let mut error: S = S::zero();
 
     let state_t = ba.get_pose_state_with_lin(t_ns)?;
     let cameras = ba.cameras();
     let t_i_c = &ba.calib.t_i_c;
+    let cam_extrinsic = |cam_id: usize| -> Result<&Se3<S>, crate::linearize::LinearizeError> {
+        t_i_c
+            .get(cam_id)
+            .ok_or(crate::linearize::LinearizeError::UnknownCamera {
+                cam_id,
+                camera_count: t_i_c.len(),
+            })
+    };
     for &(tcid_h, cam_id) in pair_keys {
         let state_h = ba.get_pose_state_with_lin(tcid_h.frame_id)?;
-        let t_i_c_h: &Se3<S> =
-            t_i_c
-                .get(tcid_h.cam_id)
-                .ok_or(crate::linearize::LinearizeError::UnknownCamera {
-                    cam_id: tcid_h.cam_id,
-                    camera_count: t_i_c.len(),
-                })?;
-        let t_i_c_t: &Se3<S> =
-            t_i_c
-                .get(cam_id)
-                .ok_or(crate::linearize::LinearizeError::UnknownCamera {
-                    cam_id,
-                    camera_count: t_i_c.len(),
-                })?;
+        let (t_i_c_h, t_i_c_t) = (cam_extrinsic(tcid_h.cam_id)?, cam_extrinsic(cam_id)?);
         let mut d_rel_d_t: Matrix6<S> = Matrix6::zeros();
-        let rel: Se3<S> = linearize_relative_pose(
-            &state_h,
-            &state_t,
-            t_i_c_h,
-            t_i_c_t,
-            None,
-            Some(&mut d_rel_d_t),
-        );
+        let rel: Se3<S> = if want_jac {
+            linearize_relative_pose(&state_h, &state_t, t_i_c_h, t_i_c_t, None, Some(&mut d_rel_d_t))
+        } else {
+            kornia_staging_slam::factors::compute_rel_pose(
+                state_h.pose(),
+                t_i_c_h,
+                state_t.pose(),
+                t_i_c_t,
+                None,
+                None,
+            )
+        };
         rel_poses.push(RelPose {
             t_t_h: rel.matrix(),
             d_rel_d_t,
@@ -624,47 +503,34 @@ fn linearize_state<S: Scalar>(
                     cam_id,
                     camera_count: cameras.len(),
                 })?;
-
-        if obs.rel_idx == usize::MAX {
-            // Identical image pair (`tcid_h == tcid_t`): `d_rel_d_t == 0`, so only scalar error contributes.
-            let mut res: Vector2<S> = Vector2::zeros();
-            let valid: bool = kornia_staging_slam::factors::linearize_point(
-                &obs.kpt_obs,
-                &obs.direction,
-                obs.inv_dist,
-                &identity,
-                &camera.inner,
-                &mut res,
-                &mut LinearizePointOut::default(),
-            )
-            .is_ok();
-            if options.use_valid_projections_only && !valid {
-                continue;
-            }
-            let res_squared: S = res[0] * res[0] + res[1] * res[1];
-            let (weighted_error, _) = compute_error_weight(res_squared, options);
-            error += weighted_error / std2;
-            continue;
-        }
-
-        let rel = &rel_poses[obs.rel_idx];
+        let t_t_h = if obs.rel_idx == usize::MAX {
+            &identity
+        } else {
+            &rel_poses[obs.rel_idx].t_t_h
+        };
+        let need_obs_jac = want_jac && obs.rel_idx != usize::MAX;
         let mut res: Vector2<S> = Vector2::zeros();
         let mut d_res_d_xi: Matrix2x6<S> = Matrix2x6::zeros();
         let valid: bool = kornia_staging_slam::factors::linearize_point(
             &obs.kpt_obs,
             &obs.direction,
             obs.inv_dist,
-            &rel.t_t_h,
+            t_t_h,
             &camera.inner,
             &mut res,
             &mut LinearizePointOut {
-                d_res_d_xi: Some(&mut d_res_d_xi),
+                d_res_d_xi: need_obs_jac.then_some(&mut d_res_d_xi),
                 d_res_d_p: None,
                 proj: None,
             },
         )
         .is_ok();
         if options.use_valid_projections_only && !valid {
+            continue;
+        }
+        let (weighted_error, weight) = compute_error_weight(res[0] * res[0] + res[1] * res[1], options);
+        error += weighted_error / std2;
+        if !need_obs_jac {
             continue;
         }
         if !d_res_d_xi.iter().all(|v| v.to_f64().is_finite()) {
@@ -674,56 +540,43 @@ fn linearize_state<S: Scalar>(
             );
             d_res_d_xi.fill(S::zero());
         }
-
-        let res_squared: S = res[0] * res[0] + res[1] * res[1];
-        let (weighted_error, weight) = compute_error_weight(res_squared, options);
         let sqrt_weight: S = weight.sqrt() / options.obs_std_dev;
-        error += weighted_error / std2;
-
-        d_res_d_xi *= sqrt_weight;
-        let jacobian: Matrix2x6<S> = d_res_d_xi * rel.d_rel_d_t;
+        let jacobian: Matrix2x6<S> = (d_res_d_xi * sqrt_weight) * rel_poses[obs.rel_idx].d_rel_d_t;
         let residual: Vector2<S> = res * sqrt_weight;
         // Accumulate symmetric upper triangle of `J^T J` (21 ops instead of 36).
         for j in 0..POSE_SIZE {
-            let j0 = jacobian[(0, j)];
-            let j1 = jacobian[(1, j)];
+            let (j0, j1) = (jacobian[(0, j)], jacobian[(1, j)]);
             for i in 0..=j {
                 h6[(i, j)] += jacobian[(0, i)] * j0 + jacobian[(1, i)] * j1;
             }
             b6[j] += j0 * residual[0] + j1 * residual[1];
         }
     }
-    for j in 0..POSE_SIZE {
-        for i in 0..=j {
-            let v = h6[(i, j)];
-            h[(i, j)] = v;
-            h[(j, i)] = v;
+
+    let get_state = |frame: FrameId| -> Result<&PoseVelBiasStateWithLin<S>, EstimatorError> {
+        ba.frame_states
+            .get(&frame)
+            .ok_or(EstimatorError::ImuFactorStateMissing {
+                start_t_ns: prev_t_ns,
+                end_t_ns: t_ns,
+                missing_t_ns: frame,
+            })
+    };
+    let (start_state, end_state) = (get_state(prev_t_ns)?, get_state(t_ns)?);
+    let imu_error: S = if let Some((h, b)) = hb {
+        for j in 0..POSE_SIZE {
+            for i in 0..=j {
+                let v = h6[(i, j)];
+                h[(i, j)] = v;
+                h[(j, i)] = v;
+            }
+            b[j] = b6[j];
         }
-        b[j] = b6[j];
-    }
-
-    // The previous state is fixed, so form only the newest-state contribution.
-    let start_state: &PoseVelBiasStateWithLin<S> =
-        ba.frame_states
-            .get(&prev_t_ns)
-            .ok_or(EstimatorError::ImuFactorStateMissing {
-                start_t_ns: prev_t_ns,
-                end_t_ns: t_ns,
-                missing_t_ns: prev_t_ns,
-            })?;
-    let end_state: &PoseVelBiasStateWithLin<S> =
-        ba.frame_states
-            .get(&t_ns)
-            .ok_or(EstimatorError::ImuFactorStateMissing {
-                start_t_ns: prev_t_ns,
-                end_t_ns: t_ns,
-                missing_t_ns: t_ns,
-            })?;
-    let imu_error: S =
-        ImuBlock::add_end_state_h_b(meas, imu_lin, start_state, end_state, h, b);
-    error += imu_error;
-
-    Ok((error, imu_error))
+        ImuBlock::add_end_state_h_b(meas, imu_lin, start_state, end_state, h, b)
+    } else {
+        ImuBlock::error_only(meas, imu_lin, start_state, end_state)
+    };
+    Ok((error + imu_error, imu_error))
 }
 
 #[cfg(test)]
@@ -1178,8 +1031,7 @@ mod tests {
                 &options,
                 &observations,
                 &pair_keys,
-                &mut h,
-                &mut b,
+                Some((&mut h, &mut b)),
                 &mut rel_poses,
             )
             .unwrap();

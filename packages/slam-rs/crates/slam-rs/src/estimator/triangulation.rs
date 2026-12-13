@@ -146,29 +146,19 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
                 let mut accepted: Option<Landmark<S>> = None;
                 for &(tcido, cache_idx, ref p1) in &kp_obs {
-                    let t_0_1: Se3<S> = match t_0_1_cache[cache_idx] {
-                        Some((_, false)) => continue,
-                        Some((t_0_1, true)) => t_0_1,
-                        None => {
-                            let mut p1_3d: Vector4<S> = Vector4::zeros();
-                            let cam1: SlamCamera<S> = self.ba.cameras()[tcido.cam_id];
-                            if !cam1.unproject(p1, &mut p1_3d) {
-                                continue;
-                            }
-                            let other_pose = *self.ba.get_pose_state_with_lin(tcido.frame_id)?.pose();
-                            let t_0_1: Se3<S> =
-                                t_i_c0_inv * (t_i0_inv * other_pose) * self.ba.calib.t_i_c[tcido.cam_id];
-                            let t: Vector3<S> = t_0_1.translation;
-                            if t[0] * t[0] + t[1] * t[1] + t[2] * t[2] < min_triang_distance2 {
-                                continue;
-                            }
-                            t_0_1
+                    let Some((t_0_1, ok)) = t_0_1_cache[cache_idx] else {
+                        let mut p1_3d: Vector4<S> = Vector4::zeros();
+                        if !self.ba.cameras()[tcido.cam_id].unproject(p1, &mut p1_3d) {
+                            continue;
                         }
+                        self.ba.get_pose_state_with_lin(tcido.frame_id)?;
+                        unreachable!("pose missing during precompute now present");
                     };
-
+                    if !ok {
+                        continue;
+                    }
                     let mut p1_3d: Vector4<S> = Vector4::zeros();
-                    let cam1: SlamCamera<S> = self.ba.cameras()[tcido.cam_id];
-                    if !cam1.unproject(p1, &mut p1_3d) {
+                    if !self.ba.cameras()[tcido.cam_id].unproject(p1, &mut p1_3d) {
                         continue;
                     }
 

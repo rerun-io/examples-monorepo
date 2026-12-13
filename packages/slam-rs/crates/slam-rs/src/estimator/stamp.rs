@@ -98,19 +98,13 @@ impl KeyframeImageRef<'_> {
     /// Width in pixels.
     #[must_use]
     pub fn width(self) -> usize {
-        match self {
-            Self::U16(image) => image.width(),
-            Self::U8 { width, .. } => width,
-        }
+        match self { Self::U16(i) => i.width(), Self::U8 { width, .. } => width }
     }
 
     /// Height in pixels.
     #[must_use]
     pub fn height(self) -> usize {
-        match self {
-            Self::U16(image) => image.height(),
-            Self::U8 { height, .. } => height,
-        }
+        match self { Self::U16(i) => i.height(), Self::U8 { height, .. } => height }
     }
 }
 
@@ -123,8 +117,7 @@ enum KeyframeImagesInner {
     },
 }
 
-/// One keyframe's images, one per camera (level 0), shared without a
-/// copy. Two values are equal when they share the same buffers.
+/// One keyframe's images, one per camera (level 0), shared without a copy.
 #[derive(Clone)]
 pub struct KeyframeImages(KeyframeImagesInner);
 
@@ -137,14 +130,8 @@ impl KeyframeImages {
 
     /// Share packed 8-bit images with zero copy or widening.
     #[must_use]
-    pub fn packed(
-        bytes: bytes::Bytes,
-        frames: Vec<(kornia_image::ImageSize, usize)>,
-    ) -> Self {
-        Self(KeyframeImagesInner::Packed {
-            bytes,
-            frames: std::sync::Arc::new(frames),
-        })
+    pub fn packed(bytes: bytes::Bytes, frames: Vec<(kornia_image::ImageSize, usize)>) -> Self {
+        Self(KeyframeImagesInner::Packed { bytes, frames: std::sync::Arc::new(frames) })
     }
 
     /// Number of camera images held.
@@ -158,9 +145,7 @@ impl KeyframeImages {
 
     /// True when no camera images are held.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
 
     /// Borrow one camera's image.
     #[must_use]
@@ -169,13 +154,8 @@ impl KeyframeImages {
             KeyframeImagesInner::Dense(images) => images.get(cam).map(KeyframeImageRef::U16),
             KeyframeImagesInner::Packed { bytes, frames } => {
                 let &(size, offset) = frames.get(cam)?;
-                let len = size.width * size.height;
-                let pixels = bytes.get(offset..offset + len)?;
-                Some(KeyframeImageRef::U8 {
-                    pixels,
-                    width: size.width,
-                    height: size.height,
-                })
+                let pixels = bytes.get(offset..offset + size.width * size.height)?;
+                Some(KeyframeImageRef::U8 { pixels, width: size.width, height: size.height })
             }
         }
     }
@@ -184,23 +164,11 @@ impl KeyframeImages {
 impl PartialEq for KeyframeImages {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
-            (KeyframeImagesInner::Dense(a), KeyframeImagesInner::Dense(b)) => {
-                std::sync::Arc::ptr_eq(a, b)
-            }
+            (KeyframeImagesInner::Dense(a), KeyframeImagesInner::Dense(b)) => std::sync::Arc::ptr_eq(a, b),
             (
-                KeyframeImagesInner::Packed {
-                    bytes: ba,
-                    frames: fa,
-                },
-                KeyframeImagesInner::Packed {
-                    bytes: bb,
-                    frames: fb,
-                },
-            ) => {
-                std::sync::Arc::ptr_eq(fa, fb)
-                    && ba.as_ptr() == bb.as_ptr()
-                    && ba.len() == bb.len()
-            }
+                KeyframeImagesInner::Packed { bytes: ba, frames: fa },
+                KeyframeImagesInner::Packed { bytes: bb, frames: fb },
+            ) => std::sync::Arc::ptr_eq(fa, fb) && ba.as_ptr() == bb.as_ptr() && ba.len() == bb.len(),
             _ => false,
         }
     }

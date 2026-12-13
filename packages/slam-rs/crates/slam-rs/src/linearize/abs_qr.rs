@@ -142,18 +142,6 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         let filtered = inputs.used_frames.is_some() || inputs.lost_landmarks.is_some();
         let mut rel_pose_pairs: Vec<(TimeCamId, TimeCamId)> = Vec::new();
         let mut rel_pose_index: BTreeMap<(TimeCamId, TimeCamId), usize> = BTreeMap::new();
-        if !filtered {
-            // Full-window optimization references every (host, target) pair.
-            for (tcid_h, target_map) in estimator.lmdb.observations() {
-                for tcid_t in target_map.keys() {
-                    let key: (TimeCamId, TimeCamId) = (*tcid_h, *tcid_t);
-                    if rel_pose_index.insert(key, rel_pose_pairs.len()).is_none() {
-                        rel_pose_pairs.push(key);
-                    }
-                }
-            }
-        }
-
         let init_cap = if filtered { 0 } else { landmarks_slice.len() };
         let mut landmark_ids: Vec<LandmarkId> = Vec::with_capacity(init_cap);
         let mut landmark_slots: Vec<usize> = Vec::with_capacity(init_cap);
@@ -167,18 +155,15 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                 }
             };
             if keep {
-                if filtered {
-                    // Only register relative-pose pairs actually read by kept marginalization landmarks.
-                    for &tcid_t in lm.obs.keys() {
-                        if aom.get(tcid_t.frame_id).is_some() {
-                            let key = (lm.host_kf_id, tcid_t);
-                            if let std::collections::btree_map::Entry::Vacant(entry) =
-                                rel_pose_index.entry(key)
-                            {
-                                entry.insert(rel_pose_pairs.len());
-                                rel_pose_pairs.push(key);
-                            }
-                        }
+                for &tcid_t in lm.obs.keys() {
+                    if aom.get(tcid_t.frame_id).is_some() {
+                        rel_pose_index
+                            .entry((lm.host_kf_id, tcid_t))
+                            .or_insert_with(|| {
+                                let idx = rel_pose_pairs.len();
+                                rel_pose_pairs.push((lm.host_kf_id, tcid_t));
+                                idx
+                            });
                     }
                 }
                 let is_fixed: bool = inputs
@@ -244,45 +229,32 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         }
 
         // Build zero-lookup error schedule for full-window optimization (exact `(tcid_h, tcid_t, kpt_id)` order).
-        let error_hosts: Vec<ErrorHost<S>> = if !filtered {
-            let mut hosts = Vec::with_capacity(estimator.lmdb.observations().len());
+        let mut error_hosts: Vec<ErrorHost<S>> = Vec::new();
+        if !filtered {
+            error_hosts.reserve(estimator.lmdb.observations().len());
             for (&tcid_h, targets) in estimator.lmdb.observations() {
                 let mut target_list = Vec::with_capacity(targets.len());
                 for (&tcid_t, ids) in targets {
                     let mut obs_list = Vec::with_capacity(ids.len());
                     let mut cursor = 0usize;
                     for &kpt_id in ids {
-                        let slot = match landmarks_slice[cursor..]
+                        cursor += landmarks_slice[cursor..]
                             .binary_search_by_key(&kpt_id, |lm| lm.id)
-                        {
-                            Ok(rel) => {
-                                cursor += rel;
-                                cursor
-                            }
-                            Err(_) => {
-                                return Err(LinearizeError::UnknownLandmark(kpt_id));
-                            }
-                        };
-                        let pixel = *landmarks_slice[slot].obs.get(&tcid_t).ok_or(
+                            .map_err(|_| LinearizeError::UnknownLandmark(kpt_id))?;
+                        let pixel = *landmarks_slice[cursor].obs.get(&tcid_t).ok_or(
                             LinearizeError::MissingObservation {
                                 lm_id: kpt_id,
                                 target: tcid_t.frame_id,
                                 target_cam: tcid_t.cam_id,
                             },
                         )?;
-                        obs_list.push((slot, pixel));
+                        obs_list.push((cursor, pixel));
                     }
                     target_list.push((tcid_t, obs_list));
                 }
-                hosts.push(ErrorHost {
-                    tcid_h,
-                    targets: target_list,
-                });
+                error_hosts.push(ErrorHost { tcid_h, targets: target_list });
             }
-            hosts
-        } else {
-            Vec::new()
-        };
+        }
 
         Ok(Self {
             options,
@@ -601,25 +573,12 @@ impl<S: Scalar> LinearizationAbsQR<S> {
             }
             Ok((local_error, num_points))
         };
-        let mut error = S::zero();
-        let mut num_points = 0usize;
-        if let Some(partials) = pool.and_then(|pool| {
-            pool.install(|| {
-                self.error_hosts
-                    .par_iter()
-                    .map(eval_host)
-                    .collect::<Vec<_>>()
-            })
-        }) {
-            for partial in partials {
-                let (e, n) = partial?;
-                error += e;
-                num_points += n;
-            }
-            return Ok((error, num_points));
-        }
-        for host in &self.error_hosts {
-            let (e, n) = eval_host(host)?;
+        let partials: Vec<Result<(S, usize), BaError>> = pool
+            .and_then(|pool| pool.install(|| self.error_hosts.par_iter().map(eval_host).collect()))
+            .unwrap_or_else(|| self.error_hosts.iter().map(eval_host).collect());
+        let (mut error, mut num_points) = (S::zero(), 0usize);
+        for partial in partials {
+            let (e, n) = partial?;
             error += e;
             num_points += n;
         }
