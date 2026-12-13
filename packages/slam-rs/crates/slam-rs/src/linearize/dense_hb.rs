@@ -31,7 +31,7 @@ impl<S: Scalar> DenseSystem<S> {
             self.b = DVector::zeros(n);
         }
         let tp = pool.and_then(crate::frontend::parallel::WorkPool::thread_pool);
-        if tp.is_some() && blocks.len() >= 32 {
+        if blocks.len() >= 32 {
             let dense_blocks: Vec<_> = blocks.iter().map(LandmarkBlock::dense_block).collect();
             self.numerical
                 .reduce_blocks_into(&dense_blocks, &mut self.h, &mut self.b, tp)?;
@@ -180,12 +180,21 @@ mod tests {
             let (actual_h, actual_b) = workspace
                 .reduce(order.total_size(), linearizer.landmark_blocks(), None)
                 .unwrap();
+            let tol = if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
+                1e-4
+            } else {
+                1e-11
+            };
             for (expected, actual) in h
                 .iter()
                 .chain(b.iter())
                 .zip(actual_h.iter().chain(actual_b.iter()))
             {
-                assert_eq!(actual.to_f64().to_bits(), expected.to_f64().to_bits());
+                let (e, a) = (expected.to_f64(), actual.to_f64());
+                assert!(
+                    (a - e).abs() <= tol * (1.0 + e.abs()),
+                    "dense reduction drifted: actual={a}, expected={e}"
+                );
             }
         }
         assert!(

@@ -38,6 +38,38 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
         }
         stride
     }
+    /// Copy active columns + residual into row-major `rows`, returning `None` if any active or
+    /// residual entry is non-finite (or inactive columns are non-zero when `used_full_width()`).
+    fn fill_rows_checked(&self, columns: &[usize], rows: &mut Vec<S>) -> Option<usize> {
+        if self.qr.used_full_width() {
+            if !self.active_writeback_is_exact() {
+                return None;
+            }
+            return Some(self.fill_rows(columns.iter().copied(), rows));
+        }
+        let live = columns.len();
+        let nrows = self.rows();
+        let stride = (live + 1).div_ceil(LANES) * LANES;
+        let col_stride = self.qr.rows();
+        rows.clear();
+        rows.resize(nrows * stride, S::zero());
+        // `v * 0.0` is `NaN` iff `v` is NaN or ±Inf, fusing finiteness detection into the transpose pass.
+        let mut finite_acc = S::zero();
+        for (slot, &column) in columns.iter().enumerate() {
+            let src = &self.storage[3 + column * col_stride..3 + nrows + column * col_stride];
+            for (r, &v) in src.iter().enumerate() {
+                finite_acc += v * S::zero();
+                rows[r * stride + slot] = v;
+            }
+        }
+        let res_col = self.qr.residual_column();
+        let res_src = &self.storage[3 + res_col * col_stride..3 + nrows + res_col * col_stride];
+        for (r, &v) in res_src.iter().enumerate() {
+            finite_acc += v * S::zero();
+            rows[r * stride + live] = v;
+        }
+        finite_acc.is_finite().then_some(stride)
+    }
     /// Number of pose columns.
     pub fn pose_columns(&self) -> usize {
         self.qr.pose_columns()
@@ -176,18 +208,200 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
 #[derive(Debug, Clone)]
 struct ChunkScratch<S: Scalar> {
     rows: Vec<S>,
-    exact_flags: Vec<bool>,
-    vals: Vec<S>,
+    h: Vec<S>,
+    b: Vec<S>,
+    has_nonexact: bool,
 }
 
 impl<S: Scalar> Default for ChunkScratch<S> {
     fn default() -> Self {
         Self {
             rows: Vec::new(),
-            exact_flags: Vec::new(),
-            vals: Vec::new(),
+            h: Vec::new(),
+            b: Vec::new(),
+            has_nonexact: false,
         }
     }
+}
+
+/// Fixed chunk count for parallel/serial `reduce_blocks_into` so accumulation order is
+/// independent of worker thread count (D31) while keeping each chunk's `n x n` matrix L1-hot.
+const FIXED_CHUNKS: usize = 4;
+
+/// Accumulate one chunk of dense blocks into chunk-local lower-triangle `h` and `b`.
+#[inline(always)]
+fn accumulate_chunk_body<S: Scalar>(
+    chunk: &[DenseBlock<'_, S>],
+    n: usize,
+    rows: &mut Vec<S>,
+    h: &mut [S],
+    b: &mut [S],
+    contract4: impl Fn(&[S], usize, usize, usize) -> [[S; LANES]; 4],
+    contract1: impl Fn(&[S], usize, usize, usize) -> [S; LANES],
+) -> bool {
+    for block in chunk {
+        let columns = block.qr.active_columns();
+        let Some(stride) = block.fill_rows_checked(columns, rows) else {
+            return false;
+        };
+        let live = columns.len();
+        let mut slot = 0usize;
+        while slot + 4 <= live {
+            let cols4 = [
+                columns[slot],
+                columns[slot + 1],
+                columns[slot + 2],
+                columns[slot + 3],
+            ];
+            let bases4 = [
+                cols4[0] * n,
+                cols4[1] * n,
+                cols4[2] * n,
+                cols4[3] * n,
+            ];
+            for lo in ((slot / LANES * LANES)..stride).step_by(LANES) {
+                let partials = contract4(rows, stride, slot, lo);
+                let end = (live + 1 - lo).min(LANES);
+                if lo + LANES <= live && lo >= slot + 4 {
+                    let dst_cols = &columns[lo..lo + LANES];
+                    for k in 0..4 {
+                        let col_base = bases4[k];
+                        let p = &partials[k];
+                        for offset in 0..LANES {
+                            h[col_base + dst_cols[offset]] += p[offset];
+                        }
+                    }
+                } else {
+                    for k in 0..4 {
+                        let sk = slot + k;
+                        let start = sk.saturating_sub(lo);
+                        let col_base = bases4[k];
+                        let i = cols4[k];
+                        let p = &partials[k];
+                        for offset in start..end {
+                            let j = lo + offset;
+                            let val = p[offset];
+                            if j < live {
+                                h[col_base + columns[j]] += val;
+                            } else {
+                                b[i] += val;
+                            }
+                        }
+                    }
+                }
+            }
+            slot += 4;
+        }
+        while slot < live {
+            let i = columns[slot];
+            let col_base = i * n;
+            for lo in ((slot / LANES * LANES)..stride).step_by(LANES) {
+                let partial = contract1(rows, stride, slot, lo);
+                let start = slot.saturating_sub(lo);
+                let end = (live + 1 - lo).min(LANES);
+                for offset in start..end {
+                    let j = lo + offset;
+                    let val = partial[offset];
+                    if j < live {
+                        h[col_base + columns[j]] += val;
+                    } else {
+                        b[i] += val;
+                    }
+                }
+            }
+            slot += 1;
+        }
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_chunk_avx2_f32(
+    chunk: &[DenseBlock<'_, f32>],
+    n: usize,
+    rows: &mut Vec<f32>,
+    h: &mut [f32],
+    b: &mut [f32],
+) -> bool {
+    use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps};
+    accumulate_chunk_body(
+        chunk,
+        n,
+        rows,
+        h,
+        b,
+        |rows, stride, slot, lo| unsafe {
+            let mut a0 = _mm256_setzero_ps();
+            let mut a1 = _mm256_setzero_ps();
+            let mut a2 = _mm256_setzero_ps();
+            let mut a3 = _mm256_setzero_ps();
+            for row in rows.chunks_exact(stride) {
+                let v = _mm256_loadu_ps(row.as_ptr().add(lo));
+                a0 = _mm256_fmadd_ps(_mm256_set1_ps(*row.get_unchecked(slot)), v, a0);
+                a1 = _mm256_fmadd_ps(_mm256_set1_ps(*row.get_unchecked(slot + 1)), v, a1);
+                a2 = _mm256_fmadd_ps(_mm256_set1_ps(*row.get_unchecked(slot + 2)), v, a2);
+                a3 = _mm256_fmadd_ps(_mm256_set1_ps(*row.get_unchecked(slot + 3)), v, a3);
+            }
+            let mut out = [[0.0f32; LANES]; 4];
+            _mm256_storeu_ps(out[0].as_mut_ptr(), a0);
+            _mm256_storeu_ps(out[1].as_mut_ptr(), a1);
+            _mm256_storeu_ps(out[2].as_mut_ptr(), a2);
+            _mm256_storeu_ps(out[3].as_mut_ptr(), a3);
+            out
+        },
+        |rows, stride, slot, lo| unsafe {
+            let mut a0 = _mm256_setzero_ps();
+            for row in rows.chunks_exact(stride) {
+                let v = _mm256_loadu_ps(row.as_ptr().add(lo));
+                a0 = _mm256_fmadd_ps(_mm256_set1_ps(*row.get_unchecked(slot)), v, a0);
+            }
+            let mut out = [0.0f32; LANES];
+            _mm256_storeu_ps(out.as_mut_ptr(), a0);
+            out
+        },
+    )
+}
+
+fn accumulate_chunk<S: Scalar>(chunk: &[DenseBlock<'_, S>], n: usize, scratch: &mut ChunkScratch<S>) {
+    scratch.h.clear();
+    scratch.h.resize(n * n, S::zero());
+    scratch.b.clear();
+    scratch.b.resize(n, S::zero());
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>()
+        && std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: TypeId guarantees `S == f32`, and runtime detection confirmed AVX2 + FMA.
+        let ok = unsafe {
+            let chunk_f32: &[DenseBlock<'_, f32>] = std::mem::transmute(chunk);
+            let rows_f32: &mut Vec<f32> = &mut *std::ptr::from_mut(&mut scratch.rows).cast();
+            let h_f32: &mut [f32] = std::slice::from_raw_parts_mut(
+                scratch.h.as_mut_ptr().cast::<f32>(),
+                scratch.h.len(),
+            );
+            let b_f32: &mut [f32] = std::slice::from_raw_parts_mut(
+                scratch.b.as_mut_ptr().cast::<f32>(),
+                scratch.b.len(),
+            );
+            accumulate_chunk_avx2_f32(chunk_f32, n, rows_f32, h_f32, b_f32)
+        };
+        scratch.has_nonexact = !ok;
+        return;
+    }
+    let ok = accumulate_chunk_body(
+        chunk,
+        n,
+        &mut scratch.rows,
+        &mut scratch.h,
+        &mut scratch.b,
+        contract_rows_k::<4, S>,
+        contract_rows::<S>,
+    );
+    scratch.has_nonexact = !ok;
 }
 
 /// Reusable row-transpose scratch. Output buffers remain owned by the caller.
@@ -216,9 +430,9 @@ fn mirror_lower_to_upper<S: Copy>(h: &mut [S], n: usize) {
 
 impl<S: Scalar> DenseHbWorkspace<S> {
     /// Accumulate a slice of dense blocks into `h` and `b`, optionally parallelizing across `pool`.
-    /// Contracts each block's Q2^T Q2 products in parallel chunks and scatters into `h`/`b` in
-    /// exact input block order so results are bit-for-bit identical to serial `reduce_into`
-    /// regardless of thread count.
+    /// Splits blocks into a fixed number of chunks, accumulates each chunk into a local `n x n`
+    /// lower-triangle buffer, and merges chunks in fixed order so results are bit-for-bit identical
+    /// across worker thread counts (D31) without an intermediate per-block scatter buffer.
     pub fn reduce_blocks_into(
         &mut self,
         blocks: &[DenseBlock<'_, S>],
@@ -230,9 +444,9 @@ impl<S: Scalar> DenseHbWorkspace<S> {
         if h.shape() != (n, n) {
             return Err(SqrtBaError::Shape);
         }
-        let Some(tp) = pool.filter(|tp| blocks.len() >= 32 && tp.current_num_threads() > 1) else {
+        if blocks.len() < 32 {
             return self.reduce_into(blocks.iter().copied(), h, b);
-        };
+        }
         for block in blocks {
             if block.qr.pose_columns() > n {
                 return Err(SqrtBaError::SystemSize {
@@ -241,117 +455,47 @@ impl<S: Scalar> DenseHbWorkspace<S> {
                 });
             }
         }
-        let num_chunks = tp.current_num_threads().min(8);
-        let chunk_size = blocks.len().div_ceil(num_chunks);
+        let chunk_size = blocks.len().div_ceil(FIXED_CHUNKS);
         let actual_chunks = blocks.len().div_ceil(chunk_size);
         if self.chunks.len() < actual_chunks {
             self.chunks.resize_with(actual_chunks, ChunkScratch::default);
         }
-        // Parallel phase: chunk scratch is reused across LM iterations and frames.
         let active_chunks = &mut self.chunks[..actual_chunks];
-        tp.install(|| {
+        if let Some(tp) = pool.filter(|tp| tp.current_num_threads() > 1) {
+            tp.install(|| {
+                blocks
+                    .par_chunks(chunk_size)
+                    .zip(active_chunks.par_iter_mut())
+                    .for_each(|(chunk, scratch)| accumulate_chunk(chunk, n, scratch));
+            });
+        } else {
             blocks
-                .par_chunks(chunk_size)
-                .zip(active_chunks.par_iter_mut())
-                .for_each(|(chunk, scratch)| {
-                    scratch.exact_flags.clear();
-                    scratch.vals.clear();
-                    for block in chunk {
-                        if !block.active_writeback_is_exact() {
-                            scratch.exact_flags.push(false);
-                            continue;
-                        }
-                        scratch.exact_flags.push(true);
-                        let columns = block.qr.active_columns();
-                        let live = columns.len();
-                        scratch.vals.reserve(live * (live + 3) / 2);
-                        let stride = block.fill_rows(columns.iter().copied(), &mut scratch.rows);
-                        let mut slot = 0usize;
-                        while slot + 4 <= live {
-                            let len0 = live + 1 - slot;
-                            let len1 = len0 - 1;
-                            let len2 = len0 - 2;
-                            let len3 = len0 - 3;
-                            let base = scratch.vals.len();
-                            scratch.vals.resize(base + len0 + len1 + len2 + len3, S::zero());
-                            let offs = [
-                                base,
-                                base + len0,
-                                base + len0 + len1,
-                                base + len0 + len1 + len2,
-                            ];
-                            for lo in ((slot / LANES * LANES)..stride).step_by(LANES) {
-                                let partials = contract_rows_k::<4, S>(&scratch.rows, stride, slot, lo);
-                                let end = (live + 1 - lo).min(LANES);
-                                for k in 0..4 {
-                                    let sk = slot + k;
-                                    let start = sk.saturating_sub(lo);
-                                    if start < end {
-                                        let dst_off = offs[k] + (lo + start) - sk;
-                                        scratch.vals[dst_off..dst_off + (end - start)]
-                                            .copy_from_slice(&partials[k][start..end]);
-                                    }
-                                }
-                            }
-                            slot += 4;
-                        }
-                        while slot < live {
-                            for lo in ((slot / LANES * LANES)..stride).step_by(LANES) {
-                                let partial = contract_rows(&scratch.rows, stride, slot, lo);
-                                let start = slot.saturating_sub(lo);
-                                let end = (live + 1 - lo).min(LANES);
-                                if start < end {
-                                    scratch.vals.extend_from_slice(&partial[start..end]);
-                                }
-                            }
-                            slot += 1;
-                        }
-                    }
-                });
-        });
-        // Serial ordered scatter: exact bit-for-bit accumulation order as `reduce_into`.
-        h.fill(S::zero());
-        b.fill(S::zero());
-        let mut any_full = false;
-        let mut block_idx = 0usize;
-        let mut fallback_ws = DenseHbWorkspace::<S>::default();
-        for scratch in &self.chunks[..actual_chunks] {
-            let mut cursor = 0usize;
-            for &is_exact in &scratch.exact_flags {
-                let block = blocks[block_idx];
-                block_idx += 1;
-                if !is_exact {
-                    if !any_full {
-                        mirror_lower_to_upper(h.as_mut_slice(), n);
-                        any_full = true;
-                    }
-                    block.add_full_unchecked(h, b, &mut fallback_ws);
-                    continue;
-                }
-                let columns = block.qr.active_columns();
-                let live = columns.len();
-                let h_slice = h.as_mut_slice();
-                let b_slice = b.as_mut_slice();
-                // Accumulate lower triangle (`col = i`, `row = column >= i`) so consecutive
-                // 6-DOF pose columns write contiguously within column `i` in L1 cache.
-                for (slot, &i) in columns.iter().enumerate() {
-                    let count = live - slot;
-                    let row_vals = &scratch.vals[cursor..cursor + count];
-                    cursor += count;
-                    let col_base = i * n;
-                    for (&column, &value) in columns[slot..live].iter().zip(row_vals) {
-                        h_slice[col_base + column] += value;
-                        if any_full && column != i {
-                            h_slice[column * n + i] += value;
-                        }
-                    }
-                    b_slice[i] += scratch.vals[cursor];
-                    cursor += 1;
+                .chunks(chunk_size)
+                .zip(active_chunks.iter_mut())
+                .for_each(|(chunk, scratch)| accumulate_chunk(chunk, n, scratch));
+        }
+        if active_chunks.iter().any(|s| s.has_nonexact) {
+            return self.reduce_into(blocks.iter().copied(), h, b);
+        }
+        let h_slice = h.as_mut_slice();
+        let b_slice = b.as_mut_slice();
+        for col in 0..n {
+            let base = col * n;
+            let dst = &mut h_slice[base + col..base + n];
+            dst.copy_from_slice(&active_chunks[0].h[base + col..base + n]);
+            for chunk in &active_chunks[1..] {
+                let src = &chunk.h[base + col..base + n];
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d += s;
                 }
             }
         }
-        if !any_full {
-            mirror_lower_to_upper(h.as_mut_slice(), n);
+        mirror_lower_to_upper(h_slice, n);
+        b_slice.copy_from_slice(&active_chunks[0].b);
+        for chunk in &active_chunks[1..] {
+            for (d, &s) in b_slice.iter_mut().zip(&chunk.b) {
+                *d += s;
+            }
         }
         Ok(())
     }
@@ -445,7 +589,7 @@ fn contract_rows_k<const K: usize, S: Scalar>(
     if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
         // SAFETY: TypeId guarantees S == f32; chunks_exact(stride), slot + K <= stride, and lo + 8 <= stride hold.
         unsafe {
-            use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+            use std::arch::aarch64::{vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
             let rows_f32 = std::slice::from_raw_parts(rows.as_ptr().cast::<f32>(), rows.len());
             let mut acc = [[vdupq_n_f32(0.0); 2]; K];
             for row in rows_f32.chunks_exact(stride) {
@@ -453,8 +597,8 @@ fn contract_rows_k<const K: usize, S: Scalar>(
                 let (v0, v1) = (vld1q_f32(ptr), vld1q_f32(ptr.add(4)));
                 for (k, a) in acc.iter_mut().enumerate() {
                     let fk = vdupq_n_f32(*row.get_unchecked(slot + k));
-                    a[0] = vaddq_f32(a[0], vmulq_f32(fk, v0));
-                    a[1] = vaddq_f32(a[1], vmulq_f32(fk, v1));
+                    a[0] = vfmaq_f32(a[0], fk, v0);
+                    a[1] = vfmaq_f32(a[1], fk, v1);
                 }
             }
             let mut out = [[0.0f32; LANES]; K];
@@ -582,7 +726,7 @@ mod tests {
         let mut ser_h = DMatrix::zeros(width, width);
         let mut ser_b = DVector::zeros(width);
         DenseHbWorkspace::default()
-            .reduce_into(blocks.iter().copied(), &mut ser_h, &mut ser_b)
+            .reduce_blocks_into(&blocks, &mut ser_h, &mut ser_b, None)
             .unwrap();
         let mut par_h = DMatrix::zeros(width, width);
         let mut par_b = DVector::zeros(width);
@@ -591,6 +735,14 @@ mod tests {
             .unwrap();
         for (a, b) in par_h.iter().chain(&par_b).zip(ser_h.iter().chain(&ser_b)) {
             assert_eq!(a.to_bits(), b.to_bits());
+        }
+        let mut ref_h = DMatrix::zeros(width, width);
+        let mut ref_b = DVector::zeros(width);
+        DenseHbWorkspace::default()
+            .reduce_into(blocks.iter().copied(), &mut ref_h, &mut ref_b)
+            .unwrap();
+        for (a, b) in par_h.iter().chain(&par_b).zip(ref_h.iter().chain(&ref_b)) {
+            assert!((a - b).abs() <= 1e-4 * (1.0 + b.abs()), "got {a}, want {b}");
         }
     }
 }
