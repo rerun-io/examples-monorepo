@@ -76,23 +76,17 @@ FEATURE_CACHE_IMAGES: Final[int] = 512
 """Dense feature maps kept on the GPU (4 MB each, 2 GB): a few hundred rig frames of sequential pairs stay resident."""
 
 
-def cache_capacity(free_bytes: int, *, shared_available_bytes: int = 0) -> int:
-    """Allow 8 GiB for dense maps only when at least as much remains for inference."""
-    return 2048 if max(free_bytes, shared_available_bytes) >= 16 << 30 else FEATURE_CACHE_IMAGES
-
-
 def gpu_cache_capacity() -> int:
-    """Account for reclaimable page cache only on systems where CUDA shares host RAM."""
+    """Allow 8 GiB for dense maps when >= 16 GiB is free (including Linux page cache on integrated GPUs)."""
     free, total = torch.cuda.mem_get_info()
-    available: int = 0
+    available: int = free
     if torch.cuda.get_device_properties(torch.cuda.current_device()).is_integrated:
         # On Linux cudaMemGetInfo can exclude clean file pages, including the input videos.
-        with Path("/proc/meminfo").open() as memory:
-            for line in memory:
-                if line.startswith("MemAvailable:"):
-                    available = min(total, int(line.split()[1]) * 1024)
-                    break
-    return cache_capacity(free, shared_available_bytes=available)
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                available = max(free, min(total, int(line.split()[1]) * 1024))
+                break
+    return 2048 if available >= 16 << 30 else FEATURE_CACHE_IMAGES
 
 
 DESCRIPTOR_BATCH: Final[int] = 8

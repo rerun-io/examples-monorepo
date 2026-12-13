@@ -15,7 +15,7 @@ does not state itself.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -43,8 +43,7 @@ from colsfm.export import (
     write_tum_file,
 )
 from colsfm.extrinsic_refinement import ExtrinsicRefinementOptions, ExtrinsicRefinementResult, refine_extrinsics
-from colsfm.feature_cache import ResidentFeatureCache
-from colsfm.features import ExtractionReport, FeatureOptions, extract_features
+from colsfm.features import ExtractionReport, FeatureOptions, ResidentFeatureCache, extract_features
 from colsfm.frame_manifest import FrameSource
 from colsfm.frame_poses import every_frame_meta
 from colsfm.frames import colour_points
@@ -73,7 +72,7 @@ from colsfm.prior_alignment import align_reconstruction, transform_frames_meta
 from colsfm.reconstruction import PosedModel, build_reconstruction, gauge_camera_params_id
 from colsfm.retrieval import RetrievalIndex, build_retrieval_index
 from colsfm.rig_geometry import RigFrameIndex, rig_frame_index, rig_geometry
-from colsfm.run_config import LoopPairsInMapper, PipelineOptions, SelectionOptions, ViBaOptions
+from colsfm.run_config import LoopPairsInMapper, PipelineOptions, SelectionOptions
 from colsfm.run_lifecycle import (
     LOOP_EDGES_NAME,
     POSE_GRAPH_DIR_NAME,
@@ -674,11 +673,11 @@ def run_extrinsic_refinement_stage(
     )
 
 
-def run_vi_ba_stage(options: PipelineOptions, model: PosedModel, meta: FramesMeta, *, depth_threshold: float = 300.0) -> tuple[PipelineOptions, ViBaReport | None]:
+def run_vi_ba_stage(options: PipelineOptions, model: PosedModel, meta: FramesMeta, *, depth_threshold: float = 300.0) -> ViBaReport | None:
     """Reuse the video manifest while its private catalog is alive. Preserve legacy output on a visual-only run."""
     if options.imu == "off":
         print("[colsfm] IMU off: disabled (--options.imu off)")
-        return (options if options.vi_ba == ViBaOptions() else replace(options, vi_ba=ViBaOptions())), None
+        return None
 
     from rerun.catalog import CatalogClient
 
@@ -688,8 +687,7 @@ def run_vi_ba_stage(options: PipelineOptions, model: PosedModel, meta: FramesMet
     if is_catalog_input(options.input_dir):
         source = read_manifest(options.input_dir / FRAME_SOURCE_FILE)
         dataset = CatalogClient(source.catalog_url).get_dataset(name=source.dataset)
-        probe = probe_catalog_imu(dataset, source.segment, source.timeline, require_full_metadata=options.imu == "auto")
-        track, reason = probe.track, probe.reason
+        track, reason = probe_catalog_imu(dataset, source.segment, source.timeline, require_full_metadata=options.imu == "auto")
     else:
         track, reason = None, "not a catalog input"
 
@@ -697,20 +695,24 @@ def run_vi_ba_stage(options: PipelineOptions, model: PosedModel, meta: FramesMet
         if options.imu == "on":
             raise ValueError(f"IMU requested (--options.imu on) but unavailable: {reason}")
         print(f"[colsfm] IMU off (auto): {reason}")
-        return replace(options, vi_ba=ViBaOptions()), None
+        return None
 
     from colsfm.vi_ba import refine_visual_inertial
 
     print(f"[colsfm] IMU on ({options.imu}): {reason}")
-    stamps = {f.synced_sample_id: f.timestamp_microseconds * 1000 for f in meta.rig_frames()}
-    report = refine_visual_inertial(
-        model.reconstruction, model.reference, track, stamps, options.vi_ba,
-        threads=options.ba_num_threads or options.num_threads, refine_camera_model=options.refine_camera_model, depth_threshold=depth_threshold,
+    stamps: dict[int, int] = {f.synced_sample_id: f.timestamp_microseconds * 1000 for f in meta.rig_frames()}
+    report: ViBaReport | None = refine_visual_inertial(
+        model.reconstruction,
+        model.reference,
+        track,
+        stamps,
+        threads=options.ba_num_threads or options.num_threads,
+        refine_camera_model=options.refine_camera_model,
+        depth_threshold=depth_threshold,
     )
     if report is None:
         print(f"[colsfm] IMU off ({options.imu}): no covered rig intervals")
-        return replace(options, vi_ba=ViBaOptions()), None
-    return options, report
+    return report
 
 
 @dataclass(frozen=True, slots=True)
@@ -762,7 +764,7 @@ def run_export_stage(
     if transform is not None:
         optimised = transform_frames_meta(optimised, transform)
         every_frame = transform_frames_meta(every_frame, transform)
-    write_colmap_model(options.output_dir, mapping.reconstruction, options.export_format)
+    write_colmap_model(options.output_dir, mapping.reconstruction)
     write_frames_meta(options.output_dir / KEYFRAME_METADATA_SUBPATH, optimised)
     write_frames_meta(options.output_dir / EVERY_FRAME_METADATA_SUBPATH, every_frame)
     print(

@@ -29,20 +29,6 @@ def test_fp16_convolution_keeps_coordinate_add_in_fp32(tmp_path: Path) -> None:
     assert onnx.load(source).graph.initializer[0].data_type == TensorProto.FLOAT
 
 
-def test_keypoint_engine_omits_descriptor_branch(tmp_path: Path) -> None:
-    from colsfm.features_raco import keypoint_graph
-
-    source = tmp_path / "raco.onnx"
-    image = helper.make_tensor_value_info("image", TensorProto.FLOAT, [1, 1, 4, 4])
-    names = ["keypoints", "scores", "descriptors"]
-    outputs = [helper.make_tensor_value_info(name, TensorProto.FLOAT, [1, 1, 4, 4]) for name in names]
-    nodes = [helper.make_node("Identity", ["image"], [name]) for name in names]
-    onnx.save(helper.make_model(helper.make_graph(nodes, "test", [image], outputs)), source)
-    graph = onnx.load(keypoint_graph(source, tmp_path)).graph
-    assert [output.name for output in graph.output] == ["keypoints", "scores"]
-    assert len(graph.node) == 2
-
-
 def test_residual_block_stays_half_until_fp32_consumer(tmp_path: Path) -> None:
     source = tmp_path / "block.onnx"
     image = helper.make_tensor_value_info("image", TensorProto.FLOAT, [1, 1, 4, 4])
@@ -86,16 +72,16 @@ def test_fisheye_policy_follows_database_camera_model(tmp_path: Path, monkeypatc
     path = tmp_path / "cameras.db"
     with pycolmap.Database.open(path) as db:
         for i, model in enumerate(["PINHOLE", "OPENCV_FISHEYE"], start=1):
-            camera = pycolmap.Camera.create_from_model_name(i, model, 400.0, 1000, 1000)
+            camera = pycolmap.Camera.create_from_model_name(i, model, 400.0, 512, 512)
             db.write_camera(camera, use_camera_id=True)
             db.write_image(pycolmap.Image(name=model, camera_id=i, image_id=i), use_image_id=True)
 
-    def engine_path(engine: features_raco.RacoEngine, precision: str, *, keypoints_only: bool, fp32_heads: bool) -> Path:
+    def engine_path(engine: features_raco.RacoEngine, *, fp32_heads: bool) -> Path:
         return tmp_path / ("protected" if fp32_heads else "regular")
 
     monkeypatch.setattr(features_raco, "engine_file", engine_path)
     for names, expected in [(["PINHOLE"], "regular"), (["OPENCV_FISHEYE"], "protected"), (["PINHOLE", "OPENCV_FISHEYE"], "protected")]:
         groups = features_raco.extraction_groups(
-            image_tasks(path, names), native_resolution=True, choice="auto", precision="fp16", inference_runtime="tensorrt"
+            image_tasks(path, names), native_resolution=True, choice="auto", inference_runtime="tensorrt"
         )
         assert groups[0].engine_path == tmp_path / expected

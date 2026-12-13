@@ -316,19 +316,12 @@ def test_the_raco_model_takes_one_image_binding_and_stores_aliked_descriptors() 
     assert RACO_MODEL.descriptor_type == DESCRIPTOR_TYPE
 
 
-def test_missing_descriptors_require_opt_in() -> None:
-    outputs = {"scores": np.ones(1, dtype=np.float32), "keypoints": np.zeros((1, 2), dtype=np.float32)}
-    with pytest.raises(KeyError, match="descriptors"):
-        FeatureBatch.from_bindings(outputs, 1)
-    assert FeatureBatch.from_bindings(outputs, 1, keypoints_only=True).descriptors_bnd is None
-
-
 def test_resident_features_match_sqlite_after_gating(synthetic_rig: SyntheticRig, tmp_path: Path) -> None:
     import pycolmap
     import torch
 
-    from colsfm.feature_cache import ResidentFeatureCache
-    from colsfm.matching_guided import mutual_matches
+    from colsfm.features import ResidentFeatureCache
+    from colsfm.matching_raco_batched import mutual_matches
 
     subset = _two_keyframes(synthetic_rig.frames_meta)
     db_path = tmp_path / "full.db"
@@ -364,6 +357,6 @@ def test_pinhole_limit_keeps_original_camera_pixels_and_fisheye_resolution() -> 
     from colsfm.features_raco import extraction_groups
 
     tasks = [ImageTask(1, "p", 800, 600), ImageTask(2, "f", 800, 800, is_fisheye=True)]
-    groups = extraction_groups(tasks, native_resolution=True, choice="auto", inference_runtime="onnxruntime", pinhole_max_side=512)
+    groups = extraction_groups(tasks, native_resolution=True, choice="auto", inference_runtime="onnxruntime")
     assert [(group.network_width, group.network_height) for group in groups] == [(512, 384), (800, 800)]
     assert groups[0].tasks[0].image_width == 800

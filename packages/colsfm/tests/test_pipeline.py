@@ -83,7 +83,6 @@ ENGINE_FREE_RUN: Final[PipelineOptions] = PipelineOptions(
     min_inter_frame_distance=SMOKE_MIN_INTER_FRAME_DISTANCE_M,
     min_inter_frame_rotation_degrees=SMOKE_MIN_INTER_FRAME_ROTATION_DEGREES,
     features_backend="raco",
-    raco_precision="fp32",
     matching_backend="flexglue",
     inference_runtime="onnxruntime",
     ba_backend="ceres",
@@ -466,15 +465,6 @@ def test_the_default_run_is_the_fast_full_pipeline() -> None:
     default: PipelineOptions = PipelineOptions(input_dir=Path("in"), output_dir=Path("out"))
     assert default.features_backend == "raco"
     assert default.matching_backend == "hybrid"
-    assert default.raco_precision == "fp16"
-    assert default.raco_pinhole_max_side == 512
-    assert default.guided.high_roll_top_k == 512
-    assert default.guided.high_roll_flexglue_rig_stride == 6
-    assert default.guided.high_roll_flexglue_min_per_camera_pair == 12
-    assert (default.guided.tolerance_deg, default.guided.ratio, default.guided.min_cosine) == (5.0, 0.92, 0.60)
-    assert default.export_format == "text"
-    assert default.ba_rounds is None
-    assert default.triangulation_min_gain_ratio == 1e-4
     assert default.imu == "auto"
     assert default.ba_backend == "caspar"
     assert default.caspar_ceres_polish is False

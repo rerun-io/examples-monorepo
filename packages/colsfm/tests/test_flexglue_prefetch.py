@@ -78,17 +78,16 @@ def test_revisit_pairs_encode_each_image_at_most_twice_with_a_small_cache() -> N
     assert matcher.calls <= matcher.encoded // 4, f"{matcher.calls} descriptor calls for {matcher.encoded} images: batches too small"
 
 
-def test_cache_size_preserves_small_cards() -> None:
-    from colsfm.flexglue_trt import cache_capacity
+def test_cache_size_scales_with_free_and_unified_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
 
-    assert cache_capacity(6 << 30) == 512
-    assert cache_capacity(16 << 30) == 2048
-    assert cache_capacity(80 << 30) == 2048
+    import torch
 
+    from colsfm.flexglue_trt import gpu_cache_capacity
 
-def test_reclaimable_unified_memory_keeps_every_image_resident() -> None:
-    from colsfm.flexglue_trt import cache_capacity
-
-    capacity = cache_capacity(5 << 30, shared_available_bytes=32 << 30)
-    pairs = [(i, i + 1) for i in range(1847)] + [(i, i + 900) for i in range(900)]
-    assert _run(pairs, capacity).encoded == 1848
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (6 << 30, 8 << 30))
+    assert gpu_cache_capacity() == 512
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (16 << 30, 32 << 30))
+    assert gpu_cache_capacity() == 2048

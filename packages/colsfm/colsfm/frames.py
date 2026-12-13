@@ -31,7 +31,7 @@ from numpy import ndarray
 from torch import Tensor
 from torchvision.io import ImageReadMode, decode_jpeg
 
-from colsfm.bulk import observation_arrays, set_colours
+from colsfm.bulk import observation_arrays
 from colsfm.frame_manifest import FRAME_SOURCE_FILE, FrameSource, FrameSourceManifest, StreamKeyframes, read_manifest
 
 READ_WORKERS: Final[int] = 4
@@ -315,5 +315,6 @@ def colour_points(reconstruction: pycolmap.Reconstruction, frames: FrameSource) 
     seen_counts: ndarray = counts.cpu().numpy()
     seen: ndarray = np.flatnonzero(seen_counts)
     colours: ndarray = np.clip(np.rint(total[seen] / seen_counts[seen, None]), 0, 255).astype(np.uint8)
-    set_colours(reconstruction, point_ids[seen], colours)
+    for point_id, colour in zip(point_ids[seen], colours, strict=True):
+        reconstruction.point3D(int(point_id)).color = colour
     return int(np.count_nonzero(colours.any(axis=1)))

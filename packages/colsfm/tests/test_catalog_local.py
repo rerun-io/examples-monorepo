@@ -87,8 +87,6 @@ def test_the_cli_takes_a_base_rrd_and_named_layers() -> None:
 @pytest.mark.integration
 def test_recording_without_imu_keeps_visual_options(tmp_path: Path, synthetic_rig) -> None:
 
-    from serde.json import to_json
-
     from colsfm.export import write_colmap_model
     from colsfm.frame_manifest import FRAME_SOURCE_FILE, FrameSourceManifest, write_manifest
     from colsfm.reconstruction import build_reconstruction
@@ -101,11 +99,10 @@ def test_recording_without_imu_keeps_visual_options(tmp_path: Path, synthetic_ri
         meta = synthetic_rig.frames_meta
         model = build_reconstruction(meta)
         before = write_colmap_model(tmp_path / "main", model.reconstruction)
-        effective, report = run_vi_ba_stage(baseline, model, meta)
+        report = run_vi_ba_stage(baseline, model, meta)
         after = write_colmap_model(tmp_path / "candidate", model.reconstruction)
         assert {f.name: f.read_bytes() for f in before.iterdir()} == {f.name: f.read_bytes() for f in after.iterdir()}
         assert report is None
-        assert to_json(effective).encode() == to_json(baseline).encode()
 
 
 @pytest.mark.integration
@@ -113,7 +110,7 @@ def test_unsynchronised_imu_on_logged_clock(tmp_path: Path) -> None:
     import rerun as rr
     from rerun.catalog import CatalogClient
 
-    from colsfm.imu import IMU, read_catalog_imu
+    from colsfm.imu import IMU, probe_catalog_imu
 
     base = tmp_path / "base.rrd"
     recording = rr.RecordingStream("colsfm-test", recording_id="seg")
@@ -125,9 +122,9 @@ def test_unsynchronised_imu_on_logged_clock(tmp_path: Path) -> None:
     recording.flush()
     recording.disconnect()
     with serve_catalog_input(CatalogInputConfig(dataset="test", rrd=base)) as src:
-        track = read_catalog_imu(CatalogClient(src.catalog_url).get_dataset(name=src.dataset), src.segment)
+        track, reason = probe_catalog_imu(CatalogClient(src.catalog_url).get_dataset(name=src.dataset), src.segment, require_full_metadata=False)
         assert track is not None
-        assert track.applied_ns == 1000
-        np.testing.assert_array_equal(track.samples.t_ns, [1000000, 3000000, 5000000])
-        np.testing.assert_allclose(track.samples.accel[:, 0], [1.0, 3.0, 5.0])
-        np.testing.assert_array_equal(track.rig_T_imu, np.eye(4))
+        assert "applied_ns=1000" in reason
+        np.testing.assert_array_equal(track.t_ns, [1000000, 3000000, 5000000])
+        np.testing.assert_allclose(track.accel[:, 0], [1.0, 3.0, 5.0])
+        np.testing.assert_array_equal(track.rig_T_imu.matrix(), np.eye(3, 4))

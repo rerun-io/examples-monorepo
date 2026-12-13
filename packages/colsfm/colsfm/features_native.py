@@ -29,7 +29,7 @@ from torch import Tensor
 from trtkit.tensorrt_runtime import TensorRtDynamicRuntime
 
 from colsfm.database import Descriptors, KeypointsXY, database_transaction
-from colsfm.feature_cache import ImageFeatures, ResidentFeatureCache
+from colsfm.features import ImageFeatures, ResidentFeatureCache
 from colsfm.frames import FrameSource
 from colsfm.keypoint_masks import KeypointMask, MaskSource, keypoints_outside_mask
 
@@ -131,22 +131,22 @@ class FeatureBatch:
     """Per-keypoint scores; see `NativeModel.score_meaning`."""
 
     @classmethod
-    def from_bindings(cls, outputs: Mapping[str, ndarray], batch_size: int, *, keypoints_only: bool = False) -> FeatureBatch:
+    def from_bindings(cls, outputs: Mapping[str, ndarray], batch_size: int) -> FeatureBatch:
         """Reshape one execution's output bindings onto a batch axis.
 
         Args:
             outputs: The engine's `keypoints`, `descriptors` and `scores` arrays,
                 at whatever rank the graph declares them.
             batch_size: Images in this execution.
-            keypoints_only: Allow a graph without the descriptor output.
 
         Returns:
             The same numbers, as `[batch, ...]`.
         """
         scores_bn: Float32[ndarray, "batch num_keypoints"] = np.asarray(outputs["scores"], dtype=np.float32).reshape(batch_size, -1)
+        raw_descriptors: ndarray | None = outputs.get("descriptors")
         return cls(
             keypoints_bn2=np.asarray(outputs["keypoints"], dtype=np.float32).reshape(batch_size, -1, 2),
-            descriptors_bnd=None if keypoints_only else np.asarray(outputs["descriptors"], dtype=np.float32).reshape(batch_size, scores_bn.shape[1], -1),
+            descriptors_bnd=None if raw_descriptors is None else np.asarray(raw_descriptors, dtype=np.float32).reshape(batch_size, scores_bn.shape[1], -1),
             scores_bn=scores_bn,
         )
 
@@ -332,7 +332,6 @@ def run_native_extraction(
     max_num_features: int,
     batch_size: int,
     masks: MaskSource | None = None,
-    skip_descriptor_db_write: bool = False,
     feature_cache: ResidentFeatureCache | None = None,
     open_runtime: Callable[[Path], EngineRuntime] | None = None,
 ) -> None:
@@ -364,9 +363,7 @@ def run_native_extraction(
         if descriptors is not None and descriptors.is_cuda:
             # The writer can still be gathering masked rows when the extraction stream recycles this allocation.
             descriptors.record_stream(torch.cuda.current_stream(descriptors.device))
-        features: FeatureBatch = FeatureBatch.from_bindings(
-            {name: tensor.numpy() for name, tensor in host.items()}, len(tasks), keypoints_only=skip_descriptor_db_write or feature_cache is not None
-        )
+        features: FeatureBatch = FeatureBatch.from_bindings({name: tensor.numpy() for name, tensor in host.items()}, len(tasks))
         store_feature_batch(
             database, tasks, features, min_score=min_score, max_num_features=max_num_features, descriptor_type=model.descriptor_type, masks=masks,
             feature_cache=feature_cache, device_descriptors=descriptors,
@@ -416,8 +413,6 @@ def run_native_extraction(
                     for name, tensor in outputs.items():
                         if feature_cache is not None and name == "descriptors":
                             descriptors = tensor.to(dtype=torch.float16, copy=True).reshape(len(tasks), -1, 128)
-                            continue
-                        if skip_descriptor_db_write and name == "descriptors":
                             continue
                         host[name] = torch.empty_like(tensor, device="cpu", pin_memory=tensor.is_cuda)
                         host[name].copy_(tensor, non_blocking=tensor.is_cuda)

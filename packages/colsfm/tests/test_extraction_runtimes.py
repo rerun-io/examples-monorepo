@@ -113,12 +113,12 @@ def test_a_lower_pixel_budget_lowers_each_cube_face_engine_batch_and_the_default
     assert raco_dynamic_profile((800, 800)) == raco_dynamic_profile((800, 800), 7)
 
 
-@pytest.mark.parametrize(("skip", "resident"), [(True, False), (False, False), (False, True)])
-def test_prefetched_batches_preserve_order_and_copy_reused_bindings(tmp_path: Path, skip: bool, resident: bool) -> None:
+@pytest.mark.parametrize("resident", [False, True])
+def test_prefetched_batches_preserve_order_and_copy_reused_bindings(tmp_path: Path, resident: bool) -> None:
     import pycolmap
 
     from colsfm.database import read_descriptors_from_database
-    from colsfm.feature_cache import ResidentFeatureCache
+    from colsfm.features import ResidentFeatureCache
 
     class ReusingRuntime(_CountingRuntime):
         def __init__(self, path: Path) -> None:
@@ -149,33 +149,14 @@ def test_prefetched_batches_preserve_order_and_copy_reused_bindings(tmp_path: Pa
         max_num_features=2,
         batch_size=1,
         open_runtime=ReusingRuntime,
-        skip_descriptor_db_write=skip,
         feature_cache=cache,
     )
     with pycolmap.Database.open(database_path) as database:
         for task in tasks:
             np.testing.assert_array_equal(database.read_keypoints(task.image_id), np.full((2, 2), 15.5 + task.image_id))
-            assert database.exists_descriptors(task.image_id) == (not skip and not resident)
+            assert database.exists_descriptors(task.image_id) == (not resident)
             if cache is not None:
                 item = cache.images[task.image_id]
                 torch.testing.assert_close(item.descriptors_fp16, torch.full((2, 128), task.image_id, dtype=torch.float16))
-    if not skip and not resident:
+    if not resident:
         assert read_descriptors_from_database(database_path, [1])[1][0, 0] == 1
-
-
-def test_raco_precision_and_descriptor_constraints(tmp_path: Path) -> None:
-    from colsfm.run_config import PipelineOptions
-
-    with pytest.raises(ValueError, match="loop"):
-        PipelineOptions(tmp_path, tmp_path, skip_descriptor_db_write=True)
-    with pytest.raises(ValueError, match="flexglue"):
-        PipelineOptions(tmp_path, tmp_path, skip_descriptor_db_write=True, loop_closure=False, matching_backend="raco")
-    with pytest.raises(ValueError, match="tensorrt"):
-        PipelineOptions(tmp_path, tmp_path, raco_precision="fp16", inference_runtime="onnxruntime")
-
-
-def test_large_pixel_budget_allows_sixteen_only_when_explicit() -> None:
-    from colsfm.features_raco import dynamic_batch_ceiling
-
-    assert dynamic_batch_ceiling((800, 800), 10_240_000) == 16
-    assert dynamic_batch_ceiling((256, 256)) == 8

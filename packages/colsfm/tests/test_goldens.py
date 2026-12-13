@@ -102,7 +102,6 @@ def test_galileo_engine_free_run_stays_in_the_cusfm_bounds(tmp_path: Path) -> No
             output_dir=output_dir,
             min_inter_frame_distance=GALILEO_EVERY_FRAME_M,
             features_backend="raco",
-            raco_precision="fp32",
             matching_backend="flexglue",
             inference_runtime="onnxruntime",
             ba_backend="ceres",

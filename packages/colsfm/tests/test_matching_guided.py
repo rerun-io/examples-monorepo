@@ -7,7 +7,7 @@ import torch
 
 from colsfm.frames_meta import KeyframeMeta
 from colsfm.loop_pose import bearings_of
-from colsfm.matching_guided import epipolar_mask, mutual_matches, roll_deg, select_revisit_anchors, split_pairs
+from colsfm.matching_raco_batched import epipolar_mask, mutual_matches, select_revisit_anchors
 
 
 @pytest.mark.parametrize("model", ["PINHOLE", "OPENCV_FISHEYE", "FULL_OPENCV"])
@@ -23,15 +23,6 @@ def test_translation_and_rotation(model: str) -> None:
         [False, False, True],
         [False, False, False],
     ]
-
-
-def test_hybrid_routes_only_high_roll() -> None:
-    turn = pycolmap.Rigid3d(pycolmap.Rotation3d(np.array([0.0, 0.0, -np.pi / 2])), np.zeros(3))
-    assert roll_deg(turn) == pytest.approx(90.0)
-    poses = {1: pycolmap.Rigid3d(), 2: pycolmap.Rigid3d(), 3: turn}
-    low, high = split_pairs([(1, 2), (1, 3), (3, 2)], poses, 30.0)
-    assert low == [(1, 2)]
-    assert high == [(1, 3), (3, 2)]
 
 
 def test_mutual_ratio_and_minimum_cosine() -> None:
@@ -50,7 +41,7 @@ def test_guided_rejects_cpu_runtime(tmp_path: Path) -> None:
     from colsfm.run_config import PipelineOptions, resolve_run
 
     with pytest.raises(ValueError, match="TensorRT"):
-        resolve_run(PipelineOptions(input_dir=tmp_path, output_dir=tmp_path, raco_precision="fp32", matching_backend="hybrid", inference_runtime="onnxruntime"))
+        resolve_run(PipelineOptions(input_dir=tmp_path, output_dir=tmp_path, matching_backend="hybrid", inference_runtime="onnxruntime"))
 
 
 def test_single_candidate_ties_and_squared_ratio() -> None:

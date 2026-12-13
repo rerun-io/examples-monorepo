@@ -121,7 +121,7 @@ def align_run_directory(run_dir: Path, output_dir: Path, prior_frames_meta: Path
             (shutil.copytree if entry.is_dir() else shutil.copy2)(entry, output_dir / entry.name)
         if (run_dir / "database.db").exists():
             os.symlink((run_dir / "database.db").resolve(), output_dir / "database.db")
-    write_colmap_model(output_dir, reconstruction, summary.options.export_format)
+    write_colmap_model(output_dir, reconstruction)
     for subpath in (KEYFRAME_METADATA_SUBPATH, EVERY_FRAME_METADATA_SUBPATH):
         if (output_dir / subpath).is_file():
             write_frames_meta(output_dir / subpath, transform_frames_meta(read_frames_meta(output_dir / subpath), sim3d))

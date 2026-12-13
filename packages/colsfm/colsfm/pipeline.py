@@ -100,8 +100,7 @@ from colsfm.config import CusfmConfig
 from colsfm.database import (
     ImagePair,
 )
-from colsfm.feature_cache import ResidentFeatureCache
-from colsfm.features import ExtractionReport
+from colsfm.features import ExtractionReport, ResidentFeatureCache
 from colsfm.frame_manifest import FrameSource
 from colsfm.frames import open_frame_source
 from colsfm.frames_meta import FRAMES_META_NAME, FramesMeta, RigFrame, write_frames_meta
@@ -371,7 +370,7 @@ def _run_stages(
 
     # ── 2. feature extraction ────────────────────────────────────────────────────────
     feature_cache: ResidentFeatureCache | None = None
-    if resolved.features.backend == "raco" and resolved.matching_backend in ("guided_mnn", "hybrid", "raco_batched"):
+    if resolved.features.backend == "raco" and resolved.matching_backend == "hybrid":
         feature_cache = ResidentFeatureCache(retain_for_loops=options.loop_closure)
     with timed_stage(ledger, "feature_extraction"), watcher.stage_scope("feature_extraction"):
         extraction: ExtractionReport = run_feature_extraction_stage(staged, selection.selected, resolved.features, frames, feature_cache)
@@ -440,12 +439,12 @@ def _run_stages(
         changes = refinement.changes
         rounds_run = refinement.rounds_run
 
-    options, vi_report = run_vi_ba_stage(
+    vi_report = run_vi_ba_stage(
         options, PosedModel(mapping.reconstruction, mapping.reference), mapped_meta, depth_threshold=config.vision_mapping.depth_threshold
     )
     if vi_report is not None:
         print(f"[colsfm] VI-BA {to_json(vi_report)}")
-        if options.refine_camera_model or options.vi_ba.optimize_scale:
+        if options.refine_camera_model:
             mounts = mapping.reference.vehicle_T_cam_by_camera_params_id(mapping.reconstruction)
             mapped_meta = with_colmap_intrinsics(mapped_meta.with_extrinsics(mounts), mapping.reconstruction)
             changes, focals = camera_model_changes(pose_graph.frames_meta, mapped_meta, mounts)

@@ -14,21 +14,20 @@ if TYPE_CHECKING:
 from test_imu import BA, BG, G, motion  # pyrefly: ignore[missing-import]
 
 from colsfm.reconstruction import RigReference, camera_sensor_id, vehicle_sensor_id
-from colsfm.run_config import PipelineOptions, ViBaOptions
+from colsfm.run_config import PipelineOptions
 from colsfm.vi_ba import refine_visual_inertial
 
 
 @pytest.mark.parametrize(
-    ("model", "count", "camera_reference", "visual_scale"),
+    ("model", "count", "camera_reference"),
     [
-        ("PINHOLE", 1, False, 1.0),
-        ("PINHOLE", 1, True, 1.0),
-        ("OPENCV_FISHEYE", 2, False, 1.0),
-        ("OPENCV_FISHEYE", 2, True, 1.0),
-        ("PINHOLE", 1, True, 2.0),
+        ("PINHOLE", 1, False),
+        ("PINHOLE", 1, True),
+        ("OPENCV_FISHEYE", 2, False),
+        ("OPENCV_FISHEYE", 2, True),
     ],
 )
-def test_joint_solve(camera_reference: bool, model: str, count: int, visual_scale: float) -> None:
+def test_joint_solve(camera_reference: bool, model: str, count: int) -> None:
     track, truth = motion()
     rng = np.random.default_rng(32)
     rec = c.Reconstruction()
@@ -70,16 +69,14 @@ def test_joint_solve(camera_reference: bool, model: str, count: int, visual_scal
         poses = ref.world_T_vehicle_by_frame_id(rec)
         return float(np.sqrt(np.mean([np.linalg.norm(poses[i].translation - p.translation) ** 2 for i, p in truth.items()])))
 
-    if visual_scale != 1.0:
-        rec.transform(c.Sim3d(visual_scale, c.Rotation3d(), np.zeros(3)))
     before = ate()
     stamps = {i: i * 200_000_000 for i in truth}
-    limited = refine_visual_inertial(c.Reconstruction(rec), ref, track, stamps, ViBaOptions(max_num_iterations=1))
+    limited = refine_visual_inertial(c.Reconstruction(rec), ref, track, stamps, max_num_iterations=1)
     assert limited and limited.termination == "NO_CONVERGENCE"
     assert limited.iterations == 1
-    report = refine_visual_inertial(rec, ref, track, stamps, ViBaOptions(optimize_scale=visual_scale != 1.0))
+    report = refine_visual_inertial(rec, ref, track, stamps)
     assert report and report.termination == "CONVERGENCE" and report.iterations > 0
-    assert report.scale == pytest.approx(1.0 / visual_scale, abs=0.01)
+    assert report.scale == pytest.approx(1.0)
     assert ate() < min(0.02, before * 0.5)
     np.testing.assert_allclose(report.gravity, G / 9.81, atol=0.003)
     np.testing.assert_allclose(report.gyro_bias, BG, atol=0.001)
@@ -108,12 +105,11 @@ def test_visual_only_model_is_byte_identical(capsys: pytest.CaptureFixture[str],
     meta = synthetic_rig.frames_meta
     model = build_reconstruction(meta)
     before = write_colmap_model(tmp_path / "main", model.reconstruction)
-    effective, report = run_vi_ba_stage(replace(baseline, imu="off" if disabled else "auto"), model, meta)
+    report = run_vi_ba_stage(replace(baseline, imu="off" if disabled else "auto"), model, meta)
     after = write_colmap_model(tmp_path / "candidate", model.reconstruction)
     assert report is None
     expected = "off: disabled (--options.imu off)" if disabled else "off (auto): not a catalog input"
     assert f"[colsfm] IMU {expected}" in capsys.readouterr().out.splitlines()
-    assert effective == replace(baseline, imu="off" if disabled else "auto")
     assert {f.name: f.read_bytes() for f in before.iterdir()} == {f.name: f.read_bytes() for f in after.iterdir()}
 
 
@@ -164,7 +160,7 @@ def test_catalog_imu_decision(tmp_path: Path, synthetic_rig: SyntheticRig, capsy
     with patch("rerun.catalog.CatalogClient") as client, patch("colsfm.vi_ba.refine_visual_inertial") as refine:
         refine.return_value = Mock(spec=ViBaReport)
         client.return_value.get_dataset.return_value = dataset
-        _, report = run_vi_ba_stage(options, model, meta)
+        report = run_vi_ba_stage(options, model, meta)
         lines = capsys.readouterr().out.splitlines()
         if reason:
             assert f"[colsfm] IMU off (auto): {reason}" in lines
@@ -175,7 +171,7 @@ def test_catalog_imu_decision(tmp_path: Path, synthetic_rig: SyntheticRig, capsy
                     run_vi_ba_stage(replace(options, imu="on"), model, meta)
             else:
                 refine.return_value = None
-                _, report = run_vi_ba_stage(replace(options, imu="on"), model, meta)
+                report = run_vi_ba_stage(replace(options, imu="on"), model, meta)
                 assert report is None
                 forced = capsys.readouterr().out.splitlines()
                 assert "[colsfm] IMU off (on): no covered rig intervals" in forced
@@ -187,7 +183,7 @@ def test_catalog_imu_decision(tmp_path: Path, synthetic_rig: SyntheticRig, capsy
             assert report is refine.return_value
             client.reset_mock()
             with patch("colsfm.frame_manifest.read_manifest") as read:
-                _, report = run_vi_ba_stage(replace(options, imu="off"), model, meta)
+                report = run_vi_ba_stage(replace(options, imu="off"), model, meta)
                 read.assert_not_called()
             client.assert_not_called()
             assert report is None

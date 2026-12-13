@@ -66,14 +66,12 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Final, Literal, TypeAlias
 
 from trtkit import OnnxDynamicRuntime
 
 from colsfm.database import keypoint_counts
-from colsfm.feature_cache import ResidentFeatureCache
-from colsfm.features import RacoEngineChoice, RacoPrecision, TensorRTExtraction
+from colsfm.features import RacoEngineChoice, ResidentFeatureCache, TensorRTExtraction
 from colsfm.features_native import (
     ALIKED_IMAGE_BINDING,
     DESCRIPTOR_TYPE,
@@ -103,10 +101,16 @@ DEFAULT_BATCH_SIZE: Final[int] = 8
 default. Each size group runs at most its engine's `maximum_batch_size` of them."""
 
 DYNAMIC_MAXIMUM_BATCH_SIZE: Final[int] = 8
-"""Default shape-dynamic ceiling. A batch of 16 at the full export size exhausted a 32 GB 5090."""
+"""The shape-dynamic profile's `max` batch, and the largest `batch_size` a caller may ask for.
 
-EXPLICIT_MAXIMUM_BATCH_SIZE: Final[int] = 16
-"""Maximum for a caller who budgets activation memory explicitly."""
+16 is inside the fixed-shape graph's export bounds but its execution already
+failed on a 32 GB 5090 (NOTES.md "RaCo backend"), and with the spatial axes
+dynamic the builder has to size its tactic workspace for the *maximum* shape as
+well, which pushes the build itself over. 8 is `DEFAULT_BATCH_SIZE`, so nothing
+in the extraction path wants more."""
+
+PINHOLE_MAX_SIDE: Final[int] = 512
+"""Longest side for non-fisheye RaCo inputs; keypoints still decode into original image pixels."""
 
 BATCH_PIXEL_BUDGET: Final[int] = 2 * 1216 * 1920
 """Pixels one execution may hold at its engine's profile maximum (batch x height x width), on either graph.
@@ -205,7 +209,7 @@ def raco_dynamic_profile(network_size: tuple[int, int] | None = None, batch_ceil
         batch_ceiling: The profile's max batch for a sized engine; `dynamic_batch_ceiling(network_size)` when None.
 
     Returns:
-        One `(minimum, optimal, maximum)` shape for the `image` binding, at batch 1 to the selected batch ceiling.
+        One `(minimum, optimal, maximum)` shape for the `image` binding, at batch 1 to `DYNAMIC_MAXIMUM_BATCH_SIZE`.
     """
     if network_size is None:
         optimal: tuple[int, int] = (OPTIMAL_NETWORK_HEIGHT, OPTIMAL_NETWORK_WIDTH)
@@ -328,25 +332,24 @@ def dynamic_batch_ceiling(network_size: tuple[int, int], batch_pixels: int | Non
         batch_pixels: The pixel budget; `BATCH_PIXEL_BUDGET` when None.
 
     Returns:
-        At most eight by default, or sixteen with an explicit budget.
+        Between `MINIMUM_BATCH_SIZE` and `DYNAMIC_MAXIMUM_BATCH_SIZE`.
     """
     budget: int = BATCH_PIXEL_BUDGET if batch_pixels is None else batch_pixels
     fits: int = budget // max(1, network_size[0] * network_size[1])
-    ceiling: int = DYNAMIC_MAXIMUM_BATCH_SIZE if batch_pixels is None else EXPLICIT_MAXIMUM_BATCH_SIZE
-    return max(MINIMUM_BATCH_SIZE, min(ceiling, fits))
+    return max(MINIMUM_BATCH_SIZE, min(DYNAMIC_MAXIMUM_BATCH_SIZE, fits))
 
 
 def fp16_raco_graph(source: Path, cache_dir: Path = FP16_GRAPH_DIR, *, fp32_heads: bool = False) -> Path:
     """Cache a strongly typed graph with FP16 convolutions and FP32 coordinate arithmetic."""
     import onnx
     from onnx import TensorProto, helper
+    from simplecv.catalog_layers import atomic_write
     from trtkit.artifacts import build_once
     from trtkit.trt_builder import onnx_content_hash
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     digest: str = onnx_content_hash(source, cache_dir=cache_dir)[:16]
-    version: str = "v4" if fp32_heads else "v2"
-    dest: Path = cache_dir / f"{source.stem}_{digest}_half_conv_{version}.onnx"
+    dest: Path = cache_dir / f"{source.stem}_{digest}_half_conv_{'v4' if fp32_heads else 'v2'}.onnx"
 
     def rewrite() -> None:
         model: onnx.ModelProto = onnx.load(source)
@@ -378,34 +381,13 @@ def fp16_raco_graph(source: Path, cache_dir: Path = FP16_GRAPH_DIR, *, fp32_head
         del model.graph.node[:]
         model.graph.node.extend(nodes)
         onnx.checker.check_model(model)
-        with TemporaryDirectory(dir=cache_dir) as work:
-            staged: Path = Path(work) / dest.name
+        with atomic_write(dest) as staged:
             onnx.save(model, staged)
-            staged.replace(dest)
 
     return build_once(dest, rewrite)
 
 
-def keypoint_graph(source: Path, cache_dir: Path = FP16_GRAPH_DIR) -> Path:
-    """Drop the entire ALIKED descriptor network when FlexGlue only needs keypoints."""
-    import onnx
-    from trtkit.artifacts import build_once
-    from trtkit.trt_builder import onnx_content_hash
-
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    digest: str = onnx_content_hash(source, cache_dir=cache_dir)[:16]
-    dest: Path = cache_dir / f"{source.stem}_{digest}_keypoints_v1.onnx"
-
-    def rewrite() -> None:
-        with TemporaryDirectory(dir=cache_dir) as work:
-            staged: Path = Path(work) / dest.name
-            onnx.utils.extract_model(source, staged, [ALIKED_IMAGE_BINDING], ["keypoints", "scores"])
-            staged.replace(dest)
-
-    return build_once(dest, rewrite)
-
-
-def engine_file(engine: RacoEngine, precision: RacoPrecision = "fp32", *, keypoints_only: bool = False, fp32_heads: bool = False) -> Path:
+def engine_file(engine: RacoEngine, *, fp32_heads: bool = False) -> Path:
     """Build or find the cached engine file for one selection.
 
     Args:
@@ -414,15 +396,13 @@ def engine_file(engine: RacoEngine, precision: RacoPrecision = "fp32", *, keypoi
     Returns:
         The serialised engine, built on first use.
     """
-    graph: Path = fp16_raco_graph(engine.onnx_path, fp32_heads=fp32_heads) if precision == "fp16" else engine.onnx_path
-    if keypoints_only:
-        graph = keypoint_graph(graph)
+    graph: Path = fp16_raco_graph(engine.onnx_path, fp32_heads=fp32_heads)
     if engine.kind == "fixed":
         return resolve_engine(graph, raco_profile())
     return resolve_engine(graph, raco_dynamic_profile((engine.network_height, engine.network_width), engine.maximum_batch_size))
 
 
-def _size_groups(tasks: Sequence[ImageTask], pinhole_max_side: int | None) -> dict[tuple[int, int], list[ImageTask]]:
+def _size_groups(tasks: Sequence[ImageTask]) -> dict[tuple[int, int], list[ImageTask]]:
     """Group images by the network size they will run at, keeping their order.
 
     A batch is one TensorRT execution at one input shape, so images of different
@@ -437,9 +417,10 @@ def _size_groups(tasks: Sequence[ImageTask], pinhole_max_side: int | None) -> di
     """
     groups: dict[tuple[int, int], list[ImageTask]] = {}
     for task in tasks:
-        height, width = task.image_height, task.image_width
-        if pinhole_max_side is not None and not task.is_fisheye and max(height, width) > pinhole_max_side:
-            scale = pinhole_max_side / max(height, width)
+        height: int = task.image_height
+        width: int = task.image_width
+        if not task.is_fisheye and max(height, width) > PINHOLE_MAX_SIDE:
+            scale: float = PINHOLE_MAX_SIDE / max(height, width)
             height, width = round(height * scale), round(width * scale)
         groups.setdefault(network_size_for(height, width), []).append(task)
     return groups
@@ -450,10 +431,7 @@ def extraction_groups(
     *,
     native_resolution: bool,
     choice: RacoEngineChoice,
-    keypoints_only: bool = False,
-    pinhole_max_side: int | None = None,
     batch_pixels: int | None = None,
-    precision: RacoPrecision = "fp32",
     inference_runtime: InferenceRuntime,
 ) -> list[ExtractionGroup]:
     """Decide which engine runs which images, and at what size.
@@ -478,7 +456,7 @@ def extraction_groups(
         One group per network size, first-seen size first; empty when there is
         nothing to extract.
     """
-    sizes: dict[tuple[int, int], list[ImageTask]] = _size_groups(tasks, pinhole_max_side) if native_resolution else {fixed_engine_size_group(): list(tasks)}
+    sizes: dict[tuple[int, int], list[ImageTask]] = _size_groups(tasks) if native_resolution else {fixed_engine_size_group(): list(tasks)}
     groups: list[ExtractionGroup] = []
     for network_size, group in sizes.items():
         if not group:
@@ -487,14 +465,9 @@ def extraction_groups(
         # ONNX Runtime already spreads one image over the cores; a batch of 1920x1200 images there only multiplies the
         # activations it holds (about 2.4 GB each).
         on_onnxruntime: bool = inference_runtime == "onnxruntime"
-        graph: Path = (
-            engine.onnx_path
-            if on_onnxruntime
-            else engine_file(engine, precision, keypoints_only=keypoints_only, fp32_heads=any(task.is_fisheye for task in group))
-        )
         groups.append(
             ExtractionGroup(
-                engine_path=graph,
+                engine_path=engine.onnx_path if on_onnxruntime else engine_file(engine, fp32_heads=any(task.is_fisheye for task in group)),
                 tasks=group,
                 network_height=engine.network_height,
                 network_width=engine.network_width,
@@ -512,15 +485,12 @@ def extract_raco(
     min_score: float,
     max_num_features: int,
     batch_size: int = DEFAULT_BATCH_SIZE,
-    pinhole_max_side: int | None = None,
     feature_cache: ResidentFeatureCache | None = None,
-    skip_descriptor_db_write: bool = False,
     native_resolution: bool = True,
     raco_engine: RacoEngineChoice = "auto",
     frames: FrameSource | None = None,
     masks: MaskSource | None = None,
     batch_pixels: int | None = None,
-    precision: RacoPrecision = "fp32",
     inference_runtime: InferenceRuntime,
 ) -> TensorRTExtraction:
     """Run the batched RaCo-ALIKED engine over the named images and store the features.
@@ -534,7 +504,7 @@ def extract_raco(
             rank rather than by detector response.
         max_num_features: Keypoint ceiling per image; the graph's own top-2048
             head normally binds first, so this only ever truncates.
-        batch_size: Images executed together at most, 1 to the selected batch ceiling; each size group runs
+        batch_size: Images executed together at most, 1 to `DYNAMIC_MAXIMUM_BATCH_SIZE`; each size group runs
             at most its engine's `maximum_batch_size` of them.
         native_resolution: Run each image at its own size, rounded up to
             `INPUT_DIM_DIVISOR`, on whichever engine `raco_engine` picks for that
@@ -555,30 +525,22 @@ def extract_raco(
 
     Raises:
         FileNotFoundError: When the database, the image root or the ONNX graph is missing.
-        ValueError: When `batch_size` is outside 1 to the selected batch ceiling.
+        ValueError: When `batch_size` is outside 1 to `DYNAMIC_MAXIMUM_BATCH_SIZE`.
     """
     if not database_path.is_file():
         raise FileNotFoundError(f"No COLMAP database at {database_path}")
     if not image_root.is_dir():
         raise FileNotFoundError(f"No image directory at {image_root}")
     engine_choice: RacoEngineChoice = raco_engine if native_resolution else "fixed"
-    limit: int = DYNAMIC_MAXIMUM_BATCH_SIZE if batch_pixels is None else EXPLICIT_MAXIMUM_BATCH_SIZE
-    if not MINIMUM_BATCH_SIZE <= batch_size <= limit:
-        raise ValueError(f"batch_size must be in [{MINIMUM_BATCH_SIZE}, {limit}], got {batch_size}")
+    if not MINIMUM_BATCH_SIZE <= batch_size <= DYNAMIC_MAXIMUM_BATCH_SIZE:
+        raise ValueError(f"batch_size must be in [{MINIMUM_BATCH_SIZE}, {DYNAMIC_MAXIMUM_BATCH_SIZE}], got {batch_size}")
 
     started: float = time.perf_counter()
     tasks: list[ImageTask] = image_tasks(database_path, image_names)
     run_native_extraction(
         database_path,
         extraction_groups(
-            tasks,
-            native_resolution=native_resolution,
-            choice=engine_choice,
-            keypoints_only=skip_descriptor_db_write,
-            pinhole_max_side=pinhole_max_side,
-            batch_pixels=batch_pixels,
-            precision=precision,
-            inference_runtime=inference_runtime,
+            tasks, native_resolution=native_resolution, choice=engine_choice, batch_pixels=batch_pixels, inference_runtime=inference_runtime
         ),
         RACO_MODEL,
         frames if frames is not None else ImageFolderFrames(image_root, frames_device(inference_runtime)),
@@ -587,7 +549,6 @@ def extract_raco(
         batch_size=batch_size,
         masks=masks,
         feature_cache=feature_cache,
-        skip_descriptor_db_write=skip_descriptor_db_write,
         open_runtime=OnnxDynamicRuntime if inference_runtime == "onnxruntime" else None,
     )
     elapsed_seconds: float = time.perf_counter() - started

@@ -6,7 +6,7 @@ Replaces `kpmap_to_colmap`, `extract_pose_from_map_main` and
 
 | Artifact | Written by | cuSFM equivalent |
 |---|---|---|
-| `<out>/sparse/` COLMAP model (text by default) | `write_colmap_model` | `kpmap_to_colmap` |
+| `<out>/sparse/` COLMAP text model | `write_colmap_model` | `kpmap_to_colmap` |
 | `<out>/output_poses/**.tum` | `write_pose_files` | `extract_pose_from_map_main` |
 | `<out>/kpmap/keyframes/frames_meta.json` | `write_optimised_frames_meta` | `keypoints_mapper_main` / `update_keyframe_pose_main` |
 | `<out>/runtime.csv` | `append_runtime_record` | `CommandRunner` |
@@ -43,14 +43,12 @@ import csv
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal, TypeAlias
+from typing import Final
 
 import pycolmap
 
 from colsfm.frames_meta import FramesMeta, InitialPoseType, KeyframeMeta, write_frames_meta
 from colsfm.geometry import TumPose, format_tum_line, transform_pose
-
-ExportFormat: TypeAlias = Literal["text", "binary", "both"]
 
 SPARSE_DIR_NAME: Final[str] = "sparse"
 """Subdirectory of the workspace holding the COLMAP model."""
@@ -88,8 +86,8 @@ class RuntimeRecord:
     """Wall-clock seconds the stage took."""
 
 
-def write_colmap_model(output_dir: Path, reconstruction: pycolmap.Reconstruction, export_format: ExportFormat = "text") -> Path:
-    """Write a COLMAP model into `<output_dir>/sparse/`.
+def write_colmap_model(output_dir: Path, reconstruction: pycolmap.Reconstruction) -> Path:
+    """Write a COLMAP text model into `<output_dir>/sparse/`.
 
     Args:
         output_dir: Workspace root; the `sparse` subdirectory is created.
@@ -100,15 +98,7 @@ def write_colmap_model(output_dir: Path, reconstruction: pycolmap.Reconstruction
     """
     sparse_dir: Path = output_dir / SPARSE_DIR_NAME
     sparse_dir.mkdir(parents=True, exist_ok=True)
-    if export_format in ("text", "both"):
-        reconstruction.write_text(str(sparse_dir))
-    if export_format in ("binary", "both"):
-        reconstruction.write_binary(str(sparse_dir))
-    if export_format in ("text", "binary"):
-        # COLMAP silently prefers an old binary model over freshly exported text.
-        stale: str = "bin" if export_format == "text" else "txt"
-        for stem in ("cameras", "images", "frames", "points3D", "rigs"):
-            (sparse_dir / f"{stem}.{stale}").unlink(missing_ok=True)
+    reconstruction.write_text(str(sparse_dir))
     return sparse_dir
 
 

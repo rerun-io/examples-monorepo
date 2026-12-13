@@ -20,25 +20,22 @@ for an output directory asked for a workspace nobody would fill.
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal, TypeAlias
 
-from serde import field, serde
+from serde import serde
 
 from colsfm import RESOURCES_DIR
 from colsfm.ba_backend import BaBackend, BaExecutionPlan, resolve_ba_plan
 from colsfm.config import CusfmConfig
-from colsfm.export import ExportFormat
-from colsfm.features import DeviceChoice, FeatureBackend, FeatureOptions, RacoPrecision
+from colsfm.features import DeviceChoice, FeatureBackend, FeatureOptions
 from colsfm.frame_manifest import is_catalog_input
 from colsfm.frames_meta import FRAMES_META_NAME
 from colsfm.inference import InferenceRuntime
 from colsfm.mapping import MappingOptions
 from colsfm.matching import (
     BLOB_MATCH_TOP_K,
-    GuidedOptions,
     MatchCapMode,
     MatchingBackend,
     MatchingOptions,
@@ -103,34 +100,6 @@ class SelectionOptions:
             `<input_dir>/frames_meta.json`.
         """
         return self.input_dir / FRAMES_META_NAME
-
-
-@serde(deny_unknown_fields=True)
-@dataclass(frozen=True, slots=True)
-class ViBaOptions:
-    """Closing Ceres solve. Calibrated rigs already set metric scale."""
-
-    optimize_scale: bool = False
-    optimize_gravity: bool = True
-    optimize_imu_from_cam: bool = False
-    optimize_bias: bool = True
-    bias_prior_sigma_gyro: float = 0.05
-    bias_prior_sigma_accel: float = 0.5
-    integration_noise_density: float = 0.001
-    max_condition_number: float = 1e10
-    max_imu_gap_s: float = 5.0
-    max_num_iterations: int = 30
-
-    def __post_init__(self) -> None:
-        for sigma in (self.bias_prior_sigma_gyro, self.bias_prior_sigma_accel):
-            if not math.isfinite(sigma) or sigma <= 0:
-                raise ValueError("IMU bias prior sigma must be finite and positive")
-        if not math.isfinite(self.max_imu_gap_s) or self.max_imu_gap_s <= 0:
-            raise ValueError("max_imu_gap_s must be finite and positive")
-        if not math.isfinite(self.integration_noise_density) or self.integration_noise_density < 0:
-            raise ValueError("integration_noise_density must be finite and nonnegative")
-        if self.max_num_iterations < 1:
-            raise ValueError("max_num_iterations must be positive")
 
 
 @serde
@@ -263,18 +232,6 @@ class PipelineOptions:
     cameras against their input poses (`colsfm.prior_alignment`): `sparse/`, `kpmap/`, the TUM files and the catalog
     layer. For a metric prior (visual-inertial SLAM) whose frame the rest of a pipeline lives in; bundle adjustment
     itself lets scale and heading drift (scale 0.80 on an Insta360 walk-through)."""
-    export_format: ExportFormat = "text"
-    """COLMAP sparse model format."""
-    triangulation_min_gain_ratio: float = 1e-4
-    """Stop after a pass adds less than this fraction of the first pass's observations."""
-    ba_rounds: int | None = None
-    """Override the profile's outer bundle adjustment round count."""
-    raco_precision: RacoPrecision = "fp16"
-    """Convolution precision for RaCo on TensorRT."""
-    skip_descriptor_db_write: bool = False
-    """Store only keypoints when FlexGlue runs without loop closure."""
-    raco_pinhole_max_side: int | None = field(default=512, skip_if_none=True)
-    """Limit the long edge of non-fisheye RaCo inputs in pixels. Keep the original keypoint coordinate system."""
     raco_batch_pixels: int | None = None
     """On `raco` only: pixels (batch x height x width) one shape-dynamic RaCo execution may hold, which sets each size
     group's batch ceiling and so its execution context's memory (about 1.2 GB per million pixels on the 5090). None keeps
@@ -290,26 +247,14 @@ class PipelineOptions:
     is told to export them or to ask for `--features-backend pycolmap`
     (`colsfm.model_assets`), never quietly given another extractor.
     See `colsfm.features.FeatureBackend`."""
-    guided: GuidedOptions = GuidedOptions()
-    """Geometry gates and hybrid fallback for GPU matching."""
     matching_backend: MatchingBackend = "hybrid"
-    """The default hybrid matcher uses pose-guided mutual nearest neighbors for low roll.
-    At high roll, FlexGlue matches selected revisit anchors and batched LightGlue+ handles the
-    remaining pairs. See `GuidedOptions` for routing controls and `MatchingBackend` for alternatives."""
+    """The default hybrid matcher uses pose-guided mutual nearest neighbors for low roll,
+    FlexGlue on high-roll revisit anchors, and batched LightGlue+ on remaining high-roll pairs."""
     imu: ImuMode = "auto"
     """auto runs VI-BA with a usable catalog IMU, on forces VI-BA, and off disables it."""
-    vi_ba: ViBaOptions = field(default=ViBaOptions(), skip_if_default=True)
     inference_runtime: InferenceRuntime = "tensorrt"
     """What runs the `raco` and `flexglue` graphs: TensorRT engines on the GPU, or the same graphs on ONNX Runtime's CPU
     provider, with the frames decoded on the CPU: a run (or a test lane) with no GPU and no engine."""
-
-    def __post_init__(self) -> None:
-        if self.raco_pinhole_max_side is not None and (self.raco_pinhole_max_side < 256 or self.raco_pinhole_max_side % 32):
-            raise ValueError("RaCo pinhole maximum side requires a multiple of 32 of at least 256")
-        if self.skip_descriptor_db_write and (self.features_backend != "raco" or self.loop_closure or self.matching_backend != "flexglue"):
-            raise ValueError("Skipping descriptors requires raco, flexglue and no loop closure")
-        if self.features_backend == "raco" and self.raco_precision == "fp16" and self.inference_runtime != "tensorrt":
-            raise ValueError("FP16 requires raco with tensorrt")
 
     @property
     def selection(self) -> SelectionOptions:
@@ -383,8 +328,6 @@ class ResolvedRun:
     """Stage 2: which ALIKED runs, on what device, with how many threads."""
     matching_backend: MatchingBackend
     """Stage 4: which LightGlue runs."""
-    guided: GuidedOptions
-    """Prior-guided matching settings."""
     match_limit: MatchLimitPolicy
     """Stages 4 and 5: how many verified matches one pair may keep, as one policy."""
     mapping: MappingOptions
@@ -412,7 +355,6 @@ class ResolvedRun:
         """
         return MatchingOptions(
             backend=self.matching_backend,
-            guided=self.guided,
             max_error_px=config.matching_task_worker.verification.max_pixel_error,
             confidence=config.matching_task_worker.verification.min_ransac_confidence,
             num_threads=self.num_threads,
@@ -455,14 +397,9 @@ def resolve_run(options: PipelineOptions) -> ResolvedRun:
             that is not a settable numeric CASPAR knob, or gives an integer knob a
             fractional value; or when a catalog input asks for a backend that reads image files.
     """
-    if options.matching_backend in ("guided_mnn", "hybrid", "raco_batched") and (
-        options.inference_runtime != "tensorrt" or options.features_backend != "raco"
-    ):
+    if options.matching_backend == "hybrid" and (options.inference_runtime != "tensorrt" or options.features_backend != "raco"):
         raise ValueError("GPU-resident matching requires TensorRT and RaCo features")
-    backend: MatchingBackend = options.matching_backend
-    if backend == "hybrid":
-        backend = "raco_batched" if options.guided.high_roll_backend == "raco_batched" else "flexglue"
-    check_raco_graphs(options.features_backend, backend, options.inference_runtime)
+    check_raco_graphs(options.features_backend, "flexglue" if options.matching_backend == "hybrid" else options.matching_backend, options.inference_runtime)
     if is_catalog_input(options.input_dir):
         # COLMAP's own extractor and its ONNX Runtime FlexGlue read image files; a catalog input has none.
         file_readers: list[str] = [
@@ -499,20 +436,14 @@ def resolve_run(options: PipelineOptions) -> ResolvedRun:
             backend=options.features_backend,
             num_threads=options.num_threads,
             device=options.device,
-            raco_precision=options.raco_precision if options.features_backend == "raco" else "fp32",
-            skip_descriptor_db_write=options.skip_descriptor_db_write,
-            raco_pinhole_max_side=options.raco_pinhole_max_side if options.features_backend == "raco" else None,
             raco_batch_pixels=options.raco_batch_pixels,
             inference_runtime=options.inference_runtime,
         ),
         matching_backend=options.matching_backend,
-        guided=options.guided,
         match_limit=MatchLimitPolicy.of(options.match_cap_mode, options.max_matches_per_pair),
         # The mapper receives the plan itself, not the knobs it was made from: there is
         # one decision about bundle adjustment in a run, and this is it.
         mapping=MappingOptions(
-            triangulation_min_gain_ratio=options.triangulation_min_gain_ratio,
-            ba_rounds=options.ba_rounds,
             num_threads=options.ba_num_threads,
             use_gpu=options.ba_use_gpu,
             ba_plan=ba_plan,

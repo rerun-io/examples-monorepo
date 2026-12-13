@@ -17,8 +17,8 @@ T& borrow(py::handle owner) {
 }
 
 std::vector<colmap::point3D_t> range_candidates(py::handle owner,
-                                               std::array<double, 3> centre,
-                                               double radius) {
+                                                std::array<double, 3> centre,
+                                                double radius) {
     const auto& model = borrow<Reconstruction>(owner);
     const Eigen::Vector3d origin(centre.data());
     std::vector<colmap::point3D_t> ids;
@@ -47,44 +47,7 @@ py::tuple observation_arrays(py::handle owner) {
     return py::make_tuple(xy, ids);
 }
 
-void set_colours(py::handle owner, py::array_t<int64_t> ids, py::array_t<uint8_t> colours) {
-    auto& model = borrow<Reconstruction>(owner);
-    auto indices = ids.unchecked<1>();
-    auto pixels = colours.unchecked<2>();
-    if (pixels.shape(0) != indices.shape(0) || pixels.shape(1) != 3)
-        throw py::value_error("Expected one RGB colour per point");
-    for (py::ssize_t row = 0; row < indices.shape(0); ++row) {
-        auto& point = model.Point3D(indices(row));
-        for (int axis = 0; axis < 3; ++axis)
-            point.color[axis] = pixels(row, axis);
-    }
-}
-
-py::tuple layer_points(py::handle owner,
-                       const std::unordered_map<colmap::image_t, int64_t>& stamps) {
-    const auto& model = borrow<Reconstruction>(owner);
-    const auto n = static_cast<py::ssize_t>(model.NumPoints3D());
-    py::array_t<double> xyz({n, py::ssize_t{3}});
-    py::array_t<uint8_t> rgb({n, py::ssize_t{3}});
-    py::array_t<int64_t> times(n);
-    py::ssize_t row = 0;
-    for (const auto& [id, point] : model.Points3D()) {
-        for (int axis = 0; axis < 3; ++axis) {
-            xyz.mutable_at(row, axis) = point.xyz[axis];
-            rgb.mutable_at(row, axis) = point.color[axis];
-        }
-        if (!point.track.Length()) throw py::value_error("Empty COLMAP track");
-        int64_t first = std::numeric_limits<int64_t>::max();
-        for (const auto& obs : point.track.Elements())
-            first = std::min(first, stamps.at(obs.image_id));
-        times.mutable_at(row++) = first;
-    }
-    return py::make_tuple(xyz, rgb, times);
-}
-
 PYBIND11_MODULE(_colsfm_bulk, m) {
     m.def("range_candidates", &range_candidates);
     m.def("observation_arrays", &observation_arrays);
-    m.def("layer_points", &layer_points);
-    m.def("set_colours", &set_colours);
 }

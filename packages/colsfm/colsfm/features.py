@@ -47,12 +47,31 @@ from pathlib import Path
 from typing import Final, Literal, TypeAlias
 
 import pycolmap
+from jaxtyping import Float16, Float32
+from numpy import ndarray
+from torch import Tensor
 
 from colsfm.database import image_ids_by_name, keypoint_counts
-from colsfm.feature_cache import ResidentFeatureCache
 from colsfm.frame_manifest import FRAME_SOURCE_FILE, FrameSource, is_catalog_input, read_manifest
 from colsfm.inference import InferenceRuntime, ResolvedDevice, frames_device, runtime_device
 from colsfm.keypoint_masks import MaskSource, drop_masked_keypoints, open_mask_source, with_valid_angle_masks
+
+
+@dataclass(frozen=True, slots=True)
+class ImageFeatures:
+    """One image's extracted keypoints, GPU descriptors and selection scores."""
+
+    keypoints_xy: Float32[ndarray, "k 2"]
+    descriptors_fp16: Float16[Tensor, "k 128"]
+    scores: Float32[ndarray, "k"]
+
+
+@dataclass(slots=True)
+class ResidentFeatureCache:
+    """In-memory GPU descriptors shared across extraction, matching and loop closure."""
+
+    images: dict[int, ImageFeatures] = field(default_factory=dict)
+    retain_for_loops: bool = True
 
 AlikedVariant: TypeAlias = Literal["ALIKED_N16ROT", "ALIKED_N32"]
 """The two ALIKED graphs COLMAP 4.2 can download and run."""
@@ -62,8 +81,6 @@ FeatureBackend: TypeAlias = Literal["pycolmap", "raco"]
 
 `raco` is `colsfm.features_raco` — fabio-sim's RaCo-ALIKED through a batch-dynamic engine that runs 8 images at once.
 A checkout without its graph is told to export one or to pass `--features-backend pycolmap` (`colsfm.model_assets`)."""
-
-RacoPrecision: TypeAlias = Literal["fp32", "fp16"]
 
 RacoEngineChoice: TypeAlias = Literal["auto", "fixed", "dynamic"]
 """Which RaCo engine runs an image once `native_resolution` is on.
@@ -138,16 +155,11 @@ class FeatureOptions:
     whichever engine `raco_engine` picks for that size. False is the legacy
     stretch on the fixed-shape graph, which is what `docs/kitti-06-results.md`
     §9 measured. `pycolmap` ignores it: it is already native."""
-    skip_descriptor_db_write: bool = False
-    """Store only keypoints when FlexGlue runs without loop closure."""
-    raco_pinhole_max_side: int | None = None
     raco_batch_pixels: int | None = None
     """On `raco` only: the shape-dynamic engines' pixel budget per execution (`PipelineOptions.raco_batch_pixels`);
     None keeps `colsfm.features_raco.BATCH_PIXEL_BUDGET`."""
     inference_runtime: InferenceRuntime = "tensorrt"
     """On `raco` only: TensorRT engines on the GPU, or the same graphs on ONNX Runtime's CPU provider."""
-    raco_precision: RacoPrecision = "fp32"
-    """Convolution precision for the TensorRT extractor."""
     raco_engine: RacoEngineChoice = "auto"
     """On `raco` with `native_resolution` only: which engine runs each size.
 
@@ -300,7 +312,7 @@ def extract_features(
     if options.backend == "raco":
         # Imported here, not at module scope: TensorRT and `cuda-python` are only needed by this branch, and a machine
         # without a usable engine must still be able to run the `pycolmap` backend.
-        from colsfm.features_raco import DEFAULT_BATCH_SIZE, EXPLICIT_MAXIMUM_BATCH_SIZE, extract_raco
+        from colsfm.features_raco import extract_raco
         from colsfm.frames import open_frame_source
 
         # The graph's `scores` output is a selection rank, not a detector response, so the blob's
@@ -314,13 +326,9 @@ def extract_features(
                 min_score=RACO_MIN_SCORE,
                 max_num_features=options.max_num_features,
                 native_resolution=options.native_resolution,
-                precision=options.raco_precision,
                 feature_cache=feature_cache,
-                skip_descriptor_db_write=options.skip_descriptor_db_write,
                 raco_engine=options.raco_engine,
-                pinhole_max_side=options.raco_pinhole_max_side,
                 batch_pixels=options.raco_batch_pixels,
-                batch_size=DEFAULT_BATCH_SIZE if options.raco_batch_pixels is None else EXPLICIT_MAXIMUM_BATCH_SIZE,
                 frames=source,
                 masks=masks,
                 inference_runtime=options.inference_runtime,

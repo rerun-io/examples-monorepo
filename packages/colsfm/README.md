@@ -37,94 +37,39 @@ framesets are every `cube_stride`-th video frame, every second frameset): half t
 
 | Knob | Default | Ablation |
 |---|---|---|
-| `--features-backend` | `raco` (RaCo-ALIKED, TensorRT) | `pycolmap` (COLMAP's ALIKED through ONNX Runtime; no engine) |
-| `--matching-backend` | `flexglue` (FlexGlue on TensorRT, covisibility gate) | `guided_mnn`, `hybrid`, `raco_batched` (GPU options below), `raco` (LightGlue+, TensorRT, real SSC); `pycolmap` (COLMAP's LightGlue); `flexglue_ort` (COLMAP's ONNX Runtime FlexGlue, parity reference, image folders only) |
+| `--features-backend` | `raco` (RaCo-ALIKED, TensorRT FP16 conv, 512 px pinhole cap) | `pycolmap` (COLMAP's ALIKED through ONNX Runtime; no engine) |
+| `--matching-backend` | `hybrid` (pose-guided MNN + FlexGlue anchors + batched LightGlue+) | `flexglue` (FlexGlue on TensorRT, covisibility gate); `raco` (LightGlue+, TensorRT, real SSC); `pycolmap` (COLMAP's LightGlue); `flexglue_ort` (COLMAP's ONNX Runtime FlexGlue, parity reference, image folders only) |
 | `--ba-backend` | `caspar` (COLMAP's GPU bundle adjuster; reduced camera system, no closing Ceres solve) | `ceres`; `--caspar-ceres-polish` adds one Ceres global bundle adjustment after CASPAR; `--caspar-option reduced_camera_system=false` runs CASPAR's full-system PCG |
+| `--imu` | `auto` (joint Ceres VI-BA when catalog IMU + calibration + time shift are present) | `on` (force VI-BA, allowing default noise / unknown shift), `off` (visual only) |
 | `--optimize-extrinsics` | on (regularised, cuSFM's priors) | `--no-optimize-extrinsics`, `--no-regularised-extrinsics` |
 | `--loop-closure` | on | `--no-loop-closure` |
 | `--inference-runtime` | `tensorrt` (engines for RaCo, LightGlue+ and FlexGlue, on the GPU) | `onnxruntime`: the same graphs (FlexGlue: COLMAP's own fp32 ones) on ONNX Runtime's CPU provider, frames decoded on the CPU; no GPU and no engine, much slower |
 
 The RaCo graphs are exported, not shipped: a run that cannot find them **stops** and names `colsfm-raco-export` (a silent
-change of extractor would be a different experiment under the same name). TensorRT 11 builds strongly typed engines.
-RaCo defaults to FP32/TF32. The optional FP16 rewrite keeps pixel arithmetic in FP32 and casts both sides of each
-residual addition to the same type. If a size group includes an `OPENCV_FISHEYE` camera, the score and ranking
-heads stay in FP32 for the whole group. This reduced trajectory error on TartanAir OldTownFall.
-trtkit caches the graphs and engines per machine.
+change of extractor would be a different experiment under the same name). TensorRT 11 builds strongly typed engines:
+RaCo runs convolutions in FP16 while keeping pixel coordinates in FP32, and keeps score/ranking heads in FP32 for
+`OPENCV_FISHEYE` groups. Non-fisheye inputs are capped to a 512 px long edge while decoding keypoints into original
+image coordinates. trtkit caches the graphs and engines per machine.
 
-### Performance options
+Run `pixi run --frozen -e colsfm colsfm-build-bulk` (or `-e colsfm-dev`) once to build the optional `_colsfm_bulk`
+extension that scans points and observations in C++; the Python fallback remains available when it is absent.
 
-Run `pixi run --frozen -e colsfm-dev colsfm-build-bulk` once in the environment you use for reconstruction.
-Repeat after changing COLMAP or `bulk.cpp`. Use `-e colsfm` for the production environment. This optional extension
-scans points, tracks and colours in C++. The Python implementation remains available when the extension is absent.
-The CASPAR probe caches successful results under `~/.cache/colsfm` for each binary, GPU and driver.
+## Hybrid GPU matching
 
-| Catalog option | Default | Effect |
-|---|---|---|
-| `--options.raco-precision fp16` | `fp32` | Use FP16 convolutions on TensorRT. Keypoint rankings can change. |
-| `--options.raco-pinhole-max-side` | off | Limit the RaCo input for non-fisheye images to a multiple of 32, at least 256. Coordinates and colours use the original image. Smaller inputs can lose fine detail. |
-| `--options.raco-batch-pixels` | 4,669,440 | Cap dynamic batches by pixel count. For 800×800 images, 5,120,000 allows eight and 10,240,000 allows sixteen. |
-| `--options.skip-descriptor-db-write` | off | Store keypoints only. Requires RaCo, FlexGlue and `--options.no-loop-closure`. TensorRT also skips descriptor inference. |
-| `--options.triangulation-min-gain-ratio` | 0 | Stop after a pass adds fewer observations than this fraction of pass zero. Zero retains the original stopping rule. |
-| `--options.ba-rounds` | profile value | Change the number of outer BA rounds. This also changes the intermediate reprojection gates. |
-| `--options.export-format` | `text` | Use `binary` for faster COLMAP output or `both` for readers that require text. |
+The default `hybrid` matcher runs on CUDA/TensorRT with GPU-resident FP16 RaCo descriptors (held in memory through loop
+closure instead of written to SQLite). Pairs with `|roll| <= 30°` use epipolar-guided mutual nearest neighbours
+(`5°` tolerance, `0.92` Lowe ratio, `0.60` min cosine). High-roll pairs (`|roll| > 30°`) route revisit anchors to
+FlexGlue and remaining pairs to batched FP16 LightGlue+ over the top 512 RaCo keypoints.
 
-## GPU matching with RaCo features
-
-For a catalog run, set `--options.matching-backend` to one of the values below.
-For a folder run, omit `options.` from the flags. These modes use CUDA and the
-TensorRT pipeline. They keep up to 2,048 descriptors per image in GPU memory
-(0.5 MiB per image plus keypoints, rays and workspace). Each mode sends matches
-to COLMAP for verification and applies the same spatial cap as FlexGlue.
-
-In a full run, extraction writes keypoints to SQLite and retains FP16
-descriptors and ranking scores in memory through loop closure. The database
-alone cannot replay descriptor matching. For a standalone extraction, leave
-the feature cache unset to store descriptors in SQLite.
-
-* `guided_mnn` uses the initial camera poses for every pair, including high
-  roll. It compares unit rays from the calibrated camera model. For baselines
-  up to 0.1 mm it checks rotation alone. The default 3° gate allows prior error.
-  Matches must be mutual, have cosine similarity of at least 0.75 and pass a
-  Lowe distance ratio of 0.85. A single candidate still has to pass the cosine
-  gate. Adjust `--options.guided.tolerance-deg`, `--options.guided.min-cosine`
-  and `--options.guided.ratio` for different priors or descriptor noise.
-  Large roll or drift can leave few matches, particularly on loop candidates.
-* `hybrid` uses that rule up to `--options.guided.roll-threshold-deg 30`.
-  Above it, `--options.guided.high-roll-backend` selects `raco_batched`
-  (default) or `flexglue`. LightGlue+ uses the strongest
-  `--options.guided.high-roll-top-k` features per image (default 1024,
-  range 1–2048). Each K needs a separate engine. With a standalone database
-  it takes the first K rows because SQLite does not store RaCo scores.
-  All match indices refer to the full database keypoint set.
-* `raco_batched` runs LightGlue+ without pose guidance in batches of 16
-  pairs and keeps scores above 0.3. The first use exports a separate ONNX
-  graph using the RaCo LightGlue+ checkpoint from the torch hub cache
-  (downloaded if absent). TensorRT builds a batch 1–32 engine from it.
-  Attention uses FP16. Position encoding and final assignment use FP32.
-  Padding participates in attention, but padded indices cannot reach COLMAP.
-
-### Optional visual-inertial refinement
+### Visual-inertial refinement
 
 For the local Linux build, follow [the pyceres ABI overlay instructions](../../recipes/pyceres-src/README.md)
 before running the IMU tests or enabling the solver. The locked pyceres cannot exchange Ceres objects with this pycolmap.
 
-Use `--options.imu auto|on|off` (replaces `--options.use-imu`) to control visual-inertial bundle adjustment after the visual rounds.
-The default `auto` requires overlapping catalog samples, a rig-to-IMU calibration (`rig_T_imu`), all four noise parameters, and an applied time shift.
-Use `on` to allow default noise and an unknown shift. It fails without catalog samples or calibration. Use `off` to skip the probe.
-The frame manifest identifies the recording. Include its IMU and sensor metadata layers when they are separate.
-The reader pairs angular rates and specific force under `/world/rig_00/imu_00` on the video clock.
-It skips gaps in coverage and frame intervals longer than `--options.vi-ba.max-imu-gap-s` (5 seconds).
-In auto mode, missing streams leave the visual result unchanged.
-
-VI-BA uses `--options.ba-num-threads` first, then a positive
-`--options.num-threads`, then up to 16 CPU threads. The sparse Schur
-solver threshold counts rig frames because all sensors share a pose.
-
-The default solve holds metric scale and the IMU mount fixed. Use `--options.vi-ba.optimize-scale`
-for an arbitrary-scale reconstruction. This scales the exported rig baselines too.
-`--options.vi-ba.optimize-imu-from-cam` allows a camera-referenced rig to refine the IMU mount.
-`summary.json` records the edge count, solve time, termination, gravity direction in the solver frame,
-mean biases (rad/s and m/s²), and metres per visual unit under `vi_ba`.
+`--options.imu auto|on|off` (default `auto`) runs joint Ceres visual-inertial BA after visual mapping when overlapping
+`/world/rig_00/imu_00` samples, `rig_T_imu`, `ImuCalibration`, and `ImuTimeShift` are present (`on` allows default noise
+and unknown shift; `off` skips IMU completely). Scale and `rig_T_imu` stay fixed; `summary.json` records the result
+under `vi_ba`.
 
 ## What it is built on
 

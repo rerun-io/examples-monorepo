@@ -1,23 +1,28 @@
-"""LightGlue+ over batches of GPU-resident RaCo features."""
+"""Hybrid GPU-resident matcher: pose-guided MNN for low roll, FlexGlue anchors and batched LightGlue+ for high roll."""
 
+from __future__ import annotations
+
+import math
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
+from typing import Final
 
 import numpy as np
 import pycolmap
 import torch
-from jaxtyping import Bool, Float16, Float32, Int32, Int64
+from jaxtyping import Bool, Float, Float16, Float32, Int32, Int64
 from torch import Tensor
 from trtkit.tensorrt_runtime import TensorRtDynamicRuntime
 
 from colsfm import MODEL_DIR
 from colsfm.database import Descriptors, ImagePair, Keypoints, MatchIndices, read_descriptors_from_database, read_keypoints_batch
-from colsfm.feature_cache import ResidentFeatureCache
+from colsfm.features import ResidentFeatureCache
 from colsfm.frame_manifest import FrameSource
-from colsfm.frames_meta import FRAMES_META_NAME, read_frames_meta
+from colsfm.frames_meta import FRAMES_META_NAME, KeyframeMeta, read_frames_meta
 from colsfm.loop_pose import bearings_of
 from colsfm.matching import (
     MatchingOptions,
@@ -29,29 +34,88 @@ from colsfm.matching import (
     verifier_inputs,
     write_and_count,
 )
-from colsfm.matching_guided import epipolar_mask, mutual_matches, select_revisit_anchors, split_pairs
 from colsfm.matching_trt import normalize_keypoints_raco
 from colsfm.tensorrt_runtime import ShapeProfile, resolve_engine
 from colsfm.verification import ChunkedVerifier, PairToVerify
 
-
-def ranked_indices(scores: Float32[np.ndarray, "n"], k: int) -> Int64[np.ndarray, "kept"]:
-    return np.argsort(-scores, kind="stable")[:k].astype(np.int64, copy=False)
-
-
-def restore_matches(
-    row: Int32[np.ndarray, "k"] | Int64[np.ndarray, "k"], left: Int64[np.ndarray, "n"], right: Int64[np.ndarray, "m"]
-) -> MatchIndices:
-    source = row[: len(right)]
-    valid = (source >= 0) & (source < len(left))
-    return np.column_stack((left[source[valid]], right[valid]))
+ROLL_THRESHOLD_DEG: Final[float] = 30.0
+ANCHOR_RIG_STRIDE: Final[int] = 6
+ANCHOR_MIN_PER_CAMERA_PAIR: Final[int] = 12
+HIGH_ROLL_TOP_K: Final[int] = 512
+EPIPOLAR_TOLERANCE_DEG: Final[float] = 5.0
+MNN_RATIO: Final[float] = 0.92
+MNN_MIN_COSINE: Final[float] = 0.60
 
 
-def batched_runtime(k: int = 2048) -> TensorRtDynamicRuntime:
-    """Build the fixed K-point profile once per machine."""
+def epipolar_mask(
+    first: Float32[Tensor, "b n 3"],
+    second: Float32[Tensor, "b m 3"],
+    rotation: Float32[Tensor, "b 3 3"],
+    translation: Float32[Tensor, "b 3"],
+    tolerance_deg: float = EPIPOLAR_TOLERANCE_DEG,
+) -> Bool[Tensor, "b n m"]:
+    """Test plane distance on the unit sphere, or ray agreement for coincident optical centres."""
+    rotated: Float32[Tensor, "b n 3"] = first @ rotation.transpose(1, 2)
+    baseline: Float32[Tensor, "b 1 1"] = translation.norm(dim=1)[:, None, None]
+    pure: Bool[Tensor, "b 1 1"] = baseline <= 1e-4
+    normal: Float32[Tensor, "b n 3"] = torch.linalg.cross(translation[:, None] / baseline.clamp_min(1e-4), rotated)
+    # The epipole defines no plane, so a zero normal must accept every ray.
+    angle: float = math.radians(tolerance_deg)
+    axis: Float32[Tensor, "b n 3"] = torch.where(pure, -rotated, normal)
+    residual: Float32[Tensor, "b n m"] = axis @ second.transpose(1, 2)
+    limit: Float32[Tensor, "b n 1"] = torch.where(pure, -math.cos(angle), normal.norm(dim=2, keepdim=True) * math.sin(angle))
+    return (residual <= limit) & (residual >= torch.where(pure, -2.0, -limit))
 
-    suffix = "" if k == 2048 else f"-k{k}"
-    graph: Path = MODEL_DIR / f"raco-lightglue-batched-fp16-v1{suffix}.onnx"
+
+def mutual_matches(similarity: Float[Tensor, "b n m"], ratio: float = MNN_RATIO, min_cosine: float = MNN_MIN_COSINE) -> Int64[Tensor, "b n"]:
+    """Return target indices or -1. Consume the masked similarities to avoid a second dense buffer."""
+    best, target = similarity.max(dim=2)
+    source: Int64[Tensor, "b n"] = similarity.argmax(dim=1).gather(1, target)
+    mutual: Bool[Tensor, "b n"] = source == torch.arange(similarity.shape[1], device=similarity.device)
+    similarity.scatter_(2, target.unsqueeze(-1), -torch.inf)
+    runner_up: Float32[Tensor, "b n"] = similarity.amax(dim=2).float()
+    # Squared Euclidean distances on L2-normalized descriptors equal 2*(1-cosine).
+    distinct: Bool[Tensor, "b n"] = (1.0 - best.float()) <= ratio**2 * (1.0 - runner_up)
+    return torch.where(mutual & distinct & (runner_up < best) & (best >= min_cosine), target, -1)
+
+
+def select_revisit_anchors(
+    pairs: Sequence[ImagePair],
+    keyframes: Mapping[int, KeyframeMeta],
+    *,
+    rig_stride: int = ANCHOR_RIG_STRIDE,
+    min_per_camera_pair: int = ANCHOR_MIN_PER_CAMERA_PAIR,
+) -> tuple[list[ImagePair], list[ImagePair]]:
+    """Pick one overlapping view per rig-time cell, then cover underrepresented camera pairs."""
+    if not pairs or rig_stride <= 1:
+        return list(pairs), []
+    indices: dict[int, int] = {ts: idx for idx, ts in enumerate(sorted({f.timestamp_microseconds for f in keyframes.values()}))}
+    best: dict[tuple[int, int], tuple[float, ImagePair]] = {}
+    groups: dict[tuple[int, int], list[tuple[int, int, float, ImagePair]]] = {}
+    for pair in pairs:
+        left, right = keyframes[pair[0]], keyframes[pair[1]]
+        start, end = sorted((indices[left.timestamp_microseconds], indices[right.timestamp_microseconds]))
+        cell: tuple[int, int] = (start // rig_stride, end // rig_stride)
+        a, b = left.world_T_cam, right.world_T_cam
+        score: float = -float(np.dot(a.rotation.matrix()[:, 2], b.rotation.matrix()[:, 2])) + 0.1 * float(np.linalg.norm(a.translation - b.translation))
+        if cell not in best or score < best[cell][0]:
+            best[cell] = (score, pair)
+        if min_per_camera_pair:
+            cam_pair: tuple[int, int] = (min(left.camera_params_id, right.camera_params_id), max(left.camera_params_id, right.camera_params_id))
+            groups.setdefault(cam_pair, []).append((start, end, score, pair))
+
+    chosen: set[ImagePair] = {pair for _, pair in best.values()}
+    for group in groups.values():
+        need: int = min_per_camera_pair - sum(pair in chosen for *_, pair in group)
+        if need > 0:
+            step: int = max(1, len(group) // min_per_camera_pair)
+            chosen.update(islice((pair for *_, pair in sorted(group)[::step][:min_per_camera_pair] if pair not in chosen), need))
+    return [pair for pair in pairs if pair in chosen], [pair for pair in pairs if pair not in chosen]
+
+
+def batched_runtime(k: int = HIGH_ROLL_TOP_K) -> TensorRtDynamicRuntime:
+    """Build the fixed K-point LightGlue+ TensorRT engine once per machine."""
+    graph: Path = MODEL_DIR / f"raco-lightglue-batched-fp16-v1{'' if k == 2048 else f'-k{k}'}.onnx"
     if not graph.exists():
         from simplecv.catalog_layers import atomic_write
 
@@ -68,23 +132,17 @@ def batched_runtime(k: int = 2048) -> TensorRtDynamicRuntime:
 @dataclass(frozen=True, slots=True)
 class ResidentFeatures:
     pixels: dict[int, Keypoints]
-    """Original unpadded keypoints for COLMAP verification."""
     rows: dict[int, int]
-    """Compact row for each sparse image ID."""
     descriptors: Float16[Tensor, "images n 128"]
-    """Unit length descriptors with zero padding."""
     points: Float32[Tensor, "images n 2"]
-    """LightGlue+ coordinates before long-edge scaling."""
     rays: Float32[Tensor, "images n 3"]
-    """Unit bearings in the optical frame."""
     counts: Int64[Tensor, "images"]
-    """Number of unpadded features per image."""
 
 
 def load_features(
-    path: Path, ids: list[int], cameras: dict[int, pycolmap.Camera], guided: bool, feature_cache: ResidentFeatureCache | None = None
+    path: Path, ids: list[int], cameras: dict[int, pycolmap.Camera], need_rays: bool, feature_cache: ResidentFeatureCache | None = None
 ) -> ResidentFeatures:
-    """Upload each image once, with bounded scratch space for descriptor normalization."""
+    """Upload each image once, keeping descriptor normalization memory bounded on DB reads."""
     pixels: dict[int, Keypoints] = (
         read_keypoints_batch(path, ids) if feature_cache is None else {i: feature_cache.images[i].keypoints_xy for i in ids}
     )
@@ -93,39 +151,21 @@ def load_features(
     points: Float32[np.ndarray, "images 2048 2"] = np.zeros((len(ids), 2048, 2), np.float32)
     rays: Float32[np.ndarray, "images 2048 3"] = np.zeros((len(ids), 2048, 3), np.float32)
     features: Float16[Tensor, "images 2048 128"] = torch.zeros((len(ids), 2048, 128), device="cuda", dtype=torch.float16)
-    for start in range(0, len(ids), 64):
-        group: list[int] = ids[start : start + 64]
-        block = np.zeros((len(group), 2048, 128), np.float32) if feature_cache is None else None
-        for k, image in enumerate(group):
-            n: int = len(pixels[image])
-            if n > 2048 or (feature_cache is None and descriptors[image].shape != (n, 128)):
-                raise ValueError(f"Expected up to 2048 RaCo features for image {image}")
-            camera: pycolmap.Camera = cameras[image]
-            if feature_cache is None:
-                assert block is not None
-                block[k, :n] = descriptors.pop(image)
-            else:
-                features[start + k, :n] = feature_cache.images[image].descriptors_fp16
-            points[start + k, :n] = normalize_keypoints_raco(pixels[image], camera.width, camera.height)[0]
-            if guided and n:
-                rays[start + k, :n] = bearings_of(camera, pixels[image].astype(np.float64))
-        if block is not None:
-            features[start : start + len(group)] = torch.nn.functional.normalize(torch.from_numpy(block).cuda(), dim=-1)
+    for idx, image in enumerate(ids):
+        n: int = len(pixels[image])
+        if n > 2048 or (feature_cache is None and descriptors[image].shape != (n, 128)):
+            raise ValueError(f"Expected up to 2048 RaCo features for image {image}")
+        camera: pycolmap.Camera = cameras[image]
+        if feature_cache is None:
+            features[idx, :n] = torch.nn.functional.normalize(torch.from_numpy(descriptors.pop(image)).cuda(), dim=-1)
+        else:
+            features[idx, :n] = feature_cache.images[image].descriptors_fp16
+        points[idx, :n] = normalize_keypoints_raco(pixels[image], camera.width, camera.height)[0]
+        if need_rays and n:
+            rays[idx, :n] = bearings_of(camera, pixels[image].astype(np.float64))
     return ResidentFeatures(
-        pixels,
-        rows,
-        features,
-        torch.from_numpy(points).cuda(),
-        torch.from_numpy(rays).cuda(),
-        torch.tensor([len(pixels[i]) for i in ids], device="cuda"),
+        pixels, rows, features, torch.from_numpy(points).cuda(), torch.from_numpy(rays).cuda(), torch.tensor([len(pixels[i]) for i in ids], device="cuda")
     )
-
-
-@dataclass(frozen=True, slots=True)
-class PendingMatches:
-    pairs: list[ImagePair]
-    host: Int32[Tensor, "b n"] | Int64[Tensor, "b n"]
-    ready: torch.cuda.Event
 
 
 def match_chunks(
@@ -140,75 +180,75 @@ def match_chunks(
     if not pairs:
         return
     indices: Int64[Tensor, "pairs 2"] = torch.tensor([(features.rows[i], features.rows[j]) for i, j in pairs], device="cuda")
-    transforms: Float32[Tensor, "pairs 3 4"] | None = None
-    descriptors = features.descriptors
-    points = features.points
+    descriptors: Float16[Tensor, "images n 128"] = features.descriptors
+    points: Float32[Tensor, "images n 2"] = features.points
     order: dict[int, Int64[np.ndarray, "n"]] = {}
-    if runtime is not None and options.backend == "hybrid":
-        k = options.guided.high_roll_top_k
-        gather = np.zeros((len(features.rows), k), np.int64)
+    transforms: Float32[Tensor, "pairs 3 4"] | None = None
+    if runtime is not None:
+        gather: Int64[np.ndarray, "images k"] = np.zeros((len(features.rows), HIGH_ROLL_TOP_K), np.int64)
         for image, row_index in features.rows.items():
-            selected = (
-                ranked_indices(feature_cache.images[image].scores, k)
+            selected: Int64[np.ndarray, "kept"] = (
+                np.argsort(-feature_cache.images[image].scores, kind="stable")[:HIGH_ROLL_TOP_K].astype(np.int64, copy=False)
                 if feature_cache is not None
-                else np.arange(min(k, len(features.pixels[image])), dtype=np.int64)
+                else np.arange(min(HIGH_ROLL_TOP_K, len(features.pixels[image])), dtype=np.int64)
             )
             order[image] = selected
             gather[row_index, : len(selected)] = selected
-        ranks = torch.from_numpy(gather).cuda()
-        padding = torch.arange(k, device="cuda")[None] >= features.counts[:, None]
+        ranks: Int64[Tensor, "images k"] = torch.from_numpy(gather).cuda()
+        padding: Bool[Tensor, "images k"] = torch.arange(HIGH_ROLL_TOP_K, device="cuda")[None] >= features.counts[:, None]
         descriptors = descriptors.gather(1, ranks[..., None].expand(-1, -1, 128)).masked_fill_(padding[..., None], 0)
         points = points.gather(1, ranks[..., None].expand(-1, -1, 2)).masked_fill_(padding[..., None], 0)
-    if runtime is None:
+    else:
         transforms = torch.tensor(np.stack([(poses[j].inverse() * poses[i]).matrix() for i, j in pairs]), device="cuda", dtype=torch.float32)
     batch_size: int = 64 if runtime is None else 16
+    stride: int = options.verify.verify_chunk_pairs
 
-    def enqueue(start: int) -> PendingMatches:
-        chunk: list[ImagePair] = pairs[start : start + options.verify.verify_chunk_pairs]
+    def enqueue(start: int) -> tuple[list[ImagePair], Int32[Tensor, "b n"] | Int64[Tensor, "b n"], torch.cuda.Event]:
+        chunk: list[ImagePair] = pairs[start : start + stride]
         results: list[Int64[Tensor, "b n"] | Int32[Tensor, "b n"]] = []
         for offset in range(start, start + len(chunk), batch_size):
             end: int = min(offset + batch_size, start + len(chunk))
             left, right = indices[offset:end].unbind(1)
-            first: Float16[Tensor, "b n 128"] = descriptors.index_select(0, left)
-            second: Float16[Tensor, "b n 128"] = descriptors.index_select(0, right)
+            first, second = descriptors.index_select(0, left), descriptors.index_select(0, right)
             if runtime is None:
                 assert transforms is not None
                 relative: Float32[Tensor, "b 3 4"] = transforms[offset:end]
-                mask: Bool[Tensor, "b n m"] = epipolar_mask(
-                    features.rays[left], features.rays[right], relative[:, :, :3], relative[:, :, 3], options.guided.tolerance_deg
-                )
                 similarity: Float16[Tensor, "b n m"] = first @ second.transpose(1, 2)
-                similarity.masked_fill_(~mask, -torch.inf)
-                results.append(mutual_matches(similarity, options.guided.ratio, options.guided.min_cosine))
+                similarity.masked_fill_(~epipolar_mask(features.rays[left], features.rays[right], relative[:, :, :3], relative[:, :, 3]), -torch.inf)
+                results.append(mutual_matches(similarity))
             else:
                 outputs: dict[str, Tensor] = runtime({"desc0": first, "desc1": second, "kpts0": points[left], "kpts1": points[right]})
                 source: Int32[Tensor, "b n"] = outputs["source"]
-                accepted: Bool[Tensor, "b n"] = (outputs["scores"] > options.tensorrt_min_score) & (source < features.counts[left, None])
-                accepted &= torch.arange(source.shape[1], device="cuda") < features.counts[right, None]
+                accepted: Bool[Tensor, "b n"] = (
+                    (outputs["scores"] > options.tensorrt_min_score)
+                    & (source < features.counts[left, None])
+                    & (torch.arange(source.shape[1], device="cuda") < features.counts[right, None])
+                )
                 results.append(torch.where(accepted, source, -1))
-        result = torch.cat(results)
-        host = torch.empty_like(result, device="cpu", pin_memory=True)
+        result: Int32[Tensor, "b n"] | Int64[Tensor, "b n"] = torch.cat(results)
+        host: Int32[Tensor, "b n"] | Int64[Tensor, "b n"] = torch.empty_like(result, device="cpu", pin_memory=True)
         host.copy_(result, non_blocking=True)
-        ready = torch.cuda.Event()
+        ready: torch.cuda.Event = torch.cuda.Event()
         ready.record()
-        return PendingMatches(chunk, host, ready)
+        return chunk, host, ready
 
-    # Submit the next chunk before waiting for this one. Verification and SQLite writes run while the GPU works.
-    stride = options.verify.verify_chunk_pairs
+    # Submit the next chunk before waiting for this one so verification and SQLite writes overlap GPU work.
     pending = enqueue(0)
     for start in range(0, len(pairs), stride):
-        current = pending
+        chunk, host, ready_event = pending
         if start + stride < len(pairs):
             pending = enqueue(start + stride)
-        current.ready.synchronize()
-        downloaded = current.host.numpy()
+        ready_event.synchronize()
         ready: list[PairToVerify] = []
-        for pair, row in zip(current.pairs, downloaded, strict=True):
+        for pair, row in zip(chunk, host.numpy(), strict=True):
             if order:
-                matches = restore_matches(row, order[pair[0]], order[pair[1]])
+                left_ids, right_ids = order[pair[0]], order[pair[1]]
+                src = row[: len(right_ids)]
+                valid = (src >= 0) & (src < len(left_ids))
+                matches: MatchIndices = np.column_stack((left_ids[src[valid]], right_ids[valid]))
             else:
                 kept: Int64[np.ndarray, "matches"] = np.flatnonzero(row >= 0)
-                matches = np.column_stack((kept, row[kept]) if runtime is None else (row[kept], kept))
+                matches = np.column_stack((kept, row[kept]))
             ready.append(PairToVerify(pair, matches, features.pixels[pair[0]], features.pixels[pair[1]]))
         yield ready
 
@@ -217,38 +257,23 @@ def match_chunks(
 def match_resident(
     path: Path, pairs: list[ImagePair], options: MatchingOptions, frames: FrameSource | None, feature_cache: ResidentFeatureCache | None = None
 ) -> MatchReport:
-    """Match once per pair and stream both kinds of result through the same verifier."""
+    """Match once per pair and stream guided and LightGlue+ results through the same verifier."""
     started: float = time.perf_counter()
     if not path.is_file():
         raise FileNotFoundError(path)
     if not pairs:
         return MatchReport(device="cuda")
     require_no_geometries(path, pairs)
-    poses: dict[int, pycolmap.Rigid3d] = {}
+    if options.image_dir is None:
+        raise ValueError("Pose guidance requires image_dir with frames_meta.json")
+    keyframes: dict[int, KeyframeMeta] = read_frames_meta(options.image_dir / FRAMES_META_NAME).keyframe_by_id()
+    poses: dict[int, pycolmap.Rigid3d] = {k: frame.world_T_cam for k, frame in keyframes.items()}
     guided: list[ImagePair] = []
-    learned: list[ImagePair] = []
-    flex: list[ImagePair] = []
-    if options.backend == "raco_batched":
-        learned = pairs
-    else:
-        if options.image_dir is None:
-            raise ValueError("Pose guidance requires image_dir with frames_meta.json")
-        keyframes = read_frames_meta(options.image_dir / FRAMES_META_NAME).keyframe_by_id()
-        poses = {k: frame.world_T_cam for k, frame in keyframes.items()}
-        guided = pairs
-        if options.backend == "hybrid":
-            guided, high = split_pairs(pairs, poses, options.guided.roll_threshold_deg)
-            if options.guided.high_roll_backend == "flexglue":
-                flex = high
-            elif options.guided.high_roll_backend == "flexglue_anchors":
-                flex, learned = select_revisit_anchors(
-                    high,
-                    keyframes,
-                    rig_stride=options.guided.high_roll_flexglue_rig_stride,
-                    min_per_camera_pair=options.guided.high_roll_flexglue_min_per_camera_pair,
-                )
-            else:
-                learned = high
+    high: list[ImagePair] = []
+    for i, j in pairs:
+        rot = (poses[j].inverse() * poses[i]).rotation.matrix()
+        (high if abs(math.degrees(math.atan2(rot[1, 0], rot[0, 0]))) > ROLL_THRESHOLD_DEG else guided).append((i, j))
+    flex, learned = select_revisit_anchors(high, keyframes)
     print(f"colsfm.matching: {len(guided)} guided, {len(learned)} LightGlue+, {len(flex)} FlexGlue")
     stats: dict[ImagePair, PairMatchStats] = {}
     if guided or learned:
@@ -260,8 +285,7 @@ def match_resident(
                 for group, use_engine in ((guided, False), (learned, True)):
                     if not group:
                         continue
-                    k = options.guided.high_roll_top_k if options.backend == "hybrid" else 2048
-                    with batched_runtime(k) if use_engine else nullcontext() as runtime:
+                    with batched_runtime() if use_engine else nullcontext() as runtime:
                         for finished in verifier.verified(match_chunks(group, features, options, poses, runtime, feature_cache)):
                             write_and_count(database, finished, stats, write_matches=True)
         del features

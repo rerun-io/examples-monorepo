@@ -294,10 +294,6 @@ class MappingOptions:
     The default is Ceres with no polish, which is what a caller who says nothing
     about bundle adjustment means. See the module docstring for the robust loss
     CASPAR does not apply."""
-    triangulation_min_gain_ratio: float = 0.0
-    """Stop after a pass adds less than this fraction of the first pass's observations."""
-    ba_rounds: int | None = None
-    """Override the profile's outer bundle adjustment round count."""
     verbose: bool = True
     """Print one line per triangulation pass and per outer round, as cuSFM does."""
     inlier_overrides: Mapping[tuple[int, int], UInt32[ndarray, "n_inliers 2"]] = MappingProxyType({})
@@ -313,15 +309,9 @@ class MappingOptions:
     round is always reported. Nothing in the mapper reads what it returns, and a
     callback that raises aborts the mapping — it is a plain call, not a try/except."""
 
-    def __post_init__(self) -> None:
-        if self.ba_rounds is not None and self.ba_rounds < 1:
-            raise ValueError("ba_rounds must be positive")
-        if not 0.0 <= self.triangulation_min_gain_ratio <= 1.0:
-            raise ValueError("triangulation_min_gain_ratio must be in [0, 1]")
 
-    def continue_triangulation(self, first: int, added: int) -> bool:
-        """Keep the pass crossing the floor, then stop."""
-        return added > 0 and added >= self.triangulation_min_gain_ratio * first
+TRIANGULATION_MIN_GAIN_RATIO: Final[float] = 1e-4
+"""Stop triangulation after a pass adds less than this fraction of the first pass's observations."""
 
 
 def pixel_error_schedule(mapping_config: VisionMappingConfig) -> tuple[float, ...]:
@@ -451,7 +441,7 @@ def _triangulate(
     image_ids: Sequence[int],
     mapping_config: VisionMappingConfig,
     max_pixel_error: float,
-    mapping: MappingOptions,
+    verbose: bool,
 ) -> int:
     """Run the inner triangulation loop until a pass adds nothing (§5.3).
 
@@ -463,7 +453,7 @@ def _triangulate(
         image_ids: Registered images to triangulate, in ascending id order.
         mapping_config: The mapping configuration.
         max_pixel_error: The first round's gate, in pixels.
-        mapping: Pass stopping rule and verbosity.
+        verbose: Print one line per pass.
 
     Returns:
         Total observations triangulated.
@@ -476,9 +466,9 @@ def _triangulate(
         total += added
         if pass_index == 0:
             first = added
-        if mapping.verbose:
+        if verbose:
             print(f"[colsfm] triangulation pass {pass_index}: {added} observations")
-        if not mapping.continue_triangulation(first, added):
+        if added == 0 or added < TRIANGULATION_MIN_GAIN_RATIO * first:
             break
     return total
 
@@ -814,11 +804,9 @@ def run_mapping(
     triangulator: pycolmap.IncrementalTriangulator = pycolmap.IncrementalTriangulator(
         correspondences.graph, reconstruction, correspondences.observation_manager
     )
-    if resolved_options.ba_rounds is not None:
-        mapping_config = replace(mapping_config, num_ba_iterations=resolved_options.ba_rounds)
     schedule: tuple[float, ...] = pixel_error_schedule(mapping_config)
     triangulation_started: float = time.perf_counter()
-    _triangulate(triangulator, image_ids, mapping_config, schedule[0], resolved_options)
+    _triangulate(triangulator, image_ids, mapping_config, schedule[0], resolved_options.verbose)
     triangulation_seconds: float = time.perf_counter() - triangulation_started
     # Round 0's gate would drop these anyway; doing it here only makes the line below
     # mean something. Without it RoboCap's triangulation reports 8.9e152 px, because a

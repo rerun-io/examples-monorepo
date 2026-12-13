@@ -7,17 +7,15 @@ from conftest import build_reconstruction  # pyrefly: ignore[missing-import]
 from mapping_helpers import SyntheticRig  # pyrefly: ignore[missing-import]
 
 from colsfm.benchmark import read_run
-from colsfm.export import KEYFRAME_METADATA_SUBPATH, ExportFormat, write_colmap_model
+from colsfm.export import KEYFRAME_METADATA_SUBPATH, write_colmap_model
 from colsfm.frames_meta import write_frames_meta
 from colsfm.rerun_layer import write_run_layer
 
 
-@pytest.mark.parametrize("fmt", ["text", "binary", "both"])
-def test_export_roundtrip(tmp_path: Path, synthetic_rig: SyntheticRig, fmt: ExportFormat) -> None:
+def test_export_roundtrip(tmp_path: Path, synthetic_rig: SyntheticRig) -> None:
     model = build_reconstruction(synthetic_rig.frames_meta, error_px=0.3)
-    sparse = write_colmap_model(tmp_path, model, fmt)
-    assert (sparse / "images.txt").exists() == (fmt != "binary")
-    assert (sparse / "images.bin").exists() == (fmt != "text")
+    sparse = write_colmap_model(tmp_path, model)
+    assert (sparse / "images.txt").exists()
     loaded = pycolmap.Reconstruction(sparse)
     assert loaded.num_points3D() == model.num_points3D()
     assert loaded.num_reg_images() == model.num_reg_images()
@@ -49,14 +47,6 @@ def test_alignment_transforms_model_and_metadata_together(synthetic_rig: Synthet
     assert alignment.scale == pytest.approx(1 / 1.2)
     for frame in aligned.keyframes:
         np.testing.assert_allclose(frame.world_T_cam.translation, images[frame.image_name].projection_center(), atol=1e-6)
-
-
-def test_changing_format_does_not_leave_a_stale_model(tmp_path: Path, synthetic_rig: SyntheticRig) -> None:
-    model = build_reconstruction(synthetic_rig.frames_meta, error_px=0.3)
-    sparse = write_colmap_model(tmp_path, model, "binary")
-    model.delete_point3D(next(iter(model.points3D)))
-    write_colmap_model(tmp_path, model, "text")
-    assert pycolmap.Reconstruction(sparse).num_points3D() == model.num_points3D()
 
 
 def test_tum_alignment_applies_to_vehicle_centres_before_export(tmp_path: Path, synthetic_rig: SyntheticRig) -> None:
