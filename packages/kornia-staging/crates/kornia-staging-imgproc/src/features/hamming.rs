@@ -92,11 +92,17 @@ impl Nearest {
     }
 }
 
-// Hoist x86_64 SIMD dispatch outside the O(N) candidate loop: calling
+// Hoist SIMD dispatch outside the O(N) candidate loop: calling
 // `kornia_imgproc::features::hamming_distance` per pair re-checks CPU features
 // and blocks inlining across its `#[target_feature]` boundary.
 #[allow(unsafe_code)]
 fn fill_distances(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64; `Descriptor256` is `[u64; 4]` = 32 contiguous bytes.
+        unsafe { fill_distances_neon(query, candidates, row) };
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         #[target_feature(enable = "avx512f,avx512vpopcntdq")]
@@ -120,9 +126,31 @@ fn fill_distances(query: &Descriptor256, candidates: &[Descriptor256], row: &mut
             return;
         }
     }
+    #[cfg(not(target_arch = "aarch64"))]
     fill_distances_body(query, candidates, row);
 }
 
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+unsafe fn fill_distances_neon(
+    query: &Descriptor256,
+    candidates: &[Descriptor256],
+    row: &mut [u32],
+) {
+    use std::arch::aarch64::{vaddq_u8, vaddvq_u16, vcntq_u8, veorq_u8, vld1q_u8, vpaddlq_u8};
+    let q_ptr = query.0.as_ptr().cast::<u8>();
+    let q0 = vld1q_u8(q_ptr);
+    let q1 = vld1q_u8(q_ptr.add(16));
+    for (out, candidate) in row.iter_mut().zip(candidates) {
+        let c_ptr = candidate.0.as_ptr().cast::<u8>();
+        let x0 = vcntq_u8(veorq_u8(q0, vld1q_u8(c_ptr)));
+        let x1 = vcntq_u8(veorq_u8(q1, vld1q_u8(c_ptr.add(16))));
+        // Each byte lane of `x0 + x1` is in `0..=16`, so pairwise widen to `u16` and sum cannot overflow (max 256).
+        *out = u32::from(vaddvq_u16(vpaddlq_u8(vaddq_u8(x0, x1))));
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn fill_distances_body(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
     let [q0, q1, q2, q3] = query.0;
