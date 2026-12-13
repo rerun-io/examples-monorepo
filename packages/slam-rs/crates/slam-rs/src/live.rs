@@ -1,5 +1,5 @@
 //! Tracking for tools that run for hours: a divergence guard around [`Vio::track`], bounded-memory run statistics,
-//! and a queue that feeds the estimator IMU until it covers the next frame.
+//! and a queue that feeds the VIO IMU until it covers the next frame.
 
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
@@ -352,11 +352,11 @@ impl<T> ImuQueue<T> {
         self.ready.notify_one();
     }
 
-    /// Feed queued samples to `vio` until it covers `t_ns` ([`crate::estimator::SqrtKeypointVio::imu_covers_frame`]),
-    /// waiting up to `timeout` for more.
+    /// Feed queued samples to `vio` until it covers `t_ns` ([`Vio::imu_covers_frame`]: the inertial bootstrap while it
+    /// runs, else the estimator), waiting up to `timeout` for more.
     ///
     /// # Arguments
-    /// * `feed` - Gives one sample to the estimator (and to any recorder).
+    /// * `feed` - Gives one sample to `vio` (and to any recorder).
     ///
     /// # Returns
     /// Whether the IMU covers the frame; on `false` the caller drops the frame.
@@ -373,11 +373,11 @@ impl<T> ImuQueue<T> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
-            while !vio.estimator().imu_covers_frame(t_ns) {
+            while !vio.imu_covers_frame(t_ns) {
                 let Some(sample) = buf.pop_front() else { break };
                 feed(vio, sample);
             }
-            if vio.estimator().imu_covers_frame(t_ns) {
+            if vio.imu_covers_frame(t_ns) {
                 return true;
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -526,6 +526,78 @@ mod tests {
         ));
         let s = vio.stats.summary();
         assert_eq!((s.frames_in, s.initializing, s.errors), (2, 1, 1));
+        Ok(())
+    }
+
+    const MONO_PHONE_CONFIG: &str = include_str!("../../../configs/mono_phone_config.json");
+
+    /// One camera of the msdmi rig with the phone config: the inertial bootstrap owns the IMU until it commits.
+    fn mono_inertial() -> Result<Vio<f32>, Box<dyn std::error::Error>> {
+        let mut calib = crate::calib::Calibration::<f64>::from_json_str(MSDMI_CALIB)?;
+        calib.t_i_c.truncate(1);
+        calib.resolution.truncate(1);
+        calib.intrinsics.truncate(1);
+        calib.readout_s.truncate(1);
+        Ok(Vio::new(
+            crate::config::VioConfig::from_json_str(MONO_PHONE_CONFIG)?,
+            calib,
+            crate::frontend::flow::FrontendOptions {
+                threads: 1,
+                ..Default::default()
+            },
+        )?)
+    }
+
+    #[test]
+    fn the_queue_covers_a_frame_of_a_mono_inertial_start() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut vio = mono_inertial()?;
+        assert!(
+            vio.bootstrap_report().is_some(),
+            "a one-camera phone rig starts inertially"
+        );
+        let queue = ImuQueue::new(64);
+        for k in 0..=10 {
+            queue.push(k * 5_000_000_i64);
+        }
+        let frame_t_ns = 20_000_000;
+        let mut refused = Vec::new();
+        let covered = queue.feed_until_covers(
+            &mut vio,
+            frame_t_ns,
+            Duration::from_millis(50),
+            |vio, t_ns| {
+                if let Err(e) = vio.push_imu(t_ns, [0.0; 3], [0.0, 0.0, 9.81]) {
+                    refused.push(e);
+                }
+            },
+        );
+        assert!(refused.is_empty(), "{refused:?}");
+        assert!(covered, "the bootstrap holds IMU past the frame");
+        // The estimator saw none of it: asking it, as before, timed out on every frame.
+        assert!(!vio.estimator().imu_covers_frame(frame_t_ns));
+        assert!(vio.last_imu_t_ns().is_some_and(|t| t > frame_t_ns));
+        // The queue stopped at the first sample past the frame and kept the rest for the next one.
+        let left = queue.buf.lock().map_or(0, |buf| buf.len());
+        assert!((1..11).contains(&left), "{left} samples left");
+        Ok(())
+    }
+
+    #[test]
+    fn the_queue_gives_up_after_the_timeout_without_imu_past_the_frame()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut vio = mono_inertial()?;
+        let queue = ImuQueue::<i64>::new(4);
+        queue.push(0);
+        let covered = queue.feed_until_covers(
+            &mut vio,
+            20_000_000,
+            Duration::from_millis(5),
+            |vio, t_ns| {
+                let _ = vio.push_imu(t_ns, [0.0; 3], [0.0, 0.0, 9.81]);
+            },
+        );
+        assert!(!covered);
         Ok(())
     }
 

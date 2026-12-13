@@ -695,6 +695,14 @@ impl<S: Scalar> Vio<S> {
         self.bootstrap.newest_imu_t_ns(&self.estimator)
     }
 
+    /// Whether the IMU reaches strictly past `t_ns`, so the frame at `t_ns` can be tracked.
+    ///
+    /// It asks whichever part owns the IMU now: the inertial bootstrap while it runs (a one-camera inertial start
+    /// gives the estimator no IMU until the bootstrap commits), else the estimator.
+    pub fn imu_covers_frame(&self, t_ns: i64) -> bool {
+        self.bootstrap.imu_covers_frame(&self.estimator, t_ns)
+    }
+
     /// Add one IMU sample: `gyro` in rad/s, `accel` in m/s², both in the rig
     /// frame, uncalibrated (the static bias calibration is applied inside).
     ///
@@ -899,7 +907,7 @@ impl<S: Scalar> Vio<S> {
                 .iter()
                 .map(|image| (image.width >> shift, image.height >> shift)),
         )?;
-        if !self.bootstrap.imu_covers_frame(&self.estimator, t_ns) {
+        if !self.imu_covers_frame(t_ns) {
             return Ok(PreparedTrack {
                 vio: self,
                 t_ns,
