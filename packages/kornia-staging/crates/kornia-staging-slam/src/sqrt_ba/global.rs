@@ -361,7 +361,8 @@ pub enum GbaError {
 struct Camera<'a, S: Scalar, C> {
     model: &'a C,
     cam_from_imu: RigidTransform<S>,
-    adjoint: Matrix6<S>,
+    rot_cam_imu: Matrix3<S>,
+    hat_t_rot: Matrix3<S>,
 }
 
 /// One landmark's square-root block and its scratch.
@@ -541,9 +542,28 @@ impl<S: Scalar> Block<S> {
         inc = -inc;
         self.damping
             .undo(&mut self.storage, rows, self.qr.columns());
+        let active_rows = rows - 3;
+        let mut qj_stack = [S::zero(); 64];
+        let mut qj_heap: Vec<S> = Vec::new();
+        let qj_buf: &mut [S] = if active_rows <= qj_stack.len() {
+            &mut qj_stack[..active_rows]
+        } else {
+            qj_heap.resize(active_rows, S::zero());
+            &mut qj_heap
+        };
+        for s in 0..self.keyframes.len() {
+            let xk = &self.x_red[6 * s..6 * s + 6];
+            axpy6_strided(
+                qj_buf,
+                &self.storage[6 * s * rows..],
+                rows,
+                xk,
+                active_rows,
+            );
+        }
         let mut l_diff = 0.0f64;
-        for r in 0..rows - 3 {
-            let mut qj = apply_jp(&self.storage, &self.x_red, r);
+        for (r, &qj_pose) in qj_buf.iter().enumerate() {
+            let mut qj = qj_pose;
             if r < 3 {
                 for k in r..3 {
                     qj += self.storage[(lm + k) * rows + r] * inc[k];
@@ -562,45 +582,71 @@ impl<S: Scalar> Block<S> {
     }
 }
 
-/// `dst[i] += sum_{j=0..6} cols[j * m + i] * xk[j]` (6-column fused NEON on aarch64 for f32).
+/// `dst[i] += sum_{j=0..6} cols[j * col_stride + i] * xk[j]` for `i in 0..len`.
 #[inline]
-fn axpy6_slice<S: Scalar>(dst: &mut [S], cols: &[S], xk: &[S], m: usize) {
-    debug_assert_eq!(dst.len(), m);
-    debug_assert_eq!(cols.len(), 6 * m);
+fn axpy6_strided<S: Scalar>(
+    dst: &mut [S],
+    cols: &[S],
+    col_stride: usize,
+    xk: &[S],
+    len: usize,
+) {
+    debug_assert_eq!(dst.len(), len);
     debug_assert_eq!(xk.len(), 6);
+    debug_assert!(cols.len() >= 5 * col_stride + len);
     #[cfg(target_arch = "aarch64")]
     #[allow(unsafe_code)]
     if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
-        // SAFETY: TypeId guarantees S == f32 and debug_asserts/caller guarantee slice lengths.
+        // SAFETY: TypeId guarantees S == f32 and bounds match `debug_assert!` above.
         unsafe {
-            use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+            use std::arch::aarch64::{vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
             let xs: [f32; 6] = *(xk.as_ptr().cast::<[f32; 6]>());
             if xs == [0.0; 6] {
                 return;
             }
             let (d, c) = (dst.as_mut_ptr().cast::<f32>(), cols.as_ptr().cast::<f32>());
             let vx = xs.map(|x| vdupq_n_f32(x));
-            for k in 0..(m / 4) {
-                let off = k * 4;
-                let mut vt = vld1q_f32(d.add(off));
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let mut vt = vld1q_f32(d.add(i));
                 for (j, &vxj) in vx.iter().enumerate() {
-                    vt = vaddq_f32(vt, vmulq_f32(vld1q_f32(c.add(j * m + off)), vxj));
+                    vt = vfmaq_f32(vt, vld1q_f32(c.add(j * col_stride + i)), vxj);
                 }
-                vst1q_f32(d.add(off), vt);
+                vst1q_f32(d.add(i), vt);
+                i += 4;
             }
-            for i in ((m / 4) * 4)..m {
+            while i < len {
                 let mut v = *d.add(i);
                 for (j, &xj) in xs.iter().enumerate() {
-                    v += *c.add(j * m + i) * xj;
+                    v += *c.add(j * col_stride + i) * xj;
                 }
                 *d.add(i) = v;
+                i += 1;
             }
+            return;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>()
+        && std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: TypeId guarantees S == f32 and runtime detection confirmed AVX2+FMA.
+        unsafe {
+            axpy6_strided_avx2_f32(
+                dst.as_mut_ptr().cast::<f32>(),
+                cols.as_ptr().cast::<f32>(),
+                col_stride,
+                xk.as_ptr().cast::<f32>(),
+                len,
+            );
             return;
         }
     }
     for (j, &xc) in xk.iter().enumerate() {
         if xc != S::zero() {
-            for (tr, &v) in dst.iter_mut().zip(&cols[j * m..(j + 1) * m]) {
+            for (tr, &v) in dst.iter_mut().zip(&cols[j * col_stride..j * col_stride + len]) {
                 *tr += v * xc;
             }
         }
@@ -609,7 +655,184 @@ fn axpy6_slice<S: Scalar>(dst: &mut [S], cols: &[S], xk: &[S], m: usize) {
 
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy6_strided_avx2_f32(
+    d: *mut f32,
+    c: *const f32,
+    col_stride: usize,
+    xk: *const f32,
+    len: usize,
+) {
+    use std::arch::x86_64::{
+        _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_storeu_ps, _mm_fmadd_ps,
+        _mm_loadu_ps, _mm_set1_ps, _mm_storeu_ps,
+    };
+    let xs: [f32; 6] = [*xk, *xk.add(1), *xk.add(2), *xk.add(3), *xk.add(4), *xk.add(5)];
+    if xs == [0.0; 6] {
+        return;
+    }
+    let mut i = 0usize;
+    if len >= 8 {
+        let vx8 = xs.map(|v| _mm256_set1_ps(v));
+        while i + 8 <= len {
+            let mut vt = _mm256_loadu_ps(d.add(i));
+            for (j, &vxj) in vx8.iter().enumerate() {
+                vt = _mm256_fmadd_ps(_mm256_loadu_ps(c.add(j * col_stride + i)), vxj, vt);
+            }
+            _mm256_storeu_ps(d.add(i), vt);
+            i += 8;
+        }
+    }
+    if i + 4 <= len {
+        let vx4 = xs.map(|v| _mm_set1_ps(v));
+        let mut vt = _mm_loadu_ps(d.add(i));
+        for (j, &vxj) in vx4.iter().enumerate() {
+            vt = _mm_fmadd_ps(_mm_loadu_ps(c.add(j * col_stride + i)), vxj, vt);
+        }
+        _mm_storeu_ps(d.add(i), vt);
+        i += 4;
+    }
+    while i < len {
+        let mut v = *d.add(i);
+        for (j, &xj) in xs.iter().enumerate() {
+            v += *c.add(j * col_stride + i) * xj;
+        }
+        *d.add(i) = v;
+        i += 1;
+    }
+}
+
+/// `dst[i] += sum_{j=0..6} cols[j * m + i] * xk[j]` (6-column fused NEON on aarch64 for f32).
+#[inline]
+fn axpy6_slice<S: Scalar>(dst: &mut [S], cols: &[S], xk: &[S], m: usize) {
+    axpy6_strided(dst, cols, m, xk, m);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+unsafe fn eval_arena_chunk_neon_f32(
+    meta: &[ArenaBlock],
+    kfs: &[usize],
+    q2_vals: &[f32],
+    x: &[f32],
+    c_base: usize,
+    out_chunk: &mut [f32],
+) {
+    use std::arch::aarch64::{
+        vaddq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vmulq_f32, vst1q_f32,
+    };
+    let mut t_stack = [0.0f32; 64];
+    let mut t_heap: Vec<f32> = Vec::new();
+    for &mb in meta {
+        let m = mb.m;
+        let t: &mut [f32] = if m <= 64 {
+            let s = &mut t_stack[..m];
+            s.fill(0.0);
+            s
+        } else {
+            t_heap.clear();
+            t_heap.resize(m, 0.0);
+            &mut t_heap
+        };
+        let b_kfs = &kfs[mb.kf_off..mb.kf_off + mb.n_kf];
+        let b_q2 = &q2_vals[mb.q2_off..mb.q2_off + m * 6 * mb.n_kf];
+        let tp = t.as_mut_ptr();
+        for (s, &kf) in b_kfs.iter().enumerate() {
+            let xk = &x[6 * kf..6 * kf + 6];
+            let xs: [f32; 6] = [xk[0], xk[1], xk[2], xk[3], xk[4], xk[5]];
+            if xs == [0.0; 6] {
+                continue;
+            }
+            let c = b_q2.as_ptr().add(6 * s * m);
+            let mut i = 0usize;
+            if m >= 4 {
+                let vx = xs.map(|v| vdupq_n_f32(v));
+                while i + 4 <= m {
+                    let mut vt = vld1q_f32(tp.add(i));
+                    for (j, &vxj) in vx.iter().enumerate() {
+                        vt = vfmaq_f32(vt, vld1q_f32(c.add(j * m + i)), vxj);
+                    }
+                    vst1q_f32(tp.add(i), vt);
+                    i += 4;
+                }
+            }
+            while i < m {
+                let mut v = *tp.add(i);
+                for (j, &xj) in xs.iter().enumerate() {
+                    v += *c.add(j * m + i) * xj;
+                }
+                *tp.add(i) = v;
+                i += 1;
+            }
+        }
+        let b_out = &mut out_chunk[mb.contrib_off - c_base..mb.contrib_off - c_base + 6 * mb.n_kf];
+        let tp_ro = t.as_ptr();
+        if m < 4 {
+            for s in 0..mb.n_kf {
+                let c = b_q2.as_ptr().add(6 * s * m);
+                for j in 0..6 {
+                    let cj = c.add(j * m);
+                    let mut sum = 0.0f32;
+                    for i in 0..m {
+                        sum += *cj.add(i) * *tp_ro.add(i);
+                    }
+                    b_out[6 * s + j] = sum;
+                }
+            }
+        } else if m < 8 {
+            let vt0 = vld1q_f32(tp_ro);
+            for s in 0..mb.n_kf {
+                let c = b_q2.as_ptr().add(6 * s * m);
+                for j in 0..6 {
+                    let cj = c.add(j * m);
+                    let mut pair = [0.0f32; 4];
+                    vst1q_f32(pair.as_mut_ptr(), vmulq_f32(vld1q_f32(cj), vt0));
+                    let mut sum = (pair[0] + pair[1]) + (pair[2] + pair[3]);
+                    for i in 4..m {
+                        sum += *cj.add(i) * *tp_ro.add(i);
+                    }
+                    b_out[6 * s + j] = sum;
+                }
+            }
+        } else {
+            for s in 0..mb.n_kf {
+                let c = b_q2.as_ptr().add(6 * s * m);
+                let mut acc = [[vdupq_n_f32(0.0); 2]; 6];
+                let mut i = 0usize;
+                while i + 8 <= m {
+                    let vt0 = vld1q_f32(tp_ro.add(i));
+                    let vt1 = vld1q_f32(tp_ro.add(i + 4));
+                    for (j, a) in acc.iter_mut().enumerate() {
+                        let cj = c.add(j * m + i);
+                        a[0] = vfmaq_f32(a[0], vld1q_f32(cj), vt0);
+                        a[1] = vfmaq_f32(a[1], vld1q_f32(cj.add(4)), vt1);
+                    }
+                    i += 8;
+                }
+                if i + 4 <= m {
+                    let vt0 = vld1q_f32(tp_ro.add(i));
+                    for (j, a) in acc.iter_mut().enumerate() {
+                        a[0] = vfmaq_f32(a[0], vld1q_f32(c.add(j * m + i)), vt0);
+                    }
+                    i += 4;
+                }
+                for (j, a) in acc.iter().enumerate() {
+                    let mut pair = [0.0f32; 4];
+                    vst1q_f32(pair.as_mut_ptr(), vaddq_f32(a[0], a[1]));
+                    let mut sum = (pair[0] + pair[1]) + (pair[2] + pair[3]);
+                    for tail in i..m {
+                        sum += *c.add(j * m + tail) * *tp_ro.add(tail);
+                    }
+                    b_out[6 * s + j] = sum;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn eval_arena_chunk_avx2_f32(
     meta: &[ArenaBlock],
     kfs: &[usize],
@@ -619,8 +842,8 @@ unsafe fn eval_arena_chunk_avx2_f32(
     out_chunk: &mut [f32],
 ) {
     use std::arch::x86_64::{
-        _mm256_add_ps, _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_loadu_ps,
-        _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm_add_ps,
+        _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
+        _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm_add_ps, _mm_fmadd_ps,
         _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps,
     };
     let mut t_stack = [0.0f32; 64];
@@ -646,21 +869,23 @@ unsafe fn eval_arena_chunk_avx2_f32(
                 continue;
             }
             let c = b_q2.as_ptr().add(6 * s * m);
-            let vx8 = xs.map(|v| _mm256_set1_ps(v));
             let mut i = 0usize;
-            while i + 8 <= m {
-                let mut vt = _mm256_loadu_ps(tp.add(i));
-                for (j, &vxj) in vx8.iter().enumerate() {
-                    vt = _mm256_add_ps(vt, _mm256_mul_ps(_mm256_loadu_ps(c.add(j * m + i)), vxj));
+            if m >= 8 {
+                let vx8 = xs.map(|v| _mm256_set1_ps(v));
+                while i + 8 <= m {
+                    let mut vt = _mm256_loadu_ps(tp.add(i));
+                    for (j, &vxj) in vx8.iter().enumerate() {
+                        vt = _mm256_fmadd_ps(_mm256_loadu_ps(c.add(j * m + i)), vxj, vt);
+                    }
+                    _mm256_storeu_ps(tp.add(i), vt);
+                    i += 8;
                 }
-                _mm256_storeu_ps(tp.add(i), vt);
-                i += 8;
             }
             if i + 4 <= m {
                 let vx4 = xs.map(|v| _mm_set1_ps(v));
                 let mut vt = _mm_loadu_ps(tp.add(i));
                 for (j, &vxj) in vx4.iter().enumerate() {
-                    vt = _mm_add_ps(vt, _mm_mul_ps(_mm_loadu_ps(c.add(j * m + i)), vxj));
+                    vt = _mm_fmadd_ps(_mm_loadu_ps(c.add(j * m + i)), vxj, vt);
                 }
                 _mm_storeu_ps(tp.add(i), vt);
                 i += 4;
@@ -676,26 +901,61 @@ unsafe fn eval_arena_chunk_avx2_f32(
         }
         let b_out = &mut out_chunk[mb.contrib_off - c_base..mb.contrib_off - c_base + 6 * mb.n_kf];
         let tp_ro = t.as_ptr();
-        for s in 0..mb.n_kf {
-            let c = b_q2.as_ptr().add(6 * s * m);
-            let mut acc = [_mm256_setzero_ps(); 6];
-            let mut i = 0usize;
-            while i + 8 <= m {
-                let vt = _mm256_loadu_ps(tp_ro.add(i));
-                for (j, a) in acc.iter_mut().enumerate() {
-                    *a = _mm256_add_ps(*a, _mm256_mul_ps(_mm256_loadu_ps(c.add(j * m + i)), vt));
+        if m < 4 {
+            for s in 0..mb.n_kf {
+                let c = b_q2.as_ptr().add(6 * s * m);
+                for j in 0..6 {
+                    let cj = c.add(j * m);
+                    let mut sum = 0.0f32;
+                    for i in 0..m {
+                        sum += *cj.add(i) * *tp_ro.add(i);
+                    }
+                    b_out[6 * s + j] = sum;
                 }
-                i += 8;
             }
-            for (j, a) in acc.iter().enumerate() {
-                let s4 = _mm_add_ps(_mm256_castps256_ps128(*a), _mm256_extractf128_ps(*a, 1));
-                let mut pair = [0.0f32; 4];
-                _mm_storeu_ps(pair.as_mut_ptr(), s4);
-                let mut sum = (pair[0] + pair[1]) + (pair[2] + pair[3]);
-                for tail in i..m {
-                    sum += *c.add(j * m + tail) * *tp_ro.add(tail);
+        } else if m < 8 {
+            let vt0 = _mm_loadu_ps(tp_ro);
+            for s in 0..mb.n_kf {
+                let c = b_q2.as_ptr().add(6 * s * m);
+                for j in 0..6 {
+                    let cj = c.add(j * m);
+                    let mut pair = [0.0f32; 4];
+                    _mm_storeu_ps(pair.as_mut_ptr(), _mm_mul_ps(_mm_loadu_ps(cj), vt0));
+                    let mut sum = (pair[0] + pair[1]) + (pair[2] + pair[3]);
+                    for i in 4..m {
+                        sum += *cj.add(i) * *tp_ro.add(i);
+                    }
+                    b_out[6 * s + j] = sum;
                 }
-                b_out[6 * s + j] = sum;
+            }
+        } else {
+            for s in 0..mb.n_kf {
+                let c = b_q2.as_ptr().add(6 * s * m);
+                let mut acc = [_mm256_setzero_ps(); 6];
+                let mut i = 0usize;
+                while i + 8 <= m {
+                    let vt = _mm256_loadu_ps(tp_ro.add(i));
+                    for (j, a) in acc.iter_mut().enumerate() {
+                        *a = _mm256_fmadd_ps(_mm256_loadu_ps(c.add(j * m + i)), vt, *a);
+                    }
+                    i += 8;
+                }
+                let has_tail4 = i + 4 <= m;
+                let vt4 = if has_tail4 { Some(_mm_loadu_ps(tp_ro.add(i))) } else { None };
+                let tail_start = if has_tail4 { i + 4 } else { i };
+                for (j, a) in acc.iter().enumerate() {
+                    let mut s4 = _mm_add_ps(_mm256_castps256_ps128(*a), _mm256_extractf128_ps(*a, 1));
+                    if let Some(v4) = vt4 {
+                        s4 = _mm_fmadd_ps(_mm_loadu_ps(c.add(j * m + i)), v4, s4);
+                    }
+                    let mut pair = [0.0f32; 4];
+                    _mm_storeu_ps(pair.as_mut_ptr(), s4);
+                    let mut sum = (pair[0] + pair[1]) + (pair[2] + pair[3]);
+                    for tail in tail_start..m {
+                        sum += *c.add(j * m + tail) * *tp_ro.add(tail);
+                    }
+                    b_out[6 * s + j] = sum;
+                }
             }
         }
     }
@@ -795,13 +1055,12 @@ fn reprojection_cached<S: Scalar, C: GbaCamera<S>>(
         return Some((res, None, None));
     }
     let jp = Matrix2x3::from_row_slice(jp.as_flattened());
-    let mut d_cam = Matrix2x6::zeros();
-    d_cam.fixed_view_mut::<2, 3>(0, 0).copy_from(&jp);
-    d_cam
-        .fixed_view_mut::<2, 3>(0, 3)
-        .copy_from(&(-(jp * Rotation3::hat(&p_c))));
-    // T_c_w <- T_c_i expd(xi) T_i_w = expd(Ad(T_c_i) xi) T_c_w.
-    let d_pose = d_cam * camera.adjoint;
+    // T_c_w <- T_c_i expd(xi) T_i_w = expd(Ad(T_c_i) xi) T_c_w, Ad(T_c_i) = [[R, [t]_x R], [0, R]].
+    let d_pos = jp * camera.rot_cam_imu;
+    let d_rot = jp * camera.hat_t_rot - (jp * Rotation3::hat(&p_c)) * camera.rot_cam_imu;
+    let mut d_pose = Matrix2x6::zeros();
+    d_pose.fixed_view_mut::<2, 3>(0, 0).copy_from(&d_pos);
+    d_pose.fixed_view_mut::<2, 3>(0, 3).copy_from(&d_rot);
     let d_point = jp * *rot_mat;
     Some((res, Some(d_pose), Some(d_point)))
 }
@@ -1016,8 +1275,8 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
             q2_off += m * 6 * n_b_kf;
             contrib_off += 6 * n_b_kf;
         }
-        let target_chunks = 16usize;
-        let chunk_blocks = blocks.len().div_ceil(target_chunks).max(64);
+        let target_chunks = 64usize;
+        let chunk_blocks = blocks.len().div_ceil(target_chunks).max(32);
         let mut chunks = Vec::new();
         let mut b_start = 0usize;
         while b_start < blocks.len() {
@@ -1053,10 +1312,13 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
                 .iter()
                 .map(|c| {
                     let cam_from_imu = c.imu_from_camera.inverse();
+                    let rot_cam_imu = cam_from_imu.rotation.matrix();
+                    let hat_t_rot = Rotation3::hat(&cam_from_imu.translation) * rot_cam_imu;
                     Camera {
                         model: &c.model,
-                        adjoint: cam_from_imu.adjoint(),
                         cam_from_imu,
+                        rot_cam_imu,
+                        hat_t_rot,
                     }
                 })
                 .collect(),
@@ -1226,16 +1488,20 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
                 let block = &blocks[bi];
                 let res = &block.column(block.qr.residual_column())[3..];
                 let cols = block.slot_columns(s);
-                for (r, &rr) in res.iter().enumerate() {
-                    let v: [f64; 6] = std::array::from_fn(|j| cols[j][r].to_f64());
-                    let rr = rr.to_f64();
-                    let mut n = 0;
-                    for i in 0..6 {
-                        bb[i] += v[i] * rr;
-                        for j in i..6 {
-                            hb[n] += v[i] * v[j];
-                            n += 1;
-                        }
+                let mut n = 0;
+                for i in 0..6 {
+                    let ci = cols[i];
+                    bb[i] += ci
+                        .iter()
+                        .zip(res)
+                        .fold(0.0f64, |acc, (&a, &r)| acc + a.to_f64() * r.to_f64());
+                    for cj in &cols[i..6] {
+                        let dot = ci
+                            .iter()
+                            .zip(*cj)
+                            .fold(S::zero(), |acc, (&a, &b)| acc + a * b);
+                        hb[n] += dot.to_f64();
+                        n += 1;
                     }
                 }
             }
@@ -1329,12 +1595,35 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
 
         let eval_chunk = |(ch, out_chunk): (&ArenaChunk, &mut &mut [S])| {
             let c_base = ch.contrib_start;
+            #[cfg(target_arch = "aarch64")]
+            #[allow(unsafe_code)]
+            if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
+                // SAFETY: TypeId guarantees `S == f32`, and slice lengths match arena metadata.
+                unsafe {
+                    let q2_f32 = std::slice::from_raw_parts(q2_vals.as_ptr().cast::<f32>(), q2_vals.len());
+                    let x_f32 = std::slice::from_raw_parts(x.as_ptr().cast::<f32>(), x.len());
+                    let out_f32 = std::slice::from_raw_parts_mut(
+                        out_chunk.as_mut_ptr().cast::<f32>(),
+                        out_chunk.len(),
+                    );
+                    eval_arena_chunk_neon_f32(
+                        &meta[ch.block_start..ch.block_end],
+                        kfs,
+                        q2_f32,
+                        x_f32,
+                        c_base,
+                        out_f32,
+                    );
+                }
+                return;
+            }
             #[cfg(target_arch = "x86_64")]
             #[allow(unsafe_code)]
             if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>()
                 && std::is_x86_feature_detected!("avx2")
+                && std::is_x86_feature_detected!("fma")
             {
-                // SAFETY: TypeId guarantees `S == f32`, and runtime detection confirmed AVX2.
+                // SAFETY: TypeId guarantees `S == f32`, and runtime detection confirmed AVX2+FMA.
                 unsafe {
                     let q2_f32 = std::slice::from_raw_parts(q2_vals.as_ptr().cast::<f32>(), q2_vals.len());
                     let x_f32 = std::slice::from_raw_parts(x.as_ptr().cast::<f32>(), x.len());
