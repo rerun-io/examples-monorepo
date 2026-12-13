@@ -282,7 +282,7 @@ impl<S: Scalar> Vio<S> {
         };
         Ok(Self {
             imu_hold_shift_ns,
-            scale:Default::default(),
+            scale: Default::default(),
             frontend,
             estimator,
             frontend_imu: std::collections::VecDeque::new(),
@@ -713,9 +713,18 @@ impl<S: Scalar> Vio<S> {
                 gyro: gyro.into(),
                 accel: accel.into(),
             };
-        if self.camera_count==1 && self.scale.active(&self.inputs.config.vio_scale_refine_s) {
-            self.scale.samples.push_back(calibrated(&self.calib_f32,&sample));
-            while self.scale.samples.front().is_some_and(|s| t_ns-s.0>15_000_000_000) { self.scale.samples.pop_front(); }
+        if self.camera_count == 1 && self.scale.active(&self.inputs.config.vio_scale_refine_s) {
+            self.scale
+                .samples
+                .push_back(calibrated(&self.calib_f32, &sample));
+            while self
+                .scale
+                .samples
+                .front()
+                .is_some_and(|s| t_ns - s.0 > 15_000_000_000)
+            {
+                self.scale.samples.pop_front();
+            }
         }
         self.frontend_imu.push_back(sample);
         self.bootstrap
@@ -1025,7 +1034,9 @@ impl<S: Scalar> Vio<S> {
         self.accept_outcome(result_t_ns, outcome)
     }
 
-    pub fn scale_corrections(&self)->&[(i64,f64,f64)]{&self.scale.corrections}
+    pub fn scale_corrections(&self) -> &[(i64, f64, f64)] {
+        &self.scale.corrections
+    }
 
     fn accept_outcome(
         &mut self,
@@ -1048,8 +1059,15 @@ impl<S: Scalar> Vio<S> {
                 self.last_stats = Some(stats);
                 // Return the newest state, then the depth feedback.
                 self.publish_state();
-                if self.camera_count==1 && let Some(state)=self.latest_state
-                    && let Some(scale)=self.scale.observe(state,self.last_stats.as_ref().is_some_and(|s|s.took_keyframe),&self.inputs.config.vio_scale_refine_s,&self.inputs.calibration){
+                if self.camera_count == 1
+                    && let Some(state) = self.latest_state
+                    && let Some(scale) = self.scale.observe(
+                        state,
+                        self.last_stats.as_ref().is_some_and(|s| s.took_keyframe),
+                        &self.inputs.config.vio_scale_refine_s,
+                        &self.inputs.calibration,
+                    )
+                {
                     self.estimator.rescale(S::from_literal(scale));
                     self.publish_state();
                 }
