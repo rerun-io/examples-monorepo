@@ -64,10 +64,9 @@ pub(crate) fn interp_packed_u8(image: &[u16], base: usize, stride: usize, x: f32
         p10 = (w10 >> 8u32) & 255u32;
         p11 = w11 & 255u32;
     }
-    ddx * ddy * f32::cast_from(p00 << 8u32)
-        + ddx * dy * f32::cast_from(p10 << 8u32)
-        + dx * ddy * f32::cast_from(p01 << 8u32)
-        + dx * dy * f32::cast_from(p11 << 8u32)
+    let h0 = ddx * f32::cast_from(p00) + dx * f32::cast_from(p01);
+    let h1 = ddx * f32::cast_from(p10) + dx * f32::cast_from(p11);
+    256.0f32 * (ddy * h0 + dy * h1)
 }
 
 /// Copy a typed buffer for the storage probe or a persistent pyramid's level zero.

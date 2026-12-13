@@ -168,7 +168,56 @@ pub(crate) fn decode_point(
     out.set_track(index, values[RUN_VALID] != 0.0, &transform);
 }
 
-// Central-difference interpolation: 8 packed u16 loads on level-0 gray8 (12 on u16 levels).
+#[cube]
+fn packed_pair_lerp(
+    image: &[u16],
+    word: usize,
+    odd: bool,
+    ddx: f32,
+    dx: f32,
+) -> f32 {
+    let w0 = u32::cast_from(image[word]);
+    let mut a = w0 & 255u32;
+    let mut b = (w0 >> 8u32) & 255u32;
+    if odd {
+        let w1 = u32::cast_from(image[word + 1usize]);
+        a = b;
+        b = w1 & 255u32;
+    }
+    ddx * f32::cast_from(a) + dx * f32::cast_from(b)
+}
+
+#[cube]
+fn packed_quad_row(
+    image: &[u16],
+    word: usize,
+    odd: bool,
+    ddx: f32,
+    dx: f32,
+    out_h: &mut f32,
+    out_dx: &mut f32,
+) {
+    let w0 = u32::cast_from(image[word]);
+    let w1 = u32::cast_from(image[word + 1usize]);
+    let mut pm = w0 & 255u32;
+    let mut p0 = (w0 >> 8u32) & 255u32;
+    let mut p1 = w1 & 255u32;
+    let mut pp = (w1 >> 8u32) & 255u32;
+    if !odd {
+        let wm = u32::cast_from(image[word - 1usize]);
+        pm = (wm >> 8u32) & 255u32;
+        p0 = w0 & 255u32;
+        p1 = (w0 >> 8u32) & 255u32;
+        pp = w1 & 255u32;
+    }
+    let f0 = f32::cast_from(p0);
+    let f1 = f32::cast_from(p1);
+    *out_h = ddx * f0 + dx * f1;
+    *out_dx = ddx * (f1 - f32::cast_from(pm)) + dx * (f32::cast_from(pp) - f0);
+}
+
+// Separable row-by-row central-difference interpolation: 8 packed u16 loads on level-0
+// gray8 (12 on u16 levels), keeping peak live values to 6 scalars with no 12-element arrays.
 #[cube]
 fn gradient(
     image: &[u16],
@@ -185,81 +234,42 @@ fn gradient(
     let dy = y - f32::cast_from(iy);
     let ddx = 1.0f32 - dx;
     let ddy = 1.0f32 - dy;
-    let w00 = ddx * ddy;
-    let w01 = ddx * dy;
-    let w10 = dx * ddy;
-    let w11 = dx * dy;
-    // [0..4]=x{0,1}y{0,1}, [4..8]=xm1/x2 y{0,1}, [8..12]=x{0,1} ym1/y2.
-    let mut p = Array::<f32>::new(12usize);
+    let mut h0 = 0.0f32;
+    let mut h1 = 0.0f32;
+    let mut dx0 = 0.0f32;
+    let mut dx1 = 0.0f32;
     if comptime!(packed_u8) {
         let half = stride / 2usize;
+        let odd = (ix & 1usize) != 0usize;
         let rm1 = base + (iy - 1usize) * half + ix / 2usize;
-        let r0 = rm1 + half;
-        let r1 = r0 + half;
-        let r2 = r1 + half;
-        let wm1_0 = u32::cast_from(image[rm1]);
-        let w0_0 = u32::cast_from(image[r0]);
-        let w1_0 = u32::cast_from(image[r1]);
-        let w2_0 = u32::cast_from(image[r2]);
-        let w0_1 = u32::cast_from(image[r0 + 1usize]);
-        let w1_1 = u32::cast_from(image[r1 + 1usize]);
-        let mut u = Array::<u32>::new(12usize);
-        if (ix & 1usize) == 0usize {
-            let w0_m = u32::cast_from(image[r0 - 1usize]);
-            let w1_m = u32::cast_from(image[r1 - 1usize]);
-            u[0usize] = w0_0;
-            u[1usize] = w0_0 >> 8u32;
-            u[2usize] = w1_0;
-            u[3usize] = w1_0 >> 8u32;
-            u[4usize] = w0_m >> 8u32;
-            u[5usize] = w1_m >> 8u32;
-            u[6usize] = w0_1;
-            u[7usize] = w1_1;
-            u[8usize] = wm1_0;
-            u[9usize] = wm1_0 >> 8u32;
-            u[10usize] = w2_0;
-            u[11usize] = w2_0 >> 8u32;
-        } else {
-            let wm1_1 = u32::cast_from(image[rm1 + 1usize]);
-            let w2_1 = u32::cast_from(image[r2 + 1usize]);
-            u[0usize] = w0_0 >> 8u32;
-            u[1usize] = w0_1;
-            u[2usize] = w1_0 >> 8u32;
-            u[3usize] = w1_1;
-            u[4usize] = w0_0;
-            u[5usize] = w1_0;
-            u[6usize] = w0_1 >> 8u32;
-            u[7usize] = w1_1 >> 8u32;
-            u[8usize] = wm1_0 >> 8u32;
-            u[9usize] = wm1_1;
-            u[10usize] = w2_0 >> 8u32;
-            u[11usize] = w2_1;
-        }
-        #[unroll]
-        for k in 0..12usize {
-            p[k] = f32::cast_from((u[k] & 255u32) << 8u32);
-        }
+        let hm1 = packed_pair_lerp(image, rm1, odd, ddx, dx);
+        packed_quad_row(image, rm1 + half, odd, ddx, dx, &mut h0, &mut dx0);
+        packed_quad_row(image, rm1 + 2usize * half, odd, ddx, dx, &mut h1, &mut dx1);
+        let hp2 = packed_pair_lerp(image, rm1 + 3usize * half, odd, ddx, dx);
+        output[0usize] = 256.0f32 * (ddy * h0 + dy * h1);
+        output[1usize] = 128.0f32 * (ddy * dx0 + dy * dx1);
+        output[2usize] = 128.0f32 * (ddy * (h1 - hm1) + dy * (hp2 - h0));
     } else {
-        p[0usize] = at(image, base, stride, ix, iy);
-        p[1usize] = at(image, base, stride, ix + 1usize, iy);
-        p[2usize] = at(image, base, stride, ix, iy + 1usize);
-        p[3usize] = at(image, base, stride, ix + 1usize, iy + 1usize);
-        p[4usize] = at(image, base, stride, ix - 1usize, iy);
-        p[5usize] = at(image, base, stride, ix - 1usize, iy + 1usize);
-        p[6usize] = at(image, base, stride, ix + 2usize, iy);
-        p[7usize] = at(image, base, stride, ix + 2usize, iy + 1usize);
-        p[8usize] = at(image, base, stride, ix, iy - 1usize);
-        p[9usize] = at(image, base, stride, ix + 1usize, iy - 1usize);
-        p[10usize] = at(image, base, stride, ix, iy + 2usize);
-        p[11usize] = at(image, base, stride, ix + 1usize, iy + 2usize);
+        let hm1 = ddx * at(image, base, stride, ix, iy - 1usize)
+            + dx * at(image, base, stride, ix + 1usize, iy - 1usize);
+        let p4 = at(image, base, stride, ix - 1usize, iy);
+        let p0 = at(image, base, stride, ix, iy);
+        let p1 = at(image, base, stride, ix + 1usize, iy);
+        let p6 = at(image, base, stride, ix + 2usize, iy);
+        h0 = ddx * p0 + dx * p1;
+        dx0 = ddx * (p1 - p4) + dx * (p6 - p0);
+        let p5 = at(image, base, stride, ix - 1usize, iy + 1usize);
+        let p2 = at(image, base, stride, ix, iy + 1usize);
+        let p3 = at(image, base, stride, ix + 1usize, iy + 1usize);
+        let p7 = at(image, base, stride, ix + 2usize, iy + 1usize);
+        h1 = ddx * p2 + dx * p3;
+        dx1 = ddx * (p3 - p5) + dx * (p7 - p2);
+        let hp2 = ddx * at(image, base, stride, ix, iy + 2usize)
+            + dx * at(image, base, stride, ix + 1usize, iy + 2usize);
+        output[0usize] = ddy * h0 + dy * h1;
+        output[1usize] = 0.5f32 * (ddy * dx0 + dy * dx1);
+        output[2usize] = 0.5f32 * (ddy * (h1 - hm1) + dy * (hp2 - h0));
     }
-    output[0usize] = w00 * p[0usize] + w01 * p[2usize] + w10 * p[1usize] + w11 * p[3usize];
-    let res_mx = w00 * p[4usize] + w01 * p[5usize] + w10 * p[0usize] + w11 * p[2usize];
-    let res_px = w00 * p[1usize] + w01 * p[3usize] + w10 * p[6usize] + w11 * p[7usize];
-    output[1usize] = 0.5f32 * (res_px - res_mx);
-    let res_my = w00 * p[8usize] + w01 * p[0usize] + w10 * p[9usize] + w11 * p[1usize];
-    let res_py = w00 * p[2usize] + w01 * p[10usize] + w10 * p[3usize] + w11 * p[11usize];
-    output[2usize] = 0.5f32 * (res_py - res_my);
 }
 
 #[cube]
@@ -580,8 +590,11 @@ fn fused_kernel(
         state[4usize] = target_x;
         state[5usize] = target_y;
         for step in 0..levels {
+            if !alive {
+                break;
+            }
             let level = levels - 1usize - step;
-            if alive {
+            {
                 let scale = f32::cast_from(1usize << level);
                 let inv_scale = 1.0f32 / scale;
                 state[4usize] *= inv_scale;
@@ -698,7 +711,10 @@ fn fused_kernel(
                 }
                 alive = sum > points * f32::new(f32::EPSILON) && reduce_16(bad_l, plane_is_16) == 0.0f32;
                 for _iteration in 0..iterations {
-                    if alive {
+                    if !alive {
+                        break;
+                    }
+                    {
                         let mut sampled = Array::<f32>::new(slots);
                         #[unroll]
                         for slot in 0..slots {
@@ -797,6 +813,9 @@ fn fused_kernel(
             template_y = state[5usize];
             target_x = template_x + offset_x;
             target_y = template_y + offset_y;
+            if !alive {
+                break;
+            }
         }
     }
     let dx = source_x - state[4usize];
