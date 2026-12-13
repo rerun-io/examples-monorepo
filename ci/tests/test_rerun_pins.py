@@ -70,6 +70,22 @@ def test_every_pixi_rerun_sdk_pin_is_commons() -> None:
     assert not differing, f"every rerun-sdk pin must equal [feature.common]'s {common}: {differing}"
 
 
+def test_pixi_exec_task_pins_follow_the_conda_series() -> None:
+    # A task that builds its own env with `pixi exec -s 'rerun-sdk ...'` sits outside the lock and the dependency tables.
+    expected: str = f"rerun-sdk {_conda_rerun_series()}.*"
+    features: dict[str, Any] = tomllib.loads((REPO_ROOT / "pixi.toml").read_text())["feature"]
+    commands: dict[str, str] = {}
+    for name, feature in features.items():
+        for task_name, task in feature.get("tasks", {}).items():
+            cmd: str = task if isinstance(task, str) else task.get("cmd", "")
+            commands[f"{name}.{task_name}"] = cmd if isinstance(cmd, str) else " ".join(cmd)
+    pins: dict[str, list[str]] = {where: re.findall(r"rerun-sdk[ =<>!][^'\"]*", cmd) for where, cmd in commands.items()}
+    pins = {where: found for where, found in pins.items() if found}
+    assert pins, "expected the lietorch-mojo freeze task's rerun-sdk pin"
+    stale: dict[str, list[str]] = {where: found for where, found in pins.items() if any(pin.strip() != expected for pin in found)}
+    assert not stale, f"pixi task rerun-sdk pins must be {expected!r}: {stale}"
+
+
 def test_recipes_pin_the_conda_series() -> None:
     expected: str = f"- rerun-sdk {_conda_rerun_series()}.*"
     for recipe in SDK_RECIPES:
@@ -147,12 +163,15 @@ def test_rerun_patch_paths_name_the_checkout_tag() -> None:
 
 
 def test_canonical_viewer_builds_one_patched_rerun() -> None:
-    # A Rerun crate an extension names but the [patch] list misses comes unpatched from crates.io: a second copy of Rerun.
-    tag: str = _rerun_tag()
+    # A Rerun crate an extension names but the [patch] list misses comes unpatched from crates.io: a second copy of Rerun,
+    # at the checkout's version or any other. Only crates Rerun versions on their own lines may come from the registry.
+    independent: frozenset[str] = OWN_VERSIONS | {"re_cdr", "re_walkers", "re_workspace_hack"}
     lock: Path = REPO_ROOT / "packages/canonical-viewer/rust/Cargo.lock"
     unpatched: list[str] = [
-        package["name"]
+        f"{package['name']} {package['version']}"
         for package in tomllib.loads(lock.read_text())["package"]
-        if package.get("source") == CRATES_IO and package["version"] == tag and (package["name"] == "rerun" or package["name"].startswith("re_"))
+        if package.get("source") == CRATES_IO
+        and (package["name"] == "rerun" or package["name"].startswith("re_"))
+        and package["name"] not in independent
     ]
     assert not unpatched, f"add these to [patch.crates-io] in packages/canonical-viewer/rust/Cargo.toml: {unpatched}"

@@ -11,6 +11,7 @@ from jaxtyping import Bool, Float32, UInt8
 from numpy import ndarray
 from torch import Tensor
 
+from posekit import body_rerun
 from posekit.body_rerun import log_people
 from posekit.models.sam3d_body import MHR_PARAMETER_WIDTHS, ROOT_INDICES, Sam3dBodyReconstruction
 from posekit.predictions import Keypoints3d
@@ -21,21 +22,21 @@ WIDTH: int = 64
 ROOT: Path = Path("/world")
 
 
-def one_person() -> Sam3dBodyReconstruction:
-    """One synthetic person inside a 64x48 frame."""
+def one_person(count: int = 1) -> Sam3dBodyReconstruction:
+    """``count`` identical synthetic people inside a 64x48 frame."""
 
     def zeros(*shape: int) -> Tensor:
-        return torch.zeros(1, *shape, dtype=torch.float32)
+        return torch.zeros(count, *shape, dtype=torch.float32)
 
     return Sam3dBodyReconstruction(
         keypoints=Keypoints3d(
-            torch.full((1, 70, 2), 10.0), zeros(70), torch.ones(1, 70), torch.zeros(1, dtype=torch.int64), MHR_70, ROOT_INDICES, zeros(70, 3) + 1.0
+            torch.full((count, 70, 2), 10.0), zeros(70), torch.ones(count, 70), torch.zeros(count, dtype=torch.int64), MHR_70, ROOT_INDICES, zeros(70, 3) + 1.0
         ),
-        boxes=torch.tensor([[4.0, 4.0, 20.0, 30.0]]),
-        vertices=torch.rand(1, 6, 3),
+        boxes=torch.tensor([[4.0, 4.0, 20.0, 30.0]]).repeat(count, 1),
+        vertices=torch.rand(count, 6, 3),
         faces=torch.tensor([[0, 1, 2], [3, 4, 5]], dtype=torch.int64),
         translation=zeros(3),
-        focal_length=torch.tensor([80.0]),
+        focal_length=torch.full((count,), 80.0),
         global_rotation=zeros(3),
         **{name: zeros(width) for name, width in MHR_PARAMETER_WIDTHS.items()},
         joint_coordinates=zeros(4, 3),
@@ -55,6 +56,7 @@ def person_mask() -> Bool[ndarray, "1 h w"]:
 def logged(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Entity path -> last archetype logged there."""
     sent: dict[str, Any] = {}
+    monkeypatch.setattr(body_rerun, "_LOGGED_PEOPLE", {})
     monkeypatch.setattr(rr, "log", lambda entity_path, archetype, **_kwargs: sent.__setitem__(str(entity_path), archetype))
     return sent
 
@@ -93,8 +95,23 @@ def test_depth_clouds_need_the_frame() -> None:
 
 
 def test_a_frame_with_fewer_people_clears_the_rest_flat(logged: dict[str, Any]) -> None:
-    assert log_people(one_person(), (HEIGHT, WIDTH), ROOT, masks=person_mask(), previous_people=2) == 1
+    log_people(one_person(2), (HEIGHT, WIDTH), ROOT, masks=np.concatenate([person_mask(), person_mask()]))
+    assert not isinstance(logged["/world/pred/mesh_1"], rr.Clear)
+    log_people(one_person(), (HEIGHT, WIDTH), ROOT, masks=person_mask())
     for entity in ("/world/cam/pinhole/pred/bbox_1", "/world/cam/pinhole/pred/uv_1", "/world/pred/kpts3d_1", "/world/pred/mesh_1"):
         assert isinstance(logged[entity], rr.Clear), entity
         assert logged[entity].is_recursive.as_arrow_array().to_pylist() == [False]
     assert not isinstance(logged["/world/pred/mesh_0"], rr.Clear)
+
+
+def test_a_frame_without_people_clears_the_segmentation(logged: dict[str, Any]) -> None:
+    log_people(one_person(), (HEIGHT, WIDTH), ROOT, masks=person_mask())
+    log_people(one_person(0), (HEIGHT, WIDTH), ROOT)
+    assert isinstance(logged["/world/cam/pinhole/pred/segmentation_ids"], rr.Clear)
+    assert isinstance(logged["/world/pred/mesh_0"], rr.Clear)
+
+
+def test_another_parent_path_clears_nothing(logged: dict[str, Any]) -> None:
+    log_people(one_person(2), (HEIGHT, WIDTH), ROOT)
+    log_people(one_person(), (HEIGHT, WIDTH), Path("/other"))
+    assert not any(isinstance(archetype, rr.Clear) for archetype in logged.values())

@@ -38,6 +38,8 @@ SEG_OVERLAY_ALPHA: int = 242
 """Segmentation overlay opacity (0-255)."""
 MAX_POINT_CLOUD_POINTS: int = 50_000
 """Depth clouds above this size are voxel-downsampled."""
+_LOGGED_PEOPLE: dict[tuple[str | None, str], int] = {}
+"""Most people :func:`log_people` has logged per (recording id, parent path): the person slots a later call clears."""
 MIN_DEPTH_CONFIDENCE: float = 0.5
 """Depth pixels below this MoGe-2 confidence are dropped."""
 KEYPOINT_IDS: list[int] = list(range(MHR_70.num_keypoints))
@@ -86,10 +88,9 @@ def log_people(
     depth_meters: Float32[ndarray, "h w"] | None = None,
     depth_confidence: Float32[ndarray, "h w"] | None = None,
     depth_intrinsics: Float32[ndarray, "3 3"] | None = None,
-    previous_people: int = 0,
-) -> int:
+) -> None:
     """Log one frame: image, boxes, 2D joints, segmentation, 3D joints and meshes, and optional depth clouds; clear
-    the people of the previous frame that this one lacks. Returns the people logged, the next frame's ``previous_people``.
+    the people that earlier frames under ``parent_log_path`` logged and this one lacks.
 
     Args:
         people: The frame's people (every row belongs to this frame).
@@ -100,7 +101,6 @@ def log_people(
         depth_meters: Metric depth of the frame (MoGe-2), for the depth point clouds.
         depth_confidence: Its per-pixel confidence.
         depth_intrinsics: The intrinsics the depth was estimated with.
-        previous_people: People the previous frame on the same timeline logged under ``parent_log_path``.
 
     Raises:
         ValueError: If depth is given without the frame, which colours the depth clouds.
@@ -122,8 +122,12 @@ def log_people(
     log_pinhole(camera=PinholeParameters(intrinsics=intrinsics, extrinsics=extrinsics, name="pinhole"), cam_log_path=cam_log_path)
     if frame is not None:
         rr.log(str(pinhole_log_path / "image"), rr.Image(frame, color_model=rr.ColorModel.RGB).compress(jpeg_quality=90))
-    # Flat clears, one per entity: Rerun 0.45 deprecated recursive clears.
-    for index in range(people.num_people, previous_people):
+    # Rerun 0.45 deprecated the recursive clear of both prediction roots, so clear each person slot ever logged here, flat.
+    recording = rr.get_data_recording()
+    key: tuple[str | None, str] = (None if recording is None else recording.get_recording_id(), str(parent_log_path))
+    logged_people: int = _LOGGED_PEOPLE.get(key, 0)
+    _LOGGED_PEOPLE[key] = max(logged_people, people.num_people)
+    for index in range(people.num_people, logged_people):
         for path in (f"{pred_log_path}/bbox_{index}", f"{pred_log_path}/uv_{index}", f"{mesh_root_path}/kpts3d_{index}", f"{mesh_root_path}/mesh_{index}"):
             rr.log(path, rr.Clear(recursive=False))
 
@@ -157,11 +161,10 @@ def log_people(
         )
     if np.any(segmentation != SEG_CLASS_OFFSET):
         rr.log(f"{pred_log_path}/segmentation_ids", rr.SegmentationImage(segmentation))
-    elif previous_people > 0:
+    elif logged_people > 0:
         rr.log(f"{pred_log_path}/segmentation_ids", rr.Clear(recursive=False))
     if frame is not None and depth_meters is not None and depth_confidence is not None and depth_intrinsics is not None:
         log_depth_clouds(frame, depth_meters, depth_confidence, depth_intrinsics, people_mask, parent_log_path / "depth")
-    return people.num_people
 
 
 def log_depth_clouds(
