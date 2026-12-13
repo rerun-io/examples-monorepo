@@ -285,16 +285,19 @@ def phones(c: Config) -> list[Score]:
             legacy = list(pool.map(lambda pair: phone(c, *pair, legacy=True), jobs))
             (c.out / "r2.json").write_text(to_json(legacy))
             gate(c, "G0", dict(bootstrap=m, r2=metrics(legacy), test=metrics(rows[::3][:10]), r2_test=metrics(legacy[::3][:10])), {}, {})
-        if c.gate == "all":
+        if c.gate == "all" or "G2" in c.gate:
             gate(c, "G2", m, dict(init=(36, 36), tti=(0, 1.2), p90=(0, 3), maximum=(0, 5)), dict(x1=[1.02, 2.73, 4.47]))
+        if c.gate == "all" or "G3" in c.gate:
             m["test_restarts"] = sum(r.resets > 0 for r in rows if r.name.split("_")[0] in TEST and r.name.endswith("_0"))
             gate(c, "G3", m, dict(runs=(36, 36), tracked=(95, 100), diverged=(0, 1), test_restarts=(0, 2)), dict(x1=[97.3, 7], r2=8))
+        if c.gate == "all" or "G5" in c.gate:
             gate(c, "G5", m, dict(init=(36, 36), early=(0, 0.06), p75=(0, 0.10)), dict(x1=0.094))
-        if "G4" in c.gate:
+        if "G4" in c.gate or c.gate == "all":
+            whole = metrics([r for r in rows if r.name in {f"{key}_0" for key in TEST}])
             gate(
                 c,
                 "G4",
-                m,
+                whole,
                 dict(init=(10, 10), ate=(0, 0.12), mean=(0, 0.2), worst=(0, 0.5), scale=(0, 0.05), max_scale=(0, 0.15)),
                 dict(r2=[0.141, 0.251, 0.973]),
             )
