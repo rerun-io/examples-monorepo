@@ -451,13 +451,13 @@ fn gpu_kb4_rig_takes_one_wait() {
     assert!(kb4_rig_one_wait_framesets(true) > 0, "KB4 one-wait never ran");
 }
 
-/// With the default config a RoboCap rig keeps the host stereo guesses: only
-/// Brown8 rigs take the one-wait path unless the config asks for it.
+/// With `optical_flow_gpu_one_wait_any_model` explicitly disabled, a RoboCap
+/// rig keeps the host stereo guesses instead of taking the one-wait stage.
 #[cfg(feature = "gpu-wgpu")]
 #[test]
 #[ignore = "requires a GPU; run explicitly on the RTX validation host"]
-fn gpu_kb4_rig_skips_one_wait_by_default() {
-    assert_eq!(kb4_rig_one_wait_framesets(false), 0, "KB4 took one-wait by default");
+fn gpu_kb4_rig_skips_one_wait_when_disabled() {
+    assert_eq!(kb4_rig_one_wait_framesets(false), 0, "KB4 took one-wait when disabled");
 }
 
 #[cfg(feature = "backend")]

@@ -285,11 +285,17 @@ fn fast_cell_kernel(
     }
 }
 
-/// Shared storage required by the fused detector. The launcher is selected only
-/// for cells of 12..=64 pixels, with no CPU SIMD block filter.
+/// Shared storage required by the fused detector (matching the stripped score tile for cell > 48).
 pub(crate) fn cell_shared_bytes(cell: usize) -> usize {
+    let side = cell - 2 * BORDER;
+    let strip_rows = if cell <= 48 { side } else { side.div_ceil(2) };
+    let score_buf_rows = if side.div_ceil(strip_rows) == 1 {
+        side
+    } else {
+        strip_rows + 1
+    };
     ((cell * cell).div_ceil(4).max(UNITS)
-        + ((cell - 2 * BORDER).pow(2)).div_ceil(4).max(UNITS))
+        + (score_buf_rows * side).div_ceil(4).max(UNITS))
         * size_of::<u32>()
 }
 

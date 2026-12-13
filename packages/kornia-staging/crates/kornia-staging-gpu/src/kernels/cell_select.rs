@@ -392,11 +392,9 @@ impl CellSelectGeometry {
 
 pub(crate) fn uses_cell_kernel<R: Runtime>(
     cell: usize,
-    width: usize,
     client: &ComputeClient<R>,
 ) -> bool {
     (12..=64).contains(&cell)
-        && !kornia_staging_imgproc::features::backend::block_filter_end(width).1
         && super::cell_shared_bytes(cell) <= client.properties().hardware.max_shared_memory_size
 }
 

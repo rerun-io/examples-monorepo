@@ -414,7 +414,7 @@ impl<R: Runtime> GpuCornerScan<R> {
             return Ok(None);
         };
         let cells = geometry.cells_x * geometry.cells_y;
-        let fused = kernels::uses_cell_kernel(select.grid.cell, image.size().width, &self.client);
+        let fused = kernels::uses_cell_kernel(select.grid.cell, &self.client);
         let handles = if fused {
             None
         } else {

@@ -79,7 +79,7 @@ impl<R: Runtime> GpuCornerScan<R> {
         let geometry = kernels::CellSelectGeometry::new(width, height, &select)?;
         let count = end - first;
         if count > kernels::MAX_CUBES_PER_DIM as usize
-            || !kernels::uses_cell_kernel(select.grid.cell, width, &self.client)
+            || !kernels::uses_cell_kernel(select.grid.cell, &self.client)
         {
             return None;
         }
