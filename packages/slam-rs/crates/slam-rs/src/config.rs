@@ -345,10 +345,12 @@ pub struct VioConfig {
     /// How the first state is found; see [`VioBootstrap`].
     #[serde(rename = "config.vio_bootstrap")]
     pub vio_bootstrap: VioBootstrap,
-    #[serde(rename="config.vio_scale_refine_s")]
+    #[serde(rename = "config.vio_handheld")]
+    pub vio_handheld: bool,
+    #[serde(rename = "config.vio_scale_refine_s")]
     pub vio_scale_refine_s: Vec<f64>,
-    #[serde(rename="config.vio_velocity_sigma_factor")]
-    pub vio_velocity_sigma_factor:f64,
+    #[serde(rename = "config.vio_velocity_sigma_factor")]
+    pub vio_velocity_sigma_factor: f64,
     #[serde(rename = "config.vio_bootstrap_timeout_s")]
     pub vio_bootstrap_timeout_s: f64,
     #[serde(rename = "config.vio_bootstrap_slide_s")]
@@ -518,6 +520,7 @@ impl Default for VioConfig {
             vio_kf_marg_criteria: KeyframeMargCriteria::Default,
             vio_bootstrap: VioBootstrap::Stereo,
             vio_scale_refine_s: Vec::new(),
+            vio_handheld: false,
             vio_velocity_sigma_factor: 1.,
             vio_bootstrap_timeout_s: 30.0,
             vio_bootstrap_slide_s: 0.5,

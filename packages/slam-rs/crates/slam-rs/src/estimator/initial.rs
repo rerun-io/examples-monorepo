@@ -139,6 +139,20 @@ mod tests {
         assert!(stereo.initial_state().is_none());
     }
 
+    #[test]
+    fn handheld_prior_weights_follow_the_state_bias_order() {
+        let mut calib = Calibration::<f64>::from_json_str(MSDMI_CALIB).unwrap();
+        calib.intrinsics.truncate(1);
+        calib.t_i_c.truncate(1);
+        let mut config = VioConfig::from_json_str(MSDMI_CONFIG).unwrap();
+        config.vio_handheld = true;
+        config.vio_init_ba_weight = 100.;
+        config.vio_init_bg_weight = 40000.;
+        let vio = SqrtKeypointVio::with_initial_state(calib, config, initial(0)).unwrap();
+        assert_eq!(vio.marg_data.h[(9, 9)], 200.);
+        assert_eq!(vio.marg_data.h[(12, 12)], 10.);
+    }
+
     /// The first frameset starts from the solved state with no landmarks at
     /// all: the stereo gate does not apply.
     #[test]

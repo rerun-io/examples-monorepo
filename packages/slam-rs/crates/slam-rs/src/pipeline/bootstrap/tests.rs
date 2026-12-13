@@ -562,6 +562,39 @@ fn a_failed_replay_changes_nothing() {
 }
 
 #[test]
+fn handheld_start_does_not_accept_implausible_accelerometer_bias() {
+    let mut run = Run::new(-1., BootstrapOptions::default());
+    run.calibration.t_i_c.truncate(1);
+    run.calibration.intrinsics.truncate(1);
+    let config = VioConfig::from_json_str(include_str!(
+        "../../../../../configs/mono_phone_config.json"
+    ))
+    .unwrap();
+    let BootstrapPhase::Running(mut driver) =
+        BootstrapPhase::for_config(&config, &run.calibration).unwrap()
+    else {
+        panic!("expected inertial bootstrap");
+    };
+    for k in 0..=31 {
+        while run.next_imu * 1_000_000 <= k * FRAME_NS + 2_000_000 {
+            let mut sample = run.walk.imu(run.next_imu * 1_000_000);
+            let [x, y, z] = sample.accel.to_array();
+            sample.accel = [x + 0.6, y, z].into();
+            driver.push_imu(sample, super::super::calibrated(&run.calib_f32, &sample));
+            run.next_imu += 1;
+        }
+        if let BootstrapStep::Accepted(start) = driver.push_frame(run.frame(k)).unwrap() {
+            assert!(
+                start.initial.bias_accel.norm() <= 0.3,
+                "{:?}",
+                start.initial
+            );
+        }
+    }
+    assert_eq!(driver.report().attempts.len(), 1);
+}
+
+#[test]
 fn mono_waits_at_rest_and_retains_a_bias_prior() {
     let mut run = Run::new(
         5.,
