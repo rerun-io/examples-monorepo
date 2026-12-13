@@ -525,47 +525,22 @@ fn is_pose6_blocked(columns: &[usize]) -> bool {
         && (0..live / 6).all(|p| columns[p * 6 + 5] == columns[p * 6] + 5)
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
-#[inline(always)]
-unsafe fn unpack_d2_rows(
-    d2: [std::arch::aarch64::float32x4_t; 3],
-) -> [std::arch::aarch64::float32x2_t; 6] {
-    use std::arch::aarch64::{vget_high_f32, vget_low_f32};
-    [
-        vget_low_f32(d2[0]),
-        vget_high_f32(d2[0]),
-        vget_low_f32(d2[1]),
-        vget_high_f32(d2[1]),
-        vget_low_f32(d2[2]),
-        vget_high_f32(d2[2]),
-    ]
-}
-
-#[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code)]
-#[inline(always)]
-unsafe fn writeback_neon_6x6(
-    h_ptr: *mut f32,
-    n: usize,
-    base_i: usize,
-    base_j: usize,
-    a4: [std::arch::aarch64::float32x4_t; 6],
-    a2: [std::arch::aarch64::float32x4_t; 3],
-) {
-    use std::arch::aarch64::{vadd_f32, vaddq_f32, vld1_f32, vld1q_f32, vst1_f32, vst1q_f32};
-    let a2_rows = unpack_d2_rows(a2);
-    for k in 0..6 {
-        let hp = h_ptr.add((base_i + k) * n + base_j);
-        vst1q_f32(hp, vaddq_f32(vld1q_f32(hp), a4[k]));
-        vst1_f32(hp.add(4), vadd_f32(vld1_f32(hp.add(4)), a2_rows[k]));
+#[inline]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+unsafe fn add_f32x8_6(dst: *mut f32, v: kornia_staging_algebra::linalg::simd::F32x8) {
+    let tmp = v.to_array();
+    for (k, &val) in tmp.iter().enumerate().take(6) {
+        *dst.add(k) += val;
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code, clippy::too_many_arguments)]
-#[inline(always)]
-unsafe fn accum_offdiag_neon<const TILES: usize>(
+#[inline]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+unsafe fn accum_offdiag_simd<const TILES: usize>(
     rows: &[f32],
     stride: usize,
     columns: &[usize],
@@ -575,175 +550,35 @@ unsafe fn accum_offdiag_neon<const TILES: usize>(
     n: usize,
     h_ptr: *mut f32,
 ) {
-    use std::arch::aarch64::{
-        vaddq_f32, vcombine_f32, vdupq_n_f32, vld1_f32, vld1q_f32, vmulq_f32, vmulq_lane_f32,
-        vmulq_laneq_f32, vzip1q_f32, vzip2q_f32,
-    };
-    let bases: [usize; TILES] = std::array::from_fn(|t| *columns.get_unchecked((pj + t) * 6));
-    let offs: [usize; TILES] = std::array::from_fn(|t| (pj + t) * 6);
-    let mut a4 = [[vdupq_n_f32(0.0); 6]; TILES];
-    let mut a2 = [[vdupq_n_f32(0.0); 3]; TILES];
-    for row in rows.chunks_exact(stride) {
-        let rp = row.as_ptr();
-        let vi0 = vld1q_f32(rp.add(off_i));
-        let vi1 = vld1_f32(rp.add(off_i + 4));
-        let vi1_q = vcombine_f32(vi1, vi1);
-        let (vz0, vz1, vz2) = (
-            vzip1q_f32(vi0, vi0),
-            vzip2q_f32(vi0, vi0),
-            vzip1q_f32(vi1_q, vi1_q),
-        );
-        for t in 0..TILES {
-            let vj0 = vld1q_f32(rp.add(offs[t]));
-            let vj1 = vld1_f32(rp.add(offs[t] + 4));
-            let vj1_q = vcombine_f32(vj1, vj1);
-            a4[t][0] = vaddq_f32(a4[t][0], vmulq_laneq_f32(vj0, vi0, 0));
-            a4[t][1] = vaddq_f32(a4[t][1], vmulq_laneq_f32(vj0, vi0, 1));
-            a4[t][2] = vaddq_f32(a4[t][2], vmulq_laneq_f32(vj0, vi0, 2));
-            a4[t][3] = vaddq_f32(a4[t][3], vmulq_laneq_f32(vj0, vi0, 3));
-            a4[t][4] = vaddq_f32(a4[t][4], vmulq_lane_f32(vj0, vi1, 0));
-            a4[t][5] = vaddq_f32(a4[t][5], vmulq_lane_f32(vj0, vi1, 1));
-            a2[t][0] = vaddq_f32(a2[t][0], vmulq_f32(vj1_q, vz0));
-            a2[t][1] = vaddq_f32(a2[t][1], vmulq_f32(vj1_q, vz1));
-            a2[t][2] = vaddq_f32(a2[t][2], vmulq_f32(vj1_q, vz2));
-        }
-    }
-    for t in 0..TILES {
-        writeback_neon_6x6(h_ptr, n, base_i, bases[t], a4[t], a2[t]);
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code)]
-unsafe fn accumulate_pose6_neon_f32(
-    rows: &[f32],
-    stride: usize,
-    columns: &[usize],
-    n: usize,
-    h: &mut [f32],
-    b: &mut [f32],
-) {
-    use std::arch::aarch64::{
-        vadd_f32, vaddq_f32, vcombine_f32, vdup_n_f32, vdupq_n_f32, vld1_f32, vld1q_f32, vmul_f32,
-        vmulq_f32, vmulq_laneq_f32, vmulq_n_f32, vst1_f32, vst1q_f32, vzip1q_f32, vzip2q_f32,
-    };
-    let (live, num_poses) = (columns.len(), columns.len() / 6);
-    let (h_ptr, b_ptr) = (h.as_mut_ptr(), b.as_mut_ptr());
-    for pi in 0..num_poses {
-        let (base_i, off_i) = (*columns.get_unchecked(pi * 6), pi * 6);
-        // Pack the 6x2 tail into 3x 128-bit vectors to halve tail multiplies.
-        let (mut b4, mut b2) = (vdupq_n_f32(0.0), vdup_n_f32(0.0));
-        let (mut d4, mut d2) = ([vdupq_n_f32(0.0); 4], [vdupq_n_f32(0.0); 3]);
-        for row in rows.chunks_exact(stride) {
-            let rp = row.as_ptr();
-            let vi0 = vld1q_f32(rp.add(off_i));
-            let vi1 = vld1_f32(rp.add(off_i + 4));
-            let vi1_q = vcombine_f32(vi1, vi1);
-            let rv = *rp.add(live);
-            b4 = vaddq_f32(b4, vmulq_n_f32(vi0, rv));
-            b2 = vadd_f32(b2, vmul_f32(vi1, vdup_n_f32(rv)));
-            d4[0] = vaddq_f32(d4[0], vmulq_laneq_f32(vi0, vi0, 0));
-            d4[1] = vaddq_f32(d4[1], vmulq_laneq_f32(vi0, vi0, 1));
-            d4[2] = vaddq_f32(d4[2], vmulq_laneq_f32(vi0, vi0, 2));
-            d4[3] = vaddq_f32(d4[3], vmulq_laneq_f32(vi0, vi0, 3));
-            d2[0] = vaddq_f32(d2[0], vmulq_f32(vi1_q, vzip1q_f32(vi0, vi0)));
-            d2[1] = vaddq_f32(d2[1], vmulq_f32(vi1_q, vzip2q_f32(vi0, vi0)));
-            d2[2] = vaddq_f32(d2[2], vmulq_f32(vi1_q, vzip1q_f32(vi1_q, vi1_q)));
-        }
-        vst1q_f32(
-            b_ptr.add(base_i),
-            vaddq_f32(vld1q_f32(b_ptr.add(base_i)), b4),
-        );
-        vst1_f32(
-            b_ptr.add(base_i + 4),
-            vadd_f32(vld1_f32(b_ptr.add(base_i + 4)), b2),
-        );
-        let (mut tmp4, mut tmp2) = ([0.0f32; 4], [0.0f32; 2]);
-        let d2_rows = unpack_d2_rows(d2);
-        for (k, &dk) in d4.iter().enumerate() {
-            vst1q_f32(tmp4.as_mut_ptr(), dk);
-            let hp = h_ptr.add((base_i + k) * n + base_i);
-            for (l, &val) in tmp4.iter().enumerate().skip(k) {
-                *hp.add(l) += val;
-            }
-            vst1_f32(hp.add(4), vadd_f32(vld1_f32(hp.add(4)), d2_rows[k]));
-        }
-        let hp4 = h_ptr.add((base_i + 4) * n + base_i + 4);
-        vst1_f32(hp4, vadd_f32(vld1_f32(hp4), d2_rows[4]));
-        vst1_f32(tmp2.as_mut_ptr(), d2_rows[5]);
-        *h_ptr.add((base_i + 5) * n + base_i + 5) += tmp2[1];
-
-        let mut pj = pi + 1;
-        while pj + 2 <= num_poses {
-            accum_offdiag_neon::<2>(rows, stride, columns, off_i, base_i, pj, n, h_ptr);
-            pj += 2;
-        }
-        if pj < num_poses {
-            accum_offdiag_neon::<1>(rows, stride, columns, off_i, base_i, pj, n, h_ptr);
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn add_avx2_6(dst: *mut f32, v: std::arch::x86_64::__m256) {
-    use std::arch::x86_64::{
-        _mm256_castps256_ps128, _mm256_extractf128_ps, _mm_add_ps, _mm_cvtss_f32, _mm_loadu_ps,
-        _mm_movehdup_ps, _mm_storeu_ps,
-    };
-    let (lo, hi) = (_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
-    _mm_storeu_ps(dst, _mm_add_ps(_mm_loadu_ps(dst), lo));
-    *dst.add(4) += _mm_cvtss_f32(hi);
-    *dst.add(5) += _mm_cvtss_f32(_mm_movehdup_ps(hi));
-}
-
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code, clippy::too_many_arguments)]
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn accum_offdiag_avx2<const TILES: usize>(
-    rows: &[f32],
-    stride: usize,
-    columns: &[usize],
-    off_i: usize,
-    base_i: usize,
-    pj: usize,
-    n: usize,
-    h_ptr: *mut f32,
-) {
-    use std::arch::x86_64::{
-        _mm256_add_ps, _mm256_broadcast_ss, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps,
-    };
+    use kornia_staging_algebra::linalg::simd::F32x8;
     let bases: [usize; TILES] = std::array::from_fn(|t| *columns.get_unchecked((pj + t) * 6));
     let offs: [usize; TILES] = std::array::from_fn(|t| (pj + t) * 6);
     debug_assert!(offs[TILES - 1] + 8 <= stride);
-    let mut acc = [[_mm256_setzero_ps(); 6]; TILES];
+    let mut acc = [[F32x8::zero(); 6]; TILES];
     for row in rows.chunks_exact(stride) {
         let rp = row.as_ptr();
-        let mut vj = [_mm256_setzero_ps(); TILES];
+        let mut vj = [F32x8::zero(); TILES];
         for t in 0..TILES {
-            vj[t] = _mm256_loadu_ps(rp.add(offs[t]));
+            vj[t] = F32x8::load(rp.add(offs[t]));
         }
         for k in 0..6 {
-            let vi = _mm256_broadcast_ss(&*rp.add(off_i + k));
+            let vi = F32x8::splat(*rp.add(off_i + k));
             for t in 0..TILES {
-                acc[t][k] = _mm256_add_ps(_mm256_mul_ps(vi, vj[t]), acc[t][k]);
+                acc[t][k] = vi.mul_add(vj[t], acc[t][k]);
             }
         }
     }
     for k in 0..6 {
         for t in 0..TILES {
-            add_avx2_6(h_ptr.add((base_i + k) * n + bases[t]), acc[t][k]);
+            add_f32x8_6(h_ptr.add((base_i + k) * n + bases[t]), acc[t][k]);
         }
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
-#[target_feature(enable = "avx2")]
-unsafe fn accumulate_pose6_avx2_f32(
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+unsafe fn accumulate_pose6_simd_f32(
     rows: &[f32],
     stride: usize,
     columns: &[usize],
@@ -751,31 +586,24 @@ unsafe fn accumulate_pose6_avx2_f32(
     h: &mut [f32],
     b: &mut [f32],
 ) {
-    use std::arch::x86_64::{
-        _mm256_add_ps, _mm256_broadcast_ss, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps,
-        _mm256_storeu_ps,
-    };
+    use kornia_staging_algebra::linalg::simd::F32x8;
     let (live, num_poses) = (columns.len(), columns.len() / 6);
     let (h_ptr, b_ptr) = (h.as_mut_ptr(), b.as_mut_ptr());
     for pi in 0..num_poses {
         let (base_i, off_i) = (*columns.get_unchecked(pi * 6), pi * 6);
         debug_assert!(off_i + 8 <= stride);
-        let (mut ab, mut diag) = (_mm256_setzero_ps(), [_mm256_setzero_ps(); 6]);
+        let (mut ab, mut diag) = (F32x8::zero(), [F32x8::zero(); 6]);
         for row in rows.chunks_exact(stride) {
             let rp = row.as_ptr();
-            let vi = _mm256_loadu_ps(rp.add(off_i));
-            ab = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(live)), vi), ab);
+            let vi = F32x8::load(rp.add(off_i));
+            ab = F32x8::splat(*rp.add(live)).mul_add(vi, ab);
             for (k, dk) in diag.iter_mut().enumerate() {
-                *dk = _mm256_add_ps(
-                    _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + k)), vi),
-                    *dk,
-                );
+                *dk = F32x8::splat(*rp.add(off_i + k)).mul_add(vi, *dk);
             }
         }
-        add_avx2_6(b_ptr.add(base_i), ab);
-        let mut tmp = [0.0f32; 8];
+        add_f32x8_6(b_ptr.add(base_i), ab);
         for (k, &dk) in diag.iter().enumerate() {
-            _mm256_storeu_ps(tmp.as_mut_ptr(), dk);
+            let tmp = dk.to_array();
             let hp = h_ptr.add((base_i + k) * n + base_i);
             for (l, &val) in tmp.iter().enumerate().take(6).skip(k) {
                 *hp.add(l) += val;
@@ -783,11 +611,11 @@ unsafe fn accumulate_pose6_avx2_f32(
         }
         let mut pj = pi + 1;
         while pj + 2 <= num_poses {
-            accum_offdiag_avx2::<2>(rows, stride, columns, off_i, base_i, pj, n, h_ptr);
+            accum_offdiag_simd::<2>(rows, stride, columns, off_i, base_i, pj, n, h_ptr);
             pj += 2;
         }
         if pj < num_poses {
-            accum_offdiag_avx2::<1>(rows, stride, columns, off_i, base_i, pj, n, h_ptr);
+            accum_offdiag_simd::<1>(rows, stride, columns, off_i, base_i, pj, n, h_ptr);
         }
     }
 }
@@ -808,10 +636,7 @@ unsafe fn accumulate_chunk_simd_f32(
             return false;
         };
         if is_pose6_blocked(columns) {
-            #[cfg(target_arch = "aarch64")]
-            accumulate_pose6_neon_f32(rows, stride, columns, n, h, b);
-            #[cfg(target_arch = "x86_64")]
-            accumulate_pose6_avx2_f32(rows, stride, columns, n, h, b);
+            accumulate_pose6_simd_f32(rows, stride, columns, n, h, b);
         } else {
             accumulate_chunk_body(std::slice::from_ref(block), n, rows, h, b);
         }
