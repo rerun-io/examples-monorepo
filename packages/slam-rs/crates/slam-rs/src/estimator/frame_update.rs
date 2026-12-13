@@ -306,7 +306,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             // convergence on acceptance, neither an accepted nor a rejected trial will ever
             // solve with `(h_trial, b_trial)` again — evaluate only the scalar objective.
             let skip_hessian: bool = it == max_iterations
-                || step_norminf < step_tolerance::<S>();
+                || step_norminf < step_tolerance::<S>(ba.cameras().len());
             let (error_after, imu_after): (S, S) = linearize_state(
                 ba,
                 meas,
@@ -360,7 +360,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 std::mem::swap(b, b_trial);
                 error_total = error_after;
 
-                if lm_converged(f_diff, step_norminf) {
+                if lm_converged(f_diff, step_norminf, ba.cameras().len()) {
                     termination = Some(LmTermination::Converged);
                 }
                 continue;

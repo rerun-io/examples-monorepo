@@ -75,8 +75,8 @@ pub(super) const STEP_TOLERANCE: f64 = 1e-4;
 pub(super) const STEP_TOLERANCE_F32: f64 = 1e-3;
 
 #[inline]
-pub(super) fn step_tolerance<S: Scalar>() -> S {
-    if std::mem::size_of::<S>() == std::mem::size_of::<f32>() {
+pub(super) fn step_tolerance<S: Scalar>(cameras: usize) -> S {
+    if cameras >= 2 && std::mem::size_of::<S>() == std::mem::size_of::<f32>() {
         S::from_literal(STEP_TOLERANCE_F32)
     } else {
         S::from_literal(STEP_TOLERANCE)
@@ -401,7 +401,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                     damping.accept(relative_decrease);
                     it += 1;
 
-                    if lm_converged(f_diff, step_norminf) {
+                    if lm_converged(f_diff, step_norminf, ba.cameras().len()) {
                         termination = Some(LmTermination::Converged);
                     }
                     // leave the inner loop and re-linearize.
