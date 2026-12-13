@@ -50,7 +50,7 @@ Paths are relative to `<fold>/<video_id>/`; `.mov` tracks are named by stream in
 | ✅ | `.mov` tracks 1, 3 (mebx `OriginalTimestampWhenWrittenToFile`) | per frame | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | Clock recovery (see Clocks); `uptime_epoch_seconds` |
 | ✅ | `.mov` track 4 (mebx `visionTransform`) | 60 Hz | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_00` at every wide frame, aligned to `lowres_wide.traj`; falls back to the trajectory when the fit fails its gate |
 | ✅ | `.mov` track 5 (mebx `extrinsicsMap`) | static | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_00/cam_01` (wide-from-ultrawide) |
-| ✅ | `.mov` tracks 6, 7 (CoreMotion accelerometer, gyroscope) | 60 Hz | base | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/rig_00/imu_00/{accel,gyro}` in m/s² and rad/s, device frame; `rig_T_imu` fitted from gravity |
+| ✅ | `.mov` tracks 6, 7 (CoreMotion accelerometer, gyroscope) | 100 Hz | base | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/rig_00/imu_00/{accel,gyro}` in m/s² and rad/s, device frame; accel as specific force (CoreMotion's sign negated, +9.81 m/s² up at rest); `rig_T_imu` the nominal iPad mount (`arkitscenes_rig.ORIGINAL_CAMERA_FROM_DEVICE`) |
 | ✅ | `.mov` track 8 (CoreMotion device motion) | 60 Hz | base | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/rig_00/imu_00/motion/attitude` (xyzw) |
 | ✅ | `.mov` track 10 (lens distortion polynomial per frame) | per frame | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) | Brown-Conrady fit of Apple's field on each pinhole, per frame where focus moves it (wide), static otherwise |
 | ❌ | `.mov` tracks 9, 11, 12 | — | — | — | Undecoded mebx streams (9 and 12 are empty) |
@@ -98,6 +98,8 @@ Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is t
 - `trail` (`dataforge-trail`, `trail_rigs = (0,)`) and `preview` (`dataforge-preview`).
 - Every image, K and pose is turned upright by the quarter turns measured gravity gives (`orientation_ambiguous` flags a
   spread over 20° or a mean within 10° of a 45° boundary). The IMU samples stay in the device frame.
+- Base `property:convert:version` 3 (2026-12-12): before it, the accelerometer kept CoreMotion's sign (-9.81 m/s² up at
+  rest) and `rig_T_imu` was fitted to that sign from gravity, about 180° off; the gyro did not follow the poses.
 - Blueprints: `default` is the rig layout (Overview + Now over the mesh and boxes, wide, ultrawide, ARKit depth and
   confidence, IMU plots); the depth panes frame themselves (the depth video reports its 2D bounds, rerun-canonical
   with PR #960), so portrait and landscape captures both show whole; each base layer embeds the layout of its own

@@ -9,18 +9,15 @@ from conftest import raw_asset
 from scipy.spatial.transform import Rotation
 
 from dataforge import paths
-from dataforge.datasets.arkitscenes_imu import gyro_degrees_to_radians
+from dataforge.datasets.arkitscenes_imu import gyro_degrees_to_radians, specific_force_ms2
 from dataforge.datasets.arkitscenes_rig import (
     Intrinsics,
-    Trajectory,
     bake_camera_orientation,
     baked_rig_from_device,
-    fit_original_camera_from_device,
     measured_orientation_quarter_turns,
     orientation_ambiguity,
     rotate_intrinsics_sequence,
     rotate_pixels,
-    rotate_trajectory,
     sky_angles,
 )
 
@@ -94,20 +91,26 @@ if __name__ == "__main__":
     unittest.main()
 
 
+# The CoreMotion device axes (x right, y up, z out of the screen, held in portrait) in the baked rig frame, one row per
+# device axis, from the gyro fit against the ARKit pose rate on all 392 small-tier captures (2026-12-12 audit).
+DEVICE_AXES_IN_RIG: dict[int, list[list[float]]] = {
+    0: [[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+    1: [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]],
+    2: [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+    3: [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]],
+}
+
+
 @pytest.mark.parametrize("quarter_turns", [0, 1, 2, 3])
-def test_rig_t_imu_maps_resting_accel_to_world_up_for_every_quarter_turn(quarter_turns: int) -> None:
-    """world_T_rig * rig_T_imu takes the accelerometer's specific force at rest to +9.81 m/s^2 along world z.
+def test_rig_t_imu_is_the_nominal_ipad_mount_for_every_quarter_turn(quarter_turns: int) -> None:
+    """rig_T_imu takes each device axis to its baked rig axis.
 
-    Portrait captures (1 and 3 turns) once got a rig_T_imu turned 180 degrees about z (the retired ingest had it too).
+    The mount was once fitted from gravity with the raw CoreMotion sign, which turned it about 180 degrees.
     """
-    rng = np.random.default_rng(quarter_turns)
-    timestamps = np.linspace(0.0, 2.0, 21)
-    world_from_camera = Rotation.from_rotvec(rng.normal(scale=0.6, size=(21, 3)))
-    camera_from_device = Rotation.from_euler("xyz", [10.0, -170.0, 85.0], degrees=True)
-    trajectory = Trajectory(timestamps, np.zeros((21, 3)), world_from_camera.as_quat())
-    accel_ms2 = (world_from_camera * camera_from_device).inv().apply([0.0, 0.0, 9.81])
-    fit = fit_original_camera_from_device(trajectory, timestamps, accel_ms2)
+    rig_from_device: Rotation = baked_rig_from_device(quarter_turns)
+    np.testing.assert_allclose(rig_from_device.apply(np.eye(3)), DEVICE_AXES_IN_RIG[quarter_turns], atol=1e-12)
 
-    world_from_rig = Rotation.from_quat(rotate_trajectory(trajectory, quarter_turns).quaternion_xyzw)
-    rig_from_imu = baked_rig_from_device(Rotation.from_quat(fit.quaternion_xyzw), quarter_turns)
-    np.testing.assert_allclose((world_from_rig * rig_from_imu).apply(accel_ms2), np.tile([0.0, 0.0, 9.81], (21, 1)), atol=1e-6)
+
+def test_a_device_lying_face_up_reads_plus_one_g_along_device_z() -> None:
+    """CoreMotion reports -1 g along z for a device at rest face up; the stored specific force points up, +9.80665 m/s^2."""
+    np.testing.assert_allclose(specific_force_ms2(np.asarray([[0.0, 0.0, -1.0]])), [[0.0, 0.0, 9.80665]])

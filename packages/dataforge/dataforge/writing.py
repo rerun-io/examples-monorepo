@@ -315,6 +315,8 @@ def write_segment_layer(
 def send_capture_properties(
     recording: rr.RecordingStream,
     identity: SequenceIdentity,
+    convert_version: str = CONVERT_SCHEMA_VERSION,
+    /,
     *,
     num_cameras: int,
     num_frames: int,
@@ -325,6 +327,8 @@ def send_capture_properties(
     Args:
         recording: Destination recording stream.
         identity: Sequence identity; its ``recording_id`` becomes the recording name.
+        convert_version: ``property:convert:version``; a dataset whose base changed meaning on its own raises it alone.
+            Positional-only, so a dataset's unpacked capture keys can never set it.
         num_cameras: Cameras actually logged in this recording.
         num_frames: Longest per-camera video sample count.
         **extra: Dataset-specific capture keys (``start_time_ns``, ``task``, …);
@@ -336,4 +340,4 @@ def send_capture_properties(
         "capture",
         rr.AnyValues(schema=schema.DATAFORGE_SCHEMA_VERSION, num_frames=num_frames, num_cameras=num_cameras, **present),
     )
-    recording.send_property("convert", rr.AnyValues(version=CONVERT_SCHEMA_VERSION))
+    recording.send_property("convert", rr.AnyValues(version=convert_version))

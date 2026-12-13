@@ -2,7 +2,8 @@
 
 Images and geometry are baked into gravity-upright camera frames. Acceleration
 and gyroscope Scalars deliberately remain in the original device frame: they
-are frame-agnostic numeric channels rather than spatial vector archetypes.
+are frame-agnostic numeric channels rather than spatial vector archetypes;
+``rig_T_imu`` maps them into the baked rig frame.
 """
 
 from dataclasses import dataclass
@@ -40,14 +41,11 @@ class Intrinsics:
     """Image-from-camera matrices."""
 
 
-@dataclass(frozen=True, slots=True)
-class DeviceFrameFit:
-    """Fixed original-camera-from-CoreMotion-device rotation fit."""
-
-    quaternion_xyzw: Float64[np.ndarray, "4"]
-    """Fitted rotation in xyzw order."""
-    rms_residual_rad: float
-    """Root-mean-square angular gravity residual."""
+ORIGINAL_CAMERA_FROM_DEVICE: Rotation = Rotation.from_euler("z", -90.0, degrees=True) * Rotation.from_euler("x", 180.0, degrees=True)
+"""The iPad Pro's CoreMotion device frame (x right, y up, z out of the screen in portrait) in its wide camera's unbaked
+OpenCV frame. Nominal, not fitted: the gyro fit against the ARKit pose rate lands within 0.04-2.3 degrees of it (median
+0.9) on all 392 small-tier captures, while a fit from gravity alone is poorly constrained when a capture keeps one
+attitude (2026-12-12 audit)."""
 
 
 def load_trajectory(path: Path) -> Trajectory:
@@ -102,23 +100,6 @@ def orientation_ambiguity(angles_rad: Float64[np.ndarray, "n"]) -> tuple[bool, f
     return ambiguous, spread, boundary_distance
 
 
-def fit_original_camera_from_device(
-    trajectory: Trajectory, accel_timestamps: Float64[np.ndarray, "m"], accel_ms2: Float64[np.ndarray, "m 3"]
-) -> DeviceFrameFit:
-    """Fit the fixed device-to-original-camera rotation from gravity vectors."""
-    query: Float64[np.ndarray, "m"] = np.clip(accel_timestamps, trajectory.timestamps[0], trajectory.timestamps[-1])
-    rotations: Rotation
-    _, rotations = _interpolate_pose(trajectory, query)
-    gravity_camera: Float64[np.ndarray, "m 3"] = rotations.inv().apply(np.asarray([0.0, 0.0, -1.0], dtype=np.float64))
-    gravity_device: Float64[np.ndarray, "m 3"] = -accel_ms2 / np.linalg.norm(accel_ms2, axis=1, keepdims=True)
-    fit_result = Rotation.align_vectors(gravity_camera, gravity_device)
-    fit: Rotation = fit_result[0]
-    predicted: Float64[np.ndarray, "m 3"] = fit.apply(gravity_device)
-    dots: Float64[np.ndarray, "m"] = np.clip(np.sum(predicted * gravity_camera, axis=1), -1.0, 1.0)
-    residual: float = float(np.sqrt(np.mean(np.square(np.arccos(dots)))))
-    return DeviceFrameFit(fit.as_quat(), residual)
-
-
 def rotate_pixels(pixels_xy: Float64[np.ndarray, "... 2"], resolution_wh: tuple[int, int], quarter_turns: int) -> Float64[np.ndarray, "... 2"]:
     """Map continuous pixel centers through ``np.rot90`` semantics.
 
@@ -154,9 +135,9 @@ def bake_camera_orientation(camera_from_world: Rotation, quarter_turns: int) -> 
     return optical_rotation * camera_from_world
 
 
-def baked_rig_from_device(original_camera_from_device: Rotation, quarter_turns: int) -> Rotation:
+def baked_rig_from_device(quarter_turns: int) -> Rotation:
     """``rig_T_imu``: the CoreMotion device frame in the baked rig frame, the same bake as the camera poses (``rotate_trajectory``)."""
-    return bake_camera_orientation(original_camera_from_device, quarter_turns)
+    return bake_camera_orientation(ORIGINAL_CAMERA_FROM_DEVICE, quarter_turns)
 
 
 def rotate_trajectory(trajectory: Trajectory, quarter_turns: int) -> Trajectory:

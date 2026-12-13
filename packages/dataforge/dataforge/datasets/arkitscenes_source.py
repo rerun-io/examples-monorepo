@@ -39,11 +39,9 @@ from dataforge.datasets.arkitscenes_metadata import (
 )
 from dataforge.datasets.arkitscenes_mov import MetadataPacket, demux_metadata_streams, track_packet_times
 from dataforge.datasets.arkitscenes_rig import (
-    DeviceFrameFit,
     Intrinsics,
     Trajectory,
     baked_rig_from_device,
-    fit_original_camera_from_device,
     load_intrinsics,
     load_trajectory,
     measured_orientation_quarter_turns,
@@ -128,7 +126,7 @@ class Capture:
     rig_from_device: Rotation
     """Baked rig frame from the CoreMotion device frame (the IMU's ``rig_T_imu``)."""
     imu: ImuSamples
-    """Raw inertial samples, in the device frame."""
+    """Inertial samples in the device frame: the gyro as recorded, the accelerometer as specific force."""
     distortions: list[CameraDistortion]
     """Apple's per-frame lens polynomial of each camera (mebx stream 10)."""
     depth_paths: list[Path]
@@ -187,9 +185,7 @@ def read_capture(sequence_dir: Path, metadata: VideoMetadata) -> Capture:
     baked_extrinsics_rotation: Rotation = baked_from_original * Rotation.from_quat(extrinsics.quaternion_xyzw) * baked_from_original.inv()
     extrinsics = CameraExtrinsics(baked_from_original.apply(extrinsics.translation_m), baked_extrinsics_rotation.as_quat())
     pose_selection: PoseSelection = select_pose_source(mov_path, trajectory_sparse_unbaked, metadata_packets[4])
-    device_fit: DeviceFrameFit = fit_original_camera_from_device(trajectory_sparse_unbaked, imu.accel_timestamps, imu.accel_ms2)
-    rig_from_device: Rotation = baked_rig_from_device(Rotation.from_quat(device_fit.quaternion_xyzw), quarter_turns)
-    print(f"{video_id} IMU frame: original_cam_from_device={device_fit.quaternion_xyzw.tolist()} residual={np.rad2deg(device_fit.rms_residual_rad):.3f}deg")
+    rig_from_device: Rotation = baked_rig_from_device(quarter_turns)
     # Rebase the shared timeline so t=0 is the first instant BOTH cameras have a frame: leading frames of the earlier
     # camera are trimmed at transcode time (the encoder restarts on a keyframe), and every other stream drops its
     # pre-epoch samples so nothing precedes the first visible frame.

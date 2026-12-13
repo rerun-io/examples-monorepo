@@ -88,6 +88,9 @@ CLOCK_SOURCE: str = "ARKit uptime: MOV PTS + per-camera offset recovered from me
 """``property:capture:clock_source``."""
 SOURCE_REVISION: str = "ARKitScenes v1 raw (docs-assets.developer.apple.com/ml-research/datasets/arkitscenes/v1)"
 """``property:capture:source_revision``."""
+BASE_CONVERT_VERSION: str = "3"
+"""``property:convert:version`` of the base: 3 stores the accelerometer as specific force and the nominal ``rig_T_imu``
+(2 stored CoreMotion's sign and a mount fitted to it, turned about 180 degrees)."""
 
 
 def log_breathing_camera_node(
@@ -323,6 +326,7 @@ def write_base(recording: rr.RecordingStream, capture: Capture, identity: Sequen
     writing.send_capture_properties(
         recording,
         identity,
+        BASE_CONVERT_VERSION,
         num_cameras=NUM_VIDEO_CAMERAS,
         num_frames=len(wide_ns),
         video_id=capture.video_id,
@@ -344,7 +348,7 @@ def write_base(recording: rr.RecordingStream, capture: Capture, identity: Sequen
 
 
 def write_imu(recording: rr.RecordingStream, capture: Capture) -> None:
-    """Raw accelerometer and gyroscope (device frame; ``rig_T_imu`` maps them into the baked rig frame) and CoreMotion attitude."""
+    """Accelerometer (specific force) and gyroscope in the device frame (``rig_T_imu`` maps them into the baked rig frame), and CoreMotion attitude."""
     imu = capture.imu
     epoch: float = capture.epoch
 
@@ -361,7 +365,14 @@ def write_imu(recording: rr.RecordingStream, capture: Capture) -> None:
         accel=channel(imu.accel_timestamps, imu.accel_ms2),
         rig_T_imu=rr.Transform3D(quaternion=rr.Quaternion(xyzw=capture.rig_from_device.as_quat())),
     )
-    recording.log(schema.imu_path(RIG, IMU), rr.AnyValues(values_frame="CoreMotion device; entity transform maps values into baked rig frame"), static=True)
+    recording.log(
+        schema.imu_path(RIG, IMU),
+        rr.AnyValues(
+            values_frame="CoreMotion device; entity transform maps values into baked rig frame",
+            accel_convention="specific force: CoreMotion acceleration negated, +9.81 m/s^2 up at rest",
+        ),
+        static=True,
+    )
     motion_keep: np.ndarray = imu.motion_timestamps >= epoch
     rr.send_columns(
         f"{schema.imu_path(RIG, IMU)}/motion/attitude",
