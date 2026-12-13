@@ -45,8 +45,7 @@ impl Window {
         }
         self.next += 1;
         let noise = imu::NoiseModel::per_step(calib);
-        let mut samples = self.samples.iter().copied();
-        let mut pending = None;
+        let (mut samples, mut pending) = (self.samples.iter().copied(), None);
         let edges: Option<Vec<_>> = self
             .poses
             .windows(2)
@@ -76,33 +75,34 @@ fn solve(
     if poses.len() < 5 {
         return None;
     }
-    // Each residual needs only the shared nine parameters and its two adjacent velocities.
     let mut x = DVector::<f64>::zeros(9 + 3 * poses.len());
     for (i, pose) in poses.iter().enumerate() {
         x.rows_mut(9 + 3 * i, 3).copy_from(&pose.vel_w_i);
     }
-    // Fixed visual poses still carry uncertainty. With IMU covariance alone,
-    // a few millimetres of jitter dominate the short-baseline position residual.
-    let mut weights = Vec::with_capacity(edges.len());
-    for edge in edges {
-        let mut covariance = *edge.cov();
-        for k in 0..3 {
-            covariance[(k, k)] += 2. * 0.003_f64.powi(2);
-            covariance[(3 + k, 3 + k)] += 2. * 0.002_f64.powi(2);
-        }
-        weights.push(covariance.cholesky()?.l().try_inverse()?);
-    }
+    // Add visual pose jitter to IMU covariance so short-baseline position residuals do not dominate.
+    let weights: Option<Vec<_>> = edges
+        .iter()
+        .map(|edge| {
+            let mut cov = *edge.cov();
+            for k in 0..3 {
+                cov[(k, k)] += 2. * 0.003_f64.powi(2);
+                cov[(3 + k, 3 + k)] += 2. * 0.002_f64.powi(2);
+            }
+            cov.cholesky()?.l().try_inverse()
+        })
+        .collect();
+    let weights = weights?;
     let mut sigma = 0.;
     for _ in 0..6 {
-        let mut h = DMatrix::<f64>::zeros(x.len(), x.len());
-        let mut b = DVector::<f64>::zeros(x.len());
+        let (mut h, mut b) = (
+            DMatrix::<f64>::zeros(x.len(), x.len()),
+            DVector::<f64>::zeros(x.len()),
+        );
         for i in 3..9 {
-            let std: f64 = if i < 6 { 0.02 } else { 0.2 };
-            h[(i, i)] = 1. / std.powi(2);
+            h[(i, i)] = 1. / (if i < 6 { 0.02_f64 } else { 0.2 }).powi(2);
             b[i] = x[i] * h[(i, i)];
         }
-        for (i, edge) in edges.iter().enumerate() {
-            let weight = &weights[i];
+        for (i, (edge, weight)) in edges.iter().zip(&weights).enumerate() {
             let residual = |x: &DVector<f64>| {
                 let state = |k: usize| {
                     let mut p = poses[k];
@@ -111,7 +111,7 @@ fn solve(
                     p
                 };
                 let g = Vector3::new(x[1], x[2], -1.).normalize() * gravity;
-                let mut whitened = weight
+                let mut w = weight
                     * edge.residual(
                         &state(i),
                         &g,
@@ -119,27 +119,24 @@ fn solve(
                         &x.fixed_rows::<3>(3).into_owned(),
                         &x.fixed_rows::<3>(6).into_owned(),
                     );
-                // Position noise is measured in the visual frame. Its metric
-                // standard deviation grows with scale, or jitter favours collapse.
-                whitened.fixed_rows_mut::<3>(0).scale_mut((-x[0]).exp());
-                whitened
+                // Position noise lives in the visual frame, so scale inversely to prevent collapse.
+                w.fixed_rows_mut::<3>(0).scale_mut((-x[0]).exp());
+                w
             };
             let r = residual(&x);
-            let index = |col: usize| if col < 9 { col } else { col + i * 3 };
+            let idx = |col: usize| if col < 9 { col } else { col + i * 3 };
             let mut j = nalgebra::SMatrix::<f64, 9, 15>::zeros();
             for col in 0..15 {
-                let k = index(col);
-                let old = x[k];
+                let (k, old) = (idx(col), x[idx(col)]);
                 x[k] += 1e-6;
                 j.set_column(col, &((residual(&x) - r) * 1e6));
                 x[k] = old;
             }
-            let local = j.transpose() * j;
-            let grad = j.transpose() * r;
+            let (local, grad) = (j.transpose() * j, j.transpose() * r);
             for a in 0..15 {
-                b[index(a)] += grad[a];
+                b[idx(a)] += grad[a];
                 for d in 0..15 {
-                    h[(index(a), index(d))] += local[(a, d)];
+                    h[(idx(a), idx(d))] += local[(a, d)];
                 }
             }
         }
@@ -158,22 +155,21 @@ fn solve(
     }
     (sigma > 0.).then(|| (x[0].exp(), sigma))
 }
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
     use super::*;
+
     #[test]
     fn recovers_scale_of_an_accelerating_path() {
-        let mut states = Vec::new();
-        let mut edges = Vec::new();
-        let z = Vector3::zeros();
+        let (mut states, mut edges, z) = (Vec::new(), Vec::new(), Vector3::zeros());
         let noise = kornia_staging_sensors::imu::ImuNoise::new(
             Vector3::repeat(0.01),
             Vector3::repeat(0.001),
         )
         .expect("positive noise");
-        let mut truth = NavState::default();
-        let g = Vector3::new(0., 0., -9.81);
+        let (mut truth, g) = (NavState::default(), Vector3::new(0., 0., -9.81));
         for i in 0..24 {
             let mut observed = truth;
             observed.t_w_i.translation /= 1.15;

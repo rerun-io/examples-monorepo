@@ -1,47 +1,8 @@
-//! The inertial bootstrap driver (`config.vio_bootstrap = "inertial"`).
+//! Inertial bootstrap driver (`config.vio_bootstrap = "inertial"`).
 //!
-//! The stereo start needs landmarks triangulated inside the first frameset
-//! and assumes the rig is at rest. A rig without stereo overlap (a
-//! back-to-back 360 camera, one camera of a stereo pair) that starts moving
-//! has neither. While bootstrapping, [`Vio`] runs the frontend as usual but
-//! hands each frameset's observations to [`InertialBootstrap`] instead of the
-//! estimator:
-//!
-//! 1. The frontend gets a gyro-only rotation prediction: [`Vio`]'s own
-//!    frontend preintegration from an identity state at rest with zero
-//!    biases, of which only the rotation is kept. The KLT has a guess before
-//!    any state exists.
-//! 2. The observations and the IMU (raw, and calibrated once as it arrives)
-//!    are buffered. When the buffer spans the window (2 s), the observations
-//!    become unit bearings ([`prepare_bearings`]) and
-//!    `kornia_staging_slam::init::inertial::solve_inertial_init` runs. A
-//!    rolling-shutter rig's observations arrive already corrected:
-//!    `Vio::finish_track` corrects the estimator's copy before it reaches
-//!    either the bootstrap or the estimator, so the buffer, the bearings and
-//!    the replayed framesets are the same corrected observations.
-//! 3. On a rejection of the first window it grows to 3 s. Each later
-//!    rejection slides the 3 s window by 0.5 s, so the next attempt comes
-//!    0.5 s of framesets later: one solve per 0.5 s, never two on
-//!    consecutive framesets. Every attempt is logged and kept in the
-//!    [`BootstrapReport`].
-//! 4. On acceptance [`Vio`] builds a fresh estimator with
-//!    [`estimator::SqrtKeypointVio::with_initial_state`] at the window's
-//!    first frameset, pushes the buffered IMU, replays the buffered
-//!    framesets through the normal `process_frame` and continues live.
-//!    The replayed framesets publish no pose: the first pose is the
-//!    frameset that completed the accepted window. The driver keeps its
-//!    buffers and its report names no start until the replay has succeeded
-//!    ([`InertialBootstrap::commit`]); a replay error leaves it as the
-//!    attempt left it, so the next frameset solves again.
-//! 5. The buffer holds at most the grown window. A window without
-//!    excitation (the rig at rest) means "not yet" and costs no time; once
-//!    the windows that had excitation span [`BootstrapOptions::timeout_s`]
-//!    without an acceptance, `track` fails with
-//!    [`BootstrapError::NeverAccepted`] on that frameset and every later one.
-//!
-//! Frameset times must be on the IMU clock and refer to the instant the
-//! observations describe (for a rolling-shutter camera: the middle row's
-//! mid-exposure, with the rows already corrected to it upstream).
+//! Buffers observations and calibrated IMU until `solve_inertial_init` accepts a window, then replays the window
+//! into a fresh estimator before publishing poses. Windows without excitation ("at rest") do not count toward
+//! `timeout_s`. Rolling-shutter observations arrive already gyro-corrected from `Vio::finish_track`.
 use super::{Vio, VioError, VioResult, VioStatus};
 use crate::calib::{BasaltCamera, Calibration};
 use crate::camera::SlamCamera;
@@ -210,18 +171,7 @@ pub struct Accepted {
     pub imu: Vec<CombinedImuSample>,
 }
 
-/// Turn a window's framesets into bearing tracks: the observation seam.
-///
-/// Each pixel is unprojected through its camera's model to a unit bearing in
-/// that camera's frame; the frame index is the frameset's position in
-/// `window`. A rolling-shutter camera's pixels are already corrected (rotated
-/// by the gyro over each row's time offset from the frameset time, in
-/// `Vio::finish_track`) when they get here; that is mandatory for the
-/// Insta360: in the solver's Monte Carlo `sensitivity_study`
-/// (`kornia_staging_slam::init::inertial` tests), an uncorrected +-8 ms
-/// readout gave 6-16 % scale error. Before the bootstrap accepts there is no
-/// gyro bias estimate, so that correction uses the raw gyro rate (the static
-/// calibration's bias is not applied either; it is zero for the Insta360 rig).
+/// Unproject a window's framesets into unit bearing tracks (rolling-shutter pixels arrive already corrected).
 pub fn prepare_bearings(
     window: &[Arc<FlowObservations>],
     cameras: &[SlamCamera<f64>],
@@ -609,16 +559,13 @@ impl BootstrapPhase {
         if config.port_frontend_lag {
             return Err(BootstrapError::FrontendLag.into());
         }
-        // The recording's own magnitude, as the estimator uses.
-        let gravity_magnitude: f64 = calibration.gravity_ms2;
         let mut driver = InertialBootstrap::new(
             calibration.clone(),
-            gravity_magnitude,
+            calibration.gravity_ms2,
             BootstrapOptions {
                 window_s: config.vio_bootstrap_window_s,
                 grow_s: config.vio_bootstrap_grow_s,
                 slide_s: config.vio_bootstrap_slide_s,
-                timeout_s: config.vio_bootstrap_timeout_s,
                 ..Default::default()
             },
         )?;

@@ -20,9 +20,7 @@ pub(super) struct Motion {
 impl Motion {
     pub(super) fn recent(samples: &VecDeque<ImuSample>, t: i64) -> Option<Self> {
         let mut gyro = Vector3::zeros();
-        let (mut energy, mut sum, mut squares) = (0., 0., 0.);
-        let mut oldest = t;
-        let mut count = 0;
+        let (mut energy, mut sum, mut squares, mut oldest, mut count) = (0., 0., 0., t, 0usize);
         for s in samples
             .iter()
             .rev()
@@ -71,8 +69,7 @@ pub struct MonoRecovery {
 impl MonoRecovery {
     pub fn for_config(config: &crate::config::VioConfig) -> Self {
         Self {
-            // Walking with a phone allows much less speed and residual sensor
-            // bias than the general rig limits, even before a jump is visible.
+            // Walking with a phone allows much less speed and residual sensor bias than general rigs.
             limits: if config.vio_handheld {
                 DivergenceLimits::handheld()
             } else {
@@ -97,13 +94,11 @@ impl MonoRecovery {
     pub fn inspect(&mut self, result: &mut VioResult) -> Option<Divergence> {
         let pose = result.pose.as_mut()?;
         let t = result.t_ns;
-        let checked = pose
-            .divergence(self.last.as_ref(), &self.limits)
-            .map_or_else(
-                || pose_from_xyzw(&pose.world_from_rig).ok_or(Divergence::NonFinite),
-                Err,
-            );
-        let raw_pose = match checked {
+        let raw_pose = match pose.divergence(self.last.as_ref(), &self.limits) {
+            Some(reason) => Err(reason),
+            None => pose_from_xyzw(&pose.world_from_rig).ok_or(Divergence::NonFinite),
+        };
+        let raw_pose = match raw_pose {
             Ok(p) => p,
             Err(reason) => {
                 // A restart discards the local jump reference but retains the published anchor.
@@ -134,8 +129,7 @@ impl MonoRecovery {
                 result.status = VioStatus::NoVisualFeatures;
                 return None;
             }
-            // The IMU cannot distinguish a steady glide from rest. Bound hidden
-            // motion by one half-second window at the motion onset speed.
+            // The IMU cannot distinguish a steady glide from rest; bound hidden motion to one half-second at onset speed.
             const MOTION_MPS: f64 = 0.05;
             let position = Vector3::from_row_slice(&pose.world_from_rig[..3]);
             let moved = self.hold.is_some_and(|held| {
@@ -180,18 +174,15 @@ mod tests {
             vio_handheld: true,
             ..Default::default()
         });
-        let mut pose = tracking(0, 1., 0., 0.);
-        assert_eq!(guard.inspect(&mut pose), None);
+        assert_eq!(guard.inspect(&mut tracking(0, 1., 0., 0.)), None);
         for i in 1..=10 {
             guard.push_imu(i * 10_000_000, [0.; 3], [0., 0., 20. * (i % 2) as f64]);
         }
         let mut withheld = tracking(100_000_000, 1.02, 0., 0.);
-        assert_eq!(guard.inspect(&mut withheld), None);
-        assert!(withheld.pose.is_none());
+        assert!(guard.inspect(&mut withheld).is_none() && withheld.pose.is_none());
         for (t_ns, speed, bias) in [(110_000_000, 0.1, 0.5), (120_000_000, 3., 0.)] {
             let mut bad = tracking(t_ns, 1.1, speed, bias);
-            assert!(guard.inspect(&mut bad).is_some());
-            assert!(bad.pose.is_none());
+            assert!(guard.inspect(&mut bad).is_some() && bad.pose.is_none());
         }
         let mut recovered = tracking(2_000_000_000, 0., 0., 0.);
         assert_eq!(guard.inspect(&mut recovered), None);
@@ -205,7 +196,7 @@ mod tests {
             guard.push_imu(t_ns, [0.; 3], [0., 0., 9.81]);
             let mut result = tracking(t_ns, x, speed, 0.);
             assert_eq!(guard.inspect(&mut result), None);
-            result.pose.map(|pose| pose.world_from_rig[0])
+            result.pose.map(|p| p.world_from_rig[0])
         };
         for i in 0..=50 {
             report(i * 10_000_000, 0., 0.);
@@ -214,8 +205,10 @@ mod tests {
         assert_eq!(report(520_000_000, 0.001, 0.1), Some(0.001));
         for i in 1..=150 {
             let x = 0.001 + 0.0003 * i as f64;
-            let published = report(520_000_000 + 10_000_000 * i, x, 0.03);
-            assert!(published.is_some_and(|p| (p - x).abs() <= 0.025));
+            assert!(
+                report(520_000_000 + 10_000_000 * i, x, 0.03)
+                    .is_some_and(|p| (p - x).abs() <= 0.025)
+            );
         }
     }
 

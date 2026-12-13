@@ -338,8 +338,6 @@ pub struct VioConfig {
     pub vio_scale_refine_s: Vec<f64>,
     #[serde(rename = "config.vio_velocity_sigma_factor")]
     pub vio_velocity_sigma_factor: f64,
-    #[serde(rename = "config.vio_bootstrap_timeout_s")]
-    pub vio_bootstrap_timeout_s: f64,
     #[serde(rename = "config.vio_bootstrap_slide_s")]
     pub vio_bootstrap_slide_s: f64,
     #[serde(rename = "config.vio_bootstrap_grow_s")]
@@ -510,7 +508,6 @@ impl Default for VioConfig {
             vio_handheld: false,
             vio_mono_camera_offset_m: None,
             vio_velocity_sigma_factor: 1.,
-            vio_bootstrap_timeout_s: bootstrap.timeout_s,
             vio_bootstrap_slide_s: bootstrap.slide_s,
             vio_bootstrap_grow_s: bootstrap.grow_s,
             vio_bootstrap_window_s: bootstrap.window_s,
