@@ -6726,7 +6726,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 name = "slam-rs"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "approx",
+ "arrow",
  "bytes",
  "cubecl",
  "kornia-algebra",
@@ -6745,21 +6747,6 @@ dependencies = [
  "nalgebra",
  "proptest",
  "rayon",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "slam-rs-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arrow",
- "clap",
- "kornia-image",
- "kornia-staging-imgproc",
- "kornia-staging-io",
  "re_chunk",
  "re_chunk_index",
  "re_protos",
@@ -6767,10 +6754,24 @@ dependencies = [
  "re_uri",
  "serde",
  "serde_json",
- "slam-rs",
+ "thiserror",
  "tokio",
  "tokio-stream",
  "tonic",
+]
+
+[[package]]
+name = "slam-rs-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "kornia-image",
+ "kornia-staging-imgproc",
+ "kornia-staging-io",
+ "serde",
+ "serde_json",
+ "slam-rs",
 ]
 
 [[package]]

@@ -12,8 +12,6 @@ use clip::read_imu;
 #[cfg(feature = "catalog")]
 use clip::{Clip, PixelSource, ReplayInput};
 use replay::replay;
-#[cfg(feature = "catalog")]
-use slam_rs::catalog::ImuRow;
 
 #[cfg(feature = "catalog")]
 mod catalog;
