@@ -1,13 +1,8 @@
-# Expose `OrbDetector::describe_u8_into` and `OrbDetector::prepare_describe_u8`
-# (`PreparedOrbU8::describe_into`) to compute intensity-centroid orientations
-# and 256-bit rBRIEF descriptors at caller-supplied `[col, row]` keypoints on a
-# single-scale u8 image, reusing the existing private u8 orientation, 7x7 Gaussian
-# pre-blur, and rBRIEF routines with caller-owned `OrbScratch`.
-#
+# Expose `OrbDetector::describe_u8_into` and `OrbDetector::prepare_describe_u8` (`PreparedOrbU8::describe_into`).
 # Upstream PR candidate against kornia/kornia-rs@4414701b88d37b5b86cf2a37b94ae87e75225579.
 
 diff --git a/crates/kornia-imgproc/src/features/orb/extractor.rs b/crates/kornia-imgproc/src/features/orb/extractor.rs
-index 9bc84b5..663e8da 100644
+index 9bc84b5..4b8a3ea 100644
 --- a/crates/kornia-imgproc/src/features/orb/extractor.rs
 +++ b/crates/kornia-imgproc/src/features/orb/extractor.rs
 @@ -57,7 +57,8 @@ impl OrbFeatures {
@@ -90,7 +85,7 @@ index 9bc84b5..663e8da 100644
  /// ORB (Oriented FAST and Rotated BRIEF) feature detector and descriptor extractor.
  ///
  /// Detects keypoints using a multi-scale FAST detector with Harris response scoring
-@@ -1176,6 +1240,100 @@ impl OrbDetector {
+@@ -1176,6 +1240,47 @@ impl OrbDetector {
          Ok(())
      }
  
@@ -115,61 +110,8 @@ index 9bc84b5..663e8da 100644
 +        })
 +    }
 +
-+    /// Compute ORB orientations and 256-bit rBRIEF descriptors at caller-supplied
-+    /// `[col, row]` keypoints on a single-scale u8 grayscale image.
-+    ///
-+    /// Uses the same intensity-centroid orientation (radius 15), 7x7 Gaussian
-+    /// pre-blur (`sigma = 2.0`), and rotated BRIEF pattern as
-+    /// [`Self::detect_and_extract_u8_into`] on octave 0. Keypoints that are
-+    /// non-finite or whose rounded integer pixel lies closer than 20 pixels to
-+    /// an image border are masked out (`mask[i] == false`); all others are
-+    /// appended to `out` in input order with `octave = 0`.
-+    ///
-+    /// `out` and `mask` are cleared first. Reusing `scratch`, `out`, and `mask`
-+    /// across same-sized images avoids per-call allocations once warmed up.
-+    /// When no keypoint survives the border check, the blur is skipped.
-+    ///
-+    /// # Arguments
-+    ///
-+    /// * `src` - Grayscale u8 input image.
-+    /// * `keypoints_xy` - Caller-supplied `[col, row]` pixel coordinates.
-+    /// * `scratch` - Working memory, reused across calls.
-+    /// * `out` - Receives the retained keypoints, orientations, descriptors,
-+    ///   and zero octaves.
-+    /// * `mask` - Filled to `keypoints_xy.len()`; `true` where the keypoint
-+    ///   was described.
-+    ///
-+    /// # Returns
-+    ///
-+    /// `Ok(())` once `out` and `mask` have been populated.
-+    ///
-+    /// # Errors
-+    ///
-+    /// Returns an [`ImageError`] if the fallback Gaussian blur fails to allocate.
-+    ///
-+    /// # Example
-+    ///
-+    /// ```
-+    /// use kornia_image::{Image, ImageSize};
-+    /// use kornia_imgproc::features::{OrbDetector, OrbFeatures, OrbScratch};
-+    ///
-+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-+    /// let size = ImageSize { width: 128, height: 96 };
-+    /// let data = (0..size.width * size.height)
-+    ///     .map(|i| (((i % size.width) / 8 + (i / size.width) / 8) % 2 * 200) as u8)
-+    ///     .collect();
-+    /// let img = Image::<u8, 1>::new(size, data)?;
-+    /// let orb = OrbDetector::default();
-+    ///
-+    /// let keypoints = [[64.0, 48.0], [5.0, 48.0]];
-+    /// let (mut scratch, mut feats, mut mask) =
-+    ///     (OrbScratch::default(), OrbFeatures::default(), Vec::new());
-+    /// orb.describe_u8_into(&img, &keypoints, &mut scratch, &mut feats, &mut mask)?;
-+    /// assert_eq!(mask, [true, false]);
-+    /// assert_eq!(feats.len(), 1);
-+    /// # Ok(())
-+    /// # }
-+    /// ```
++    /// Compute ORB orientations and 256-bit rBRIEF descriptors at caller-supplied `[col, row]`
++    /// keypoints on a single-scale u8 image (border-masked at 20 px; skips blur if none kept).
 +    pub fn describe_u8_into(
 +        &self,
 +        src: &Image<u8, 1>,
@@ -191,7 +133,7 @@ index 9bc84b5..663e8da 100644
      /// [`Self::process_octave_u8`] on the calling thread with `ws` as working
      /// memory, appending the octave's features to `out`. Same steps and
      /// float operations, so the same output bits.
-@@ -1188,7 +1346,6 @@ impl OrbDetector {
+@@ -1188,7 +1293,6 @@ impl OrbDetector {
          out: &mut OrbFeatures,
      ) -> Result<(), ImageError> {
          const EDGE_THRESHOLD: usize = 19;
@@ -199,7 +141,7 @@ index 9bc84b5..663e8da 100644
          let (width, height) = (image.width(), image.height());
          let ta = trace.then(std::time::Instant::now);
  
-@@ -1305,28 +1462,8 @@ impl OrbDetector {
+@@ -1305,28 +1409,8 @@ impl OrbDetector {
          }
  
          let t_blur = trace.then(std::time::Instant::now);
@@ -230,7 +172,7 @@ index 9bc84b5..663e8da 100644
          let t_brief = trace.then(std::time::Instant::now);
  
          let scale = self.downscale.powi(octave as i32);
-@@ -1410,6 +1547,71 @@ impl OrbDetector {
+@@ -1410,6 +1494,71 @@ impl OrbDetector {
  /// Sigma of the 7x7 Gaussian applied to each level before BRIEF (ORB-SLAM3).
  const BLUR_SIGMA: f32 = 2.0;
  
@@ -302,7 +244,7 @@ index 9bc84b5..663e8da 100644
  /// Keypoints, orientations, descriptors and octave indices of one processed octave.
  type ProcessedOctaveU8 = (Vec<[f32; 2]>, Vec<f32>, Vec<[u8; 32]>, Vec<u8>);
  
-@@ -3011,6 +3213,100 @@ mod tests {
+@@ -3011,6 +3160,100 @@ mod tests {
          Ok(())
      }
  

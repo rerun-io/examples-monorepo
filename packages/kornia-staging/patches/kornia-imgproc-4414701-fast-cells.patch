@@ -1,11 +1,8 @@
-# Add `CellDetectScratch` and `fast_detect_cells_u8_into` to `kornia_imgproc::features::cells`:
-# zero-allocation row-band scanning across a multi-rung threshold cascade, ROI/centered-grid
-# support, optional cell inset, and strict 3x3 non-maximum suppression.
-#
+# Add `CellDetectScratch`, `fast_detect_cells_u8_into`, and `suppress_non_maxima_cell` to `kornia_imgproc::features::cells`.
 # Upstream PR candidate against kornia/kornia-rs@4414701b88d37b5b86cf2a37b94ae87e75225579.
 
 diff --git a/crates/kornia-imgproc/src/features/cells.rs b/crates/kornia-imgproc/src/features/cells.rs
-index 232b7c7..ec0be6a 100644
+index 232b7c7..c12321c 100644
 --- a/crates/kornia-imgproc/src/features/cells.rs
 +++ b/crates/kornia-imgproc/src/features/cells.rs
 @@ -18,7 +18,7 @@
@@ -17,14 +14,11 @@ index 232b7c7..ec0be6a 100644
  
  /// Axis-aligned rectangle in image pixel coordinates.
  ///
-@@ -273,6 +273,352 @@ pub fn fast_detect_cells_u8(
+@@ -273,6 +273,246 @@ pub fn fast_detect_cells_u8(
          .collect()
  }
  
 +/// Caller-owned working memory for [`fast_detect_cells_u8_into`].
-+///
-+/// Reusing one scratch across same-sized frames makes cell-based FAST detection
-+/// allocation-free after the first frame.
 +#[derive(Debug, Default)]
 +pub struct CellDetectScratch {
 +    raw: Vec<([usize; 2], f32)>,
@@ -38,51 +32,8 @@ index 232b7c7..ec0be6a 100644
 +    filled: Vec<bool>,
 +}
 +
-+/// Zero-allocation adaptive-threshold cell-based FAST detector over `roi`.
-+///
-+/// Partitions `roi` into a grid of `cfg.cell_size` × `cfg.cell_size` cells
-+/// (`nx = roi.w.div_ceil(cfg.cell_size)`, `ny = roi.h.div_ceil(cfg.cell_size)`).
-+/// For each cell row containing at least one unoccupied cell, scans the row
-+/// band once per needed threshold rung in `cfg.threshold_cascade`, optionally
-+/// applies strict 3×3 non-maximum suppression within each cell, and retains up
-+/// to `cfg.target_per_cell` strongest corners per cell in `out` (cleared first).
-+///
-+/// `cell_inset` shrinks each cell's active pixel window on all four sides (`0`
-+/// for full cells; `3` matches per-cell `cv::FAST` crops). `occupancy`, when
-+/// `Some`, is a row-major boolean slice of length `nx * ny` where `true` skips
-+/// the cell.
-+///
-+/// Reusing `scratch` and `out` across same-sized images avoids per-frame
-+/// allocations once warmed up.
-+///
-+/// # Example
-+///
-+/// ```
-+/// use kornia_image::{Image, ImageSize};
-+/// use kornia_imgproc::features::{
-+///     fast_detect_cells_u8_into, CellDetectConfig, CellDetectScratch, Rect,
-+/// };
-+///
-+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-+/// let size = ImageSize { width: 64, height: 64 };
-+/// let mut data = vec![0u8; size.width * size.height];
-+/// data[16 * size.width + 16] = 255;
-+/// let img = Image::<u8, 1>::new(size, data)?;
-+/// let cfg = CellDetectConfig {
-+///     cell_size: 32,
-+///     threshold_cascade: vec![40.0, 20.0],
-+///     target_per_cell: 1,
-+///     arc_length: 9,
-+///     border: 3,
-+/// };
-+/// let roi = Rect { x: 0, y: 0, w: 64, h: 64 };
-+/// let (mut scratch, mut out) = (CellDetectScratch::default(), Vec::new());
-+/// fast_detect_cells_u8_into(&img, roi, &cfg, None, 0, true, &mut scratch, &mut out);
-+/// assert_eq!(out.len(), 1);
-+/// assert_eq!(out[0].cell_id, 0);
-+/// # Ok(())
-+/// # }
-+/// ```
++/// Zero-allocation adaptive-threshold cell-based FAST detector over `roi` with optional inset,
++/// occupancy mask (`true` skips), and strict 3x3 non-maximum suppression.
 +#[allow(clippy::too_many_arguments)]
 +pub fn fast_detect_cells_u8_into(
 +    image: &Image<u8, 1>,
@@ -94,13 +45,9 @@ index 232b7c7..ec0be6a 100644
 +    scratch: &mut CellDetectScratch,
 +    out: &mut Vec<CellKeypoint>,
 +) {
-+    assert!(
-+        !cfg.threshold_cascade.is_empty(),
-+        "threshold_cascade must be non-empty"
-+    );
++    assert!(!cfg.threshold_cascade.is_empty(), "threshold_cascade must be non-empty");
 +    assert!(cfg.cell_size > 0, "cell_size must be positive");
 +    out.clear();
-+
 +    if roi.w == 0 || roi.h == 0 || cfg.target_per_cell == 0 || cfg.cell_size <= 2 * cell_inset {
 +        return;
 +    }
@@ -109,38 +56,28 @@ index 232b7c7..ec0be6a 100644
 +    let (nx, ny) = grid_dims(roi.w, roi.h, cfg.cell_size);
 +    let total_cells = nx * ny;
 +    if let Some(occ) = occupancy {
-+        assert_eq!(
-+            occ.len(),
-+            total_cells,
-+            "occupancy length must match grid ({} × {} = {})",
-+            nx,
-+            ny,
-+            total_cells
-+        );
++        assert_eq!(occ.len(), total_cells, "occupancy length must match grid ({nx} × {ny} = {total_cells})");
 +    }
 +
-+    let roi_x_end = roi.x_end().min(w);
-+    let roi_y_end = roi.y_end().min(h);
++    let (roi_x_end, roi_y_end) = (roi.x_end().min(w), roi.y_end().min(h));
 +    if roi.x >= roi_x_end || roi.y >= roi_y_end {
 +        return;
 +    }
 +
 +    let margin = cfg.border.max(3);
-+    let max_x_img = w.saturating_sub(margin);
-+    let max_y_img = h.saturating_sub(margin);
-+    let cell_size = cfg.cell_size;
-+    let last_rung = cfg.threshold_cascade.len() - 1;
++    let (max_x_img, max_y_img) = (w.saturating_sub(margin), h.saturating_sub(margin));
++    let (cell_size, last_rung) = (cfg.cell_size, cfg.threshold_cascade.len() - 1);
 +
 +    scratch.filled.resize(nx, false);
 +    scratch.cell_counts.resize(nx, 0);
 +    scratch.cell_offsets.resize(nx + 1, 0);
 +    scratch.cell_write.resize(nx, 0);
-+    if nms {
-+        let grid_area = cell_size * cell_size;
-+        if scratch.scores.len() < grid_area {
-+            scratch.scores.resize(grid_area, 0.0);
-+        }
-+    }
++
++    let cell_x_bounds = |cx: usize| {
++        let cell_x = roi.x + cx * cell_size;
++        let cell_w = cell_size.min(roi_x_end.saturating_sub(cell_x));
++        ((cell_x + cell_inset).max(margin), (cell_x + cell_w.saturating_sub(cell_inset)).min(max_x_img))
++    };
 +
 +    for cy in 0..ny {
 +        let cell_y = roi.y + cy * cell_size;
@@ -156,10 +93,7 @@ index 232b7c7..ec0be6a 100644
 +
 +        let mut remaining = 0usize;
 +        for cx in 0..nx {
-+            let cell_x = roi.x + cx * cell_size;
-+            let cell_w = cell_size.min(roi_x_end.saturating_sub(cell_x));
-+            let x0 = (cell_x + cell_inset).max(margin);
-+            let x1 = (cell_x + cell_w.saturating_sub(cell_inset)).min(max_x_img);
++            let (x0, x1) = cell_x_bounds(cx);
 +            let skip = x1 <= x0 || occupancy.is_some_and(|occ| occ[cy * nx + cx]);
 +            scratch.filled[cx] = skip;
 +            remaining += usize::from(!skip);
@@ -173,32 +107,26 @@ index 232b7c7..ec0be6a 100644
 +                break;
 +            }
 +            let t_norm = (thr / 255.0).clamp(0.0, 1.0);
-+            fast_detect_rows_u8_serial_into(
-+                image,
-+                t_norm,
-+                cfg.arc_length,
-+                cfg.border,
-+                y0..y1,
-+                &mut scratch.raw,
-+            );
++            fast_detect_rows_u8_serial_into(image, t_norm, cfg.arc_length, cfg.border, y0..y1, &mut scratch.raw);
 +            if scratch.raw.is_empty() {
 +                continue;
 +            }
 +
-+            scratch.cell_counts[..nx].fill(0);
-+            for &([_, x], _) in &scratch.raw {
++            let cell_for_x = |x: usize, filled: &[bool]| -> Option<usize> {
 +                if x < roi.x || x >= roi_x_end {
-+                    continue;
++                    return None;
 +                }
 +                let cx = (x - roi.x) / cell_size;
-+                if scratch.filled[cx] {
-+                    continue;
++                if filled[cx] {
++                    return None;
 +                }
-+                let cell_x = roi.x + cx * cell_size;
-+                let cell_w = cell_size.min(roi_x_end - cell_x);
-+                let x0 = (cell_x + cell_inset).max(margin);
-+                let x1 = (cell_x + cell_w.saturating_sub(cell_inset)).min(max_x_img);
-+                if x >= x0 && x < x1 {
++                let (x0, x1) = cell_x_bounds(cx);
++                (x >= x0 && x < x1).then_some(cx)
++            };
++
++            scratch.cell_counts[..nx].fill(0);
++            for &([_, x], _) in &scratch.raw {
++                if let Some(cx) = cell_for_x(x, &scratch.filled) {
 +                    scratch.cell_counts[cx] += 1;
 +                }
 +            }
@@ -214,33 +142,13 @@ index 232b7c7..ec0be6a 100644
 +                continue;
 +            }
 +            if scratch.cell_items.len() < total {
-+                scratch.cell_items.resize(
-+                    total,
-+                    FastCorner {
-+                        xy: [0.0, 0.0],
-+                        response: 0.0,
-+                    },
-+                );
++                scratch.cell_items.resize(total, FastCorner { xy: [0.0, 0.0], response: 0.0 });
 +            }
 +            for &([y, x], response) in &scratch.raw {
-+                if x < roi.x || x >= roi_x_end {
-+                    continue;
-+                }
-+                let cx = (x - roi.x) / cell_size;
-+                if scratch.filled[cx] {
-+                    continue;
-+                }
-+                let cell_x = roi.x + cx * cell_size;
-+                let cell_w = cell_size.min(roi_x_end - cell_x);
-+                let x0 = (cell_x + cell_inset).max(margin);
-+                let x1 = (cell_x + cell_w.saturating_sub(cell_inset)).min(max_x_img);
-+                if x >= x0 && x < x1 {
++                if let Some(cx) = cell_for_x(x, &scratch.filled) {
 +                    let dst = scratch.cell_write[cx];
 +                    scratch.cell_write[cx] = dst + 1;
-+                    scratch.cell_items[dst] = FastCorner {
-+                        xy: [x as f32, y as f32],
-+                        response,
-+                    };
++                    scratch.cell_items[dst] = FastCorner { xy: [x as f32, y as f32], response };
 +                }
 +            }
 +
@@ -253,9 +161,7 @@ index 232b7c7..ec0be6a 100644
 +                    continue;
 +                }
 +                scratch.cell_corners.clear();
-+                scratch
-+                    .cell_corners
-+                    .extend_from_slice(&scratch.cell_items[start..end]);
++                scratch.cell_corners.extend_from_slice(&scratch.cell_items[start..end]);
 +                if nms {
 +                    suppress_non_maxima_cell(
 +                        &mut scratch.cell_corners,
@@ -266,47 +172,31 @@ index 232b7c7..ec0be6a 100644
 +                        cell_size,
 +                    );
 +                }
-+                if scratch.cell_corners.is_empty() {
-+                    continue;
-+                }
-+                let satisfied = scratch.cell_corners.len() >= cfg.target_per_cell;
-+                if !satisfied && rung_idx != last_rung {
++                if scratch.cell_corners.is_empty()
++                    || (scratch.cell_corners.len() < cfg.target_per_cell && rung_idx != last_rung)
++                {
 +                    continue;
 +                }
 +                let cell_id = (cy * nx + cx) as u32;
-+                if cfg.target_per_cell == 1 {
++                let keep_n = if cfg.target_per_cell == 1 {
 +                    let mut best = scratch.cell_corners[0];
 +                    for &c in &scratch.cell_corners[1..] {
 +                        if c.response > best.response {
 +                            best = c;
 +                        }
 +                    }
-+                    out.push(CellKeypoint {
-+                        xy: best.xy,
-+                        response: best.response,
-+                        cell_id,
-+                    });
-+                } else if cfg.target_per_cell < scratch.cell_corners.len() {
-+                    scratch.cell_corners.sort_by(|a, b| {
-+                        b.response
-+                            .partial_cmp(&a.response)
-+                            .unwrap_or(std::cmp::Ordering::Equal)
-+                    });
-+                    for c in &scratch.cell_corners[..cfg.target_per_cell] {
-+                        out.push(CellKeypoint {
-+                            xy: c.xy,
-+                            response: c.response,
-+                            cell_id,
-+                        });
-+                    }
++                    scratch.cell_corners[0] = best;
++                    1
 +                } else {
-+                    for c in &scratch.cell_corners {
-+                        out.push(CellKeypoint {
-+                            xy: c.xy,
-+                            response: c.response,
-+                            cell_id,
++                    if cfg.target_per_cell < scratch.cell_corners.len() {
++                        scratch.cell_corners.sort_by(|a, b| {
++                            b.response.partial_cmp(&a.response).unwrap_or(std::cmp::Ordering::Equal)
 +                        });
 +                    }
++                    cfg.target_per_cell.min(scratch.cell_corners.len())
++                };
++                for c in &scratch.cell_corners[..keep_n] {
++                    out.push(CellKeypoint { xy: c.xy, response: c.response, cell_id });
 +                }
 +                scratch.filled[cx] = true;
 +                remaining -= 1;
@@ -315,28 +205,29 @@ index 232b7c7..ec0be6a 100644
 +    }
 +}
 +
-+/// Strict 3×3 non-maximum suppression within one `side × side` cell.
-+///
-+/// Keeps a candidate only when its score is strictly greater than all eight
-+/// neighbours' (`0.0` where no candidate exists), matching OpenCV `cv::FAST`.
++/// Strict 3×3 non-maximum suppression within one `side × side` cell (matches OpenCV `cv::FAST`).
 +/// Leaves `scores` zeroed so only touched cells are cleared between calls.
-+fn suppress_non_maxima_cell(
++pub fn suppress_non_maxima_cell(
 +    corners: &mut Vec<FastCorner>,
-+    scores: &mut [f32],
++    scores: &mut Vec<f32>,
 +    keep: &mut Vec<bool>,
 +    origin_x: usize,
 +    origin_y: usize,
 +    side: usize,
 +) {
++    if scores.len() < side * side {
++        scores.resize(side * side, 0.0);
++    }
++    let local = |c: &FastCorner| (c.xy[0] as usize - origin_x, c.xy[1] as usize - origin_y);
 +    for c in corners.iter() {
-+        let (lx, ly) = (c.xy[0] as usize - origin_x, c.xy[1] as usize - origin_y);
++        let (lx, ly) = local(c);
 +        scores[ly * side + lx] = c.response;
 +    }
 +    keep.clear();
 +    keep.reserve(corners.len());
 +    let side_i = side as i32;
 +    for c in corners.iter() {
-+        let (lx, ly) = (c.xy[0] as usize - origin_x, c.xy[1] as usize - origin_y);
++        let (lx, ly) = local(c);
 +        let score = c.response;
 +        let mut peak = true;
 +        for dy in -1i32..=1 {
@@ -356,7 +247,7 @@ index 232b7c7..ec0be6a 100644
 +        keep.push(peak);
 +    }
 +    for c in corners.iter() {
-+        let (lx, ly) = (c.xy[0] as usize - origin_x, c.xy[1] as usize - origin_y);
++        let (lx, ly) = local(c);
 +        scores[ly * side + lx] = 0.0;
 +    }
 +    let mut i = 0usize;
@@ -370,7 +261,7 @@ index 232b7c7..ec0be6a 100644
  /// Run [`fast_detect_cells_u8`] across a caller-supplied pyramid and rescale
  /// all keypoint coordinates back to the full-resolution (level-0) frame.
  ///
-@@ -440,4 +786,80 @@ mod tests {
+@@ -440,4 +680,80 @@ mod tests {
              assert!(k.xy[1] >= 0.0 && k.xy[1] <= 128.0);
          }
      }
@@ -452,17 +343,18 @@ index 232b7c7..ec0be6a 100644
 +    }
  }
 diff --git a/crates/kornia-imgproc/src/features/mod.rs b/crates/kornia-imgproc/src/features/mod.rs
-index 902392f..086f050 100644
+index 902392f..e4e7e69 100644
 --- a/crates/kornia-imgproc/src/features/mod.rs
 +++ b/crates/kornia-imgproc/src/features/mod.rs
-@@ -14,8 +14,8 @@ mod cells;
+@@ -14,8 +14,9 @@ mod cells;
  mod corner_subpix;
  mod good_features;
  pub use cells::{
 -    fast_detect_cells_u8, fast_detect_pyramid_u8, fast_detect_rect_u8, CellDetectConfig,
 -    CellKeypoint, FastCorner, PyramidKeypoint, Rect,
 +    fast_detect_cells_u8, fast_detect_cells_u8_into, fast_detect_pyramid_u8, fast_detect_rect_u8,
-+    CellDetectConfig, CellDetectScratch, CellKeypoint, FastCorner, PyramidKeypoint, Rect,
++    suppress_non_maxima_cell, CellDetectConfig, CellDetectScratch, CellKeypoint, FastCorner,
++    PyramidKeypoint, Rect,
  };
  pub use corner_subpix::{corner_sub_pix, CORNER_SUB_PIX_MAX_HALF_WIN};
  pub use good_features::{good_features_to_track, GoodFeaturesParams, GoodFeaturesScratch};

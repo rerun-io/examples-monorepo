@@ -226,37 +226,33 @@ impl<
             masks,
             cameras,
             depth_guess,
-            overlap_rays,
-            overlap_t_c0_ci,
-            overlap_mask_cache,
+            overlap_cache,
             ..
         } = self;
-        let depth: f32 = *depth_guess;
-        let depth_bits: u32 = depth.to_bits();
-        let (cached_bits, cached_rects) = &mut overlap_mask_cache[camera];
-        if *cached_bits != Some(depth_bits) {
-            cached_rects.clear();
-            let width: f32 = cameras[0].resolution[0] as f32;
-            let height: f32 = cameras[0].resolution[1] as f32;
-            let t_c0_ci: &Se3<f32> = &overlap_t_c0_ci[camera];
+        let (depth, depth_bits) = (*depth_guess, depth_guess.to_bits());
+        let cache = &mut overlap_cache[camera];
+        if cache.depth_bits != Some(depth_bits) {
+            cache.rects.clear();
+            let (width, height) = (
+                cameras[0].resolution[0] as f32,
+                cameras[0].resolution[1] as f32,
+            );
             let cam0 = &cameras[0].model;
-            for &(rect, ray) in &overlap_rays[camera] {
-                let scaled = ray * depth;
-                let point = *t_c0_ci * scaled;
-                let cj_xyzw = Vector4::new(point.x, point.y, point.z, 1.0);
-                let mut c0_uv: Vector2<f32> = Vector2::zeros();
-                if cam0.project_point(&cj_xyzw, &mut c0_uv, None)
+            for &(rect, ray) in &cache.rays {
+                let p = cache.t_c0_ci * (ray * depth);
+                let mut c0_uv = Vector2::zeros();
+                if cam0.project_point(&Vector4::new(p.x, p.y, p.z, 1.0), &mut c0_uv, None)
                     && c0_uv.x >= 0.0
                     && c0_uv.x < width
                     && c0_uv.y >= 0.0
                     && c0_uv.y < height
                 {
-                    cached_rects.push(rect);
+                    cache.rects.push(rect);
                 }
             }
-            *cached_bits = Some(depth_bits);
+            cache.depth_bits = Some(depth_bits);
         }
-        masks[camera].masks.extend_from_slice(cached_rects);
+        masks[camera].masks.extend_from_slice(&cache.rects);
     }
 
     /// Decide whether the whole frameset detects again (D75).

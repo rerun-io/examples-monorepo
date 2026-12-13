@@ -425,12 +425,12 @@ impl<S: Scalar> LandmarkBlock<S> {
         pose_inc: &DVector<S>,
         l_diff: &mut S,
     ) -> Result<(), LinearizeError> {
-        self.back_substitute_with_finite_pose(
-            lm,
-            pose_inc,
-            pose_inc.iter().all(|value| value.is_finite()),
-            l_diff,
-        )
+        let finite = pose_inc.iter().all(|value| value.is_finite());
+        if let Some((inc, cost_term)) = self.compute_back_substitute(pose_inc, finite)? {
+            *l_diff -= cost_term;
+            apply_landmark_step(lm, inc);
+        }
+        Ok(())
     }
 
     /// Pure read-only landmark back-substitution for parallel execution; caller folds `cost_term`
@@ -495,22 +495,6 @@ impl<S: Scalar> LandmarkBlock<S> {
             );
         }
         Ok(Some((inc, cost_term)))
-    }
-
-    pub(super) fn back_substitute_with_finite_pose(
-        &mut self,
-        lm: &mut Landmark<S>,
-        pose_inc: &DVector<S>,
-        pose_inc_is_finite: bool,
-        l_diff: &mut S,
-    ) -> Result<(), LinearizeError> {
-        let Some((inc, cost_term)) = self.compute_back_substitute(pose_inc, pose_inc_is_finite)?
-        else {
-            return Ok(());
-        };
-        *l_diff -= cost_term;
-        apply_landmark_step(lm, inc);
-        Ok(())
     }
 
     pub fn get_dense_q2jp_q2r(

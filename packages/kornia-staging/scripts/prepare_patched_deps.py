@@ -117,104 +117,40 @@ def content_fingerprint(tree: Path, patches: tuple[Path, ...]) -> str:
     return ''.join(entries)
 
 
-def prepare(crate: PatchedCrate, package_dir: Path, cargo_home: Path) -> None:
-    """Verify, extract and patch one crate; retain a matching prepared tree."""
+def _prepare_tree(
+    stem: str,
+    package_dir: Path,
+    source_id: str,
+    patch_paths: tuple[str, ...],
+    fetch_archive: object,
+) -> None:
+    """Verify, extract and patch one tree under `target/patch/<stem>`; keep matching trees."""
     package_dir = package_dir.resolve()
-    stem: str = f'{crate.name}-{crate.version}'
     destination: Path = package_dir / 'target/patch' / stem
     # POSIX-only: the repository has Linux and macOS lanes, no Windows lane.
     # Keep this inode beside the destination; never unlink a lock with waiters.
     destination.parent.mkdir(parents=True, exist_ok=True)
     with (destination.parent / f'.{stem}.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        patches: tuple[Path, ...] = tuple(package_dir / patch for patch in crate.patches)
+        patches: tuple[Path, ...] = tuple(package_dir / patch for patch in patch_paths)
         # An opaque fingerprint avoids parsing a marker schema: compare exact bytes.
-        fingerprint: str = crate.sha256 + '\n' + ''.join(f'{hashlib.sha256(patch.read_bytes()).hexdigest()}\n' for patch in patches)
+        fingerprint: str = source_id + '\n' + ''.join(
+            f'{hashlib.sha256(patch.read_bytes()).hexdigest()}\n' for patch in patches
+        )
         marker: Path = destination / '.prepared-sha256'
         if marker.is_file():
             if marker.read_text() == fingerprint + content_fingerprint(destination, patches):
                 print(f'{stem}: unchanged')
                 return
             print(f'{stem}: inputs or prepared content mismatch; re-preparing')
-        cached: Path | None = next((cargo_home / 'registry/cache').glob(f'*/{stem}.crate'), None)
-        archive: bytes
-        if cached is not None:
-            archive = cached.read_bytes()
-        else:
-            with urllib.request.urlopen(f'https://static.crates.io/crates/{crate.name}/{stem}.crate', timeout=60) as response:
-                archive = response.read()
-        if hashlib.sha256(archive).hexdigest() != crate.sha256:
-            raise ValueError(f'{stem}: archive SHA256 mismatch')
         with tempfile.TemporaryDirectory(prefix=f'.{stem}-', dir=destination.parent) as temporary:
             staging: Path = Path(temporary)
-            with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-                tar.extractall(staging, filter='data')
-            extracted: Path = staging / stem
             # Do not discover the enclosing worktree: git otherwise skips paths
             # beneath its ignored target directory while returning success.
-            for patch in patches:
-                subprocess.run(
-                    ['git', 'apply', '-p1', f'--directory={stem}', str(patch)],
-                    cwd=staging,
-                    env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(staging.parent)),
-                    check=True,
-                )
-            (extracted / '.prepared-sha256').write_text(fingerprint + content_fingerprint(extracted, patches))
-            if destination.exists():
-                destination.rename(staging / "previous")
-            extracted.rename(destination)
-        print(f'{stem}: prepared ({"cache" if cached is not None else "download"})')
-
-
-def prepare_git_repo(repo: PatchedGitRepo, package_dir: Path, cargo_home: Path) -> None:
-    """Archive, verify and patch one pinned git repository; retain a matching prepared tree."""
-    package_dir = package_dir.resolve()
-    stem: str = repo.stem
-    destination: Path = package_dir / 'target/patch' / stem
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with (destination.parent / f'.{stem}.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        patches: tuple[Path, ...] = tuple(package_dir / patch for patch in repo.patches)
-        fingerprint: str = repo.commit + '\n' + ''.join(f'{hashlib.sha256(patch.read_bytes()).hexdigest()}\n' for patch in patches)
-        marker: Path = destination / '.prepared-sha256'
-        if marker.is_file():
-            if marker.read_text() == fingerprint + content_fingerprint(destination, patches):
-                print(f'{stem}: unchanged')
-                return
-            print(f'{stem}: inputs or prepared content mismatch; re-preparing')
-        cached: Path | None = next(
-            (
-                db
-                for db in sorted((cargo_home / 'git/db').glob(f'{repo.name}-*'))
-                if subprocess.run(['git', f'--git-dir={db}', 'cat-file', '-e', f'{repo.commit}^{{commit}}'], capture_output=True).returncode == 0
-            ),
-            None,
-        )
-        with tempfile.TemporaryDirectory(prefix=f'.{stem}-', dir=destination.parent) as temporary:
-            staging: Path = Path(temporary)
-            git_env: dict[str, str] = dict(os.environ, GIT_CEILING_DIRECTORIES=str(staging.parent), GIT_LFS_SKIP_SMUDGE='1')
-            repository: Path
-            if cached is not None:
-                repository = cached
-            else:
-                repository = staging / 'repository.git'
-                subprocess.run(['git', 'init', '-q', '--bare', str(repository)], env=git_env, check=True)
-                subprocess.run(['git', f'--git-dir={repository}', 'fetch', '-q', '--depth', '1', repo.url, repo.commit], env=git_env, check=True)
-                fetched: str = subprocess.run(
-                    ['git', f'--git-dir={repository}', 'rev-parse', 'FETCH_HEAD^{commit}'],
-                    env=git_env,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                ).stdout.strip()
-                if fetched != repo.commit:
-                    raise ValueError(f'{stem}: fetched {fetched}, expected {repo.commit}')
-            archive: bytes = subprocess.run(
-                ['git', f'--git-dir={repository}', 'archive', '--format=tar', f'--prefix={stem}/', repo.commit, '--', *repo.paths],
-                env=git_env,
-                check=True,
-                capture_output=True,
-            ).stdout
+            git_env: dict[str, str] = dict(
+                os.environ, GIT_CEILING_DIRECTORIES=str(staging.parent), GIT_LFS_SKIP_SMUDGE='1'
+            )
+            archive, origin = fetch_archive(staging, git_env)
             with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
                 tar.extractall(staging, filter='data')
             extracted: Path = staging / stem
@@ -229,7 +165,74 @@ def prepare_git_repo(repo: PatchedGitRepo, package_dir: Path, cargo_home: Path) 
             if destination.exists():
                 destination.rename(staging / 'previous')
             extracted.rename(destination)
-        print(f'{stem}: prepared ({"cache" if cached is not None else "fetch"})')
+        print(f'{stem}: prepared ({origin})')
+
+
+def prepare(crate: PatchedCrate, package_dir: Path, cargo_home: Path) -> None:
+    """Verify, extract and patch one crate; retain a matching prepared tree."""
+    stem: str = f'{crate.name}-{crate.version}'
+
+    def _fetch(_staging: Path, _git_env: dict[str, str]) -> tuple[bytes, str]:
+        cached: Path | None = next((cargo_home / 'registry/cache').glob(f'*/{stem}.crate'), None)
+        if cached is not None:
+            archive: bytes = cached.read_bytes()
+        else:
+            with urllib.request.urlopen(
+                f'https://static.crates.io/crates/{crate.name}/{stem}.crate', timeout=60
+            ) as response:
+                archive = response.read()
+        if hashlib.sha256(archive).hexdigest() != crate.sha256:
+            raise ValueError(f'{stem}: archive SHA256 mismatch')
+        return archive, 'cache' if cached is not None else 'download'
+
+    _prepare_tree(stem, package_dir, crate.sha256, crate.patches, _fetch)
+
+
+def prepare_git_repo(repo: PatchedGitRepo, package_dir: Path, cargo_home: Path) -> None:
+    """Archive, verify and patch one pinned git repository; retain a matching prepared tree."""
+    stem: str = repo.stem
+
+    def _fetch(staging: Path, git_env: dict[str, str]) -> tuple[bytes, str]:
+        cached: Path | None = next(
+            (
+                db
+                for db in sorted((cargo_home / 'git/db').glob(f'{repo.name}-*'))
+                if subprocess.run(
+                    ['git', f'--git-dir={db}', 'cat-file', '-e', f'{repo.commit}^{{commit}}'],
+                    capture_output=True,
+                ).returncode
+                == 0
+            ),
+            None,
+        )
+        if cached is not None:
+            repository: Path = cached
+        else:
+            repository = staging / 'repository.git'
+            subprocess.run(['git', 'init', '-q', '--bare', str(repository)], env=git_env, check=True)
+            subprocess.run(
+                ['git', f'--git-dir={repository}', 'fetch', '-q', '--depth', '1', repo.url, repo.commit],
+                env=git_env,
+                check=True,
+            )
+            fetched: str = subprocess.run(
+                ['git', f'--git-dir={repository}', 'rev-parse', 'FETCH_HEAD^{commit}'],
+                env=git_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            if fetched != repo.commit:
+                raise ValueError(f'{stem}: fetched {fetched}, expected {repo.commit}')
+        archive: bytes = subprocess.run(
+            ['git', f'--git-dir={repository}', 'archive', '--format=tar', f'--prefix={stem}/', repo.commit, '--', *repo.paths],
+            env=git_env,
+            check=True,
+            capture_output=True,
+        ).stdout
+        return archive, 'cache' if cached is not None else 'fetch'
+
+    _prepare_tree(stem, package_dir, repo.commit, repo.patches, _fetch)
 
 
 @dataclass(frozen=True, slots=True)

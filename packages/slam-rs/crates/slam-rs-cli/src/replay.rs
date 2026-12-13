@@ -248,9 +248,7 @@ pub(super) fn replay(
     } else {
         0.0
     };
-    let mean_ms: f64 = track_ms.iter().sum::<f64>() / track_ms.len().max(1) as f64;
-    let mut sorted: Vec<f64> = track_ms.clone();
-    sorted.sort_by(f64::total_cmp);
+    let track_stats = quantiles_json(&track_ms);
     let denom = processed_frames.max(1);
     let per_frame = |ns: u64| ns as f64 / 1e6 / denom as f64;
     let online = pace_period_s.map(|_| {
@@ -285,8 +283,7 @@ pub(super) fn replay(
         "total_wall_s": total_wall_s,
         "real_time_factor": if wall_s > 0.0 { clip_duration_s / wall_s } else { 0.0 },
         "wall_ms_per_frameset": wall_s * 1e3 / denom as f64,
-        "track_ms": {"mean": mean_ms, "p50": percentile(&sorted, 0.5), "p95": percentile(&sorted, 0.95),
-                     "p99": percentile(&sorted, 0.99), "max": sorted.last().copied().unwrap_or(f64::NAN)},
+        "track_ms": track_stats,
         "frontend_ms_mean": {"pyramid": per_frame(pyramid_ns), "detect": per_frame(detect_ns), "track": per_frame(track_ns),
                              "stereo": per_frame(stereo_ns), "imu": per_frame(imu_ns)},
         "backend": backend_json(backend_post_flush, Some(loop_counts_post.unwrap_or_default())),
@@ -298,13 +295,15 @@ pub(super) fn replay(
         "track_ms_per_frame": track_ms,
     });
     write_outputs(outputs, &raw, report, || vio.finish_map(run_gba))?;
+    let stat = |k: &str| track_stats[k].as_f64().unwrap_or(f64::NAN);
     println!(
-        "{}: {tracked}/{framesets} tracked (proc {processed_frames}, drop {dropped_frames}), wall {wall_s:.2} s = {:.2} ms/frameset (track mean {mean_ms:.2}, p50 {:.2}, p95 {:.2}, p99 {:.2})",
+        "{}: {tracked}/{framesets} tracked (proc {processed_frames}, drop {dropped_frames}), wall {wall_s:.2} s = {:.2} ms/frameset (track mean {:.2}, p50 {:.2}, p95 {:.2}, p99 {:.2})",
         clip.segment_id,
         wall_s * 1e3 / denom as f64,
-        percentile(&sorted, 0.5),
-        percentile(&sorted, 0.95),
-        percentile(&sorted, 0.99),
+        stat("mean"),
+        stat("p50"),
+        stat("p95"),
+        stat("p99"),
     );
     Ok(())
 }

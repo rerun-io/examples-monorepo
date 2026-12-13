@@ -34,7 +34,8 @@ pub(crate) const fn camera_params_start(model: u32) -> usize {
 use cubecl::prelude::*;
 use kornia_staging_gpu::kernels::finite::is_finite;
 
-pub(crate) const FUSED_SELECT_MAX_CELLS: usize = 512;
+// 1024 cells = 4 KiB shared mem (<= 16 KiB WebGPU minimum), covering up to 1920x1080/50 and 1920x1920/64.
+pub(crate) const FUSED_SELECT_MAX_CELLS: usize = 1024;
 
 /// Fused 64-thread workgroup occupancy + selection for grids up to 512 cells (2 KiB shared mem).
 /// Replaces O(cells * count) global reads + 1-thread select + inter-dispatch barrier with one dispatch.
@@ -123,88 +124,6 @@ pub(crate) fn occupancy_and_select(
             selected[0usize] = f32::cast_from(added);
         }
     }
-}
-
-#[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn occupancy(
-    temporal: &[f32],
-    occupied: &mut [u32],
-    count: usize,
-    columns: usize,
-    rows: usize,
-    x_start: usize,
-    y_start: usize,
-    cell: usize,
-) {
-    let index = usize::cast_from(ABSOLUTE_POS);
-    if index >= columns * rows {
-        terminate!();
-    }
-    let column = index % columns;
-    let row = index / columns;
-    let mut survivors = 0u32;
-    let mut present = 0u32;
-    for point in 0..count {
-        let base = point * FUSED_RUNS;
-        if temporal[base + RUN_VALID] != 0.0f32 {
-            survivors += 1u32;
-            let x = temporal[base + RUN_TARGET_X];
-            let y = temporal[base + RUN_TARGET_Y];
-            if x >= f32::cast_from(x_start)
-                && y >= f32::cast_from(y_start)
-                && x < f32::cast_from(x_start + columns * cell)
-                && y < f32::cast_from(y_start + rows * cell)
-            {
-                let px = usize::cast_from(x - f32::cast_from(x_start)) / cell;
-                let py = usize::cast_from(y - f32::cast_from(y_start)) / cell;
-                if px == column && py == row {
-                    present = 1u32;
-                }
-            }
-        }
-    }
-    occupied[index + 1usize] = present;
-    if index == 0usize {
-        occupied[0usize] = survivors;
-    }
-}
-
-#[cube(launch_unchecked)]
-pub(crate) fn select(
-    occupied: &[u32],
-    keys: &[u32],
-    params: &[f32],
-    selected: &mut [f32],
-    columns: usize,
-    rows: usize,
-) {
-    let survivors = occupied[0usize];
-    selected[0usize] = 0.0f32;
-    let ratio = params[1usize];
-    if is_finite(ratio)
-        && ratio > 0.0f32
-        && params[2usize] != 0.0f32
-        && f32::cast_from(survivors) >= ratio * params[2usize]
-    {
-        terminate!();
-    }
-    let budget = usize::cast_from(params[3usize]) - usize::cast_from(survivors);
-    let mut added = 0usize;
-    for column in 0..columns {
-        for row in 0..rows {
-            if added < budget && occupied[1usize + row * columns + column] == 0u32 {
-                let key = keys[row * columns + column];
-                if key != NO_CELL_WINNER {
-                    selected[1usize + added * 2usize] = f32::cast_from(key & KEY_FIELD_MASK);
-                    selected[2usize + added * 2usize] =
-                        f32::cast_from((key >> KEY_ROW_SHIFT) & KEY_FIELD_MASK);
-                    added += 1usize;
-                }
-            }
-        }
-    }
-    selected[0usize] = f32::cast_from(added);
 }
 
 #[cube(launch_unchecked)]

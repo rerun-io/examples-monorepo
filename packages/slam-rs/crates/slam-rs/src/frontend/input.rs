@@ -125,34 +125,27 @@ impl PackedImages {
     /// True when `views` carry the exact pixels already packed into `self`, without copying.
     #[cfg(feature = "gpu-core")]
     pub(crate) fn matches_views(&self, views: &[ImageView<'_>], half: bool) -> bool {
-        if self.half != half || self.frames.len() != views.len() {
-            return false;
-        }
-        for (&(size, offset), view) in self.frames.iter().zip(views) {
-            if size.width != view.width || size.height != view.height {
-                return false;
-            }
-            let len = size.width * size.height;
-            let Some(packed) = self.bytes.get(offset..offset + len) else {
-                return false;
-            };
-            if view.stride == view.width {
-                if packed != &view.data[..len] {
-                    return false;
-                }
-            } else {
-                for row in 0..size.height {
-                    let src_start = row * view.stride;
-                    let dst_start = row * size.width;
-                    if packed[dst_start..dst_start + size.width]
-                        != view.data[src_start..src_start + size.width]
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+        self.half == half
+            && self.frames.len() == views.len()
+            && self
+                .frames
+                .iter()
+                .zip(views)
+                .all(|(&(size, offset), view)| {
+                    let len = size.width * size.height;
+                    size.width == view.width
+                        && size.height == view.height
+                        && self.bytes.get(offset..offset + len).is_some_and(|packed| {
+                            if view.stride == view.width {
+                                packed == &view.data[..len]
+                            } else {
+                                packed
+                                    .chunks_exact(size.width)
+                                    .zip(view.data.chunks_exact(view.stride))
+                                    .all(|(p, s)| p == &s[..size.width])
+                            }
+                        })
+                })
     }
 
     /// O(1) shallow clone sharing the underlying `bytes::Bytes` allocation.

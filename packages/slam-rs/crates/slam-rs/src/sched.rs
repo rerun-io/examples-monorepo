@@ -201,25 +201,25 @@ mod tests {
 
     #[test]
     fn partition_by_capacity_handles_rk3588_qcs8550_gb10_and_homogeneous() {
-        // RK3588 (A55=400, A76=1024)
-        let Some(rk) = partition_by_capacity(&[(0, 400), (1, 400), (4, 1024), (5, 1024)]) else {
-            panic!("RK3588 must partition into big/little");
-        };
-        assert_eq!(rk.big, vec![4, 5]);
-        assert_eq!(rk.little, vec![0, 1]);
-        // QCS8550 (A510=280, A715=855, X3=1024)
-        let Some(qcs) = partition_by_capacity(&[(0, 280), (3, 855), (7, 1024)]) else {
-            panic!("QCS8550 must partition into big/little");
-        };
-        assert_eq!(qcs.big, vec![3, 7]);
-        assert_eq!(qcs.little, vec![0]);
-        // GB10 / DGX Spark (A725=718..731, X925=997..1024)
-        let Some(gb10) = partition_by_capacity(&[(0, 718), (10, 731), (5, 997), (19, 1024)]) else {
-            panic!("GB10 must partition into big/little");
-        };
-        assert_eq!(gb10.big, vec![5, 19]);
-        assert_eq!(gb10.little, vec![0, 10]);
-        // Homogeneous
+        for (caps, want_big, want_little) in [
+            (
+                &[(0, 400), (1, 400), (4, 1024), (5, 1024)][..],
+                &[4, 5][..],
+                &[0, 1][..],
+            ),
+            (&[(0, 280), (3, 855), (7, 1024)][..], &[3, 7][..], &[0][..]),
+            (
+                &[(0, 718), (10, 731), (5, 997), (19, 1024)][..],
+                &[5, 19][..],
+                &[0, 10][..],
+            ),
+        ] {
+            let Some(layout) = partition_by_capacity(caps) else {
+                panic!("expected big/little partition for {caps:?}");
+            };
+            assert_eq!(layout.big, want_big);
+            assert_eq!(layout.little, want_little);
+        }
         assert!(partition_by_capacity(&[(0, 1024), (1, 1024)]).is_none());
     }
 
@@ -232,15 +232,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn pin_respects_restricted_affinity_mask() {
-        // Run on a dedicated thread so the test process's affinity mask is never mutated.
         let handle = std::thread::spawn(|| {
             let Some(initial) = current_affinity_cpus() else {
                 return;
             };
-            assert!(!initial.is_empty(), "process has no allowed CPUs");
             let c0 = initial[0];
-
-            // Restrict this thread to a single allowed CPU (simulating taskset / cgroup cpuset).
             // SAFETY: pid 0 targets only this spawned thread; `c0` came from `sched_getaffinity`.
             unsafe {
                 let mut set: libc::cpu_set_t = std::mem::zeroed();
@@ -254,38 +250,20 @@ mod tests {
             let restricted = current_affinity_cpus().unwrap_or_default();
             assert_eq!(restricted, vec![c0]);
 
-            // Requesting a superset of CPUs must stay strictly inside `restricted`.
             assert!(pin_cpus_within(&initial, Some(&restricted)));
-            let after_overlap = current_affinity_cpus().unwrap_or_default();
-            assert!(!after_overlap.is_empty());
-            assert!(
-                after_overlap.iter().all(|c| restricted.contains(c)),
-                "thread escaped restricted mask {restricted:?}: landed on {after_overlap:?}"
-            );
+            assert_eq!(current_affinity_cpus().unwrap_or_default(), restricted);
 
-            // Requesting a disjoint CPU set must skip pinning and leave the thread inside `restricted`.
             let forbidden = initial.iter().copied().find(|&c| c != c0).unwrap_or(c0 + 1);
             assert!(!pin_cpus_within(&[forbidden], Some(&restricted)));
-            let after_disjoint = current_affinity_cpus().unwrap_or_default();
-            assert!(
-                after_disjoint.iter().all(|c| restricted.contains(c)),
-                "disjoint pin escaped restricted mask {restricted:?}: {after_disjoint:?}"
-            );
+            assert_eq!(current_affinity_cpus().unwrap_or_default(), restricted);
 
-            // A child thread spawned under the restricted mask also never escapes it.
             let child_cpus = std::thread::spawn(move || {
                 let child_allowed = current_affinity_cpus().unwrap_or_default();
                 let _ = pin_cpus_within(&initial, Some(&child_allowed));
                 current_affinity_cpus().unwrap_or_default()
             })
             .join();
-            let Ok(child_cpus) = child_cpus else {
-                panic!("child thread panicked");
-            };
-            assert!(
-                !child_cpus.is_empty() && child_cpus.iter().all(|c| restricted.contains(c)),
-                "child thread escaped restricted mask {restricted:?}: {child_cpus:?}"
-            );
+            assert_eq!(child_cpus.ok(), Some(restricted));
         });
         assert!(handle.join().is_ok());
     }

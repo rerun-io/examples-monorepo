@@ -49,210 +49,129 @@ fn transpose_prior_f32(
     }
 }
 
-// Shared outer-product SYRK driver preserving exact left-to-right `k = 0..k_lim` non-FMA order.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code, clippy::too_many_arguments)]
-#[inline(always)]
-unsafe fn add_dense_syrk_f32<const W: usize>(
+#[inline]
+unsafe fn add_sym_dot(
+    jp: *const f32,
+    hp: *mut f32,
+    nrows: usize,
+    h_rows: usize,
+    col_j: usize,
+    r: usize,
+    cj: *const f32,
+    k_end: usize,
+) {
+    let acc = dot(
+        std::slice::from_raw_parts(jp.add(r * nrows), k_end),
+        std::slice::from_raw_parts(cj, k_end),
+    );
+    *hp.add(col_j * h_rows + r) += acc;
+    if r != col_j {
+        *hp.add(r * h_rows + col_j) += acc;
+    }
+}
+
+// Shared outer-product SYRK preserving exact left-to-right `k = 0..k_lim` non-FMA order.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+unsafe fn add_dense_syrk_simd_f32(
     j_slice: &[f32],
+    jt: &[f32],
     rhs_term: &[f32],
     col_nz: &[usize],
     nrows: usize,
     ncols: usize,
+    stride: usize,
     rhs_finite: bool,
     h_rows: usize,
     h_slice: &mut [f32],
     b_slice: &mut [f32],
-    tile4: impl Fn(*const f32, [*const f32; 4], usize, usize) -> [[f32; W]; 4],
-    vec_b: impl Fn(*const f32, *const f32, *mut f32, usize, usize),
 ) {
-    let stride = ncols.next_multiple_of(W);
-    PRIOR_JT_SCRATCH.with(|cell| {
-        let mut jt = cell.borrow_mut();
-        transpose_prior_f32(j_slice, nrows, ncols, stride, &mut jt);
-        let (jp, jtp, rp, hp, bp) = (
-            j_slice.as_ptr(),
-            jt.as_ptr(),
-            rhs_term.as_ptr(),
-            h_slice.as_mut_ptr(),
-            b_slice.as_mut_ptr(),
+    use kornia_staging_algebra::linalg::simd::F32x8;
+    let (jp, jtp, rp, hp, bp) = (
+        j_slice.as_ptr(),
+        jt.as_ptr(),
+        rhs_term.as_ptr(),
+        h_slice.as_mut_ptr(),
+        b_slice.as_mut_ptr(),
+    );
+    let mut j = 0usize;
+    while j + 4 <= ncols {
+        let cjs = [
+            jp.add(j * nrows),
+            jp.add((j + 1) * nrows),
+            jp.add((j + 2) * nrows),
+            jp.add((j + 3) * nrows),
+        ];
+        let nz_max_j = col_nz[j..j + 4].iter().copied().max().unwrap_or(0);
+        let mut i = 0usize;
+        while i + 8 <= j {
+            let k_lim = col_nz[i..i + 8]
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0)
+                .min(nz_max_j);
+            let mut acc = [F32x8::zero(); 4];
+            let mut row_p = jtp.add(i);
+            for k in 0..k_lim {
+                let vi = F32x8::load(row_p);
+                for jj in 0..4 {
+                    acc[jj] = vi.mul_add(F32x8::splat(*cjs[jj].add(k)), acc[jj]);
+                }
+                row_p = row_p.add(stride);
+            }
+            for (jj, a) in acc.into_iter().enumerate() {
+                let col_j = j + jj;
+                let dst_col = hp.add(col_j * h_rows + i);
+                for (ii, v) in a.to_array().into_iter().enumerate() {
+                    *dst_col.add(ii) += v;
+                    *hp.add((i + ii) * h_rows + col_j) += v;
+                }
+            }
+            i += 8;
+        }
+        for jj in 0..4 {
+            let (col_j, cj, nz_j) = (j + jj, cjs[jj], col_nz[j + jj]);
+            for (r, &nz_r) in col_nz.iter().enumerate().take(col_j + 1).skip(i) {
+                add_sym_dot(jp, hp, nrows, h_rows, col_j, r, cj, nz_r.min(nz_j));
+            }
+        }
+        j += 4;
+    }
+    while j < ncols {
+        let (cj, nz_j) = (jp.add(j * nrows), col_nz[j]);
+        for (i, &nz_i) in col_nz.iter().enumerate().take(j + 1) {
+            add_sym_dot(jp, hp, nrows, h_rows, j, i, cj, nz_i.min(nz_j));
+        }
+        j += 1;
+    }
+    let mut c = 0usize;
+    while c + 8 <= ncols {
+        let k_lim = if rhs_finite {
+            col_nz[c..c + 8].iter().copied().max().unwrap_or(0)
+        } else {
+            nrows
+        };
+        let (mut acc, mut row_p) = (F32x8::zero(), jtp.add(c));
+        for k in 0..k_lim {
+            acc = F32x8::load(row_p).mul_add(F32x8::splat(*rp.add(k)), acc);
+            row_p = row_p.add(stride);
+        }
+        let bp_c = bp.add(c);
+        F32x8::load(bp_c).add(acc).store(bp_c);
+        c += 8;
+    }
+    while c < ncols {
+        let k_b = if rhs_finite { col_nz[c] } else { nrows };
+        *bp.add(c) += dot(
+            std::slice::from_raw_parts(jp.add(c * nrows), k_b),
+            std::slice::from_raw_parts(rp, k_b),
         );
-        let mut j = 0usize;
-        while j + 4 <= ncols {
-            let cjs = std::array::from_fn::<_, 4, _>(|jj| jp.add((j + jj) * nrows));
-            let nz_max_j = col_nz[j..j + 4].iter().copied().max().unwrap_or(0);
-            let mut i = 0usize;
-            while i + W <= j {
-                let nz_i = col_nz[i..i + W].iter().copied().max().unwrap_or(0);
-                let tmp = tile4(jtp.add(i), cjs, stride, nz_i.min(nz_max_j));
-                for (jj, col_tmp) in tmp.iter().enumerate() {
-                    let col_j = j + jj;
-                    let dst_col = hp.add(col_j * h_rows + i);
-                    for (ii, &v) in col_tmp.iter().enumerate() {
-                        *dst_col.add(ii) += v;
-                        *hp.add((i + ii) * h_rows + col_j) += v;
-                    }
-                }
-                i += W;
-            }
-            for jj in 0..4 {
-                let (col_j, cj, nz_j) = (j + jj, cjs[jj], col_nz[j + jj]);
-                for (r, &nz_r) in col_nz.iter().enumerate().take(col_j + 1).skip(i) {
-                    let k_end = nz_r.min(nz_j);
-                    let acc = dot(
-                        std::slice::from_raw_parts(jp.add(r * nrows), k_end),
-                        std::slice::from_raw_parts(cj, k_end),
-                    );
-                    *hp.add(col_j * h_rows + r) += acc;
-                    if r != col_j {
-                        *hp.add(r * h_rows + col_j) += acc;
-                    }
-                }
-            }
-            j += 4;
-        }
-        while j < ncols {
-            let (cj, nz_j) = (jp.add(j * nrows), col_nz[j]);
-            for (i, &nz_i) in col_nz.iter().enumerate().take(j + 1) {
-                let k_end = nz_i.min(nz_j);
-                let acc = dot(
-                    std::slice::from_raw_parts(jp.add(i * nrows), k_end),
-                    std::slice::from_raw_parts(cj, k_end),
-                );
-                *hp.add(j * h_rows + i) += acc;
-                if i != j {
-                    *hp.add(i * h_rows + j) += acc;
-                }
-            }
-            j += 1;
-        }
-        let mut c = 0usize;
-        while c + W <= ncols {
-            let k_lim = if rhs_finite {
-                col_nz[c..c + W].iter().copied().max().unwrap_or(0)
-            } else {
-                nrows
-            };
-            vec_b(jtp.add(c), rp, bp.add(c), stride, k_lim);
-            c += W;
-        }
-        while c < ncols {
-            let k_b = if rhs_finite { col_nz[c] } else { nrows };
-            *bp.add(c) += dot(
-                std::slice::from_raw_parts(jp.add(c * nrows), k_b),
-                std::slice::from_raw_parts(rp, k_b),
-            );
-            c += 1;
-        }
-    });
-}
-
-#[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code, clippy::too_many_arguments)]
-unsafe fn add_dense_syrk_neon_f32(
-    j_slice: &[f32],
-    rhs_term: &[f32],
-    col_nz: &[usize],
-    nrows: usize,
-    ncols: usize,
-    rhs_finite: bool,
-    h_rows: usize,
-    h_slice: &mut [f32],
-    b_slice: &mut [f32],
-) {
-    use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
-    add_dense_syrk_f32::<4>(
-        j_slice,
-        rhs_term,
-        col_nz,
-        nrows,
-        ncols,
-        rhs_finite,
-        h_rows,
-        h_slice,
-        b_slice,
-        |mut row_p, cjs, stride, k_lim| {
-            let mut acc = [vdupq_n_f32(0.0); 4];
-            for k in 0..k_lim {
-                let vi = vld1q_f32(row_p);
-                for jj in 0..4 {
-                    acc[jj] = vaddq_f32(acc[jj], vmulq_f32(vi, vdupq_n_f32(*cjs[jj].add(k))));
-                }
-                row_p = row_p.add(stride);
-            }
-            let mut tmp = [[0.0f32; 4]; 4];
-            for jj in 0..4 {
-                vst1q_f32(tmp[jj].as_mut_ptr(), acc[jj]);
-            }
-            tmp
-        },
-        |mut row_p, rp, bp_c, stride, k_lim| {
-            let mut acc = vdupq_n_f32(0.0);
-            for k in 0..k_lim {
-                acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(row_p), vdupq_n_f32(*rp.add(k))));
-                row_p = row_p.add(stride);
-            }
-            vst1q_f32(bp_c, vaddq_f32(vld1q_f32(bp_c), acc));
-        },
-    );
-}
-
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code, clippy::too_many_arguments)]
-#[target_feature(enable = "avx2")]
-unsafe fn add_dense_syrk_avx2_f32(
-    j_slice: &[f32],
-    rhs_term: &[f32],
-    col_nz: &[usize],
-    nrows: usize,
-    ncols: usize,
-    rhs_finite: bool,
-    h_rows: usize,
-    h_slice: &mut [f32],
-    b_slice: &mut [f32],
-) {
-    use std::arch::x86_64::{
-        _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps,
-        _mm256_storeu_ps,
-    };
-    add_dense_syrk_f32::<8>(
-        j_slice,
-        rhs_term,
-        col_nz,
-        nrows,
-        ncols,
-        rhs_finite,
-        h_rows,
-        h_slice,
-        b_slice,
-        |mut row_p, cjs, stride, k_lim| {
-            let mut acc = [_mm256_setzero_ps(); 4];
-            for k in 0..k_lim {
-                let vi = _mm256_loadu_ps(row_p);
-                for jj in 0..4 {
-                    acc[jj] =
-                        _mm256_add_ps(acc[jj], _mm256_mul_ps(vi, _mm256_set1_ps(*cjs[jj].add(k))));
-                }
-                row_p = row_p.add(stride);
-            }
-            let mut tmp = [[0.0f32; 8]; 4];
-            for jj in 0..4 {
-                _mm256_storeu_ps(tmp[jj].as_mut_ptr(), acc[jj]);
-            }
-            tmp
-        },
-        |mut row_p, rp, bp_c, stride, k_lim| {
-            let mut acc = _mm256_setzero_ps();
-            for k in 0..k_lim {
-                acc = _mm256_add_ps(
-                    acc,
-                    _mm256_mul_ps(_mm256_loadu_ps(row_p), _mm256_set1_ps(*rp.add(k))),
-                );
-                row_p = row_p.add(stride);
-            }
-            _mm256_storeu_ps(bp_c, _mm256_add_ps(_mm256_loadu_ps(bp_c), acc));
-        },
-    );
+        c += 1;
+    }
 }
 
 impl<'a, S: Scalar> PriorLinearization<'a, S> {
@@ -328,13 +247,11 @@ impl<'a, S: Scalar> PriorLinearization<'a, S> {
                         (h.nrows(), h.as_mut_slice(), b.as_mut_slice());
                     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                     #[allow(unsafe_code)]
-                    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
-                        #[cfg(target_arch = "x86_64")]
-                        let use_simd = std::is_x86_feature_detected!("avx2");
-                        #[cfg(target_arch = "aarch64")]
-                        let use_simd = true;
-                        if use_simd {
-                            // SAFETY: TypeId guarantees `S == f32`, caller guarantees `h` and `b` cover `ncols`.
+                    if kornia_staging_algebra::linalg::simd::has_f32_simd::<S>() {
+                        let stride = ncols.next_multiple_of(8);
+                        PRIOR_JT_SCRATCH.with(|cell| {
+                            let mut jt = cell.borrow_mut();
+                            // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support; caller guarantees `h`/`b` cover `ncols`.
                             unsafe {
                                 let j_f32 = std::slice::from_raw_parts(
                                     j_slice.as_ptr().cast::<f32>(),
@@ -352,19 +269,14 @@ impl<'a, S: Scalar> PriorLinearization<'a, S> {
                                     b_slice.as_mut_ptr().cast::<f32>(),
                                     b_slice.len(),
                                 );
-                                #[cfg(target_arch = "aarch64")]
-                                add_dense_syrk_neon_f32(
-                                    j_f32, r_f32, col_nz, nrows, ncols, rhs_finite, h_rows, h_f32,
-                                    b_f32,
-                                );
-                                #[cfg(target_arch = "x86_64")]
-                                add_dense_syrk_avx2_f32(
-                                    j_f32, r_f32, col_nz, nrows, ncols, rhs_finite, h_rows, h_f32,
-                                    b_f32,
+                                transpose_prior_f32(j_f32, nrows, ncols, stride, &mut jt);
+                                add_dense_syrk_simd_f32(
+                                    j_f32, &jt, r_f32, col_nz, nrows, ncols, stride, rhs_finite,
+                                    h_rows, h_f32, b_f32,
                                 );
                             }
-                            return;
-                        }
+                        });
+                        return;
                     }
                     for j in 0..ncols {
                         let (cj, nz_j) = (&j_slice[j * nrows..(j + 1) * nrows], col_nz[j]);

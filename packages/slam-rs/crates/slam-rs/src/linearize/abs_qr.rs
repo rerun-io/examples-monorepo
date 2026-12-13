@@ -248,32 +248,40 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         // Build zero-lookup error schedule for full-window optimization (exact `(tcid_h, tcid_t, kpt_id)` order).
         let mut error_hosts: Vec<ErrorHost<S>> = Vec::new();
         if !filtered {
-            error_hosts.reserve(estimator.lmdb.observations().len());
-            for (&tcid_h, targets) in estimator.lmdb.observations() {
-                let mut target_list = Vec::with_capacity(targets.len());
-                for (&tcid_t, ids) in targets {
-                    let mut obs_list = Vec::with_capacity(ids.len());
-                    let mut cursor = 0usize;
-                    for &kpt_id in ids {
-                        cursor += landmarks_slice[cursor..]
-                            .binary_search_by_key(&kpt_id, |lm| lm.id)
-                            .map_err(|_| LinearizeError::UnknownLandmark(kpt_id))?;
-                        let pixel = *landmarks_slice[cursor].obs.get(&tcid_t).ok_or(
-                            LinearizeError::MissingObservation {
-                                lm_id: kpt_id,
-                                target: tcid_t.frame_id,
-                                target_cam: tcid_t.cam_id,
-                            },
-                        )?;
-                        obs_list.push((cursor, pixel));
-                    }
-                    target_list.push((tcid_t, obs_list));
-                }
-                error_hosts.push(ErrorHost {
-                    tcid_h,
-                    targets: target_list,
-                });
-            }
+            error_hosts = estimator
+                .lmdb
+                .observations()
+                .iter()
+                .map(|(&tcid_h, targets)| {
+                    let target_list = targets
+                        .iter()
+                        .map(|(&tcid_t, ids)| {
+                            let mut cursor = 0usize;
+                            let obs_list = ids
+                                .iter()
+                                .map(|&kpt_id| {
+                                    cursor += landmarks_slice[cursor..]
+                                        .binary_search_by_key(&kpt_id, |lm| lm.id)
+                                        .map_err(|_| LinearizeError::UnknownLandmark(kpt_id))?;
+                                    let pixel = *landmarks_slice[cursor].obs.get(&tcid_t).ok_or(
+                                        LinearizeError::MissingObservation {
+                                            lm_id: kpt_id,
+                                            target: tcid_t.frame_id,
+                                            target_cam: tcid_t.cam_id,
+                                        },
+                                    )?;
+                                    Ok((cursor, pixel))
+                                })
+                                .collect::<Result<Vec<_>, LinearizeError>>()?;
+                            Ok((tcid_t, obs_list))
+                        })
+                        .collect::<Result<Vec<_>, LinearizeError>>()?;
+                    Ok(ErrorHost {
+                        tcid_h,
+                        targets: target_list,
+                    })
+                })
+                .collect::<Result<Vec<_>, LinearizeError>>()?;
         }
 
         Ok(Self {
@@ -673,49 +681,38 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         let lmdb: &mut crate::landmark::LandmarkDatabase<S> = &mut estimator.lmdb;
         let mut l_diff = S::zero();
         let pose_inc_is_finite = pose_inc.iter().all(|value| value.is_finite());
-        fn lookup_lm<S: Scalar>(
-            lmdb: &mut crate::landmark::LandmarkDatabase<S>,
-            slot: usize,
-            lm_id: LandmarkId,
-        ) -> Result<&mut crate::landmark::Landmark<S>, LinearizeError> {
-            if lmdb
-                .landmarks_mut()
-                .get(slot)
-                .is_some_and(|lm| lm.id == lm_id)
-            {
-                Ok(&mut lmdb.landmarks_mut()[slot])
-            } else {
-                lmdb.get_landmark_mut(lm_id)
-                    .ok_or(LinearizeError::UnknownLandmark(lm_id))
-            }
-        }
-        if let Some(tp) = pool
+        let results: Vec<Result<Option<([S; 3], S)>, LinearizeError>> = if let Some(tp) = pool
             .and_then(WorkPool::thread_pool)
             .filter(|tp| tp.current_num_threads() > 1 && blocks.len() >= 64)
         {
-            type BackSubStep<T> = Result<Option<([T; 3], T)>, LinearizeError>;
-            let results: Vec<BackSubStep<S>> = tp.install(|| {
+            tp.install(|| {
                 blocks
                     .par_iter()
                     .map(|block| block.compute_back_substitute(pose_inc, pose_inc_is_finite))
                     .collect()
-            });
-            for ((res, &lm_id), &slot) in results.into_iter().zip(ids).zip(slots) {
-                let Some((inc, cost_term)) = res? else {
-                    continue;
-                };
-                l_diff -= cost_term;
-                super::landmark_block::apply_landmark_step(lookup_lm(lmdb, slot, lm_id)?, inc);
-            }
+            })
         } else {
-            for ((block, &lm_id), &slot) in blocks.iter_mut().zip(ids).zip(slots) {
-                block.back_substitute_with_finite_pose(
-                    lookup_lm(lmdb, slot, lm_id)?,
-                    pose_inc,
-                    pose_inc_is_finite,
-                    &mut l_diff,
-                )?;
-            }
+            blocks
+                .iter()
+                .map(|block| block.compute_back_substitute(pose_inc, pose_inc_is_finite))
+                .collect()
+        };
+        for ((res, &lm_id), &slot) in results.into_iter().zip(ids).zip(slots) {
+            let Some((inc, cost_term)) = res? else {
+                continue;
+            };
+            l_diff -= cost_term;
+            let lm = if lmdb
+                .landmarks_mut()
+                .get(slot)
+                .is_some_and(|lm| lm.id == lm_id)
+            {
+                &mut lmdb.landmarks_mut()[slot]
+            } else {
+                lmdb.get_landmark_mut(lm_id)
+                    .ok_or(LinearizeError::UnknownLandmark(lm_id))?
+            };
+            super::landmark_block::apply_landmark_step(lm, inc);
         }
 
         for (block, meta) in self.imu_blocks.iter().zip(self.imu_meta.iter()) {

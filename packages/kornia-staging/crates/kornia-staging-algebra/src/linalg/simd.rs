@@ -1,0 +1,141 @@
+//! Internal fixed-width SIMD helpers shared by `kornia-staging-{algebra,slam}` solvers.
+//!
+//! `mul_add` / `mul_sub` are strictly non-FMA (`add`/`sub` after `mul`) for scalar bit-exactness;
+//! `fmadd` is separate for FMA-enabled kernels.
+#![allow(unsafe_code)]
+
+/// True when `S` is `f32` and the CPU supports AVX2 (x86_64) or NEON (aarch64).
+#[inline]
+pub fn has_f32_simd<S: 'static>() -> bool {
+    std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() && {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::is_x86_feature_detected!("avx2")
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            true
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            false
+        }
+    }
+}
+
+/// True when `S` is `f32` and the CPU supports AVX2+FMA (x86_64) or NEON (aarch64).
+#[inline]
+pub fn has_fma_f32_simd<S: 'static>() -> bool {
+    has_f32_simd::<S>() && {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            true
+        }
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+macro_rules! simd_wrap {
+    ($name:ident, $raw:ty, $elem:ty, $(#[$tf:meta])*, $splat:ident, $load:ident, $store:ident, $mul:ident, $comb:ident, $op:ident) => {
+        #[derive(Clone, Copy)]
+        pub struct $name(pub(super) $raw);
+        impl $name {
+            #[inline] $(#[$tf])* pub unsafe fn splat(v: $elem) -> Self { Self($splat(v)) }
+            #[inline] $(#[$tf])* pub unsafe fn load(p: *const $elem) -> Self { Self($load(p)) }
+            #[inline] $(#[$tf])* pub unsafe fn store(self, p: *mut $elem) { $store(p, self.0); }
+            #[inline] $(#[$tf])* pub unsafe fn $op(self, b: Self, acc: Self) -> Self { Self($comb(acc.0, $mul(self.0, b.0))) }
+        }
+    };
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+macro_rules! simd_f32_extra {
+    ($name:ident, $n:literal, $(#[$tf:meta])*, $zero:expr, |$a:ident, $b:ident, $acc:ident| $fmadd:expr $(, $extra_name:ident ($($p:ident : $pt:ty),*) -> $ret:ty $(#[$etf:meta])* { |$s:ident| $body:expr })*) => {
+        impl $name {
+            #[inline] $(#[$tf])* pub unsafe fn zero() -> Self { Self($zero) }
+            #[inline] $(#[$tf])* pub unsafe fn to_array(self) -> [f32; $n] { let mut o = [0.0; $n]; self.store(o.as_mut_ptr()); o }
+            #[inline] $(#[$tf])* #[cfg_attr(target_arch = "x86_64", target_feature(enable = "fma"))] pub unsafe fn fmadd(self, $b: Self, $acc: Self) -> Self { let $a = self; $fmadd }
+            $(#[inline] $(#[$etf])* pub unsafe fn $extra_name(self, $($p: $pt),*) -> $ret { let $s = self; $body })*
+        }
+    };
+}
+
+#[cfg(target_arch = "aarch64")]
+mod imp {
+    use std::arch::aarch64::*;
+    simd_wrap!(F32x4, float32x4_t, f32, , vdupq_n_f32, vld1q_f32, vst1q_f32, vmulq_f32, vaddq_f32, mul_add);
+    simd_wrap!(F64x2, float64x2_t, f64, , vdupq_n_f64, vld1q_f64, vst1q_f64, vmulq_f64, vsubq_f64, mul_sub);
+    simd_f32_extra!(F32x4, 4, , vdupq_n_f32(0.0), |a, b, acc| Self(vfmaq_f32(acc.0, a.0, b.0)),
+        add(b: Self) -> Self { |s| Self(vaddq_f32(s.0, b.0)) },
+        mul(b: Self) -> Self { |s| Self(vmulq_f32(s.0, b.0)) });
+    macro_rules! pair_simd {
+        ($name:ident, $half:ident, $elem:ty, $half_n:literal, $op:ident) => {
+            #[derive(Clone, Copy)]
+            pub struct $name(pub(super) [$half; 2]);
+            impl $name {
+                #[inline]
+                pub unsafe fn splat(v: $elem) -> Self {
+                    Self([$half::splat(v); 2])
+                }
+                #[inline]
+                pub unsafe fn load(p: *const $elem) -> Self {
+                    Self([$half::load(p), $half::load(p.add($half_n))])
+                }
+                #[inline]
+                pub unsafe fn store(self, p: *mut $elem) {
+                    self.0[0].store(p);
+                    self.0[1].store(p.add($half_n));
+                }
+                #[inline]
+                pub unsafe fn $op(self, b: Self, acc: Self) -> Self {
+                    Self([
+                        self.0[0].$op(b.0[0], acc.0[0]),
+                        self.0[1].$op(b.0[1], acc.0[1]),
+                    ])
+                }
+            }
+        };
+    }
+    pair_simd!(F32x8, F32x4, f32, 4, mul_add);
+    pair_simd!(F64x4, F64x2, f64, 2, mul_sub);
+    simd_f32_extra!(F32x8, 8, , [F32x4::zero(); 2], |a, b, acc| Self([a.0[0].fmadd(b.0[0], acc.0[0]), a.0[1].fmadd(b.0[1], acc.0[1])]),
+        add(b: Self) -> Self { |s| Self([s.0[0].add(b.0[0]), s.0[1].add(b.0[1])]) },
+        fold_sum_4() -> F32x4 { |s| s.0[0].add(s.0[1]) });
+}
+
+#[cfg(target_arch = "x86_64")]
+mod imp {
+    use std::arch::x86_64::*;
+    simd_wrap!(F32x4, __m128, f32, , _mm_set1_ps, _mm_loadu_ps, _mm_storeu_ps, _mm_mul_ps, _mm_add_ps, mul_add);
+    simd_wrap!(F32x8, __m256, f32, #[target_feature(enable = "avx2")], _mm256_set1_ps, _mm256_loadu_ps, _mm256_storeu_ps, _mm256_mul_ps, _mm256_add_ps, mul_add);
+    simd_wrap!(F64x2, __m128d, f64, , _mm_set1_pd, _mm_loadu_pd, _mm_storeu_pd, _mm_mul_pd, _mm_sub_pd, mul_sub);
+    simd_wrap!(F64x4, __m256d, f64, #[target_feature(enable = "avx2")], _mm256_set1_pd, _mm256_loadu_pd, _mm256_storeu_pd, _mm256_mul_pd, _mm256_sub_pd, mul_sub);
+    simd_f32_extra!(F32x4, 4, , _mm_setzero_ps(), |a, b, acc| Self(_mm_fmadd_ps(a.0, b.0, acc.0)),
+        mul(b: Self) -> Self { |s| Self(_mm_mul_ps(s.0, b.0)) });
+    simd_f32_extra!(F32x8, 8, #[target_feature(enable = "avx2")], _mm256_setzero_ps(), |a, b, acc| Self(_mm256_fmadd_ps(a.0, b.0, acc.0)),
+        add(b: Self) -> Self #[target_feature(enable = "avx2")] { |s| Self(_mm256_add_ps(s.0, b.0)) },
+        fold_sum_4() -> F32x4 #[target_feature(enable = "avx2")] { |s| F32x4(_mm_add_ps(_mm256_castps256_ps128(s.0), _mm256_extractf128_ps(s.0, 1))) });
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub use imp::{F32x4, F32x8, F64x2, F64x4};
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+impl F32x8 {
+    /// Fold 8 lanes into a scalar in `nalgebra::dotx`'s exact 8-way non-FMA order.
+    #[inline]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+    pub unsafe fn fold_dot8(self) -> f32 {
+        let l = self.fold_sum_4().to_array();
+        let mut d = 0.0f32;
+        d += l[0];
+        d += l[1];
+        d += l[2];
+        d += l[3];
+        d
+    }
+}

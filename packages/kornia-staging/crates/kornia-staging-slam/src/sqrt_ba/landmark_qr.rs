@@ -356,18 +356,48 @@ impl<S: Scalar> LandmarkQr<S> {
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
-#[inline(always)]
-unsafe fn accumulate_compact_qj_tail_f32(
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+unsafe fn accumulate_compact_qj_simd_f32(
     compact: *const f32,
     num_rows: usize,
     xs: &[f32],
-    qp: *mut f32,
-    mut r: usize,
-    m: usize,
+    qj: &mut [f32],
 ) {
-    while r < m {
-        let mut acc = 0.0f32;
+    use kornia_staging_algebra::linalg::simd::{F32x4, F32x8};
+    let (m, qp, mut r) = (qj.len(), qj.as_mut_ptr(), 0usize);
+    while r + 16 <= m {
+        let (mut a0, mut a1) = (F32x8::zero(), F32x8::zero());
         let mut col_ptr = compact.add(r);
+        for &x in xs {
+            let vx = F32x8::splat(x);
+            a0 = F32x8::load(col_ptr).mul_add(vx, a0);
+            a1 = F32x8::load(col_ptr.add(8)).mul_add(vx, a1);
+            col_ptr = col_ptr.add(num_rows);
+        }
+        a0.store(qp.add(r));
+        a1.store(qp.add(r + 8));
+        r += 16;
+    }
+    if r + 8 <= m {
+        let (mut a0, mut col_ptr) = (F32x8::zero(), compact.add(r));
+        for &x in xs {
+            a0 = F32x8::load(col_ptr).mul_add(F32x8::splat(x), a0);
+            col_ptr = col_ptr.add(num_rows);
+        }
+        a0.store(qp.add(r));
+        r += 8;
+    }
+    if r + 4 <= m {
+        let (mut a0, mut col_ptr) = (F32x4::zero(), compact.add(r));
+        for &x in xs {
+            a0 = F32x4::load(col_ptr).mul_add(F32x4::splat(x), a0);
+            col_ptr = col_ptr.add(num_rows);
+        }
+        a0.store(qp.add(r));
+        r += 4;
+    }
+    while r < m {
+        let (mut acc, mut col_ptr) = (0.0f32, compact.add(r));
         for &x in xs {
             acc += *col_ptr * x;
             col_ptr = col_ptr.add(num_rows);
@@ -375,96 +405,6 @@ unsafe fn accumulate_compact_qj_tail_f32(
         *qp.add(r) = acc;
         r += 1;
     }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code)]
-unsafe fn accumulate_compact_qj_neon_f32(
-    compact: *const f32,
-    num_rows: usize,
-    xs: &[f32],
-    qj: &mut [f32],
-) {
-    use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
-    let (m, qp, mut r) = (qj.len(), qj.as_mut_ptr(), 0usize);
-    while r + 8 <= m {
-        let (mut a0, mut a1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
-        let mut col_ptr = compact.add(r);
-        for &x in xs {
-            let vx = vdupq_n_f32(x);
-            a0 = vaddq_f32(a0, vmulq_f32(vld1q_f32(col_ptr), vx));
-            a1 = vaddq_f32(a1, vmulq_f32(vld1q_f32(col_ptr.add(4)), vx));
-            col_ptr = col_ptr.add(num_rows);
-        }
-        vst1q_f32(qp.add(r), a0);
-        vst1q_f32(qp.add(r + 4), a1);
-        r += 8;
-    }
-    if r + 4 <= m {
-        let mut a0 = vdupq_n_f32(0.0);
-        let mut col_ptr = compact.add(r);
-        for &x in xs {
-            a0 = vaddq_f32(a0, vmulq_f32(vld1q_f32(col_ptr), vdupq_n_f32(x)));
-            col_ptr = col_ptr.add(num_rows);
-        }
-        vst1q_f32(qp.add(r), a0);
-        r += 4;
-    }
-    accumulate_compact_qj_tail_f32(compact, num_rows, xs, qp, r, m);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
-#[target_feature(enable = "avx2")]
-unsafe fn accumulate_compact_qj_avx2_f32(
-    compact: *const f32,
-    num_rows: usize,
-    xs: &[f32],
-    qj: &mut [f32],
-) {
-    use std::arch::x86_64::{
-        _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps,
-        _mm256_storeu_ps, _mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_setzero_ps,
-        _mm_storeu_ps,
-    };
-    let (m, qp, mut r) = (qj.len(), qj.as_mut_ptr(), 0usize);
-    while r + 16 <= m {
-        let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let mut col_ptr = compact.add(r);
-        for &x in xs {
-            let vx = _mm256_set1_ps(x);
-            a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_loadu_ps(col_ptr), vx));
-            a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_loadu_ps(col_ptr.add(8)), vx));
-            col_ptr = col_ptr.add(num_rows);
-        }
-        _mm256_storeu_ps(qp.add(r), a0);
-        _mm256_storeu_ps(qp.add(r + 8), a1);
-        r += 16;
-    }
-    if r + 8 <= m {
-        let mut a0 = _mm256_setzero_ps();
-        let mut col_ptr = compact.add(r);
-        for &x in xs {
-            a0 = _mm256_add_ps(
-                a0,
-                _mm256_mul_ps(_mm256_loadu_ps(col_ptr), _mm256_set1_ps(x)),
-            );
-            col_ptr = col_ptr.add(num_rows);
-        }
-        _mm256_storeu_ps(qp.add(r), a0);
-        r += 8;
-    }
-    if r + 4 <= m {
-        let mut a0 = _mm_setzero_ps();
-        let mut col_ptr = compact.add(r);
-        for &x in xs {
-            a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(col_ptr), _mm_set1_ps(x)));
-            col_ptr = col_ptr.add(num_rows);
-        }
-        _mm_storeu_ps(qp.add(r), a0);
-        r += 4;
-    }
-    accumulate_compact_qj_tail_f32(compact, num_rows, xs, qp, r, m);
 }
 
 #[inline]
@@ -479,39 +419,25 @@ fn accumulate_compact_qj<S: Scalar>(
     debug_assert!(m <= num_rows && ncols * num_rows <= compact.len());
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(unsafe_code)]
-    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
-        #[cfg(target_arch = "x86_64")]
-        let use_simd = std::is_x86_feature_detected!("avx2");
-        #[cfg(target_arch = "aarch64")]
-        let use_simd = true;
-        if use_simd {
-            with_zero_buf(ncols, 0.0f32, |xs| {
-                // SAFETY: TypeId guarantees S == f32 and CPU feature was checked.
-                unsafe {
-                    let pose_f32 =
-                        std::slice::from_raw_parts(pose_inc.as_ptr().cast::<f32>(), pose_inc.len());
-                    for (dst, &col) in xs.iter_mut().zip(active_cols) {
-                        *dst = pose_f32[col];
-                    }
-                    let qj_f32 = std::slice::from_raw_parts_mut(qj.as_mut_ptr().cast::<f32>(), m);
-                    #[cfg(target_arch = "aarch64")]
-                    accumulate_compact_qj_neon_f32(
-                        compact.as_ptr().cast::<f32>(),
-                        num_rows,
-                        xs,
-                        qj_f32,
-                    );
-                    #[cfg(target_arch = "x86_64")]
-                    accumulate_compact_qj_avx2_f32(
-                        compact.as_ptr().cast::<f32>(),
-                        num_rows,
-                        xs,
-                        qj_f32,
-                    );
+    if kornia_staging_algebra::linalg::simd::has_f32_simd::<S>() {
+        with_zero_buf(ncols, 0.0f32, |xs| {
+            // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support.
+            unsafe {
+                let pose_f32 =
+                    std::slice::from_raw_parts(pose_inc.as_ptr().cast::<f32>(), pose_inc.len());
+                for (dst, &col) in xs.iter_mut().zip(active_cols) {
+                    *dst = pose_f32[col];
                 }
-            });
-            return;
-        }
+                let qj_f32 = std::slice::from_raw_parts_mut(qj.as_mut_ptr().cast::<f32>(), m);
+                accumulate_compact_qj_simd_f32(
+                    compact.as_ptr().cast::<f32>(),
+                    num_rows,
+                    xs,
+                    qj_f32,
+                );
+            }
+        });
+        return;
     }
     qj.fill(S::zero());
     for (slot, &col) in active_cols.iter().enumerate() {

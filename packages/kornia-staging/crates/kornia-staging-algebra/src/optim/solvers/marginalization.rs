@@ -109,34 +109,6 @@ fn reflect_col<S: Scalar>(
         return;
     };
     let (ax_sub, col_sub) = (&axis[lo - start_row..hi - start_row], &col_full[lo..hi]);
-
-    #[cfg(target_arch = "aarch64")]
-    #[allow(unsafe_code)]
-    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
-        // SAFETY: TypeId guarantees S == f32; slices are in bounds.
-        unsafe {
-            let d = crate::linalg::qr::dot8_f32(
-                ax_sub.as_ptr().cast::<f32>(),
-                col_sub.as_ptr().cast::<f32>(),
-                hi - lo,
-            );
-            if skip_zero && d == 0.0 {
-                return;
-            }
-            crate::linalg::qr::axpy4_f32(
-                col_full.as_mut_ptr().add(start_row).cast::<f32>(),
-                axis.as_ptr().cast::<f32>(),
-                -2.0 * d,
-                axis.len(),
-            );
-            if let Some(s) = span {
-                s.0 = s.0.min(start_row);
-                s.1 = s.1.max(end_row);
-            }
-            return;
-        }
-    }
-
     let d = DVectorView::from_slice(ax_sub, ax_sub.len())
         .dotc(&DVectorView::from_slice(col_sub, col_sub.len()));
     if skip_zero && d == S::zero() {
@@ -152,47 +124,10 @@ fn reflect_col<S: Scalar>(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
-#[target_feature(enable = "avx2")]
-unsafe fn reflect_cols_avx2_f32(
-    data: &mut [f32],
-    rows: usize,
-    start_row: usize,
-    axis: &[f32],
-    mut spans: Option<&mut [(usize, usize)]>,
-) {
-    let end_row = start_row + axis.len();
-    let ax_base = axis.as_ptr();
-    for (c, col_full) in data.chunks_exact_mut(rows).enumerate() {
-        let span = spans.as_deref_mut().map(|s| &mut s[c]);
-        let Some((lo, hi, skip_zero)) = active_span(start_row, end_row, span.as_deref()) else {
-            continue;
-        };
-        let dot = crate::linalg::qr::dot8_avx2_f32(
-            ax_base.add(lo - start_row),
-            col_full.as_ptr().add(lo),
-            hi - lo,
-        );
-        if skip_zero && dot == 0.0f32 {
-            continue;
-        }
-        crate::linalg::qr::axpy_avx2_f32(
-            col_full.as_mut_ptr().add(start_row),
-            ax_base,
-            -2.0f32 * dot,
-            axis.len(),
-        );
-        if let Some(s) = span {
-            s.0 = s.0.min(start_row);
-            s.1 = s.1.max(end_row);
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code)]
-unsafe fn reflect_cols_neon_f32(
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+unsafe fn reflect_cols_simd_f32(
     data: &mut [f32],
     rows: usize,
     start_row: usize,
@@ -200,39 +135,45 @@ unsafe fn reflect_cols_neon_f32(
     mut spans: Option<&mut [(usize, usize)]>,
 ) {
     let (end_row, len, ncols) = (start_row + axis.len(), axis.len(), data.len() / rows);
-    let base_ptr = data.as_mut_ptr();
+    let (base_ptr, ax_base) = (data.as_mut_ptr(), axis.as_ptr());
     let mut c = 0usize;
-    // Batch 4 dense columns via qr's NEON reflector to share axis loads 4x.
-    while c + 4 <= ncols {
-        let dense4 = spans
-            .as_deref()
-            .is_none_or(|s| (0..4).all(|k| s[c + k].0 <= start_row && s[c + k].1 >= end_row));
-        if !dense4 {
-            reflect_col(
-                &mut data[c * rows..(c + 1) * rows],
-                start_row,
-                axis,
-                spans.as_deref_mut().map(|s| &mut s[c]),
+    while c < ncols {
+        if c + 4 <= ncols
+            && spans
+                .as_deref()
+                .is_none_or(|s| (0..4).all(|k| s[c + k].0 <= start_row && s[c + k].1 >= end_row))
+        {
+            crate::linalg::qr::apply_householder_simd_f32(
+                base_ptr.add(c * rows + start_row),
+                ax_base,
+                len,
+                4,
+                rows,
             );
-            c += 1;
+            c += 4;
             continue;
         }
-        crate::linalg::qr::apply_householder_neon_f32(
-            base_ptr.add(c * rows + start_row),
-            axis.as_ptr(),
-            len,
-            4,
-            rows,
-        );
-        c += 4;
-    }
-    while c < ncols {
-        reflect_col(
-            &mut data[c * rows..(c + 1) * rows],
-            start_row,
-            axis,
-            spans.as_deref_mut().map(|s| &mut s[c]),
-        );
+        let span = spans.as_deref_mut().map(|s| &mut s[c]);
+        if let Some((lo, hi, skip_zero)) = active_span(start_row, end_row, span.as_deref()) {
+            let col_ptr = base_ptr.add(c * rows);
+            let dot = crate::linalg::qr::dot8_simd_f32(
+                ax_base.add(lo - start_row),
+                col_ptr.add(lo),
+                hi - lo,
+            );
+            if !(skip_zero && dot == 0.0f32) {
+                crate::linalg::qr::axpy_simd_f32(
+                    col_ptr.add(start_row),
+                    ax_base,
+                    -2.0f32 * dot,
+                    len,
+                );
+                if let Some(s) = span {
+                    s.0 = s.0.min(start_row);
+                    s.1 = s.1.max(end_row);
+                }
+            }
+        }
         c += 1;
     }
 }
@@ -249,24 +190,15 @@ fn reflect_cols<S: Scalar>(
     }
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(unsafe_code)]
-    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
-        #[cfg(target_arch = "x86_64")]
-        let use_simd = std::is_x86_feature_detected!("avx2");
-        #[cfg(target_arch = "aarch64")]
-        let use_simd = true;
-        if use_simd {
-            // SAFETY: TypeId guarantees `S == f32`, and CPU feature was checked.
-            unsafe {
-                let data_f32 =
-                    std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f32>(), data.len());
-                let axis_f32 = std::slice::from_raw_parts(axis.as_ptr().cast::<f32>(), axis.len());
-                #[cfg(target_arch = "aarch64")]
-                reflect_cols_neon_f32(data_f32, rows, start_row, axis_f32, spans);
-                #[cfg(target_arch = "x86_64")]
-                reflect_cols_avx2_f32(data_f32, rows, start_row, axis_f32, spans);
-            }
-            return;
+    if crate::linalg::simd::has_f32_simd::<S>() {
+        // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support.
+        unsafe {
+            let data_f32 =
+                std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f32>(), data.len());
+            let axis_f32 = std::slice::from_raw_parts(axis.as_ptr().cast::<f32>(), axis.len());
+            reflect_cols_simd_f32(data_f32, rows, start_row, axis_f32, spans);
         }
+        return;
     }
     for (c, col) in data.chunks_exact_mut(rows).enumerate() {
         reflect_col(

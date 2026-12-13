@@ -24,40 +24,18 @@ pub fn make_householder_unchecked<S: Scalar>(column: &[S], axis: &mut [S]) -> (b
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
-#[inline(always)]
-unsafe fn fold_neon_f32(
-    v0: std::arch::aarch64::float32x4_t,
-    v1: std::arch::aarch64::float32x4_t,
-) -> f32 {
-    use std::arch::aarch64::{vaddq_f32, vgetq_lane_f32};
-    let s = vaddq_f32(v0, v1);
-    let mut d = 0.0f32;
-    d += vgetq_lane_f32(s, 0);
-    d += vgetq_lane_f32(s, 1);
-    d += vgetq_lane_f32(s, 2);
-    d += vgetq_lane_f32(s, 3);
-    d
-}
-
-// 8-lane NEON dot matching `nalgebra::dotx`'s 8-way non-FMA accumulator order bit-for-bit.
-#[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code)]
-#[inline(always)]
-pub(crate) unsafe fn dot8_f32(a: *const f32, b: *const f32, n: usize) -> f32 {
-    use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32};
-    let (mut v0, mut v1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
-    let mut i = 0usize;
+#[inline]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+pub(crate) unsafe fn dot8_simd_f32(a: *const f32, b: *const f32, n: usize) -> f32 {
+    use super::simd::F32x8;
+    let (mut acc, mut i) = (F32x8::zero(), 0usize);
     while i + 8 <= n {
-        v0 = vaddq_f32(v0, vmulq_f32(vld1q_f32(a.add(i)), vld1q_f32(b.add(i))));
-        v1 = vaddq_f32(
-            v1,
-            vmulq_f32(vld1q_f32(a.add(i + 4)), vld1q_f32(b.add(i + 4))),
-        );
+        acc = F32x8::load(a.add(i)).mul_add(F32x8::load(b.add(i)), acc);
         i += 8;
     }
-    let mut dot = fold_neon_f32(v0, v1);
+    let mut dot = acc.fold_dot8();
     while i < n {
         dot += *a.add(i) * *b.add(i);
         i += 1;
@@ -65,175 +43,25 @@ pub(crate) unsafe fn dot8_f32(a: *const f32, b: *const f32, n: usize) -> f32 {
     dot
 }
 
-// Non-FMA 4-lane NEON axpy so rounding matches scalar bit-for-bit.
-#[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code)]
-#[inline(always)]
-pub(crate) unsafe fn axpy4_f32(dst: *mut f32, a: *const f32, factor: f32, n: usize) {
-    use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
-    let vf = vdupq_n_f32(factor);
-    let mut i = 0usize;
-    while i + 4 <= n {
-        vst1q_f32(
-            dst.add(i),
-            vaddq_f32(vld1q_f32(dst.add(i)), vmulq_f32(vf, vld1q_f32(a.add(i)))),
-        );
-        i += 4;
-    }
-    while i < n {
-        *dst.add(i) += factor * *a.add(i);
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code)]
-pub(crate) unsafe fn apply_householder_neon_f32(
-    mat: *mut f32,
-    ax: *const f32,
-    rows: usize,
-    cols: usize,
-    stride: usize,
-) {
-    use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
-    let mut col = 0usize;
-    while col + 4 <= cols {
-        let cs = std::array::from_fn::<_, 4, _>(|k| mat.add((col + k) * stride));
-        let (mut d, mut i) = if rows >= 8 {
-            let mut acc = [[vdupq_n_f32(0.0); 2]; 4];
-            let mut idx = 0usize;
-            while idx + 8 <= rows {
-                let (x0, x1) = (vld1q_f32(ax.add(idx)), vld1q_f32(ax.add(idx + 4)));
-                for k in 0..4 {
-                    acc[k][0] = vaddq_f32(acc[k][0], vmulq_f32(x0, vld1q_f32(cs[k].add(idx))));
-                    acc[k][1] = vaddq_f32(acc[k][1], vmulq_f32(x1, vld1q_f32(cs[k].add(idx + 4))));
-                }
-                idx += 8;
-            }
-            (acc.map(|[v0, v1]| fold_neon_f32(v0, v1)), idx)
-        } else {
-            ([0.0f32; 4], 0usize)
-        };
-        while i < rows {
-            let xv = *ax.add(i);
-            for k in 0..4 {
-                d[k] += xv * *cs[k].add(i);
-            }
-            i += 1;
-        }
-        let f = d.map(|v| v * -2.0f32);
-        if f.iter().all(|&v| v != 0.0) {
-            let vf = f.map(vdupq_n_f32);
-            let mut j = 0usize;
-            while j + 4 <= rows {
-                let xv = vld1q_f32(ax.add(j));
-                for k in 0..4 {
-                    let p = cs[k].add(j);
-                    vst1q_f32(p, vaddq_f32(vld1q_f32(p), vmulq_f32(vf[k], xv)));
-                }
-                j += 4;
-            }
-            while j < rows {
-                let xv = *ax.add(j);
-                for k in 0..4 {
-                    *cs[k].add(j) += f[k] * xv;
-                }
-                j += 1;
-            }
-        } else if f.iter().any(|&v| v != 0.0) {
-            for k in 0..4 {
-                if f[k] != 0.0 {
-                    axpy4_f32(cs[k], ax, f[k], rows);
-                }
-            }
-        }
-        col += 4;
-    }
-    while col < cols {
-        let cptr = mat.add(col * stride);
-        let dot = dot8_f32(ax, cptr, rows);
-        if dot != 0.0f32 {
-            axpy4_f32(cptr, ax, dot * -2.0f32, rows);
-        }
-        col += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
+// Non-FMA SIMD axpy so rounding matches scalar bit-for-bit.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 #[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn fold8_avx2_f32(acc8: std::arch::x86_64::__m256) -> f32 {
-    use std::arch::x86_64::{
-        _mm256_castps256_ps128, _mm256_extractf128_ps, _mm_add_ps, _mm_storeu_ps,
-    };
-    let s4 = _mm_add_ps(_mm256_castps256_ps128(acc8), _mm256_extractf128_ps(acc8, 1));
-    let mut lanes = [0.0f32; 4];
-    _mm_storeu_ps(lanes.as_mut_ptr(), s4);
-    let mut d = 0.0f32;
-    d += lanes[0];
-    d += lanes[1];
-    d += lanes[2];
-    d += lanes[3];
-    d
-}
-
-// 8-lane non-FMA AVX2 dot matching `nalgebra::dotx`'s 8-way accumulator order bit-for-bit.
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
-#[inline]
-#[target_feature(enable = "avx2")]
-pub(crate) unsafe fn dot8_avx2_f32(a: *const f32, b: *const f32, n: usize) -> f32 {
-    use std::arch::x86_64::{_mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps};
-    let mut acc8 = _mm256_setzero_ps();
-    let mut i = 0usize;
-    while i + 8 <= n {
-        acc8 = _mm256_add_ps(
-            acc8,
-            _mm256_mul_ps(_mm256_loadu_ps(a.add(i)), _mm256_loadu_ps(b.add(i))),
-        );
-        i += 8;
-    }
-    let mut dot = fold8_avx2_f32(acc8);
-    while i < n {
-        dot += *a.add(i) * *b.add(i);
-        i += 1;
-    }
-    dot
-}
-
-// Non-FMA AVX2/SSE axpy so rounding matches scalar bit-for-bit.
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
-#[inline]
-#[target_feature(enable = "avx2")]
-pub(crate) unsafe fn axpy_avx2_f32(dst: *mut f32, a: *const f32, factor: f32, n: usize) {
-    use std::arch::x86_64::{
-        _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps,
-        _mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps,
-    };
-    let vf8 = _mm256_set1_ps(factor);
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+pub(crate) unsafe fn axpy_simd_f32(dst: *mut f32, a: *const f32, factor: f32, n: usize) {
+    use super::simd::{F32x4, F32x8};
+    let vf8 = F32x8::splat(factor);
     let mut j = 0usize;
     while j + 8 <= n {
         let p = dst.add(j);
-        _mm256_storeu_ps(
-            p,
-            _mm256_add_ps(
-                _mm256_loadu_ps(p),
-                _mm256_mul_ps(vf8, _mm256_loadu_ps(a.add(j))),
-            ),
-        );
+        vf8.mul_add(F32x8::load(a.add(j)), F32x8::load(p)).store(p);
         j += 8;
     }
     if j + 4 <= n {
         let p = dst.add(j);
-        _mm_storeu_ps(
-            p,
-            _mm_add_ps(
-                _mm_loadu_ps(p),
-                _mm_mul_ps(_mm_set1_ps(factor), _mm_loadu_ps(a.add(j))),
-            ),
-        );
+        F32x4::splat(factor)
+            .mul_add(F32x4::load(a.add(j)), F32x4::load(p))
+            .store(p);
         j += 4;
     }
     while j < n {
@@ -242,38 +70,39 @@ pub(crate) unsafe fn axpy_avx2_f32(dst: *mut f32, a: *const f32, factor: f32, n:
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
-#[target_feature(enable = "avx2")]
-unsafe fn apply_householder_avx2_f32(
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+pub(crate) unsafe fn apply_householder_simd_f32(
     mat: *mut f32,
     ax: *const f32,
     rows: usize,
     cols: usize,
     stride: usize,
 ) {
-    use std::arch::x86_64::{
-        _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps,
-        _mm256_storeu_ps, _mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps,
-    };
+    use super::simd::{F32x4, F32x8};
     let mut col = 0usize;
     while col + 4 <= cols {
-        let cs = std::array::from_fn::<_, 4, _>(|k| mat.add((col + k) * stride));
-        let (mut d, mut i) = if rows >= 8 {
-            let mut acc = [_mm256_setzero_ps(); 4];
-            let mut idx = 0usize;
-            while idx + 8 <= rows {
-                let xv = _mm256_loadu_ps(ax.add(idx));
+        let cs = [
+            mat.add(col * stride),
+            mat.add((col + 1) * stride),
+            mat.add((col + 2) * stride),
+            mat.add((col + 3) * stride),
+        ];
+        let (mut d, mut i) = ([0.0f32; 4], 0usize);
+        if rows >= 8 {
+            let mut acc = [F32x8::zero(); 4];
+            while i + 8 <= rows {
+                let xv = F32x8::load(ax.add(i));
                 for k in 0..4 {
-                    acc[k] =
-                        _mm256_add_ps(acc[k], _mm256_mul_ps(xv, _mm256_loadu_ps(cs[k].add(idx))));
+                    acc[k] = xv.mul_add(F32x8::load(cs[k].add(i)), acc[k]);
                 }
-                idx += 8;
+                i += 8;
             }
-            (acc.map(|a| fold8_avx2_f32(a)), idx)
-        } else {
-            ([0.0f32; 4], 0usize)
-        };
+            for k in 0..4 {
+                d[k] = acc[k].fold_dot8();
+            }
+        }
         while i < rows {
             let xv = *ax.add(i);
             for k in 0..4 {
@@ -283,27 +112,26 @@ unsafe fn apply_householder_avx2_f32(
         }
         let f = d.map(|v| v * -2.0f32);
         if f.iter().all(|&v| v != 0.0) {
-            let vf8 = f.map(|v| _mm256_set1_ps(v));
+            let vf8 = [
+                F32x8::splat(f[0]),
+                F32x8::splat(f[1]),
+                F32x8::splat(f[2]),
+                F32x8::splat(f[3]),
+            ];
             let mut j = 0usize;
             while j + 8 <= rows {
-                let xv = _mm256_loadu_ps(ax.add(j));
+                let xv = F32x8::load(ax.add(j));
                 for k in 0..4 {
                     let p = cs[k].add(j);
-                    _mm256_storeu_ps(
-                        p,
-                        _mm256_add_ps(_mm256_loadu_ps(p), _mm256_mul_ps(vf8[k], xv)),
-                    );
+                    vf8[k].mul_add(xv, F32x8::load(p)).store(p);
                 }
                 j += 8;
             }
             if j + 4 <= rows {
-                let xv = _mm_loadu_ps(ax.add(j));
+                let xv = F32x4::load(ax.add(j));
                 for k in 0..4 {
                     let p = cs[k].add(j);
-                    _mm_storeu_ps(
-                        p,
-                        _mm_add_ps(_mm_loadu_ps(p), _mm_mul_ps(_mm_set1_ps(f[k]), xv)),
-                    );
+                    F32x4::splat(f[k]).mul_add(xv, F32x4::load(p)).store(p);
                 }
                 j += 4;
             }
@@ -317,7 +145,7 @@ unsafe fn apply_householder_avx2_f32(
         } else if f.iter().any(|&v| v != 0.0) {
             for k in 0..4 {
                 if f[k] != 0.0 {
-                    axpy_avx2_f32(cs[k], ax, f[k], rows);
+                    axpy_simd_f32(cs[k], ax, f[k], rows);
                 }
             }
         }
@@ -325,9 +153,9 @@ unsafe fn apply_householder_avx2_f32(
     }
     while col < cols {
         let cptr = mat.add(col * stride);
-        let dot = dot8_avx2_f32(ax, cptr, rows);
+        let dot = dot8_simd_f32(ax, cptr, rows);
         if dot != 0.0f32 {
-            axpy_avx2_f32(cptr, ax, dot * -2.0f32, rows);
+            axpy_simd_f32(cptr, ax, dot * -2.0f32, rows);
         }
         col += 1;
     }
@@ -348,34 +176,27 @@ pub fn apply_householder_unchecked<S: Scalar>(
     }
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(unsafe_code)]
-    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() && rows >= 4 {
-        #[cfg(target_arch = "x86_64")]
-        let use_simd = std::is_x86_feature_detected!("avx2");
-        #[cfg(target_arch = "aarch64")]
-        let use_simd = true;
-        if use_simd {
-            assert!(
-                axis.len() >= rows
-                    && (cols == 0
-                        || (cols - 1)
-                            .checked_mul(stride)
-                            .and_then(|off| off.checked_add(rows))
-                            .is_some_and(|end| end <= matrix.len())),
-                "insufficient matrix/axis storage"
-            );
-            let (mat_ptr, ax_ptr) = (
+    if super::simd::has_f32_simd::<S>() && rows >= 4 {
+        assert!(
+            axis.len() >= rows
+                && (cols == 0
+                    || (cols - 1)
+                        .checked_mul(stride)
+                        .and_then(|off| off.checked_add(rows))
+                        .is_some_and(|end| end <= matrix.len())),
+            "insufficient matrix/axis storage"
+        );
+        // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support; bounds asserted above.
+        unsafe {
+            apply_householder_simd_f32(
                 matrix.as_mut_ptr().cast::<f32>(),
                 axis.as_ptr().cast::<f32>(),
+                rows,
+                cols,
+                stride,
             );
-            // SAFETY: TypeId guarantees S == f32, bounds are asserted above, and CPU feature was checked.
-            unsafe {
-                #[cfg(target_arch = "aarch64")]
-                apply_householder_neon_f32(mat_ptr, ax_ptr, rows, cols, stride);
-                #[cfg(target_arch = "x86_64")]
-                apply_householder_avx2_f32(mat_ptr, ax_ptr, rows, cols, stride);
-            }
-            return;
         }
+        return;
     }
     let axis = DVectorView::from_slice(&axis[..rows], rows);
     for col in 0..cols {

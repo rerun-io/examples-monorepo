@@ -361,6 +361,15 @@ fn compose(state: &mut Array<f32>, t0: f32, t1: f32, theta: f32) {
     state[5usize] = m10 * exp_x + m11 * exp_y + state[5usize];
 }
 
+#[cube]
+fn div_or_zero(v: f32, d: f32) -> f32 {
+    if f32::abs(d) > LDLT_TOLERANCE {
+        v / d
+    } else {
+        0.0f32
+    }
+}
+
 // Fixed-index pivoted LDLT. Dynamic pivot indices
 // force function-local arrays onto Mali's stack. Keep the pivot decisions, but
 // express each possible swap with scalar indices so the compiler can promote
@@ -396,35 +405,34 @@ fn precondition(
         pivot0 = 2usize;
     }
     if pivot0 == 1usize {
-        let swap = d0;
+        let s = d0;
         d0 = d1;
-        d1 = swap;
-        let swap = l20;
+        d1 = s;
+        let s = l20;
         l20 = l21;
-        l21 = swap;
+        l21 = s;
     }
     if pivot0 == 2usize {
-        let swap = d0;
+        let s = d0;
         d0 = d2;
-        d2 = swap;
-        let swap = l10;
+        d2 = s;
+        let s = l10;
         l10 = l21;
-        l21 = swap;
+        l21 = s;
     }
     let mut pivot1 = false;
     if f32::abs(d0) > 0.0f32 {
         l10 /= d0;
         l20 /= d0;
-        // The reference selects its next pivot before the delayed diagonal
-        // update. Do not compare the Schur-complement diagonals here.
+        // Reference selects pivot1 before the delayed diagonal update.
         pivot1 = f32::abs(d2) > f32::abs(d1);
         if pivot1 {
-            let swap = d1;
+            let s = d1;
             d1 = d2;
-            d2 = swap;
-            let swap = l10;
+            d2 = s;
+            let s = l10;
             l10 = l20;
-            l20 = swap;
+            l20 = s;
         }
         let t0 = d0 * l10;
         d1 -= l10 * t0;
@@ -432,9 +440,7 @@ fn precondition(
         if f32::abs(d1) > 0.0f32 {
             l21 /= d1;
         }
-        let t0 = d0 * l20;
-        let t1 = d1 * l21;
-        d2 -= l20 * t0 + l21 * t1;
+        d2 -= l20 * (d0 * l20) + l21 * (d1 * l21);
     } else {
         pivot0 = 0usize;
     }
@@ -444,55 +450,43 @@ fn precondition(
         let mut y = j1[column];
         let mut z = j2[column];
         if pivot0 == 1usize {
-            let swap = x;
+            let s = x;
             x = y;
-            y = swap;
+            y = s;
         }
         if pivot0 == 2usize {
-            let swap = x;
+            let s = x;
             x = z;
-            z = swap;
+            z = s;
         }
         if pivot1 {
-            let swap = y;
+            let s = y;
             y = z;
-            z = swap;
+            z = s;
         }
         y -= l10 * x;
         z -= l20 * x;
         z -= l21 * y;
-        if f32::abs(d0) > LDLT_TOLERANCE {
-            x /= d0;
-        } else {
-            x = 0.0f32;
-        }
-        if f32::abs(d1) > LDLT_TOLERANCE {
-            y /= d1;
-        } else {
-            y = 0.0f32;
-        }
-        if f32::abs(d2) > LDLT_TOLERANCE {
-            z /= d2;
-        } else {
-            z = 0.0f32;
-        }
+        x = div_or_zero(x, d0);
+        y = div_or_zero(y, d1);
+        z = div_or_zero(z, d2);
         y -= l21 * z;
         x -= l10 * y;
         x -= l20 * z;
         if pivot1 {
-            let swap = y;
+            let s = y;
             y = z;
-            z = swap;
+            z = s;
         }
         if pivot0 == 2usize {
-            let swap = x;
+            let s = x;
             x = z;
-            z = swap;
+            z = s;
         }
         if pivot0 == 1usize {
-            let swap = x;
+            let s = x;
             x = y;
-            y = swap;
+            y = s;
         }
         j0[column] = x;
         j1[column] = y;
