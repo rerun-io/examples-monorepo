@@ -26,6 +26,7 @@ pub(crate) fn little_core_count() -> Option<usize> {
     (n > 0).then_some(n)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn intersect_cpus(target: &[usize], allowed: &[usize]) -> Vec<usize> {
     target
         .iter()
