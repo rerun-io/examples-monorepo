@@ -219,9 +219,9 @@ impl Worker {
                     } else {
                         if encoder.encoder.frames_in() % 30 == 0
                             && let Some(seconds) = process_cpu_seconds(encoder.encoder.process_id())
-                            {
-                                encoder.cpu_seconds = seconds;
-                            }
+                        {
+                            encoder.cpu_seconds = seconds;
+                        }
                     }
                 }
             }

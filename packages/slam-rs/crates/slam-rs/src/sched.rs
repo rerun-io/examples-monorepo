@@ -51,9 +51,17 @@ fn allowed_subset(target: &[usize]) -> Vec<usize> {
 /// Parse a CPU list such as `4,5` or `0-2,6`. Malformed items are skipped with a warning.
 fn parse_cpu_list(text: &str) -> Vec<usize> {
     let mut cpus: Vec<usize> = Vec::new();
-    for item in text.split(',').map(str::trim).filter(|item| !item.is_empty()) {
+    for item in text
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+    {
         let range = match item.split_once('-') {
-            Some((first, last)) => first.trim().parse::<usize>().ok().zip(last.trim().parse::<usize>().ok()),
+            Some((first, last)) => first
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .zip(last.trim().parse::<usize>().ok()),
             None => item.parse::<usize>().ok().map(|cpu| (cpu, cpu)),
         };
         match range {
@@ -101,7 +109,11 @@ fn pin_targets(
         without_reserved(&inside, reserved)
     };
     let first = usable(preferred);
-    if first.is_empty() { usable(spill) } else { first }
+    if first.is_empty() {
+        usable(spill)
+    } else {
+        first
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -230,7 +242,11 @@ fn boost_calling_thread() {
 }
 
 #[cfg(target_os = "linux")]
-fn pin_and_boost(pick: fn(&CoreLayout) -> &[usize], spill: fn(&CoreLayout) -> &[usize], boost_unpinned: bool) {
+fn pin_and_boost(
+    pick: fn(&CoreLayout) -> &[usize],
+    spill: fn(&CoreLayout) -> &[usize],
+    boost_unpinned: bool,
+) {
     let Some(layout) = detect_big_little() else {
         return;
     };
@@ -326,20 +342,38 @@ mod tests {
         assert_eq!(pin_targets(&big, &little, None, &reserved), vec![3, 6, 7]);
         // An allowed mask that still contains the reserved cores does not bring them back.
         let mask = [0, 1, 2, 3, 4, 5, 6, 7];
-        assert_eq!(pin_targets(&big, &little, Some(&mask), &reserved), vec![3, 6, 7]);
+        assert_eq!(
+            pin_targets(&big, &little, Some(&mask), &reserved),
+            vec![3, 6, 7]
+        );
         // With no usable big core left, the thread spills to the little cluster, never to 4-5.
-        assert_eq!(pin_targets(&[4, 5], &little, Some(&mask), &reserved), vec![0, 1, 2]);
+        assert_eq!(
+            pin_targets(&[4, 5], &little, Some(&mask), &reserved),
+            vec![0, 1, 2]
+        );
         assert!(pin_targets(&[4, 5], &[5], Some(&mask), &reserved).is_empty());
         // Little workers stay off the reserved cores too.
-        assert_eq!(pin_targets(&little, &big, Some(&[0, 3, 4]), &reserved), vec![0]);
-        assert_eq!(pin_targets(&[1, 2], &big, Some(&[0, 3, 4]), &reserved), vec![3]);
+        assert_eq!(
+            pin_targets(&little, &big, Some(&[0, 3, 4]), &reserved),
+            vec![0]
+        );
+        assert_eq!(
+            pin_targets(&[1, 2], &big, Some(&[0, 3, 4]), &reserved),
+            vec![3]
+        );
         // Nothing reserved: the previous behaviour.
-        assert_eq!(pin_targets(&big, &little, Some(&[0, 3, 7]), &[]), vec![3, 7]);
+        assert_eq!(
+            pin_targets(&big, &little, Some(&[0, 3, 7]), &[]),
+            vec![3, 7]
+        );
         for targets in [
             pin_targets(&big, &little, Some(&mask), &reserved),
             pin_targets(&little, &big, Some(&mask), &reserved),
         ] {
-            assert!(targets.iter().all(|cpu| !reserved.contains(cpu)), "{targets:?}");
+            assert!(
+                targets.iter().all(|cpu| !reserved.contains(cpu)),
+                "{targets:?}"
+            );
         }
     }
 

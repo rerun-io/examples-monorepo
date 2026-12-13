@@ -68,7 +68,10 @@ pub(super) const STAGES: [(Stage, &str); 16] = [
 const _: () = {
     let mut row = 0;
     while row < STAGES.len() {
-        assert!(STAGES[row].0 as usize == row, "STAGES lists the stages in declaration order");
+        assert!(
+            STAGES[row].0 as usize == row,
+            "STAGES lists the stages in declaration order"
+        );
         row += 1;
     }
 };
@@ -97,7 +100,13 @@ impl Summary {
         let mut sorted = values.to_vec();
         sorted.sort_by(f64::total_cmp);
         let at = |q: f64| slam_rs::replay::percentile(&sorted, q);
-        Self { count: values.len(), mean: values.iter().sum::<f64>() / values.len() as f64, p50: at(0.5), p95: at(0.95), max: at(1.0) }
+        Self {
+            count: values.len(),
+            mean: values.iter().sum::<f64>() / values.len() as f64,
+            p50: at(0.5),
+            p95: at(0.95),
+            max: at(1.0),
+        }
     }
 }
 
@@ -184,4 +193,6 @@ impl Stats {
     }
 }
 
-fn is_zero(value: &u64) -> bool { *value == 0 }
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
