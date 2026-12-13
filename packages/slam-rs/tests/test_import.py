@@ -45,10 +45,9 @@ def test_a_frame_without_imu_needs_more_imu(pipeline: PipelineFactory, texture: 
     assert vio.flow_frame() is None
 
 
-def test_a_rig_of_one_camera_is_refused(rig: RigFactory) -> None:
-    """``optical_flow.h:210``: the epipolar filter needs a second camera."""
-    with pytest.raises(ValueError, match="expected 2 cameras, got 1"):
-        _core.Vio(rig(1), _core.VioConfig(), backend="cpu")
+def test_a_rig_of_one_camera_builds_a_monocular_vio(rig: RigFactory) -> None:
+    """One camera and the IMU are a monocular VIO, tracked at the camera's own resolution."""
+    assert _core.Vio(rig(1), _core.VioConfig(), backend="cpu").tracked_resolution == [(FRAME, FRAME)]
 
 
 def test_a_config_the_port_does_not_implement_is_refused(rig: RigFactory) -> None:
