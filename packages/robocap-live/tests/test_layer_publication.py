@@ -7,6 +7,7 @@ from urllib.parse import unquote, urlparse
 
 import pytest
 from rerun.catalog import DatasetEntry, OnDuplicateSegmentLayer, RegistrationOperation, RegistrationResult
+from rerun.chunk import StoreEntry
 
 from robocap_live.apis.hands_layer import publish_layer
 
@@ -28,7 +29,7 @@ class FakeDataset(DatasetEntry):
         self.during_wait: Callable[[], None] | None = None
 
     def register(self, recording_uri: list[str], *, layer_name: str | Sequence[str] = "base", segment_id: list[str] | None = None,
-                 on_duplicate: OnDuplicateSegmentLayer = OnDuplicateSegmentLayer.ERROR, storage_location: str | None = None,
+                 store: Sequence[StoreEntry | tuple[str, str] | None] | None = None, on_duplicate: OnDuplicateSegmentLayer = OnDuplicateSegmentLayer.ERROR, storage_location: str | None = None,
                  object_store_config: str | None = None) -> RegistrationOperation:
         assert layer_name == "hands" and on_duplicate == OnDuplicateSegmentLayer.REPLACE
         assert len(recording_uri) == 1
