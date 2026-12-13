@@ -173,8 +173,7 @@ def read_cameras(path: Path) -> tuple[FormHoiCamera, ...]:
     for index, view in enumerate(VIEWS):
         if (stem := camera_name(view)) not in names:
             raise ValueError(f"{path}: no {stem} among {names}")
-        edex_index = names.index(stem)
-        cam = rig.cameras[edex_index]
+        edex_index, cam = names.index(stem), rig.cameras[names.index(stem)]
         (fx, fy), (cx, cy) = cam.intrinsics.focal, cam.intrinsics.principal
         cameras.append(FormHoiCamera(view, index, edex_index, np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]]), *cam.intrinsics.resolution, np.vstack([cam.transform, [0.0, 0.0, 0.0, 1.0]])))
     if not np.allclose(cameras[0].world_T_cam, np.eye(4)):

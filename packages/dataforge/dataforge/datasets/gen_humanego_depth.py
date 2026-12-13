@@ -38,16 +38,11 @@ from numpy import ndarray
 from serde import serde
 from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
 from simplecv.depth_video import (
-    DEPTH_CHUNK_FRAMES,
     DEPTH_ENCODE_FRAMES,
-    DEPTH_GOP,
-    DEPTH_QP,
     DepthVideo,
     codes_from_meters,
-    encode_depth_av1,
-    encode_depth_batches,
     iter_depth_codes,
-    log_depth_video,
+    log_depth_batches,
     read_depth_video,
 )
 
@@ -210,18 +205,7 @@ def log_depth_node(recording: rr.RecordingStream, *, calibration: CameraCalibrat
 
 
 def send_depth_property(recording: rr.RecordingStream, *, info: DepthInfo, frames: int) -> None:
-    """The ``depth`` recording property: source, codec, frame count and what a value means."""
-    recording.send_property(
-        DEPTH_LAYER,
-        rr.AnyValues(
-            source_topic=pa.array([DEPTH_TOPIC], type=pa.string()),
-            codec=pa.array([info.codec], type=pa.string()),
-            num_frames=pa.array([frames], type=pa.int64()),
-            value=pa.array(
-                [f"z-depth along camera2's optical axis, {MM_PER_CODE:g} mm per code; 0 is no depth (the shipped NaN border)"], type=pa.string()
-            ),
-        ),
-    )
+    recording.send_property(DEPTH_LAYER, rr.AnyValues(source_topic=DEPTH_TOPIC, codec=info.codec, num_frames=frames, value=f"z-depth along camera2's optical axis, {MM_PER_CODE:g} mm per code; 0 is no depth (the shipped NaN border)"))
 
 
 def write_depth_layer(recording: rr.RecordingStream, mcap: Path, *, clock: EpisodeClock, calibration: CameraCalibration, info: DepthInfo) -> int:
@@ -244,15 +228,8 @@ def write_depth_layer(recording: rr.RecordingStream, mcap: Path, *, clock: Episo
     frame_indices: Int64[ndarray, "n"] = clock.frame_indices(stamps)
 
     with ThreadPoolExecutor(max_workers=DECODE_THREADS) as pool:
-        batches = (
-            list(pool.map(lambda frame: depth_codes(frame, info), frames[start : start + DEPTH_ENCODE_FRAMES]))
-            for start in range(0, len(frames), DEPTH_ENCODE_FRAMES)
-        )
-        for rows, samples in encode_depth_batches(batches, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()):
-            log_depth_video(
-                recording, depth_path(), samples, times_ns=times_ns[rows], frame_indices=frame_indices[rows],
-                meter=DEPTH_METER, color_reference=None, chunk_frames=DEPTH_CHUNK_FRAMES, with_static=rows.start == 0, depth_range=DEPTH_RANGE_CODES,
-            )  # fmt: skip
+        batches = (list(pool.map(lambda frame: depth_codes(frame, info), frames[s : s + DEPTH_ENCODE_FRAMES])) for s in range(0, len(frames), DEPTH_ENCODE_FRAMES))
+        log_depth_batches(recording, depth_path(), batches, times_ns=times_ns, frame_indices=frame_indices, meter=DEPTH_METER, color_reference=None, depth_range=DEPTH_RANGE_CODES, scratch=paths.work_root())
     send_depth_property(recording, info=info, frames=len(frames))
     return len(frames)
 
@@ -334,23 +311,11 @@ def write_depth_pinhole_layer(recording: rr.RecordingStream, depth_rrd: Path, *,
     if video.frame_indices is None:
         raise ValueError(f"{depth_rrd}: the depth video has no frame_index")
     frame_indices: Int64[ndarray, "n"] = video.frame_indices
-    for batch, depths in enumerate(batched(iter_depth_codes(video.samples), DEPTH_ENCODE_FRAMES)):  # memory: one batch, not the episode
-        resampled: list[UInt16[ndarray, "gh gw"]] = []
-        for depth in depths:
-            if depth.shape != (info.height, info.width):
-                raise ValueError(f"{depth_rrd}: a depth frame is {depth.shape[1]}x{depth.shape[0]}, not {info.width}x{info.height}")
-            resampled.append(resample_depth(depth, grid_rows, grid_cols))
-        rows: slice = slice(batch * DEPTH_ENCODE_FRAMES, batch * DEPTH_ENCODE_FRAMES + len(resampled))
-        log_depth_video(
-            recording, pinhole_depth_path(), encode_depth_av1(resampled, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()),
-            times_ns=video.times_ns[rows], frame_indices=frame_indices[rows], meter=video.meter, color_reference=None,
-            chunk_frames=DEPTH_CHUNK_FRAMES, depth_range=DEPTH_RANGE_CODES, point_fill_ratio=0.35,  # sparse enough to see the hand meshes inside the cloud
-            with_static=batch == 0,
-        )  # fmt: skip
-    recording.send_property(
-        DEPTH_PINHOLE_LAYER,
-        rr.AnyValues(
-            grid=pa.array([f"{grid.width}x{grid.height}, {grid.fov_deg:g} degrees across"], type=pa.string()),
-            source=pa.array(["depth layer, resampled through camera2_depth's double sphere, nearest pixel"], type=pa.string()),
-        ),
-    )
+    def _resampled(depth: UInt16[ndarray, "h w"]) -> UInt16[ndarray, "gh gw"]:
+        if depth.shape != (info.height, info.width):
+            raise ValueError(f"{depth_rrd}: a depth frame is {depth.shape[1]}x{depth.shape[0]}, not {info.width}x{info.height}")
+        return resample_depth(depth, grid_rows, grid_cols)
+
+    batches = ([_resampled(d) for d in chunk] for chunk in batched(iter_depth_codes(video.samples), DEPTH_ENCODE_FRAMES))
+    log_depth_batches(recording, pinhole_depth_path(), batches, times_ns=video.times_ns, frame_indices=frame_indices, meter=video.meter, color_reference=None, depth_range=DEPTH_RANGE_CODES, point_fill_ratio=0.35, scratch=paths.work_root())
+    recording.send_property(DEPTH_PINHOLE_LAYER, rr.AnyValues(grid=f"{grid.width}x{grid.height}, {grid.fov_deg:g} degrees across", source="depth layer, resampled through camera2_depth's double sphere, nearest pixel"))

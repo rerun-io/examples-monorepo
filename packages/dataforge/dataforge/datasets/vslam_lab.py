@@ -37,7 +37,7 @@ from jaxtyping import Float64, Int64, UInt16
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Intrinsics, PinholeParameters
-from simplecv.depth_video import DEPTH_CHUNK_FRAMES, DEPTH_ENCODE_FRAMES, DEPTH_GOP, DEPTH_QP, codes_from_units, encode_depth_batches, log_depth_video
+from simplecv.depth_video import DEPTH_ENCODE_FRAMES, codes_from_units, log_depth_batches
 from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from dataforge import blueprints, paths, schema, transports, writing
@@ -407,13 +407,8 @@ def log_depth(recording: rr.RecordingStream, directory: Path, frames: FrameIndex
     frame_indices: Int64[ndarray, "n"] = np.arange(frames.times_ns.size, dtype=np.int64)
 
     with ThreadPoolExecutor(max_workers=DEPTH_DECODE_THREADS) as pool:
-        batches = (list(pool.map(codes, frames.paths[start : start + DEPTH_ENCODE_FRAMES])) for start in range(0, frames.times_ns.size, DEPTH_ENCODE_FRAMES))
-        for rows, samples in encode_depth_batches(batches, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()):
-            log_depth_video(
-                recording, schema.depth_path(RIG, camera), samples, times_ns=frames.times_ns[rows], frame_indices=frame_indices[rows],
-                meter=1000.0 / DEPTH_MM_PER_CODE, color_reference=schema.video_path(RIG, camera),
-                chunk_frames=DEPTH_CHUNK_FRAMES, with_static=rows.start == 0, depth_range=DEPTH_RANGE_CODES,
-            )  # fmt: skip
+        batches = (list(pool.map(codes, frames.paths[s : s + DEPTH_ENCODE_FRAMES])) for s in range(0, frames.times_ns.size, DEPTH_ENCODE_FRAMES))
+        log_depth_batches(recording, schema.depth_path(RIG, camera), batches, times_ns=frames.times_ns, frame_indices=frame_indices, meter=1000.0 / DEPTH_MM_PER_CODE, color_reference=schema.video_path(RIG, camera), depth_range=DEPTH_RANGE_CODES, scratch=paths.work_root())
 
 
 class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):

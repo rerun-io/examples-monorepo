@@ -191,8 +191,7 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
 
     def default_blueprint(self) -> rrb.Blueprint: return segment_layout(DRAWN_MODELS, cloud_rigs=(0,))
     def extra_blueprints(self) -> list[tuple[str, rrb.Blueprint]]: return [("soma only", segment_layout(DRAWN_MODELS)), ("depth cloud", segment_layout(DRAWN_MODELS, cloud_rigs=tuple(range(len(fs.VIEWS))), eye=CLOUD_EYE))]
-    def table_blueprint(self) -> rrb.Blueprint:
-        return blueprints.exoego_table_blueprint(rrb.Spatial3DView(name="World", origin="/world", contents=[*world_contents(DRAWN_MODELS), *blueprints.video_exclusions((r, 0) for r in range(len(fs.VIEWS)))], eye_controls=SCENE_EYE, line_grid=NO_GRID), blueprints.camera_view(fs.VIEWS[0], 0, 0, contents=[*pane_contents(0, DRAWN_MODELS), f"- {schema.segmentation_path(0, 0)}/**"]))
+    def table_blueprint(self) -> rrb.Blueprint: return blueprints.exoego_table_blueprint(rrb.Spatial3DView(name="World", origin="/world", contents=[*world_contents(DRAWN_MODELS), *blueprints.video_exclusions((r, 0) for r in range(len(fs.VIEWS)))], eye_controls=SCENE_EYE, line_grid=NO_GRID), blueprints.camera_view(fs.VIEWS[0], 0, 0, contents=[*pane_contents(0, DRAWN_MODELS), f"- {schema.segmentation_path(0, 0)}/**"]))
     def table_fields(self) -> writing.TableFields:
         fields = tuple(writing.TableField(k, n) for k, n in (("property:episode:object_id", "object"), ("property:episode:person_id", "person"), ("property:capture:num_frames", "frames"), ("property:episode:failure_frames", "flagged frames")))
         return writing.TableFields(cards=fields, table=fields)
@@ -217,9 +216,5 @@ def segment_layout(models: tuple[fb.BodyModel, ...], *, cloud_rigs: tuple[int, .
     return rrb.Blueprint(rrb.Vertical(world, rrb.Tabs(*(rrb.Horizontal(*colour((m,)), name=f"Colour + {m.upper()}") for m in models), rrb.Horizontal(*colour((), True), name="Colour + masks"), rrb.Horizontal(*depth, name="Depth"), active_tab=0), row_shares=[1.0, 1.0]), blueprints.time_panel(), collapse_panels=True)
 
 
-def world_contents(models: tuple[fb.BodyModel, ...], *, cloud_rigs: tuple[int, ...] = ()) -> list[str]:
-    return ["+ /world/**", f"- {fl.GROUND_PATH}", *(f"- {schema.depth_path(r, DEPTH_CAM)}" for r in range(len(fs.VIEWS)) if r not in cloud_rigs), *(f"- {schema.segmentation_path(r, 0)}/**" for r in range(len(fs.VIEWS))), *(f"- {schema.body_path(m)}/**" for m in BODY_MODELS if m not in models)]
-
-
-def pane_contents(rig: int, models: tuple[fb.BodyModel, ...]) -> list[str]:
-    return ["+ /world/**", *(f"- {schema.cam_path(o, c)}/**" for o in range(len(fs.VIEWS)) for c in (0, DEPTH_CAM) if (o, c) != (rig, 0)), f"- {fl.GROUND_PATH}", f"- {fl.FLOOR_PATH}", *(f"- {schema.body_path(m)}/**" for m in BODY_MODELS if m not in models)]
+def world_contents(models: tuple[fb.BodyModel, ...], *, cloud_rigs: tuple[int, ...] = ()) -> list[str]: return ["+ /world/**", f"- {fl.GROUND_PATH}", *(f"- {schema.depth_path(r, DEPTH_CAM)}" for r in range(len(fs.VIEWS)) if r not in cloud_rigs), *(f"- {schema.segmentation_path(r, 0)}/**" for r in range(len(fs.VIEWS))), *(f"- {schema.body_path(m)}/**" for m in BODY_MODELS if m not in models)]
+def pane_contents(rig: int, models: tuple[fb.BodyModel, ...]) -> list[str]: return ["+ /world/**", *(f"- {schema.cam_path(o, c)}/**" for o in range(len(fs.VIEWS)) for c in (0, DEPTH_CAM) if (o, c) != (rig, 0)), f"- {fl.GROUND_PATH}", f"- {fl.FLOOR_PATH}", *(f"- {schema.body_path(m)}/**" for m in BODY_MODELS if m not in models)]

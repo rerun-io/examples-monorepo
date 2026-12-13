@@ -305,16 +305,7 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
     """Small columnar layers compacted before publication; mesh layers must keep their boundaries."""
 
     @contextmanager
-    def layer_recording(
-        self,
-        identity: SequenceIdentity,
-        layer: str,
-        target: Path,
-        blueprint: rrb.Blueprint | None = None,
-        *,
-        started_at: str | None = None,
-        exclusive: bool = False,
-    ) -> Iterator[rr.RecordingStream]:
+    def layer_recording(self, identity: SequenceIdentity, layer: str, target: Path, blueprint: rrb.Blueprint | None = None, *, started_at: str | None = None, exclusive: bool = False) -> Iterator[rr.RecordingStream]:
         """Open one layer's atomic recording (``writing.atomic_recording``); on a clean exit it gets its run record
         (:mod:`simplecv.run_record`), timed from the sequence's start: ``started_at`` (ISO 8601) for a caller that times
         each segment itself (``dataforge-soma-x``), else the dataset's own timer.
@@ -362,9 +353,7 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
             raise ValueError(f"{type(self).__name__} listed {row.key} without a size and fetches none")
         return row.size_bytes
 
-    def raw_present(self, row: RemoteSequence) -> bool:
-        """Whether every file in ``row.files`` already exists under ``raw_root`` (empty ``files`` counts as absent)."""
-        return bool(row.files) and all((self.raw_root / name).exists() for name in row.files)
+    def raw_present(self, row: RemoteSequence) -> bool: return bool(row.files) and all((self.raw_root / name).exists() for name in row.files)
 
     @abstractmethod
     def discover(self) -> list[tuple[SequenceIdentity, SourceT]]:

@@ -119,13 +119,8 @@ def write_depth_layer(recording: rr.RecordingStream, episode: FormHoiEpisode) ->
     for cam in episode.cameras:
         check_sidecar(episode, cam)
         lt.log_camera_node(recording, cam.rig, DEPTH_CAM, depth_camera(cam), name=f"{cam.name}_depth", kind="depth", image_plane_distance=0.2)
-        batches = batched(iter_depth_pixels(episode.depth_video_path(cam.view), expected_shape=(cam.height // DEPTH_SCALE, cam.width // DEPTH_SCALE)), dv.DEPTH_ENCODE_FRAMES)
-        written = 0
-        for rows, samples in dv.encode_depth_batches(([depth_codes(p) for p in b] for b in batches), qp=dv.DEPTH_QP, gop=dv.DEPTH_GOP, scratch=paths.work_root()):
-            if rows.stop > episode.count:
-                raise ValueError(f"{episode.sequence_id}/{cam.name}: depth MKV exceeds {episode.count} frames")
-            dv.log_depth_video(recording, schema.depth_path(cam.rig, DEPTH_CAM), samples, times_ns=episode.times_ns[rows], frame_indices=episode.frame_indices[rows], meter=DEPTH_METER, color_reference=schema.video_path(cam.rig, 0), chunk_frames=dv.DEPTH_CHUNK_FRAMES, depth_range=(0.0, 8.0 * DEPTH_METER), with_static=rows.start == 0)
-            written = rows.stop
+        batches = ([depth_codes(p) for p in b] for b in batched(iter_depth_pixels(episode.depth_video_path(cam.view), expected_shape=(cam.height // DEPTH_SCALE, cam.width // DEPTH_SCALE)), dv.DEPTH_ENCODE_FRAMES))
+        written = dv.log_depth_batches(recording, schema.depth_path(cam.rig, DEPTH_CAM), batches, times_ns=episode.times_ns, frame_indices=episode.frame_indices, meter=DEPTH_METER, color_reference=schema.video_path(cam.rig, 0), depth_range=(0.0, 8.0 * DEPTH_METER), scratch=paths.work_root())
         if written != episode.count:
             raise ValueError(f"{episode.sequence_id}/{cam.name}: {written} depth frames, expected {episode.count}")
         total += written

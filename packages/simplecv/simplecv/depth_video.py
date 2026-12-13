@@ -425,3 +425,18 @@ def encode_depth_batches(batches: Iterable[Sequence[UInt16[ndarray, "h w"]]], *,
             pending = (rows, fut)
         if pending is not None:
             yield pending[0], pending[1].result()
+
+
+def log_depth_batches(
+    recording: rr.RecordingStream, entity: str, batches: Iterable[Sequence[UInt16[ndarray, "h w"]]], *,
+    times_ns: Int64[ndarray, "n"], frame_indices: Int64[ndarray, "n"] | None, meter: float,
+    color_reference: str | None, qp: int = DEPTH_QP, gop: int = DEPTH_GOP, chunk_frames: int = DEPTH_CHUNK_FRAMES,
+    depth_range: tuple[float, float] | None = None, point_fill_ratio: float | None = None, scratch: Path | None = None,
+) -> int:
+    written = 0
+    for rows, samples in encode_depth_batches(batches, qp=qp, gop=gop, scratch=scratch):
+        if rows.stop > len(times_ns):
+            raise ValueError(f"{entity}: depth frames exceed {len(times_ns)} timestamps")
+        log_depth_video(recording, entity, samples, times_ns=times_ns[rows], frame_indices=None if frame_indices is None else frame_indices[rows], meter=meter, color_reference=color_reference, chunk_frames=chunk_frames, depth_range=depth_range, point_fill_ratio=point_fill_ratio, with_static=rows.start == 0)
+        written = rows.stop
+    return written
