@@ -443,7 +443,7 @@ unsafe fn accumulate_compact_qj_neon_f32(
     xs: &[f32],
     qj: &mut [f32],
 ) {
-    use std::arch::aarch64::{vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
+    use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
     let m = qj.len();
     let qp = qj.as_mut_ptr();
     let ncols = xs.len();
@@ -454,8 +454,8 @@ unsafe fn accumulate_compact_qj_neon_f32(
         let mut col_ptr = compact.add(r);
         for &x in xs {
             let vx = vdupq_n_f32(x);
-            a0 = vfmaq_f32(a0, vld1q_f32(col_ptr), vx);
-            a1 = vfmaq_f32(a1, vld1q_f32(col_ptr.add(4)), vx);
+            a0 = vaddq_f32(a0, vmulq_f32(vld1q_f32(col_ptr), vx));
+            a1 = vaddq_f32(a1, vmulq_f32(vld1q_f32(col_ptr.add(4)), vx));
             col_ptr = col_ptr.add(num_rows);
         }
         vst1q_f32(qp.add(r), a0);
@@ -467,7 +467,7 @@ unsafe fn accumulate_compact_qj_neon_f32(
         let mut col_ptr = compact.add(r);
         for &x in xs {
             let vx = vdupq_n_f32(x);
-            a0 = vfmaq_f32(a0, vld1q_f32(col_ptr), vx);
+            a0 = vaddq_f32(a0, vmulq_f32(vld1q_f32(col_ptr), vx));
             col_ptr = col_ptr.add(num_rows);
         }
         vst1q_f32(qp.add(r), a0);
@@ -487,7 +487,7 @@ unsafe fn accumulate_compact_qj_neon_f32(
 
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn accumulate_compact_qj_avx2_f32(
     compact: *const f32,
     num_rows: usize,
@@ -495,32 +495,19 @@ unsafe fn accumulate_compact_qj_avx2_f32(
     qj: &mut [f32],
 ) {
     use std::arch::x86_64::{
-        _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps,
-        _mm_fmadd_ps, _mm_loadu_ps, _mm_set1_ps, _mm_setzero_ps, _mm_storeu_ps,
+        _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps,
+        _mm256_storeu_ps, _mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_setzero_ps,
+        _mm_storeu_ps,
     };
     let m = qj.len();
     let qp = qj.as_mut_ptr();
     let mut r = 0usize;
-    while r + 16 <= m {
-        let mut a0 = _mm256_setzero_ps();
-        let mut a1 = _mm256_setzero_ps();
-        let mut col_ptr = compact.add(r);
-        for &x in xs {
-            let vx = _mm256_set1_ps(x);
-            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(col_ptr), vx, a0);
-            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(col_ptr.add(8)), vx, a1);
-            col_ptr = col_ptr.add(num_rows);
-        }
-        _mm256_storeu_ps(qp.add(r), a0);
-        _mm256_storeu_ps(qp.add(r + 8), a1);
-        r += 16;
-    }
-    if r + 8 <= m {
+    while r + 8 <= m {
         let mut a0 = _mm256_setzero_ps();
         let mut col_ptr = compact.add(r);
         for &x in xs {
             let vx = _mm256_set1_ps(x);
-            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(col_ptr), vx, a0);
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_loadu_ps(col_ptr), vx));
             col_ptr = col_ptr.add(num_rows);
         }
         _mm256_storeu_ps(qp.add(r), a0);
@@ -531,7 +518,7 @@ unsafe fn accumulate_compact_qj_avx2_f32(
         let mut col_ptr = compact.add(r);
         for &x in xs {
             let vx = _mm_set1_ps(x);
-            a0 = _mm_fmadd_ps(_mm_loadu_ps(col_ptr), vx, a0);
+            a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(col_ptr), vx));
             col_ptr = col_ptr.add(num_rows);
         }
         _mm_storeu_ps(qp.add(r), a0);
@@ -549,7 +536,8 @@ unsafe fn accumulate_compact_qj_avx2_f32(
     }
 }
 
-/// Column-major FMA `qj[0..m] = compact[0..m, 0..active_cols.len()] * pose_inc[active_cols]`.
+/// Column-major non-FMA `qj[0..m] = compact[0..m, 0..active_cols.len()] * pose_inc[active_cols]`,
+/// bit-exact with left-to-right per-row dot products.
 #[inline]
 fn accumulate_compact_qj<S: Scalar>(
     compact: &[S],
@@ -588,7 +576,7 @@ fn accumulate_compact_qj<S: Scalar>(
             return;
         }
         #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        if std::is_x86_feature_detected!("avx2") {
             unsafe {
                 accumulate_compact_qj_avx2_f32(compact_ptr, num_rows, xs, qj_f32);
             }

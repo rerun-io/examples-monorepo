@@ -145,7 +145,7 @@ fn reflect_col<S: Scalar>(
 
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn reflect_cols_avx2_f32(
     data: &mut [f32],
     rows: usize,
@@ -154,93 +154,14 @@ unsafe fn reflect_cols_avx2_f32(
     mut spans: Option<&mut [(usize, usize)]>,
 ) {
     use std::arch::x86_64::{
-        _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
-        _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm_add_ps, _mm_fmadd_ps,
-        _mm_loadu_ps, _mm_set1_ps, _mm_storeu_ps,
-    };
-    let fold8 = |acc8| {
-        let s4 = _mm_add_ps(_mm256_castps256_ps128(acc8), _mm256_extractf128_ps(acc8, 1));
-        let mut lanes = [0.0f32; 4];
-        _mm_storeu_ps(lanes.as_mut_ptr(), s4);
-        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+        _mm256_add_ps, _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_loadu_ps,
+        _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm_add_ps,
+        _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps,
     };
     let end_row = start_row + axis.len();
     let ax_base = axis.as_ptr();
-    let len = axis.len();
-    let ncols = data.len() / rows;
-    let base_ptr = data.as_mut_ptr();
-    let mut c = 0usize;
-    while c + 4 <= ncols {
-        let dense4 = match &spans {
-            None => true,
-            Some(s) => (0..4).all(|k| s[c + k].0 <= start_row && s[c + k].1 >= end_row),
-        };
-        if !dense4 {
-            break;
-        }
-        let c0 = base_ptr.add(c * rows + start_row);
-        let c1 = base_ptr.add((c + 1) * rows + start_row);
-        let c2 = base_ptr.add((c + 2) * rows + start_row);
-        let c3 = base_ptr.add((c + 3) * rows + start_row);
-        let mut a0 = _mm256_setzero_ps();
-        let mut a1 = _mm256_setzero_ps();
-        let mut a2 = _mm256_setzero_ps();
-        let mut a3 = _mm256_setzero_ps();
-        let mut i = 0usize;
-        while i + 8 <= len {
-            let xv = _mm256_loadu_ps(ax_base.add(i));
-            a0 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(c0.add(i)), a0);
-            a1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(c1.add(i)), a1);
-            a2 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(c2.add(i)), a2);
-            a3 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(c3.add(i)), a3);
-            i += 8;
-        }
-        let (mut d0, mut d1, mut d2, mut d3) = (fold8(a0), fold8(a1), fold8(a2), fold8(a3));
-        while i < len {
-            let xv = *ax_base.add(i);
-            d0 += xv * *c0.add(i);
-            d1 += xv * *c1.add(i);
-            d2 += xv * *c2.add(i);
-            d3 += xv * *c3.add(i);
-            i += 1;
-        }
-        let (f0, f1, f2, f3) = (-2.0f32 * d0, -2.0f32 * d1, -2.0f32 * d2, -2.0f32 * d3);
-        let (vf0, vf1, vf2, vf3) = (
-            _mm256_set1_ps(f0),
-            _mm256_set1_ps(f1),
-            _mm256_set1_ps(f2),
-            _mm256_set1_ps(f3),
-        );
-        let mut j = 0usize;
-        while j + 8 <= len {
-            let xv = _mm256_loadu_ps(ax_base.add(j));
-            _mm256_storeu_ps(c0.add(j), _mm256_fmadd_ps(vf0, xv, _mm256_loadu_ps(c0.add(j))));
-            _mm256_storeu_ps(c1.add(j), _mm256_fmadd_ps(vf1, xv, _mm256_loadu_ps(c1.add(j))));
-            _mm256_storeu_ps(c2.add(j), _mm256_fmadd_ps(vf2, xv, _mm256_loadu_ps(c2.add(j))));
-            _mm256_storeu_ps(c3.add(j), _mm256_fmadd_ps(vf3, xv, _mm256_loadu_ps(c3.add(j))));
-            j += 8;
-        }
-        if j + 4 <= len {
-            let xv = _mm_loadu_ps(ax_base.add(j));
-            _mm_storeu_ps(c0.add(j), _mm_fmadd_ps(_mm_set1_ps(f0), xv, _mm_loadu_ps(c0.add(j))));
-            _mm_storeu_ps(c1.add(j), _mm_fmadd_ps(_mm_set1_ps(f1), xv, _mm_loadu_ps(c1.add(j))));
-            _mm_storeu_ps(c2.add(j), _mm_fmadd_ps(_mm_set1_ps(f2), xv, _mm_loadu_ps(c2.add(j))));
-            _mm_storeu_ps(c3.add(j), _mm_fmadd_ps(_mm_set1_ps(f3), xv, _mm_loadu_ps(c3.add(j))));
-            j += 4;
-        }
-        while j < len {
-            let xv = *ax_base.add(j);
-            *c0.add(j) += f0 * xv;
-            *c1.add(j) += f1 * xv;
-            *c2.add(j) += f2 * xv;
-            *c3.add(j) += f3 * xv;
-            j += 1;
-        }
-        c += 4;
-    }
-    for col_idx in c..ncols {
-        let col_full = &mut data[col_idx * rows..(col_idx + 1) * rows];
-        let span = spans.as_deref_mut().map(|s| &mut s[col_idx]);
+    for (c, col_full) in data.chunks_exact_mut(rows).enumerate() {
+        let span = spans.as_deref_mut().map(|s| &mut s[c]);
         let (lo, hi, skip_zero) = match &span {
             Some(s) => {
                 let (raw_lo, raw_hi) = (start_row.max(s.0), end_row.min(s.1));
@@ -258,10 +179,17 @@ unsafe fn reflect_cols_avx2_f32(
         let mut i = 0usize;
         let mut acc8 = _mm256_setzero_ps();
         while i + 8 <= n {
-            acc8 = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(i)), _mm256_loadu_ps(c_ptr.add(i)), acc8);
+            acc8 = _mm256_add_ps(acc8, _mm256_mul_ps(_mm256_loadu_ps(a_ptr.add(i)), _mm256_loadu_ps(c_ptr.add(i))));
             i += 8;
         }
-        let mut dot = fold8(acc8);
+        let s4 = _mm_add_ps(_mm256_castps256_ps128(acc8), _mm256_extractf128_ps(acc8, 1));
+        let mut lanes = [0.0f32; 4];
+        _mm_storeu_ps(lanes.as_mut_ptr(), s4);
+        let mut dot = 0.0f32;
+        dot += lanes[0];
+        dot += lanes[1];
+        dot += lanes[2];
+        dot += lanes[3];
         while i < n {
             dot += *a_ptr.add(i) * *c_ptr.add(i);
             i += 1;
@@ -272,15 +200,16 @@ unsafe fn reflect_cols_avx2_f32(
         let factor = -2.0f32 * dot;
         let vf8 = _mm256_set1_ps(factor);
         let dst = col_full.as_mut_ptr().add(start_row);
+        let len = axis.len();
         let mut j = 0usize;
         while j + 8 <= len {
-            let v = _mm256_fmadd_ps(vf8, _mm256_loadu_ps(ax_base.add(j)), _mm256_loadu_ps(dst.add(j)));
+            let v = _mm256_add_ps(_mm256_loadu_ps(dst.add(j)), _mm256_mul_ps(vf8, _mm256_loadu_ps(ax_base.add(j))));
             _mm256_storeu_ps(dst.add(j), v);
             j += 8;
         }
         if j + 4 <= len {
             let vf4 = _mm_set1_ps(factor);
-            let v = _mm_fmadd_ps(vf4, _mm_loadu_ps(ax_base.add(j)), _mm_loadu_ps(dst.add(j)));
+            let v = _mm_add_ps(_mm_loadu_ps(dst.add(j)), _mm_mul_ps(vf4, _mm_loadu_ps(ax_base.add(j))));
             _mm_storeu_ps(dst.add(j), v);
             j += 4;
         }
@@ -304,13 +233,17 @@ unsafe fn reflect_cols_neon_f32(
     axis: &[f32],
     mut spans: Option<&mut [(usize, usize)]>,
 ) {
-    use std::arch::aarch64::{vaddq_f32, vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
+    use std::arch::aarch64::{
+        vaddq_f32, vdupq_n_f32, vgetq_lane_f32, vld1q_f32, vmulq_f32, vst1q_f32,
+    };
     let end_row = start_row + axis.len();
     let ax_base = axis.as_ptr();
     let len = axis.len();
     let ncols = data.len() / rows;
     let base_ptr = data.as_mut_ptr();
     let mut c = 0usize;
+    // Batch 4 dense columns at once when none of the 4 can be skipped by span pruning,
+    // sharing `axis` loads 4x while preserving exact 8-way non-FMA dot order.
     while c + 4 <= ncols {
         let dense4 = match &spans {
             None => true,
@@ -338,29 +271,30 @@ unsafe fn reflect_cols_neon_f32(
         while i + 8 <= len {
             let x0 = vld1q_f32(ax_base.add(i));
             let x1 = vld1q_f32(ax_base.add(i + 4));
-            a0_0 = vfmaq_f32(a0_0, x0, vld1q_f32(c0.add(i)));
-            a0_1 = vfmaq_f32(a0_1, x1, vld1q_f32(c0.add(i + 4)));
-            a1_0 = vfmaq_f32(a1_0, x0, vld1q_f32(c1.add(i)));
-            a1_1 = vfmaq_f32(a1_1, x1, vld1q_f32(c1.add(i + 4)));
-            a2_0 = vfmaq_f32(a2_0, x0, vld1q_f32(c2.add(i)));
-            a2_1 = vfmaq_f32(a2_1, x1, vld1q_f32(c2.add(i + 4)));
-            a3_0 = vfmaq_f32(a3_0, x0, vld1q_f32(c3.add(i)));
-            a3_1 = vfmaq_f32(a3_1, x1, vld1q_f32(c3.add(i + 4)));
+            a0_0 = vaddq_f32(a0_0, vmulq_f32(x0, vld1q_f32(c0.add(i))));
+            a0_1 = vaddq_f32(a0_1, vmulq_f32(x1, vld1q_f32(c0.add(i + 4))));
+            a1_0 = vaddq_f32(a1_0, vmulq_f32(x0, vld1q_f32(c1.add(i))));
+            a1_1 = vaddq_f32(a1_1, vmulq_f32(x1, vld1q_f32(c1.add(i + 4))));
+            a2_0 = vaddq_f32(a2_0, vmulq_f32(x0, vld1q_f32(c2.add(i))));
+            a2_1 = vaddq_f32(a2_1, vmulq_f32(x1, vld1q_f32(c2.add(i + 4))));
+            a3_0 = vaddq_f32(a3_0, vmulq_f32(x0, vld1q_f32(c3.add(i))));
+            a3_1 = vaddq_f32(a3_1, vmulq_f32(x1, vld1q_f32(c3.add(i + 4))));
             i += 8;
         }
-        if i + 4 <= len {
-            let x0 = vld1q_f32(ax_base.add(i));
-            a0_0 = vfmaq_f32(a0_0, x0, vld1q_f32(c0.add(i)));
-            a1_0 = vfmaq_f32(a1_0, x0, vld1q_f32(c1.add(i)));
-            a2_0 = vfmaq_f32(a2_0, x0, vld1q_f32(c2.add(i)));
-            a3_0 = vfmaq_f32(a3_0, x0, vld1q_f32(c3.add(i)));
-            i += 4;
-        }
+        let fold = |v0, v1| {
+            let s = vaddq_f32(v0, v1);
+            let mut d = 0.0f32;
+            d += vgetq_lane_f32(s, 0);
+            d += vgetq_lane_f32(s, 1);
+            d += vgetq_lane_f32(s, 2);
+            d += vgetq_lane_f32(s, 3);
+            d
+        };
         let (mut d0, mut d1, mut d2, mut d3) = (
-            vaddvq_f32(vaddq_f32(a0_0, a0_1)),
-            vaddvq_f32(vaddq_f32(a1_0, a1_1)),
-            vaddvq_f32(vaddq_f32(a2_0, a2_1)),
-            vaddvq_f32(vaddq_f32(a3_0, a3_1)),
+            fold(a0_0, a0_1),
+            fold(a1_0, a1_1),
+            fold(a2_0, a2_1),
+            fold(a3_0, a3_1),
         );
         while i < len {
             let xv = *ax_base.add(i);
@@ -379,25 +313,12 @@ unsafe fn reflect_cols_neon_f32(
                 vdupq_n_f32(f3),
             );
             let mut j = 0usize;
-            while j + 8 <= len {
-                let x0 = vld1q_f32(ax_base.add(j));
-                let x1 = vld1q_f32(ax_base.add(j + 4));
-                vst1q_f32(c0.add(j), vfmaq_f32(vld1q_f32(c0.add(j)), vf0, x0));
-                vst1q_f32(c0.add(j + 4), vfmaq_f32(vld1q_f32(c0.add(j + 4)), vf0, x1));
-                vst1q_f32(c1.add(j), vfmaq_f32(vld1q_f32(c1.add(j)), vf1, x0));
-                vst1q_f32(c1.add(j + 4), vfmaq_f32(vld1q_f32(c1.add(j + 4)), vf1, x1));
-                vst1q_f32(c2.add(j), vfmaq_f32(vld1q_f32(c2.add(j)), vf2, x0));
-                vst1q_f32(c2.add(j + 4), vfmaq_f32(vld1q_f32(c2.add(j + 4)), vf2, x1));
-                vst1q_f32(c3.add(j), vfmaq_f32(vld1q_f32(c3.add(j)), vf3, x0));
-                vst1q_f32(c3.add(j + 4), vfmaq_f32(vld1q_f32(c3.add(j + 4)), vf3, x1));
-                j += 8;
-            }
-            if j + 4 <= len {
+            while j + 4 <= len {
                 let xv = vld1q_f32(ax_base.add(j));
-                vst1q_f32(c0.add(j), vfmaq_f32(vld1q_f32(c0.add(j)), vf0, xv));
-                vst1q_f32(c1.add(j), vfmaq_f32(vld1q_f32(c1.add(j)), vf1, xv));
-                vst1q_f32(c2.add(j), vfmaq_f32(vld1q_f32(c2.add(j)), vf2, xv));
-                vst1q_f32(c3.add(j), vfmaq_f32(vld1q_f32(c3.add(j)), vf3, xv));
+                vst1q_f32(c0.add(j), vaddq_f32(vld1q_f32(c0.add(j)), vmulq_f32(vf0, xv)));
+                vst1q_f32(c1.add(j), vaddq_f32(vld1q_f32(c1.add(j)), vmulq_f32(vf1, xv)));
+                vst1q_f32(c2.add(j), vaddq_f32(vld1q_f32(c2.add(j)), vmulq_f32(vf2, xv)));
+                vst1q_f32(c3.add(j), vaddq_f32(vld1q_f32(c3.add(j)), vmulq_f32(vf3, xv)));
                 j += 4;
             }
             while j < len {
@@ -460,7 +381,6 @@ fn reflect_cols<S: Scalar>(
     #[allow(unsafe_code)]
     if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>()
         && std::is_x86_feature_detected!("avx2")
-        && std::is_x86_feature_detected!("fma")
     {
         // SAFETY: TypeId guarantees `S == f32`, and runtime detection confirmed AVX2.
         unsafe {
