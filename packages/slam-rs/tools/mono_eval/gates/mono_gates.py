@@ -318,7 +318,7 @@ def segment(c: Config, path: Path, gt: Path, stereo: bool = False) -> list[Score
     from tempfile import TemporaryFile
 
     from slam_rs import _core
-    from slam_rs.catalog_feed import LocalSegment, dataset_rig, open_segment
+    from slam_rs.catalog_feed import LocalSegment, open_segment
     from slam_rs.config import load_slam_config
     from slam_rs.reference import load_benchmarks, resolved_flow_config
 
@@ -337,7 +337,7 @@ def segment(c: Config, path: Path, gt: Path, stereo: bool = False) -> list[Score
             }
         )
     results: list[Score] = []
-    with open_segment(LocalSegment(path, gt, None), profile=dataset_rig(settings.dataset(listed.dataset_name)), decode_device="cpu") as feed:
+    with open_segment(LocalSegment(path, gt, None), decode_device="cpu") as feed:
         cameras = feed.cameras if stereo else feed.cameras[:1]
         calib = _core.Calibration.from_catalog(cameras, feed.imu).to_json()
         first, last = int(feed.frame_t_ns[0]), int(feed.frame_t_ns[-1])
