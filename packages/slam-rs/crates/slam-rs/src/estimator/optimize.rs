@@ -74,6 +74,10 @@ pub(super) const STEP_TOLERANCE: f64 = 1e-4;
 /// sitting cleanly above `f32` QR/Cholesky noise while matching full accuracy.
 pub(super) const STEP_TOLERANCE_F32: f64 = 1e-3;
 
+/// Relative cost-decrease threshold that gates the looser `f32` `1e-3` step
+/// stop so sub-mm stationary updates continue while cost is still dropping.
+const RELATIVE_COST_DROP_F32: f64 = 1e-2;
+
 #[inline]
 pub(super) fn step_tolerance<S: Scalar>(cameras: usize) -> S {
     if cameras >= 2 && std::mem::size_of::<S>() == std::mem::size_of::<f32>() {
@@ -81,6 +85,21 @@ pub(super) fn step_tolerance<S: Scalar>(cameras: usize) -> S {
     } else {
         S::from_literal(STEP_TOLERANCE)
     }
+}
+
+/// Convergence test for the sliding-window LM solve.
+#[inline]
+fn window_lm_converged<S: Scalar>(
+    f_diff: S,
+    error_total: S,
+    step_norminf: S,
+    cameras: usize,
+) -> bool {
+    let step_tol = step_tolerance::<S>(cameras);
+    let f32_step_converged = step_norminf < step_tol
+        && f_diff > S::zero()
+        && f_diff < error_total * S::from_literal(RELATIVE_COST_DROP_F32);
+    lm_converged(f_diff, step_norminf, S::from_literal(STEP_TOLERANCE)) || f32_step_converged
 }
 
 /// `H.diagonal().segment<POSE_SIZE>(idx).array() = 1e20`, the value
@@ -401,7 +420,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                     damping.accept(relative_decrease);
                     it += 1;
 
-                    if lm_converged(f_diff, step_norminf, step_tolerance::<S>(ba.cameras().len())) {
+                    if window_lm_converged(f_diff, error_total, step_norminf, ba.cameras().len()) {
                         termination = Some(LmTermination::Converged);
                     }
                     // leave the inner loop and re-linearize.
@@ -759,5 +778,18 @@ mod tests {
         assert!(inc[0].is_finite());
         assert_eq!(lm.lambda, 40.0);
         assert_eq!(lm.lambda_vee, 4.0);
+    }
+
+    #[test]
+    fn f32_looser_step_stop_requires_small_relative_cost_drop() {
+        // Sub-mm step (5e-4 < 1e-3) while cost still drops by 2% must continue.
+        assert!(!window_lm_converged(2.0f32, 100.0f32, 5e-4f32, 2));
+        // Once relative cost drop is below 1%, the looser f32 step stop fires.
+        assert!(window_lm_converged(0.5f32, 100.0f32, 5e-4f32, 2));
+        // Unconditional 1e-4 step stop still fires regardless of cost drop.
+        assert!(window_lm_converged(50.0f32, 100.0f32, 5e-5f32, 2));
+        // Mono (1 camera) and f64 never use the looser 1e-3 threshold.
+        assert!(!window_lm_converged(0.5f32, 100.0f32, 5e-4f32, 1));
+        assert!(!window_lm_converged(0.5f64, 100.0f64, 5e-4f64, 2));
     }
 }
