@@ -124,6 +124,8 @@ impl<S: Scalar> Default for IntegratedImuMeasurement<S> {
     }
 }
 
+type KinematicStep<S> = (NavState<S>, S, Matrix3<S>, Vector3<S>);
+
 impl<S: Scalar> IntegratedImuMeasurement<S> {
     /// An empty measurement starting at `start_timestamp_ns`, linearized about the two
     /// biases.
@@ -190,14 +192,12 @@ impl<S: Scalar> IntegratedImuMeasurement<S> {
         Ok((next_state, j))
     }
 
-    // The caller owns finite-value validation. Integration validates the final
-    // covariance and bias Jacobians, which also expose non-finite step Jacobians.
-    fn propagate_step(
+    fn propagate_kinematic(
         curr_state: &NavState<S>,
         timestamp_ns: i64,
         accel: &Vector3<S>,
         gyro: &Vector3<S>,
-    ) -> Result<(NavState<S>, PropagationJacobians<S>), SensorError> {
+    ) -> Result<KinematicStep<S>, SensorError> {
         // Refuse duplicate or reordered samples before they create a singular measurement.
         if timestamp_ns <= curr_state.timestamp_ns {
             return Err(SensorError::NonMonotonicSample {
@@ -212,13 +212,11 @@ impl<S: Scalar> IntegratedImuMeasurement<S> {
             },
         )?;
         let dt: S = S::from_literal(dt_ns as f64) * S::from_literal(1e-9);
-
         // Deviation 1: the acceleration is rotated by the *midpoint* rotation.
         let r_w_i_new_2: Rotation3<S> =
             curr_state.t_w_i.rotation * Rotation3::exp(&(*gyro * (S::from_literal(0.5) * dt)));
         let rr_w_i_new_2: Matrix3<S> = r_w_i_new_2.matrix();
         let accel_world: Vector3<S> = rr_w_i_new_2 * accel;
-
         let mut next_state: NavState<S> = NavState {
             timestamp_ns,
             t_w_i: curr_state.t_w_i,
@@ -229,6 +227,19 @@ impl<S: Scalar> IntegratedImuMeasurement<S> {
         next_state.t_w_i.translation = curr_state.t_w_i.translation
             + curr_state.vel_w_i * dt
             + accel_world * S::from_literal(0.5) * dt * dt;
+        Ok((next_state, dt, rr_w_i_new_2, accel_world))
+    }
+
+    // The caller owns finite-value validation. Integration validates the final
+    // covariance and bias Jacobians, which also expose non-finite step Jacobians.
+    fn propagate_step(
+        curr_state: &NavState<S>,
+        timestamp_ns: i64,
+        accel: &Vector3<S>,
+        gyro: &Vector3<S>,
+    ) -> Result<(NavState<S>, PropagationJacobians<S>), SensorError> {
+        let (next_state, dt, rr_w_i_new_2, accel_world) =
+            Self::propagate_kinematic(curr_state, timestamp_ns, accel, gyro)?;
 
         // Only the *diagonal* of the (0,6) block is set, so the port
         // writes three entries rather than a scaled identity.
@@ -303,6 +314,58 @@ impl<S: Scalar> IntegratedImuMeasurement<S> {
         )
     }
 
+    #[allow(clippy::op_ref)] // Reuse each Jacobian across covariance and bias products.
+    fn integrate_calibrated_inner(
+        &mut self,
+        sample_timestamp_ns: i64,
+        accel: &Vector3<S>,
+        gyro: &Vector3<S>,
+        noise: Option<&ImuNoise<S>>,
+    ) -> Result<(), SensorError> {
+        // relative time, bias removed at the linearization point.
+        let timestamp_ns: i64 = sample_timestamp_ns
+            .checked_sub(self.start_timestamp_ns)
+            .ok_or(SensorError::TimestampOverflow {
+                a_ns: sample_timestamp_ns,
+                b_ns: self.start_timestamp_ns,
+            })?;
+        let (accel, gyro) = (accel - self.bias_accel_lin, gyro - self.bias_gyro_lin);
+        if !accel.as_slice().iter().chain(gyro.as_slice()).all(|v| v.is_finite()) {
+            return Err(SensorError::NonFiniteInput);
+        }
+        let Some(noise) = noise else {
+            let (next_state, ..) =
+                Self::propagate_kinematic(&self.delta_state, timestamp_ns, &accel, &gyro)?;
+            if !next_state
+                .t_w_i
+                .translation
+                .as_slice()
+                .iter()
+                .chain(next_state.vel_w_i.as_slice())
+                .chain(next_state.t_w_i.rotation.quaternion().coords.as_slice())
+                .all(|v| v.is_finite())
+            {
+                return Err(SensorError::NonFiniteResult);
+            }
+            self.delta_state = next_state;
+            return Ok(());
+        };
+        let (new_state, j) = Self::propagate_step(&self.delta_state, timestamp_ns, &accel, &gyro)?;
+        let cov = &j.d_next_d_curr * &self.cov * j.d_next_d_curr.transpose()
+            + &j.d_next_d_accel * Matrix3::from_diagonal(&noise.accel_cov) * j.d_next_d_accel.transpose()
+            + &j.d_next_d_gyro * Matrix3::from_diagonal(&noise.gyro_cov) * j.d_next_d_gyro.transpose();
+        let d_state_d_ba = -j.d_next_d_accel + &j.d_next_d_curr * &self.d_state_d_ba;
+        let d_state_d_bg = -j.d_next_d_gyro + &j.d_next_d_curr * &self.d_state_d_bg;
+        if !all_finite(&new_state, &cov, &d_state_d_ba, &d_state_d_bg) {
+            return Err(SensorError::NonFiniteResult);
+        }
+        self.delta_state = new_state;
+        self.cov = cov;
+        self.d_state_d_ba = d_state_d_ba;
+        self.d_state_d_bg = d_state_d_bg;
+        Ok(())
+    }
+
     /// The same fold, with the sample already in `Scalar`.
     ///
     /// The backend needs this: `popFromImuDataQueue` casts to `Scalar`
@@ -314,7 +377,6 @@ impl<S: Scalar> IntegratedImuMeasurement<S> {
     /// # Errors
     ///
     /// [`SensorError`] as [`Self::integrate`].
-    #[allow(clippy::op_ref)] // Reuse each Jacobian across covariance and bias products.
     pub fn integrate_calibrated(
         &mut self,
         sample_timestamp_ns: i64,
@@ -322,48 +384,7 @@ impl<S: Scalar> IntegratedImuMeasurement<S> {
         gyro: &Vector3<S>,
         noise: &ImuNoise<S>,
     ) -> Result<(), SensorError> {
-        // relative time, bias removed at the linearization point.
-        let timestamp_ns: i64 = sample_timestamp_ns
-            .checked_sub(self.start_timestamp_ns)
-            .ok_or(SensorError::TimestampOverflow {
-                a_ns: sample_timestamp_ns,
-                b_ns: self.start_timestamp_ns,
-            })?;
-        let accel: Vector3<S> = accel - self.bias_accel_lin;
-        let gyro: Vector3<S> = gyro - self.bias_gyro_lin;
-
-        if !accel
-            .as_slice()
-            .iter()
-            .chain(gyro.as_slice())
-            .all(|v| v.is_finite())
-        {
-            return Err(SensorError::NonFiniteInput);
-        }
-        // delta_state is private and only committed after the result checks below.
-        let (new_state, j): (NavState<S>, PropagationJacobians<S>) =
-            Self::propagate_step(&self.delta_state, timestamp_ns, &accel, &gyro)?;
-
-        // Propagate covariance and add accelerometer and gyroscope noise.
-        let cov = &j.d_next_d_curr * &self.cov * j.d_next_d_curr.transpose()
-            + &j.d_next_d_accel
-                * Matrix3::from_diagonal(&noise.accel_cov)
-                * j.d_next_d_accel.transpose()
-            + &j.d_next_d_gyro
-                * Matrix3::from_diagonal(&noise.gyro_cov)
-                * j.d_next_d_gyro.transpose();
-        // Bias perturbations propagate through the same state transition.
-        let d_state_d_ba = -j.d_next_d_accel + &j.d_next_d_curr * &self.d_state_d_ba;
-        let d_state_d_bg = -j.d_next_d_gyro + &j.d_next_d_curr * &self.d_state_d_bg;
-        let finite = all_finite(&new_state, &cov, &d_state_d_ba, &d_state_d_bg);
-        if !finite {
-            return Err(SensorError::NonFiniteResult);
-        }
-        self.delta_state = new_state;
-        self.cov = cov;
-        self.d_state_d_ba = d_state_d_ba;
-        self.d_state_d_bg = d_state_d_bg;
-        Ok(())
+        self.integrate_calibrated_inner(sample_timestamp_ns, accel, gyro, Some(noise))
     }
 
     /// Kinematic-only fold: updates `delta_state` with bit-identical arithmetic to
@@ -375,65 +396,7 @@ impl<S: Scalar> IntegratedImuMeasurement<S> {
         accel: &Vector3<S>,
         gyro: &Vector3<S>,
     ) -> Result<(), SensorError> {
-        let timestamp_ns: i64 = sample_timestamp_ns
-            .checked_sub(self.start_timestamp_ns)
-            .ok_or(SensorError::TimestampOverflow {
-                a_ns: sample_timestamp_ns,
-                b_ns: self.start_timestamp_ns,
-            })?;
-        let accel: Vector3<S> = accel - self.bias_accel_lin;
-        let gyro: Vector3<S> = gyro - self.bias_gyro_lin;
-        if !accel
-            .as_slice()
-            .iter()
-            .chain(gyro.as_slice())
-            .all(|v| v.is_finite())
-        {
-            return Err(SensorError::NonFiniteInput);
-        }
-        let curr_state = &self.delta_state;
-        if timestamp_ns <= curr_state.timestamp_ns {
-            return Err(SensorError::NonMonotonicSample {
-                previous_timestamp_ns: curr_state.timestamp_ns,
-                timestamp_ns,
-            });
-        }
-        let dt_ns: i64 = timestamp_ns.checked_sub(curr_state.timestamp_ns).ok_or(
-            SensorError::TimestampOverflow {
-                a_ns: timestamp_ns,
-                b_ns: curr_state.timestamp_ns,
-            },
-        )?;
-        let dt: S = S::from_literal(dt_ns as f64) * S::from_literal(1e-9);
-
-        let r_w_i_new_2: Rotation3<S> =
-            curr_state.t_w_i.rotation * Rotation3::exp(&(gyro * (S::from_literal(0.5) * dt)));
-        let rr_w_i_new_2: Matrix3<S> = r_w_i_new_2.matrix();
-        let accel_world: Vector3<S> = rr_w_i_new_2 * accel;
-
-        let mut next_state: NavState<S> = NavState {
-            timestamp_ns,
-            t_w_i: curr_state.t_w_i,
-            vel_w_i: curr_state.vel_w_i + accel_world * dt,
-        };
-        next_state.t_w_i.rotation = curr_state.t_w_i.rotation * Rotation3::exp(&(gyro * dt));
-        next_state.t_w_i.translation = curr_state.t_w_i.translation
-            + curr_state.vel_w_i * dt
-            + accel_world * S::from_literal(0.5) * dt * dt;
-
-        if !next_state
-            .t_w_i
-            .translation
-            .as_slice()
-            .iter()
-            .chain(next_state.vel_w_i.as_slice())
-            .chain(next_state.t_w_i.rotation.quaternion().coords.as_slice())
-            .all(|v| v.is_finite())
-        {
-            return Err(SensorError::NonFiniteResult);
-        }
-        self.delta_state = next_state;
-        Ok(())
+        self.integrate_calibrated_inner(sample_timestamp_ns, accel, gyro, None)
     }
 
     /// Predict the state at the end of the interval.

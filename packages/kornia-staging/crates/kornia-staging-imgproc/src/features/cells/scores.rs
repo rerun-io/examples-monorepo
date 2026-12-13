@@ -127,8 +127,7 @@ impl CellScores {
                     score_row(&ring, row_first, y, pass_threshold, &mut self.row);
                     let row_base = (y - first_y + 1) * pitch + 1;
                     for x in first_x..last_x {
-                        let offset = x - row_first;
-                        let score = self.row[offset];
+                        let (offset, score) = (x - row_first, self.row[x - row_first]);
                         if score <= pass_threshold {
                             continue;
                         }
@@ -159,29 +158,19 @@ impl CellScores {
                         let key = ((255 - u32::from(score)) << KEY_SCORE_SHIFT)
                             | ((y as u32) << KEY_ROW_SHIFT)
                             | x as u32;
-                        if key >= best {
-                            continue;
-                        }
-                        // The zero rim is cell-local, as in suppress_non_maxima.
-                        if self.scores[i - pitch - 1] >= score
-                            || self.scores[i - pitch] >= score
-                            || self.scores[i - pitch + 1] >= score
-                            || self.scores[i - 1] >= score
-                            || self.scores[i + 1] >= score
-                            || self.scores[i + pitch - 1] >= score
-                            || self.scores[i + pitch] >= score
-                            || self.scores[i + pitch + 1] >= score
+                        if key >= best
+                            || [i - pitch - 1, i - pitch, i - pitch + 1, i - 1, i + 1, i + pitch - 1, i + pitch, i + pitch + 1]
+                                .iter()
+                                .any(|&n| self.scores[n] >= score)
                         {
                             continue;
                         }
                         let (xf, yf) = (x as f32, y as f32);
                         if select.safe_radius != 0.0 {
-                            let dx = xf - half_w;
-                            let dy = yf - half_h;
-                            // Keep exact sqrt parity with (dx * dx + dy * dy).sqrt() >= select.safe_radius.
-                            if dx * dx + dy * dy >= safe_radius_sq
-                                && (dx * dx + dy * dy).sqrt() >= select.safe_radius
-                            {
+                            let (dx, dy) = (xf - half_w, yf - half_h);
+                            let d2 = dx * dx + dy * dy;
+                            // Keep exact sqrt parity with d2.sqrt() >= select.safe_radius.
+                            if d2 >= safe_radius_sq && d2.sqrt() >= select.safe_radius {
                                 continue;
                             }
                         }
@@ -193,17 +182,14 @@ impl CellScores {
                 best
             };
 
-            let best = if use_two_tier {
-                let hi = run_pass(FAST_PASS1_THRESHOLD);
-                if hi != NO_CELL_WINNER {
-                    hi
-                } else {
-                    run_pass(threshold)
+            out[index] = if use_two_tier {
+                match run_pass(FAST_PASS1_THRESHOLD) {
+                    NO_CELL_WINNER => run_pass(threshold),
+                    hi => hi,
                 }
             } else {
                 run_pass(threshold)
             };
-            out[index] = best;
         }
     }
 }
@@ -276,19 +262,7 @@ fn score_row_u16(
     threshold: u8,
     out: &mut [u8],
 ) {
-    score_row(
-        pixels,
-        width,
-        height,
-        ring,
-        first_x,
-        y,
-        threshold,
-        out,
-        #[cfg(target_arch = "aarch64")]
-        score_neon_u16,
-        score_scalar_u16,
-    );
+    score_row(pixels, width, height, ring, first_x, y, threshold, out, #[cfg(target_arch = "aarch64")] score_neon_u16, score_scalar_u16);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -302,19 +276,7 @@ fn score_row_u8(
     threshold: u8,
     out: &mut [u8],
 ) {
-    score_row(
-        pixels,
-        width,
-        height,
-        ring,
-        first_x,
-        y,
-        threshold,
-        out,
-        #[cfg(target_arch = "aarch64")]
-        score_neon_u8,
-        score_scalar_u8,
-    );
+    score_row(pixels, width, height, ring, first_x, y, threshold, out, #[cfg(target_arch = "aarch64")] score_neon_u8, score_scalar_u8);
 }
 
 /// Sixteen independent FAST scores from u16 pixels (high byte).
@@ -434,79 +396,46 @@ unsafe fn score_neon_core(
 #[inline]
 fn score_scalar_core(load: impl Fn(isize) -> u8, ring: &[isize; 16], threshold: u8) -> u8 {
     let center = load(0);
+    let (mut dark, mut bright) = ([0u8; 16], [0u8; 16]);
+    let (mut dm, mut bm, mut dark_mask, mut bright_mask) = (0u8, 0u8, 0u32, 0u32);
     // Cardinal fast-reject: any 9-pixel arc must include two adjacent cardinals.
-    let p0 = load(ring[0]);
-    let p4 = load(ring[4]);
-    let p8 = load(ring[8]);
-    let p12 = load(ring[12]);
-    let d0 = center.saturating_sub(p0);
-    let d4 = center.saturating_sub(p4);
-    let d8 = center.saturating_sub(p8);
-    let d12 = center.saturating_sub(p12);
-    let b0 = p0.saturating_sub(center);
-    let b4 = p4.saturating_sub(center);
-    let b8 = p8.saturating_sub(center);
-    let b12 = p12.saturating_sub(center);
-    let dm = ((d0 > threshold) as u8)
-        | (((d4 > threshold) as u8) << 1)
-        | (((d8 > threshold) as u8) << 2)
-        | (((d12 > threshold) as u8) << 3);
-    let bm = ((b0 > threshold) as u8)
-        | (((b4 > threshold) as u8) << 1)
-        | (((b8 > threshold) as u8) << 2)
-        | (((b12 > threshold) as u8) << 3);
-    let dm2 = dm | (dm << 4);
-    let bm2 = bm | (bm << 4);
-    if ((dm2 & (dm2 >> 1)) | (bm2 & (bm2 >> 1))) & 0x0f == 0 {
-        return 0;
-    }
-
-    let mut dark = [0u8; 16];
-    let mut bright = [0u8; 16];
-    dark[0] = d0;
-    dark[4] = d4;
-    dark[8] = d8;
-    dark[12] = d12;
-    bright[0] = b0;
-    bright[4] = b4;
-    bright[8] = b8;
-    bright[12] = b12;
-    let mut dark_mask = (u32::from(d0 > threshold))
-        | (u32::from(d4 > threshold) << 4)
-        | (u32::from(d8 > threshold) << 8)
-        | (u32::from(d12 > threshold) << 12);
-    let mut bright_mask = (u32::from(b0 > threshold))
-        | (u32::from(b4 > threshold) << 4)
-        | (u32::from(b8 > threshold) << 8)
-        | (u32::from(b12 > threshold) << 12);
-    for k in 0..16 {
-        if k & 3 == 0 {
-            continue;
-        }
+    for (bit, k) in [0usize, 4, 8, 12].into_iter().enumerate() {
         let p = load(ring[k]);
-        let dk = center.saturating_sub(p);
-        let bk = p.saturating_sub(center);
+        let (dk, bk) = (center.saturating_sub(p), p.saturating_sub(center));
         dark[k] = dk;
         bright[k] = bk;
+        dm |= u8::from(dk > threshold) << bit;
+        bm |= u8::from(bk > threshold) << bit;
         dark_mask |= u32::from(dk > threshold) << k;
         bright_mask |= u32::from(bk > threshold) << k;
     }
+    let (dm2, bm2) = (dm | (dm << 4), bm | (bm << 4));
+    if ((dm2 & (dm2 >> 1)) | (bm2 & (bm2 >> 1))) & 0x0f == 0 {
+        return 0;
+    }
+    for k in 0..16 {
+        if k & 3 != 0 {
+            let p = load(ring[k]);
+            let (dk, bk) = (center.saturating_sub(p), p.saturating_sub(center));
+            dark[k] = dk;
+            bright[k] = bk;
+            dark_mask |= u32::from(dk > threshold) << k;
+            bright_mask |= u32::from(bk > threshold) << k;
+        }
+    }
     // An arc must contain nine consecutive set bits in either doubled ring.
-    let mut d = dark_mask | (dark_mask << 16);
-    let mut b = bright_mask | (bright_mask << 16);
+    let (d0, b0) = (dark_mask | (dark_mask << 16), bright_mask | (bright_mask << 16));
+    let (mut d, mut b) = (d0, b0);
     for shift in [1, 2, 4] {
         d &= d >> shift;
         b &= b >> shift;
     }
-    if (d & (dark_mask | (dark_mask << 16)) >> 8) | (b & (bright_mask | (bright_mask << 16)) >> 8)
-        == 0
-    {
+    if ((d & (d0 >> 8)) | (b & (b0 >> 8))) == 0 {
         return 0;
     }
     let mut score = 0;
     for k in (0..16).step_by(2) {
-        let mut core_d = dark[(k + 1) & 15];
-        let mut core_b = bright[(k + 1) & 15];
+        let (mut core_d, mut core_b) = (dark[(k + 1) & 15], bright[(k + 1) & 15]);
         for i in 2..=8 {
             core_d = core_d.min(dark[(k + i) & 15]);
             core_b = core_b.min(bright[(k + i) & 15]);
