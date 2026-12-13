@@ -240,6 +240,17 @@ pub(super) fn replay(
             counts.without_images, counts.images_stripped,
         );
     }
+    let report = vio.bootstrap_report();
+    let mut rejected = std::collections::BTreeMap::new();
+    for a in report
+        .into_iter()
+        .flat_map(|r| &r.attempts)
+        .filter(|a| !a.accepted())
+    {
+        *rejected
+            .entry(slam_rs::bootstrap::verdict_name(&a.verdict))
+            .or_insert(0usize) += 1;
+    }
     let total_wall_s: f64 = started.elapsed().as_secs_f64();
     let io_read_s: f64 = pixels.read_s();
     let wall_s: f64 = (total_wall_s - io_read_s).max(0.0);
@@ -281,6 +292,11 @@ pub(super) fn replay(
         "load_s": load_s,
         "io_read_s": io_read_s,
         "setup_s": setup_s,
+        "first_frame_t_ns":clip.frame_t_ns.first(),
+        "first_tracking_t_ns":raw.first().map(|p|p.0),
+        "bootstrap":{"attempts":report.map_or(0,|r|r.attempts.len()),"rejected":rejected,
+            "accepted_window_start_t_ns":report.and_then(|r|r.start_t_ns),"accept_solve_ms":report.and_then(|r|r.accept_solve_ms)},
+        "resets":[], "scale_corrections":[],
         "wall_s": wall_s,
         "total_wall_s": total_wall_s,
         "real_time_factor": if wall_s > 0.0 { clip_duration_s / wall_s } else { 0.0 },

@@ -560,3 +560,27 @@ fn a_failed_replay_changes_nothing() {
     );
     assert!(vio.estimator.state().is_none());
 }
+
+#[test]
+fn mono_waits_at_rest_and_retains_a_bias_prior() {
+    let mut run = Run::new(
+        5.,
+        BootstrapOptions {
+            window_s: 0.5,
+            ..Default::default()
+        },
+    );
+    run.driver.calibration.t_i_c.truncate(1);
+    for k in 0..=16 {
+        run.imu_through(k);
+        assert!(matches!(
+            run.driver.push_frame(run.frame(k)).unwrap(),
+            BootstrapStep::Buffering
+        ));
+    }
+    assert_eq!(
+        verdict_name(&run.driver.report().attempts[0].verdict),
+        "AtRest"
+    );
+    assert!(run.driver.gyro_bias_prior.is_some());
+}
