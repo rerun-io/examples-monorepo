@@ -117,37 +117,44 @@ unsafe fn apply_householder_neon_f32(
         let c1 = mat.add((col + 1) * stride);
         let c2 = mat.add((col + 2) * stride);
         let c3 = mat.add((col + 3) * stride);
-        let (mut a0_0, mut a0_1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
-        let (mut a1_0, mut a1_1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
-        let (mut a2_0, mut a2_1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
-        let (mut a3_0, mut a3_1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
-        let mut i = 0usize;
-        while i + 8 <= rows {
-            let x0 = vld1q_f32(ax.add(i));
-            let x1 = vld1q_f32(ax.add(i + 4));
-            a0_0 = vaddq_f32(a0_0, vmulq_f32(x0, vld1q_f32(c0.add(i))));
-            a0_1 = vaddq_f32(a0_1, vmulq_f32(x1, vld1q_f32(c0.add(i + 4))));
-            a1_0 = vaddq_f32(a1_0, vmulq_f32(x0, vld1q_f32(c1.add(i))));
-            a1_1 = vaddq_f32(a1_1, vmulq_f32(x1, vld1q_f32(c1.add(i + 4))));
-            a2_0 = vaddq_f32(a2_0, vmulq_f32(x0, vld1q_f32(c2.add(i))));
-            a2_1 = vaddq_f32(a2_1, vmulq_f32(x1, vld1q_f32(c2.add(i + 4))));
-            a3_0 = vaddq_f32(a3_0, vmulq_f32(x0, vld1q_f32(c3.add(i))));
-            a3_1 = vaddq_f32(a3_1, vmulq_f32(x1, vld1q_f32(c3.add(i + 4))));
-            i += 8;
-        }
-        let fold = |v0, v1| {
-            let s = vaddq_f32(v0, v1);
-            let mut d = 0.0f32;
-            d += vgetq_lane_f32(s, 0);
-            d += vgetq_lane_f32(s, 1);
-            d += vgetq_lane_f32(s, 2);
-            d += vgetq_lane_f32(s, 3);
-            d
+        let (mut d0, mut d1, mut d2, mut d3, mut i) = if rows >= 8 {
+            let (mut a0_0, mut a0_1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+            let (mut a1_0, mut a1_1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+            let (mut a2_0, mut a2_1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+            let (mut a3_0, mut a3_1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+            let mut idx = 0usize;
+            while idx + 8 <= rows {
+                let x0 = vld1q_f32(ax.add(idx));
+                let x1 = vld1q_f32(ax.add(idx + 4));
+                a0_0 = vaddq_f32(a0_0, vmulq_f32(x0, vld1q_f32(c0.add(idx))));
+                a0_1 = vaddq_f32(a0_1, vmulq_f32(x1, vld1q_f32(c0.add(idx + 4))));
+                a1_0 = vaddq_f32(a1_0, vmulq_f32(x0, vld1q_f32(c1.add(idx))));
+                a1_1 = vaddq_f32(a1_1, vmulq_f32(x1, vld1q_f32(c1.add(idx + 4))));
+                a2_0 = vaddq_f32(a2_0, vmulq_f32(x0, vld1q_f32(c2.add(idx))));
+                a2_1 = vaddq_f32(a2_1, vmulq_f32(x1, vld1q_f32(c2.add(idx + 4))));
+                a3_0 = vaddq_f32(a3_0, vmulq_f32(x0, vld1q_f32(c3.add(idx))));
+                a3_1 = vaddq_f32(a3_1, vmulq_f32(x1, vld1q_f32(c3.add(idx + 4))));
+                idx += 8;
+            }
+            let fold = |v0, v1| {
+                let s = vaddq_f32(v0, v1);
+                let mut d = 0.0f32;
+                d += vgetq_lane_f32(s, 0);
+                d += vgetq_lane_f32(s, 1);
+                d += vgetq_lane_f32(s, 2);
+                d += vgetq_lane_f32(s, 3);
+                d
+            };
+            (
+                fold(a0_0, a0_1),
+                fold(a1_0, a1_1),
+                fold(a2_0, a2_1),
+                fold(a3_0, a3_1),
+                idx,
+            )
+        } else {
+            (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0usize)
         };
-        let mut d0 = fold(a0_0, a0_1);
-        let mut d1 = fold(a1_0, a1_1);
-        let mut d2 = fold(a2_0, a2_1);
-        let mut d3 = fold(a3_0, a3_1);
         while i < rows {
             let xv = *ax.add(i);
             d0 += xv * *c0.add(i);
@@ -181,7 +188,7 @@ unsafe fn apply_householder_neon_f32(
                 *c3.add(j) += f3 * xv;
                 j += 1;
             }
-        } else {
+        } else if f0 != 0.0 || f1 != 0.0 || f2 != 0.0 || f3 != 0.0 {
             if f0 != 0.0 {
                 axpy4_f32(c0, ax, f0, rows);
             }
@@ -239,23 +246,24 @@ unsafe fn apply_householder_avx2_f32(
         let c1 = mat.add((col + 1) * stride);
         let c2 = mat.add((col + 2) * stride);
         let c3 = mat.add((col + 3) * stride);
-        let mut a0 = _mm256_setzero_ps();
-        let mut a1 = _mm256_setzero_ps();
-        let mut a2 = _mm256_setzero_ps();
-        let mut a3 = _mm256_setzero_ps();
-        let mut i = 0usize;
-        while i + 8 <= rows {
-            let xv = _mm256_loadu_ps(ax.add(i));
-            a0 = _mm256_add_ps(a0, _mm256_mul_ps(xv, _mm256_loadu_ps(c0.add(i))));
-            a1 = _mm256_add_ps(a1, _mm256_mul_ps(xv, _mm256_loadu_ps(c1.add(i))));
-            a2 = _mm256_add_ps(a2, _mm256_mul_ps(xv, _mm256_loadu_ps(c2.add(i))));
-            a3 = _mm256_add_ps(a3, _mm256_mul_ps(xv, _mm256_loadu_ps(c3.add(i))));
-            i += 8;
-        }
-        let mut d0 = fold8(a0);
-        let mut d1 = fold8(a1);
-        let mut d2 = fold8(a2);
-        let mut d3 = fold8(a3);
+        let (mut d0, mut d1, mut d2, mut d3, mut i) = if rows >= 8 {
+            let mut a0 = _mm256_setzero_ps();
+            let mut a1 = _mm256_setzero_ps();
+            let mut a2 = _mm256_setzero_ps();
+            let mut a3 = _mm256_setzero_ps();
+            let mut idx = 0usize;
+            while idx + 8 <= rows {
+                let xv = _mm256_loadu_ps(ax.add(idx));
+                a0 = _mm256_add_ps(a0, _mm256_mul_ps(xv, _mm256_loadu_ps(c0.add(idx))));
+                a1 = _mm256_add_ps(a1, _mm256_mul_ps(xv, _mm256_loadu_ps(c1.add(idx))));
+                a2 = _mm256_add_ps(a2, _mm256_mul_ps(xv, _mm256_loadu_ps(c2.add(idx))));
+                a3 = _mm256_add_ps(a3, _mm256_mul_ps(xv, _mm256_loadu_ps(c3.add(idx))));
+                idx += 8;
+            }
+            (fold8(a0), fold8(a1), fold8(a2), fold8(a3), idx)
+        } else {
+            (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0usize)
+        };
         while i < rows {
             let xv = *ax.add(i);
             d0 += xv * *c0.add(i);

@@ -115,6 +115,8 @@ pub struct LinearizationAbsQR<S: Scalar> {
     /// have their indices.
     rel_pose_pairs: Vec<(TimeCamId, TimeCamId)>,
     rel_pose_lin: Vec<RelPoseLin<S>>,
+    /// True once `d_rel_d_h` and `d_rel_d_t` have been computed at a frozen linearization point.
+    rel_pose_jac_cached: Vec<bool>,
     /// One per preintegrated interval.
     imu_meta: Vec<ImuMeta>,
     /// Filled by [`Self::linearize_problem`]; empty before it runs.
@@ -195,6 +197,7 @@ impl<S: Scalar> LinearizationAbsQR<S> {
             }
         }
         let rel_pose_lin: Vec<RelPoseLin<S>> = vec![RelPoseLin::default(); rel_pose_pairs.len()];
+        let rel_pose_jac_cached: Vec<bool> = vec![false; rel_pose_pairs.len()];
 
         assert_eq!(landmark_blocks.len(), landmark_ids.len());
         let mut landmark_offsets = Vec::with_capacity(landmark_blocks.len());
@@ -280,6 +283,7 @@ impl<S: Scalar> LinearizationAbsQR<S> {
             landmark_rows,
             rel_pose_pairs,
             rel_pose_lin,
+            rel_pose_jac_cached,
             imu_meta,
             imu_blocks: Vec::new(),
             aom: aom.clone(),
@@ -372,6 +376,24 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                         camera_count: estimator.calib.t_i_c.len(),
                     })?;
 
+            // When both endpoints have frozen linearization points and no dynamic fixed-frame
+            // override is active, `d_rel_d_h`/`d_rel_d_t` are invariant across LM iterations.
+            let both_frozen = state_h.is_linearized()
+                && state_t.is_linearized()
+                && inputs.fixed_frames.is_none();
+            if both_frozen && self.rel_pose_jac_cached[i] {
+                rpl.t_t_h = kornia_staging_slam::factors::compute_rel_pose(
+                    state_h.pose(),
+                    t_i_c_h,
+                    state_t.pose(),
+                    t_i_c_t,
+                    None,
+                    None,
+                )
+                .matrix();
+                continue;
+            }
+
             // Jacobians at the linearization point.
             let mut d_rel_d_h: Matrix6<S> = Matrix6::zeros();
             let mut d_rel_d_t: Matrix6<S> = Matrix6::zeros();
@@ -396,6 +418,9 @@ impl<S: Scalar> LinearizationAbsQR<S> {
             rpl.t_t_h = t_t_h.matrix();
             rpl.d_rel_d_h = d_rel_d_h;
             rpl.d_rel_d_t = d_rel_d_t;
+            if both_frozen {
+                self.rel_pose_jac_cached[i] = true;
+            }
         }
 
         // 2. Fold errors in landmark order and AND the validity flags.

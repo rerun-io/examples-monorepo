@@ -779,7 +779,45 @@ unsafe fn accumulate_pose6_avx2_f32(
                 *hp.add(l) += tmp[l];
             }
         }
-        for pj in (pi + 1)..num_poses {
+        let mut pj = pi + 1;
+        // Pair two off-diagonal 6x6 pose tiles (15/16 YMM regs) to halve `vi` broadcasts and
+        // double independent FMA chains with bit-identical row-order accumulation.
+        while pj + 2 <= num_poses {
+            let base_ja = *columns.get_unchecked(pj * 6);
+            let base_jb = *columns.get_unchecked((pj + 1) * 6);
+            let off_ja = pj * 6;
+            let off_jb = (pj + 1) * 6;
+            debug_assert!(off_jb + 8 <= stride);
+            let mut acc_a = [_mm256_setzero_ps(); 6];
+            let mut acc_b = [_mm256_setzero_ps(); 6];
+            for row in rows.chunks_exact(stride) {
+                let rp = row.as_ptr();
+                let vja = _mm256_loadu_ps(rp.add(off_ja));
+                let vjb = _mm256_loadu_ps(rp.add(off_jb));
+                for k in 0..6 {
+                    let vi = _mm256_broadcast_ss(&*rp.add(off_i + k));
+                    acc_a[k] = _mm256_fmadd_ps(vi, vja, acc_a[k]);
+                    acc_b[k] = _mm256_fmadd_ps(vi, vjb, acc_b[k]);
+                }
+            }
+            for k in 0..6 {
+                let hpa = h_ptr.add((base_i + k) * n + base_ja);
+                let lo = _mm256_castps256_ps128(acc_a[k]);
+                let hi = _mm256_extractf128_ps(acc_a[k], 1);
+                _mm_storeu_ps(hpa, _mm_add_ps(_mm_loadu_ps(hpa), lo));
+                *hpa.add(4) += _mm_cvtss_f32(hi);
+                *hpa.add(5) += _mm_cvtss_f32(_mm_movehdup_ps(hi));
+
+                let hpb = h_ptr.add((base_i + k) * n + base_jb);
+                let lo = _mm256_castps256_ps128(acc_b[k]);
+                let hi = _mm256_extractf128_ps(acc_b[k], 1);
+                _mm_storeu_ps(hpb, _mm_add_ps(_mm_loadu_ps(hpb), lo));
+                *hpb.add(4) += _mm_cvtss_f32(hi);
+                *hpb.add(5) += _mm_cvtss_f32(_mm_movehdup_ps(hi));
+            }
+            pj += 2;
+        }
+        while pj < num_poses {
             let base_j = *columns.get_unchecked(pj * 6);
             let off_j = pj * 6;
             debug_assert!(off_j + 8 <= stride);
@@ -802,6 +840,7 @@ unsafe fn accumulate_pose6_avx2_f32(
                 *hp.add(4) += _mm_cvtss_f32(hi);
                 *hp.add(5) += _mm_cvtss_f32(_mm_movehdup_ps(hi));
             }
+            pj += 1;
         }
     }
 }
