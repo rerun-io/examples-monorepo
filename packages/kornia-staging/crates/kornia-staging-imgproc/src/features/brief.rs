@@ -367,31 +367,6 @@ fn in_bounds_dims(width: usize, height: usize, x: f32, y: f32, border: f32) -> b
     border <= x && x < (width as f32 - border - 1.0) && border <= y && y < (height as f32 - border - 1.0)
 }
 
-#[inline]
-fn intensity_centroid_angle_slice<P: Copy>(pixels: &[P], width: usize, cx: usize, cy: usize) -> f64
-where
-    i64: From<P>,
-{
-    let row0 = &pixels[cy * width..];
-    let mut m10: i64 = (1..=DISC_U_MAX[0])
-        .map(|x| (x as i64) * (i64::from(row0[cx + x]) - i64::from(row0[cx - x])))
-        .sum();
-    let mut m01: i64 = 0;
-    // Pair rows +y and -y sequentially for cache-friendly row-major access.
-    for (y, &u_max) in DISC_U_MAX.iter().enumerate().skip(1) {
-        let (row_pos, row_neg) = (&pixels[(cy + y) * width..], &pixels[(cy - y) * width..]);
-        let mut row_diff = i64::from(row_pos[cx]) - i64::from(row_neg[cx]);
-        for x in 1..=u_max {
-            let (pr, pl) = (i64::from(row_pos[cx + x]), i64::from(row_pos[cx - x]));
-            let (nr, nl) = (i64::from(row_neg[cx + x]), i64::from(row_neg[cx - x]));
-            row_diff += (pr + pl) - (nr + nl);
-            m10 += (x as i64) * ((pr + nr) - (pl + nl));
-        }
-        m01 += (y as i64) * row_diff;
-    }
-    (m01 as f64).atan2(m10 as f64)
-}
-
 /// Intensity-centroid angle on an 8-bit tight row-major raster (`atan2(m01, m10)`).
 pub fn intensity_centroid_angle_u8(pixels: &[u8], width: usize, cx: usize, cy: usize) -> f64 {
     #[cfg(target_arch = "aarch64")]
@@ -400,7 +375,23 @@ pub fn intensity_centroid_angle_u8(pixels: &[u8], width: usize, cx: usize, cy: u
         // SAFETY: Bounds above guarantee `row[cx - 16 .. cx + 17]` is in-bounds for `cy - 15 ..= cy + 15`.
         return unsafe { intensity_centroid_angle_u8_neon(pixels, width, cx, cy) };
     }
-    intensity_centroid_angle_slice(pixels, width, cx, cy)
+    let row0 = &pixels[cy * width..];
+    let mut m10: i64 = (1..=DISC_U_MAX[0])
+        .map(|x| (x as i64) * (i64::from(row0[cx + x]) - i64::from(row0[cx - x])))
+        .sum();
+    let mut m01: i64 = 0;
+    for (y, &u_max) in DISC_U_MAX.iter().enumerate().skip(1) {
+        let (rp, rn) = (&pixels[(cy + y) * width..], &pixels[(cy - y) * width..]);
+        let mut row_diff = i64::from(rp[cx]) - i64::from(rn[cx]);
+        for x in 1..=u_max {
+            let (pr, pl) = (i64::from(rp[cx + x]), i64::from(rp[cx - x]));
+            let (nr, nl) = (i64::from(rn[cx + x]), i64::from(rn[cx - x]));
+            row_diff += (pr + pl) - (nr + nl);
+            m10 += (x as i64) * ((pr + nr) - (pl + nl));
+        }
+        m01 += (y as i64) * row_diff;
+    }
+    (m01 as f64).atan2(m10 as f64)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -498,29 +489,6 @@ pub fn box_sum_u8_into(pixels: &[u8], width: usize, height: usize, radius: usize
     }
 }
 
-fn describe_with(
-    width: usize,
-    height: usize,
-    keypoints: &[[f32; 2]],
-    border: f32,
-    mut desc_fn: impl FnMut(usize, usize, f64) -> Descriptor256,
-    pixels: &[u8],
-) -> Vec<Option<OrientedDescriptor>> {
-    keypoints
-        .iter()
-        .map(|&[x, y]| {
-            in_bounds_dims(width, height, x, y, border).then(|| {
-                let (cx, cy) = (x as usize, y as usize);
-                let angle = intensity_centroid_angle_u8(pixels, width, cx, cy);
-                OrientedDescriptor {
-                    angle,
-                    descriptor: desc_fn(cx, cy, angle),
-                }
-            })
-        })
-        .collect()
-}
-
 /// Describe keypoints on an 8-bit tight raster reusing a precomputed [`box_sum_u8`] table.
 pub fn describe_keypoints_u8_with_box_sum(
     pixels: &[u8],
@@ -530,14 +498,16 @@ pub fn describe_keypoints_u8_with_box_sum(
     keypoints: &[[f32; 2]],
     border: f32,
 ) -> Vec<Option<OrientedDescriptor>> {
-    describe_with(
-        width,
-        height,
-        keypoints,
-        border,
-        |cx, cy, a| rotated_brief_box(box_sums, width, cx, cy, a),
-        pixels,
-    )
+    keypoints
+        .iter()
+        .map(|&[x, y]| {
+            in_bounds_dims(width, height, x, y, border).then(|| {
+                let (cx, cy) = (x as usize, y as usize);
+                let angle = intensity_centroid_angle_u8(pixels, width, cx, cy);
+                OrientedDescriptor { angle, descriptor: rotated_brief_box(box_sums, width, cx, cy, angle) }
+            })
+        })
+        .collect()
 }
 
 /// Orientation and descriptor of each keypoint on an 8-bit tight raster.
@@ -564,14 +534,16 @@ pub fn describe_keypoints_u8(
         let box_sums = box_sum_u8(pixels, width, height, radius as usize);
         return describe_keypoints_u8_with_box_sum(pixels, width, height, &box_sums, keypoints, border);
     }
-    describe_with(
-        width,
-        height,
-        keypoints,
-        border,
-        |cx, cy, a| rotated_brief_u8(pixels, width, cx, cy, a, radius),
-        pixels,
-    )
+    keypoints
+        .iter()
+        .map(|&[x, y]| {
+            in_bounds_dims(width, height, x, y, border).then(|| {
+                let (cx, cy) = (x as usize, y as usize);
+                let angle = intensity_centroid_angle_u8(pixels, width, cx, cy);
+                OrientedDescriptor { angle, descriptor: rotated_brief_u8(pixels, width, cx, cy, angle, radius) }
+            })
+        })
+        .collect()
 }
 
 fn rotated_brief_box(

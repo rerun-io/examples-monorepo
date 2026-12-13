@@ -34,10 +34,12 @@ impl CellScores {
         eligibility: Option<(&Occupancy<'_>, &[bool])>,
         out: &mut Vec<u32>,
     ) {
-        let pixels = image.as_slice();
-        let (width, height) = (image.width(), image.height());
+        let (pixels, width, height) = (image.as_slice(), image.width(), image.height());
         self.select_with(width, height, select, eligibility, out, |ring, first_x, y, threshold, row| {
-            score_row_u16(pixels, width, height, ring, first_x, y, threshold, row);
+            for (lane, score) in row.iter_mut().enumerate() {
+                let idx = y * width + first_x + lane;
+                *score = score_scalar_core(|off| (pixels[idx.wrapping_add_signed(off)] >> 8) as u8, ring, threshold);
+            }
         });
     }
 
@@ -196,8 +198,8 @@ impl CellScores {
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn score_row<P: Copy>(
-    pixels: &[P],
+fn score_row_u8(
+    pixels: &[u8],
     width: usize,
     #[cfg_attr(not(target_arch = "aarch64"), expect(unused_variables))] height: usize,
     ring: &[isize; 16],
@@ -205,13 +207,9 @@ fn score_row<P: Copy>(
     y: usize,
     threshold: u8,
     out: &mut [u8],
-    #[cfg(target_arch = "aarch64")] neon: unsafe fn(*const P, &[isize; 16], u8, *mut u8),
-    scalar: fn(&[P], usize, &[isize; 16], u8) -> u8,
 ) {
     #[cfg(target_arch = "aarch64")]
     if out.len() >= 16 {
-        // CellSelect is public: establish memory bounds even for a grid whose
-        // caller supplied overflowing origins. Do not rely on debug assertions.
         assert!(
             first_x >= FAST_BORDER
                 && first_x
@@ -219,21 +217,12 @@ fn score_row<P: Copy>(
                     .and_then(|end| end.checked_add(FAST_BORDER))
                     .is_some_and(|end| end <= width)
         );
-        assert!(
-            y >= FAST_BORDER
-                && y.checked_add(FAST_BORDER)
-                    .is_some_and(|end| end < height)
-        );
+        assert!(y >= FAST_BORDER && y.checked_add(FAST_BORDER).is_some_and(|end| end < height));
         let mut offset = 0;
         loop {
-            // SAFETY: every centre is within the radius-three image border.
-            // Each load covers 16 centres plus the same ring offset, so it
-            // remains within its image row, within the dense image.
-            // The store covers exactly 16 entries in out. NEON is mandatory
-            // on aarch64. The final block overlaps instead of reading past
-            // the window or paying for a scalar tail of up to 15 pixels.
+            // SAFETY: bounds above guarantee all ring loads and 16-byte store stay in-bounds.
             unsafe {
-                neon(
+                score_neon_u8(
                     pixels.as_ptr().add(y * width + first_x + offset),
                     ring,
                     threshold,
@@ -247,53 +236,8 @@ fn score_row<P: Copy>(
         }
     }
     for (lane, score) in out.iter_mut().enumerate() {
-        *score = scalar(pixels, y * width + first_x + lane, ring, threshold);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn score_row_u16(
-    pixels: &[u16],
-    width: usize,
-    height: usize,
-    ring: &[isize; 16],
-    first_x: usize,
-    y: usize,
-    threshold: u8,
-    out: &mut [u8],
-) {
-    score_row(pixels, width, height, ring, first_x, y, threshold, out, #[cfg(target_arch = "aarch64")] score_neon_u16, score_scalar_u16);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn score_row_u8(
-    pixels: &[u8],
-    width: usize,
-    height: usize,
-    ring: &[isize; 16],
-    first_x: usize,
-    y: usize,
-    threshold: u8,
-    out: &mut [u8],
-) {
-    score_row(pixels, width, height, ring, first_x, y, threshold, out, #[cfg(target_arch = "aarch64")] score_neon_u8, score_scalar_u8);
-}
-
-/// Sixteen independent FAST scores from u16 pixels (high byte).
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn score_neon_u16(base: *const u16, ring: &[isize; 16], threshold: u8, out: *mut u8) {
-    use std::arch::aarch64::*;
-    // SAFETY: score_row_u16 establishes the bounds of all ring loads and the store.
-    unsafe {
-        let load = |offset: isize| {
-            let p = base.offset(offset);
-            vcombine_u8(
-                vshrn_n_u16::<8>(vld1q_u16(p)),
-                vshrn_n_u16::<8>(vld1q_u16(p.add(8))),
-            )
-        };
-        score_neon_core(load, ring, threshold, out);
+        let idx = y * width + first_x + lane;
+        *score = score_scalar_core(|off| pixels[idx.wrapping_add_signed(off)], ring, threshold);
     }
 }
 
@@ -302,25 +246,9 @@ unsafe fn score_neon_u16(base: *const u16, ring: &[isize; 16], threshold: u8, ou
 #[target_feature(enable = "neon")]
 unsafe fn score_neon_u8(base: *const u8, ring: &[isize; 16], threshold: u8, out: *mut u8) {
     use std::arch::aarch64::*;
-    // SAFETY: score_row_u8 establishes the bounds of all ring loads and the store.
+    // SAFETY: `score_row_u8` establishes bounds of all ring loads and the store.
     unsafe {
         let load = |offset: isize| vld1q_u8(base.offset(offset));
-        score_neon_core(load, ring, threshold, out);
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-#[inline]
-unsafe fn score_neon_core(
-    load: impl Fn(isize) -> std::arch::aarch64::uint8x16_t,
-    ring: &[isize; 16],
-    threshold: u8,
-    out: *mut u8,
-) {
-    use std::arch::aarch64::*;
-    // SAFETY: caller guarantees `load` and `out` pointers are in-bounds.
-    unsafe {
         let center = load(0);
         let threshold = vdupq_n_u8(threshold);
         let zero = vdupq_n_u8(0);
@@ -445,20 +373,6 @@ fn score_scalar_core(load: impl Fn(isize) -> u8, ring: &[isize; 16], threshold: 
             .max(core_b.min(bright[k].max(bright[(k + 9) & 15])));
     }
     score
-}
-
-#[inline]
-fn score_scalar_u16(pixels: &[u16], index: usize, ring: &[isize; 16], threshold: u8) -> u8 {
-    score_scalar_core(
-        |off| (pixels[index.wrapping_add_signed(off)] >> 8) as u8,
-        ring,
-        threshold,
-    )
-}
-
-#[inline]
-fn score_scalar_u8(pixels: &[u8], index: usize, ring: &[isize; 16], threshold: u8) -> u8 {
-    score_scalar_core(|off| pixels[index.wrapping_add_signed(off)], ring, threshold)
 }
 
 #[cfg(test)]
