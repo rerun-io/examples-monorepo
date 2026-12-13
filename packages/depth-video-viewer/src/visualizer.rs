@@ -655,8 +655,9 @@ fn color_frame(
         output.set_missing_chunks();
         vc.command_sender()
             .send_system(SystemCommand::TimeControlCommands {
-                store_id: ctx.store_id().clone(),
+                store_id: Some(ctx.store_id().clone()),
                 time_commands: vec![TimeControlCommand::Buffer],
+                reply: None,
             });
     };
     let (db, settings) = (vc.recording(), vc.app_options().video_decoder_settings());

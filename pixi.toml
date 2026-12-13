@@ -2097,6 +2097,15 @@ CARGO_PROFILE_TEST_DEBUG = "0"
 CARGO_INCREMENTAL = "0"
 PKG_CONFIG_PATH = "${CONDA_PREFIX}/lib/pkgconfig"
 
+# The C dependencies (aws-lc-sys, via Rerun's TLS since 0.46) compile with the env's gcc, against the same glibc sysroot
+# that links them: the cc crate's default `cc` is the host gcc, whose glibc 2.38+ headers emit __isoc23_sscanf, a
+# symbol the env's older sysroot glibc lacks at link time.
+[feature.canonical-viewer.target.linux-64.activation.env]
+CC_x86_64_unknown_linux_gnu = "x86_64-conda-linux-gnu-cc"
+
+[feature.canonical-viewer.target.linux-aarch64.activation.env]
+CC_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-cc"
+
 [feature.canonical-viewer.tasks.canonical-viewer-prepare]
 cmd = "python tools/prepare_rerun.py"
 cwd = "packages/canonical-viewer"
