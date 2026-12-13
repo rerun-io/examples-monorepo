@@ -608,3 +608,33 @@ fn offline_unexpected_without_images_excludes_bootstrap_replay_only() {
     vio.flush_backend();
     assert_eq!(vio.offline_unexpected_without_images(), 1);
 }
+
+#[test]
+fn camera_offset_only_fills_a_missing_mono_translation() {
+    let config = config::VioConfig::from_json_str(r#"{"value0":{"config.vio_mono_camera_offset_m":[0.07,0.05,0.005],"config.vio_bootstrap":"inertial"}}"#).unwrap();
+    let mut calib = calib::Calibration::<f64>::from_json_str(MSDMI_CALIB).unwrap();
+    let build = |calib| {
+        let vio: Vio<f32> = Vio::new(
+            config.clone(),
+            calib,
+            frontend::flow::FrontendOptions {
+                threads: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        vio.inputs.calibration.t_i_c[0].translation
+    };
+    calib.t_i_c[0].translation.fill(0.);
+    assert_eq!(build(calib.clone()), nalgebra::Vector3::zeros());
+    calib.t_i_c.truncate(1);
+    calib.resolution.truncate(1);
+    calib.intrinsics.truncate(1);
+    calib.readout_s.truncate(1);
+    assert_eq!(
+        build(calib.clone()),
+        nalgebra::Vector3::new(0.07, 0.05, 0.005)
+    );
+    calib.t_i_c[0].translation.x = -0.02;
+    assert_eq!(build(calib), nalgebra::Vector3::new(-0.02, 0., 0.));
+}

@@ -347,6 +347,9 @@ pub struct VioConfig {
     pub vio_bootstrap: VioBootstrap,
     #[serde(rename = "config.vio_handheld")]
     pub vio_handheld: bool,
+    /// Camera centre in IMU axes for mono calibrations that omit the lever arm.
+    #[serde(rename = "config.vio_mono_camera_offset_m")]
+    pub vio_mono_camera_offset_m: Option<[f64; 3]>,
     #[serde(rename = "config.vio_scale_refine_s")]
     pub vio_scale_refine_s: Vec<f64>,
     #[serde(rename = "config.vio_velocity_sigma_factor")]
@@ -521,6 +524,7 @@ impl Default for VioConfig {
             vio_bootstrap: VioBootstrap::Stereo,
             vio_scale_refine_s: Vec::new(),
             vio_handheld: false,
+            vio_mono_camera_offset_m: None,
             vio_velocity_sigma_factor: 1.,
             vio_bootstrap_timeout_s: 30.0,
             vio_bootstrap_slide_s: 0.5,

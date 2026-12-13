@@ -337,7 +337,17 @@ pub(super) fn replay(
         }).summary(),
         "track_ms_per_frame": track_ms,
     });
-    write_outputs(outputs, &raw, report, || vio.finish_map(run_gba))?;
+    let camera = outputs
+        .out_camera
+        .map(|index| {
+            vio.calibration()
+                .t_i_c
+                .get(index)
+                .map(|t| t.cast::<f64>())
+                .ok_or_else(|| format!("--out-camera {index} is outside the calibrated rig"))
+        })
+        .transpose()?;
+    write_outputs(outputs, &raw, report, camera, || vio.finish_map(run_gba))?;
     println!(
         "{}: {tracked}/{framesets} tracked (proc {processed_frames}, drop {dropped_frames}), wall {wall_s:.2} s = {:.2} ms/frameset (track mean {mean_ms:.2}, p50 {:.2}, p95 {:.2}, p99 {:.2})",
         clip.segment_id,
@@ -360,6 +370,7 @@ fn write_outputs(
     outputs: &ReplayOutputs,
     raw: &[(i64, [f64; 7])],
     mut report: serde_json::Value,
+    camera: Option<slam_rs::lie::Se3<f64>>,
     finish_map: impl FnOnce() -> Option<MapResult>,
 ) -> Result<(), String> {
     let write_summary = |report: &serde_json::Value| -> Result<(), String> {
@@ -386,12 +397,18 @@ fn write_outputs(
             "slam-rs: warning: the global BA failed ({reason}); --out is re-anchored on the map as loops and PGO left it"
         );
     }
-    let final_poses: Vec<[f64; 7]> = match &map {
+    let mut final_poses: Vec<[f64; 7]> = match &map {
         Some(map) => map
             .reanchor(raw)
             .map_err(|error| format!("re-anchoring: {error}"))?,
         None => raw.iter().map(|&(_, pose)| pose).collect(),
     };
+    if let Some(t_i_c) = camera {
+        for row in &mut final_poses {
+            let t_w_i = slam_rs::pose_from_xyzw(row).ok_or("invalid rig rotation")?;
+            *row = slam_rs::pose_to_xyzw(&(t_w_i * t_i_c));
+        }
+    }
     let final_rows = raw.iter().map(|&(t_ns, _)| t_ns).zip(final_poses);
     std::fs::write(&outputs.out, trajectory_csv(final_rows)?)
         .map_err(|error| format!("{}: {error}", outputs.out.display()))?;
@@ -452,6 +469,7 @@ mod tests {
             let _ = std::fs::remove_file(dir.join(file));
         }
         ReplayOutputs {
+            out_camera: None,
             out: dir.join("slam_rs.csv"),
             out_vio: Some(dir.join("slam_rs_vio.csv")),
             summary: dir.join("summary.json"),
@@ -476,15 +494,37 @@ mod tests {
     }
 
     #[test]
+    fn camera_output_rotates_the_lever_arm_and_preserves_raw_rig_poses() {
+        let outputs = outputs("camera");
+        let mut camera = Se3::<f64>::identity();
+        camera.translation.x = 0.07;
+        let rig = [(10, [1., 0., 0., 0., 0., 1., 0.])];
+        write_outputs(&outputs, &rig, serde_json::json!({}), Some(camera), || None).unwrap();
+        let expected = [(10, [1. - 0.07, 0., 0., 0., 0., 1., 0.])];
+        assert_eq!(
+            std::fs::read_to_string(&outputs.out).unwrap(),
+            trajectory_csv(expected.into_iter()).unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(outputs.out_vio.unwrap()).unwrap(),
+            trajectory_csv(rig.into_iter()).unwrap()
+        );
+    }
+
+    #[test]
     fn a_failed_gba_falls_back_to_the_map_after_loops_and_pgo() {
         let outputs = outputs("gba-fails");
         let failed = MapResult {
             gba_failure: Some(GbaDriverError::NoRig),
             ..lc_map()
         };
-        write_outputs(&outputs, &RAW, serde_json::json!({"tracked": 2}), || {
-            Some(failed)
-        })
+        write_outputs(
+            &outputs,
+            &RAW,
+            serde_json::json!({"tracked": 2}),
+            None,
+            || Some(failed),
+        )
         .unwrap();
         let raw_csv: String = trajectory_csv(RAW.iter().copied()).unwrap();
         assert_eq!(
@@ -517,9 +557,13 @@ mod tests {
             keyframe_t_ns: vec![15],
             ..lc_map()
         };
-        let error = write_outputs(&outputs, &RAW, serde_json::json!({"tracked": 2}), || {
-            Some(stray)
-        })
+        let error = write_outputs(
+            &outputs,
+            &RAW,
+            serde_json::json!({"tracked": 2}),
+            None,
+            || Some(stray),
+        )
         .unwrap_err();
         assert!(error.contains("re-anchoring"), "{error}");
         assert_eq!(
@@ -533,7 +577,10 @@ mod tests {
     #[test]
     fn without_the_gba_the_summary_says_none() {
         let outputs = outputs("no-gba");
-        write_outputs(&outputs, &RAW, serde_json::json!({}), || Some(lc_map())).unwrap();
+        write_outputs(&outputs, &RAW, serde_json::json!({}), None, || {
+            Some(lc_map())
+        })
+        .unwrap();
         assert!(summary(&outputs.summary)["gba"].is_null());
     }
 

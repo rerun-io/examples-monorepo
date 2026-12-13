@@ -144,6 +144,9 @@ pub(crate) struct ReplayOutputs {
     /// Trajectory CSV: `t_ns,p_x,p_y,p_z,q_w,q_x,q_y,q_z` on the clip's frameset clock, tracked framesets only.
     #[arg(long)]
     pub(crate) out: PathBuf,
+    /// Express --out in this camera's frame (zero-based). --out-vio always uses the IMU.
+    #[arg(long)]
+    pub(crate) out_camera: Option<usize>,
     /// Raw VIO trajectory CSV, same format as `--out`. `--out` holds the final trajectory: the raw VIO re-anchored on
     /// the map's keyframes after loops, PGO and the global BA, or the raw VIO itself with the back end off.
     #[arg(long)]

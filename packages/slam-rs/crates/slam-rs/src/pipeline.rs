@@ -176,10 +176,16 @@ impl<S: Scalar> Vio<S> {
     /// the device cannot size the frontend's buffers.
     pub fn with_backend(
         config: config::VioConfig,
-        calibration: calib::Calibration<f64>,
+        mut calibration: calib::Calibration<f64>,
         options: frontend::flow::FrontendOptions,
         backend: Backend,
     ) -> Result<Self, VioError> {
+        if let [camera] = calibration.t_i_c.as_mut_slice()
+            && camera.translation == nalgebra::Vector3::zeros()
+            && let Some(offset) = config.vio_mono_camera_offset_m
+        {
+            camera.translation = offset.into();
+        }
         let inputs = Box::new(VioInputs {
             config: config.clone(),
             calibration: calibration.clone(),

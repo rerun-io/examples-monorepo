@@ -150,7 +150,7 @@ TEST = "43896362 41126458 44358270 47204303 47115401 44796411 47332592 47332177 
 TUNING = ["47204664", "41159762"]
 
 
-def replay(c: Config, folder: Path, config: Path, clip: Clip, stream, legacy: bool = False) -> None:
+def replay(c: Config, folder: Path, config: Path, clip: Clip, stream, legacy: bool = False, camera: int | None = None) -> None:
     (folder / "clip.json").write_text(to_json(clip))
     args = [
         str(c.bin),
@@ -172,6 +172,8 @@ def replay(c: Config, folder: Path, config: Path, clip: Clip, stream, legacy: bo
         "--summary",
         str(folder / "summary.json"),
     ]
+    if camera is not None:
+        args.extend(["--out-camera", str(camera)])
     if legacy:
         root = c.clips.parents[1]
         args = [
@@ -215,7 +217,8 @@ def phone(c: Config, key: str, offset: int, legacy: bool = False) -> Score:
     skip = first * int(np.prod(orig.resolution_wh[0]))
     with subprocess.Popen(["tail", "-c", f"+{skip + 1}", src / "frames.u8"], stdout=subprocess.PIPE) as tail:
         try:
-            replay(c, folder, c.config, clip, tail.stdout, legacy)
+            # ARKit records the camera centre. The two legacy binaries assume coincident origins.
+            replay(c, folder, c.config, clip, tail.stdout, legacy, camera=0 if c.r2 is None else None)
         finally:
             tail.stdout.close()
     tr, pr = reference(c.traj / f"{key}.traj", clip.uptime_epoch_seconds)

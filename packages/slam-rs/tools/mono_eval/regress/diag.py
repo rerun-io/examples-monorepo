@@ -1,7 +1,6 @@
 """Per-frame aligned error of Tracking frames (evaluation only): diag.py run.csv gt.json [step]"""
 import json, sys
 import numpy as np
-sys.argv += [] 
 a = np.genfromtxt(sys.argv[1], delimiter=",", skip_header=1)
 rows = np.asarray(json.load(open(sys.argv[2]))["rows"]); gt_t = rows[:, 0]; gt_p = rows[:, 1:4]
 trk = (a[:, 1] == 1) & np.isfinite(a[:, 2]); t = a[trk, 0]; p = a[trk, 2:5]; v = np.linalg.norm(a[trk, 10:13], axis=1)
