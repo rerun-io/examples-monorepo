@@ -3,11 +3,12 @@
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TypeAlias
 
 import numpy as np
+import orjson
 import tyro
 from jaxtyping import Float64, Int64
 from serde import serde
@@ -18,19 +19,20 @@ Times: TypeAlias = Int64[np.ndarray, "n"]
 
 
 def excessive_speed(t: Times, p: Points) -> bool:
-    """Check every eligible pair. Beyond the bounding box diagonal even the longest displacement is safe."""
-    end: int = int(np.linalg.norm(np.ptp(p, axis=0)) * 2e8) + 1
+    """The bounding box diagonal bounds the displacement for every pair."""
+    speed_limit_m_per_ns = 5e-9
+    end: int = int(np.linalg.norm(np.ptp(p, axis=0)) / speed_limit_m_per_ns) + 1
     for gap in range(1, len(t)):
         dt: Times = t[gap:] - t[:-gap]
         if dt.min() > end:
             break
-        if np.any((dt >= 50_000_000) & (np.linalg.norm(p[gap:] - p[:-gap], axis=1) > dt * 5e-9)):
+        if np.any((dt >= 50_000_000) & (np.linalg.norm(p[gap:] - p[:-gap], axis=1) > dt * speed_limit_m_per_ns)):
             return True
     return False
 
 
 def fit(p: Points, q: Points) -> tuple[Float64[np.ndarray, "n"], float]:
-    """Return SE(3) residual norms and absolute Sim(3) scale error."""
+    """Separate SE(3) and Sim(3) fits keep scale drift visible in ATE."""
     x: Points = p - p.mean(0)
     y: Points = q - q.mean(0)
     u, d, v = np.linalg.svd(x.T @ y)
@@ -130,24 +132,24 @@ def score(name: str, clip: Clip, folder: Path, tr: Times, pr: Points, span: int,
     motion = tr[moving][0] if moving.any() else start
     early = good & (t <= t[0] + span * 10**9)
     error, scale = fit(p[good], q[good])
-    return Score(
-        name,
-        clip.framesets,
-        wall,
-        rss,
-        base.tracked,
-        resets,
-        float(t[0] - start) / 1e9,
-        float(t[0] - motion) / 1e9,
-        float(np.sqrt(np.mean(error**2))),
-        scale,
-        fit(p[early], q[early])[1] if early.sum() >= 3 else None,
-        bool(error.max() > 1 or excessive_speed(t, p)),
+    return replace(
+        base,
+        tti=float(t[0] - start) / 1e9,
+        motion=float(t[0] - motion) / 1e9,
+        ate=float(np.sqrt(np.mean(error**2))),
+        scale=scale,
+        early=fit(p[early], q[early])[1] if early.sum() >= 3 else None,
+        diverged=bool(error.max() > 1 or excessive_speed(t, p)),
     )
 
 
 TEST = "43896362 41126458 44358270 47204303 47115401 44796411 47332592 47332177 47895547 41254632".split()
 TUNING = ["47204664", "41159762"]
+WHOLE_TEST_NAMES = {f"{key}_0" for key in TEST}
+
+
+def whole_test(rows: list[Score]) -> list[Score]:
+    return [r for r in rows if r.name in WHOLE_TEST_NAMES]
 
 
 def replay(c: Config, folder: Path, config: Path, clip: Clip, stream, legacy: bool = False, camera: int | None = None) -> None:
@@ -208,8 +210,6 @@ def phone(c: Config, key: str, offset: int, legacy: bool = False) -> Score:
     lines = (src / "imu.csv").read_text().splitlines()
     keep = [row for row in lines[1:] if row and not row.startswith("#") and int(row.split(",")[0]) >= t[first] - 10000000]
     (folder / "imu.csv").write_text("\n".join([lines[0], *keep]) + "\n")
-    import orjson
-
     cal = orjson.loads((src / "calib.json").read_bytes())
     for field in ("gyro_noise_std", "accel_noise_std", "gyro_bias_std", "accel_bias_std"):
         cal["value0"][field] = [v * c.noise for v in cal["value0"][field]]
@@ -228,7 +228,7 @@ def phone(c: Config, key: str, offset: int, legacy: bool = False) -> Score:
 def reference(traj: Path, epoch_s: float) -> tuple[np.ndarray, np.ndarray]:
     a = np.loadtxt(traj)
     rv = a[:, 1:4]
-    # world_from_camera position = -R_cw^T t_cw; R_cw from the rotation vector (Rodrigues).
+    # ARKit stores the inverse pose, so its translation is in camera axes.
     p = np.empty((len(a), 3))
     for i in range(len(a)):
         th = np.linalg.norm(rv[i])
@@ -268,8 +268,6 @@ def metrics(rows: list[Score]) -> dict[str, float]:
 
 
 def gate(c: Config, name: str, m: dict, limits: dict, baseline: dict) -> None:
-    import orjson
-
     passed = all(lo <= m[k] <= hi for k, (lo, hi) in limits.items())
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     data = {"gate": name, "pass": passed, "numbers": m, "thresholds": limits, "baseline": baseline, "inputs": sys.argv, "commit": commit}
@@ -287,16 +285,16 @@ def phones(c: Config) -> list[Score]:
         if c.gate == "G0":
             legacy = list(pool.map(lambda pair: phone(c, *pair, legacy=True), jobs))
             (c.out / "r2.json").write_text(to_json(legacy))
-            gate(c, "G0", dict(bootstrap=m, r2=metrics(legacy), test=metrics(rows[::3][:10]), r2_test=metrics(legacy[::3][:10])), {}, {})
+            gate(c, "G0", dict(bootstrap=m, r2=metrics(legacy), test=metrics(whole_test(rows)), r2_test=metrics(whole_test(legacy))), {}, {})
         if c.gate == "all" or "G2" in c.gate:
             gate(c, "G2", m, dict(init=(36, 36), tti=(0, 1.2), p90=(0, 3), maximum=(0, 5)), dict(x1=[1.02, 2.73, 4.47]))
         if c.gate == "all" or "G3" in c.gate:
-            m["test_restarts"] = sum(r.resets > 0 for r in rows if r.name.split("_")[0] in TEST and r.name.endswith("_0"))
+            m["test_restarts"] = sum(r.resets > 0 for r in whole_test(rows))
             gate(c, "G3", m, dict(runs=(36, 36), tracked=(95, 100), diverged=(0, 1), test_restarts=(0, 2)), dict(x1=[97.3, 7], r2=8))
         if c.gate == "all" or "G5" in c.gate:
             gate(c, "G5", m, dict(init=(36, 36), early=(0, 0.06), p75=(0, 0.10)), dict(x1=0.094))
         if "G4" in c.gate or c.gate == "all":
-            whole = metrics([r for r in rows if r.name in {f"{key}_0" for key in TEST}])
+            whole = metrics(whole_test(rows))
             gate(
                 c,
                 "G4",
@@ -318,8 +316,6 @@ def phones(c: Config) -> list[Score]:
 
 def segment(c: Config, path: Path, gt: Path, stereo: bool = False) -> list[Score]:
     from tempfile import TemporaryFile
-
-    import orjson
 
     from slam_rs import _core
     from slam_rs.catalog_feed import LocalSegment, dataset_rig, open_segment
@@ -380,8 +376,6 @@ def segment(c: Config, path: Path, gt: Path, stereo: bool = False) -> list[Score
 
 
 def main(c: Config) -> None:
-    from dataclasses import replace
-
     if c.rrd and c.gt:
         with ThreadPoolExecutor(c.jobs) as pool:
             groups = pool.map(lambda p: segment(c, p, c.gt / p.name), sorted(c.rrd.glob("*.rrd")))

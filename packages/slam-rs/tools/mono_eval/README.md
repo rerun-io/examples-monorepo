@@ -1,17 +1,18 @@
-# mono_eval: monocular-inertial replay harness (ground truth used here only)
+# Mono replay gates
 
-The estimator never reads ground truth; `evaluate.py` does, after the run.
+Run these commands from `packages/slam-rs` in the slam-rs Pixi environment.
+Each wrapper accepts `--help`. Outputs go under `--out`. The CLI streams one
+camera with one thread and global BA disabled.
 
-    R=/tmp/simplerecon-ios-web/mono-a          # data/, runs/, py/pixi.toml (python, numpy, scipy, pillow)
-    B=/mnt/nas/ssd-8tb/scratch/simplerecon-ios-web/replay/msd-mgo07-30s
-    P="pixi run --manifest-path $R/py/pixi.toml python -I prep.py"
-    $P frames $B $R/data/cam0.u8 $R/data/clip.json                 # JPEG bundle -> gray u8 + clip.json
-    $P imu $B $R/data/imu_B.csv --rate 60 --jitter-ms 3 --offset-ms 25 [--avg] [--seed S]
-    $P calib calib_cam0.json out.json [--fscale 1.03] [--noise-scale 4]
-    LOOKAHEAD=40 PROFILE=../../configs/profiles/mono-phone.json ./run.sh <label> <imu.csv> [calib.json] [replay_native]
+- `gates/arkitscenes.sh` runs the 36 cuts with `--set all --cuts 0,5,15 --gate all`.
+  Use `--set test --cuts 0 --jobs 1 --gate G7,G8,G4` for serial CPU measurements.
+  Pass the CPU result directory as `--cpu` for the corresponding GPU run.
+- `gates/euroc_tumvi.sh` runs G6 with `--window 1` and G6b with `--window 0.5`.
+  It uses the fast rig profile. To check the handheld settings on a rig, replay
+  a mono clip with `slam-rs replay --config configs/mono_phone_config.json`.
+- `gates/macmini.sh` runs G9 on CPU and G10 on Metal.
+- `gates/G1.py` compares SHA-256 hashes of the 14 stereo CSVs from two full runs.
 
-`run.sh` replays cam0 through `replay_native` (crates/slam-rs-web) and prints one JSON line:
-time to first Tracking (and relative to GT motion start, 5 cm/s), tracking fraction after
-init, ATE RMSE after SE(3) and Sim(3) alignment, Sim(3) scale, Sim(3) scale per 5 s window.
-`replay_node.mjs` is the same replay through the wasm-bindgen package (node).
-`SLAM_IMU_LOOKAHEAD_MS` (LOOKAHEAD) feeds IMU up to that far past each frame, as a live page has it.
+Phone scores compare camera 0 to ARKit, with one rigid alignment across all
+published poses including restarts. The G0 comparison uses the separate legacy
+binary and its inputs from the reference corpus. No reference pose enters VIO.
