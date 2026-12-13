@@ -14,9 +14,12 @@ workspace = true
 
 [features]
 # The CubeCL frontend through wgpu (Metal on Apple devices).
-gpu-wgpu = ["slam-rs/gpu-wgpu"]
+gpu-wgpu = ["slam-rs/gpu-wgpu", "dep:wgpu"]
 
 [dependencies]
 slam-rs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+log.workspace = true
+# Only to name the adapter in the summary; the same wgpu that CubeCL runs on (unified with kornia-staging-gpu).
+wgpu = { version = "30", optional = true, default-features = false }

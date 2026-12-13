@@ -6778,9 +6778,11 @@ dependencies = [
 name = "slam-rs-ios"
 version = "0.1.0"
 dependencies = [
+ "log",
  "serde",
  "serde_json",
  "slam-rs",
+ "wgpu",
 ]
 
 [[package]]

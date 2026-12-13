@@ -91,6 +91,8 @@ PATCHED_CRATES: tuple[PatchedCrate, ...] = (
             'patches/cubecl-wgpu-0.11.0-pre.3-pipeline-cache.patch',
             # Poll targeted submissions for lookahead overlap and unmap staging buffers on dropped read futures.
             'patches/cubecl-wgpu-0.11.0-pre.3-targeted-poll.patch',
+            # iOS/iPadOS: the Metal (MSL) backend and default graphics API on every Apple OS, not only macOS.
+            'patches/cubecl-wgpu-0.11.0-pre.3-ios-metal.patch',
         ),
     ),
 )
