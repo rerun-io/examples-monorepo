@@ -466,7 +466,6 @@ fn run_stalled_backend(
     queued: usize,
 ) -> (Vio<f32>, crate::backend::LoopCounts) {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     use crate::estimator::{KeyframeImages, KeyframeStamp, MapStamp};
     use crate::lie::Se3;
@@ -493,10 +492,10 @@ fn run_stalled_backend(
         let _stall = stall_handle.stall();
         for i in 1..=(queued as i64) {
             let t_ns = i * 1_000_000_000;
-            let images = KeyframeImages::dense(Arc::new(vec![
+            let images = KeyframeImages::from_u16_images(&[
                 kornia_image::Image::from_size_val([16, 16].into(), 128u16).unwrap(),
                 kornia_image::Image::from_size_val([16, 16].into(), 128u16).unwrap(),
-            ]));
+            ]);
             vio.keyframe_images.insert(t_ns, images);
             let mut keyframe_poses = BTreeMap::new();
             keyframe_poses.insert(t_ns, Se3::identity());

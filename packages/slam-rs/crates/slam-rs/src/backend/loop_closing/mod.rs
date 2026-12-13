@@ -39,9 +39,8 @@ use kornia_staging_3d::pose::gp3p::GeneralizedCorrespondence;
 use kornia_staging_3d::pose::gp3p::ransac::{Gp3pRansacConfig, IterationSchedule, gp3p_ransac};
 use kornia_staging_bow::hash_bow::{FrameCamId, HashBow};
 use kornia_staging_imgproc::features::{
-    BriefConfig, BriefSmoothing, Descriptor256, MatchConfig, box_sum_u16, box_sum_u8_into,
-    describe_keypoints_u16, describe_keypoints_u8, describe_keypoints_u8_with_box_sum,
-    describe_keypoints_with_box_sum, match_mutual,
+    BriefConfig, BriefSmoothing, Descriptor256, MatchConfig, box_sum_u8_into,
+    describe_keypoints_u8, describe_keypoints_u8_with_box_sum, match_mutual,
 };
 use nalgebra::{Vector2, Vector3, Vector4};
 use rayon::prelude::*;
@@ -51,7 +50,7 @@ use super::{MapBackend, MapEvent};
 use crate::calib::BasaltCamera;
 use crate::camera::SlamCamera;
 use crate::config::{BriefTests, LoopClosingConfig, LoopQueryCameras};
-use crate::estimator::{ImageSlot, KeyframeImageRef, KeyframeImages};
+use crate::estimator::{ImageSlot, KeyframeImages};
 use crate::lie::Se3;
 use crate::types::{CamId, FrameId, KeypointId, LandmarkId, TimeCamId};
 
@@ -79,20 +78,14 @@ impl DescriptorSet {
 
 type KeyframeDescriptors = Vec<DescriptorSet>;
 type CameraMatch = (CamId, KeypointId, u64);
-
-/// Precomputed per-camera box-sum table (`u16` for 8-bit frames, `u32` for 16-bit frames).
-#[derive(Debug, Clone)]
-pub(crate) enum BoxSums {
-    U16(Vec<u16>),
-    U32(Vec<u32>),
-}
+type BoxSumTable = Option<Vec<u16>>;
 
 struct LoopQuery<'a> {
     current: FrameId,
     current_ids: BTreeSet<u64>,
     keypoints: &'a crate::estimator::Keypoints,
     images: &'a KeyframeImages,
-    box_sums: &'a [Option<BoxSums>],
+    box_sums: &'a [Option<Vec<u16>>],
     // The map does not change during verification. Candidates can share
     // island members, so compute each member's matches once per query.
     island_matches: BTreeMap<FrameId, Vec<CameraMatch>>,
@@ -104,7 +97,7 @@ impl<'a> LoopQuery<'a> {
         ours: &[DescriptorSet],
         keypoints: &'a crate::estimator::Keypoints,
         images: &'a KeyframeImages,
-        box_sums: &'a [Option<BoxSums>],
+        box_sums: &'a [Option<Vec<u16>>],
     ) -> Self {
         Self {
             current,
@@ -269,7 +262,7 @@ pub struct LoopClosing {
     /// What the pose-graph optimization has done (PR c2).
     pub(super) pgo: PgoState,
     /// Reusable per-camera box-sum tables across keyframe queries to avoid 2.46 MB churn per KF.
-    box_sum_scratch: Vec<Option<BoxSums>>,
+    box_sum_scratch: Vec<Option<Vec<u16>>>,
     /// The configured workers; `None` runs on Rayon's global pool.
     pool: Option<Arc<rayon::ThreadPool>>,
 }
@@ -441,7 +434,7 @@ impl LoopClosing {
         keyframe: FrameId,
         keypoints: &crate::estimator::Keypoints,
         images: &KeyframeImages,
-    ) -> (Vec<(CamId, BoW)>, Vec<Option<BoxSums>>) {
+    ) -> (Vec<(CamId, BoW)>, Vec<BoxSumTable>) {
         let brief: BriefConfig = self.brief();
         let border = brief.border();
         let box_radius = match brief.smoothing {
@@ -462,48 +455,17 @@ impl LoopClosing {
                     };
                     let pixels: Vec<[f32; 2]> =
                         camera_keypoints.iter().map(|(_, p)| [p.x, p.y]).collect();
-                    let oriented = match (image, box_radius > 0) {
-                        (KeyframeImageRef::U16(img), true) => {
-                            let sums = box_sum_u16(img, box_radius);
-                            let oriented =
-                                describe_keypoints_with_box_sum(img, &sums, &pixels, border);
-                            *sum_slot = Some(BoxSums::U32(sums));
-                            oriented
-                        }
-                        (KeyframeImageRef::U16(img), false) => {
-                            *sum_slot = None;
-                            describe_keypoints_u16(img, &pixels, brief)
-                        }
-                        (
-                            KeyframeImageRef::U8 {
-                                pixels: raw,
-                                width,
-                                height,
-                            },
-                            true,
-                        ) if box_radius <= 7 => {
-                            let mut sums = match sum_slot.take() {
-                                Some(BoxSums::U16(buf)) => buf,
-                                _ => Vec::new(),
-                            };
-                            box_sum_u8_into(raw, width, height, box_radius, &mut sums);
-                            let oriented = describe_keypoints_u8_with_box_sum(
-                                raw, width, height, &sums, &pixels, border,
-                            );
-                            *sum_slot = Some(BoxSums::U16(sums));
-                            oriented
-                        }
-                        (
-                            KeyframeImageRef::U8 {
-                                pixels: raw,
-                                width,
-                                height,
-                            },
-                            _,
-                        ) => {
-                            *sum_slot = None;
-                            describe_keypoints_u8(raw, width, height, &pixels, brief)
-                        }
+                    let oriented = if box_radius > 0 && box_radius <= 7 {
+                        let mut sums = sum_slot.take().unwrap_or_default();
+                        box_sum_u8_into(image.pixels, image.width, image.height, box_radius, &mut sums);
+                        let oriented = describe_keypoints_u8_with_box_sum(
+                            image.pixels, image.width, image.height, &sums, &pixels, border,
+                        );
+                        *sum_slot = Some(sums);
+                        oriented
+                    } else {
+                        *sum_slot = None;
+                        describe_keypoints_u8(image.pixels, image.width, image.height, &pixels, brief)
                     };
                     // Keyframe keypoints are in id order, so the described subset is too.
                     DescriptorSet::from_ordered(
@@ -736,7 +698,7 @@ impl MapBackend {
         keypoints: &crate::estimator::Keypoints,
         images: &KeyframeImages,
         bags: &[(CamId, BoW)],
-        box_sums: &[Option<BoxSums>],
+        box_sums: &[Option<Vec<u16>>],
     ) -> Option<LoopDetection> {
         let loops = self.loops.as_mut()?;
         let candidates: Vec<FrameId> = retrieve(&loops.bow, bags, keyframe, &loops.config);
@@ -951,7 +913,7 @@ impl MapBackend {
         matches: &[LoopMatch],
         pose: &Se3<f64>,
         images: &KeyframeImages,
-        box_sums: &[Option<BoxSums>],
+        box_sums: &[Option<Vec<u16>>],
     ) -> Vec<LoopMatch> {
         let Some(loops) = self.loops.as_ref() else {
             return Vec::new();
@@ -976,14 +938,14 @@ impl MapBackend {
             let (Some(t_i_c), Some(by_id)) = (self.rig.t_i_c.get(cam), described.get(cam)) else {
                 continue;
             };
-            let cam_box = box_sums.get(cam).and_then(Option::as_ref);
+            let cam_box = box_sums.get(cam).and_then(|s| s.as_deref());
             let matched: BTreeSet<LandmarkId> = matches
                 .iter()
                 .filter(|m| m.cam == cam)
                 .map(|m| m.landmark)
                 .collect();
             let t_c_w: Se3<f64> = (*pose * *t_i_c).inverse();
-            let (width, height) = (image.width() as f64, image.height() as f64);
+            let (width, height) = (image.width as f64, image.height as f64);
             for landmark in self.map.landmarks_in_image(TimeCamId::new(candidate, cam)) {
                 if matched.contains(&landmark) {
                     continue;

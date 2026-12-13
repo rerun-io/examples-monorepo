@@ -1011,9 +1011,9 @@ mod tests {
         let submitted_bg = Arc::clone(&submitted);
         let producer = std::thread::spawn(move || {
             for i in 0..total {
-                let images = KeyframeImages::dense(Arc::new(vec![
+                let images = KeyframeImages::from_u16_images(&[
                     Image::from_size_val([4, 4].into(), 1u16).unwrap(),
-                ]));
+                ]);
                 let kf = MapStamp::Keyframe(Box::new(KeyframeStamp {
                     t_ns: i as i64,
                     keyframe_poses: BTreeMap::from([(i as i64, Se3::identity())]),

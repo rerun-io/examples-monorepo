@@ -579,7 +579,7 @@ impl<S: Scalar> Vio<S> {
         };
         self.keyframe_images.insert(
             t_ns,
-            crate::estimator::KeyframeImages::dense(std::sync::Arc::new(images)),
+            crate::estimator::KeyframeImages::from_u16_images(&images),
         );
     }
 

@@ -6,14 +6,12 @@
 //! The image is only read: a redetected corner becomes a match of the caller's
 //! local copy, never a keypoint of the keyframe (B8).
 
-use super::BoxSums;
 use crate::estimator::KeyframeImageRef;
 use kornia_image::Image;
 use kornia_staging_imgproc::features::{
-    BriefConfig, Descriptor256, MatchConfig, describe_keypoints_u16, describe_keypoints_u8,
-    describe_keypoints_u8_with_box_sum, describe_keypoints_with_box_sum, match_mutual,
+    BriefConfig, Descriptor256, MatchConfig, describe_keypoints_u8,
+    describe_keypoints_u8_with_box_sum, match_mutual,
 };
-use kornia_staging_imgproc::interpolation::in_bounds_u16;
 use nalgebra::Vector2;
 
 /// Contiguous ring pixels a FAST-9 corner needs.
@@ -87,41 +85,26 @@ pub(crate) struct WindowSearch {
 /// both ways.
 pub(crate) fn search_window_with_box_sum(
     image: KeyframeImageRef<'_>,
-    box_sums: Option<&BoxSums>,
+    box_sums: Option<&[u16]>,
     center: Vector2<f64>,
     target: &Descriptor256,
     search: &WindowSearch,
 ) -> Option<Vector2<f32>> {
     let half = f64::from(search.side) / 2.0;
-    let (width, height) = (image.width(), image.height());
+    let (width, height) = (image.width, image.height);
     let (cx, cy, half_f) = (center.x as f32, center.y as f32, half as f32);
-    let in_bounds = match image {
-        KeyframeImageRef::U16(img) => in_bounds_u16(img, cx, cy, half_f),
-        KeyframeImageRef::U8 { .. } => {
-            half_f <= cx
-                && cx < (width as f32 - half_f - 1.0)
-                && half_f <= cy
-                && cy < (height as f32 - half_f - 1.0)
-        }
-    };
-    if !in_bounds {
+    if !(half_f <= cx
+        && cx < (width as f32 - half_f - 1.0)
+        && half_f <= cy
+        && cy < (height as f32 - half_f - 1.0))
+    {
         return None;
     }
     let (x0, y0) = ((center.x - half) as usize, (center.y - half) as usize);
     let side = search.side as usize;
     let mut patch: Vec<u8> = Vec::with_capacity(side * side);
-    match image {
-        KeyframeImageRef::U16(img) => {
-            let pixels = img.as_slice();
-            for y in y0..y0 + side {
-                patch.extend(pixels[y * width + x0..y * width + x0 + side].iter().map(|&p| (p >> 8) as u8));
-            }
-        }
-        KeyframeImageRef::U8 { pixels, .. } => {
-            for y in y0..y0 + side {
-                patch.extend_from_slice(&pixels[y * width + x0..y * width + x0 + side]);
-            }
-        }
+    for y in y0..y0 + side {
+        patch.extend_from_slice(&image.pixels[y * width + x0..y * width + x0 + side]);
     }
     let corners: Vec<[f32; 2]> = fast_corners(&patch, side, search.fast_threshold)
         .into_iter()
@@ -130,17 +113,11 @@ pub(crate) fn search_window_with_box_sum(
     if corners.is_empty() {
         return None;
     }
-    let oriented = match (image, box_sums) {
-        (KeyframeImageRef::U16(img), Some(BoxSums::U32(sums))) => {
-            describe_keypoints_with_box_sum(img, sums, &corners, search.brief.border())
-        }
-        (KeyframeImageRef::U16(img), _) => describe_keypoints_u16(img, &corners, search.brief),
-        (KeyframeImageRef::U8 { pixels, .. }, Some(BoxSums::U16(sums))) => {
-            describe_keypoints_u8_with_box_sum(pixels, width, height, sums, &corners, search.brief.border())
-        }
-        (KeyframeImageRef::U8 { pixels, .. }, _) => {
-            describe_keypoints_u8(pixels, width, height, &corners, search.brief)
-        }
+    let oriented = match box_sums {
+        Some(sums) => describe_keypoints_u8_with_box_sum(
+            image.pixels, width, height, sums, &corners, search.brief.border(),
+        ),
+        None => describe_keypoints_u8(image.pixels, width, height, &corners, search.brief),
     };
     let described: Vec<([f32; 2], Descriptor256)> = corners
         .iter()

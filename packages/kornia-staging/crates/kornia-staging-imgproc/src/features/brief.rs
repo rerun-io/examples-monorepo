@@ -10,10 +10,7 @@
 //! Basalt's; they do not show that smoothing makes retrieval or matching more robust, which only an end-to-end
 //! comparison can decide. [`BriefConfig::basalt`] gives Basalt's descriptor.
 
-use kornia_image::Image;
-
 use super::hamming::Descriptor256;
-use crate::interpolation::in_bounds_u16;
 
 /// Radius of the disc the orientation is measured over (Basalt `HALF_PATCH_SIZE`).
 pub const BRIEF_HALF_PATCH: i32 = 15;
@@ -395,18 +392,7 @@ where
     (m01 as f64).atan2(m10 as f64)
 }
 
-/// Intensity-centroid angle of the radius-15 disc around pixel `(cx, cy)`, Basalt's `computeAngles`.
-///
-/// The moments are integer sums, so the result does not depend on summation order.
-///
-/// # Panics
-///
-/// If the disc leaves the image.
-pub fn intensity_centroid_angle(image: &Image<u16, 1>, cx: usize, cy: usize) -> f64 {
-    intensity_centroid_angle_slice(image.as_slice(), image.width(), cx, cy)
-}
-
-/// Intensity-centroid angle on an 8-bit tight row-major raster (`u8 << 8` gives identical `atan2`).
+/// Intensity-centroid angle on an 8-bit tight row-major raster (`atan2(m01, m10)`).
 pub fn intensity_centroid_angle_u8(pixels: &[u8], width: usize, cx: usize, cy: usize) -> f64 {
     #[cfg(target_arch = "aarch64")]
     #[allow(unsafe_code)]
@@ -454,73 +440,6 @@ unsafe fn intensity_centroid_angle_u8_neon(pixels: &[u8], width: usize, cx: usiz
     f64::from(m01).atan2(f64::from(vaddvq_s32(acc)))
 }
 
-/// L1-resident `(2*radius + 1) x (2*radius + 1)` separable box sum using a `win`-row ring buffer.
-fn box_sum_ring_into<P, Out>(
-    pixels: &[P],
-    width: usize,
-    height: usize,
-    radius: usize,
-    out: &mut Vec<Out>,
-) where
-    P: Copy,
-    Out: Copy
-        + Default
-        + From<P>
-        + std::ops::Add<Output = Out>
-        + std::ops::Sub<Output = Out>
-        + std::ops::AddAssign
-        + std::iter::Sum,
-{
-    let (len, win) = (width * height, 2 * radius + 1);
-    if width < win || height < win || out.len() != len {
-        out.clear();
-        out.resize(len, Out::default());
-        if width < win || height < win {
-            return;
-        }
-    }
-    let mut ring = vec![Out::default(); win * width];
-    let mut col_sum = vec![Out::default(); width];
-    for yy in 0..win {
-        let (src, dst) = (&pixels[yy * width..(yy + 1) * width], &mut ring[yy * width..(yy + 1) * width]);
-        let mut sum: Out = src[..win].iter().map(|&p| Out::from(p)).sum();
-        dst[radius] = sum;
-        col_sum[radius] += sum;
-        for x in (radius + 1)..(width - radius) {
-            sum = sum + Out::from(src[x + radius]) - Out::from(src[x - radius - 1]);
-            dst[x] = sum;
-            col_sum[x] += sum;
-        }
-    }
-    out[radius * width + radius..radius * width + width - radius]
-        .copy_from_slice(&col_sum[radius..width - radius]);
-    let mut slot = 0usize;
-    for y in (radius + 1)..(height - radius) {
-        let src_row = &pixels[(y + radius) * width..(y + radius + 1) * width];
-        let old_row = &mut ring[slot * width..(slot + 1) * width];
-        let out_row = &mut out[y * width..(y + 1) * width];
-        let mut hsum: Out = src_row[..win].iter().map(|&p| Out::from(p)).sum();
-        for x in radius..(width - radius) {
-            if x > radius {
-                hsum = hsum + Out::from(src_row[x + radius]) - Out::from(src_row[x - radius - 1]);
-            }
-            let c = col_sum[x] + hsum - old_row[x];
-            old_row[x] = hsum;
-            col_sum[x] = c;
-            out_row[x] = c;
-        }
-        slot = if slot + 1 == win { 0 } else { slot + 1 };
-    }
-}
-
-/// Separable `(2*radius + 1) x (2*radius + 1)` box-sum image of `image` in `u32`.
-/// Valid for all interior coordinates `x in radius..width-radius`, `y in radius..height-radius`.
-pub fn box_sum_u16(image: &Image<u16, 1>, radius: usize) -> Vec<u32> {
-    let mut out = Vec::new();
-    box_sum_ring_into(image.as_slice(), image.width(), image.height(), radius, &mut out);
-    out
-}
-
 /// Separable `(2*radius + 1) x (2*radius + 1)` box-sum image of an 8-bit tight raster in `u16`.
 ///
 /// # Panics
@@ -537,7 +456,46 @@ pub fn box_sum_u8(pixels: &[u8], width: usize, height: usize, radius: usize) -> 
 /// Panics if `radius > 7`, because `(2*radius + 1)^2 * 255` would overflow `u16`.
 pub fn box_sum_u8_into(pixels: &[u8], width: usize, height: usize, radius: usize, out: &mut Vec<u16>) {
     assert!(radius <= 7, "box_sum_u8 requires radius <= 7 to avoid u16 overflow");
-    box_sum_ring_into(pixels, width, height, radius, out);
+    let (len, win) = (width * height, 2 * radius + 1);
+    if width < win || height < win || out.len() != len {
+        out.clear();
+        out.resize(len, 0);
+        if width < win || height < win {
+            return;
+        }
+    }
+    let mut ring = vec![0u16; win * width];
+    let mut col_sum = vec![0u16; width];
+    for yy in 0..win {
+        let (src, dst) = (&pixels[yy * width..(yy + 1) * width], &mut ring[yy * width..(yy + 1) * width]);
+        let mut sum: u16 = src[..win].iter().map(|&p| u16::from(p)).sum();
+        dst[radius] = sum;
+        col_sum[radius] += sum;
+        for x in (radius + 1)..(width - radius) {
+            sum = sum + u16::from(src[x + radius]) - u16::from(src[x - radius - 1]);
+            dst[x] = sum;
+            col_sum[x] += sum;
+        }
+    }
+    out[radius * width + radius..radius * width + width - radius]
+        .copy_from_slice(&col_sum[radius..width - radius]);
+    let mut slot = 0usize;
+    for y in (radius + 1)..(height - radius) {
+        let src_row = &pixels[(y + radius) * width..(y + radius + 1) * width];
+        let old_row = &mut ring[slot * width..(slot + 1) * width];
+        let out_row = &mut out[y * width..(y + 1) * width];
+        let mut hsum: u16 = src_row[..win].iter().map(|&p| u16::from(p)).sum();
+        for x in radius..(width - radius) {
+            if x > radius {
+                hsum = hsum + u16::from(src_row[x + radius]) - u16::from(src_row[x - radius - 1]);
+            }
+            let c = col_sum[x] + hsum - old_row[x];
+            old_row[x] = hsum;
+            col_sum[x] = c;
+            out_row[x] = c;
+        }
+        slot = if slot + 1 == win { 0 } else { slot + 1 };
+    }
 }
 
 fn describe_with(
@@ -545,15 +503,15 @@ fn describe_with(
     height: usize,
     keypoints: &[[f32; 2]],
     border: f32,
-    mut angle_fn: impl FnMut(usize, usize) -> f64,
     mut desc_fn: impl FnMut(usize, usize, f64) -> Descriptor256,
+    pixels: &[u8],
 ) -> Vec<Option<OrientedDescriptor>> {
     keypoints
         .iter()
         .map(|&[x, y]| {
             in_bounds_dims(width, height, x, y, border).then(|| {
                 let (cx, cy) = (x as usize, y as usize);
-                let angle = angle_fn(cx, cy);
+                let angle = intensity_centroid_angle_u8(pixels, width, cx, cy);
                 OrientedDescriptor {
                     angle,
                     descriptor: desc_fn(cx, cy, angle),
@@ -563,71 +521,7 @@ fn describe_with(
         .collect()
 }
 
-/// Orientation and descriptor of each keypoint, in input order.
-///
-/// A keypoint outside [`BriefConfig::border`] (or non-finite) gets `None`: callers never see a placeholder
-/// descriptor for it. The pixel used is `(x as i32, y as i32)`, Basalt's truncation.
-///
-/// # Arguments
-///
-/// * `image` - The u16 image the keypoints were detected in.
-/// * `keypoints` - Keypoint positions `[x, y]` in pixels.
-/// * `config` - Smoothing; [`BriefConfig::basalt`] reproduces Basalt.
-///
-/// ```
-/// use kornia_image::{Image, ImageSize};
-/// use kornia_staging_imgproc::features::{describe_keypoints_u16, BriefConfig};
-/// let size = ImageSize { width: 64, height: 64 };
-/// let pixels: Vec<u16> = (0..64 * 64).map(|i| ((i % 64) * 1000 + (i / 64) * 7) as u16).collect();
-/// let image = Image::new(size, pixels)?;
-/// let out = describe_keypoints_u16(&image, &[[32.0, 32.0], [5.0, 32.0]], BriefConfig::basalt());
-/// assert!(out[0].is_some() && out[1].is_none());
-/// assert!(out[0].unwrap().angle.abs() < 0.01); // brightness grows along +x
-/// # Ok::<(), kornia_image::ImageError>(())
-/// ```
-pub fn describe_keypoints_u16(
-    image: &Image<u16, 1>,
-    keypoints: &[[f32; 2]],
-    config: BriefConfig,
-) -> Vec<Option<OrientedDescriptor>> {
-    let (border, radius) = (config.border(), config.smoothing.radius());
-    if radius > 0
-        && keypoints.iter().filter(|&&[x, y]| in_bounds_u16(image, x, y, border)).count() >= 4
-    {
-        let box_sums = box_sum_u16(image, radius as usize);
-        return describe_keypoints_with_box_sum(image, &box_sums, keypoints, border);
-    }
-    let (pixels, w, h) = (image.as_slice(), image.width(), image.height());
-    describe_with(
-        w,
-        h,
-        keypoints,
-        border,
-        |cx, cy| intensity_centroid_angle_slice(pixels, w, cx, cy),
-        |cx, cy, a| rotated_brief_slice(pixels, w, cx, cy, a, radius),
-    )
-}
-
-/// Describe keypoints reusing a precomputed [`box_sum_u16`] table for the same image.
-pub fn describe_keypoints_with_box_sum(
-    image: &Image<u16, 1>,
-    box_sums: &[u32],
-    keypoints: &[[f32; 2]],
-    border: f32,
-) -> Vec<Option<OrientedDescriptor>> {
-    let (pixels, w, h) = (image.as_slice(), image.width(), image.height());
-    describe_with(
-        w,
-        h,
-        keypoints,
-        border,
-        |cx, cy| intensity_centroid_angle_slice(pixels, w, cx, cy),
-        |cx, cy, a| rotated_brief_box(box_sums, w, cx, cy, a),
-    )
-}
-
 /// Describe keypoints on an 8-bit tight raster reusing a precomputed [`box_sum_u8`] table.
-/// Bit-identical to [`describe_keypoints_with_box_sum`] on `u8 << 8` widened images.
 pub fn describe_keypoints_u8_with_box_sum(
     pixels: &[u8],
     width: usize,
@@ -641,12 +535,20 @@ pub fn describe_keypoints_u8_with_box_sum(
         height,
         keypoints,
         border,
-        |cx, cy| intensity_centroid_angle_u8(pixels, width, cx, cy),
         |cx, cy, a| rotated_brief_box(box_sums, width, cx, cy, a),
+        pixels,
     )
 }
 
-/// Orientation and descriptor of each keypoint on an 8-bit tight raster (`u8 << 8` bit-exact).
+/// Orientation and descriptor of each keypoint on an 8-bit tight raster.
+///
+/// ```
+/// use kornia_staging_imgproc::features::{describe_keypoints_u8, BriefConfig};
+/// let pixels: Vec<u8> = (0..64 * 64).map(|i| ((i % 64) * 3) as u8).collect();
+/// let out = describe_keypoints_u8(&pixels, 64, 64, &[[32.0, 32.0], [5.0, 32.0]], BriefConfig::basalt());
+/// assert!(out[0].is_some() && out[1].is_none());
+/// assert!(out[0].unwrap().angle.abs() < 0.01);
+/// ```
 pub fn describe_keypoints_u8(
     pixels: &[u8],
     width: usize,
@@ -667,13 +569,13 @@ pub fn describe_keypoints_u8(
         height,
         keypoints,
         border,
-        |cx, cy| intensity_centroid_angle_u8(pixels, width, cx, cy),
-        |cx, cy, a| rotated_brief_slice(pixels, width, cx, cy, a, radius),
+        |cx, cy, a| rotated_brief_u8(pixels, width, cx, cy, a, radius),
+        pixels,
     )
 }
 
-fn rotated_brief_box<T: PartialOrd + Copy>(
-    box_sums: &[T],
+fn rotated_brief_box(
+    box_sums: &[u16],
     width: usize,
     cx: usize,
     cy: usize,
@@ -699,17 +601,14 @@ fn rotated_brief_box<T: PartialOrd + Copy>(
     Descriptor256(words)
 }
 
-fn rotated_brief_slice<P: Copy>(
-    pixels: &[P],
+fn rotated_brief_u8(
+    pixels: &[u8],
     width: usize,
     cx: usize,
     cy: usize,
     angle: f64,
     radius: i32,
-) -> Descriptor256
-where
-    u32: From<P>,
-{
+) -> Descriptor256 {
     let (sin, cos) = angle.sin_cos();
     let at = |dx: f64, dy: f64| -> u32 {
         // Eigen's `(R * v).array().round()`: R = [[cos, -sin], [sin, cos]], rounding half away from zero.
@@ -736,8 +635,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_fixtures::random_image;
-    use kornia_image::ImageSize;
+
+    fn random_u8(width: usize, height: usize, seed: u64) -> Vec<u8> {
+        let mut s = seed.wrapping_add(1);
+        (0..width * height)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 56) as u8
+            })
+            .collect()
+    }
 
     #[test]
     fn border_follows_the_smoothing_box() {
@@ -751,8 +660,7 @@ mod tests {
 
     #[test]
     fn keypoints_outside_the_border_get_no_descriptor() {
-        // B7: no placeholder for skipped keypoints, so no all-zero descriptor reaches matching or the BoW.
-        let image = random_image(64, 48, 7);
+        let pixels = random_u8(64, 48, 7);
         let points = [
             [19.0, 19.0],
             [18.99, 30.0],
@@ -760,36 +668,31 @@ mod tests {
             [44.0, 20.0],
             [30.0, f32::NAN],
         ];
-        let out = describe_keypoints_u16(&image, &points, BriefConfig::basalt());
+        let out = describe_keypoints_u8(&pixels, 64, 48, &points, BriefConfig::basalt());
         assert_eq!(
             out.iter().map(Option::is_some).collect::<Vec<_>>(),
             [true, false, true, false, false]
         );
-        let smoothed = describe_keypoints_u16(&image, &points[..1], BriefConfig::default());
+        let smoothed = describe_keypoints_u8(&pixels, 64, 48, &points[..1], BriefConfig::default());
         assert!(smoothed[0].is_none());
     }
 
     #[test]
     fn a_flat_patch_has_angle_zero_and_no_set_bit() {
-        let image = Image::from_size_val(
-            ImageSize {
-                width: 64,
-                height: 64,
-            },
-            1234u16,
-        )
-        .unwrap();
-        let out =
-            describe_keypoints_u16(&image, &[[32.0, 32.0]], BriefConfig::default())[0].unwrap();
+        let pixels = vec![123u8; 64 * 64];
+        let out = describe_keypoints_u8(&pixels, 64, 64, &[[32.0, 32.0]], BriefConfig::default())[0]
+            .unwrap();
         assert_eq!(out.angle, 0.0);
         assert_eq!(out.descriptor, Descriptor256::default());
     }
 
     #[test]
     fn the_pixel_is_the_truncated_position() {
-        let image = random_image(80, 80, 3);
-        let out = describe_keypoints_u16(
-            &image,
+        let pixels = random_u8(80, 80, 3);
+        let out = describe_keypoints_u8(
+            &pixels,
+            80,
+            80,
             &[[40.0, 41.0], [40.999, 41.5]],
             BriefConfig::basalt(),
         );
@@ -798,30 +701,26 @@ mod tests {
 
     #[test]
     fn smoothing_changes_the_bits_of_a_noisy_patch() {
-        let image = random_image(96, 96, 11);
-        let raw =
-            describe_keypoints_u16(&image, &[[48.0, 48.0]], BriefConfig::basalt())[0].unwrap();
+        let pixels = random_u8(96, 96, 11);
+        let raw = describe_keypoints_u8(&pixels, 96, 96, &[[48.0, 48.0]], BriefConfig::basalt())[0]
+            .unwrap();
         let smooth =
-            describe_keypoints_u16(&image, &[[48.0, 48.0]], BriefConfig::default())[0].unwrap();
+            describe_keypoints_u8(&pixels, 96, 96, &[[48.0, 48.0]], BriefConfig::default())[0]
+                .unwrap();
         assert_eq!(raw.angle, smooth.angle);
         assert!(raw.descriptor.hamming(&smooth.descriptor) > 20);
     }
 
     #[test]
     fn brightness_ramp_points_the_angle_up_the_gradient() {
-        let size = ImageSize {
-            width: 64,
-            height: 64,
-        };
-        let ramp_y: Vec<u16> = (0..64 * 64).map(|i| (i / 64) as u16 * 900).collect();
-        let image = Image::new(size, ramp_y).unwrap();
-        let angle = intensity_centroid_angle(&image, 32, 32);
+        let ramp_y: Vec<u8> = (0..64 * 64).map(|i| ((i / 64) * 3) as u8).collect();
+        let angle = intensity_centroid_angle_u8(&ramp_y, 64, 32, 32);
         assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
     }
 
     #[test]
     fn separable_box_sum_matches_direct_rotated_brief_bit_exactly() {
-        let image = random_image(128, 96, 42);
+        let pixels = random_u8(128, 96, 42);
         let points = [
             [30.2, 28.7],
             [64.0, 48.0],
@@ -831,38 +730,10 @@ mod tests {
             [10.0, 10.0],
         ];
         let cfg = BriefConfig::default();
-        let batched = describe_keypoints_u16(&image, &points, cfg);
+        let batched = describe_keypoints_u8(&pixels, 128, 96, &points, cfg);
         for (p, got) in points.iter().zip(&batched) {
-            let single = describe_keypoints_u16(&image, &[*p], cfg);
+            let single = describe_keypoints_u8(&pixels, 128, 96, &[*p], cfg);
             assert_eq!(got, &single[0], "mismatch at {p:?}");
         }
-    }
-
-    #[test]
-    fn u8_brief_and_angle_match_u16_widened_bit_exactly() {
-        let (width, height) = (128usize, 96usize);
-        let u8_pixels: Vec<u8> = (0..width * height)
-            .map(|i| ((i * 73 + (i / width) * 19) % 251) as u8)
-            .collect();
-        let u16_pixels: Vec<u16> = u8_pixels.iter().map(|&p| u16::from(p) << 8).collect();
-        let img16 = Image::new(ImageSize { width, height }, u16_pixels).unwrap();
-        let points = [
-            [20.0, 20.0],
-            [35.4, 41.8],
-            [64.0, 48.0],
-            [95.1, 60.9],
-            [106.5, 74.2],
-        ];
-        for &[x, y] in &points {
-            let (cx, cy) = (x as usize, y as usize);
-            assert_eq!(
-                intensity_centroid_angle_u8(&u8_pixels, width, cx, cy).to_bits(),
-                intensity_centroid_angle(&img16, cx, cy).to_bits(),
-            );
-        }
-        let cfg = BriefConfig::default();
-        let out8 = describe_keypoints_u8(&u8_pixels, width, height, &points, cfg);
-        let out16 = describe_keypoints_u16(&img16, &points, cfg);
-        assert_eq!(out8, out16);
     }
 }

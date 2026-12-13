@@ -4,7 +4,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Arc;
 
 use kornia_image::{Image, ImageSize};
 use nalgebra::{Vector2, Vector3, Vector4};
@@ -290,7 +289,9 @@ fn scene_with(setup: Setup) -> Scene {
     let calib = calibration(cameras);
     let mut rng = Rng::new(7 + cameras as u64);
     let views: Vec<View> = (0..cameras).map(|_| view(&mut rng)).collect();
-    let images = KeyframeImages::dense(Arc::new(views.iter().map(|v| v.image.clone()).collect()));
+    let images = KeyframeImages::from_u16_images(
+        &views.iter().map(|v| v.image.clone()).collect::<Vec<_>>(),
+    );
     let config = VioConfig {
         backend_loop_closing: loops,
         ..VioConfig::default()
@@ -1214,9 +1215,7 @@ fn a_candidate_that_failed_after_its_reprojection_pass_leaves_the_next_one_as_it
 fn queued_stamps_past_the_query_cap_lose_their_images_before_the_back_end_takes_them() {
     // Realtime, behind: only the newest `cap` stamps keep their images.
     let image = || {
-        KeyframeImages::dense(Arc::new(vec![
-            Image::from_size_val([4, 4].into(), 0u16).unwrap(),
-        ]))
+        KeyframeImages::from_u16_images(&[Image::from_size_val([4, 4].into(), 0u16).unwrap()])
     };
     let mut slots = crate::estimator::ImageSlots::new(2);
     let queued: Vec<ImageSlot> = (0..4).map(|_| slots.hold(image())).collect();
