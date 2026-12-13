@@ -1,4 +1,3 @@
-use crate::decoder::LumaFrame;
 use anyhow::{Context as _, ensure};
 use re_sdk_types::{
     components::DrawOrder,
@@ -65,26 +64,6 @@ pub fn rank_masks<T>(
         })
 }
 
-pub fn luma_image(hash: StoredBlobCacheKey, frame: &LumaFrame) -> anyhow::Result<ImageInfo> {
-    let (expected, bits, size) = (
-        u64::from(frame.width) * u64::from(frame.height),
-        frame.bit_depth,
-        frame.data.len() as u64,
-    );
-    ensure!(bits == 8, "Segmentation needs 8-bit luma, got {bits} bits");
-    ensure!(
-        size == expected,
-        "expected {expected} bytes of 8-bit luma, got {size}"
-    );
-    let format = ImageFormat::segmentation([frame.width, frame.height], ChannelDatatype::U8);
-    Ok(ImageInfo {
-        buffer_content_hash: hash,
-        buffer: frame.data.clone(),
-        format,
-        kind: ImageKind::Segmentation,
-    })
-}
-
 pub fn decode_png(hash: StoredBlobCacheKey, bytes: &[u8]) -> anyhow::Result<ImageInfo> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     // Expanding samples would scale grayscale IDs and replace palette indices with colors.
@@ -143,17 +122,11 @@ pub fn decode_png(hash: StoredBlobCacheKey, bytes: &[u8]) -> anyhow::Result<Imag
 mod tests {
     use super::*;
     use crate::segmentation_archetype::Mask;
-    use crate::stream_cache::StreamCache;
     use png::{BitDepth, ColorType};
-    use re_sdk_types::{RowId, components::VideoCodec};
-    use re_viewer::external::{
-        re_entity_db::EntityDb,
-        re_log_types::{TimeInt, TimelineName},
-    };
-    use re_viewer_context::VisualizerExecutionOutput;
+    use re_sdk_types::RowId;
 
     fn png_key() -> StoredBlobCacheKey {
-        StoredBlobCacheKey::new(RowId::new(), Mask::Png.component("blob"))
+        StoredBlobCacheKey::new(RowId::new(), Mask::component("blob"))
     }
 
     fn png(color: ColorType, depth: BitDepth, pixels: &[u8]) -> Vec<u8> {
@@ -282,156 +255,6 @@ mod tests {
         for color in [ColorType::Rgb, ColorType::Rgba, ColorType::GrayscaleAlpha] {
             let bytes = png(color, BitDepth::Eight, &vec![0; 6 * color.samples()]);
             assert!(decode_png(png_key(), &bytes).is_err());
-        }
-    }
-
-    /// Accepting widened bytes or truncating 10-bit luma would insert zero labels or alias IDs.
-    #[test]
-    fn video_ids_are_exactly_eight_bits() {
-        let content = StoredBlobCacheKey::new(RowId::new(), Mask::Video.component("sample"));
-        let mut frame = LumaFrame {
-            width: 3,
-            height: 1,
-            bit_depth: 8,
-            data: vec![1, 2, 255].into(),
-        };
-        let image = luma_image(content, &frame).unwrap();
-        assert_eq!(&image.buffer[..], &[1, 2, 255]);
-        assert_eq!(image.kind, ImageKind::Segmentation);
-        assert!(
-            luma_image(
-                content,
-                &LumaFrame {
-                    width: 3,
-                    height: 1,
-                    bit_depth: 8,
-                    data: vec![1, 0, 2, 0, 255, 0].into(),
-                }
-            )
-            .is_err()
-        );
-        frame.bit_depth = 10;
-        assert!(luma_image(content, &frame).is_err());
-    }
-
-    fn mask_stream() -> (EntityDb, EntityPath, TimelineName) {
-        use re_viewer::external::re_chunk::{ChunkBuilder, ChunkId, TimePoint, Timeline};
-        use re_viewer::external::re_log_types::{StoreId, StoreKind};
-        use std::sync::Arc;
-
-        use re_sdk_types::components::VideoSample;
-        // Frozen Python encoder output makes this sensitive to changes in rav1d's 8-bit plane layout.
-        let key = VideoSample::from(vec![
-            18, 0, 10, 9, 0, 0, 0, 1, 159, 249, 181, 242, 84, 50, 12, 16, 0, 128, 0, 21, 211, 72,
-            139, 105, 61, 68, 226,
-        ]);
-        let delta = VideoSample::from(vec![
-            18, 0, 50, 17, 48, 3, 128, 128, 253, 248, 70, 128, 4, 0, 24, 230, 6, 79, 248, 39, 128,
-        ]);
-        let intra = VideoSample::from(vec![
-            18, 0, 10, 9, 0, 0, 0, 1, 159, 249, 255, 240, 84, 50, 10, 20, 0, 32, 0, 140, 156, 160,
-            134, 254, 33,
-        ]);
-        let mut db = EntityDb::new(StoreId::random(StoreKind::Recording, "mask_test"));
-        let path: EntityPath = "labels".into();
-        let timeline = Timeline::new_sequence("frame");
-        let sample = Mask::Video
-            .descriptors()
-            .into_iter()
-            .find(|d| d.component == Mask::Video.component("sample"))
-            .unwrap();
-        let mut builder = ChunkBuilder::new(ChunkId::new(), path.clone());
-        // The alternate timeline puts the same delta first, without its reference.
-        let other = Timeline::new_sequence("other");
-        for (time, alternate, batch) in [
-            (0, 3, vec![key]),
-            (1, 1, vec![]),
-            (2, 0, vec![delta]),
-            (3, 2, vec![intra]),
-        ] {
-            builder = builder.with_component_batch(
-                RowId::new(),
-                TimePoint::from_iter([(timeline, time), (other, alternate)]),
-                (sample.clone(), &batch as _),
-            );
-        }
-        db.add_chunk(&Arc::new(builder.build().unwrap())).unwrap();
-
-        (db, path, *timeline.name())
-    }
-
-    #[test]
-    fn switching_timelines_at_same_delta_requires_its_own_keyframe() {
-        let (db, path, timeline) = mask_stream();
-        let mut cache = StreamCache::default();
-        let mut draw = |clock, time| {
-            cache.mask_video(
-                &db,
-                &path,
-                clock,
-                TimeInt::new_temporal(time),
-                VideoCodec::AV1,
-                &VisualizerExecutionOutput::default(),
-            )
-        };
-        let first = draw(timeline, 2).unwrap().unwrap();
-        let error = draw("other".into(), 0).err().unwrap();
-        assert!(error.to_string().contains("no keyframe"), "{error}");
-        assert_eq!(
-            first.buffer_content_hash,
-            draw(timeline, 2).unwrap().unwrap().buffer_content_hash
-        );
-    }
-
-    #[test]
-    fn same_row_mask_codec_override_cannot_return_av1() {
-        let (db, path, timeline) = mask_stream();
-        let mut cache = StreamCache::default();
-        let mut draw = |codec| {
-            cache.mask_video(
-                &db,
-                &path,
-                timeline,
-                TimeInt::new_temporal(2),
-                codec,
-                &VisualizerExecutionOutput::default(),
-            )
-        };
-        let first = draw(VideoCodec::AV1).unwrap().unwrap();
-        assert_eq!(
-            first.buffer_content_hash,
-            draw(VideoCodec::AV1).unwrap().unwrap().buffer_content_hash
-        );
-        let error = draw(VideoCodec::H265).err().unwrap().to_string();
-        #[cfg(target_arch = "wasm32")]
-        assert!(error.contains("native-only"), "{error}");
-        #[cfg(not(target_arch = "wasm32"))]
-        assert!(error.contains("no keyframe"), "{error}");
-        let again = draw(VideoCodec::AV1).unwrap().unwrap();
-        assert_eq!(&first.buffer[..], &again.buffer[..]);
-        assert_ne!(first.buffer_content_hash, again.buffer_content_hash);
-        assert!(cache.images.is_empty());
-    }
-
-    #[test]
-    fn av1_seeks_across_clears_preserve_class_ids() {
-        let (db, path, timeline) = mask_stream();
-        let mut state = StreamCache::default();
-        for (time, id) in [(3, 3), (2, 2), (0, 1), (2, 2)] {
-            let image = state
-                .mask_video(
-                    &db,
-                    &path,
-                    timeline,
-                    TimeInt::new_temporal(time),
-                    VideoCodec::AV1,
-                    &VisualizerExecutionOutput::default(),
-                )
-                .unwrap()
-                .unwrap();
-            let mut expected = [0; 256];
-            expected[16] = id;
-            assert_eq!(&image.buffer[..], expected);
         }
     }
 }

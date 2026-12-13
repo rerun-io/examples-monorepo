@@ -34,9 +34,10 @@ fn register_depth_video(app: &mut re_viewer::App) -> anyhow::Result<()> {
     // Before any data arrives: reflection edits do not re-match existing data.
     let (name, reflection) = archetype::reflection();
     app.add_archetype_reflection(name, reflection);
-    for mask in segmentation_archetype::Mask::ALL {
-        app.add_archetype_reflection(mask.name(), mask.reflection());
-    }
+    app.add_archetype_reflection(
+        segmentation_archetype::Mask::name(),
+        segmentation_archetype::Mask::reflection(),
+    );
     app.component_ui_registry_mut()
         .add_singleline_edit_or_view_for_component(
             archetype::Field::ColorReference.component(),
@@ -53,7 +54,6 @@ fn register_visualizer(
 ) -> Result<(), re_viewer_context::ViewClassRegistryError> {
     registrator.register_visualizer::<visualizer::DepthVideoStreamVisualizer>()?;
     registrator.register_visualizer::<visualizer::PngMaskVisualizer>()?;
-    registrator.register_visualizer::<visualizer::VideoMaskVisualizer>()?;
     visualizer::register_fallbacks(registrator);
     Ok(())
 }
@@ -100,7 +100,6 @@ mod tests {
                 .collect();
             assert!(ids.contains(&visualizer::DepthVideoStreamVisualizer::identifier()));
             assert!(ids.contains(&"EncodedSegmentationImage".into()));
-            assert!(ids.contains(&"SegmentationVideoStream".into()));
             assert!(
                 ids.contains(&"DepthImage".into()),
                 "the stock depth visualizer remains"

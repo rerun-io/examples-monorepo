@@ -1,7 +1,7 @@
 """Compare canonical depth and segmentation pixels to stock Rerun in two GOPs.
 
 AV1 depth also shares a 3D view with gsplat. HEVC depth uses the full 12-bit LeRobot range.
-The segmentation reference carries the same class annotations as the PNG and video recordings.
+The segmentation reference carries the same class annotations as the PNG recording.
 """
 
 import subprocess
@@ -325,7 +325,7 @@ def _share(rgb: UInt8[np.ndarray, "h w 3"], target: tuple[int, int, int]) -> flo
     return float(_mask(rgb, target).mean())
 
 
-MASK_ENCODINGS = ("stock", "png", "av1", "hevc")
+MASK_ENCODINGS = ("stock", "png")
 LABELS = ("low", "medium", "high")
 COLORS = ((255, 0, 0), (255, 255, 0), (0, 255, 0))
 
@@ -337,24 +337,16 @@ def masks() -> UInt8[np.ndarray, "n h w"]:
 
 
 def log_mask(recording: rr.RecordingStream, entity: str, encoding: str) -> None:
-    labels = masks()
     times_ns: Int64[np.ndarray, "n"] = np.arange(FRAMES, dtype=np.int64) * FRAME_NS
     recording.log(entity, rr.AnnotationContext([rr.AnnotationInfo(id=i, label=name, color=COLORS[i]) for i, name in enumerate(LABELS)]), static=True)
-    if encoding in ("stock", "png"):
-        for t, mask in zip(times_ns, labels, strict=True):
-            recording.set_time(TIMELINE, duration=np.timedelta64(t, "ns"))
-            if encoding == "stock":
-                recording.log(entity, rr.SegmentationImage(mask))
-            else:
-                seg.log_encoded_segmentation_image(entity, seg.encode_segmentation_png(mask), recording=recording)
-    elif encoding == "av1":
-        samples = seg.encode_segmentation_av1(labels, gop=GOP, preset="realtime")
-        seg.log_segmentation_video(entity, samples, times_ns, codec=rr.VideoCodec.AV1, recording=recording)
-    elif encoding == "hevc":
-        samples = seg.encode_segmentation_hevc(labels, gop=GOP)
-        seg.log_segmentation_video(entity, samples, times_ns, codec=rr.VideoCodec.H265, recording=recording)
-    else:
-        raise ValueError(encoding)
+    for t, mask in zip(times_ns, masks(), strict=True):
+        recording.set_time(TIMELINE, duration=np.timedelta64(t, "ns"))
+        if encoding == "stock":
+            recording.log(entity, rr.SegmentationImage(mask))
+        elif encoding == "png":
+            seg.log_encoded_segmentation_image(entity, seg.encode_segmentation_png(mask), recording=recording)
+        else:
+            raise ValueError(encoding)
 
 
 def write_mask(path: Path, encoding: str) -> rrb.View:
@@ -367,7 +359,7 @@ def write_mask(path: Path, encoding: str) -> rrb.View:
 
 
 def test_segmentation_pixels(canonical_viewer: Path, tmp_path: Path) -> None:
-    """Catch palette expansion, luma range conversion and stale masks after a GOP seek."""
+    """Catch palette expansion and stale masks after a seek."""
     reference: dict[int, UInt8[np.ndarray, "h w 3"]] = {}
     for encoding in MASK_ENCODINGS:
         path: Path = tmp_path / f"{encoding}.rrd"

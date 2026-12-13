@@ -50,8 +50,7 @@ as 16-bit PNG (`depth_codes_png`), which the viewer must draw pixel-identical to
 
 For H.265, set `codec=rr.components.VideoCodec.H265` and supply Annex B access units without B-frames. Playback requires native FFmpeg.
 `LinearCodes` and `LogCodes` reserve zero for missing depth. `LeRobotCodes` maps zero to the minimum and requires `shift` even when zero.
-Log and LeRobot ranges use metres. For class IDs use `EncodedSegmentationImage` (PNG) or `SegmentationVideoStream` (lossless AV1 or H.265)
-with an annotation context for colours.
+Log and LeRobot ranges use metres. For class IDs use `EncodedSegmentationImage` (lossless PNG) with an annotation context for colours.
 
 `DepthVideoStream` uses built-in component types: `codec` (`VideoCodec`, required, AV1 or H265), `sample`
 (`VideoSample`, one sample per frame), `meter` (`DepthMeter`, defaults to 1000 codes per metre for linear streams), `colormap`

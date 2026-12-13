@@ -66,18 +66,16 @@ pub fn register_fallbacks(registrator: &mut ViewSystemRegistrator<'_>) {
     registrator.register_fallback_provider(Field::ColorReference.component(), |_| {
         re_sdk_types::components::EntityPath::from("")
     });
-    registrator.register_fallback_provider(Mask::Png.component("media_type"), |_| {
+    registrator.register_fallback_provider(Mask::component("media_type"), |_| {
         MediaType::from(MediaType::PNG)
     });
-    for mask in Mask::ALL {
-        // Stock opacity depends on the other images in this view.
-        registrator.register_fallback_provider(mask.component("opacity"), |ctx| {
-            typed_fallback_for::<Opacity>(ctx, SegmentationImage::descriptor_opacity().component)
-        });
-        registrator.register_fallback_provider(mask.component("draw_order"), |_| {
-            DrawOrder::DEFAULT_SEGMENTATION_IMAGE
-        });
-    }
+    // Stock opacity depends on the other images in this view.
+    registrator.register_fallback_provider(Mask::component("opacity"), |ctx| {
+        typed_fallback_for::<Opacity>(ctx, SegmentationImage::descriptor_opacity().component)
+    });
+    registrator.register_fallback_provider(Mask::component("draw_order"), |_| {
+        DrawOrder::DEFAULT_SEGMENTATION_IMAGE
+    });
 }
 
 pub fn color_reference_ui(
@@ -129,7 +127,7 @@ macro_rules! visualizer {
         impl IdentifiedViewSystem for $name {
             fn identifier() -> ViewSystemIdentifier {
                 $mask
-                    .map_or("DepthVideoStream", |mask: Mask| mask.name().short_name())
+                    .map_or("DepthVideoStream", |_: Mask| Mask::name().short_name())
                     .into()
             }
         }
@@ -143,7 +141,8 @@ macro_rules! visualizer {
                 &self,
                 _: &re_viewer_context::AppOptions,
             ) -> VisualizerQueryInfo {
-                let fields = $mask.map_or_else(archetype::all_components, Mask::descriptors);
+                let fields =
+                    $mask.map_or_else(archetype::all_components, |_: Mask| Mask::descriptors());
                 VisualizerQueryInfo::single_required_component::<$required>(&fields[0], &fields)
             }
 
@@ -160,8 +159,7 @@ macro_rules! visualizer {
 }
 
 visualizer!(DepthVideoStreamVisualizer, None, VideoCodec);
-visualizer!(VideoMaskVisualizer, Some(Mask::Video), VideoCodec);
-visualizer!(PngMaskVisualizer, Some(Mask::Png), ImageBlob);
+visualizer!(PngMaskVisualizer, Some(Mask), ImageBlob);
 
 fn execute(
     ctx: &ViewContext<'_>,
@@ -182,7 +180,7 @@ fn execute(
     let latest = query.latest_at_query();
     let annotations = mask.map(|_| re_view::AnnotationMapCache::for_query(ctx.viewer_ctx, &latest));
     // A separate color query lets the cloud keep its colormap until the video arrives.
-    let fields = mask.map_or_else(archetype::all_components, Mask::descriptors);
+    let fields = mask.map_or_else(archetype::all_components, |_: Mask| Mask::descriptors());
     let separate = [Field::Sample.component(), Field::ColorReference.component()];
     let components: Vec<_> = fields
         .iter()
@@ -195,7 +193,6 @@ fn execute(
         .min()
         .map_or(0, |z| z.saturating_sub(1));
     let render_ctx = ctx.render_ctx();
-    let (timeline, time) = (query.timeline, query.latest_at);
     for (data, instruction) in query.iter_visualizer_instruction_for(id) {
         let path = &data.entity_path;
         let report = |message: String| {
@@ -256,16 +253,9 @@ fn execute(
             };
             let mut order = None;
             let mut depth_meter = None;
-            let (image, texture, world, [width, height]) = if let Some(mask) = mask {
-                let image = store.memoizer(|cache: &mut StreamCache| match mask {
-                    Mask::Png => cache.mask_png(&props, &output),
-                    Mask::Video => {
-                        let codec = props
-                            .get_mono(mask.component("codec"))
-                            .context("missing segmentation video codec")?;
-                        cache.mask_video(ctx.recording(), path, timeline, time, codec, &output)
-                    }
-                })?;
+            let (image, texture, world, [width, height]) = if mask.is_some() {
+                let image =
+                    store.memoizer(|cache: &mut StreamCache| cache.mask_png(&props, &output))?;
                 let Some(image) = image else { return Ok(()) };
                 let classes = classes.unwrap_or_else(|| Annotations::missing_ref());
                 let palette = mask_palette(&image);
@@ -277,12 +267,12 @@ fn execute(
                     Some(classes),
                     None,
                 )?;
-                let opacity = props.get_mono_with_fallback::<Opacity>(mask.component("opacity"));
+                let opacity = props.get_mono_with_fallback::<Opacity>(Mask::component("opacity"));
                 order =
-                    Some(props.get_mono_with_fallback::<DrawOrder>(mask.component("draw_order")));
+                    Some(props.get_mono_with_fallback::<DrawOrder>(Mask::component("draw_order")));
                 options.multiplicative_tint =
                     re_renderer::Rgba::from_white_alpha(opacity.0.clamp(0.0, 1.0));
-                let world = transform.single_transform_required_for_entity(path, mask.name());
+                let world = transform.single_transform_required_for_entity(path, Mask::name());
                 let size = [image.width(), image.height()];
                 (image, texture, world.as_affine3a(), size)
             } else {

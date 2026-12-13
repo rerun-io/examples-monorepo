@@ -1,9 +1,9 @@
-//! Shared recording queries and reference history for depth and segmentation streams.
+//! Recording queries and reference history for depth streams, plus decoded segmentation PNGs.
 use crate::archetype::Field;
 use crate::codes::DepthMapping;
 use crate::decoder::{DecodeError, LumaFrame, Sample, StreamDecoder, is_keyframe};
 use crate::segmentation_archetype::Mask;
-use crate::segmentation_visualizer::{decode_png, luma_image};
+use crate::segmentation_visualizer::decode_png;
 use anyhow::{Context as _, ensure};
 use re_viewer::external::{
     re_chunk_store::{ChunkStoreEvent, ChunkTrackingMode, LatestAtQuery, RangeQuery},
@@ -199,44 +199,18 @@ impl StreamCache {
         ))
     }
 
-    pub fn mask_video(
-        &mut self,
-        db: &EntityDb,
-        path: &EntityPath,
-        timeline: TimelineName,
-        time: TimeInt,
-        codec: VideoCodec,
-        output: &VisualizerExecutionOutput,
-    ) -> anyhow::Result<Option<ImageInfo>> {
-        match self.sample(
-            db,
-            path,
-            timeline,
-            time,
-            Mask::Video.component("sample"),
-            codec,
-        )? {
-            Shown::Nothing => Ok(None),
-            Shown::Loading => {
-                output.set_missing_chunks();
-                Ok(None)
-            }
-            Shown::Frame(d, _) => Ok(Some(luma_image(d.content, &d.frame)?)),
-        }
-    }
-
     pub fn mask_png(
         &mut self,
         results: &re_view::BlueprintResolvedLatestAtResults<'_>,
         output: &VisualizerExecutionOutput,
     ) -> anyhow::Result<Option<ImageInfo>> {
         use re_view::ComponentMappingError;
-        let media = results.get_mono_with_fallback::<MediaType>(Mask::Png.component("media_type"));
+        let media = results.get_mono_with_fallback::<MediaType>(Mask::component("media_type"));
         ensure!(
             media.as_str() == MediaType::PNG,
             "Segmentation requires a PNG, got {media}"
         );
-        let component = Mask::Png.component("blob");
+        let component = Mask::component("blob");
         let chunk = match results.get_unit_chunk_with_source(component, true) {
             None | Some((_, Ok(None) | Err(ComponentMappingError::NoComponentDataForQuery(_)))) => {
                 return Ok(None);
@@ -335,7 +309,6 @@ mod tests {
     use super::*;
     use crate::archetype::Field;
     use crate::decoder::testdata::{codes, expected, units};
-    use crate::segmentation_archetype::Mask;
     use re_viewer::external::{
         re_chunk::{Chunk, ChunkBuilder, ChunkId, TimePoint, Timeline},
         re_log_types::{StoreId, StoreKind},
@@ -343,17 +316,6 @@ mod tests {
     };
 
     const PATH: &str = "camera/video";
-
-    fn components() -> [ComponentDescriptor; 2] {
-        [
-            Field::Sample.descriptor(),
-            Mask::Video
-                .descriptors()
-                .into_iter()
-                .find(|d| d.component == Mask::Video.component("sample"))
-                .unwrap(),
-        ]
-    }
 
     fn timeline() -> Timeline {
         Timeline::new_sequence("frame")
@@ -396,97 +358,94 @@ mod tests {
 
     #[test]
     fn direct_recursive_and_empty_clears_preserve_preroll() {
-        for field in components() {
-            for clear in [
-                Some((PATH, Clear::flat())),
-                Some(("camera", Clear::recursive())),
-                None,
-            ] {
-                let mut db = EntityDb::new(StoreId::random(StoreKind::Recording, "clears"));
-                let mut cache = StreamCache::default();
-                db.add_chunk(&row(&field, 0, Some(0))).unwrap();
-                let tombstone = match clear {
-                    None => row(&field, 1, None),
-                    Some((path, clear)) => Arc::new(
-                        ChunkBuilder::new(ChunkId::new(), path.into())
-                            .with_archetype(
-                                RowId::new(),
-                                TimePoint::from_iter([(timeline(), 1)]),
-                                &clear,
-                            )
-                            .build()
-                            .unwrap(),
-                    ),
-                };
-                db.add_chunk(&tombstone).unwrap();
-                db.add_chunk(&row(&field, 2, Some(1))).unwrap();
-                assert!(matches!(
-                    at(&mut cache, &db, field.component, 0),
-                    Shown::Frame(..)
-                ));
-                assert!(matches!(
-                    at(&mut cache, &db, field.component, 1),
-                    Shown::Nothing
-                ));
-                let Shown::Frame(decoded, _) = at(&mut cache, &db, field.component, 2) else {
-                    panic!("missing delta")
-                };
-                assert_eq!(codes(&decoded.frame), expected(1));
-            }
+        let field = Field::Sample.descriptor();
+        for clear in [
+            Some((PATH, Clear::flat())),
+            Some(("camera", Clear::recursive())),
+            None,
+        ] {
+            let mut db = EntityDb::new(StoreId::random(StoreKind::Recording, "clears"));
+            let mut cache = StreamCache::default();
+            db.add_chunk(&row(&field, 0, Some(0))).unwrap();
+            let tombstone = match clear {
+                None => row(&field, 1, None),
+                Some((path, clear)) => Arc::new(
+                    ChunkBuilder::new(ChunkId::new(), path.into())
+                        .with_archetype(
+                            RowId::new(),
+                            TimePoint::from_iter([(timeline(), 1)]),
+                            &clear,
+                        )
+                        .build()
+                        .unwrap(),
+                ),
+            };
+            db.add_chunk(&tombstone).unwrap();
+            db.add_chunk(&row(&field, 2, Some(1))).unwrap();
+            assert!(matches!(
+                at(&mut cache, &db, field.component, 0),
+                Shown::Frame(..)
+            ));
+            assert!(matches!(
+                at(&mut cache, &db, field.component, 1),
+                Shown::Nothing
+            ));
+            let Shown::Frame(decoded, _) = at(&mut cache, &db, field.component, 2) else {
+                panic!("missing delta")
+            };
+            assert_eq!(codes(&decoded.frame), expected(1));
         }
     }
 
     #[test]
     fn equal_times_decode_in_row_order_across_reversed_chunks() {
-        for field in components() {
-            let mut db = EntityDb::new(StoreId::random(StoreKind::Recording, "ties"));
-            let mut cache = StreamCache::default();
-            let key = row(&field, 0, Some(0));
-            db.add_chunk(&row(&field, 0, Some(1))).unwrap();
-            db.add_chunk(&key).unwrap();
-            let Shown::Frame(decoded, _) = at(&mut cache, &db, field.component, 0) else {
-                panic!("missing delta")
-            };
-            assert_eq!(codes(&decoded.frame), expected(1));
-        }
+        let field = Field::Sample.descriptor();
+        let mut db = EntityDb::new(StoreId::random(StoreKind::Recording, "ties"));
+        let mut cache = StreamCache::default();
+        let key = row(&field, 0, Some(0));
+        db.add_chunk(&row(&field, 0, Some(1))).unwrap();
+        db.add_chunk(&key).unwrap();
+        let Shown::Frame(decoded, _) = at(&mut cache, &db, field.component, 0) else {
+            panic!("missing delta")
+        };
+        assert_eq!(codes(&decoded.frame), expected(1));
     }
 
     #[test]
     fn mid_gop_manifest_split_waits_for_missing_reference() {
-        for field in components() {
-            let mut db = EntityDb::new(StoreId::random(StoreKind::Recording, "split"));
-            let mut cache = StreamCache::default();
-            let key = row(&field, 0, Some(0));
-            let delta = row(&field, 1, Some(1));
-            let mut builder = re_chunk_index::RrdManifestBuilder::default();
-            for (start, chunk) in [(0, &key), (100, &delta)] {
-                builder
-                    .append(
-                        &chunk.to_chunk_batch().unwrap(),
-                        re_span::Span { start, len: 100 },
-                        100,
-                    )
-                    .unwrap();
-            }
-            let manifest = builder.build(db.store_id().clone()).unwrap();
-            db.add_rrd_manifest_message(Arc::new(
-                re_chunk_index::RrdManifest::try_new(&manifest).unwrap(),
-            ));
-            db.add_chunk(&delta).unwrap();
-            assert!(matches!(
-                at(&mut cache, &db, field.component, 1),
-                Shown::Loading
-            ));
-            let events = db.add_chunk(&key).unwrap();
-            re_viewer::external::re_viewer_context::Cache::on_store_events(
-                &mut cache,
-                &events.iter().collect::<Vec<_>>(),
-                &db,
-            );
-            let Shown::Frame(decoded, _) = at(&mut cache, &db, field.component, 1) else {
-                panic!("missing delta")
-            };
-            assert_eq!(codes(&decoded.frame), expected(1));
+        let field = Field::Sample.descriptor();
+        let mut db = EntityDb::new(StoreId::random(StoreKind::Recording, "split"));
+        let mut cache = StreamCache::default();
+        let key = row(&field, 0, Some(0));
+        let delta = row(&field, 1, Some(1));
+        let mut builder = re_chunk_index::RrdManifestBuilder::default();
+        for (start, chunk) in [(0, &key), (100, &delta)] {
+            builder
+                .append(
+                    &chunk.to_chunk_batch().unwrap(),
+                    re_span::Span { start, len: 100 },
+                    100,
+                )
+                .unwrap();
         }
+        let manifest = builder.build(db.store_id().clone()).unwrap();
+        db.add_rrd_manifest_message(Arc::new(
+            re_chunk_index::RrdManifest::try_new(&manifest).unwrap(),
+        ));
+        db.add_chunk(&delta).unwrap();
+        assert!(matches!(
+            at(&mut cache, &db, field.component, 1),
+            Shown::Loading
+        ));
+        let events = db.add_chunk(&key).unwrap();
+        re_viewer::external::re_viewer_context::Cache::on_store_events(
+            &mut cache,
+            &events.iter().collect::<Vec<_>>(),
+            &db,
+        );
+        let Shown::Frame(decoded, _) = at(&mut cache, &db, field.component, 1) else {
+            panic!("missing delta")
+        };
+        assert_eq!(codes(&decoded.frame), expected(1));
     }
 }
