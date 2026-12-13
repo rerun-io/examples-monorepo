@@ -5,15 +5,12 @@ struct Launch {
     var clip = "arkitscenes"
     var backend = "cpu"
     var threads = 1
-    /// nil = unpaced.
     var paceFps: Double? = nil
     var maxFrames: Int? = nil
     var config = "mono_phone_config.json"
-    /// The transport proxy (`http://host:port`); `-clip` then names the catalog segment, not a Documents folder.
-    var stream: String? = nil
     var autoquit = false
 
-    /// Values follow their flag: `-clip x -stream http://h:p -backend gpu -pace 60|max -max_frames n -threads n -config f -autoquit 1`.
+    /// Values follow their flag: `-clip x -backend gpu -pace 60|max -max_frames n -threads n -config f -autoquit 1`.
     static func parse(_ args: [String]) throws -> Launch {
         var launch = Launch()
         var i = 0
@@ -44,10 +41,6 @@ struct Launch {
                 guard let n = Int(v), n > 0 else { throw LaunchError.bad("-max_frames", v) }
                 launch.maxFrames = n
             case "-config": launch.config = try value()
-            case "-stream":
-                let v = try value()
-                guard v.hasPrefix("http://") else { throw LaunchError.bad("-stream", v) }
-                launch.stream = v
             case "-autoquit": launch.autoquit = try value() == "1"
             default: break  // iOS adds its own arguments (-NSDocumentRevisionsDebugMode ...).
             }

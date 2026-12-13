@@ -4,14 +4,13 @@
 //! (PGM framesets, `imu.csv`, `calib.json`, `clip.json`) without Python. Every frame is read into memory before the clock starts; the timed loop is the IMU pushes and
 //! `Vio::track`. Accuracy is scored outside, against the catalog's ground truth (the trajectory is on the clip's clock).
 
-mod clip;
 mod replay;
-use clip::load_clip;
-#[cfg(all(test, feature = "catalog"))]
-use clip::read_imu;
-#[cfg(feature = "catalog")]
-use clip::{Clip, PixelSource, ReplayInput};
 use replay::replay;
+#[cfg(all(test, feature = "catalog"))]
+use slam_rs::replay::read_imu;
+#[cfg(feature = "catalog")]
+use slam_rs::replay::{Clip, PixelSource};
+use slam_rs::replay::{ReplayInput, load_clip, write_clip};
 
 #[cfg(feature = "catalog")]
 mod catalog;
@@ -234,7 +233,7 @@ fn main() -> ExitCode {
             max_framesets,
             out,
         } => match load_catalog(&catalog, &segment, read, max_framesets)
-            .and_then(|input| clip::write_clip(&input, &out))
+            .and_then(|input| write_clip(&input, &out))
         {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -251,7 +250,7 @@ fn load_catalog(
     segment: &str,
     read: CatalogArgs,
     limit: Option<usize>,
-) -> Result<clip::ReplayInput, String> {
+) -> Result<ReplayInput, String> {
     #[cfg(feature = "catalog")]
     match read.imu_noise.as_deref().map(<[f64; 4]>::try_from) {
         Some(Err(_)) => Err("--imu-noise takes four comma-separated numbers".into()),

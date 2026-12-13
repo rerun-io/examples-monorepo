@@ -1,23 +1,75 @@
-//! slam-rs inside an iOS app. The app calls a C ABI with a JSON request; the replay runs on the calling thread
-//! (Swift gives it a background thread) and the app polls [`slam_ios_progress`].
+//! slam-rs C ABI for iOS: runs [`slam_rs::replay::run_replay`] on the calling thread while Swift polls
+//! [`slam_ios_progress`].
 #![allow(clippy::missing_safety_doc)]
 
-pub mod clip;
-pub mod replay;
-pub mod stream;
-#[cfg(feature = "viewer")]
-pub mod viewer;
-#[cfg(feature = "viewer")]
-pub mod viz;
-
-use replay::{Progress, ReplayRequest};
+use slam_rs::config::VioConfig;
+use slam_rs::live::Quantiles;
+use slam_rs::replay::{ReplayOptions, load_clip, read_text, run_replay, trajectory_csv};
+use slam_rs::{Backend, BackendRequest, select_backend};
 use std::ffi::{CStr, CString, c_char};
-use std::sync::atomic::Ordering;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayRequest {
+    pub clip_dir: PathBuf,
+    pub config: PathBuf,
+    #[serde(default = "default_backend")]
+    pub backend: String,
+    #[serde(default = "one")]
+    pub threads: usize,
+    #[serde(default)]
+    pub max_frames: Option<usize>,
+    #[serde(default)]
+    pub pace_fps: Option<f64>,
+    #[serde(default)]
+    pub out_csv: Option<PathBuf>,
+}
+
+fn default_backend() -> String {
+    "cpu".to_owned()
+}
+
+fn one() -> usize {
+    1
+}
+
+/// Live counters polled from Swift while a replay runs.
+pub struct Progress {
+    pub frames: AtomicUsize,
+    pub tracked: AtomicUsize,
+    pub last_track_us: AtomicU64,
+    pub stop: AtomicBool,
+}
+
+impl Progress {
+    pub const fn new() -> Self {
+        Self {
+            frames: AtomicUsize::new(0),
+            tracked: AtomicUsize::new(0),
+            last_track_us: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    fn clear(&self) {
+        self.frames.store(0, Ordering::Relaxed);
+        self.tracked.store(0, Ordering::Relaxed);
+        self.last_track_us.store(0, Ordering::Relaxed);
+        self.stop.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub(crate) static PROGRESS: Progress = Progress::new();
 
-/// The GPU runtime reports why a probe or a device failed through `log`; an iOS app has no logger, so these lines
-/// go to stderr (the devicectl console). `SLAM_IOS_LOG=info|debug` widens it.
+// iOS apps have no default `log` subscriber; forward warnings to stderr (the devicectl console).
 struct StderrLogger;
 
 impl log::Log for StderrLogger {
@@ -41,7 +93,7 @@ impl log::Log for StderrLogger {
 
 static LOGGER: StderrLogger = StderrLogger;
 
-pub(crate) fn init_logger() {
+fn init_logger() {
     if log::set_logger(&LOGGER).is_ok() {
         let level = match std::env::var("SLAM_IOS_LOG").as_deref() {
             Ok("debug") => log::LevelFilter::Debug,
@@ -52,84 +104,119 @@ pub(crate) fn init_logger() {
     }
 }
 
-/// The adapter the frontend runs on, for the summary: `cpu`, or the wgpu adapter's name and backend.
-pub fn adapter_name(backend: slam_rs::Backend) -> String {
+pub fn adapter_name(backend: Backend) -> &'static str {
     match backend {
-        slam_rs::Backend::Cpu => "cpu".to_owned(),
-        slam_rs::Backend::Gpu => gpu_adapter_name(),
+        Backend::Cpu => "cpu",
+        Backend::Gpu => slam_rs::gpu_adapter_name().unwrap_or("gpu"),
     }
 }
 
-/// The high-performance adapter of the primary backends: the one CubeCL's default device picks on a single-GPU
-/// device (Metal on Apple).
-#[cfg(feature = "gpu-wgpu")]
-fn gpu_adapter_name() -> String {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    let request = instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        force_fallback_adapter: false,
-        compatible_surface: None,
-        apply_limit_buckets: false,
-    });
-    match pollster_block_on(request) {
-        Ok(adapter) => {
-            let info = adapter.get_info();
-            format!("{} ({:?})", info.name, info.backend)
-        }
-        Err(error) => format!("gpu (no adapter: {error})"),
+pub fn summary_line(report: &serde_json::Value) -> String {
+    let f = |v: &serde_json::Value| v.as_f64().unwrap_or(f64::NAN);
+    format!(
+        "SLAMIOS lane={} adapter={:?} tracked={}/{} wall_s={:.2} fps={:.1} first_track_s={:.2} track_ms p50={:.2} p95={:.2} frontend_ms mean={:.2} p95={:.2}",
+        report["lane"].as_str().unwrap_or("?"),
+        report["adapter"].as_str().unwrap_or("?"),
+        report["tracked"],
+        report["framesets"],
+        f(&report["wall_s"]),
+        f(&report["fps"]),
+        f(&report["first_track_s"]),
+        f(&report["track_ms"]["p50"]),
+        f(&report["track_ms"]["p95"]),
+        f(&report["frontend_ms"]["mean"]),
+        f(&report["frontend_ms"]["p95"]),
+    )
+}
+
+pub fn run_request(
+    request: &ReplayRequest,
+    progress: &Progress,
+) -> Result<serde_json::Value, String> {
+    let frames_path = request.clip_dir.join("frames.u8");
+    let input = load_clip(
+        &request.clip_dir,
+        request.max_frames,
+        Some(&frames_path),
+        true,
+    )?;
+    let config = VioConfig::from_json_str(&read_text(&request.config)?)
+        .map_err(|error| format!("config: {error:?}"))?;
+    let backend_request: BackendRequest = request.backend.parse()?;
+    let backend: Backend = select_backend(backend_request)
+        .map_err(|error| format!("--backend {}: {error}", request.backend))?;
+    progress.clear();
+    let run = run_replay(
+        input,
+        config,
+        ReplayOptions {
+            backend,
+            threads: request.threads,
+            pace_fps: request.pace_fps,
+            drop_late: false,
+        },
+        Some(&progress.stop),
+        |step| {
+            progress.frames.store(step.frames, Ordering::Relaxed);
+            progress.tracked.store(step.tracked, Ordering::Relaxed);
+            progress
+                .last_track_us
+                .store((step.track_ms * 1e3) as u64, Ordering::Relaxed);
+        },
+    )?;
+    if let Some(path) = &request.out_csv {
+        std::fs::write(path, trajectory_csv(run.raw.iter().copied()))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
     }
+    let denom = run.processed_frames.max(1) as f64;
+    let per_frame = |ns: u64| ns as f64 / 1e6 / denom;
+    let first_track_s = run
+        .raw
+        .first()
+        .zip(run.clip.frame_t_ns.first())
+        .map(|((t, _), t0)| (t - t0) as f64 / 1e9);
+    let resets: Vec<_> = run
+        .resets
+        .iter()
+        .map(|(t, reason)| serde_json::json!({"t_ns": t, "reason": reason.to_string()}))
+        .collect();
+    Ok(serde_json::json!({
+        "segment_id": run.clip.segment_id,
+        "lane": backend.name(),
+        "adapter": adapter_name(backend),
+        "threads": request.threads,
+        "framesets": run.clip.framesets,
+        "processed_frames": run.processed_frames,
+        "tracked": run.raw.len(),
+        "clip_duration_s": run.clip_duration_s,
+        "io_read_s": run.io_read_s,
+        "setup_s": run.setup_s,
+        "first_frame_t_ns": run.clip.frame_t_ns.first(),
+        "first_tracking_t_ns": run.raw.first().map(|p| p.0),
+        "first_track_s": first_track_s,
+        "resets": resets,
+        "wall_s": run.wall_s,
+        "total_wall_s": run.total_wall_s,
+        "fps": run.processed_frames as f64 / run.wall_s.max(1e-9),
+        "real_time_factor": if run.wall_s > 0.0 { run.clip_duration_s / run.wall_s } else { 0.0 },
+        "wall_ms_per_frameset": run.wall_s * 1e3 / denom,
+        "track_ms": Quantiles::of(&run.track_ms),
+        "frontend_ms": Quantiles::of(&run.frontend_ms),
+        "frontend_ms_mean": {"pyramid": per_frame(run.pyramid_ns), "detect": per_frame(run.detect_ns),
+                             "track": per_frame(run.track_ns), "imu": per_frame(run.imu_ns)},
+        "pace_fps": request.pace_fps,
+    }))
 }
 
-#[cfg(not(feature = "gpu-wgpu"))]
-fn gpu_adapter_name() -> String {
-    "gpu".to_owned()
-}
-
-/// A minimal executor for wgpu's adapter request, which resolves without a runtime on native backends.
-#[cfg(feature = "gpu-wgpu")]
-fn pollster_block_on<F: std::future::Future>(future: F) -> F::Output {
-    use std::task::{Context, Poll, Waker};
-    let mut future = std::pin::pin!(future);
-    let mut context = Context::from_waker(Waker::noop());
-    loop {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return value;
-        }
-        std::thread::yield_now();
-    }
-}
-
-/// Run one replay; `{"ok": <summary>}` or `{"error": "<reason>"}` as JSON. Free with [`slam_ios_free`].
+/// Run one replay; returns `{"ok": <summary>}` or `{"error": "<reason>"}` as JSON. Free with [`slam_ios_free`].
 pub fn run_json(request_json: &str) -> String {
     init_logger();
     let outcome = serde_json::from_str::<ReplayRequest>(request_json)
         .map_err(|error| format!("request: {error}"))
-        .and_then(
-            |request| match (&request.clip_dir, &request.stream_url, &request.segment) {
-                (Some(dir), None, _) => replay::replay(
-                    replay::load_dir(dir, &request)?,
-                    &request,
-                    &PROGRESS,
-                    |_| Ok(()),
-                ),
-                (None, Some(url), Some(segment)) => {
-                    let config = clip::read_text(&request.config)?;
-                    replay::replay(
-                        stream::load(url, segment, config)?,
-                        &request,
-                        &PROGRESS,
-                        |_| Ok(()),
-                    )
-                }
-                _ => Err("request: give clip_dir, or stream_url and segment".to_owned()),
-            },
-        );
+        .and_then(|request| run_request(&request, &PROGRESS));
     match outcome {
         Ok(summary) => {
-            eprintln!("{}", replay::summary_line(&summary));
+            eprintln!("{}", summary_line(&summary));
             serde_json::json!({ "ok": summary }).to_string()
         }
         Err(error) => {
@@ -185,17 +272,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_request_needs_only_the_clip_and_config() {
+        let request: ReplayRequest =
+            serde_json::from_str(r#"{"clip_dir": "/c", "config": "/k.json"}"#).unwrap();
+        assert_eq!(request.clip_dir, std::path::Path::new("/c"));
+        assert_eq!(request.backend, "cpu");
+        assert_eq!(request.threads, 1);
+        assert!(request.pace_fps.is_none() && request.max_frames.is_none());
+        assert!(
+            serde_json::from_str::<ReplayRequest>(
+                r#"{"clip_dir": "/c", "config": "/k", "typo": 1}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn a_bad_request_is_an_error_object() {
         let out: serde_json::Value = serde_json::from_str(&run_json("{}")).unwrap();
         assert!(out["error"].as_str().unwrap().starts_with("request:"));
         let out: serde_json::Value =
             serde_json::from_str(&run_json(r#"{"config": "/x"}"#)).unwrap();
-        assert!(
-            out["error"]
-                .as_str()
-                .unwrap()
-                .contains("clip_dir, or stream_url")
-        );
+        assert!(out["error"].as_str().unwrap().starts_with("request:"));
         let out: serde_json::Value =
             serde_json::from_str(&run_json(r#"{"clip_dir": "/nonexistent", "config": "/x"}"#))
                 .unwrap();

@@ -528,13 +528,10 @@ checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
  "bytes",
- "form_urlencoded",
  "futures-util",
  "http",
  "http-body",
  "http-body-util",
- "hyper",
- "hyper-util",
  "itoa",
  "matchit",
  "memchr",
@@ -542,15 +539,10 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
- "serde_json",
- "serde_path_to_error",
- "serde_urlencoded",
  "sync_wrapper",
- "tokio",
  "tower",
  "tower-layer",
  "tower-service",
- "tracing",
 ]
 
 [[package]]
@@ -569,7 +561,6 @@ dependencies = [
  "sync_wrapper",
  "tower-layer",
  "tower-service",
- "tracing",
 ]
 
 [[package]]
@@ -5420,45 +5411,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "re_grpc_server"
-version = "0.46.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6d83e1463352507070b9030b4c7f66be5d6bce972054a45dd0bda2bb039e35a"
-dependencies = [
- "anyhow",
- "async-stream",
- "axum",
- "futures",
- "itertools 0.15.0",
- "parking_lot",
- "re_byte_size",
- "re_chunk",
- "re_error",
- "re_format",
- "re_log",
- "re_log_channel",
- "re_log_encoding",
- "re_log_msg",
- "re_log_types",
- "re_memory",
- "re_protos",
- "re_quota_channel",
- "re_sdk_types",
- "re_sorbet",
- "re_tcp",
- "re_tracing",
- "re_uri",
- "re_workspace_hack",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tonic",
- "tonic-web",
- "tower-http",
- "wildmatch",
-]
-
-[[package]]
 name = "re_int"
 version = "0.46.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5856,15 +5808,12 @@ dependencies = [
  "re_chunk",
  "re_error",
  "re_grpc_client",
- "re_grpc_server",
  "re_lenses",
  "re_lenses_core",
  "re_log",
- "re_log_channel",
  "re_log_encoding",
  "re_log_msg",
  "re_log_types",
- "re_memory",
  "re_quota_channel",
  "re_sdk_types",
  "re_sorbet",
@@ -5873,7 +5822,6 @@ dependencies = [
  "re_uri",
  "re_workspace_hack",
  "thiserror",
- "tokio",
  "uuid",
 ]
 
@@ -6222,7 +6170,6 @@ dependencies = [
  "re_entity_db",
  "re_error",
  "re_format",
- "re_grpc_server",
  "re_log",
  "re_log_channel",
  "re_log_encoding",
@@ -6701,16 +6648,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
-name = "signal-hook-registry"
-version = "1.4.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
-dependencies = [
- "errno",
- "libc",
-]
-
-[[package]]
 name = "signature"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6842,11 +6779,9 @@ name = "slam-rs-ios"
 version = "0.1.0"
 dependencies = [
  "log",
- "rerun",
  "serde",
  "serde_json",
  "slam-rs",
- "wgpu",
 ]
 
 [[package]]
@@ -7174,7 +7109,6 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
- "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
@@ -7210,7 +7144,6 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -7461,7 +7394,6 @@ version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
- "log",
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",
@@ -8094,12 +8026,6 @@ dependencies = [
  "bytemuck",
  "safe_arch 1.2.0",
 ]
-
-[[package]]
-name = "wildmatch"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f18219fbd41a807dec044965d4106bb4fdb1d3a4b70aac4e5510aacc80a9f140"
 
 [[package]]
 name = "winapi"

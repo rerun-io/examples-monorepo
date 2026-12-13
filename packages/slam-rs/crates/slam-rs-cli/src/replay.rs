@@ -1,17 +1,15 @@
 //! Timed replay and its trajectory/summary outputs.
 
 use crate::ReplayOutputs;
-use crate::clip::ReplayInput;
 use slam_rs::backend::{BackendCounters, LoopCounts, MapResult};
 use slam_rs::config::VioConfig;
-use slam_rs::frontend::flow::FrontendOptions;
 use slam_rs::live::Quantiles;
-use slam_rs::replay::{DriftStats, feed_imu_through};
-use slam_rs::{Backend, BackendRequest, ImageView, Vio, VioResult, select_backend};
-use std::collections::HashMap;
-use std::fmt::Write as _;
+use slam_rs::replay::{
+    DriftStats, ReplayInput, ReplayOptions, read_text, run_replay, trajectory_csv,
+};
+use slam_rs::{Backend, BackendRequest, select_backend};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Pacing {
@@ -49,23 +47,6 @@ fn backend_json(
     obj
 }
 
-fn slice_views<'a>(resolution_wh: &[(usize, usize)], data: &'a [u8]) -> Vec<ImageView<'a>> {
-    let mut offset = 0usize;
-    resolution_wh
-        .iter()
-        .map(|&(width, height)| {
-            let view = ImageView {
-                width,
-                height,
-                stride: width,
-                data: &data[offset..offset + width * height],
-            };
-            offset += width * height;
-            view
-        })
-        .collect()
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn replay(
     input: ReplayInput,
@@ -77,12 +58,6 @@ pub(super) fn replay(
     pacing: Pacing,
     outputs: &ReplayOutputs,
 ) -> Result<(), String> {
-    let ReplayInput {
-        clip,
-        calibration,
-        imu,
-        mut pixels,
-    } = input;
     let config_text: String = if config_path == Path::new("-") {
         use std::io::Read as _;
         let mut text = String::new();
@@ -91,148 +66,31 @@ pub(super) fn replay(
             .map_err(|error| error.to_string())?;
         text
     } else {
-        std::fs::read_to_string(config_path)
-            .map_err(|error| format!("{}: {error}", config_path.display()))?
+        read_text(config_path)?
     };
     let config: VioConfig = VioConfig::from_json_str(&config_text)
         .map_err(|error| format!("{}: {error:?}", config_path.display()))?;
-    let mut recovery = (clip.num_cameras == 1).then(|| slam_rs::MonoRecovery::for_config(&config));
-    let framesets = clip.framesets;
-    let frameset_bytes: usize = clip.resolution_wh.iter().map(|&(w, h)| w * h).sum();
-
     let backend: Backend =
         select_backend(request).map_err(|error| format!("--backend gpu: {error}"))?;
     eprintln!("slam-rs: frontend backend {}", backend.name());
-    let options = FrontendOptions {
-        threads,
-        ..FrontendOptions::default()
-    };
-    let setup_started: Instant = Instant::now();
-    let mut vio: Vio<f32> = Vio::with_backend(config, calibration, options, backend)
-        .map_err(|error| format!("Vio: {error}"))?;
-    if pacing.fps.is_some() && backend == Backend::Gpu {
-        vio.warm_up()
-            .map_err(|error| format!("Vio warm_up: {error}"))?;
-    }
-    let setup_s: f64 = setup_started.elapsed().as_secs_f64();
-
-    let mut raw: Vec<(i64, [f64; 7])> = Vec::with_capacity(framesets);
-    let mut track_ms: Vec<f64> = Vec::with_capacity(framesets);
-    let (mut call_latency_ms, mut pose_latency_ms): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
-    let mut arrival_by_t_ns: HashMap<i64, Instant> = HashMap::new();
-    let (mut dropped_frames, mut late_frames, mut processed_frames, mut tracked) =
-        (0usize, 0, 0, 0);
-    let (mut pyramid_ns, mut detect_ns, mut track_ns, mut stereo_ns, mut imu_ns) =
-        (0u64, 0, 0, 0, 0);
-    let (mut gpu_lookahead_frames, mut gpu_one_wait_frames) = (0usize, 0usize);
-    let pace_period_s: Option<f64> = pacing.fps.filter(|&fps| fps > 0.0).map(|fps| 1.0 / fps);
-    let mut cursor: usize = 0;
-    let started: Instant = Instant::now();
-    let mut frame: usize = 0;
-    while frame < framesets {
-        let mut frame_arrival: Option<Instant> = None;
-        if let Some(period_s) = pace_period_s {
-            let mut arrival = started + Duration::from_secs_f64(frame as f64 * period_s);
-            let now = Instant::now();
-            if now < arrival {
-                std::thread::sleep(arrival - now);
-            } else if pacing.drop_late {
-                let latest = ((now.duration_since(started).as_secs_f64() / period_s).floor()
-                    as usize)
-                    .min(framesets - 1);
-                if latest > frame {
-                    dropped_frames += latest - frame;
-                    frame = latest;
-                    arrival = started + Duration::from_secs_f64(frame as f64 * period_s);
-                }
-            }
-            frame_arrival = Some(arrival);
-        }
-        let t_ns: i64 = clip.frame_t_ns[frame];
-        if let Some(arrival) = frame_arrival {
-            arrival_by_t_ns.insert(t_ns, arrival);
-        }
-        feed_imu_through(
-            &imu,
-            &mut cursor,
-            t_ns,
-            |row| row.t_ns,
-            |row| {
-                if let Some(guard) = &mut recovery {
-                    guard.push_imu(row.t_ns, row.gyro, row.accel);
-                }
-                vio.push_imu(row.t_ns, row.gyro, row.accel)
-                    .map_err(|error| format!("imu: {error}"))
-            },
-        )?;
-        // In paced mode, lookahead is only available if the next frame has already arrived.
-        let lookahead_ready = pace_period_s.is_none_or(|p| {
-            Instant::now() >= started + Duration::from_secs_f64((frame + 1) as f64 * p)
-        });
-        let need_next = backend == Backend::Gpu && frame + 1 < framesets && lookahead_ready;
-        let (cur_bytes, next_bytes) = pixels.pair(frame, need_next, frameset_bytes)?;
-        let views = slice_views(&clip.resolution_wh, cur_bytes);
-        let next_views = next_bytes
-            .map(|bytes| slice_views(&clip.resolution_wh, bytes))
-            .unwrap_or_default();
-        let lookahead =
-            (!next_views.is_empty()).then(|| (clip.frame_t_ns[frame + 1], next_views.as_slice()));
-        let call: Instant = Instant::now();
-        let mut result: VioResult = vio
-            .track_with_lookahead(t_ns, &views, lookahead)
-            .map_err(|error| format!("frameset {frame}: {error}"))?;
-        if recovery
-            .as_mut()
-            .and_then(|g| g.inspect(&mut result))
-            .is_some()
-        {
-            vio.reset().map_err(|e| e.to_string())?;
-        }
-        let done: Instant = Instant::now();
-        track_ms.push(done.duration_since(call).as_secs_f64() * 1e3);
-        processed_frames += 1;
-        if let Some(arrival) = frame_arrival {
-            let lat_ms = done.duration_since(arrival).as_secs_f64() * 1e3;
-            call_latency_ms.push(lat_ms);
-            if pace_period_s.is_some_and(|p| lat_ms > p * 1e3) {
-                late_frames += 1;
-            }
-        }
-        let timings = vio.frontend_timings();
-        pyramid_ns += timings.flow.pyramid_ns;
-        detect_ns += timings.flow.detect_ns;
-        track_ns += timings.flow.track_ns;
-        stereo_ns += timings.flow.stereo_ns;
-        imu_ns += timings.imu_ns;
-        gpu_lookahead_frames += usize::from(timings.flow.gpu_lookahead);
-        gpu_one_wait_frames += usize::from(timings.flow.gpu_one_wait);
-        if let Some(estimate) = &result.pose {
-            tracked += 1;
-            raw.push((result.t_ns, estimate.world_from_rig));
-            if let Some(pose_arrival) = arrival_by_t_ns.remove(&result.t_ns) {
-                pose_latency_ms.push(done.duration_since(pose_arrival).as_secs_f64() * 1e3);
-            }
-        }
-        frame += 1;
-    }
-    if let Some(mut result) = vio.flush().map_err(|error| format!("flush: {error}"))?
-        && recovery
-            .as_mut()
-            .and_then(|g| g.inspect(&mut result))
-            .is_none()
-        && let Some(estimate) = &result.pose
-    {
-        tracked += 1;
-        raw.push((result.t_ns, estimate.world_from_rig));
-        if let Some(pose_arrival) = arrival_by_t_ns.remove(&result.t_ns) {
-            pose_latency_ms.push(pose_arrival.elapsed().as_secs_f64() * 1e3);
-        }
-    }
-    let backend_post_flush = vio.backend_counters();
-    let loop_counts_post: Option<LoopCounts> = vio
+    let mut run = run_replay(
+        input,
+        config,
+        ReplayOptions {
+            backend,
+            threads,
+            pace_fps: pacing.fps,
+            drop_late: pacing.drop_late,
+        },
+        None,
+        |_| {},
+    )?;
+    let backend_post_flush = run.vio.backend_counters();
+    let loop_counts_post: Option<LoopCounts> = run
+        .vio
         .read_map(|map| map.loop_closing().map(|loops| loops.counts()))
         .flatten();
-    let unexpected_without_images = vio.offline_unexpected_without_images();
+    let unexpected_without_images = run.vio.offline_unexpected_without_images();
     if unexpected_without_images > 0 {
         let counts = loop_counts_post.unwrap_or_default();
         eprintln!(
@@ -240,77 +98,73 @@ pub(super) fn replay(
             counts.without_images, counts.images_stripped,
         );
     }
-    let resets: Vec<_> = recovery
+    let resets: Vec<_> = run
+        .resets
         .iter()
-        .flat_map(|g| &g.resets)
         .map(|(t, reason)| serde_json::json!({"t_ns": t, "reason": reason.to_string()}))
         .collect();
-    let total_wall_s: f64 = started.elapsed().as_secs_f64();
-    let io_read_s: f64 = pixels.read_s();
-    let wall_s: f64 = (total_wall_s - io_read_s).max(0.0);
-    let clip_duration_s: f64 = if clip.frame_t_ns.len() >= 2 {
-        (clip.frame_t_ns[clip.frame_t_ns.len() - 1] - clip.frame_t_ns[0]) as f64 / 1e9
-    } else {
-        0.0
-    };
-    let track_q: Option<Quantiles> = Quantiles::of(&track_ms);
-    let denom = processed_frames.max(1);
+    let tracked = run.raw.len();
+    let track_q: Option<Quantiles> = Quantiles::of(&run.track_ms);
+    let denom = run.processed_frames.max(1);
     let per_frame = |ns: u64| ns as f64 / 1e6 / denom as f64;
-    let online = pace_period_s.map(|_| {
+    let online = pacing.fps.filter(|&fps| fps > 0.0).map(|_| {
         serde_json::json!({
             "pace_fps": pacing.fps,
             "drop_late": pacing.drop_late,
-            "processed_frames": processed_frames,
-            "dropped_frames": dropped_frames,
-            "late_frames": late_frames,
-            "call_latency_ms": Quantiles::of(&call_latency_ms),
-            "pose_latency_ms": Quantiles::of(&pose_latency_ms),
+            "processed_frames": run.processed_frames,
+            "dropped_frames": run.dropped_frames,
+            "late_frames": run.late_frames,
+            "call_latency_ms": Quantiles::of(&run.call_latency_ms),
+            "pose_latency_ms": Quantiles::of(&run.pose_latency_ms),
         })
     });
     let report = serde_json::json!({
-        "segment_id": clip.segment_id,
+        "segment_id": run.clip.segment_id,
         "lane": backend.name(),
         "gpu_adapter": (backend == Backend::Gpu).then(slam_rs::gpu_adapter_name).flatten(),
         "gpu_path_frames": {
-            "total": if backend == Backend::Gpu { processed_frames } else { 0 },
-            "lookahead": gpu_lookahead_frames,
-            "one_wait": gpu_one_wait_frames,
+            "total": if backend == Backend::Gpu { run.processed_frames } else { 0 },
+            "lookahead": run.gpu_lookahead_frames,
+            "one_wait": run.gpu_one_wait_frames,
         },
         "threads": threads,
-        "framesets": framesets,
-        "processed_frames": processed_frames,
+        "framesets": run.clip.framesets,
+        "processed_frames": run.processed_frames,
         "tracked": tracked,
-        "clip_duration_s": clip_duration_s,
+        "clip_duration_s": run.clip_duration_s,
         "load_s": load_s,
-        "io_read_s": io_read_s,
-        "setup_s": setup_s,
+        "io_read_s": run.io_read_s,
+        "setup_s": run.setup_s,
         "resets": resets,
-        "wall_s": wall_s,
-        "total_wall_s": total_wall_s,
-        "real_time_factor": if wall_s > 0.0 { clip_duration_s / wall_s } else { 0.0 },
-        "wall_ms_per_frameset": wall_s * 1e3 / denom as f64,
+        "wall_s": run.wall_s,
+        "total_wall_s": run.total_wall_s,
+        "real_time_factor": if run.wall_s > 0.0 { run.clip_duration_s / run.wall_s } else { 0.0 },
+        "wall_ms_per_frameset": run.wall_s * 1e3 / denom as f64,
         "track_ms": track_q,
-        "frontend_ms_mean": {"pyramid": per_frame(pyramid_ns), "detect": per_frame(detect_ns), "track": per_frame(track_ns),
-                             "stereo": per_frame(stereo_ns), "imu": per_frame(imu_ns)},
+        "frontend_ms_mean": {"pyramid": per_frame(run.pyramid_ns), "detect": per_frame(run.detect_ns), "track": per_frame(run.track_ns),
+                             "stereo": per_frame(run.stereo_ns), "imu": per_frame(run.imu_ns)},
         "backend": backend_json(backend_post_flush, Some(loop_counts_post.unwrap_or_default())),
         "online": online,
-        "drift": raw.iter().fold(DriftStats::default(), |mut drift, (t_ns, pose)| {
+        "drift": run.raw.iter().fold(DriftStats::default(), |mut drift, (t_ns, pose)| {
             drift.push(*t_ns, pose);
             drift
         }).summary(),
-        "track_ms_per_frame": track_ms,
+        "track_ms_per_frame": run.track_ms,
     });
     let camera = outputs
         .out_camera
         .map(|index| {
-            vio.calibration()
+            run.vio
+                .calibration()
                 .t_i_c
                 .get(index)
                 .map(|t| t.cast::<f64>())
                 .ok_or_else(|| format!("--out-camera {index} is outside the calibrated rig"))
         })
         .transpose()?;
-    write_outputs(outputs, &raw, report, camera, || vio.finish_map(run_gba))?;
+    write_outputs(outputs, &run.raw, report, camera, || {
+        run.vio.finish_map(run_gba)
+    })?;
     let q = track_q.unwrap_or(Quantiles {
         mean: 0.0,
         p50: f64::NAN,
@@ -319,9 +173,13 @@ pub(super) fn replay(
         max: f64::NAN,
     });
     println!(
-        "{}: {tracked}/{framesets} tracked (proc {processed_frames}, drop {dropped_frames}), wall {wall_s:.2} s = {:.2} ms/frameset (track mean {:.2}, p50 {:.2}, p95 {:.2}, p99 {:.2})",
-        clip.segment_id,
-        wall_s * 1e3 / denom as f64,
+        "{}: {tracked}/{} tracked (proc {}, drop {}), wall {:.2} s = {:.2} ms/frameset (track mean {:.2}, p50 {:.2}, p95 {:.2}, p99 {:.2})",
+        run.clip.segment_id,
+        run.clip.framesets,
+        run.processed_frames,
+        run.dropped_frames,
+        run.wall_s,
+        run.wall_s * 1e3 / denom as f64,
         q.mean,
         q.p50,
         q.p95,
@@ -330,13 +188,7 @@ pub(super) fn replay(
     Ok(())
 }
 
-/// Write a replay's files. The raw VIO (`--out-vio`) and the summary go first,
-/// so nothing after them loses a tracked run. Then the final trajectory (DESIGN
-/// §1, §2): the raw VIO re-anchored on the map `finish_map` leaves, after the
-/// global BA when it ran, or the raw VIO itself with the back end off; and the
-/// summary again, with the finish. A GBA that failed costs only the GBA: one
-/// warning, `--out` re-anchored on the map as loops and PGO left it, and
-/// `"gba": {"failed": <reason>}` in the summary.
+/// Write raw VIO and summary before finishing the map so a failing GBA or re-anchor still leaves tracked outputs.
 fn write_outputs(
     outputs: &ReplayOutputs,
     raw: &[(i64, [f64; 7])],
@@ -351,7 +203,7 @@ fn write_outputs(
             .map_err(|error| format!("{}: {error}", outputs.summary.display()))
     };
     if let Some(path) = &outputs.out_vio {
-        std::fs::write(path, trajectory_csv(raw.iter().copied())?)
+        std::fs::write(path, trajectory_csv(raw.iter().copied()))
             .map_err(|error| format!("{}: {error}", path.display()))?;
     }
     write_summary(&report)?;
@@ -381,7 +233,7 @@ fn write_outputs(
         }
     }
     let final_rows = raw.iter().map(|&(t_ns, _)| t_ns).zip(final_poses);
-    std::fs::write(&outputs.out, trajectory_csv(final_rows)?)
+    std::fs::write(&outputs.out, trajectory_csv(final_rows))
         .map_err(|error| format!("{}: {error}", outputs.out.display()))?;
 
     let gba = match (map.as_ref().and_then(|map| map.gba.as_ref()), gba_failure) {
@@ -404,20 +256,6 @@ fn write_outputs(
     }
     report["gba"] = gba;
     write_summary(&report)
-}
-
-/// `t_ns,p_x,p_y,p_z,q_w,q_x,q_y,q_z` rows from `(t_ns, [tx, ty, tz, qx, qy, qz, qw])`.
-fn trajectory_csv(rows: impl Iterator<Item = (i64, [f64; 7])>) -> Result<String, String> {
-    let mut text: String = String::from("#t_ns,p_x,p_y,p_z,q_w,q_x,q_y,q_z\n");
-    for (t_ns, pose) in rows {
-        writeln!(
-            text,
-            "{t_ns},{:?},{:?},{:?},{:?},{:?},{:?},{:?}",
-            pose[0], pose[1], pose[2], pose[6], pose[3], pose[4], pose[5]
-        )
-        .map_err(|error| error.to_string())?;
-    }
-    Ok(text)
 }
 
 #[cfg(test)]
@@ -447,7 +285,6 @@ mod tests {
         }
     }
 
-    /// The map as loops and PGO left it: one keyframe, 2 m off the raw VIO.
     fn lc_map() -> MapResult {
         let mut moved: Se3<f64> = Se3::identity();
         moved.translation.x = 2.0;
@@ -474,11 +311,11 @@ mod tests {
         let expected = [(10, [1. - 0.07, 0., 0., 0., 0., 1., 0.])];
         assert_eq!(
             std::fs::read_to_string(&outputs.out).unwrap(),
-            trajectory_csv(expected.into_iter()).unwrap()
+            trajectory_csv(expected)
         );
         assert_eq!(
             std::fs::read_to_string(outputs.out_vio.unwrap()).unwrap(),
-            trajectory_csv(rig.into_iter()).unwrap()
+            trajectory_csv(rig)
         );
     }
 
@@ -497,7 +334,7 @@ mod tests {
             || Some(failed),
         )
         .unwrap();
-        let raw_csv: String = trajectory_csv(RAW.iter().copied()).unwrap();
+        let raw_csv: String = trajectory_csv(RAW);
         assert_eq!(
             std::fs::read_to_string(outputs.out_vio.as_ref().unwrap()).unwrap(),
             raw_csv
@@ -508,7 +345,7 @@ mod tests {
             .zip(lc_map().reanchor(&RAW).unwrap());
         assert_eq!(
             std::fs::read_to_string(&outputs.out).unwrap(),
-            trajectory_csv(lc_final).unwrap()
+            trajectory_csv(lc_final)
         );
         let report = summary(&outputs.summary);
         assert_eq!(report["tracked"], 2);
@@ -539,7 +376,7 @@ mod tests {
         assert!(error.contains("re-anchoring"), "{error}");
         assert_eq!(
             std::fs::read_to_string(outputs.out_vio.as_ref().unwrap()).unwrap(),
-            trajectory_csv(RAW.iter().copied()).unwrap()
+            trajectory_csv(RAW)
         );
         assert_eq!(summary(&outputs.summary)["tracked"], 2);
         assert!(!outputs.out.exists());
