@@ -71,37 +71,13 @@ class PatchedCrate:
     """Patch path relative to the package directory, applied at the crate's root."""
 
 
-@dataclass(frozen=True, slots=True)
-class PatchedGitCrate:
-    """A crate pinned to a git commit and the patch applied to it; prepared as ``<name>-<commit[:8]>``."""
-
-    name: str
-    url: str
-    commit: str
-    patch: str
-    """Patch path relative to the package directory, applied at the crate's root."""
-
-    @property
-    def stem(self) -> str:
-        return f"{self.name}-{self.commit[:8]}"
-
-
-PATCHED_GIT_CRATES: tuple[PatchedGitCrate, ...] = (
-    # re_rav1d 0.1.4 from our fork (crates.io has 0.1.3; Rerun 0.46.1 asks for ^0.1.3, so the workspace's
-    # [patch.crates-io] reaches it): its arm64 assembly probes `.arch_extension` and hides the Rust-defined tables. The
-    # patch makes it build for wasm32, so the web viewer decodes depth video with the same decoder as native: libc has
-    # none of the C types and errno values rav1d names there.
-    PatchedGitCrate(
-        "re_rav1d",
-        "https://github.com/pablo-rerun/re_rav1d.git",
-        "dd03865f74aee68b90269ef3b4e33fbb494ffca3",
-        "patches/re_rav1d-0.1.4-wasm-libc.patch",
-    ),
-)
-
 PATCHED_CRATES: tuple[PatchedCrate, ...] = (
     # Maps Features::SUBGROUP to WebGPU "subgroups" (the web backend only), so the splat kernels can use subgroups in browsers.
     PatchedCrate("wgpu", "30.0.0", "6d8f4bd44d92da5270f03409dba9f952dab24f128e05d6a554926101d1bf9114", "patches/wgpu-30.0.0-webgpu-subgroups.patch"),
+    # Builds re_rav1d for wasm32, so the web viewer decodes depth video with the same decoder as native: libc has none
+    # of the C types and errno values rav1d names there. The workspace's [patch.crates-io] gives Rerun's re_video and
+    # depth-video-viewer this one copy.
+    PatchedCrate("re_rav1d", "0.1.3", "e5eb64c43c68024d96d99d52ef0525030d17bdcc6a6b4ddba048ec8f713c91fc", "patches/re_rav1d-0.1.3-wasm-libc.patch"),
 )
 
 
@@ -215,15 +191,6 @@ def main(config: PrepareRerunConfig) -> None:
             destination,
             partial(crate_archive, crate, config.cargo_home),
             source_id=crate.sha256,
-            patches=[PACKAGE_DIR / crate.patch],
-        )
-        print(f"{destination}: {'prepared' if built else 'unchanged'}")
-    for crate in PATCHED_GIT_CRATES:
-        destination = config.target_dir / "patch" / crate.stem
-        built = prepare_tree(
-            destination,
-            partial(git_archive, crate.url, crate.commit, crate.commit, crate.stem, config.cargo_home, f"{crate.name}-*"),
-            source_id=crate.commit,
             patches=[PACKAGE_DIR / crate.patch],
         )
         print(f"{destination}: {'prepared' if built else 'unchanged'}")

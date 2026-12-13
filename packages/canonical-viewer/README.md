@@ -177,9 +177,8 @@ everything already requested and stays within the adapter's offer (`with_device_
 register logs an error, and the other extensions still load.
 
 `tools/prepare_rerun.py` checks out the Rerun tag into `target/patch/rerun-<tag>/` and applies the patches, and prepares
-each patched crates.io crate (`PATCHED_CRATES`: wgpu with the WebGPU subgroups patch, web backend only) into
-`target/patch/<crate>-<version>/`, and re_rav1d 0.1.4 from its git revision (`PATCHED_GIT_CRATES`) into
-`target/patch/re_rav1d-<commit>/`. The Cargo workspace (`rust/`) takes the Rerun crates from crates.io and redirects
+each patched crates.io crate (`PATCHED_CRATES`: wgpu with the WebGPU subgroups patch, web backend only, and re_rav1d
+with the wasm32 libc shim) into `target/patch/<crate>-<version>/`. The Cargo workspace (`rust/`) takes the Rerun crates from crates.io and redirects
 each one, and re_rav1d, there with `[patch.crates-io]`. The checkout sits
 outside `rust/` because, inside it, cargo passes re_renderer's sources as relative paths and re_renderer's embedded
 shader lookup breaks.
@@ -188,7 +187,7 @@ shader lookup breaks.
 ## Rerun patches
 
 The patches in `RERUN_PATCHES`, applied in order by `tools/prepare_rerun.py` to the Rerun tag's checkout, and the
-patches of `PATCHED_CRATES` and `PATCHED_GIT_CRATES`. This table is their registry: `tests/test_prepare_rerun.py` checks
+patches of `PATCHED_CRATES`. This table is their registry: `tests/test_prepare_rerun.py` checks
 that each patch file has exactly one row, and enforces the size rule of "Kinds of viewer change". Owner: Pablo.
 
 <details>
@@ -210,7 +209,7 @@ server, `rerun-canonical server`) or `both`. A `viewer` patch is proven by the s
 | `rerun-0.46.1-headless-render-every-step.patch` | viewer | the headless viewer draws every step, as a window does; without it a GPU pick reads a readback slot no draw wrote, so a hover or click in a 2D or 3D view picks nothing or another entity | an upstream fix is in review | the measured repro: hover, then click, through the headless MCP viewer, 40 of 40 wrong without the patch, 0 of 40 with it (patch header); the upstream fix carries a regression test | the headless harness renders every step upstream |
 | `re_view_spatial-0.46.1-pickable-rect-exports.patch` | viewer | exports `PickableTexturedRect`, `PickableRectSourceData` and `SpatialViewVisualizerData`, so an extension visualizer attaches the data the spatial views read for the 2D hover tooltip, click selection and scene bounds (depth-video: the depth readout a PNG depth image has) | none | `packages/depth-video-viewer/tests/test_viewer_hover.py` (golden): headless MCP hover on a depth-only 2D view, the video's Position, Depth and Val equal the PNG's in two GOPs; it fails on the released `canonical_015a91b_8` (no tooltip, "No data available."). `tests/test_stock_parity.py` checks that views without extension data are unchanged (its 2D view flakes on pablo-dl-server with and without this patch) | Rerun exports these types or ships `DepthVideoStream` |
 | `wgpu-30.0.0-webgpu-subgroups.patch` (`PATCHED_CRATES`) | viewer | maps `Features::SUBGROUP` to WebGPU "subgroups" (web backend only), so the splat kernels use subgroups in browsers | none | the web build in GPU Chrome: gsplat's compute renderer ("Web build") | wgpu maps the feature on its web backend |
-| `re_rav1d-0.1.4-wasm-libc.patch` (`PATCHED_GIT_CRATES`) | viewer | `re_rav1d` 0.1.4 (pablo-rerun/re_rav1d, whose arm64 assembly probes `.arch_extension` and hides its Rust-defined tables; crates.io has 0.1.3, which Rerun 0.46.1 takes) builds for wasm32: `libc` has none of the C types and errno values rav1d names on wasm32-unknown-unknown, so a 15-line shim crate stands in for it there. `[patch.crates-io]` gives Rerun's re_video and depth-video-viewer this one copy | none | the web viewer decodes depth video to the native codes (#847); AV1 decode on a DGX Spark | a Spark build with crates.io re_rav1d 0.1.3 decodes AV1 (then rebase this patch onto the 0.1.3 archive as a `PATCHED_CRATES` entry), and rav1d builds for wasm32 upstream |
+| `re_rav1d-0.1.3-wasm-libc.patch` (`PATCHED_CRATES`) | viewer | `re_rav1d` 0.1.3, the crates.io release Rerun 0.46.1 takes, builds for wasm32: `libc` has none of the C types and errno values rav1d names on wasm32-unknown-unknown, so a 15-line shim crate stands in for it there. `[patch.crates-io]` gives Rerun's re_video and depth-video-viewer this one copy. Native Linux ARM64 needs no patch since 0.46 (a DGX Spark build decodes AV1 with the NEON assembly) | none | the web viewer decodes depth video to the native codes (#847) | rav1d builds for wasm32 upstream |
 
 The three catalog index memory patches cut the heap of `rerun-canonical server` against stock `rerun server` after
 registration by 58 % (1,350 files: 6,461 to 2,729 B per chunk), with identical query results. Costs, measured on the same

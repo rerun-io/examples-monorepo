@@ -193,7 +193,7 @@ codegen-units = 16
 # writes it; packages/canonical-viewer/README.md "Rerun patches"): the visualizer uses the pickable-rect exports of
 # the canonical viewer's re_view_spatial pickable-rect patch, so this crate builds standalone against the same Rerun
 # that rerun-canonical links. The checkout's crates reach each other through path dependencies.
-# re_rav1d: the canonical workspace's prepared fork, also for this crate's direct dependency, so one copy of rav1d's
+# re_rav1d: the canonical workspace's prepared crates.io archive, also for this crate's direct dependency, so one copy of rav1d's
 # assembly links.
 [patch.crates-io]
 re_byte_size = { path = "../canonical-viewer/target/patch/rerun-0.46.1/crates/utils/re_byte_size" }
@@ -202,4 +202,4 @@ re_span = { path = "../canonical-viewer/target/patch/rerun-0.46.1/crates/utils/r
 re_tracing = { path = "../canonical-viewer/target/patch/rerun-0.46.1/crates/utils/re_tracing" }
 re_video = { path = "../canonical-viewer/target/patch/rerun-0.46.1/crates/utils/re_video" }
 re_viewer = { path = "../canonical-viewer/target/patch/rerun-0.46.1/crates/top/re_viewer" }
-re_rav1d = { path = "../canonical-viewer/target/patch/re_rav1d-dd03865f" }
+re_rav1d = { path = "../canonical-viewer/target/patch/re_rav1d-0.1.3" }
