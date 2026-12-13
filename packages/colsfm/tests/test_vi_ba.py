@@ -74,7 +74,11 @@ def test_joint_solve(camera_reference: bool, model: str, count: int, visual_scal
     if visual_scale != 1.0:
         rec.transform(c.Sim3d(visual_scale, c.Rotation3d(), np.zeros(3)))
     before = ate()
-    report = refine_visual_inertial(rec, ref, track, {i: i * 200_000_000 for i in truth}, ViBaOptions(optimize_scale=visual_scale != 1.0))
+    stamps = {i: i * 200_000_000 for i in truth}
+    limited = refine_visual_inertial(c.Reconstruction(rec), ref, track, stamps, ViBaOptions(max_num_iterations=1))
+    assert limited and limited.termination == "NO_CONVERGENCE"
+    assert limited.iterations == 1
+    report = refine_visual_inertial(rec, ref, track, stamps, ViBaOptions(optimize_scale=visual_scale != 1.0))
     assert report and report.termination == "CONVERGENCE" and report.iterations > 0
     assert report.scale == pytest.approx(1.0 / visual_scale, abs=0.01)
     assert ate() < min(0.02, before * 0.5)

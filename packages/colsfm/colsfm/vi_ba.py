@@ -29,7 +29,8 @@ class ImuReintegrationCallback(pyceres.IterationCallback):
         self.iterations = 0
 
     def __call__(self, summary: pyceres.IterationSummary) -> pyceres.CallbackReturnType:
-        self.iterations += 1
+        # Ceres calls back at iteration zero before taking a solver step.
+        self.iterations = summary.iteration
         for edge in self.edges:
             bias = self.states[edge.start].params[3:]
             delta = (bias - edge.data.biases) * edge.data.delta_t
