@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use super::{Clip, catalog, read_imu};
+use super::{Clip, PixelSource, catalog, read_imu};
 
 #[test]
 #[ignore = "requires SLAM_RS_CATALOG_URL, SLAM_RS_TEST_FIXTURE, SLAM_RS_TEST_OUTPUT, and dav1d for G2"]
@@ -68,13 +68,16 @@ fn catalog_inputs_match_python_fixture() -> anyhow::Result<()> {
         xz = Some(child);
         Box::new(reader)
     };
+    let PixelSource::Memory(pixels) = &input.pixels else {
+        unreachable!("catalog::load returns in-memory pixels")
+    };
     let mut counts = [0usize; 4];
     let mut sums = [0u64; 4];
     let mut maxima = [0u8; 4];
     let mut offset = 0;
     for _ in 0..input.clip.framesets {
         for (camera, &(width, height)) in input.clip.resolution_wh.iter().enumerate() {
-            let actual = &input.pixels[offset..offset + width * height];
+            let actual = &pixels[offset..offset + width * height];
             let mut expected = vec![0; actual.len()];
             reader.read_exact(&mut expected)?;
             for (&a, &b) in actual.iter().zip(&expected) {
