@@ -1130,7 +1130,7 @@ impl<S: Scalar> DenseHbWorkspace<S> {
                 });
             }
         }
-        let n_chunks = if blocks.len() < 200 { 1 } else { FIXED_CHUNKS };
+        let n_chunks = if blocks.len() < 400 { 1 } else { FIXED_CHUNKS };
         let chunk_size = blocks.len().div_ceil(n_chunks);
         let actual_chunks = blocks.len().div_ceil(chunk_size);
         if self.chunks.len() < actual_chunks {
