@@ -322,10 +322,8 @@ fn a_steady_state_frame_reports_its_allocation_count() {
 
 /// The same frame over a flat image, which yields no keypoints at all.
 ///
-/// No cell fills, so the detector visits every cell. On aarch64 with kornia
-/// NEON enabled, reusable cell-selection scratch keeps allocations near zero.
-/// Elsewhere the band walk allocates more than 1,000 row buffers but remains
-/// within [`band_scan_bound`]. Disabling NEON on aarch64 also takes that band path.
+/// No cell fills, so the detector visits every cell. Reusable cell-selection
+/// scratch keeps steady-state allocations near zero across all architectures.
 #[test]
 fn a_flat_frame_has_the_expected_detector_allocation_cost() {
     let mut flow: FrameToFrameOpticalFlow<Pattern51> =
@@ -357,19 +355,10 @@ fn a_flat_frame_has_the_expected_detector_allocation_cost() {
             .unwrap();
     });
     println!("flat frame, zero keypoints: {counted:?}");
-    if cfg!(target_arch = "aarch64")
-        && std::env::var("KORNIA_FAST_NEON").map_or(true, |value| value != "0")
-    {
-        assert!(
-            counted.total() <= 16,
-            "cell selection allocated {counted:?}"
-        );
-    } else {
-        assert!(
-            counted.total() > 1000,
-            "expected kornia row-buffer allocations: {counted:?}"
-        );
-    }
+    assert!(
+        counted.total() <= 16,
+        "cell selection allocated {counted:?}"
+    );
     let bound: usize = band_scan_bound(&flow.occupancy_grid(), 2);
     assert!(
         counted.total() <= bound,

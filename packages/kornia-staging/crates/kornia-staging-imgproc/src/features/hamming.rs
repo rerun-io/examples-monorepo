@@ -12,6 +12,15 @@ impl Descriptor256 {
         self.0[index / 64] >> (index % 64) & 1 == 1
     }
 
+    #[inline]
+    fn to_bytes(self) -> [u8; 32] {
+        let mut bytes = [0u8; 32];
+        for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.0) {
+            *chunk = word.to_ne_bytes();
+        }
+        bytes
+    }
+
     /// Number of differing bits.
     ///
     /// ```
@@ -22,11 +31,7 @@ impl Descriptor256 {
     /// ```
     #[inline]
     pub fn hamming(&self, other: &Self) -> u32 {
-        self.0
-            .iter()
-            .zip(other.0.iter())
-            .map(|(a, b)| (a ^ b).count_ones())
-            .sum()
+        kornia_imgproc::features::hamming_distance(&self.to_bytes(), &other.to_bytes())
     }
 }
 
@@ -87,78 +92,13 @@ impl Nearest {
     }
 }
 
-// Write contiguous distances so LLVM can vectorize popcount independently
-// of the best/second-best updates.
-#[inline(always)]
-#[cfg(not(target_arch = "aarch64"))]
-fn distance_row(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
+// Upstream `kornia_imgproc::features::hamming_distance::<32>` dispatches x86_64 POPCNT and aarch64 NEON.
+fn fill_distances(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
+    let q = query.to_bytes();
     for (out, candidate) in row.iter_mut().zip(candidates) {
-        *out = query.hamming(candidate);
+        *out = kornia_imgproc::features::hamming_distance(&q, &candidate.to_bytes());
     }
 }
-
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
-fn fill_distances(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
-    #[target_feature(enable = "avx512f,avx512vpopcntdq")]
-    unsafe fn avx512(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
-        distance_row(query, candidates, row);
-    }
-
-    #[target_feature(enable = "popcnt")]
-    unsafe fn popcnt(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
-        distance_row(query, candidates, row);
-    }
-
-    if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512vpopcntdq")
-    {
-        // SAFETY: Both CPU features and OS support were checked above.
-        unsafe { avx512(query, candidates, row) }
-    } else if std::is_x86_feature_detected!("popcnt") {
-        // SAFETY: The CPU supports POPCNT.
-        unsafe { popcnt(query, candidates, row) }
-    } else {
-        distance_row(query, candidates, row);
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code)]
-fn fill_distances(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
-    use std::arch::aarch64::{vaddlvq_u8, vaddq_u8, vcntq_u8, veorq_u8, vld1q_u8};
-    // SAFETY: NEON is mandatory on all aarch64 targets; Descriptor256 is [u64; 4] = 32 bytes.
-    unsafe {
-        let q_ptr = query.0.as_ptr().cast::<u8>();
-        let q0 = vld1q_u8(q_ptr);
-        let q1 = vld1q_u8(q_ptr.add(16));
-        let len = row.len().min(candidates.len());
-        let mut i = 0usize;
-        while i + 4 <= len {
-            let c0 = candidates.get_unchecked(i).0.as_ptr().cast::<u8>();
-            let c1 = candidates.get_unchecked(i + 1).0.as_ptr().cast::<u8>();
-            let c2 = candidates.get_unchecked(i + 2).0.as_ptr().cast::<u8>();
-            let c3 = candidates.get_unchecked(i + 3).0.as_ptr().cast::<u8>();
-            let d0 = vaddq_u8(vcntq_u8(veorq_u8(q0, vld1q_u8(c0))), vcntq_u8(veorq_u8(q1, vld1q_u8(c0.add(16)))));
-            let d1 = vaddq_u8(vcntq_u8(veorq_u8(q0, vld1q_u8(c1))), vcntq_u8(veorq_u8(q1, vld1q_u8(c1.add(16)))));
-            let d2 = vaddq_u8(vcntq_u8(veorq_u8(q0, vld1q_u8(c2))), vcntq_u8(veorq_u8(q1, vld1q_u8(c2.add(16)))));
-            let d3 = vaddq_u8(vcntq_u8(veorq_u8(q0, vld1q_u8(c3))), vcntq_u8(veorq_u8(q1, vld1q_u8(c3.add(16)))));
-            *row.get_unchecked_mut(i) = u32::from(vaddlvq_u8(d0));
-            *row.get_unchecked_mut(i + 1) = u32::from(vaddlvq_u8(d1));
-            *row.get_unchecked_mut(i + 2) = u32::from(vaddlvq_u8(d2));
-            *row.get_unchecked_mut(i + 3) = u32::from(vaddlvq_u8(d3));
-            i += 4;
-        }
-        while i < len {
-            let c = candidates.get_unchecked(i).0.as_ptr().cast::<u8>();
-            let d = vaddq_u8(vcntq_u8(veorq_u8(q0, vld1q_u8(c))), vcntq_u8(veorq_u8(q1, vld1q_u8(c.add(16)))));
-            *row.get_unchecked_mut(i) = u32::from(vaddlvq_u8(d));
-            i += 1;
-        }
-    }
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-use distance_row as fill_distances;
 
 /// Mutual nearest-neighbour matches between two descriptor sets, as Basalt's `matchDescriptors`, ordered by `a`
 /// index.

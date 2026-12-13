@@ -24,7 +24,7 @@ kornia-staging-algebra = { path = "../kornia-staging/crates/kornia-staging-algeb
 kornia-staging-imgproc = { path = "../kornia-staging/crates/kornia-staging-imgproc" }
 kornia-staging-bow = { path = "../kornia-staging/crates/kornia-staging-bow" }
 # The bag-of-words type of kornia-staging-bow's HashBoW (loop closing).
-kornia-bow = "0.2"
+kornia-bow = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579" }
 anyhow = "1"
 libc = "0.2"
 cc = "1"
@@ -48,15 +48,14 @@ proptest = "1"
 # FAST detection runs inside the frontend's grid. The pyramid tests also
 # compare with the independent `pyrdown_u8` kernel. Disable
 # upstream GPU features: this crate supplies its own CubeCL GPU implementation.
-kornia-image = { version = "0.2", default-features = false }
-kornia-imgproc = { version = "0.2", default-features = false }
+kornia-image = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579", default-features = false }
+kornia-imgproc = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579", default-features = false }
 
-# SO(3)'s exp, log, matrix, inverse and action, at the same crates.io release. Already
-# in the lockfile as a dependency of `kornia-imgproc`; naming it here makes the
-# edge direct. `crate::lie` routes `So3` through `SO3F32`/`SO3F64` and keeps the
+# SO(3)'s exp, log, matrix, inverse and action, pinned to kornia-rs@4414701b88d3.
+# `crate::lie` routes `So3` through `SO3F32`/`SO3F64` and keeps the
 # rest — SE(3), the decoupled pair, `apply_inc`, the four pose Jacobians —
 # because upstream's are `f32`-only or coupled (S33 audit A, row 5).
-kornia-algebra = { version = "0.2", default-features = false }
+kornia-algebra = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579", default-features = false }
 
 # The GPU phase (decision D21, D70). CubeCL 0.11 prerelease with the optional
 # wgpu runtime; the default CPU build has no GPU dependency.
