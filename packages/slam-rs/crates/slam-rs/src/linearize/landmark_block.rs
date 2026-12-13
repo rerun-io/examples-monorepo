@@ -134,6 +134,56 @@ pub fn compute_error_weight<S: Scalar>(
     }
 }
 
+/// Accumulate `d_res_d_xi (2x6) * d_rel (6x6, block upper-triangular)` into compact storage
+/// with hoisted scalars and a single bounds assertion.
+#[inline(always)]
+fn accum_pose_block<S: Scalar>(
+    compact: &mut [S],
+    stride: usize,
+    obs_idx: usize,
+    local_slot: usize,
+    d_res_d_xi: &Matrix2x6<S>,
+    d_rel: &nalgebra::Matrix6<S>,
+) {
+    assert!((local_slot + POSE_SIZE - 1) * stride + obs_idx + 1 < compact.len());
+    let (x00, x01, x02, x03, x04, x05) = (
+        d_res_d_xi[(0, 0)],
+        d_res_d_xi[(0, 1)],
+        d_res_d_xi[(0, 2)],
+        d_res_d_xi[(0, 3)],
+        d_res_d_xi[(0, 4)],
+        d_res_d_xi[(0, 5)],
+    );
+    let (x10, x11, x12, x13, x14, x15) = (
+        d_res_d_xi[(1, 0)],
+        d_res_d_xi[(1, 1)],
+        d_res_d_xi[(1, 2)],
+        d_res_d_xi[(1, 3)],
+        d_res_d_xi[(1, 4)],
+        d_res_d_xi[(1, 5)],
+    );
+    let mut off = local_slot * stride + obs_idx;
+    for col in 0..3 {
+        let (m0, m1, m2) = (d_rel[(0, col)], d_rel[(1, col)], d_rel[(2, col)]);
+        compact[off] += x00 * m0 + x01 * m1 + x02 * m2;
+        compact[off + 1] += x10 * m0 + x11 * m1 + x12 * m2;
+        off += stride;
+    }
+    for col in 3..POSE_SIZE {
+        let (m0, m1, m2, m3, m4, m5) = (
+            d_rel[(0, col)],
+            d_rel[(1, col)],
+            d_rel[(2, col)],
+            d_rel[(3, col)],
+            d_rel[(4, col)],
+            d_rel[(5, col)],
+        );
+        compact[off] += x00 * m0 + x01 * m1 + x02 * m2 + x03 * m3 + x04 * m4 + x05 * m5;
+        compact[off + 1] += x10 * m0 + x11 * m1 + x12 * m2 + x13 * m3 + x14 * m4 + x15 * m5;
+        off += stride;
+    }
+}
+
 impl<S: Scalar> LandmarkBlock<S> {
     /// Allocate a landmark block from the ordering and relative-pose index table.
     /// Targets outside the ordering retain zero-contribution observations with no
@@ -353,34 +403,22 @@ impl<S: Scalar> LandmarkBlock<S> {
             if !same_image {
                 d_res_d_xi *= sqrt_weight;
                 // Both `d_rel_d_h` and `d_rel_d_t` are block upper-triangular (`rows 3..6, cols 0..3 == 0`).
-                let accum_pose = |compact: &mut [S], local_slot: usize, d_rel: &nalgebra::Matrix6<S>| {
-                    for col in 0..3 {
-                        let mut s0 = S::zero();
-                        let mut s1 = S::zero();
-                        for k in 0..3 {
-                            let m = d_rel[(k, col)];
-                            s0 += d_res_d_xi[(0, k)] * m;
-                            s1 += d_res_d_xi[(1, k)] * m;
-                        }
-                        let off = (local_slot + col) * stride + obs_idx;
-                        compact[off] += s0;
-                        compact[off + 1] += s1;
-                    }
-                    for col in 3..POSE_SIZE {
-                        let mut s0 = S::zero();
-                        let mut s1 = S::zero();
-                        for k in 0..POSE_SIZE {
-                            let m = d_rel[(k, col)];
-                            s0 += d_res_d_xi[(0, k)] * m;
-                            s1 += d_res_d_xi[(1, k)] * m;
-                        }
-                        let off = (local_slot + col) * stride + obs_idx;
-                        compact[off] += s0;
-                        compact[off + 1] += s1;
-                    }
-                };
-                accum_pose(&mut self.compact, obs.local_h_slot, &rel.d_rel_d_h);
-                accum_pose(&mut self.compact, obs.local_t_slot, &rel.d_rel_d_t);
+                accum_pose_block(
+                    &mut self.compact,
+                    stride,
+                    obs_idx,
+                    obs.local_h_slot,
+                    &d_res_d_xi,
+                    &rel.d_rel_d_h,
+                );
+                accum_pose_block(
+                    &mut self.compact,
+                    stride,
+                    obs_idx,
+                    obs.local_t_slot,
+                    &d_res_d_xi,
+                    &rel.d_rel_d_t,
+                );
             }
         }
 

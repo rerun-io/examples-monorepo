@@ -157,7 +157,7 @@ unsafe fn apply_householder_neon_f32(
             i += 1;
         }
         let (f0, f1, f2, f3) = (d0 * -2.0f32, d1 * -2.0f32, d2 * -2.0f32, d3 * -2.0f32);
-        if f0 != 0.0 || f1 != 0.0 || f2 != 0.0 || f3 != 0.0 {
+        if f0 != 0.0 && f1 != 0.0 && f2 != 0.0 && f3 != 0.0 {
             let (vf0, vf1, vf2, vf3) = (
                 vdupq_n_f32(f0),
                 vdupq_n_f32(f1),
@@ -167,35 +167,32 @@ unsafe fn apply_householder_neon_f32(
             let mut j = 0usize;
             while j + 4 <= rows {
                 let xv = vld1q_f32(ax.add(j));
-                if f0 != 0.0 {
-                    vst1q_f32(c0.add(j), vaddq_f32(vld1q_f32(c0.add(j)), vmulq_f32(vf0, xv)));
-                }
-                if f1 != 0.0 {
-                    vst1q_f32(c1.add(j), vaddq_f32(vld1q_f32(c1.add(j)), vmulq_f32(vf1, xv)));
-                }
-                if f2 != 0.0 {
-                    vst1q_f32(c2.add(j), vaddq_f32(vld1q_f32(c2.add(j)), vmulq_f32(vf2, xv)));
-                }
-                if f3 != 0.0 {
-                    vst1q_f32(c3.add(j), vaddq_f32(vld1q_f32(c3.add(j)), vmulq_f32(vf3, xv)));
-                }
+                vst1q_f32(c0.add(j), vaddq_f32(vld1q_f32(c0.add(j)), vmulq_f32(vf0, xv)));
+                vst1q_f32(c1.add(j), vaddq_f32(vld1q_f32(c1.add(j)), vmulq_f32(vf1, xv)));
+                vst1q_f32(c2.add(j), vaddq_f32(vld1q_f32(c2.add(j)), vmulq_f32(vf2, xv)));
+                vst1q_f32(c3.add(j), vaddq_f32(vld1q_f32(c3.add(j)), vmulq_f32(vf3, xv)));
                 j += 4;
             }
             while j < rows {
                 let xv = *ax.add(j);
-                if f0 != 0.0 {
-                    *c0.add(j) += f0 * xv;
-                }
-                if f1 != 0.0 {
-                    *c1.add(j) += f1 * xv;
-                }
-                if f2 != 0.0 {
-                    *c2.add(j) += f2 * xv;
-                }
-                if f3 != 0.0 {
-                    *c3.add(j) += f3 * xv;
-                }
+                *c0.add(j) += f0 * xv;
+                *c1.add(j) += f1 * xv;
+                *c2.add(j) += f2 * xv;
+                *c3.add(j) += f3 * xv;
                 j += 1;
+            }
+        } else {
+            if f0 != 0.0 {
+                axpy4_f32(c0, ax, f0, rows);
+            }
+            if f1 != 0.0 {
+                axpy4_f32(c1, ax, f1, rows);
+            }
+            if f2 != 0.0 {
+                axpy4_f32(c2, ax, f2, rows);
+            }
+            if f3 != 0.0 {
+                axpy4_f32(c3, ax, f3, rows);
             }
         }
         col += 4;
@@ -268,7 +265,7 @@ unsafe fn apply_householder_avx2_f32(
             i += 1;
         }
         let (f0, f1, f2, f3) = (d0 * -2.0f32, d1 * -2.0f32, d2 * -2.0f32, d3 * -2.0f32);
-        if f0 != 0.0 || f1 != 0.0 || f2 != 0.0 || f3 != 0.0 {
+        if f0 != 0.0 && f1 != 0.0 && f2 != 0.0 && f3 != 0.0 {
             let (vf0, vf1, vf2, vf3) = (
                 _mm256_set1_ps(f0),
                 _mm256_set1_ps(f1),
@@ -278,43 +275,47 @@ unsafe fn apply_householder_avx2_f32(
             let mut j = 0usize;
             while j + 8 <= rows {
                 let xv = _mm256_loadu_ps(ax.add(j));
-                if f0 != 0.0 {
-                    _mm256_storeu_ps(c0.add(j), _mm256_add_ps(_mm256_loadu_ps(c0.add(j)), _mm256_mul_ps(vf0, xv)));
-                }
-                if f1 != 0.0 {
-                    _mm256_storeu_ps(c1.add(j), _mm256_add_ps(_mm256_loadu_ps(c1.add(j)), _mm256_mul_ps(vf1, xv)));
-                }
-                if f2 != 0.0 {
-                    _mm256_storeu_ps(c2.add(j), _mm256_add_ps(_mm256_loadu_ps(c2.add(j)), _mm256_mul_ps(vf2, xv)));
-                }
-                if f3 != 0.0 {
-                    _mm256_storeu_ps(c3.add(j), _mm256_add_ps(_mm256_loadu_ps(c3.add(j)), _mm256_mul_ps(vf3, xv)));
-                }
+                _mm256_storeu_ps(c0.add(j), _mm256_add_ps(_mm256_loadu_ps(c0.add(j)), _mm256_mul_ps(vf0, xv)));
+                _mm256_storeu_ps(c1.add(j), _mm256_add_ps(_mm256_loadu_ps(c1.add(j)), _mm256_mul_ps(vf1, xv)));
+                _mm256_storeu_ps(c2.add(j), _mm256_add_ps(_mm256_loadu_ps(c2.add(j)), _mm256_mul_ps(vf2, xv)));
+                _mm256_storeu_ps(c3.add(j), _mm256_add_ps(_mm256_loadu_ps(c3.add(j)), _mm256_mul_ps(vf3, xv)));
                 j += 8;
             }
             if j + 4 <= rows {
                 let xv = _mm_loadu_ps(ax.add(j));
-                if f0 != 0.0 {
-                    _mm_storeu_ps(c0.add(j), _mm_add_ps(_mm_loadu_ps(c0.add(j)), _mm_mul_ps(_mm_set1_ps(f0), xv)));
-                }
-                if f1 != 0.0 {
-                    _mm_storeu_ps(c1.add(j), _mm_add_ps(_mm_loadu_ps(c1.add(j)), _mm_mul_ps(_mm_set1_ps(f1), xv)));
-                }
-                if f2 != 0.0 {
-                    _mm_storeu_ps(c2.add(j), _mm_add_ps(_mm_loadu_ps(c2.add(j)), _mm_mul_ps(_mm_set1_ps(f2), xv)));
-                }
-                if f3 != 0.0 {
-                    _mm_storeu_ps(c3.add(j), _mm_add_ps(_mm_loadu_ps(c3.add(j)), _mm_mul_ps(_mm_set1_ps(f3), xv)));
-                }
+                _mm_storeu_ps(c0.add(j), _mm_add_ps(_mm_loadu_ps(c0.add(j)), _mm_mul_ps(_mm_set1_ps(f0), xv)));
+                _mm_storeu_ps(c1.add(j), _mm_add_ps(_mm_loadu_ps(c1.add(j)), _mm_mul_ps(_mm_set1_ps(f1), xv)));
+                _mm_storeu_ps(c2.add(j), _mm_add_ps(_mm_loadu_ps(c2.add(j)), _mm_mul_ps(_mm_set1_ps(f2), xv)));
+                _mm_storeu_ps(c3.add(j), _mm_add_ps(_mm_loadu_ps(c3.add(j)), _mm_mul_ps(_mm_set1_ps(f3), xv)));
                 j += 4;
             }
             while j < rows {
                 let xv = *ax.add(j);
-                if f0 != 0.0 { *c0.add(j) += f0 * xv; }
-                if f1 != 0.0 { *c1.add(j) += f1 * xv; }
-                if f2 != 0.0 { *c2.add(j) += f2 * xv; }
-                if f3 != 0.0 { *c3.add(j) += f3 * xv; }
+                *c0.add(j) += f0 * xv;
+                *c1.add(j) += f1 * xv;
+                *c2.add(j) += f2 * xv;
+                *c3.add(j) += f3 * xv;
                 j += 1;
+            }
+        } else if f0 != 0.0 || f1 != 0.0 || f2 != 0.0 || f3 != 0.0 {
+            for (cptr, f) in [(c0, f0), (c1, f1), (c2, f2), (c3, f3)] {
+                if f == 0.0 {
+                    continue;
+                }
+                let vf8 = _mm256_set1_ps(f);
+                let mut j = 0usize;
+                while j + 8 <= rows {
+                    _mm256_storeu_ps(cptr.add(j), _mm256_add_ps(_mm256_loadu_ps(cptr.add(j)), _mm256_mul_ps(vf8, _mm256_loadu_ps(ax.add(j)))));
+                    j += 8;
+                }
+                if j + 4 <= rows {
+                    _mm_storeu_ps(cptr.add(j), _mm_add_ps(_mm_loadu_ps(cptr.add(j)), _mm_mul_ps(_mm_set1_ps(f), _mm_loadu_ps(ax.add(j)))));
+                    j += 4;
+                }
+                while j < rows {
+                    *cptr.add(j) += f * *ax.add(j);
+                    j += 1;
+                }
             }
         }
         col += 4;

@@ -224,6 +224,138 @@ unsafe fn reflect_cols_avx2_f32(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+unsafe fn reflect_cols_neon_f32(
+    data: &mut [f32],
+    rows: usize,
+    start_row: usize,
+    axis: &[f32],
+    mut spans: Option<&mut [(usize, usize)]>,
+) {
+    use std::arch::aarch64::{
+        vaddq_f32, vdupq_n_f32, vgetq_lane_f32, vld1q_f32, vmulq_f32, vst1q_f32,
+    };
+    let end_row = start_row + axis.len();
+    let ax_base = axis.as_ptr();
+    let len = axis.len();
+    let ncols = data.len() / rows;
+    let base_ptr = data.as_mut_ptr();
+    let mut c = 0usize;
+    // Batch 4 dense columns at once when none of the 4 can be skipped by span pruning,
+    // sharing `axis` loads 4x while preserving exact 8-way non-FMA dot order.
+    while c + 4 <= ncols {
+        let dense4 = match &spans {
+            None => true,
+            Some(s) => (0..4).all(|k| s[c + k].0 <= start_row && s[c + k].1 >= end_row),
+        };
+        if !dense4 {
+            reflect_col(
+                &mut data[c * rows..(c + 1) * rows],
+                start_row,
+                axis,
+                spans.as_deref_mut().map(|s| &mut s[c]),
+            );
+            c += 1;
+            continue;
+        }
+        let c0 = base_ptr.add(c * rows + start_row);
+        let c1 = base_ptr.add((c + 1) * rows + start_row);
+        let c2 = base_ptr.add((c + 2) * rows + start_row);
+        let c3 = base_ptr.add((c + 3) * rows + start_row);
+        let (mut a0_0, mut a0_1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+        let (mut a1_0, mut a1_1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+        let (mut a2_0, mut a2_1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+        let (mut a3_0, mut a3_1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+        let mut i = 0usize;
+        while i + 8 <= len {
+            let x0 = vld1q_f32(ax_base.add(i));
+            let x1 = vld1q_f32(ax_base.add(i + 4));
+            a0_0 = vaddq_f32(a0_0, vmulq_f32(x0, vld1q_f32(c0.add(i))));
+            a0_1 = vaddq_f32(a0_1, vmulq_f32(x1, vld1q_f32(c0.add(i + 4))));
+            a1_0 = vaddq_f32(a1_0, vmulq_f32(x0, vld1q_f32(c1.add(i))));
+            a1_1 = vaddq_f32(a1_1, vmulq_f32(x1, vld1q_f32(c1.add(i + 4))));
+            a2_0 = vaddq_f32(a2_0, vmulq_f32(x0, vld1q_f32(c2.add(i))));
+            a2_1 = vaddq_f32(a2_1, vmulq_f32(x1, vld1q_f32(c2.add(i + 4))));
+            a3_0 = vaddq_f32(a3_0, vmulq_f32(x0, vld1q_f32(c3.add(i))));
+            a3_1 = vaddq_f32(a3_1, vmulq_f32(x1, vld1q_f32(c3.add(i + 4))));
+            i += 8;
+        }
+        let fold = |v0, v1| {
+            let s = vaddq_f32(v0, v1);
+            let mut d = 0.0f32;
+            d += vgetq_lane_f32(s, 0);
+            d += vgetq_lane_f32(s, 1);
+            d += vgetq_lane_f32(s, 2);
+            d += vgetq_lane_f32(s, 3);
+            d
+        };
+        let (mut d0, mut d1, mut d2, mut d3) = (
+            fold(a0_0, a0_1),
+            fold(a1_0, a1_1),
+            fold(a2_0, a2_1),
+            fold(a3_0, a3_1),
+        );
+        while i < len {
+            let xv = *ax_base.add(i);
+            d0 += xv * *c0.add(i);
+            d1 += xv * *c1.add(i);
+            d2 += xv * *c2.add(i);
+            d3 += xv * *c3.add(i);
+            i += 1;
+        }
+        let (f0, f1, f2, f3) = (-2.0f32 * d0, -2.0f32 * d1, -2.0f32 * d2, -2.0f32 * d3);
+        if f0 != 0.0 && f1 != 0.0 && f2 != 0.0 && f3 != 0.0 {
+            let (vf0, vf1, vf2, vf3) = (
+                vdupq_n_f32(f0),
+                vdupq_n_f32(f1),
+                vdupq_n_f32(f2),
+                vdupq_n_f32(f3),
+            );
+            let mut j = 0usize;
+            while j + 4 <= len {
+                let xv = vld1q_f32(ax_base.add(j));
+                vst1q_f32(c0.add(j), vaddq_f32(vld1q_f32(c0.add(j)), vmulq_f32(vf0, xv)));
+                vst1q_f32(c1.add(j), vaddq_f32(vld1q_f32(c1.add(j)), vmulq_f32(vf1, xv)));
+                vst1q_f32(c2.add(j), vaddq_f32(vld1q_f32(c2.add(j)), vmulq_f32(vf2, xv)));
+                vst1q_f32(c3.add(j), vaddq_f32(vld1q_f32(c3.add(j)), vmulq_f32(vf3, xv)));
+                j += 4;
+            }
+            while j < len {
+                let xv = *ax_base.add(j);
+                *c0.add(j) += f0 * xv;
+                *c1.add(j) += f1 * xv;
+                *c2.add(j) += f2 * xv;
+                *c3.add(j) += f3 * xv;
+                j += 1;
+            }
+        } else {
+            if f0 != 0.0 {
+                crate::linalg::qr::axpy4_f32(c0, ax_base, f0, len);
+            }
+            if f1 != 0.0 {
+                crate::linalg::qr::axpy4_f32(c1, ax_base, f1, len);
+            }
+            if f2 != 0.0 {
+                crate::linalg::qr::axpy4_f32(c2, ax_base, f2, len);
+            }
+            if f3 != 0.0 {
+                crate::linalg::qr::axpy4_f32(c3, ax_base, f3, len);
+            }
+        }
+        c += 4;
+    }
+    while c < ncols {
+        reflect_col(
+            &mut data[c * rows..(c + 1) * rows],
+            start_row,
+            axis,
+            spans.as_deref_mut().map(|s| &mut s[c]),
+        );
+        c += 1;
+    }
+}
+
 fn reflect_cols<S: Scalar>(
     data: &mut [S],
     rows: usize,
@@ -232,6 +364,17 @@ fn reflect_cols<S: Scalar>(
     mut spans: Option<&mut [(usize, usize)]>,
 ) {
     if axis.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
+        // SAFETY: TypeId guarantees `S == f32`.
+        unsafe {
+            let data_f32 = std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f32>(), data.len());
+            let axis_f32 = std::slice::from_raw_parts(axis.as_ptr().cast::<f32>(), axis.len());
+            reflect_cols_neon_f32(data_f32, rows, start_row, axis_f32, spans);
+        }
         return;
     }
     #[cfg(target_arch = "x86_64")]
