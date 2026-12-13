@@ -91,6 +91,16 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         tracker: GpuPatchTracker<P, R>,
         launches: submission::LaunchList,
     ) -> Result<Self, FrontendError> {
+        // CubeCL's server thread hosts `execute_exclusive` frame dispatches; tune it once
+        // on the same big-core/uclamp policy as other SLAM workers.
+        let _ = kornia_staging_gpu::transfer::execute_exclusive::<_, _, FrontendError>(
+            &client,
+            "worker thread tuning",
+            || {
+                crate::sched::tune_worker_thread();
+                Ok(())
+            },
+        );
         let patches = tracker.make_patches()?;
         Ok(Self {
             current: GpuFrame::new(client.clone(), &launches)?,

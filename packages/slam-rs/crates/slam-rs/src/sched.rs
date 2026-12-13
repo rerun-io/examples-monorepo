@@ -63,6 +63,18 @@ fn current_affinity_cpus() -> Option<Vec<usize>> {
     }
 }
 
+/// Split `(cpu, capacity)` entries into big (`>= 75%` of max) and little clusters.
+/// A 50% cutoff misses heterogeneous ARM SoCs like Grace/GB10 where little A725 cores
+/// report ~70% of big X925 capacity (`718..731` vs `997..1024`).
+#[cfg(any(target_os = "linux", test))]
+fn partition_by_capacity(caps: &[(usize, u32)]) -> Option<CoreLayout> {
+    let max = caps.iter().map(|&(_, c)| c).max()?;
+    let (big, little): (Vec<_>, Vec<_>) = caps.iter().copied().partition(|&(_, c)| 4 * c >= 3 * max);
+    let big: Vec<usize> = big.into_iter().map(|(c, _)| c).collect();
+    let little: Vec<usize> = little.into_iter().map(|(c, _)| c).collect();
+    (!big.is_empty() && !little.is_empty()).then_some(CoreLayout { big, little })
+}
+
 #[cfg(target_os = "linux")]
 fn detect_uncached() -> Option<CoreLayout> {
     let mut caps = Vec::new();
@@ -73,11 +85,7 @@ fn detect_uncached() -> Option<CoreLayout> {
             Err(_) => return None,
         }
     }
-    let max = caps.iter().map(|&(_, c)| c).max()?;
-    let (big, little): (Vec<_>, Vec<_>) = caps.into_iter().partition(|&(_, c)| 2 * c >= max);
-    let big: Vec<usize> = big.into_iter().map(|(c, _)| c).collect();
-    let little: Vec<usize> = little.into_iter().map(|(c, _)| c).collect();
-    (!big.is_empty() && !little.is_empty()).then_some(CoreLayout { big, little })
+    partition_by_capacity(&caps)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -163,6 +171,30 @@ pub(crate) fn tune_little_worker_thread() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partition_by_capacity_handles_rk3588_qcs8550_gb10_and_homogeneous() {
+        // RK3588 (A55=400, A76=1024)
+        let Some(rk) = partition_by_capacity(&[(0, 400), (1, 400), (4, 1024), (5, 1024)]) else {
+            panic!("RK3588 must partition into big/little");
+        };
+        assert_eq!(rk.big, vec![4, 5]);
+        assert_eq!(rk.little, vec![0, 1]);
+        // QCS8550 (A510=280, A715=855, X3=1024)
+        let Some(qcs) = partition_by_capacity(&[(0, 280), (3, 855), (7, 1024)]) else {
+            panic!("QCS8550 must partition into big/little");
+        };
+        assert_eq!(qcs.big, vec![3, 7]);
+        assert_eq!(qcs.little, vec![0]);
+        // GB10 / DGX Spark (A725=718..731, X925=997..1024)
+        let Some(gb10) = partition_by_capacity(&[(0, 718), (10, 731), (5, 997), (19, 1024)]) else {
+            panic!("GB10 must partition into big/little");
+        };
+        assert_eq!(gb10.big, vec![5, 19]);
+        assert_eq!(gb10.little, vec![0, 10]);
+        // Homogeneous
+        assert!(partition_by_capacity(&[(0, 1024), (1, 1024)]).is_none());
+    }
 
     #[test]
     fn intersect_cpus_preserves_order_and_handles_disjoint() {
