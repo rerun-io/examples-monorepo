@@ -158,10 +158,20 @@ def registered_layer_files(entry: DatasetEntry, segment: str) -> dict[str, Path]
 
     For a stage that reads layer files: the catalog server reads them at the same paths, so they are this host's too.
     """
-    rows: list[dict[str, str]] = (
-        entry.manifest().filter(col("rerun_segment_id") == lit(segment)).select("rerun_layer_name", "rerun_storage_url").to_arrow_table().to_pylist()
+    # Rerun 0.46 made the manifest private; the segment table lists the same layers and URLs as parallel lists.
+    rows: list[dict[str, list[str]]] = (
+        entry.segment_table()
+        .filter(col("rerun_segment_id") == lit(segment))
+        .select("rerun_layer_names", "rerun_storage_urls")
+        .to_arrow_table()
+        .to_pylist()
     )
-    return {row["rerun_layer_name"]: Path(unquote(urlparse(row["rerun_storage_url"]).path)) for row in rows if row["rerun_storage_url"].startswith("file://")}
+    return {
+        layer: Path(unquote(urlparse(url).path))
+        for row in rows
+        for layer, url in zip(row["rerun_layer_names"], row["rerun_storage_urls"], strict=True)
+        if url.startswith("file://")
+    }
 
 
 def register_layer(entry: DatasetEntry, paths: Sequence[Path], layer: str | None, *, replace: bool = True) -> None:
