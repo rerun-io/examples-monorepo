@@ -322,11 +322,16 @@ pub fn solve(
     config: &VioConfig,
 ) -> Result<(GbaProblem<f64>, GbaReport), GbaDriverError> {
     // On big.LITTLE ARM SoCs (e.g. RK3588 with 4 big A76 cores), promote the default 2-thread
-    // GBA pool to all big cores so CPU GBA saturates A76 without touching A55; explicit user
-    // values other than 2 are respected as-is.
-    let gba_threads = match crate::sched::big_core_count() {
-        Some(big) if config.gba_threads.get() == 2 => big.max(2),
-        _ => config.gba_threads.get(),
+    // GBA pool to all big cores without touching LITTLE cores; on homogeneous hosts promote up
+    // to 8 threads. Explicit user values other than 2 are respected as-is.
+    let gba_threads = if config.gba_threads.get() == 2 {
+        match crate::sched::big_core_count() {
+            Some(big) => big.max(2),
+            None => std::thread::available_parallelism()
+                .map_or(2, |n| n.get().clamp(2, 8)),
+        }
+    } else {
+        config.gba_threads.get()
     };
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(gba_threads)

@@ -607,6 +607,100 @@ fn axpy6_slice<S: Scalar>(dst: &mut [S], cols: &[S], xk: &[S], m: usize) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn eval_arena_chunk_avx2_f32(
+    meta: &[ArenaBlock],
+    kfs: &[usize],
+    q2_vals: &[f32],
+    x: &[f32],
+    c_base: usize,
+    out_chunk: &mut [f32],
+) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_loadu_ps,
+        _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm_add_ps,
+        _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps,
+    };
+    let mut t_stack = [0.0f32; 64];
+    let mut t_heap: Vec<f32> = Vec::new();
+    for &mb in meta {
+        let m = mb.m;
+        let t: &mut [f32] = if m <= 64 {
+            let s = &mut t_stack[..m];
+            s.fill(0.0);
+            s
+        } else {
+            t_heap.clear();
+            t_heap.resize(m, 0.0);
+            &mut t_heap
+        };
+        let b_kfs = &kfs[mb.kf_off..mb.kf_off + mb.n_kf];
+        let b_q2 = &q2_vals[mb.q2_off..mb.q2_off + m * 6 * mb.n_kf];
+        let tp = t.as_mut_ptr();
+        for (s, &kf) in b_kfs.iter().enumerate() {
+            let xk = &x[6 * kf..6 * kf + 6];
+            let xs: [f32; 6] = [xk[0], xk[1], xk[2], xk[3], xk[4], xk[5]];
+            if xs == [0.0; 6] {
+                continue;
+            }
+            let c = b_q2.as_ptr().add(6 * s * m);
+            let vx8 = xs.map(|v| _mm256_set1_ps(v));
+            let mut i = 0usize;
+            while i + 8 <= m {
+                let mut vt = _mm256_loadu_ps(tp.add(i));
+                for (j, &vxj) in vx8.iter().enumerate() {
+                    vt = _mm256_add_ps(vt, _mm256_mul_ps(_mm256_loadu_ps(c.add(j * m + i)), vxj));
+                }
+                _mm256_storeu_ps(tp.add(i), vt);
+                i += 8;
+            }
+            if i + 4 <= m {
+                let vx4 = xs.map(|v| _mm_set1_ps(v));
+                let mut vt = _mm_loadu_ps(tp.add(i));
+                for (j, &vxj) in vx4.iter().enumerate() {
+                    vt = _mm_add_ps(vt, _mm_mul_ps(_mm_loadu_ps(c.add(j * m + i)), vxj));
+                }
+                _mm_storeu_ps(tp.add(i), vt);
+                i += 4;
+            }
+            while i < m {
+                let mut v = *tp.add(i);
+                for (j, &xj) in xs.iter().enumerate() {
+                    v += *c.add(j * m + i) * xj;
+                }
+                *tp.add(i) = v;
+                i += 1;
+            }
+        }
+        let b_out = &mut out_chunk[mb.contrib_off - c_base..mb.contrib_off - c_base + 6 * mb.n_kf];
+        let tp_ro = t.as_ptr();
+        for s in 0..mb.n_kf {
+            let c = b_q2.as_ptr().add(6 * s * m);
+            let mut acc = [_mm256_setzero_ps(); 6];
+            let mut i = 0usize;
+            while i + 8 <= m {
+                let vt = _mm256_loadu_ps(tp_ro.add(i));
+                for (j, a) in acc.iter_mut().enumerate() {
+                    *a = _mm256_add_ps(*a, _mm256_mul_ps(_mm256_loadu_ps(c.add(j * m + i)), vt));
+                }
+                i += 8;
+            }
+            for (j, a) in acc.iter().enumerate() {
+                let s4 = _mm_add_ps(_mm256_castps256_ps128(*a), _mm256_extractf128_ps(*a, 1));
+                let mut pair = [0.0f32; 4];
+                _mm_storeu_ps(pair.as_mut_ptr(), s4);
+                let mut sum = (pair[0] + pair[1]) + (pair[2] + pair[3]);
+                for tail in i..m {
+                    sum += *c.add(j * m + tail) * *tp_ro.add(tail);
+                }
+                b_out[6 * s + j] = sum;
+            }
+        }
+    }
+}
+
 /// Six column dot products `out[j] = dot(cols[j * m .. (j+1) * m], t)` over eight fixed lanes.
 #[inline]
 fn dot6_lanes<S: Scalar>(cols: &[S], t: &[S], out: &mut [S], m: usize) {
@@ -1235,6 +1329,30 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
 
         let eval_chunk = |(ch, out_chunk): (&ArenaChunk, &mut &mut [S])| {
             let c_base = ch.contrib_start;
+            #[cfg(target_arch = "x86_64")]
+            #[allow(unsafe_code)]
+            if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>()
+                && std::is_x86_feature_detected!("avx2")
+            {
+                // SAFETY: TypeId guarantees `S == f32`, and runtime detection confirmed AVX2.
+                unsafe {
+                    let q2_f32 = std::slice::from_raw_parts(q2_vals.as_ptr().cast::<f32>(), q2_vals.len());
+                    let x_f32 = std::slice::from_raw_parts(x.as_ptr().cast::<f32>(), x.len());
+                    let out_f32 = std::slice::from_raw_parts_mut(
+                        out_chunk.as_mut_ptr().cast::<f32>(),
+                        out_chunk.len(),
+                    );
+                    eval_arena_chunk_avx2_f32(
+                        &meta[ch.block_start..ch.block_end],
+                        kfs,
+                        q2_f32,
+                        x_f32,
+                        c_base,
+                        out_f32,
+                    );
+                }
+                return;
+            }
             let mut t_stack = [S::zero(); 64];
             let mut t_heap: Vec<S> = Vec::new();
             for &mb in &meta[ch.block_start..ch.block_end] {

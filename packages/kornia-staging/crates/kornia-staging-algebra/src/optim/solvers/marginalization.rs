@@ -143,6 +143,87 @@ fn reflect_col<S: Scalar>(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn reflect_cols_avx2_f32(
+    data: &mut [f32],
+    rows: usize,
+    start_row: usize,
+    axis: &[f32],
+    mut spans: Option<&mut [(usize, usize)]>,
+) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_loadu_ps,
+        _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm_add_ps,
+        _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps,
+    };
+    let end_row = start_row + axis.len();
+    let ax_base = axis.as_ptr();
+    for (c, col_full) in data.chunks_exact_mut(rows).enumerate() {
+        let mut span = spans.as_deref_mut().map(|s| &mut s[c]);
+        let (lo, hi, skip_zero) = match &span {
+            Some(s) => {
+                let (raw_lo, raw_hi) = (start_row.max(s.0), end_row.min(s.1));
+                if raw_lo >= raw_hi {
+                    continue;
+                }
+                let (lo, hi) = align8(raw_lo, raw_hi, start_row, end_row);
+                (lo, hi, true)
+            }
+            None => (start_row, end_row, false),
+        };
+        let n = hi - lo;
+        let a_ptr = ax_base.add(lo - start_row);
+        let c_ptr = col_full.as_ptr().add(lo);
+        let mut i = 0usize;
+        let mut acc8 = _mm256_setzero_ps();
+        while i + 8 <= n {
+            acc8 = _mm256_add_ps(acc8, _mm256_mul_ps(_mm256_loadu_ps(a_ptr.add(i)), _mm256_loadu_ps(c_ptr.add(i))));
+            i += 8;
+        }
+        let s4 = _mm_add_ps(_mm256_castps256_ps128(acc8), _mm256_extractf128_ps(acc8, 1));
+        let mut lanes = [0.0f32; 4];
+        _mm_storeu_ps(lanes.as_mut_ptr(), s4);
+        let mut dot = 0.0f32;
+        dot += lanes[0];
+        dot += lanes[1];
+        dot += lanes[2];
+        dot += lanes[3];
+        while i < n {
+            dot += *a_ptr.add(i) * *c_ptr.add(i);
+            i += 1;
+        }
+        if skip_zero && dot == 0.0f32 {
+            continue;
+        }
+        let factor = -2.0f32 * dot;
+        let vf8 = _mm256_set1_ps(factor);
+        let dst = col_full.as_mut_ptr().add(start_row);
+        let len = axis.len();
+        let mut j = 0usize;
+        while j + 8 <= len {
+            let v = _mm256_add_ps(_mm256_loadu_ps(dst.add(j)), _mm256_mul_ps(vf8, _mm256_loadu_ps(ax_base.add(j))));
+            _mm256_storeu_ps(dst.add(j), v);
+            j += 8;
+        }
+        if j + 4 <= len {
+            let vf4 = _mm_set1_ps(factor);
+            let v = _mm_add_ps(_mm_loadu_ps(dst.add(j)), _mm_mul_ps(vf4, _mm_loadu_ps(ax_base.add(j))));
+            _mm_storeu_ps(dst.add(j), v);
+            j += 4;
+        }
+        while j < len {
+            *dst.add(j) += factor * *ax_base.add(j);
+            j += 1;
+        }
+        if let Some(s) = span.as_deref_mut() {
+            s.0 = s.0.min(start_row);
+            s.1 = s.1.max(end_row);
+        }
+    }
+}
+
 fn reflect_cols<S: Scalar>(
     data: &mut [S],
     rows: usize,
@@ -151,6 +232,19 @@ fn reflect_cols<S: Scalar>(
     mut spans: Option<&mut [(usize, usize)]>,
 ) {
     if axis.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>()
+        && std::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: TypeId guarantees `S == f32`, and runtime detection confirmed AVX2.
+        unsafe {
+            let data_f32 = std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f32>(), data.len());
+            let axis_f32 = std::slice::from_raw_parts(axis.as_ptr().cast::<f32>(), axis.len());
+            reflect_cols_avx2_f32(data_f32, rows, start_row, axis_f32, spans);
+        }
         return;
     }
     for (c, col) in data.chunks_exact_mut(rows).enumerate() {

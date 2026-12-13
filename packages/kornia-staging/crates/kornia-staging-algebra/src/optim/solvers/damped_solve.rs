@@ -25,8 +25,8 @@ pub enum DampedSolveError {
     NonFinite,
 }
 
-#[inline]
-fn cholesky_solve_in_place(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
+#[inline(always)]
+fn cholesky_solve_body(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
     for j in 0..n {
         let col_j = j * n;
         let mut diag = a[col_j + j];
@@ -40,26 +40,68 @@ fn cholesky_solve_in_place(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
         let l_jj = diag.sqrt();
         a[col_j + j] = l_jj;
         let inv_l_jj = 1.0 / l_jj;
-        // Left-looking column-major AXPY keeps inner loop unit-stride for NEON/AVX2 vectorization.
-        for k in 0..j {
-            let (l_jk, col_k) = (a[k * n + j], k * n);
-            for i in (j + 1)..n { a[col_j + i] -= a[col_k + i] * l_jk; }
+        // 4-column unrolled left-looking update reduces load/store-forwarding traffic on `col_j` by 4x.
+        let mut k = 0usize;
+        while k + 4 <= j {
+            let (l0, l1, l2, l3) = (
+                a[k * n + j],
+                a[(k + 1) * n + j],
+                a[(k + 2) * n + j],
+                a[(k + 3) * n + j],
+            );
+            let (c0, c1, c2, c3) = (k * n, (k + 1) * n, (k + 2) * n, (k + 3) * n);
+            for i in (j + 1)..n {
+                a[col_j + i] -=
+                    a[c0 + i] * l0 + a[c1 + i] * l1 + a[c2 + i] * l2 + a[c3 + i] * l3;
+            }
+            k += 4;
         }
-        for i in (j + 1)..n { a[col_j + i] *= inv_l_jj; }
+        while k < j {
+            let (l_jk, col_k) = (a[k * n + j], k * n);
+            for i in (j + 1)..n {
+                a[col_j + i] -= a[col_k + i] * l_jk;
+            }
+            k += 1;
+        }
+        for i in (j + 1)..n {
+            a[col_j + i] *= inv_l_jj;
+        }
     }
     for j in 0..n {
         let col_j = j * n;
         let yj = rhs[j] / a[col_j + j];
         rhs[j] = yj;
-        for i in (j + 1)..n { rhs[i] -= a[col_j + i] * yj; }
+        for i in (j + 1)..n {
+            rhs[i] -= a[col_j + i] * yj;
+        }
     }
     for j in (0..n).rev() {
         let col_j = j * n;
         let mut sum = rhs[j];
-        for i in (j + 1)..n { sum -= a[col_j + i] * rhs[i]; }
+        for i in (j + 1)..n {
+            sum -= a[col_j + i] * rhs[i];
+        }
         rhs[j] = sum / a[col_j + j];
     }
     true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cholesky_solve_avx2_fma(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
+    cholesky_solve_body(a, rhs, n)
+}
+
+#[inline]
+fn cholesky_solve_in_place(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    if n > 16 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 + FMA confirmed by runtime feature detection above.
+        return unsafe { cholesky_solve_avx2_fma(a, rhs, n) };
+    }
+    cholesky_solve_body(a, rhs, n)
 }
 
 #[inline]
@@ -74,7 +116,7 @@ fn scaled_cholesky<S: Scalar>(
     b_slice: &[S],
     (lambda, min_lambda): (S, S),
     lower: &mut [f64],
-    scales: &mut [f64],
+    inv_scales: &mut [f64],
     rhs: &mut [f64],
     increment: &mut DVector<S>,
 ) -> bool {
@@ -82,16 +124,16 @@ fn scaled_cholesky<S: Scalar>(
     for i in 0..size {
         let diag_val = damped_diag(h_slice[i * size + i], lambda, min_lambda);
         let scale = diag_val.abs().sqrt();
-        let s = if scale > 0.0 { scale } else { 1.0 };
-        scales[i] = s;
-        lower[i * size + i] = diag_val / (s * s);
-        rhs[i] = b_slice[i].to_f64() / s;
+        let inv_s = if scale > 0.0 { 1.0 / scale } else { 1.0 };
+        inv_scales[i] = inv_s;
+        lower[i * size + i] = diag_val * (inv_s * inv_s);
+        rhs[i] = b_slice[i].to_f64() * inv_s;
     }
     for col in 0..size {
-        let (inv_sc, col_off) = (1.0 / scales[col], col * size);
+        let (inv_sc, col_off) = (inv_scales[col], col * size);
         for row in (col + 1)..size {
             let sym = 0.5 * (h_slice[col_off + row].to_f64() + h_slice[row * size + col].to_f64());
-            lower[col_off + row] = sym * inv_sc / scales[row];
+            lower[col_off + row] = sym * (inv_sc * inv_scales[row]);
         }
     }
     if !cholesky_solve_in_place(lower, rhs, size) {
@@ -99,7 +141,7 @@ fn scaled_cholesky<S: Scalar>(
     }
     let mut ok = true;
     for i in 0..size {
-        let v = S::from_literal(rhs[i] / scales[i]);
+        let v = S::from_literal(rhs[i] * inv_scales[i]);
         increment[i] = v;
         ok &= v.is_finite();
     }
