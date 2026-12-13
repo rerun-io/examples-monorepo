@@ -1258,3 +1258,32 @@ fn queued_stamps_past_the_query_cap_lose_their_images_before_the_back_end_takes_
     assert_eq!(loops.counts().images_stripped, 1);
     assert_eq!(loops.held_images(), 1, "C's images only");
 }
+
+#[test]
+fn near_infinity_landmarks_are_excluded_from_loop_pnp() {
+    // Baseline synthetic revisit passes when landmarks have finite depth.
+    let mut normal = scene(1, 0.05, false, tight(LoopClosingConfig::default()), 100);
+    assert!(normal.backend.detect_loop(C).is_some());
+
+    // Push every map landmark out to 10 km (skybox/horizon): GP3P has no
+    // translation observability, so loop closing must exclude them.
+    let mut skybox = scene(1, 0.05, false, tight(LoopClosingConfig::default()), 100);
+    let far: Vec<StampLandmark> = skybox
+        .backend
+        .map
+        .landmarks()
+        .iter()
+        .map(|(&id, lm)| StampLandmark {
+            id,
+            host: lm.host,
+            direction: lm.direction,
+            inv_dist: 1e-4,
+            obs: lm.obs.clone(),
+        })
+        .collect();
+    skybox.backend.map.merge_landmarks(&far);
+    assert!(
+        skybox.backend.detect_loop(C).is_none(),
+        "skybox landmarks at 10 km must not pass loop PnP"
+    );
+}

@@ -231,3 +231,47 @@ fn a_loop_recovers_a_synthetic_drift() {
     assert!(before > 1.0, "{before}");
     assert!(after < 0.15 * before, "{before} -> {after}, {report:?}");
 }
+
+#[test]
+fn a_false_loop_with_excessive_strain_is_rejected_while_a_consistent_loop_passes() {
+    // Genuine drifting ring: distributed strain stays well inside the gate.
+    let n = 40;
+    let (truth, tracked) = drifting_ring(n);
+    let (map, graph) = chain_map(&tracked, 100, 60);
+    let current = n as FrameId;
+    let corrected = tracked[0] * truth[0].inverse() * truth[n - 1];
+    let active = BTreeSet::from([current - 2, current - 1, current]);
+    let good_pg = PoseGraph::build(
+        &map,
+        &graph,
+        50,
+        &active,
+        (current, &[1, 2, 3], &corrected),
+        &loop_config(),
+    );
+    let (good_poses, _) = good_pg.solve().unwrap();
+    assert!(
+        pgo_solution_is_consistent(&good_pg, &good_poses),
+        "genuine loop must pass consistency check: {:?}",
+        pgo_solution_strain(&good_pg, &good_poses),
+    );
+
+    // Perceptually aliased corridor: 30 keyframes moving straight 1 m/step,
+    // false loop claims keyframe 30 is back at keyframe 1 (29 m jump).
+    let corridor: Vec<Se3<f64>> = (0..30).map(|i| at(i as f64, 0.0)).collect();
+    let (corridor_map, corridor_graph) = chain_map(&corridor, 100, 60);
+    let bad_pg = PoseGraph::build(
+        &corridor_map,
+        &corridor_graph,
+        50,
+        &BTreeSet::from([29, 30]),
+        (30, &[1, 2, 3], &corridor[0]),
+        &loop_config(),
+    );
+    let (bad_poses, _) = bad_pg.solve().unwrap();
+    assert!(
+        !pgo_solution_is_consistent(&bad_pg, &bad_poses),
+        "false 29 m corridor loop must be rejected: {:?}",
+        pgo_solution_strain(&bad_pg, &bad_poses),
+    );
+}

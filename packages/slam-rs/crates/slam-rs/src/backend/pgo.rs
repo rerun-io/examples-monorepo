@@ -26,7 +26,7 @@
 //! Every applied PGO raises the PGO epoch that the snapshot publishes for
 //! re-anchoring (PR f1).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use kornia_staging_slam::pgo::{
     EdgeSigmas, PgoConfig, PgoError, PgoReport, PoseGraphEdge as SolverEdge, optimize_pose_graph,
@@ -117,6 +117,47 @@ impl PoseGraph {
             optimize_pose_graph(&mut poses, &self.fixed, &self.edges, &PgoConfig::default())?;
         Ok((poses, report))
     }
+}
+
+/// Post-solve consistency limits for accepting a pose-graph optimization.
+///
+/// Every existing map edge is measured from `copy` (zero initial residual), so
+/// the solved residuals measure only the strain introduced by this single loop.
+/// Perceptually aliased false loops (e.g. modular corridors) stretch edges far
+/// beyond physically plausible VIO error, while genuine loops stay well inside.
+const MAX_PGO_EDGE_TRANS_M: f64 = 1.5;
+const MAX_PGO_EDGE_ROT_DEG: f64 = 5.0;
+const MAX_PGO_STRAIN: f64 = 2500.0;
+const STRAIN_SIGMA_TRANS_M: f64 = 0.05;
+const STRAIN_SIGMA_ROT_RAD: f64 = 0.01;
+
+/// Compute `(max_trans_m, max_rot_deg, total_strain)` over the solver's kept
+/// (`KeepFirst`) edges using nominal VIO sigmas so the check is independent of
+/// `pgo_edge_sigmas` overrides (such as `rootslam-parity`'s `[1.0, 1.0]`).
+pub(crate) fn pgo_solution_strain(graph: &PoseGraph, poses: &[Se3<f64>]) -> (f64, f64, f64) {
+    let mut seen: HashSet<(usize, usize)> = HashSet::with_capacity(graph.edges.len());
+    let mut max_dt: f64 = 0.0;
+    let mut max_dr_deg: f64 = 0.0;
+    let mut strain: f64 = 0.0;
+    for e in &graph.edges {
+        if !seen.insert((e.from.min(e.to), e.from.max(e.to))) {
+            continue;
+        }
+        let err = e.from_t_to.inverse() * (poses[e.from].inverse() * poses[e.to]);
+        let dt = err.translation.norm();
+        let dr_rad = err.rotation.log().norm();
+        max_dt = max_dt.max(dt);
+        max_dr_deg = max_dr_deg.max(dr_rad.to_degrees());
+        let wt = dt / STRAIN_SIGMA_TRANS_M;
+        let wr = dr_rad / STRAIN_SIGMA_ROT_RAD;
+        strain += wt * wt + wr * wr;
+    }
+    (max_dt, max_dr_deg, strain)
+}
+
+pub(crate) fn pgo_solution_is_consistent(graph: &PoseGraph, poses: &[Se3<f64>]) -> bool {
+    let (max_dt, max_dr_deg, strain) = pgo_solution_strain(graph, poses);
+    max_dt <= MAX_PGO_EDGE_TRANS_M && max_dr_deg <= MAX_PGO_EDGE_ROT_DEG && strain <= MAX_PGO_STRAIN
 }
 
 /// Write a PGO result into the map: each keyframe the PGO moved takes its
@@ -210,6 +251,19 @@ impl MapBackend {
                 return false;
             }
         };
+        if !pgo_solution_is_consistent(&graph, &poses) {
+            let (max_dt, max_dr_deg, strain) = pgo_solution_strain(&graph, &poses);
+            log::warn!(
+                "pose-graph optimization of loop {} -> {} rejected: max edge residual {:.3} m / {:.2} deg, strain {:.1}",
+                detection.current,
+                detection.candidate,
+                max_dt,
+                max_dr_deg,
+                strain,
+            );
+            loops.pgo.failures += 1;
+            return false;
+        }
         let moved: Vec<FrameId> = apply(&mut self.map, &graph, &poses, &mut loops.pgo.raw);
         loops.pgo.runs.push(PgoRun {
             current: detection.current,

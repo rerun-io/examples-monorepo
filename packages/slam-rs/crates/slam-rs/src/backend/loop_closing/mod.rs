@@ -54,6 +54,11 @@ use crate::estimator::{ImageSlot, KeyframeImageRef, KeyframeImages};
 use crate::lie::Se3;
 use crate::types::{CamId, FrameId, KeypointId, LandmarkId, TimeCamId};
 
+/// Minimum landmark inverse distance (1 / 500 m) accepted for loop-closing PnP
+/// and reprojection: distant skybox/horizon points have negligible parallax and
+/// let pure-rotation matches hallucinate arbitrary translations.
+const MIN_LOOP_INV_DIST: f64 = 2e-3;
+
 /// One camera's descriptors in ID order, contiguous for Hamming matching.
 #[derive(Debug, Clone, Default)]
 struct DescriptorSet {
@@ -976,6 +981,12 @@ impl MapBackend {
         let mut used: Vec<LoopMatch> = Vec::with_capacity(matches.len());
         let mut correspondences: Vec<GeneralizedCorrespondence> = Vec::with_capacity(matches.len());
         for m in matches {
+            let Some(lm) = self.map.landmark(m.landmark) else {
+                continue;
+            };
+            if lm.inv_dist.is_nan() || lm.inv_dist < MIN_LOOP_INV_DIST {
+                continue;
+            }
             let (Some(point), Some(camera), Some(t_i_c)) = (
                 self.map.landmark_world(m.landmark, &self.rig.t_i_c),
                 loops.cameras.get(m.cam),
@@ -1082,6 +1093,13 @@ impl MapBackend {
             let mut windows: Vec<(LandmarkId, Descriptor256, Range<usize>)> = Vec::new();
             for landmark in self.map.landmarks_in_image(TimeCamId::new(candidate, cam)) {
                 if matched.contains(&landmark) {
+                    continue;
+                }
+                if self
+                    .map
+                    .landmark(landmark)
+                    .is_none_or(|lm| lm.inv_dist.is_nan() || lm.inv_dist < MIN_LOOP_INV_DIST)
+                {
                     continue;
                 }
                 let (Some(point), Some(&target)) = (
