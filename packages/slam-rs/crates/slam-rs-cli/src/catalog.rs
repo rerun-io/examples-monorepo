@@ -14,7 +14,7 @@ use arrow::compute::{cast, take_record_batch};
 use arrow::datatypes::DataType;
 use re_chunk::{Chunk, ChunkId};
 use re_chunk_index::RrdManifest;
-use re_redap_client::{ConnectionClient, ConnectionRegistry, FetchedPayloads};
+use re_redap_client::{ConnectionClient, ConnectionRegistry, FetchedPayloads, RedapClient};
 use slam_rs::calib::{
     Calibration, CameraParts, ImuParts,
     catalog::{CameraStatics, ImuStatics},
@@ -68,37 +68,68 @@ pub(super) fn load(request: &CatalogRequest) -> Result<ReplayInput> {
         .block_on(load_async(request))
 }
 
+/// The catalog client: the registry's (stored credentials, TLS) for `rerun+https`, a plain channel for `rerun+http`.
+enum Client {
+    Registry(ConnectionClient),
+    // 0.46's registry channel always loads the system's TLS roots, even for plain HTTP, and iOS exposes none.
+    Plain(RedapClient<tonic::transport::Channel>),
+}
+
 /// One connection plus the segment's chunk index.
 struct Segment {
-    client: ConnectionClient,
+    client: Client,
     manifest: RrdManifest,
 }
 
 impl Segment {
     async fn open(request: &CatalogRequest) -> Result<Self> {
         let origin = re_uri::Origin::from_str(&request.url)
-            .with_context(|| format!("{}: expected rerun+http://host:port", request.url))?;
-        let mut client = ConnectionRegistry::new_without_stored_credentials()
-            .connection_handle(origin)
-            .client()
-            .await?;
-        let entries = client
-            .find_entries(re_protos::cloud::v1alpha1::EntryFilter {
-                name: Some(request.dataset.clone()),
-                ..Default::default()
-            })
-            .await?;
-        let [entry] = entries.as_slice() else {
-            bail!(
-                "{}: {} catalog entries have this name",
-                request.dataset,
-                entries.len()
-            );
+            .with_context(|| format!("{}: expected rerun+http(s)://host:port", request.url))?;
+        // The dataset by name, then the segment's index; the same two calls on either client.
+        macro_rules! segment_index {
+            ($client:expr) => {{
+                let entries = $client
+                    .find_entries(re_protos::cloud::v1alpha1::EntryFilter {
+                        name: Some(request.dataset.clone()),
+                        ..Default::default()
+                    })
+                    .await?;
+                let [entry] = entries.as_slice() else {
+                    bail!(
+                        "{}: {} catalog entries have this name",
+                        request.dataset,
+                        entries.len()
+                    );
+                };
+                $client
+                    .get_rrd_manifest(entry.id, request.segment.as_str().into())
+                    .await
+                    .with_context(|| {
+                        format!("{}/{}: segment index", request.dataset, request.segment)
+                    })?
+            }};
+        }
+        let (client, raw) = if origin.scheme == re_uri::Scheme::RerunHttp {
+            let channel = tonic::transport::Endpoint::new(origin.as_url())?
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .connect()
+                .await?;
+            let service =
+                re_protos::cloud::v1alpha1::rerun_cloud_service_client::RerunCloudServiceClient::new(
+                    channel,
+                )
+                .max_decoding_message_size(re_redap_client::MAX_DECODING_MESSAGE_SIZE);
+            let mut client = RedapClient::new(origin, service, None);
+            let raw = segment_index!(client);
+            (Client::Plain(client), raw)
+        } else {
+            let mut client = ConnectionRegistry::new_without_stored_credentials()
+                .connection_handle(origin)
+                .client()
+                .await?;
+            let raw = segment_index!(client);
+            (Client::Registry(client), raw)
         };
-        let raw = client
-            .get_rrd_manifest(entry.id, request.segment.as_str().into())
-            .await
-            .with_context(|| format!("{}/{}: segment index", request.dataset, request.segment))?;
         Ok(Self {
             client,
             manifest: RrdManifest::try_new(&raw)?,
@@ -186,7 +217,10 @@ impl Segment {
             .collect::<Result<_>>()?;
         let batch: RecordBatch =
             take_record_batch(self.manifest.chunk_fetcher_rb(), &UInt32Array::from(rows))?;
-        let response = self.client.fetch_segment_chunks_by_id(&batch).await?;
+        let response = match &mut self.client {
+            Client::Registry(client) => client.fetch_segment_chunks_by_id(&batch).await?,
+            Client::Plain(client) => client.fetch_segment_chunks_by_id(&batch).await?,
+        };
         let mut chunks = re_redap_client::fetch_chunks_response_to_chunks(
             response,
             FetchedPayloads::Shared,
