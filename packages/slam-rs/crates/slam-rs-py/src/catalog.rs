@@ -1,41 +1,21 @@
 //! Python adapters for the catalog rules owned by slam-rs.
 use crate::value_error;
 use numpy::{PyArray1, PyArray2, ToPyArray};
-use pyo3::{
-    prelude::*,
-    types::{PyDict, PyTuple},
-};
+use pyo3::{prelude::*, types::PyDict};
 use slam_rs::calib::{
     CameraParts, ImuParts,
     catalog::{CameraStatics, ImuStatics},
 };
-use slam_rs::catalog_timing;
-
-/// Return the feed's typed adapter for the core-owned rig facts.
-#[pyfunction]
-fn catalog_rig_profile<'py>(py: Python<'py>, dataset: &str) -> PyResult<Bound<'py, PyAny>> {
-    let profile = match dataset {
-        "robocap" => &catalog_timing::ROBOCAP,
-        "msd-g2" => &catalog_timing::MSD_G2,
-        _ => return Err(value_error(format!("unknown catalog rig {dataset}"))),
-    };
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("camera_names", PyTuple::new(py, profile.camera_names)?)?;
-    kwargs.set_item("downscale", profile.downscale)?;
-    kwargs.set_item("interpolate_accel_onto_gyro", profile.interpolate_accel)?;
-    kwargs.set_item("frameset_tolerance_ns", profile.tolerance_ns)?;
-    kwargs.set_item("video_time_is_absolute", profile.video_time_is_absolute)?;
-    py.import("slam_rs.catalog_feed")?
-        .getattr("RigProfile")?
-        .call((), Some(&kwargs))
-}
+use slam_rs::catalog;
 
 #[pyfunction]
+#[pyo3(signature = (index, statics, downscale, imu_t_rig=None))]
 fn catalog_camera_calib<'py>(
     py: Python<'py>,
     index: usize,
     statics: &Bound<'py, PyAny>,
     downscale: i64,
+    imu_t_rig: Option<[f64; 16]>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let raw = CameraStatics {
         distortion_model: statics.getattr("distortion_model")?.extract()?,
@@ -48,7 +28,11 @@ fn catalog_camera_calib<'py>(
         distortion_valid_radius: statics.getattr("distortion_valid_radius")?.extract()?,
         rolling_shutter_readout_s: statics.getattr("rolling_shutter_readout_s")?.extract()?,
     };
-    let camera = CameraParts::from_catalog_statics(index, &raw, downscale).map_err(value_error)?;
+    let mut camera =
+        CameraParts::from_catalog_statics(index, &raw, downscale).map_err(value_error)?;
+    if let Some(imu_t_rig) = imu_t_rig {
+        camera.imu_t_cam_row_major = catalog::imu_t_cam(&imu_t_rig, &camera.imu_t_cam_row_major);
+    }
     let kwargs = PyDict::new(py);
     kwargs.set_item("index", index)?;
     kwargs.set_item("width", camera.width)?;
@@ -113,7 +97,7 @@ fn catalog_frame_nearest_anchor(
     anchor_t_ns: i64,
     tolerance_ns: i64,
 ) -> (Option<usize>, usize) {
-    catalog_timing::frame_nearest_anchor(&times, cursor, anchor_t_ns, tolerance_ns)
+    catalog::frame_nearest_anchor(&times, cursor, anchor_t_ns, tolerance_ns)
 }
 
 type FrameMatches<'py> = (Bound<'py, PyArray1<i64>>, Bound<'py, PyArray2<i64>>);
@@ -124,7 +108,7 @@ fn catalog_match_framesets(
     tolerance_ns: i64,
 ) -> PyResult<FrameMatches<'_>> {
     let cameras: Vec<&[i64]> = camera_t_ns.iter().map(Vec::as_slice).collect();
-    let sets = catalog_timing::match_framesets(&cameras, tolerance_ns).map_err(value_error)?;
+    let sets = catalog::match_framesets(&cameras, tolerance_ns).map_err(value_error)?;
     if sets.is_empty() {
         return Err(value_error(format!(
             "no frameset has all {} cameras within {tolerance_ns} ns of camera 0",
@@ -146,15 +130,13 @@ fn catalog_pair_imu<'py>(
     gyro_rad_s: Vec<[f64; 3]>,
     accel_t_ns: Vec<i64>,
     accel_m_s2: Vec<[f64; 3]>,
-    interpolate: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     if gyro_t_ns.len() != gyro_rad_s.len() || accel_t_ns.len() != accel_m_s2.len() {
         return Err(value_error("IMU timestamp and measurement counts differ"));
     }
-    let rows = catalog_timing::pair_imu(
+    let rows = catalog::pair_imu(
         gyro_t_ns.into_iter().zip(gyro_rad_s).collect(),
         accel_t_ns.into_iter().zip(accel_m_s2).collect(),
-        interpolate,
     )
     .map_err(value_error)?;
     let times: Vec<i64> = rows.iter().map(|r| r.t_ns).collect();
@@ -180,8 +162,98 @@ fn catalog_pair_imu<'py>(
         ))
 }
 
+/// `(rig, cameras, imu)` entity paths of the segment's VIO rig, from its schema's `(entity, component)` columns.
+#[pyfunction]
+#[pyo3(signature = (columns, rig=None, imu=None))]
+fn catalog_rig_layout(
+    columns: Vec<(String, String)>,
+    rig: Option<&str>,
+    imu: Option<&str>,
+) -> PyResult<(String, Vec<String>, String)> {
+    let columns: Vec<catalog::LayoutColumn<'_>> = columns
+        .iter()
+        .map(|(entity, component)| catalog::LayoutColumn { entity, component })
+        .collect();
+    let layout = catalog::rig_layout(&columns, rig, imu).map_err(value_error)?;
+    Ok((layout.rig, layout.cameras, layout.imu))
+}
+
+/// Feed positions of the wanted cameras (by `name` static or `cam_NN` id); every camera when `wanted` is None.
+#[pyfunction]
+#[pyo3(signature = (cameras, names, wanted=None))]
+fn catalog_select_cameras(
+    cameras: Vec<String>,
+    names: Vec<Option<String>>,
+    wanted: Option<Vec<String>>,
+) -> PyResult<Vec<usize>> {
+    catalog::select_cameras(&cameras, &names, wanted.as_deref()).map_err(value_error)
+}
+
+#[pyfunction]
+fn catalog_frameset_tolerance(camera_t_ns: Vec<Vec<i64>>) -> PyResult<i64> {
+    let cameras: Vec<&[i64]> = camera_t_ns.iter().map(Vec::as_slice).collect();
+    catalog::frameset_tolerance_ns(&cameras).map_err(value_error)
+}
+
+#[pyfunction]
+#[pyo3(signature = (first_video_ns, capture_start_ns=None))]
+fn catalog_video_time_offset(first_video_ns: i64, capture_start_ns: Option<i64>) -> PyResult<i64> {
+    catalog::video_time_offset_ns(first_video_ns, capture_start_ns).map_err(value_error)
+}
+
+/// `imu_T_rig`, row-major, from the IMU node's stored `Transform3D` fields.
+#[pyfunction]
+#[pyo3(signature = (translation, mat3x3=None, quaternion_xyzw=None, relation=None))]
+fn catalog_imu_t_rig(
+    translation: [f64; 3],
+    mat3x3: Option<[f64; 9]>,
+    quaternion_xyzw: Option<[f64; 4]>,
+    relation: Option<i64>,
+) -> PyResult<[f64; 16]> {
+    catalog::StoredTransform {
+        mat3x3,
+        quaternion_xyzw,
+        translation,
+        relation,
+    }
+    .sensor_t_rig()
+    .map_err(value_error)
+}
+
+/// A camera node's stored `Transform3D` in the ChildFromParent form `catalog_camera_calib` takes: a column-major
+/// `mat3x3` and a translation. A node already stored that way comes back untouched.
+#[pyfunction]
+#[pyo3(signature = (translation, mat3x3=None, quaternion_xyzw=None, relation=None))]
+fn catalog_child_from_parent(
+    translation: [f64; 3],
+    mat3x3: Option<[f64; 9]>,
+    quaternion_xyzw: Option<[f64; 4]>,
+    relation: Option<i64>,
+) -> PyResult<([f64; 9], [f64; 3])> {
+    catalog::StoredTransform {
+        mat3x3,
+        quaternion_xyzw,
+        translation,
+        relation,
+    }
+    .child_from_parent()
+    .map_err(value_error)
+}
+
+/// Per-element median of per-frame values and the largest deviation from it.
+#[pyfunction]
+fn catalog_median_rows(rows: Vec<Vec<f64>>) -> PyResult<(Vec<f64>, f64)> {
+    catalog::median_rows(&rows).map_err(value_error)
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(catalog_rig_profile, module)?)?;
+    module.add_function(wrap_pyfunction!(catalog_rig_layout, module)?)?;
+    module.add_function(wrap_pyfunction!(catalog_select_cameras, module)?)?;
+    module.add_function(wrap_pyfunction!(catalog_frameset_tolerance, module)?)?;
+    module.add_function(wrap_pyfunction!(catalog_video_time_offset, module)?)?;
+    module.add_function(wrap_pyfunction!(catalog_imu_t_rig, module)?)?;
+    module.add_function(wrap_pyfunction!(catalog_median_rows, module)?)?;
+    module.add_function(wrap_pyfunction!(catalog_child_from_parent, module)?)?;
     module.add_function(wrap_pyfunction!(catalog_camera_calib, module)?)?;
     module.add_function(wrap_pyfunction!(catalog_imu_calib, module)?)?;
     module.add_function(wrap_pyfunction!(catalog_frame_nearest_anchor, module)?)?;

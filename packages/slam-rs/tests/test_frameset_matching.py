@@ -20,14 +20,15 @@ from jaxtyping import Float64, Int64
 from numpy import ndarray
 
 from slam_rs.catalog_feed import (
-    MSD_RIG,
-    ROBOCAP_RIG,
-    RigProfile,
+    FeedOptions,
     _frame_nearest_anchor,
     match_framesets,
     pair_accel_onto_gyro,
     select_cameras,
 )
+
+CAMERAS: list[str] = [f"/world/rig_00/cam_{position:02d}" for position in range(6)]
+"""Camera entity paths of a six-camera rig, in rig order."""
 
 
 def camera_name_statics(names: list[str]) -> pa.Table:
@@ -112,9 +113,9 @@ def test_two_channels_that_do_not_overlap_are_refused() -> None:
 
 
 def test_one_accelerometer_sample_is_not_enough_to_interpolate() -> None:
-    """At least two accelerometer samples are required for interpolation."""
+    """Two channels off one clock need at least two accelerometer samples to interpolate between."""
     with pytest.raises(ValueError, match="two accelerometer samples"):
-        pair_accel_onto_gyro(np.array([10], dtype=np.int64), np.ones((1, 3)), np.array([10], dtype=np.int64), np.ones((1, 3)))
+        pair_accel_onto_gyro(np.array([10], dtype=np.int64), np.ones((1, 3)), np.array([11], dtype=np.int64), np.ones((1, 3)))
 
 
 def test_pairing_an_empty_channel_says_which_one() -> None:
@@ -142,27 +143,27 @@ def test_the_pairing_boundary_is_typed() -> None:
 def test_the_named_cameras_come_back_in_the_callers_order() -> None:
     """Select RoboCap cameras in settings order: cam_00, cam_01, cam_04, cam_05."""
     statics: pa.Table = camera_name_statics(["left_front", "right_front", "left_eye", "right_eye", "left", "right"])
-    assert select_cameras(statics, 6, ("left_front", "right_front", "left", "right")) == (0, 1, 4, 5)
-    assert select_cameras(statics, 6, None) == (0, 1, 2, 3, 4, 5)
+    assert select_cameras(statics, CAMERAS[:6], ("left_front", "right_front", "left", "right")) == (0, 1, 4, 5)
+    assert select_cameras(statics, CAMERAS[:6], None) == (0, 1, 2, 3, 4, 5)
 
 
 def test_a_hyphenated_name_matches_the_underscored_one() -> None:
     """Hyphen and underscore spellings must select the same recorded camera."""
     statics: pa.Table = camera_name_statics(["left-front", "right-front"])
-    assert select_cameras(statics, 2, ("left_front",)) == (0,)
-    assert select_cameras(statics, 2, ("left-front",)) == (0,)
-    assert select_cameras(camera_name_statics(["left_front", "right_front"]), 2, ("left-front",)) == (0,)
+    assert select_cameras(statics, CAMERAS[:2], ("left_front",)) == (0,)
+    assert select_cameras(statics, CAMERAS[:2], ("left-front",)) == (0,)
+    assert select_cameras(camera_name_statics(["left_front", "right_front"]), CAMERAS[:2], ("left-front",)) == (0,)
 
 
 def test_a_camera_that_is_not_there_names_the_ones_that_are() -> None:
     statics: pa.Table = camera_name_statics(["left_front", "right_front"])
-    with pytest.raises(ValueError, match=r"no camera named \['upside_down'\].*left_front.*right_front"):
-        select_cameras(statics, 2, ("left_front", "upside_down"))
+    with pytest.raises(ValueError, match=r"no camera named \"upside_down\".*cam_00 \(left_front\).*cam_01 \(right_front\)"):
+        select_cameras(statics, CAMERAS[:2], ("left_front", "upside_down"))
 
 
 def test_two_cameras_answering_to_one_name_is_refused() -> None:
-    with pytest.raises(ValueError, match="cam_00 and cam_01 are both named 'left'"):
-        select_cameras(camera_name_statics(["left", "left"]), 2, ("left",))
+    with pytest.raises(ValueError, match="more than one camera is named \"left\""):
+        select_cameras(camera_name_statics(["left", "left"]), CAMERAS[:2], ("left",))
 
 
 # --- the frameset matcher ----------------------------------------------------
@@ -345,29 +346,13 @@ def test_the_matcher_needs_a_camera() -> None:
         match_framesets([], 1_000)
 
 
-def test_the_profile_comes_from_the_rust_core() -> None:
-    """The Rust profile supplies the established camera order and clock rules."""
-    profile = ROBOCAP_RIG
-    assert profile.camera_names == ("left_front", "right_front", "left", "right")
-    assert profile.downscale == 3
-    assert profile.interpolate_accel_onto_gyro is True
-    assert profile.frameset_tolerance_ns == 1_000_000
-    assert profile.video_time_is_absolute is True
-    # What MSD is, and what every default in the feed means: the other state of
-    # each of the five, so the profile is a statement and not a shape.
-    assert (
-        RigProfile(camera_names=None, downscale=1, interpolate_accel_onto_gyro=False, frameset_tolerance_ns=0, video_time_is_absolute=False)
-        == MSD_RIG
-    )
-
-
-def test_a_profile_with_no_frames_left_is_refused_on_construction() -> None:
+def test_options_with_no_frames_left_are_refused_on_construction() -> None:
     """The downscale is checked where it is stated, before a byte is read.
 
     `_build_feed` reads the whole video index off the recording before it builds
     the first `CameraCalib`, which is where the downscale used to be validated.
     """
     with pytest.raises(ValueError, match="downscale must be at least 1; got 0"):
-        RigProfile(downscale=0)
+        FeedOptions(downscale=0)
     with pytest.raises(ValueError, match="downscale must be at least 1; got -3"):
-        replace(ROBOCAP_RIG, downscale=-3)
+        replace(FeedOptions(downscale=3), downscale=-3)

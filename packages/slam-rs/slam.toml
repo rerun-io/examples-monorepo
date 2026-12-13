@@ -17,24 +17,23 @@ name = "dataforge-msd-odyssey"
 vio_config = "configs/msdmo_config.json"
 
 # EuRoC MAV (RootSLAM's EMH/EV1/EV2) as dataforge's euroc conversion of the raw ASL tree: radtan stereo, Basalt's
-# EuRoC IMU model (docs/reproduce.md has the A/B), the dataset's own clock on video_time. The conversion keeps only frames both cameras
-# share, so framesets match exactly.
+# EuRoC IMU model (docs/reproduce.md has the A/B). Clock and frameset matching come from the segment itself.
 [[dataset]]
 name = "dataforge-euroc"
 vio_config = "configs/euroc_config.json"
-video_time_is_absolute = true
 
 # TUM-VI 512x512 16-bit (RootSLAM's TC/TM/TR/TS) as dataforge's tum-vi conversion: KB4 stereo, imu_config.yaml's noise
-# model, the dataset's own clock on video_time. The conversion keeps only frames both cameras share, so framesets match exactly.
+# model. Clock and frameset matching come from the segment itself.
 [[dataset]]
 name = "dataforge-tum-vi"
 vio_config = "configs/tumvi_config.json"
-video_time_is_absolute = true
 
 [robocap]
 device_id = "f408193e6447b3b0"
 vio_config = "configs/msdmo_config.json"
 calibration = "configs/robocap_calib_downscale3.json"
+cameras = ["left_front", "right_front", "left", "right"]
+downscale = 3
 
 
 # TartanAir V2 (dataforge `tartanair`): one trajectory, three camera sets.

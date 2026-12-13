@@ -61,7 +61,7 @@ fn read_pgm(path: &Path) -> Result<Raster, String> {
 }
 
 /// One sample of `imu.csv`.
-use slam_rs::catalog_timing::ImuRow;
+use slam_rs::catalog::ImuRow;
 
 pub(super) fn read_imu(path: &Path) -> Result<Vec<ImuRow>, String> {
     let text: String =

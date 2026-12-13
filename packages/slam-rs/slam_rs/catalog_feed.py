@@ -24,12 +24,11 @@ Five decisions matter here because each one can change the numbers:
   pushed down to the server and scans the whole recording. Decimated AV1 decode
   is a known upstream hazard: every frame is decoded and ``frame_stride`` only
   decides which framesets are yielded.
-* **Rig shape.** A rig is not always four hardware-synced cameras fed at their
-  stored resolution on one IMU clock. :class:`RigProfile` carries the four things
-  that differ and default to what MSD is: which cameras of the rig are fed and in
-  what order, the integer downscale applied to frames *and* intrinsics, whether
-  the accelerometer has to be interpolated onto the gyroscope's clock, and how
-  far apart two cameras' frames may be and still be one frameset.
+* **Rig shape.** The segment states its rig: the rig, cameras and IMU come from its schema, and the frameset
+  tolerance, the accel pairing and the ``video_time`` origin from its timestamps, all by the rules of the Rust
+  ``slam_rs::catalog`` module (through ``_core``), so this feed and ``slam-rs replay --catalog`` cannot disagree.
+  :class:`FeedOptions` carries only the caller's choices: which cameras are fed and in what order, and the integer
+  downscale applied to frames *and* intrinsics.
 * **Clocks.** DataForge stores frames, IMU and ground truth on the same
   ``video_time`` clock. All three reach the estimator's inertial clock by adding
   ``cam_time_offset_ns``, derived from the catalog's signed
@@ -100,7 +99,6 @@ from slam_rs.catalog_timing import (
 from slam_rs.catalog_timing import (
     pair_accel_onto_gyro as pair_accel_onto_gyro,
 )
-from slam_rs.config import DatasetProperties
 from slam_rs.frame_masks import FrameMasks, MaskCursor
 from slam_rs.prefetch import prefetch
 from slam_rs.rig import IMU_ENTITY as IMU_ENTITY
@@ -232,56 +230,35 @@ SegmentSource: TypeAlias = LocalSegment | CatalogSegment
 
 
 @dataclass(slots=True, frozen=True)
-class RigProfile:
-    """How one rig's recording has to be read, where reading it whole is wrong.
-
-    The default is MSD: every camera the rig declares, at its stored resolution,
-    on one hardware-synced clock, with both inertial channels already paired.
-    RoboCap is none of those, and each departure is a number a caller must state
-    rather than a branch the feed guesses.
-    """
+class FeedOptions:
+    """How the caller wants a segment fed. None of it is data: the segment states its own rig, calibration and clocks."""
 
     camera_names: tuple[str, ...] | None = None
-    """Cameras to feed, by their ``name`` static, in the order the estimator gets them; None feeds every camera in rig order."""
+    """Cameras to feed, by their ``name`` static or ``cam_NN`` id, in the order the estimator gets them; None feeds every
+    video camera in rig order."""
     downscale: int = 1
     """Integer factor applied to the decoded frames and to the intrinsics; 1 feeds the stored resolution."""
-    interpolate_accel_onto_gyro: bool = False
-    """Interpolate the accelerometer onto the gyroscope's timestamps instead of requiring one shared clock."""
-    frameset_tolerance_ns: int = 0
-    """How far a camera's frame may sit from the anchor camera's and still join that frameset; 0 demands identical timestamps."""
-    video_time_is_absolute: bool = False
-    """Whether ``video_time`` already **is** the device clock, so an export adds nothing to it.
-
-    False is MSD, whose ``video_time`` is relative to
-    ``property:capture:start_time_ns``; RoboCap records the device clock itself,
-    and that is what trajectory CSV exports use.
-    """
     decode_threads: int = 1
     """PyAV decoder threads per camera stream; 1 is the single-threaded reference decode, more use frame threading."""
+    rig: str | None = None
+    """The rig (``rig_NN``) when the segment has more than one with video cameras and an IMU."""
+    imu: str | None = None
+    """The IMU (``imu_NN``) when the rig has more than one."""
 
     def __post_init__(self) -> None:
-        """Refuse a profile the feed cannot honour, before anything reads a recording with it.
+        """Refuse options the feed cannot honour, before anything reads a recording with them.
 
         Raises:
-            ValueError: If ``downscale`` is below one or ``frameset_tolerance_ns`` is negative.
+            ValueError: If ``downscale`` or ``decode_threads`` is below one.
         """
         if self.downscale < 1:
             raise ValueError(f"downscale must be at least 1; got {self.downscale}")
-        if self.frameset_tolerance_ns < 0:
-            raise ValueError(f"frameset_tolerance_ns cannot be negative; got {self.frameset_tolerance_ns}")
         if self.decode_threads < 1:
             raise ValueError(f"decode_threads must be at least 1; got {self.decode_threads}")
 
-MSD_RIG: RigProfile = RigProfile()
-"""The Monado SLAM Dataset rigs: every camera, native resolution, one clock, paired inertial channels."""
 
-ROBOCAP_RIG: RigProfile = _core.catalog_rig_profile("robocap")
-"""RoboCap selection, downscale and clock rules from the Rust core."""
-
-
-def dataset_rig(dataset: DatasetProperties) -> RigProfile:
-    """How a ``[[dataset]]`` of ``slam.toml`` is read: MSD's profile, with the clock and frameset matching its settings state."""
-    return replace(MSD_RIG, video_time_is_absolute=dataset.video_time_is_absolute, frameset_tolerance_ns=dataset.frameset_tolerance_ns)
+DEFAULT_OPTIONS: FeedOptions = FeedOptions()
+"""Every video camera of the rig, in rig order, at its stored resolution."""
 
 
 def _flat_float(column: pa.Array) -> Float64[ndarray, " n_values"]:
@@ -357,25 +334,49 @@ def _static_int(statics: pa.Table, column: str) -> int:
     return value
 
 
-def read_camera_statics(statics: pa.Table, entity: str) -> CameraStatics:
+PER_FRAME_INTRINSICS: tuple[str, ...] = ("Pinhole:image_from_camera", "Pinhole:resolution", "simplecv.components.DistortionCoefficients")
+"""The pinhole components a camera may ship per frame (schema section 6.2: ARKit's autofocus) instead of static."""
+
+
+def read_camera_statics(statics: pa.Table, entity: str, per_frame: pa.Table | None = None) -> CameraStatics:
     """Pull one camera node's static components out of a statics table.
 
     Args:
         statics: Single-row table from ``filter_contents(...).reader(index=None)``.
         entity: Camera node entity path, e.g. ``/world/rig_00/cam_00``.
+        per_frame: The camera's pinhole rows over the replayed frames, for the intrinsics it ships per frame instead of
+            static; each is the per-element median of its rows (``_core.catalog_median_rows``, the one rule).
 
     Returns:
         The raw statics, unconverted.
     """
     optional_radius: str = f"{entity}:distortion_valid_radius"
+
+    def intrinsic(component: str) -> Float64[ndarray, " n"]:
+        column: str = f"{entity}/pinhole:{component}"
+        if column in statics.column_names or per_frame is None or column not in per_frame.column_names:
+            return _static_values(statics, column)
+        rows: list[list[float]] = [_flat_float(pa.array([cell])).tolist() for cell in per_frame[column].drop_null().to_pylist()]
+        median, _deviation = _core.catalog_median_rows(rows)
+        return np.asarray(median, dtype=np.float64)
+
+    def transform(name: str) -> list[float] | None:
+        column: str = f"{entity}:Transform3D:{name}"
+        return _static_values(statics, column).tolist() if column in statics.column_names else None
+
+    relation: list[float] | None = transform("relation")
+    # Rerun's default relation is ParentFromChild; the core turns either form into the ChildFromParent one.
+    mat3x3, translation = _core.catalog_child_from_parent(
+        transform("translation") or [0.0, 0.0, 0.0], transform("mat3x3"), transform("quaternion"), int(relation[0]) if relation else None
+    )
     return CameraStatics(
         distortion_model=_static_string(statics, f"{entity}/pinhole:simplecv.components.DistortionModel"),
-        distortion_coefficients=_static_values(statics, f"{entity}/pinhole:simplecv.components.DistortionCoefficients"),
-        image_from_camera=_static_values(statics, f"{entity}/pinhole:Pinhole:image_from_camera"),
-        resolution_wh=_static_values(statics, f"{entity}/pinhole:Pinhole:resolution"),
-        transform_mat3x3=_static_values(statics, f"{entity}:Transform3D:mat3x3"),
-        transform_translation=_static_values(statics, f"{entity}:Transform3D:translation"),
-        transform_relation=int(_static_values(statics, f"{entity}:Transform3D:relation")[0]),
+        distortion_coefficients=intrinsic("simplecv.components.DistortionCoefficients"),
+        image_from_camera=intrinsic("Pinhole:image_from_camera"),
+        resolution_wh=intrinsic("Pinhole:resolution"),
+        transform_mat3x3=np.asarray(mat3x3, dtype=np.float64),
+        transform_translation=np.asarray(translation, dtype=np.float64),
+        transform_relation=CHILD_FROM_PARENT,
         distortion_valid_radius=float(_static_values(statics, optional_radius)[0]) if optional_radius in statics.column_names else None,
         rolling_shutter_readout_s=float(_static_values(statics, readout)[0]) if (readout := f"{entity}:rolling_shutter_readout_s") in statics.column_names else None,
     )
@@ -498,7 +499,7 @@ class SegmentFeed:
 
     :attr:`capture_start_time_ns` on a rig whose ``video_time`` is relative to it,
     and zero on one that records the device clock directly
-    (:attr:`RigProfile.video_time_is_absolute`). The rule is the recording's, not
+    (``slam_rs::catalog::video_time_offset_ns``). The rule is the recording's, not
     the tool's: two tools reading it from the feed cannot disagree about it.
     """
     frame_t_ns: Int64[ndarray, " n_frames"]
@@ -510,14 +511,11 @@ class SegmentFeed:
     camera_positions: tuple[int, ...]
     """Rig index of each fed camera, in the order a frameset's images arrive."""
     rig_cameras: int
-    """Cameras the rig declares, of which :attr:`camera_positions` are the fed ones."""
-    profile: RigProfile
-    """How this rig had to be read, exactly as the caller stated it.
-
-    Held rather than copied field by field: a rig knob is one declaration, and a
-    feed that carried its own copy of two of them made the profile three
-    declarations, of which only one is the caller's.
-    """
+    """Video cameras the rig has, of which :attr:`camera_positions` are the fed ones."""
+    imu_entity: str
+    """The IMU the feed reads, e.g. ``/world/rig_00/imu_00``."""
+    options: FeedOptions
+    """The caller's choices, exactly as stated."""
     frame_stride: int
     """Yield every n-th frameset. Every frame is still decoded: decimated AV1 decode is unreliable."""
     dataset: DatasetEntry
@@ -578,7 +576,7 @@ class SegmentFeed:
         """Every inertial sample with ``first_ns <= t <= last_ns``, on the inertial clock."""
         offset_ns: int = self.imu.cam_time_offset_ns
         samples: ImuStream = _read_imu(
-            self.dataset, self.segment_id, self.profile.interpolate_accel_onto_gyro, first_ns - offset_ns, last_ns - offset_ns,
+            self.dataset, self.segment_id, self.imu_entity, first_ns - offset_ns, last_ns - offset_ns,
         )
         return replace(samples, t_ns=samples.t_ns + offset_ns)
 
@@ -752,8 +750,8 @@ class SegmentFeed:
         if self.decode_device == "cuda":
             from slam_rs.cuda_decode import CudaGrayDecoder
 
-            return CudaGrayDecoder(codec, (camera.height, camera.width), self.profile.downscale, self.color_downscale)
-        return lambda samples, _keyframes: decode_gray(samples, codec, self.profile.downscale, self.profile.decode_threads, self.color_downscale)
+            return CudaGrayDecoder(codec, (camera.height, camera.width), self.options.downscale, self.color_downscale)
+        return lambda samples, _keyframes: decode_gray(samples, codec, self.options.downscale, self.options.decode_threads, self.color_downscale)
 
     def _camera_frames(
         self, chunks: Iterator[StreamPackets], codec: CatalogCodecName, camera: CameraCalib, first_frame: int
@@ -796,14 +794,8 @@ def _read_video_index(streams: Sequence[StreamIndex], segment_id: str, camera_po
         raise ValueError(f"{segment_id}: no camera was selected, so no video columns were read")
     per_camera_times: list[Int64[ndarray, " n_frames"]] = [stream.t_ns for stream in streams]
     if tolerance_ns == 0:
-        # MSD is hardware-synced: a frameset is "all cameras at the same
-        # video_time", and the identity table is what a matcher would return.
-        for position, times in enumerate(per_camera_times[1:], start=1):
-            if not np.array_equal(times, per_camera_times[0]):
-                raise ValueError(
-                    f"{segment_id}: cam_{camera_positions[position]:02d} timestamps differ from cam_{camera_positions[0]:02d}; "
-                    f"this rig needs RigProfile.frameset_tolerance_ns"
-                )
+        # A zero tolerance means identical stamp lists: a frameset is "all cameras at the same video_time", and the
+        # identity table is what a matcher would return.
         frameset_t_ns: Int64[ndarray, " n_framesets"] = per_camera_times[0]
         frame_index: Int64[ndarray, "n_framesets n_cameras"] = np.tile(
             np.arange(len(frameset_t_ns), dtype=np.int64).reshape(-1, 1), (1, len(per_camera_times))
@@ -836,23 +828,23 @@ def _nearest_pose(trajectory: Trajectory, t_ns: int, tolerance_ns: int = ASSOCIA
     return np.concatenate([trajectory.position_m[nearest], trajectory.quaternion_wxyz[nearest]])
 
 
-def _read_imu(dataset: DatasetEntry, segment_id: str, interpolate_accel: bool, first_ns: int, last_ns: int) -> ImuStream:
-    """Gyroscope and accelerometer over one window on the catalog's ``video_time`` clock."""
-    reader: DataFrame = dataset.filter_segments([segment_id]).filter_contents([f"{IMU_ENTITY}/gyro", f"{IMU_ENTITY}/accel"]).reader(index=TIMELINE)
+def _read_imu(dataset: DatasetEntry, segment_id: str, imu_entity: str, first_ns: int, last_ns: int) -> ImuStream:
+    """Gyroscope and accelerometer over one window on the catalog's ``video_time`` clock, paired by ``_core``'s rule."""
+    reader: DataFrame = dataset.filter_segments([segment_id]).filter_contents([f"{imu_entity}/gyro", f"{imu_entity}/accel"]).reader(index=TIMELINE)
     table: pa.Table = reader.filter(time_window(TIMELINE, reader.schema().field(TIMELINE).type, first_ns, last_ns)).to_arrow_table()
     row_t_ns: Int64[ndarray, " n_rows"] = np.asarray(table[TIMELINE].combine_chunks().cast(pa.int64()))
     order: Int64[ndarray, " n_rows"] = np.argsort(row_t_ns, kind="stable")
     row_t_ns = row_t_ns[order]
     streams: dict[str, tuple[Int64[ndarray, " n_samples"], Float64[ndarray, "n_samples 3"]]] = {}
     for sensor in ("gyro", "accel"):
-        column: pa.Array = table[f"{IMU_ENTITY}/{sensor}:Scalars:scalars"].combine_chunks().take(pa.array(order))
+        column: pa.Array = table[f"{imu_entity}/{sensor}:Scalars:scalars"].combine_chunks().take(pa.array(order))
         valid: Bool[ndarray, " n_rows"] = column.is_valid().to_numpy(zero_copy_only=False)
         values: Float64[ndarray, "n_samples 3"] = _flat_float(column).reshape(-1, 3)
         streams[sensor] = (row_t_ns[valid], values)
     gyro_t_ns: Int64[ndarray, " n_samples"] = streams["gyro"][0]
     accel_t_ns: Int64[ndarray, " n_samples"] = streams["accel"][0]
     try:
-        return _core.catalog_pair_imu(gyro_t_ns, streams["gyro"][1], accel_t_ns, streams["accel"][1], interpolate_accel)
+        return _core.catalog_pair_imu(gyro_t_ns, streams["gyro"][1], accel_t_ns, streams["accel"][1])
     except ValueError as error:
         raise ValueError(f"{segment_id}: {error}") from error
 
@@ -923,65 +915,52 @@ def _rig_trajectory(table: pa.Table, segment_id: str) -> Trajectory:
     )
 
 
-def select_cameras(statics: pa.Table, camera_count: int, camera_names: tuple[str, ...] | None) -> tuple[int, ...]:
-    """Resolve camera names to rig indices in caller order.
-
-    Normalize hyphens to underscores on both sides so left-front and left_front
-    select the same recorded camera.
+def select_cameras(statics: pa.Table, cameras: Sequence[str], camera_names: tuple[str, ...] | None) -> tuple[int, ...]:
+    """Feed positions of the wanted cameras by their ``name`` static or ``cam_NN`` id (``_core``'s rule).
 
     Args:
         statics: Single-row table holding every camera node's statics.
-        camera_count: Cameras the rig declares.
+        cameras: Camera entity paths of the rig, in rig order.
         camera_names: Names to feed in order, or None for every camera in rig order.
 
     Returns:
-        One rig index per fed camera.
+        One index into ``cameras`` per fed camera.
+    """
+    names: list[str | None] = [
+        _static_string(statics, column) if (column := f"{camera}:name") in statics.column_names else None for camera in cameras
+    ]
+    return tuple(_core.catalog_select_cameras(list(cameras), names, list(camera_names) if camera_names is not None else None))
+
+
+def imu_t_rig(rig_statics: pa.Table, rig: str, imu: str) -> list[float]:
+    """The IMU node's ``imu_T_rig`` (row-major), so cameras posed in the rig are posed in the IMU frame the VIO runs in.
+
+    An IMU node without a ``Transform3D`` must be the rig's ``reference``: it then is the rig frame.
 
     Raises:
-        ValueError: If a name is asked for that the recording does not carry, or
-            two cameras answer to the same name.
+        ValueError: If the IMU has no transform and is not the rig's reference, or the transform is malformed.
     """
-    if camera_names is None:
-        return tuple(range(camera_count))
-    by_name: dict[str, int] = {}
-    for position in range(camera_count):
-        name: str = _static_string(statics, f"{RIG_ENTITY}/cam_{position:02d}:name").replace("-", "_")
-        if name in by_name:
-            raise ValueError(f"cameras cam_{by_name[name]:02d} and cam_{position:02d} are both named {name!r}")
-        by_name[name] = position
-    wanted: tuple[str, ...] = tuple(name.replace("-", "_") for name in camera_names)
-    missing: list[str] = [name for name, key in zip(camera_names, wanted, strict=True) if key not in by_name]
-    if missing:
-        raise ValueError(f"the recording has no camera named {missing}; it carries {sorted(by_name)}")
-    return tuple(by_name[key] for key in wanted)
+    def field(name: str) -> list[float] | None:
+        column: str = f"{imu}:Transform3D:{name}"
+        return _static_values(rig_statics, column).tolist() if column in rig_statics.column_names else None
 
-
-def check_imu_is_rig_frame(rig_statics: pa.Table, segment_id: str) -> None:
-    """Refuse a rig whose frame is not its IMU's: the feed runs VIO in the IMU frame and never on an unposed IMU.
-
-    A rig that names no reference sensor has an IMU without a pose in the rig (the converter states why, e.g. the
-    ``insta360`` property's ``profile_note``). ``insv_calibrate`` opens recordings through this feed too, so it checks
-    a recording converted with a device profile; it does not measure a first one.
-
-    Raises:
-        ValueError: If the rig names no reference, its reference cell is malformed, or it names one other than ``imu_00``.
-    """
-    column: str = f"{RIG_ENTITY}:reference"
-    if column not in rig_statics.column_names or (rig_statics.num_rows > 0 and not rig_statics[column][0].is_valid):
-        raise ValueError(f"{segment_id}: the rig names no reference sensor, so its IMU has no pose in the rig; the feed runs VIO in the IMU frame")
-    try:
-        reference: str = _static_string(rig_statics, column)
-    except ValueError as error:
-        raise ValueError(f"{segment_id}: {error}") from error
-    if reference != "imu_00":
-        raise ValueError(f"{segment_id}: rig reference is {reference!r}, but the feed assumes the IMU is the rig frame")
+    mat3x3, quaternion, translation = field("mat3x3"), field("quaternion"), field("translation")
+    if mat3x3 is None and quaternion is None and translation is None:
+        reference: str | None = _static_string(rig_statics, f"{rig}:reference") if f"{rig}:reference" in rig_statics.column_names else None
+        if reference != imu.rsplit("/", 1)[-1]:
+            raise ValueError(f"{imu} has no Transform3D and the rig's reference is {reference!r}, so the IMU cannot be placed")
+        mat3x3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    relation: list[float] | None = field("relation")
+    if mat3x3 is None and quaternion is None:
+        mat3x3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    return _core.catalog_imu_t_rig(translation or [0.0, 0.0, 0.0], mat3x3, quaternion, int(relation[0]) if relation else None)
 
 
 def _build_feed(
     sensor_dataset: DatasetEntry,
     gt_dataset: DatasetEntry | None,
     segment_id: str,
-    profile: RigProfile,
+    options: FeedOptions,
     frame_stride: int,
     window_s: float,
     decode_device: Literal["cpu", "cuda"] = "cpu",
@@ -991,35 +970,56 @@ def _build_feed(
     """Read calibration, IMU, ground truth, frameset timing and, with ``mask_entity``, the masks' stamps for one segment."""
     if frame_stride < 1:
         raise ValueError(f"frame_stride must be at least 1; got {frame_stride}")
-    rig_statics: pa.Table = (
-        sensor_dataset.filter_segments([segment_id]).filter_contents([WORLD_ENTITY, RIG_ENTITY, IMU_ENTITY]).reader(index=None).to_arrow_table()
-    )
-    check_imu_is_rig_frame(rig_statics, segment_id)
+    one = sensor_dataset.filter_segments([segment_id])
+    columns: list[tuple[str, str]] = [(str(c.entity_path), str(c.component)) for c in one.schema().component_columns()]
+    try:
+        rig_entity, rig_entities, imu_entity = _core.catalog_rig_layout(columns, options.rig, options.imu)
+    except ValueError as error:
+        raise ValueError(f"{segment_id}: {error}") from error
+    rig_statics: pa.Table = one.filter_contents([WORLD_ENTITY, rig_entity, imu_entity]).reader(index=None).to_arrow_table()
+    try:
+        imu_T_rig: list[float] = imu_t_rig(rig_statics, rig_entity, imu_entity)
+    except ValueError as error:
+        raise ValueError(f"{segment_id}: {error}") from error
     # Validate calibration before fetching or decoding the large camera payloads.
     try:
-        calibration: ImuCalibration = ImuCalibration.from_catalog(rig_statics, IMU_ENTITY)
-        applied_shift_ns: int | None = ImuTimeShift.from_catalog(rig_statics, IMU_ENTITY).applied_ns
+        calibration: ImuCalibration = ImuCalibration.from_catalog(rig_statics, imu_entity)
+        applied_shift_ns: int | None = ImuTimeShift.from_catalog(rig_statics, imu_entity).applied_ns
         if applied_shift_ns is None:
-            raise ValueError(f"{IMU_ENTITY} states no applied time shift (simplecv.ImuTimeShift:applied_ns); say 0 when none was applied")
+            raise ValueError(f"{imu_entity} states no applied time shift (simplecv.ImuTimeShift:applied_ns); say 0 when none was applied")
         gravity_ms2: float | None = Gravity.from_catalog(rig_statics, WORLD_ENTITY).magnitude_ms2
         imu: ImuCalib = imu_calib(calibration, np.eye(4, dtype=np.float64), applied_shift_ns, gravity_ms2)
     except ValueError as error:
         raise ValueError(f"{segment_id}: {error}") from error
-    camera_count: int = int(_static_values(rig_statics, f"{RIG_ENTITY}:num_cameras")[0])
-    rig_entities: list[str] = [f"{RIG_ENTITY}/cam_{position:02d}" for position in range(camera_count)]
+    camera_count: int = len(rig_entities)
     camera_statics: pa.Table = (
         sensor_dataset.filter_segments([segment_id])
         .filter_contents(rig_entities + [f"{entity}/pinhole" for entity in rig_entities])
         .reader(index=None)
         .to_arrow_table()
     )
-    camera_positions: tuple[int, ...] = select_cameras(camera_statics, camera_count, profile.camera_names)
+    camera_positions: tuple[int, ...] = select_cameras(camera_statics, rig_entities, options.camera_names)
     streams: tuple[StreamIndex, ...] = read_video_index(
         sensor_dataset, segment_id, [f"{rig_entities[position]}/pinhole/video" for position in camera_positions], TIMELINE
     )
-    index: _VideoIndex = _read_video_index(streams, segment_id, camera_positions, profile.frameset_tolerance_ns)
-    fed_statics: list[CameraStatics] = [read_camera_statics(camera_statics, rig_entities[position]) for position in camera_positions]
-    cameras: tuple[CameraCalib, ...] = tuple(camera_calib(number, statics, profile.downscale) for number, statics in enumerate(fed_statics))
+    try:
+        tolerance_ns: int = _core.catalog_frameset_tolerance([stream.t_ns for stream in streams])
+    except ValueError as error:
+        raise ValueError(f"{segment_id}: {error}") from error
+    index: _VideoIndex = _read_video_index(streams, segment_id, camera_positions, tolerance_ns)
+    pinholes: list[str] = [f"{rig_entities[position]}/pinhole" for position in camera_positions]
+    per_frame: pa.Table | None = None
+    if any(f"{pinhole}:{component}" not in camera_statics.column_names for pinhole in pinholes for component in PER_FRAME_INTRINSICS):
+        reader: DataFrame = one.filter_contents(pinholes).reader(index=TIMELINE)
+        per_frame = reader.filter(
+            time_window(TIMELINE, reader.schema().field(TIMELINE).type, int(index.t_ns[0]), int(index.t_ns[-1]))
+        ).to_arrow_table()
+    fed_statics: list[CameraStatics] = [
+        read_camera_statics(camera_statics, rig_entities[position], per_frame) for position in camera_positions
+    ]
+    cameras: tuple[CameraCalib, ...] = tuple(
+        camera_calib(number, statics, options.downscale, imu_T_rig) for number, statics in enumerate(fed_statics)
+    )
     masks: FrameMasks | None = None
     if mask_entity is not None:
         masks = FrameMasks(
@@ -1028,9 +1028,7 @@ def _build_feed(
             [f"{rig_entities[position]}/pinhole/{mask_entity}" for position in camera_positions],
             [(int(statics.resolution_wh[0]), int(statics.resolution_wh[1])) for statics in fed_statics],
         )
-    imu_T_body: Float64[ndarray, "4 4"] = np.eye(4, dtype=np.float64)
-    imu_T_body[:3, :3] = _static_values(rig_statics, f"{IMU_ENTITY}:Transform3D:mat3x3").reshape(3, 3, order="F")
-    imu_T_body[:3, 3] = _static_values(rig_statics, f"{IMU_ENTITY}:Transform3D:translation")
+    imu_T_body: Float64[ndarray, "4 4"] = np.asarray(imu_T_rig, dtype=np.float64).reshape(4, 4)
     properties: pa.Table = (
         sensor_dataset.filter_segments([segment_id]).filter_contents(["/__properties", "/__properties/**"]).reader(index=None).to_arrow_table()
     )
@@ -1040,11 +1038,12 @@ def _build_feed(
         cameras=cameras,
         imu=replace(imu, imu_T_body=imu_T_body),
         capture_start_time_ns=capture_start_time_ns,
-        export_offset_ns=0 if profile.video_time_is_absolute else capture_start_time_ns,
+        export_offset_ns=_core.catalog_video_time_offset(min(int(stream.t_ns[0]) for stream in streams), capture_start_time_ns),
         frame_t_ns=index.t_ns + imu.cam_time_offset_ns,
         camera_positions=camera_positions,
         rig_cameras=camera_count,
-        profile=profile,
+        imu_entity=imu_entity,
+        options=options,
         frame_stride=frame_stride,
         dataset=sensor_dataset,
         gt_dataset=gt_dataset,
@@ -1059,7 +1058,7 @@ def _build_feed(
 @contextmanager
 def open_segment(
     source: SegmentSource,
-    profile: RigProfile = MSD_RIG,
+    options: FeedOptions = DEFAULT_OPTIONS,
     frame_stride: int = 1,
     window_s: float = DEFAULT_WINDOW_S,
     *,
@@ -1076,7 +1075,7 @@ def open_segment(
 
     Args:
         source: Where the segment lives.
-        profile: How this rig has to be read; the default is what MSD is.
+        options: The caller's choices (cameras, downscale, decode threads); the default feeds every camera as stored.
         frame_stride: Yield every n-th frameset; every frame is still decoded.
         window_s: Longest time window of IMU and ground truth fetched in one round trip.
         decode_device: CPU PyAV or CUDA TorchCodec; CUDA requires the slam-rs-cuda environment.
@@ -1105,7 +1104,7 @@ def open_segment(
                 raise ValueError(f"{source.base_rrd} holds {len(segment_ids)} segments; the feed reads one")
             mask_dataset: DatasetEntry | None = client.get_dataset("masks") if "masks" in datasets else None
             yield _build_feed(
-                base, ground_truth, segment_ids[0], profile, frame_stride, window_s, decode_device,
+                base, ground_truth, segment_ids[0], options, frame_stride, window_s, decode_device,
                 mask_dataset=mask_dataset, mask_entity=mask_entity,
             )
     else:
@@ -1127,5 +1126,5 @@ def open_segment(
                 ground_truth.register([resolved.ground_truth_uri]).wait()
             yield _build_feed(
                 resolved.dataset, ground_truth,
-                resolved.segment_id, profile, frame_stride, window_s, decode_device, mask_entity=mask_entity,
+                resolved.segment_id, options, frame_stride, window_s, decode_device, mask_entity=mask_entity,
             )

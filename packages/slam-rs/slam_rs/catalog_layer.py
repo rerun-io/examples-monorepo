@@ -103,7 +103,7 @@ def track_layer(
             # The base's own lens videos: the window's frusta reference their frames, nothing is encoded again.
             video_entities=dataset_videos(feed.camera_positions),
             camera_positions=feed.camera_positions,
-            base_downscale=feed.profile.downscale,
+            base_downscale=feed.options.downscale,
             columns=ColumnLog(recording=rec),
         )
         stage = VioStage(lockstep=lockstep, logger=logger)
