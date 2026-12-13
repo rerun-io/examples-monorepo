@@ -66,7 +66,9 @@ impl DriftStats {
     pub fn push(&mut self, t_ns: i64, world_from_rig: &[f64; 7]) {
         let [x, y, z, qx, qy, qz, qw] = *world_from_rig;
         let position = Vector3::new(x, y, z);
-        let yaw_deg: f64 = (2.0 * (qw * qz + qx * qy)).atan2(1.0 - 2.0 * (qy * qy + qz * qz)).to_degrees();
+        let yaw_deg: f64 = (2.0 * (qw * qz + qx * qy))
+            .atan2(1.0 - 2.0 * (qy * qy + qz * qz))
+            .to_degrees();
         let (_, first, _) = *self.first.get_or_insert((t_ns, position, yaw_deg));
         self.last = Some((t_ns, position, yaw_deg));
         self.poses += 1;
@@ -105,7 +107,10 @@ mod tests {
         // Out to x = 0.3 m and back to 0.1 m over 60 s while the yaw turns 0 -> 90 deg.
         let yaw90 = std::f64::consts::FRAC_1_SQRT_2;
         let mut stats = DriftStats::default();
-        for (i, (x, qz, qw)) in [(0.0, 0.0, 1.0), (0.3, yaw90, yaw90), (0.1, yaw90, yaw90)].into_iter().enumerate() {
+        for (i, (x, qz, qw)) in [(0.0, 0.0, 1.0), (0.3, yaw90, yaw90), (0.1, yaw90, yaw90)]
+            .into_iter()
+            .enumerate()
+        {
             stats.push(i as i64 * 30_000_000_000, &[x, 0.0, 0.0, 0.0, 0.0, qz, qw]);
         }
         let s = stats.summary();
@@ -114,7 +119,11 @@ mod tests {
         assert!((s.drift_m_per_min - 0.1).abs() < 1e-12);
         assert!((s.max_excursion_m - 0.3).abs() < 1e-12);
         // Population std of {0, 0.3, 0.1} around their mean 0.1333 m.
-        assert!((s.position_std_m - 0.124_721_9).abs() < 1e-6, "{}", s.position_std_m);
+        assert!(
+            (s.position_std_m - 0.124_721_9).abs() < 1e-6,
+            "{}",
+            s.position_std_m
+        );
         assert!((s.yaw_drift_deg - 90.0).abs() < 1e-9);
         assert_eq!(DriftStats::default().summary(), DriftSummary::default());
     }
