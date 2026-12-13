@@ -2970,6 +2970,16 @@ cwd = "packages/slam-rs"
 depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
 description = "Build the release ARM recorder; pass the cap runtime sysroot directory"
 
+[feature.robocap-cross.tasks.qualcomm-adreno-shim-build]
+cmd = "bash platforms/qualcomm/adreno-headless/build.sh"
+cwd = "packages/kornia-staging"
+description = "Build the Adreno headless Vulkan shim, the API version probe and the launcher for aarch64 Qualcomm boards"
+
+[feature.robocap-cross.tasks.qualcomm-adreno-shim-test]
+cmd = "bash platforms/qualcomm/adreno-headless/test.sh"
+cwd = "packages/kornia-staging"
+description = "Check the Adreno shim, probe and launcher on the host's lavapipe"
+
 # ── the macOS lane ───────────────────────────────────────────────────────
 # The linux environments get their runtime stack from `catalog-common` and
 # `rerun-prerelease`, and both are linux-only on purpose: eighteen of the twenty
