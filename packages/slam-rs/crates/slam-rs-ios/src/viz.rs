@@ -4,8 +4,9 @@
 use crate::replay::FrameEvent;
 use rerun::{RecordingStream, RecordingStreamBuilder};
 
-/// Images are 300 KB each: logging every third frame (20 Hz of 60 Hz video) keeps a 55 s clip near 300 MB in the viewer.
-const IMAGE_EVERY: usize = 3;
+/// Images are 300 KB each and the app holds them twice (in-app server and viewer): every sixth frame (10 Hz of 60 Hz
+/// video) keeps a live run's growth near 3 MB/s until the viewer's memory limit recycles the oldest.
+const IMAGE_EVERY: usize = 6;
 /// The trajectory strip and the landmarks are re-sent whole, so only every tenth frame.
 const MAP_EVERY: usize = 10;
 
@@ -57,7 +58,8 @@ impl Viz {
     /// `rerun+http://127.0.0.1:<port>/proxy`.
     pub fn serve(port: u16, name: &str) -> Result<Self, String> {
         let options = rerun::ServerOptions {
-            memory_limit: rerun::MemoryLimit::from_bytes(768_000_000),
+            // The server only buffers for a viewer that connects late; the viewer in the app connects at start.
+            memory_limit: rerun::MemoryLimit::from_bytes(128_000_000),
             ..Default::default()
         };
         let rec = RecordingStreamBuilder::new("slam_rs_ipad")

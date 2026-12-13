@@ -62,11 +62,51 @@ private func pushLuma(_ buffer: CVPixelBuffer, t: TimeInterval, k: [Double], ark
     }
 }
 
+/// ARKit's intrinsics of the 1920x1440 wide stream, saved from any ARKit frame: the slam-rs-only mode uses them when
+/// AVFoundation does not attach an intrinsic matrix (a field-of-view guess was 4.4 % off in focal length).
+enum SavedIntrinsics {
+    private static let key = "arkit_intrinsics_1920x1440"
+    static var value: [Double]? {
+        get { UserDefaults.standard.array(forKey: key) as? [Double] }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+}
+
+/// Runs ARKit until its first frame to read the camera's intrinsics, then stops.
+final class IntrinsicsProbe: NSObject, ARSessionDelegate {
+    private let session = ARSession()
+    private var done: (([Double]?) -> Void)?
+
+    func run(_ completion: @escaping ([Double]?) -> Void) {
+        guard ARWorldTrackingConfiguration.isSupported else { return completion(nil) }
+        done = completion
+        session.delegate = self
+        session.delegateQueue = DispatchQueue(label: "slam-probe")
+        session.run(ARSource.configuration())
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.finish(nil) }
+    }
+
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        let c = frame.camera
+        guard c.imageResolution == CGSize(width: 1920, height: 1440) else { return finish(nil) }
+        finish([Double(c.intrinsics.columns.0.x), Double(c.intrinsics.columns.1.y), Double(c.intrinsics.columns.2.x), Double(c.intrinsics.columns.2.y)])
+    }
+
+    private func finish(_ k: [Double]?) {
+        guard let done else { return }
+        self.done = nil
+        session.pause()
+        if let k { SavedIntrinsics.value = k }
+        DispatchQueue.main.async { done(k) }
+    }
+}
+
 /// slam-rs only: the back wide camera through AVFoundation, 1920x1440 at up to 60 fps, no ARKit session.
 final class CameraSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "slam-camera")
-    private var fallbackK: [Double] = []
+    private var savedK: [Double]?
+    private var reported = false
 
     static func unavailable() -> String? {
         AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) == nil ? "no back wide camera on this device" : nil
@@ -98,8 +138,10 @@ final class CameraSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
                 device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
             }
-            // Focus moves the intrinsics; the estimator keeps the first frame's.
-            if device.isFocusModeSupported(.locked) { device.focusMode = .locked }
+            // Focus once on the scene, then hold (focus moves the intrinsics; the estimator keeps the first frame's).
+            if device.isFocusModeSupported(.autoFocus) { device.focusMode = .autoFocus }
+            // Indoor auto exposure picks up to 1/30 s and smears features in hand-held motion; cap it.
+            device.activeMaxExposureDuration = CMTime(value: 1, timescale: 250)
             device.unlockForConfiguration()
         } catch {
             return "camera configuration: \(error)"
@@ -114,8 +156,9 @@ final class CameraSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             connection.isCameraIntrinsicMatrixDeliveryEnabled = true
         }
         let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
-        let f = Double(dims.width) / 2 / tan(Double(device.activeFormat.videoFieldOfView) * .pi / 360)
-        fallbackK = [f, f, Double(dims.width) / 2 - 0.5, Double(dims.height) / 2 - 0.5]
+        if dims.width == 1920 && dims.height == 1440 { savedK = SavedIntrinsics.value }
+        let supported = output.connection(with: .video)?.isCameraIntrinsicMatrixDeliverySupported ?? false
+        FileHandle.standardError.write(Data("SLAMIOS camera \(dims.width)x\(dims.height) intrinsic_delivery=\(supported) saved_arkit_k=\(savedK.map { "\($0)" } ?? "none")\n".utf8))
         session.commitConfiguration()
         queue.async { self.session.startRunning() }
         return nil
@@ -127,12 +170,21 @@ final class CameraSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        var k = fallbackK
+        var k = savedK
+        var source = "arkit-saved"
         if let data = CMGetAttachment(sampleBuffer, key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, attachmentModeOut: nil) as? Data,
            data.count >= MemoryLayout<matrix_float3x3>.size {
             let m = data.withUnsafeBytes { $0.loadUnaligned(as: matrix_float3x3.self) }
             k = [Double(m.columns.0.x), Double(m.columns.1.y), Double(m.columns.2.x), Double(m.columns.2.y)]
+            source = "attachment"
         }
+        if !reported {
+            reported = true
+            let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+            FileHandle.standardError.write(Data("SLAMIOS camera first frame k=\(k.map { "\($0)" } ?? "none") source=\(source) exposure_s=\(device?.exposureDuration.seconds ?? -1) iso=\(device?.iso ?? -1)\n".utf8))
+        }
+        // Without intrinsics the frame cannot be used; the probe before start makes this rare.
+        guard let k else { return }
         pushLuma(buffer, t: CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds, k: k, arkit: nil)
     }
 }
@@ -142,13 +194,13 @@ final class ARSource: NSObject, ARSessionDelegate {
     private let session = ARSession()
     private let queue = DispatchQueue(label: "slam-arkit")
     private(set) var arkitState = "starting"
+    private var savedOnce = false
 
     static func unavailable() -> String? {
         ARWorldTrackingConfiguration.isSupported ? MotionSource.unavailable() : "ARKit world tracking is not supported here"
     }
 
-    func start() -> String? {
-        guard ARWorldTrackingConfiguration.isSupported else { return "ARKit world tracking is not supported here" }
+    static func configuration() -> ARWorldTrackingConfiguration {
         let config = ARWorldTrackingConfiguration()
         if let format = ARWorldTrackingConfiguration.supportedVideoFormats
             .filter({ $0.imageResolution == CGSize(width: 1920, height: 1440) })
@@ -156,6 +208,12 @@ final class ARSource: NSObject, ARSessionDelegate {
             config.videoFormat = format
         }
         config.isAutoFocusEnabled = false
+        return config
+    }
+
+    func start() -> String? {
+        guard ARWorldTrackingConfiguration.isSupported else { return "ARKit world tracking is not supported here" }
+        let config = Self.configuration()
         session.delegate = self
         session.delegateQueue = queue
         session.run(config, options: [.resetTracking, .removeExistingAnchors])
@@ -169,6 +227,10 @@ final class ARSource: NSObject, ARSessionDelegate {
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let c = frame.camera
         let k = [Double(c.intrinsics.columns.0.x), Double(c.intrinsics.columns.1.y), Double(c.intrinsics.columns.2.x), Double(c.intrinsics.columns.2.y)]
+        if !savedOnce, c.imageResolution == CGSize(width: 1920, height: 1440) {
+            savedOnce = true
+            SavedIntrinsics.value = k
+        }
         var pose: [Float]? = nil
         if case .normal = c.trackingState {
             let m = c.transform

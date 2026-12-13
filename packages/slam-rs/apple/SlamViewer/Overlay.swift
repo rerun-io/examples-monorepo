@@ -35,6 +35,9 @@ final class RunModel: ObservableObject {
             replayFrames = 0
             running = slam_ios_viewer_replay()
             line = running ? "replay starting" : "replay failed to start"
+            timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.poll() }
+            }
         case .live:
             // Check the sensors before a run (and its recording) exists.
             if let missing = withARKit ? ARSource.unavailable() : CameraSource.unavailable() ?? MotionSource.unavailable() {
@@ -51,26 +54,47 @@ final class RunModel: ObservableObject {
                 _ = takeJSON(slam_live_stop())
                 return
             }
-            let failure: String?
-            if withARKit {
-                let source = ARSource()
-                failure = source.start()
-                arkit = source
-            } else {
-                let source = CameraSource()
-                failure = source.start()
-                camera = source
-            }
-            if let failure {
-                stopSensors()
-                _ = takeJSON(slam_live_stop())
-                line = "error: \(failure)"
+            if !withARKit && SavedIntrinsics.value == nil {
+                // AVFoundation may not attach intrinsics: read ARKit's once before the run.
+                line = "reading the camera intrinsics from ARKit..."
+                let probe = IntrinsicsProbe()
+                probe.run { [weak self] k in
+                    _ = probe
+                    guard let self else { return }
+                    if k == nil {
+                        self.motion.stop()
+                        _ = takeJSON(slam_live_stop())
+                        self.line = "error: no camera intrinsics (ARKit probe failed)"
+                        return
+                    }
+                    self.startSensors()
+                }
                 return
             }
-            running = true
-            line = "live: \(withARKit ? "slam-rs + ARKit" : "slam-rs only"), waiting for frames"
-            log("SLAMIOS live sensors started arkit=\(withARKit)")
+            startSensors()
         }
+    }
+
+    private func startSensors() {
+        let failure: String?
+        if withARKit {
+            let source = ARSource()
+            failure = source.start()
+            arkit = source
+        } else {
+            let source = CameraSource()
+            failure = source.start()
+            camera = source
+        }
+        if let failure {
+            stopSensors()
+            _ = takeJSON(slam_live_stop())
+            line = "error: \(failure)"
+            return
+        }
+        running = true
+        line = "live: \(withARKit ? "slam-rs + ARKit" : "slam-rs only"), waiting for frames"
+        log("SLAMIOS live sensors started arkit=\(withARKit)")
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }
         }

@@ -205,6 +205,8 @@ struct Worker {
     track_ms: SampleWindow,
     started: Option<Instant>,
     counters: [u64; 4],
+    /// The estimator has reported a pose since its last start or reset.
+    tracked_in_world: bool,
 }
 
 impl Worker {
@@ -229,6 +231,7 @@ impl Worker {
             track_ms: SampleWindow::new(600),
             started: None,
             counters: [0; 4],
+            tracked_in_world: false,
         }
     }
 
@@ -308,6 +311,7 @@ impl Worker {
             });
             let arkit = frame.arkit.as_ref().map(arkit_position);
             if reset {
+                self.tracked_in_world = false;
                 self.counters[2] += 1;
                 self.drift.clear();
                 self.viz.clear_trajectory();
@@ -315,6 +319,7 @@ impl Worker {
             if result.status == VioStatus::Tracking
                 && let Some(camera) = camera_pose
             {
+                self.tracked_in_world = true;
                 self.counters[0] += 1;
                 if let Some(a) = arkit {
                     self.drift.push(camera, a);
@@ -337,7 +342,7 @@ impl Worker {
             self.viz.scalar("plots/worker_ms", worker_started.elapsed().as_secs_f64() * 1e3);
             index += 1;
             if index.is_multiple_of(READOUT_EVERY) {
-                self.publish(Some(status_name(result.status)));
+                self.publish(Some(status_name(result.status, self.tracked_in_world)));
             }
         }
         Ok(())
@@ -398,10 +403,13 @@ impl Worker {
     }
 }
 
-fn status_name(status: VioStatus) -> &'static str {
+/// Until the first pose of a world, the one-camera inertial start only buffers (and reports `NoVisualFeatures`): it
+/// needs motion to see the scale, so a still device waits there by design.
+fn status_name(status: VioStatus, tracked_in_world: bool) -> &'static str {
     match status {
         VioStatus::Tracking => "tracking",
         VioStatus::NeedMoreImu => "waiting for IMU",
+        VioStatus::Buffered | VioStatus::NoVisualFeatures if !tracked_in_world => "initializing - move the iPad",
         VioStatus::Buffered => "initializing",
         VioStatus::NoVisualFeatures => "no features",
     }
@@ -464,6 +472,14 @@ mod tests {
             ..DriftReport::default()
         });
         assert!(readout(&status).contains("SE(3) RMSE 0.012 m"));
+    }
+
+    #[test]
+    fn a_still_start_asks_for_motion_and_later_losses_say_no_features() {
+        assert_eq!(status_name(VioStatus::NoVisualFeatures, false), "initializing - move the iPad");
+        assert_eq!(status_name(VioStatus::Buffered, false), "initializing - move the iPad");
+        assert_eq!(status_name(VioStatus::NoVisualFeatures, true), "no features");
+        assert_eq!(status_name(VioStatus::Tracking, true), "tracking");
     }
 
     #[test]
