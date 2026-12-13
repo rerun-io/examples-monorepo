@@ -41,6 +41,7 @@ pub enum Shown<T> {
 
 struct Stream {
     keyframes: Vec<SampleKey>,
+    last_key: Option<SampleKey>,
     decoder: StreamDecoder<SampleKey>,
     metres: Metres,
     idle: u8,
@@ -129,15 +130,19 @@ impl StreamCache {
                     AbsoluteTimeRange::EVERYTHING,
                     ChunkTrackingMode::Ignore,
                 );
-                let mut keyframes: Vec<_> = loaded
-                    .into_iter()
-                    .filter(|s| is_keyframe(codec, &s.data))
-                    .map(|s| s.key)
-                    .collect();
+                let mut keyframes = Vec::new();
+                let mut last_key: Option<SampleKey> = None;
+                for s in loaded {
+                    last_key = Some(last_key.map_or(s.key, |prev| prev.max(s.key)));
+                    if is_keyframe(codec, &s.data) {
+                        keyframes.push(s.key);
+                    }
+                }
                 keyframes.sort_unstable();
                 e.insert(Stream {
                     decoder,
                     keyframes,
+                    last_key,
                     metres: None,
                     idle: 0,
                 })
@@ -295,16 +300,57 @@ impl re_viewer::external::re_viewer_context::Cache for StreamCache {
         self.streams.retain(|_, s| s.idle == 0);
     }
     fn on_store_events(&mut self, events: &[&ChunkStoreEvent], _: &EntityDb) {
+        let comp = Field::Sample.component();
         for ev in events {
             if ev.is_virtual_addition() {
                 self.streams.clear();
                 break;
             }
-            if let Some(c) = ev.delta_chunk()
-                && c.components().contains_component(Field::Sample.component())
-            {
-                let entity = c.entity_path().hash();
+            let Some(chunk) = ev.delta_chunk() else {
+                continue;
+            };
+            if !chunk.components().contains_component(comp) {
+                continue;
+            }
+            let entity = chunk.entity_path().hash();
+            if !ev.is_addition() || chunk.is_static() {
                 self.streams.retain(|&(e, _), _| e != entity);
+                continue;
+            }
+            let mut invalidate = Vec::new();
+            for (&(e, tl), stream) in &mut self.streams {
+                if e != entity || !chunk.timelines().contains_key(&tl) {
+                    continue;
+                }
+                let mut min_key: Option<SampleKey> = None;
+                let mut max_key: Option<SampleKey> = None;
+                let mut added_kf = Vec::new();
+                let it = chunk
+                    .iter_component_indices(tl, comp)
+                    .zip(chunk.iter_component::<VideoSample>(comp));
+                for (key, batch) in it {
+                    min_key = Some(min_key.map_or(key, |prev| prev.min(key)));
+                    max_key = Some(max_key.map_or(key, |prev| prev.max(key)));
+                    if batch
+                        .first()
+                        .is_some_and(|s| is_keyframe(stream.decoder.codec, &s.0.0))
+                    {
+                        added_kf.push(key);
+                    }
+                }
+                let Some(min_k) = min_key else {
+                    continue;
+                };
+                if stream.last_key.is_some_and(|prev| min_k.0 > prev.0) {
+                    added_kf.sort_unstable();
+                    stream.keyframes.extend(added_kf);
+                    stream.last_key = max_key;
+                } else {
+                    invalidate.push((e, tl));
+                }
+            }
+            for key in invalidate {
+                self.streams.remove(&key);
             }
         }
     }
@@ -487,17 +533,39 @@ pub(crate) mod tests {
         assert!(matches!(e.shown(3), Err(DecodeError::EmptySample)));
         e.assert_frame(1, 1);
 
+        // Strictly later appends extend the keyframe index in place without dropping the stream.
         let mut e = Env::new();
         e.add(&seq_chunk(0..5));
         e.assert_frame(4, 4);
-        e.add(&seq_chunk(5..8));
+        e.add(&seq_chunk(5..12));
+        assert!(
+            e.cache
+                .last_depth(EntityPath::from(ENTITY).hash(), *timeline().name())
+                .is_some()
+        );
+        e.assert_frame(4, 4);
+        e.assert_frame(7, 7);
+        e.assert_frame(11, 11);
+
+        // Late insertion overlapping history invalidates the stream and refreshes reference frames.
+        let mut e = Env::new();
+        e.add(&chunk(&frame_rows(0..2, |f| f as i64)));
+        let Ok(Shown::Frame(before, _)) = e.shown(1) else {
+            panic!("missing initial delta");
+        };
+        assert_eq!(codes(&before.frame), expected(1));
+        e.add(&chunk(&frame_rows(10..11, |_| 0)));
         assert!(
             e.cache
                 .last_depth(EntityPath::from(ENTITY).hash(), *timeline().name())
                 .is_none()
         );
-        e.assert_frame(4, 4);
-        e.assert_frame(7, 7);
+        let Ok(Shown::Frame(after, _)) = e.shown(1) else {
+            panic!("missing refreshed delta");
+        };
+        assert_eq!(before.key, after.key);
+        assert_ne!(before.content, after.content);
+        assert_ne!(codes(&before.frame), codes(&after.frame));
     }
 
     #[test]

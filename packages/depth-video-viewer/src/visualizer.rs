@@ -147,42 +147,152 @@ fn rank_masks<T>(
         })
 }
 
-macro_rules! visualizer {
-    ($name:ident, $mask:expr, $req:ty) => {
-        #[derive(Default)]
-        pub struct $name;
-        impl IdentifiedViewSystem for $name {
-            fn identifier() -> ViewSystemIdentifier {
-                $mask
-                    .map_or("DepthVideoStream", |_: Mask| Mask::name().short_name())
-                    .into()
-            }
-        }
-        impl VisualizerSystem for $name {
-            fn affinity(&self) -> Option<re_sdk_types::ViewClassIdentifier> {
-                Some(Spatial2DView::identifier())
-            }
-            fn visualizer_query_info(
-                &self,
-                _: &re_viewer_context::AppOptions,
-            ) -> VisualizerQueryInfo {
-                let f = $mask.map_or_else(archetype::all_components, |_: Mask| Mask::descriptors());
-                VisualizerQueryInfo::single_required_component::<$req>(&f[0], &f)
-            }
-            fn execute(
-                &self,
-                ctx: &ViewContext<'_>,
-                q: &ViewQuery<'_>,
-                s: &ViewContextCollection,
-            ) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
-                execute(ctx, q, s, Self::identifier(), $mask)
-            }
-        }
-    };
+#[derive(Default)]
+pub struct DepthVideoStreamVisualizer;
+
+impl IdentifiedViewSystem for DepthVideoStreamVisualizer {
+    fn identifier() -> ViewSystemIdentifier {
+        "DepthVideoStream".into()
+    }
 }
 
-visualizer!(DepthVideoStreamVisualizer, None, VideoCodec);
-visualizer!(PngMaskVisualizer, Some(Mask), ImageBlob);
+impl VisualizerSystem for DepthVideoStreamVisualizer {
+    fn affinity(&self) -> Option<re_sdk_types::ViewClassIdentifier> {
+        Some(Spatial2DView::identifier())
+    }
+
+    fn visualizer_query_info(&self, _: &re_viewer_context::AppOptions) -> VisualizerQueryInfo {
+        let fields = archetype::all_components();
+        VisualizerQueryInfo::single_required_component::<VideoCodec>(&fields[0], &fields)
+    }
+
+    fn execute(
+        &self,
+        ctx: &ViewContext<'_>,
+        query: &ViewQuery<'_>,
+        systems: &ViewContextCollection,
+    ) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
+        execute_depth(ctx, query, systems)
+    }
+}
+
+#[derive(Default)]
+pub struct PngMaskVisualizer;
+
+impl IdentifiedViewSystem for PngMaskVisualizer {
+    fn identifier() -> ViewSystemIdentifier {
+        Mask::name().short_name().into()
+    }
+}
+
+impl VisualizerSystem for PngMaskVisualizer {
+    fn affinity(&self) -> Option<re_sdk_types::ViewClassIdentifier> {
+        Some(Spatial2DView::identifier())
+    }
+
+    fn visualizer_query_info(&self, _: &re_viewer_context::AppOptions) -> VisualizerQueryInfo {
+        let fields = Mask::descriptors();
+        VisualizerQueryInfo::single_required_component::<ImageBlob>(&fields[0], &fields)
+    }
+
+    fn execute(
+        &self,
+        ctx: &ViewContext<'_>,
+        query: &ViewQuery<'_>,
+        systems: &ViewContextCollection,
+    ) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
+        execute_masks(ctx, query, systems)
+    }
+}
+
+struct DecodedDepth {
+    image: ImageInfo,
+    texture: re_renderer::renderer::ColormappedTexture,
+    meter: DepthMeter,
+    sample_time: TimeInt,
+}
+
+struct CloudCamera {
+    world_from_rdf: glam::Affine3A,
+    intrinsics: glam::Mat3,
+    fov_y: f32,
+}
+
+struct ResolvedTransform {
+    world: glam::Affine3A,
+    has_pinhole: bool,
+    shares_2d_pinhole: bool,
+    cloud_camera: Option<CloudCamera>,
+}
+
+fn draw_err<E: std::error::Error + Send + Sync + 'static>(e: E) -> ViewSystemExecutionError {
+    ViewSystemExecutionError::DrawDataCreationError(Arc::new(e))
+}
+
+fn resolve_transform(
+    transforms: &TransformTreeContext,
+    path: &EntityPath,
+    mask_archetype: Option<re_sdk_types::ArchetypeName>,
+) -> anyhow::Result<ResolvedTransform> {
+    let tf = transforms
+        .target_from_entity_path(path.hash())
+        .context("No transform to the view origin.")?
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("Invalid transform: {e}"))?;
+    let root = tf.tree_root();
+    let pinhole = transforms.pinhole_tree_root_info(root);
+    let world = match mask_archetype {
+        Some(name) => tf
+            .single_transform_required_for_entity(path, name)
+            .as_affine3a(),
+        None => tf.target_from_instances().first().as_affine3a(),
+    };
+    let cloud_camera =
+        pinhole
+            .zip(transforms.target_from_pinhole_root(root))
+            .map(|(cam, world_from_view)| {
+                let p = &cam.pinhole_projection;
+                CloudCamera {
+                    world_from_rdf: world_from_view.as_affine3a()
+                        * glam::Affine3A::from_mat3(p.view_coordinates.from_rdf()),
+                    intrinsics: p.image_from_camera.0.into(),
+                    fov_y: p
+                        .image_from_camera
+                        .fov_y(p.resolution.unwrap_or_else(|| [1.0, 1.0].into())),
+                }
+            });
+    Ok(ResolvedTransform {
+        world,
+        has_pinhole: pinhole.is_some(),
+        shares_2d_pinhole: transforms.target_frame_pinhole_root() == Some(root),
+        cloud_camera,
+    })
+}
+
+fn resolve_latest<'a>(
+    ctx: &'a ViewContext<'a>,
+    classes: Option<&'a Annotations>,
+    latest: &LatestAtQuery,
+    data: &'a re_viewer_context::DataResult,
+    instr: &'a re_viewer_context::VisualizerInstruction,
+    fields: &[ComponentIdentifier],
+    out: &VisualizerExecutionOutput,
+) -> Option<re_view::BlueprintResolvedLatestAtResults<'a>> {
+    let resolved = re_view::latest_at_with_blueprint_resolved_data(
+        ctx,
+        classes,
+        latest,
+        data,
+        fields.iter().copied(),
+        Some(instr),
+    );
+    if resolved.any_missing_chunks() {
+        out.set_missing_chunks();
+        None
+    } else {
+        Some(resolved)
+    }
+}
 
 fn pickable_rect(
     path: &EntityPath,
@@ -206,29 +316,138 @@ fn pickable_rect(
     }
 }
 
-fn execute(
+fn decode_depth_frame(
+    ctx: &ViewContext<'_>,
+    query: &ViewQuery<'_>,
+    path: &EntityPath,
+    props: &re_view::BlueprintResolvedLatestAtResults<'_>,
+    out: &VisualizerExecutionOutput,
+) -> anyhow::Result<Option<DecodedDepth>> {
+    let codec = props
+        .get_mono::<VideoCodec>(Field::Codec.component())
+        .context("DepthVideoStream has no codec")?;
+    let scalar = |f: Field| props.get_mono::<Scalar>(f.component()).map(|s| s.0.0);
+    let (shift, use_log) = (
+        scalar(Field::Shift),
+        props
+            .get_mono::<Bool>(Field::UseLog.component())
+            .is_some_and(|b| b.0.0),
+    );
+    let mapping = if use_log || shift.is_some() {
+        let (min, max) = scalar(Field::DepthMin)
+            .zip(scalar(Field::DepthMax))
+            .context("DepthVideoStream with use_log or shift needs depth_min and depth_max")?;
+        Some(DepthMapping::new(min, max, shift, use_log).map_err(anyhow::Error::msg)?)
+    } else {
+        None
+    };
+    let shown = ctx
+        .viewer_ctx
+        .store_context
+        .memoizer(|c: &mut StreamCache| {
+            c.depth(
+                ctx.recording(),
+                path,
+                query.timeline,
+                query.latest_at,
+                codec,
+                mapping,
+            )
+        })
+        .context("Failed to decode depth video")?;
+    let (decoded, metres) = match shown {
+        Shown::Frame(d, m) => (d, m),
+        Shown::Nothing => return Ok(None),
+        Shown::Loading => {
+            out.set_missing_chunks();
+            return Ok(None);
+        }
+    };
+    // The range fallback needs the bit depth of the frame we just decoded.
+    let palette = ColormapWithRange {
+        colormap: props.get_mono_with_fallback::<Colormap>(Field::Colormap.component()),
+        value_range: props
+            .get_mono_with_fallback::<ValueRange>(Field::DepthRange.component())
+            .0
+            .0
+            .map(|v| v as f32),
+    };
+    let image = depth_image(&decoded, mapping.zip(metres));
+    let meter = if mapping.is_some() {
+        DepthMeter::from(1.0)
+    } else {
+        props.get_mono_with_fallback::<DepthMeter>(Field::Meter.component())
+    };
+    let stats = ImageStats {
+        range: None,
+        finite_range: (0.0, 0.0),
+    };
+    let texture = gpu_bridge::image_to_gpu(
+        ctx.render_ctx(),
+        &format!("{path} @ {}", decoded.key.1),
+        &image,
+        &stats,
+        None,
+        Some(&palette),
+    )?;
+    Ok(Some(DecodedDepth {
+        image,
+        texture,
+        meter,
+        sample_time: decoded.key.0,
+    }))
+}
+
+fn build_depth_cloud(
+    path: &EntityPath,
+    depth: &DecodedDepth,
+    cam: &CloudCamera,
+    props: &re_view::BlueprintResolvedLatestAtResults<'_>,
+    outline: re_renderer::OutlineMaskPreference,
+) -> DepthCloud {
+    let (dims, scale) = (
+        glam::UVec2::from_array(depth.texture.texture.width_height()),
+        1.0 / *depth.meter.0,
+    );
+    let fill = *props
+        .get_mono_with_fallback::<FillRatio>(Field::PointFillRatio.component())
+        .0;
+    DepthCloud {
+        world_from_rdf: cam.world_from_rdf,
+        depth_camera_intrinsics: cam.intrinsics,
+        world_depth_from_texture_depth: scale,
+        point_radius_from_world_depth: fill * (0.5 * cam.fov_y).tan() / (0.5 * dims.y as f32),
+        min_max_depth_in_world: depth.texture.range.map(|d| scale * d),
+        depth_dimensions: dims,
+        depth_texture: depth.texture.texture.clone(),
+        colormap: match depth.texture.color_mapper {
+            re_renderer::renderer::ColorMapper::Function(c) => c,
+            _ => re_renderer::Colormap::Grayscale,
+        },
+        outline_mask_id: outline,
+        picking_object_id: re_renderer::PickingLayerObjectId(path.hash64()),
+    }
+}
+
+fn execute_depth(
     ctx: &ViewContext<'_>,
     query: &ViewQuery<'_>,
     systems: &ViewContextCollection,
-    id: ViewSystemIdentifier,
-    mask: Option<Mask>,
 ) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
     re_tracing::profile_function!();
     let out = VisualizerExecutionOutput::default();
     let transforms = systems.get::<TransformTreeContext>(&out)?;
     let offsets = systems.get::<EntityDepthOffsets>(&out)?;
     let is_3d = ctx.view_class_identifier == Spatial3DView::identifier();
-    let (mut clouds, mut color_clouds, mut layers) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut clouds, mut color_clouds) = (Vec::new(), Vec::new());
     let mut spatial = SpatialViewVisualizerData::default();
     let latest = query.latest_at_query();
-    let annotations = mask.map(|_| re_view::AnnotationMapCache::for_query(ctx.viewer_ctx, &latest));
     // A separate color query lets the cloud keep its colormap until the video arrives.
     let separate = [Field::Sample.component(), Field::ColorReference.component()];
-    let fields = mask.map_or_else(archetype::all_components, |_: Mask| Mask::descriptors());
-    let components: Vec<_> = fields
+    let components: Vec<_> = archetype::all_components()
         .into_iter()
         .map(|d| d.component)
-        .filter(|c| mask.is_some() || !separate.contains(c))
+        .filter(|c| !separate.contains(c))
         .collect();
     let behind = offsets
         .per_entity_and_visualizer
@@ -237,206 +456,38 @@ fn execute(
         .map_or(0, |z| z.saturating_sub(1));
     let rctx = ctx.render_ctx();
 
-    for (data, instr) in query.iter_visualizer_instruction_for(id) {
+    for (data, instr) in
+        query.iter_visualizer_instruction_for(DepthVideoStreamVisualizer::identifier())
+    {
         let path = &data.entity_path;
         let report =
             |msg: String| out.report_unspecified_source(instr.id, ViewerReportSeverity::Error, msg);
         let err = (|| -> anyhow::Result<()> {
-            let tf = transforms
-                .target_from_entity_path(path.hash())
-                .context("No transform to the view origin.")?
-                .as_ref()
-                .map_err(|e| anyhow::anyhow!("Invalid transform: {e}"))?;
-            let (root, pinhole) = (
-                tf.tree_root(),
-                transforms.pinhole_tree_root_info(tf.tree_root()),
-            );
-            let classes = annotations.as_ref().and_then(|map| map.find(path));
-            let resolve = |fs: &[ComponentIdentifier]| {
-                let r = re_view::latest_at_with_blueprint_resolved_data(
-                    ctx,
-                    classes,
-                    &latest,
-                    data,
-                    fs.iter().copied(),
-                    Some(instr),
-                );
-                if r.any_missing_chunks() {
-                    out.set_missing_chunks();
-                    None
-                } else {
-                    Some(r)
-                }
+            let tf = resolve_transform(transforms, path, None)?;
+            let cloud_cam = if is_3d {
+                Some(tf.cloud_camera.as_ref().context(
+                    "Cannot draw depth video as a 3D point cloud: it is not under a pinhole camera.",
+                )?)
+            } else {
+                None
+            };
+            let Some(props) = resolve_latest(ctx, None, &latest, data, instr, &components, &out)
+            else {
+                return Ok(());
+            };
+            let Some(depth) = decode_depth_frame(ctx, query, path, &props, &out)? else {
+                return Ok(());
             };
             let outline = query.highlights.entity_outline_mask(path.hash()).overall;
-            let mut opts = RectangleOptions {
-                texture_filter_magnification: Mag::Nearest,
-                texture_filter_minification: Min::Nearest,
-                outline_mask: outline,
-                ..Default::default()
-            };
-            if mask.is_some() {
-                anyhow::ensure!(
-                    !is_3d || pinhole.is_some(),
-                    "A segmentation image in 3D needs a pinhole ancestor."
-                );
-                anyhow::ensure!(
-                    is_3d
-                        || pinhole.is_none()
-                        || transforms.target_frame_pinhole_root() == Some(root),
-                    "The segmentation image and the 2D view must share a pinhole."
-                );
-                let Some(props) = resolve(&components) else {
-                    return Ok(());
-                };
-                let Some(image) = ctx
-                    .viewer_ctx
-                    .store_context
-                    .memoizer(|c: &mut StreamCache| c.mask_png(&props, &out))?
-                else {
-                    return Ok(());
-                };
-                let cls = classes.unwrap_or_else(|| Annotations::missing_ref());
-                let tex = gpu_bridge::image_to_gpu(
-                    rctx,
-                    &path.to_string(),
-                    &image,
-                    &mask_palette(&image),
-                    Some(cls),
-                    None,
-                )?;
-                let order =
-                    props.get_mono_with_fallback::<DrawOrder>(Mask::component("draw_order"));
-                let alpha = props
-                    .get_mono_with_fallback::<Opacity>(Mask::component("opacity"))
-                    .0
-                    .clamp(0.0, 1.0);
-                opts.multiplicative_tint = re_renderer::Rgba::from_white_alpha(alpha);
-                let world = tf
-                    .single_transform_required_for_entity(path, Mask::name())
-                    .as_affine3a();
-                let size = [image.width(), image.height()];
-                layers.push((
-                    order,
-                    path.clone(),
-                    pickable_rect(path, world, size, tex, opts, image, None),
-                ));
-                return Ok(());
-            }
-            let cloud_cam = if is_3d {
-                let cam = pinhole.zip(transforms.target_from_pinhole_root(root));
-                Some(cam.context("Cannot draw depth video as a 3D point cloud: it is not under a pinhole camera.")?)
-            } else {
-                None
-            };
-            let Some(props) = resolve(&components) else {
-                return Ok(());
-            };
-            let codec = props
-                .get_mono::<VideoCodec>(Field::Codec.component())
-                .context("DepthVideoStream has no codec")?;
-            let scalar = |f: Field| props.get_mono::<Scalar>(f.component()).map(|s| s.0.0);
-            let (shift, use_log) = (
-                scalar(Field::Shift),
-                props
-                    .get_mono::<Bool>(Field::UseLog.component())
-                    .is_some_and(|b| b.0.0),
-            );
-            let mapping = if use_log || shift.is_some() {
-                let (min, max) = scalar(Field::DepthMin)
-                    .zip(scalar(Field::DepthMax))
-                    .context(
-                        "DepthVideoStream with use_log or shift needs depth_min and depth_max",
-                    )?;
-                Some(DepthMapping::new(min, max, shift, use_log).map_err(anyhow::Error::msg)?)
-            } else {
-                None
-            };
-            let shown = ctx
-                .viewer_ctx
-                .store_context
-                .memoizer(|c: &mut StreamCache| {
-                    c.depth(
-                        ctx.recording(),
-                        path,
-                        query.timeline,
-                        query.latest_at,
-                        codec,
-                        mapping,
-                    )
-                })
-                .context("Failed to decode depth video")?;
-            let (decoded, metres) = match shown {
-                Shown::Frame(d, m) => (d, m),
-                Shown::Nothing => return Ok(()),
-                Shown::Loading => {
-                    out.set_missing_chunks();
-                    return Ok(());
-                }
-            };
-            // The range fallback needs the bit depth of the frame we just decoded.
-            let palette = ColormapWithRange {
-                colormap: props.get_mono_with_fallback::<Colormap>(Field::Colormap.component()),
-                value_range: props
-                    .get_mono_with_fallback::<ValueRange>(Field::DepthRange.component())
-                    .0
-                    .0
-                    .map(|v| v as f32),
-            };
-            let image = depth_image(&decoded, mapping.zip(metres));
-            let meter = if mapping.is_some() {
-                DepthMeter::from(1.0)
-            } else {
-                props.get_mono_with_fallback::<DepthMeter>(Field::Meter.component())
-            };
-            let stats = ImageStats {
-                range: None,
-                finite_range: (0.0, 0.0),
-            };
-            let tex = gpu_bridge::image_to_gpu(
-                rctx,
-                &format!("{path} @ {}", decoded.key.1),
-                &image,
-                &stats,
-                None,
-                Some(&palette),
-            )?;
-            if let Some((cam, world_from_view)) = cloud_cam {
-                let p = &cam.pinhole_projection;
-                let (dims, scale) = (
-                    glam::UVec2::from_array(tex.texture.width_height()),
-                    1.0 / *meter.0,
-                );
-                let fill = *props
-                    .get_mono_with_fallback::<FillRatio>(Field::PointFillRatio.component())
-                    .0;
-                let fov_y = p
-                    .image_from_camera
-                    .fov_y(p.resolution.unwrap_or_else(|| [1.0, 1.0].into()));
-                let cloud = DepthCloud {
-                    world_from_rdf: world_from_view.as_affine3a()
-                        * glam::Affine3A::from_mat3(p.view_coordinates.from_rdf()),
-                    depth_camera_intrinsics: p.image_from_camera.0.into(),
-                    world_depth_from_texture_depth: scale,
-                    point_radius_from_world_depth: fill * (0.5 * fov_y).tan()
-                        / (0.5 * dims.y as f32),
-                    min_max_depth_in_world: tex.range.map(|d| scale * d),
-                    depth_dimensions: dims,
-                    depth_texture: tex.texture.clone(),
-                    colormap: match tex.color_mapper {
-                        re_renderer::renderer::ColorMapper::Function(c) => c,
-                        _ => re_renderer::Colormap::Grayscale,
-                    },
-                    outline_mask_id: outline,
-                    picking_object_id: re_renderer::PickingLayerObjectId(path.hash64()),
-                };
+            if let Some(cam) = cloud_cam {
+                let cloud = build_depth_cloud(path, &depth, cam, &props, outline);
                 let comp = Field::ColorReference.component();
-                let color = resolve(&[comp])
+                let color = resolve_latest(ctx, None, &latest, data, instr, &[comp], &out)
                     .and_then(|r| r.get_mono::<EntityPathComp>(comp))
                     .filter(|p| !p.0.as_str().is_empty())
                     .map(|p| EntityPath::from(p.0.as_str()));
                 let ctex = color.as_ref().and_then(|c| {
-                    color_frame(ctx, query, path, c, decoded.key.0, &out).unwrap_or_else(|e| {
+                    color_frame(ctx, query, path, c, depth.sample_time, &out).unwrap_or_else(|e| {
                         report(e);
                         None
                     })
@@ -450,23 +501,31 @@ fn execute(
                 }
                 return Ok(());
             }
-            opts.depth_offset = behind;
-            (
-                opts.texture_filter_magnification,
-                opts.texture_filter_minification,
-            ) = match props.get_mono_with_fallback::<MagnificationFilter>(
+            let (mag, min) = match props.get_mono_with_fallback::<MagnificationFilter>(
                 Field::MagnificationFilter.component(),
             ) {
                 MagnificationFilter::Nearest => (Mag::Nearest, Min::Nearest),
                 MagnificationFilter::Linear => (Mag::Linear, Min::Linear),
                 MagnificationFilter::Bicubic => (Mag::Bicubic, Min::Linear),
             };
-            let (world, size) = (
-                tf.target_from_instances().first().as_affine3a(),
-                tex.texture.width_height(),
-            );
+            let opts = RectangleOptions {
+                texture_filter_magnification: mag,
+                texture_filter_minification: min,
+                outline_mask: outline,
+                depth_offset: behind,
+                ..Default::default()
+            };
+            let size = depth.texture.texture.width_height();
             spatial.add_pickable_rect(
-                pickable_rect(path, world, size, tex, opts, image, Some(meter)),
+                pickable_rect(
+                    path,
+                    tf.world,
+                    size,
+                    depth.texture,
+                    opts,
+                    depth.image,
+                    Some(depth.meter),
+                ),
                 SpaceKind::TwoD,
             );
             Ok(())
@@ -475,32 +534,8 @@ fn execute(
             report(format!("{err:#}"));
         }
     }
-    if mask.is_some() {
-        const IMAGES: &[&str] = &[
-            "Image",
-            "EncodedImage",
-            "DepthImage",
-            "EncodedDepthImage",
-            "VideoStream",
-            "VideoFrameReference",
-            "SegmentationImage",
-        ];
-        let mut it = offsets
-            .per_entity_and_visualizer
-            .iter()
-            .filter(|((id, _), _)| IMAGES.contains(&id.as_str()))
-            .map(|(_, &z)| z);
-        let first = it.next().unwrap_or(0);
-        let (bottom, top) = it.fold((first, first), |(lo, hi), z| (lo.min(z), hi.max(z)));
-        for (_, mut rect, offset) in rank_masks(layers, bottom, top) {
-            rect.textured_rect.options.depth_offset = offset;
-            spatial.add_pickable_rect(rect, SpaceKind::TwoD);
-        }
-    }
+
     let (radius, mut draw_data) = (re_view::SIZE_BOOST_IN_POINTS_FOR_POINT_OUTLINES, Vec::new());
-    fn draw_err<E: std::error::Error + Send + Sync + 'static>(e: E) -> ViewSystemExecutionError {
-        ViewSystemExecutionError::DrawDataCreationError(Arc::new(e))
-    }
     if !clouds.is_empty() {
         let c = DepthClouds {
             clouds,
@@ -515,12 +550,121 @@ fn execute(
                 .into(),
         );
     }
-    if mask.is_some() || !spatial.pickable_rects.is_empty() {
+    if !spatial.pickable_rects.is_empty() {
         draw_data.push(PickableTexturedRect::to_draw_data(
             rctx,
             &spatial.pickable_rects,
         )?);
     }
+    Ok(out.with_draw_data(draw_data).with_visualizer_data(spatial))
+}
+
+fn execute_masks(
+    ctx: &ViewContext<'_>,
+    query: &ViewQuery<'_>,
+    systems: &ViewContextCollection,
+) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
+    re_tracing::profile_function!();
+    let out = VisualizerExecutionOutput::default();
+    let transforms = systems.get::<TransformTreeContext>(&out)?;
+    let offsets = systems.get::<EntityDepthOffsets>(&out)?;
+    let is_3d = ctx.view_class_identifier == Spatial3DView::identifier();
+    let mut layers = Vec::new();
+    let mut spatial = SpatialViewVisualizerData::default();
+    let latest = query.latest_at_query();
+    let annotations = re_view::AnnotationMapCache::for_query(ctx.viewer_ctx, &latest);
+    let components: Vec<_> = Mask::descriptors()
+        .into_iter()
+        .map(|d| d.component)
+        .collect();
+    let rctx = ctx.render_ctx();
+
+    for (data, instr) in query.iter_visualizer_instruction_for(PngMaskVisualizer::identifier()) {
+        let path = &data.entity_path;
+        let err = (|| -> anyhow::Result<()> {
+            let tf = resolve_transform(transforms, path, Some(Mask::name()))?;
+            anyhow::ensure!(
+                !is_3d || tf.has_pinhole,
+                "A segmentation image in 3D needs a pinhole ancestor."
+            );
+            anyhow::ensure!(
+                is_3d || !tf.has_pinhole || tf.shares_2d_pinhole,
+                "The segmentation image and the 2D view must share a pinhole."
+            );
+            let classes = annotations.find(path);
+            let Some(props) = resolve_latest(ctx, classes, &latest, data, instr, &components, &out)
+            else {
+                return Ok(());
+            };
+            let Some(image) = ctx
+                .viewer_ctx
+                .store_context
+                .memoizer(|c: &mut StreamCache| c.mask_png(&props, &out))?
+            else {
+                return Ok(());
+            };
+            let cls = classes.unwrap_or_else(|| Annotations::missing_ref());
+            let tex = gpu_bridge::image_to_gpu(
+                rctx,
+                &path.to_string(),
+                &image,
+                &mask_palette(&image),
+                Some(cls),
+                None,
+            )?;
+            let order = props.get_mono_with_fallback::<DrawOrder>(Mask::component("draw_order"));
+            let alpha = props
+                .get_mono_with_fallback::<Opacity>(Mask::component("opacity"))
+                .0
+                .clamp(0.0, 1.0);
+            let opts = RectangleOptions {
+                texture_filter_magnification: Mag::Nearest,
+                texture_filter_minification: Min::Nearest,
+                outline_mask: query.highlights.entity_outline_mask(path.hash()).overall,
+                multiplicative_tint: re_renderer::Rgba::from_white_alpha(alpha),
+                ..Default::default()
+            };
+            let size = [image.width(), image.height()];
+            layers.push((
+                order,
+                path.clone(),
+                pickable_rect(path, tf.world, size, tex, opts, image, None),
+            ));
+            Ok(())
+        })();
+        if let Err(err) = err {
+            out.report_unspecified_source(
+                instr.id,
+                ViewerReportSeverity::Error,
+                format!("{err:#}"),
+            );
+        }
+    }
+
+    const IMAGES: &[&str] = &[
+        "Image",
+        "EncodedImage",
+        "DepthImage",
+        "EncodedDepthImage",
+        "VideoStream",
+        "VideoFrameReference",
+        "SegmentationImage",
+    ];
+    let mut it = offsets
+        .per_entity_and_visualizer
+        .iter()
+        .filter(|((id, _), _)| IMAGES.contains(&id.as_str()))
+        .map(|(_, &z)| z);
+    let first = it.next().unwrap_or(0);
+    let (bottom, top) = it.fold((first, first), |(lo, hi), z| (lo.min(z), hi.max(z)));
+    for (_, mut rect, offset) in rank_masks(layers, bottom, top) {
+        rect.textured_rect.options.depth_offset = offset;
+        spatial.add_pickable_rect(rect, SpaceKind::TwoD);
+    }
+    let draw_data = vec![PickableTexturedRect::to_draw_data(
+        rctx,
+        &spatial.pickable_rects,
+    )?];
     Ok(out.with_draw_data(draw_data).with_visualizer_data(spatial))
 }
 

@@ -79,11 +79,37 @@ impl Drop for ChildGuard {
     }
 }
 
+fn spawn_pipe<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    index: u8,
+    fail_at: Option<u8>,
+    f: impl FnOnce() + Send + 'scope,
+) -> io::Result<()> {
+    if fail_at == Some(index) {
+        return Err(io::Error::other(format!(
+            "injected pipe spawn failure #{index}"
+        )));
+    }
+    std::thread::Builder::new().spawn_scoped(scope, f)?;
+    Ok(())
+}
+
 fn run(
     cmd: &mut Command,
     input: Vec<&[u8]>,
     timeout: Duration,
     limit: usize,
+) -> Result<Vec<u8>, DecodeError> {
+    run_inner(cmd, input, timeout, limit, None, None)
+}
+
+fn run_inner(
+    cmd: &mut Command,
+    input: Vec<&[u8]>,
+    timeout: Duration,
+    limit: usize,
+    fail_spawn_at: Option<u8>,
+    pid_out: Option<&mut u32>,
 ) -> Result<Vec<u8>, DecodeError> {
     let (mut output, mut diag, start) = (Vec::new(), Vec::new(), Instant::now());
     let timed_out = || DecodeError::Ffmpeg("decode timed out".into());
@@ -95,13 +121,18 @@ fn run(
                 .stderr(Stdio::piped())
                 .spawn()?,
         );
+        if let Some(slot) = pid_out {
+            *slot = child.0.id();
+        }
         let mut stdin = child.0.stdin.take().expect("piped stdin");
         let stdout = child.0.stdout.take().expect("piped stdout");
         let mut stderr = child.0.stderr.take().expect("piped stderr");
         let (tx, rx) = mpsc::sync_channel::<io::Result<()>>(3);
         let (t1, t2, out_ref, diag_ref) = (tx.clone(), tx.clone(), &mut output, &mut diag);
-        scope.spawn(move || drop(t1.send(input.into_iter().try_for_each(|u| stdin.write_all(u)))));
-        scope.spawn(move || {
+        spawn_pipe(scope, 0, fail_spawn_at, move || {
+            drop(t1.send(input.into_iter().try_for_each(|u| stdin.write_all(u))));
+        })?;
+        spawn_pipe(scope, 1, fail_spawn_at, move || {
             let res = stdout
                 .take(limit as u64 + 1)
                 .read_to_end(out_ref)
@@ -111,15 +142,15 @@ fn run(
                         .ok_or_else(|| io::Error::other("FFmpeg output limit exceeded"))
                 });
             drop(t2.send(res));
-        });
-        scope.spawn(move || {
+        })?;
+        spawn_pipe(scope, 2, fail_spawn_at, move || {
             let res = stderr
                 .by_ref()
                 .take(65536)
                 .read_to_end(diag_ref)
                 .and_then(|_| io::copy(&mut stderr, &mut io::sink()).map(|_| ()));
             drop(tx.send(res));
-        });
+        })?;
         for _ in 0..3 {
             rx.recv_timeout(timeout.saturating_sub(start.elapsed()))
                 .ok()
@@ -218,14 +249,23 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn setup_failure_leaves_no_live_or_zombie_child() {
+    fn second_pipe_spawn_failure_returns_error_and_reaps_child() {
+        let big = vec![0; 1024 * 1024];
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
         let mut pid = 0;
-        let err = (|| -> io::Result<()> {
-            pid = ChildGuard(Command::new("sleep").arg("30").spawn()?).0.id();
-            Err(io::Error::other("input thread startup failed"))
-        })();
+        let err = run_inner(
+            &mut cmd,
+            vec![big.as_slice()],
+            Duration::from_secs(5),
+            32,
+            Some(1),
+            Some(&mut pid),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DecodeError::Io(_)), "{err}");
         let proc_dir = format!("/proc/{pid}");
-        assert!(err.is_err() && pid != 0 && !std::path::Path::new(&proc_dir).exists());
+        assert!(pid != 0 && !std::path::Path::new(&proc_dir).exists());
     }
 
     #[test]

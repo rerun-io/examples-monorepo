@@ -1,7 +1,9 @@
 """Lossless segmentation media for the canonical viewer."""
 
+import importlib.util
 from io import BytesIO
 from pathlib import Path
+from types import ModuleType
 
 import numpy as np
 import pytest
@@ -10,6 +12,15 @@ from jaxtyping import UInt8
 from numpy import ndarray
 from PIL import Image
 from rerun.chunk import RrdReader
+
+
+def _load_viewer_codec() -> ModuleType:
+    path: Path = Path(__file__).resolve().parents[2] / "depth-video-viewer/depth_video_viewer/segmentation.py"
+    spec = importlib.util.spec_from_file_location("_depth_video_viewer_segmentation", path)
+    assert spec is not None and spec.loader is not None
+    module: ModuleType = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_palette_preserves_sparse_ids_and_unaligned_rows() -> None:
@@ -22,6 +33,27 @@ def test_palette_preserves_sparse_ids_and_unaligned_rows() -> None:
     with Image.open(BytesIO(blob)) as image:
         np.testing.assert_array_equal(np.asarray(image), labels)
     np.testing.assert_array_equal(decode_segmentation_png(blob), labels)
+
+
+@pytest.mark.parametrize("maximum", [15, 16, 255])
+def test_writers_interoperate_and_reader_accepts_legacy_grayscale(maximum: int) -> None:
+    """Both writers produce indexed PNGs accepted by both readers; legacy grayscale PNGs still decode."""
+    from simplecv import segmentation_media
+
+    viewer_seg: ModuleType = _load_viewer_codec()
+    labels: UInt8[ndarray, "2 5"] = np.array([[maximum, 0, 1, 0, 1], [0, maximum, 0, maximum, 0]], dtype=np.uint8)
+    for writer in (segmentation_media, viewer_seg):
+        blob: bytes = writer.encode_segmentation_png(labels)
+        assert blob[25] == 3
+        for reader in (segmentation_media, viewer_seg):
+            np.testing.assert_array_equal(reader.decode_segmentation_png(blob), labels, strict=True)
+    gray_out: BytesIO = BytesIO()
+    Image.fromarray(labels, mode="L").save(gray_out, format="PNG")
+    np.testing.assert_array_equal(segmentation_media.decode_segmentation_png(gray_out.getvalue()), labels, strict=True)
+    mono_labels: UInt8[ndarray, "2 5"] = (labels > 0).astype(np.uint8)
+    mono_out: BytesIO = BytesIO()
+    Image.fromarray((mono_labels * 255).astype(np.uint8), mode="L").convert("1").save(mono_out, format="PNG")
+    np.testing.assert_array_equal(segmentation_media.decode_segmentation_png(mono_out.getvalue()), mono_labels, strict=True)
 
 
 def test_png_columns_keep_independent_masks_on_both_clocks(tmp_path: Path) -> None:

@@ -33,12 +33,25 @@ class Config:
     timeline: str = "video_time"
 
 
+@dataclass(frozen=True, slots=True)
+class _Variant:
+    entity: str
+    label: str
+    kb_per_frame: float
+    error_summary: str
+
+
 def read_depth_pngs(chunks: list[rrc.Chunk], entity: str, timeline: str) -> tuple[Int64[ndarray, "n"], list[bytes]]:
-    blob_col, times, blobs = rr.EncodedDepthImage.descriptor_blob().component, [], []
+    blob_col: str = rr.EncodedDepthImage.descriptor_blob().component
+    times: list[int] = []
+    blobs: list[bytes] = []
     for chunk in chunks:
         if str(chunk.entity_path) != entity or blob_col not in (batch := chunk.to_record_batch()).schema.names:
             continue
-        require((batch.column(blob_col).value_lengths().to_numpy(zero_copy_only=False) == 1).all(), f"{entity}: every row must hold one blob")
+        require(
+            (batch.column(blob_col).value_lengths().to_numpy(zero_copy_only=False) == 1).all(),
+            f"{entity}: every row must hold one blob",
+        )
         times += batch.column(timeline).cast("int64").to_pylist()
         rows = batch.column(blob_col).flatten()
         data, offsets = rows.values.to_numpy(zero_copy_only=True), rows.offsets.to_numpy()
@@ -62,11 +75,11 @@ def png_u16(codes: UInt16[ndarray, "h w"]) -> bytes:
 
 
 def main(config: Config) -> None:
-    chunks = list(rrc.RrdReader(config.source).store().stream())
+    chunks: list[rrc.Chunk] = list(rrc.RrdReader(config.source).store().stream())
     times, pngs = read_depth_pngs(chunks, config.depth_entity, config.timeline)
     require(config.frames is None or config.frames >= 1, f"frames must be positive, got {config.frames}")
     if config.frames is not None and config.frames < len(times):
-        kept = int(np.searchsorted(times, times[config.frames - 1], side="right"))
+        kept: int = int(np.searchsorted(times, times[config.frames - 1], side="right"))
         times, pngs = times[:kept], pngs[:kept]
     require(bool(pngs), f"no EncodedDepthImage blobs at {config.depth_entity} in {config.source}")
     depth_mm = np.stack([np.asarray(Image.open(io.BytesIO(p)), np.uint16) for p in pngs])
@@ -75,29 +88,77 @@ def main(config: Config) -> None:
     decoded = decode_av1(samples, *codes.shape[1:])
     require(np.array_equal(decoded, codes), "AV1 lossless round trip changed a code", RuntimeError)
 
-    meter, (pinhole, depth_name), (n, h, w) = 1000.0 / unit, config.depth_entity.rsplit("/", 1), codes.shape
+    meter: float = 1000.0 / unit
+    pinhole, depth_name = config.depth_entity.rsplit("/", 1)
+    n, h, w = codes.shape
     error = np.abs(decoded.astype(np.float32) * np.float32(unit) - depth_mm)
     error_max = error.reshape(n, -1).max(axis=1)
     error_p99 = np.array([np.percentile(e[d > 0], 99) if (d > 0).any() else 0.0 for e, d in zip(error, depth_mm, strict=True)])
-    variants = [(RAW, "Raw uint16 mm (DepthImage)", depth_mm[0].nbytes / 1e3, "reference"), (depth_name, "PNG mm (EncodedDepthImage)", sum(map(len, pngs)) / n / 1e3, "max err 0 (lossless)"), (VIDEO, "AV1 10-bit (DepthVideoStream)", sum(map(len, samples)) / n / 1e3, f"max err {error_max.max():.2f} mm")]
+    variants: list[_Variant] = [
+        _Variant(RAW, "Raw uint16 mm (DepthImage)", depth_mm[0].nbytes / 1e3, "reference"),
+        _Variant(depth_name, "PNG mm (EncodedDepthImage)", sum(map(len, pngs)) / n / 1e3, "max err 0 (lossless)"),
+        _Variant(VIDEO, "AV1 10-bit (DepthVideoStream)", sum(map(len, samples)) / n / 1e3, f"max err {error_max.max():.2f} mm"),
+    ]
     rec = rr.RecordingStream("depth_video_viewer_comparison")
     rec.save(config.output)
     rec.send_chunks(source_chunks(chunks, config.timeline, int(times[-1]) if config.frames is not None else None))
-    index, code_range, fill = [rr.TimeColumn(config.timeline, duration=times.astype("timedelta64[ns]"))], (0.0, config.range_mm / unit), config.point_fill_ratio
-    log_depth_video(f"{pinhole}/{VIDEO}", samples, times, DepthVideoProperties(LinearCodes(meter), rr.components.Colormap.Turbo, code_range, fill), timeline=config.timeline, recording=rec)
-    rr.log(f"{pinhole}/{CODES_PNG}", rr.EncodedDepthImage.from_fields(media_type="image/png", meter=meter, depth_range=code_range, colormap="turbo", point_fill_ratio=fill), static=True, recording=rec)
+    index = [rr.TimeColumn(config.timeline, duration=times.astype("timedelta64[ns]"))]
+    code_range: tuple[float, float] = (0.0, config.range_mm / unit)
+    fill: float = config.point_fill_ratio
+    props = DepthVideoProperties(LinearCodes(meter), rr.components.Colormap.Turbo, code_range, fill)
+    log_depth_video(f"{pinhole}/{VIDEO}", samples, times, props, timeline=config.timeline, recording=rec)
+    rr.log(
+        f"{pinhole}/{CODES_PNG}",
+        rr.EncodedDepthImage.from_fields(media_type="image/png", meter=meter, depth_range=code_range, colormap="turbo", point_fill_ratio=fill),
+        static=True,
+        recording=rec,
+    )
     rr.send_columns(f"{pinhole}/{CODES_PNG}", indexes=index, columns=rr.EncodedDepthImage.columns(blob=[png_u16(c) for c in codes]), recording=rec)
-    rr.log(f"{pinhole}/{RAW}", rr.DepthImage.from_fields(format=rr.components.ImageFormat(width=w, height=h, channel_datatype="U16"), meter=1000.0, depth_range=(0.0, config.range_mm), colormap="turbo", point_fill_ratio=fill), static=True, recording=rec)
+    raw_fmt = rr.components.ImageFormat(width=w, height=h, channel_datatype="U16")
+    rr.log(
+        f"{pinhole}/{RAW}",
+        rr.DepthImage.from_fields(format=raw_fmt, meter=1000.0, depth_range=(0.0, config.range_mm), colormap="turbo", point_fill_ratio=fill),
+        static=True,
+        recording=rec,
+    )
     rr.send_columns(f"{pinhole}/{RAW}", indexes=index, columns=rr.DepthImage.columns(buffer=[d.tobytes() for d in depth_mm]), recording=rec)
-    rr.log(config.depth_entity, rr.EncodedDepthImage.from_fields(depth_range=(0.0, config.range_mm), colormap="turbo", point_fill_ratio=fill), static=True, recording=rec)
-    rr.log(f"{pinhole}/{ERROR}", rr.DepthImage.from_fields(format=rr.components.ImageFormat(width=w, height=h, channel_datatype="F32"), meter=1000.0, colormap="inferno", depth_range=(0.0, config.error_range_mm)), static=True, recording=rec)
+    rr.log(
+        config.depth_entity,
+        rr.EncodedDepthImage.from_fields(depth_range=(0.0, config.range_mm), colormap="turbo", point_fill_ratio=fill),
+        static=True,
+        recording=rec,
+    )
+    err_fmt = rr.components.ImageFormat(width=w, height=h, channel_datatype="F32")
+    rr.log(
+        f"{pinhole}/{ERROR}",
+        rr.DepthImage.from_fields(format=err_fmt, meter=1000.0, colormap="inferno", depth_range=(0.0, config.error_range_mm)),
+        static=True,
+        recording=rec,
+    )
     rr.send_columns(f"{pinhole}/{ERROR}", indexes=index, columns=rr.DepthImage.columns(buffer=[e.tobytes() for e in error]), recording=rec)
     for stat, values in (("max", error_max), ("p99", error_p99)):
         rr.send_columns(f"/errors/video/{stat}", indexes=index, columns=rr.Scalars.columns(scalars=values), recording=rec)
-    camera, not_in_3d = pinhole.rsplit("/", 1)[0], [e for e, *_ in variants] + [CODES_PNG, ERROR]
-    v2 = [rrb.Spatial2DView(name=f"{lbl}: {kb:.1f} kB/frame, {err}", origin=pinhole, contents=[f"$origin/{e}"]) for e, lbl, kb, err in variants]
-    v3 = [rrb.Spatial3DView(name=f"{lbl}: {kb:.1f} kB/frame, {err}", origin=camera, contents=["$origin/**", *(f"- {pinhole}/{o}" for o in not_in_3d if o != e)], eye_controls=EYE, background=[20, 20, 24]) for e, lbl, kb, err in variants]
-    emap = rrb.Spatial2DView(name=f"|video - raw| mm, 0-{config.error_range_mm:g} mm inferno: max {error_max.max():.2f} mm", origin=pinhole, contents=[f"$origin/{ERROR}"])
-    rec.send_blueprint(rrb.Blueprint(rrb.Vertical(rrb.Horizontal(*v2), rrb.Horizontal(*v3), rrb.Horizontal(emap, rrb.TimeSeriesView(name="Video error per frame (mm): max and p99", origin="/errors"))), collapse_panels=True))
+
+    camera: str = pinhole.rsplit("/", 1)[0]
+    not_in_3d: list[str] = [v.entity for v in variants] + [CODES_PNG, ERROR]
+    views_2d: list[rrb.View] = []
+    views_3d: list[rrb.View] = []
+    for variant in variants:
+        title: str = f"{variant.label}: {variant.kb_per_frame:.1f} kB/frame, {variant.error_summary}"
+        views_2d.append(rrb.Spatial2DView(name=title, origin=pinhole, contents=[f"$origin/{variant.entity}"]))
+        excluded: list[str] = [f"- {pinhole}/{other}" for other in not_in_3d if other != variant.entity]
+        views_3d.append(rrb.Spatial3DView(name=title, origin=camera, contents=["$origin/**", *excluded], eye_controls=EYE, background=[20, 20, 24]))
+    emap = rrb.Spatial2DView(
+        name=f"|video - raw| mm, 0-{config.error_range_mm:g} mm inferno: max {error_max.max():.2f} mm",
+        origin=pinhole,
+        contents=[f"$origin/{ERROR}"],
+    )
+    series = rrb.TimeSeriesView(name="Video error per frame (mm): max and p99", origin="/errors")
+    layout = rrb.Vertical(rrb.Horizontal(*views_2d), rrb.Horizontal(*views_3d), rrb.Horizontal(emap, series))
+    rec.send_blueprint(rrb.Blueprint(layout, collapse_panels=True))
     rec.flush()
-    print(f"{n} frames {w}x{h}, unit {unit:.4f} mm (meter {meter:.2f}), kB/frame: {', '.join(f'{e} {kb:.1f}' for e, _, kb, _ in variants)}; video error max {error_max.max():.3f} mm, p99 max {error_p99.max():.3f} mm -> {config.output}")
+    sizes: str = ", ".join(f"{v.entity} {v.kb_per_frame:.1f}" for v in variants)
+    print(
+        f"{n} frames {w}x{h}, unit {unit:.4f} mm (meter {meter:.2f}), kB/frame: {sizes}; "
+        f"video error max {error_max.max():.3f} mm, p99 max {error_p99.max():.3f} mm -> {config.output}"
+    )

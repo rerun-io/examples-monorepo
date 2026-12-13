@@ -56,7 +56,7 @@ mod tests {
     use super::*;
     use re_view_spatial::{SpatialView2D, SpatialView3D};
     use re_viewer::external::{parking_lot, re_view_spatial};
-    use re_viewer_context::{IdentifiedViewSystem as _, ViewClass as _, ViewClassRegistry};
+    use re_viewer_context::{ViewClass as _, ViewClassRegistry};
     use std::sync::Arc;
 
     #[test]
@@ -76,10 +76,14 @@ mod tests {
             let ids: Vec<_> = reg
                 .new_visualizer_collection(view)
                 .iter_with_identifiers()
-                .map(|(id, _)| id)
+                .map(|(id, _)| id.as_str())
                 .collect();
-            assert!(ids.contains(&visualizer::DepthVideoStreamVisualizer::identifier()));
-            assert!(ids.contains(&visualizer::PngMaskVisualizer::identifier()));
+            for expected in ["DepthImage", "DepthVideoStream", "EncodedSegmentationImage"] {
+                assert!(
+                    ids.contains(&expected),
+                    "{view}: missing {expected} in {ids:?}"
+                );
+            }
         }
     }
 }
