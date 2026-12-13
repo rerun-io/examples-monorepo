@@ -4,6 +4,7 @@
 
 pub mod clip;
 pub mod replay;
+pub mod stream;
 
 use replay::{Progress, ReplayRequest};
 use std::ffi::{CStr, CString, c_char};
@@ -22,7 +23,12 @@ impl log::Log for StderrLogger {
 
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
-            eprintln!("SLAMIOS log {} {}: {}", record.level(), record.target(), record.args());
+            eprintln!(
+                "SLAMIOS log {} {}: {}",
+                record.level(),
+                record.target(),
+                record.args()
+            );
         }
     }
 
@@ -97,10 +103,26 @@ pub fn run_json(request_json: &str) -> String {
     init_logger();
     let outcome = serde_json::from_str::<ReplayRequest>(request_json)
         .map_err(|error| format!("request: {error}"))
-        .and_then(|request| {
-            let input = replay::load_dir(&request)?;
-            replay::replay(input, &request, &PROGRESS, |_, _| {})
-        });
+        .and_then(
+            |request| match (&request.clip_dir, &request.stream_url, &request.segment) {
+                (Some(dir), None, _) => replay::replay(
+                    replay::load_dir(dir, &request)?,
+                    &request,
+                    &PROGRESS,
+                    |_, _| {},
+                ),
+                (None, Some(url), Some(segment)) => {
+                    let config = clip::read_text(&request.config)?;
+                    replay::replay(
+                        stream::load(url, segment, config)?,
+                        &request,
+                        &PROGRESS,
+                        |_, _| {},
+                    )
+                }
+                _ => Err("request: give clip_dir, or stream_url and segment".to_owned()),
+            },
+        );
     match outcome {
         Ok(summary) => {
             eprintln!("{}", replay::summary_line(&summary));
@@ -162,6 +184,14 @@ mod tests {
     fn a_bad_request_is_an_error_object() {
         let out: serde_json::Value = serde_json::from_str(&run_json("{}")).unwrap();
         assert!(out["error"].as_str().unwrap().starts_with("request:"));
+        let out: serde_json::Value =
+            serde_json::from_str(&run_json(r#"{"config": "/x"}"#)).unwrap();
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap()
+                .contains("clip_dir, or stream_url")
+        );
         let out: serde_json::Value =
             serde_json::from_str(&run_json(r#"{"clip_dir": "/nonexistent", "config": "/x"}"#))
                 .unwrap();
