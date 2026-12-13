@@ -41,7 +41,7 @@ use crate::frame::{NUM_CAMERAS, Rig, SMALL_SIZE};
 use crate::hands::HandFrameResult;
 use crate::sched::FrameTimings;
 use display::{APPLICATION_ID, DisplayAssets, DisplayError};
-use kornia_staging_io::video::H264Encoder;
+use kornia_staging_io::video::ProcessEncoder;
 use kornia_staging_io::video::{EncoderConfig, VideoError};
 use preview::{PreviewQueue, PreviewSender};
 use scene::{DeliveredState, RecordState};
@@ -459,7 +459,7 @@ impl Logger {
                     seq: 0,
                 };
                 *slot = Some(EncoderState {
-                    encoder: H264Encoder::spawn(&options.encoder, move |sample| {
+                    encoder: ProcessEncoder::spawn(&options.encoder, move |sample| {
                         sink.send(VideoSample {
                             camera,
                             t_ns: sample.timestamp_ns,
