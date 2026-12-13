@@ -53,7 +53,17 @@ class ImuTrack:
     applied_ns: int | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ImuProbeResult:
+    track: ImuTrack | None
+    reason: str
+
+
 def read_catalog_imu(dataset: DatasetEntry, segment: str, timeline: str = "video_time") -> ImuTrack | None:
+    return probe_catalog_imu(dataset, segment, timeline, require_full_metadata=False).track
+
+
+def probe_catalog_imu(dataset: DatasetEntry, segment: str, timeline: str = "video_time", *, require_full_metadata: bool = True) -> ImuProbeResult:
     """Read paired body-frame specific force and angular rate. Keep the conversion clock."""
     selection = dataset.filter_segments(segment)
     table: pa.Table = selection.filter_contents([f"{IMU}/gyro", f"{IMU}/accel"]).reader(index=timeline).to_arrow_table()
@@ -61,13 +71,15 @@ def read_catalog_imu(dataset: DatasetEntry, segment: str, timeline: str = "video
     for name in ("gyro", "accel"):
         key = f"{IMU}/{name}:Scalars:scalars"
         if key not in table.column_names:
-            return None
+            return ImuProbeResult(None, "no IMU samples")
         rows = table.filter(table[key].is_valid())
-        times, order = np.unique(np.asarray(rows[timeline].combine_chunks().cast(pa.int64())), return_index=True)
-        if len(times) < 2:
-            return None
+        rows = rows.filter(rows[timeline].is_valid())
         values = np.asarray(rows[key].combine_chunks().flatten(), dtype=np.float64).reshape(-1, 3)
-        streams.append((times, values[order]))
+        finite = np.isfinite(values).all(axis=1)
+        times, order = np.unique(np.asarray(rows[timeline].combine_chunks().cast(pa.int64()))[finite], return_index=True)
+        if len(times) < 2:
+            return ImuProbeResult(None, "no IMU samples")
+        streams.append((times, values[finite][order]))
     (ts, gyro), (ta, accel) = streams
     # Interpolation must not turn an accelerometer outage into valid gyro coverage.
     right = np.clip(ta.searchsorted(ts), 1, len(ta) - 1)
@@ -75,10 +87,37 @@ def read_catalog_imu(dataset: DatasetEntry, segment: str, timeline: str = "video
     valid = (ts >= ta[0]) & (ts <= ta[-1]) & covered
     ts, gyro = ts[valid], gyro[valid]
     if len(ts) < 2:
-        return None
+        return ImuProbeResult(None, "no IMU samples")
     accel = np.column_stack([np.interp(ts, ta, a) for a in accel.T])
     static: pa.Table = selection.filter_contents([IMU, "/world"]).reader(index=None).to_arrow_table()
+    transform: Float64[ndarray, "4 4"] = np.eye(4)
+    has_transform = False
+    for component in ("translation", "mat3x3", "quaternion"):
+        column = f"{IMU}:Transform3D:{component}"
+        if column not in static.column_names or not len(cells := static[column].drop_null()):
+            continue
+        has_transform = True
+        value = np.asarray(cells[0].as_py()[0], dtype=np.float64)
+        if component == "translation":
+            transform[:3, 3] = value
+        elif component == "mat3x3":
+            transform[:3, :3] = value.reshape(3, 3).T
+        else:
+            transform[:3, :3] = pycolmap.Rotation3d(value).matrix()
+    if not has_transform:
+        return ImuProbeResult(None, "no rig_T_imu")
+
     calib = ImuCalibration.from_catalog(static, IMU)
+    if (calib.gyro_noise_density is None or calib.accel_noise_density is None
+            or calib.gyro_bias_random_walk is None or calib.accel_bias_random_walk is None):
+        if require_full_metadata:
+            return ImuProbeResult(None, "no noise model (ImuCalibration)")
+        noise = ImuNoiseModel()
+        noise_source = "default noise model"
+    else:
+        noise = ImuNoiseModel(calib.gyro_noise_density, calib.accel_noise_density, calib.gyro_bias_random_walk, calib.accel_bias_random_walk)
+        noise_source = "ImuCalibration"
+
     # Older Insta360 bases carry only the already-applied shift, without a typed layer.
     legacy_shift = f"{IMU}:applied_time_shift_ns"
     typed_shift = f"{IMU}:simplecv.ImuTimeShift:applied_ns"
@@ -87,28 +126,12 @@ def read_catalog_imu(dataset: DatasetEntry, segment: str, timeline: str = "video
         shift = ImuTimeShift(applied_ns=int(values[0].as_py()[0]) if len(values) else None)
     else:
         shift = ImuTimeShift.from_catalog(static, IMU)
+    if require_full_metadata and shift.applied_ns is None:
+        return ImuProbeResult(None, "no time shift (ImuTimeShift)")
     gravity = Gravity.from_catalog(static, "/world")
-    default = ImuNoiseModel()
-    noise = ImuNoiseModel(
-        calib.gyro_noise_density or default.gyro_noise_density,
-        calib.accel_noise_density or default.accel_noise_density,
-        calib.gyro_bias_random_walk or default.gyro_bias_random_walk,
-        calib.accel_bias_random_walk or default.accel_bias_random_walk,
-    )
-    transform: Float64[ndarray, "4 4"] = np.eye(4)
-    for component in ("translation", "mat3x3", "quaternion"):
-        column = f"{IMU}:Transform3D:{component}"
-        if column not in static.column_names or not len(cells := static[column].drop_null()):
-            continue
-        value = np.asarray(cells[0].as_py()[0], dtype=np.float64)
-        if component == "translation":
-            transform[:3, 3] = value
-        elif component == "mat3x3":
-            transform[:3, :3] = value.reshape(3, 3).T
-        else:
-            transform[:3, :3] = pycolmap.Rotation3d(value).matrix()
     # ImuTimeShift describes the conversion already applied to the logged clock.
-    return ImuTrack(ImuSamples(ts, gyro, accel), noise, gravity.magnitude_ms2 or 9.81, transform, shift.applied_ns)
+    track = ImuTrack(ImuSamples(ts, gyro, accel), noise, gravity.magnitude_ms2 or 9.81, transform, shift.applied_ns)
+    return ImuProbeResult(track, f"{len(ts)} samples, rig_T_imu, {noise_source}, applied_ns={shift.applied_ns}")
 
 
 @dataclass(frozen=True, slots=True)

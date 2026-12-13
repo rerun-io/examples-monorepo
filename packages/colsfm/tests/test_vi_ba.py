@@ -88,14 +88,14 @@ def test_joint_solve(camera_reference: bool, model: str, count: int, visual_scal
 
 def test_legacy_options_bytes() -> None:
     options = PipelineOptions(input_dir=Path("in"), output_dir=Path("out"))
-    assert not options.use_imu
+    assert options.imu == "auto"
     assert options.matching_backend == "hybrid"
     assert "high_roll_top_k" not in to_json(options)
-    assert '"use_imu"' not in to_json(options) and '"vi_ba"' not in to_json(options)
+    assert '"imu"' in to_json(options) and '"vi_ba"' not in to_json(options)
 
 
-@pytest.mark.parametrize("request_imu", [True, False])
-def test_visual_only_options_are_byte_identical(tmp_path: Path, request_imu: bool, synthetic_rig: SyntheticRig) -> None:
+@pytest.mark.parametrize("disabled", [True, False])
+def test_visual_only_model_is_byte_identical(capsys: pytest.CaptureFixture[str], tmp_path: Path, disabled: bool, synthetic_rig: SyntheticRig) -> None:
     from dataclasses import replace
 
     from colsfm.export import write_colmap_model
@@ -103,13 +103,94 @@ def test_visual_only_options_are_byte_identical(tmp_path: Path, request_imu: boo
     from colsfm.stages import run_vi_ba_stage
 
     baseline = PipelineOptions(input_dir=tmp_path, output_dir=tmp_path / "out")
-    if not request_imu:
+    if disabled:
         (tmp_path / "frame_source.json").write_text("must never be opened")
     meta = synthetic_rig.frames_meta
     model = build_reconstruction(meta)
     before = write_colmap_model(tmp_path / "main", model.reconstruction)
-    effective, report = run_vi_ba_stage(replace(baseline, use_imu=request_imu), model, meta)
+    effective, report = run_vi_ba_stage(replace(baseline, imu="off" if disabled else "auto"), model, meta)
     after = write_colmap_model(tmp_path / "candidate", model.reconstruction)
     assert report is None
-    assert to_json(effective).encode() == to_json(baseline).encode()
+    expected = "off: disabled (--options.imu off)" if disabled else "off (auto): not a catalog input"
+    assert f"[colsfm] IMU {expected}" in capsys.readouterr().out.splitlines()
+    assert effective == replace(baseline, imu="off" if disabled else "auto")
+    assert {f.name: f.read_bytes() for f in before.iterdir()} == {f.name: f.read_bytes() for f in after.iterdir()}
+
+
+@pytest.mark.parametrize(("missing", "reason"), [
+    ("samples", "no IMU samples"),
+    ("transform", "no rig_T_imu"),
+    ("noise", "no noise model (ImuCalibration)"),
+    ("shift", "no time shift (ImuTimeShift)"),
+    ("nothing", ""),
+    ("legacy", ""),
+])
+def test_catalog_imu_decision(tmp_path: Path, synthetic_rig: SyntheticRig, capsys: pytest.CaptureFixture[str], missing: str, reason: str) -> None:
+    from dataclasses import replace
+    from unittest.mock import Mock, patch
+
+    import pyarrow as pa
+    from rerun.catalog import DatasetEntry
+
+    from colsfm.export import write_colmap_model
+    from colsfm.frame_manifest import FRAME_SOURCE_FILE, FrameSourceManifest, write_manifest
+    from colsfm.imu import IMU
+    from colsfm.reconstruction import build_reconstruction
+    from colsfm.run_report import ViBaReport
+    from colsfm.stages import run_vi_ba_stage
+
+    options = PipelineOptions(input_dir=tmp_path, output_dir=tmp_path / "out")
+    write_manifest(tmp_path / FRAME_SOURCE_FILE, FrameSourceManifest("local", "test", "seg", "video_time", []))
+    meta = synthetic_rig.frames_meta
+    model = build_reconstruction(meta)
+    before = write_colmap_model(tmp_path / "main", model.reconstruction)
+    vectors = [[1., 2., 3.], [4., 5., 6.]]
+    samples = pa.table({"video_time": [0, 1], f"{IMU}/gyro:Scalars:scalars": vectors, f"{IMU}/accel:Scalars:scalars": vectors})
+    if missing == "samples":
+        samples = pa.table({})
+    columns: dict[str, pa.Array] = {}
+    if missing != "transform":
+        columns[f"{IMU}:Transform3D:translation"] = pa.array([[[0., 0., 0.]]])
+    for name in ("gyro_noise_density", "accel_noise_density", "gyro_bias_random_walk", "accel_bias_random_walk"):
+        if missing != "noise" or name != "gyro_bias_random_walk":
+            columns[f"{IMU}:simplecv.ImuCalibration:{name}"] = pa.array([[0.01]])
+    if missing == "legacy":
+        columns[f"{IMU}:applied_time_shift_ns"] = pa.array([[-12]])
+    elif missing != "shift":
+        columns[f"{IMU}:simplecv.ImuTimeShift:applied_ns"] = pa.array([[0]])
+    dataset = Mock(spec=DatasetEntry)
+    reader = dataset.filter_segments.return_value.filter_contents.return_value.reader
+    reader.side_effect = lambda index: Mock(to_arrow_table=lambda: samples if index else pa.table(columns))
+    with patch("rerun.catalog.CatalogClient") as client, patch("colsfm.vi_ba.refine_visual_inertial") as refine:
+        refine.return_value = Mock(spec=ViBaReport)
+        client.return_value.get_dataset.return_value = dataset
+        _, report = run_vi_ba_stage(options, model, meta)
+        lines = capsys.readouterr().out.splitlines()
+        if reason:
+            assert f"[colsfm] IMU off (auto): {reason}" in lines
+            assert report is None
+            refine.assert_not_called()
+            if missing in ("samples", "transform"):
+                with pytest.raises(ValueError, match=f"unavailable: {reason}"):
+                    run_vi_ba_stage(replace(options, imu="on"), model, meta)
+            else:
+                refine.return_value = None
+                _, report = run_vi_ba_stage(replace(options, imu="on"), model, meta)
+                assert report is None
+                forced = capsys.readouterr().out.splitlines()
+                assert "[colsfm] IMU off (on): no covered rig intervals" in forced
+                if missing == "noise":
+                    assert "[colsfm] IMU on (on): 2 samples, rig_T_imu, default noise model, applied_ns=0" in forced
+        else:
+            shift = -12 if missing == "legacy" else 0
+            assert f"[colsfm] IMU on (auto): 2 samples, rig_T_imu, ImuCalibration, applied_ns={shift}" in lines
+            assert report is refine.return_value
+            client.reset_mock()
+            with patch("colsfm.frame_manifest.read_manifest") as read:
+                _, report = run_vi_ba_stage(replace(options, imu="off"), model, meta)
+                read.assert_not_called()
+            client.assert_not_called()
+            assert report is None
+            assert "[colsfm] IMU off: disabled (--options.imu off)" in capsys.readouterr().out.splitlines()
+    after = write_colmap_model(tmp_path / "candidate", model.reconstruction)
     assert {f.name: f.read_bytes() for f in before.iterdir()} == {f.name: f.read_bytes() for f in after.iterdir()}

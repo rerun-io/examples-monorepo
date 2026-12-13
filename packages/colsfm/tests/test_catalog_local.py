@@ -86,7 +86,6 @@ def test_the_cli_takes_a_base_rrd_and_named_layers() -> None:
 
 @pytest.mark.integration
 def test_recording_without_imu_keeps_visual_options(tmp_path: Path, synthetic_rig) -> None:
-    from dataclasses import replace
 
     from serde.json import to_json
 
@@ -102,7 +101,7 @@ def test_recording_without_imu_keeps_visual_options(tmp_path: Path, synthetic_ri
         meta = synthetic_rig.frames_meta
         model = build_reconstruction(meta)
         before = write_colmap_model(tmp_path / "main", model.reconstruction)
-        effective, report = run_vi_ba_stage(replace(baseline, use_imu=True), model, meta)
+        effective, report = run_vi_ba_stage(baseline, model, meta)
         after = write_colmap_model(tmp_path / "candidate", model.reconstruction)
         assert {f.name: f.read_bytes() for f in before.iterdir()} == {f.name: f.read_bytes() for f in after.iterdir()}
         assert report is None
@@ -119,7 +118,7 @@ def test_unsynchronised_imu_on_logged_clock(tmp_path: Path) -> None:
     base = tmp_path / "base.rrd"
     recording = rr.RecordingStream("colsfm-test", recording_id="seg")
     recording.save(base)
-    recording.log(IMU, rr.AnyValues(applied_time_shift_ns=1000), static=True)
+    recording.log(IMU, rr.Transform3D(translation=[0, 0, 0]), rr.AnyValues(applied_time_shift_ns=1000), static=True)
     for t in range(7):
         recording.set_time("video_time", duration=np.timedelta64(t * 1000000, "ns"))
         recording.log(IMU + ("/accel" if t % 2 == 0 else "/gyro"), rr.Scalars([float(t), 0.0, 1.0]))

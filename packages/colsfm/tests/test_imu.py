@@ -92,3 +92,22 @@ def test_invalid_noise_is_rejected_before_ceres() -> None:
         ViBaOptions(bias_prior_sigma_accel=0.0)
     with pytest.raises(ValueError,match="max_imu_gap_s"):
         ViBaOptions(max_imu_gap_s=-1.0)
+
+
+def test_probe_requires_two_finite_overlapping_samples() -> None:
+    from unittest.mock import Mock
+
+    import pyarrow as pa
+    from rerun.catalog import DatasetEntry
+
+    from colsfm.imu import IMU, ImuProbeResult, probe_catalog_imu
+
+    vector = [1.0, 2.0, 3.0]
+    samples = pa.table({
+        "video_time": [0, 1, 2],
+        f"{IMU}/gyro:Scalars:scalars": [vector, vector, [np.nan, 0.0, 0.0]],
+        f"{IMU}/accel:Scalars:scalars": [None, vector, vector],
+    })
+    dataset = Mock(spec=DatasetEntry)
+    dataset.filter_segments.return_value.filter_contents.return_value.reader.return_value.to_arrow_table.return_value = samples
+    assert probe_catalog_imu(dataset, "seg") == ImuProbeResult(None, "no IMU samples")

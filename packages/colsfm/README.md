@@ -108,11 +108,13 @@ the feature cache unset to store descriptors in SQLite.
 For the local Linux build, follow [the pyceres ABI overlay instructions](../../recipes/pyceres-src/README.md)
 before running the IMU tests or enabling the solver. The locked pyceres cannot exchange Ceres objects with this pycolmap.
 
-Add `--options.use-imu` to `tools/run.py catalog` to run joint Ceres bundle adjustment after the visual rounds.
+Use `--options.imu auto|on|off` (replaces `--options.use-imu`) to control visual-inertial bundle adjustment after the visual rounds.
+The default `auto` requires overlapping catalog samples, a rig-to-IMU calibration (`rig_T_imu`), all four noise parameters, and an applied time shift.
+Use `on` to allow default noise and an unknown shift. It fails without catalog samples or calibration. Use `off` to skip the probe.
 The frame manifest identifies the recording. Include its IMU and sensor metadata layers when they are separate.
 The reader pairs angular rates and specific force under `/world/rig_00/imu_00` on the video clock.
 It skips gaps in coverage and frame intervals longer than `--options.vi-ba.max-imu-gap-s` (5 seconds).
-Missing streams leave the visual result unchanged.
+In auto mode, missing streams leave the visual result unchanged.
 
 VI-BA uses `--options.ba-num-threads` first, then a positive
 `--options.num-threads`, then up to 16 CPU threads. The sparse Schur

@@ -475,7 +475,7 @@ def test_the_default_run_is_the_fast_full_pipeline() -> None:
     assert default.export_format == "text"
     assert default.ba_rounds == 3
     assert default.triangulation_min_gain_ratio == 1e-4
-    assert default.use_imu is False
+    assert default.imu == "auto"
     assert default.ba_backend == "caspar"
     assert default.caspar_ceres_polish is False
     assert default.optimize_extrinsics is True

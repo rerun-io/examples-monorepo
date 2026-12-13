@@ -676,28 +676,41 @@ def run_extrinsic_refinement_stage(
 
 def run_vi_ba_stage(options: PipelineOptions, model: PosedModel, meta: FramesMeta, *, depth_threshold: float = 300.0) -> tuple[PipelineOptions, ViBaReport | None]:
     """Reuse the video manifest while its private catalog is alive. Preserve legacy output on a visual-only run."""
-    if not options.use_imu:
+    if options.imu == "off":
+        print("[colsfm] IMU off: disabled (--options.imu off)")
         return (options if options.vi_ba == ViBaOptions() else replace(options, vi_ba=ViBaOptions())), None
 
     from rerun.catalog import CatalogClient
 
     from colsfm.frame_manifest import FRAME_SOURCE_FILE, is_catalog_input, read_manifest
-    from colsfm.imu import read_catalog_imu
+    from colsfm.imu import probe_catalog_imu
 
     if is_catalog_input(options.input_dir):
         source = read_manifest(options.input_dir / FRAME_SOURCE_FILE)
         dataset = CatalogClient(source.catalog_url).get_dataset(name=source.dataset)
-        track = read_catalog_imu(dataset, source.segment, source.timeline)
-        if track is not None:
-            from colsfm.vi_ba import refine_visual_inertial
+        probe = probe_catalog_imu(dataset, source.segment, source.timeline, require_full_metadata=options.imu == "auto")
+        track, reason = probe.track, probe.reason
+    else:
+        track, reason = None, "not a catalog input"
 
-            stamps = {f.synced_sample_id: f.timestamp_microseconds * 1000 for f in meta.rig_frames()}
-            report = refine_visual_inertial(
-                model.reconstruction, model.reference, track, stamps, options.vi_ba,
-                threads=options.ba_num_threads or options.num_threads, refine_camera_model=options.refine_camera_model, depth_threshold=depth_threshold,
-            )
-            return options, report
-    return replace(options, use_imu=False, vi_ba=ViBaOptions()), None
+    if track is None:
+        if options.imu == "on":
+            raise ValueError(f"IMU requested (--options.imu on) but unavailable: {reason}")
+        print(f"[colsfm] IMU off (auto): {reason}")
+        return replace(options, vi_ba=ViBaOptions()), None
+
+    from colsfm.vi_ba import refine_visual_inertial
+
+    print(f"[colsfm] IMU on ({options.imu}): {reason}")
+    stamps = {f.synced_sample_id: f.timestamp_microseconds * 1000 for f in meta.rig_frames()}
+    report = refine_visual_inertial(
+        model.reconstruction, model.reference, track, stamps, options.vi_ba,
+        threads=options.ba_num_threads or options.num_threads, refine_camera_model=options.refine_camera_model, depth_threshold=depth_threshold,
+    )
+    if report is None:
+        print(f"[colsfm] IMU off ({options.imu}): no covered rig intervals")
+        return replace(options, vi_ba=ViBaOptions()), None
+    return options, report
 
 
 @dataclass(frozen=True, slots=True)

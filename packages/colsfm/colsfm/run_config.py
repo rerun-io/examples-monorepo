@@ -53,6 +53,7 @@ from colsfm.verification import VerifyChunking
 DEFAULT_CONFIG_DIR: Final[Path] = RESOURCES_DIR / "configs" / "loop-closure-fixed"
 """`isaac` with loop closure repaired; what the blob reference runs used."""
 
+ImuMode: TypeAlias = Literal["auto", "on", "off"]
 LoopPairsInMapper: TypeAlias = Literal["pose-checked", "shortlisted"]
 """`PipelineOptions.loop_pairs_in_mapper`."""
 
@@ -295,8 +296,8 @@ class PipelineOptions:
     """The default hybrid matcher uses pose-guided mutual nearest neighbors for low roll.
     At high roll, FlexGlue matches selected revisit anchors and batched LightGlue+ handles the
     remaining pairs. See `GuidedOptions` for routing controls and `MatchingBackend` for alternatives."""
-    use_imu: bool = field(default=False, skip_if_false=True)
-    """Add a closing Ceres visual-inertial solve when both IMU streams are available."""
+    imu: ImuMode = "auto"
+    """auto runs VI-BA with a usable catalog IMU, on forces VI-BA, and off disables it."""
     vi_ba: ViBaOptions = field(default=ViBaOptions(), skip_if_default=True)
     inference_runtime: InferenceRuntime = "tensorrt"
     """What runs the `raco` and `flexglue` graphs: TensorRT engines on the GPU, or the same graphs on ONNX Runtime's CPU
