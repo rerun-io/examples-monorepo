@@ -47,7 +47,9 @@ framesets are every `cube_stride`-th video frame, every second frameset): half t
 The RaCo graphs are exported, not shipped: a run that cannot find them **stops** and names `colsfm-raco-export` (a silent
 change of extractor would be a different experiment under the same name). TensorRT 11 builds strongly typed engines.
 RaCo defaults to FP32/TF32. The optional FP16 rewrite keeps pixel arithmetic in FP32 and casts both sides of each
-residual addition to the same type. trtkit caches the graphs and engines per machine.
+residual addition to the same type. If a size group includes an `OPENCV_FISHEYE` camera, the score and ranking
+heads stay in FP32 for the whole group. This reduced trajectory error on TartanAir OldTownFall.
+trtkit caches the graphs and engines per machine.
 
 ### Performance options
 

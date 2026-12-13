@@ -335,7 +335,7 @@ def dynamic_batch_ceiling(network_size: tuple[int, int], batch_pixels: int | Non
     return max(MINIMUM_BATCH_SIZE, min(ceiling, fits))
 
 
-def fp16_raco_graph(source: Path, cache_dir: Path = FP16_GRAPH_DIR) -> Path:
+def fp16_raco_graph(source: Path, cache_dir: Path = FP16_GRAPH_DIR, *, fp32_heads: bool = False) -> Path:
     """Cache a strongly typed graph with FP16 convolutions and FP32 coordinate arithmetic."""
     import onnx
     from onnx import TensorProto, helper
@@ -344,7 +344,8 @@ def fp16_raco_graph(source: Path, cache_dir: Path = FP16_GRAPH_DIR) -> Path:
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     digest: str = onnx_content_hash(source, cache_dir=cache_dir)[:16]
-    dest: Path = cache_dir / f"{source.stem}_{digest}_half_conv_v2.onnx"
+    version: str = "v4" if fp32_heads else "v2"
+    dest: Path = cache_dir / f"{source.stem}_{digest}_half_conv_{version}.onnx"
 
     def rewrite() -> None:
         model: onnx.ModelProto = onnx.load(source)
@@ -353,7 +354,8 @@ def fp16_raco_graph(source: Path, cache_dir: Path = FP16_GRAPH_DIR) -> Path:
         # would mix FP32 pixel grids with FP16 offsets and lose subpixel precision.
         half: dict[str, str] = {}
         for node in model.graph.node:
-            convolution: bool = node.op_type == "Conv"
+            # Quantizing scores or ranks changed enough fisheye matches to raise trajectory error on OldTownFall.
+            convolution: bool = node.op_type == "Conv" and not (fp32_heads and (".ranker_head." in node.input[1] or ".score_head." in node.input[1]))
             activation: bool = node.op_type in ("Selu", "AveragePool", "Resize", "Slice") and node.input[0] in half
             residual: bool = node.op_type in ("Add", "Concat") and all(name in half for name in node.input)
             if not (convolution or activation or residual):
@@ -402,7 +404,7 @@ def keypoint_graph(source: Path, cache_dir: Path = FP16_GRAPH_DIR) -> Path:
     return build_once(dest, rewrite)
 
 
-def engine_file(engine: RacoEngine, precision: RacoPrecision = "fp32", *, keypoints_only: bool = False) -> Path:
+def engine_file(engine: RacoEngine, precision: RacoPrecision = "fp32", *, keypoints_only: bool = False, fp32_heads: bool = False) -> Path:
     """Build or find the cached engine file for one selection.
 
     Args:
@@ -411,7 +413,7 @@ def engine_file(engine: RacoEngine, precision: RacoPrecision = "fp32", *, keypoi
     Returns:
         The serialised engine, built on first use.
     """
-    graph: Path = fp16_raco_graph(engine.onnx_path) if precision == "fp16" else engine.onnx_path
+    graph: Path = fp16_raco_graph(engine.onnx_path, fp32_heads=fp32_heads) if precision == "fp16" else engine.onnx_path
     if keypoints_only:
         graph = keypoint_graph(graph)
     if engine.kind == "fixed":
@@ -479,9 +481,14 @@ def extraction_groups(
         # ONNX Runtime already spreads one image over the cores; a batch of 1920x1200 images there only multiplies the
         # activations it holds (about 2.4 GB each).
         on_onnxruntime: bool = inference_runtime == "onnxruntime"
+        graph: Path = (
+            engine.onnx_path
+            if on_onnxruntime
+            else engine_file(engine, precision, keypoints_only=keypoints_only, fp32_heads=any(task.is_fisheye for task in group))
+        )
         groups.append(
             ExtractionGroup(
-                engine_path=engine.onnx_path if on_onnxruntime else engine_file(engine, precision, keypoints_only=keypoints_only),
+                engine_path=graph,
                 tasks=group,
                 network_height=engine.network_height,
                 network_width=engine.network_width,

@@ -108,6 +108,8 @@ class ImageTask:
     """Original width in pixels, from the image's camera."""
     image_height: int
     """Original height in pixels, from the image's camera."""
+    is_fisheye: bool = False
+    """Whether the camera uses COLMAP's OPENCV_FISHEYE projection."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,6 +304,7 @@ def image_tasks(database_path: Path, image_names: Sequence[str]) -> list[ImageTa
                 name=name,
                 image_width=int(camera.width),
                 image_height=int(camera.height),
+                is_fisheye=camera.model == pycolmap.CameraModelId.OPENCV_FISHEYE,
             )
         )
     return tasks
