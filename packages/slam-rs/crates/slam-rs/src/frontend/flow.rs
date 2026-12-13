@@ -248,13 +248,14 @@ impl<P: crate::frontend::patterns::ConfiguredPattern> FrameToFrameOpticalFlow<P>
             WorkPool::new(options.threads).map_err(|_| FrontendError::ThreadPool {
                 threads: options.threads,
             })?;
-        let tracker: CpuPatchTracker<P> = CpuPatchTracker::new(
+        let mut tracker: CpuPatchTracker<P> = CpuPatchTracker::new(
             options.max_keypoints,
             num_levels,
             config.optical_flow_max_iterations as usize,
             config.optical_flow_max_recovered_dist2,
             pool.rayon_pool(),
         )?;
+        tracker.set_precise_warp(config.vio_handheld && calibration.t_i_c.len() == 1);
         Self::with_stages(
             config,
             calibration,

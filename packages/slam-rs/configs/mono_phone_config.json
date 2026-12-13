@@ -55,6 +55,7 @@
   "port.redetect_survivor_ratio": 0.85,
   "port.frame_update_max_iterations": 5,
   "port.imu_centered_hold": true,
+  "port.imu_noise_per_step": true,
   "port.klt_exit_step_px": 0.05,
   "config.vio_bootstrap": "inertial",
   "config.vio_handheld": true,

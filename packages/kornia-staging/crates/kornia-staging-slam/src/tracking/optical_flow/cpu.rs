@@ -139,6 +139,11 @@ impl<P: Pattern> CpuPatchTracker<P> {
         })
     }
 
+    /// For small rotations in monocular tracks where subpixel errors bias scale.
+    pub fn set_precise_warp(&mut self, enabled: bool) {
+        self.steps.set_precise_warp(enabled);
+    }
+
     /// Workers the tracking passes run on.
     pub fn threads(&self) -> usize {
         self.pool
