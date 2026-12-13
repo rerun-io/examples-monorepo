@@ -110,6 +110,7 @@ from colsfm.matching import (
     MatchingOptions,
     MatchReport,
 )
+from colsfm.reconstruction import PosedModel
 from colsfm.run_config import PipelineOptions, ResolvedRun, SelectionOptions, plan_runs_extrinsic_stage, resolve_run
 from colsfm.run_lifecycle import (
     EXTRINSIC_REFINEMENT_STAGE,
@@ -146,6 +147,7 @@ from colsfm.stages import (
     run_pair_selection_stage,
     run_pose_graph_stage,
     run_reconstruction_stage,
+    run_vi_ba_stage,
 )
 
 # ══════════════════════════════════════════════════════════════════════════════════════
@@ -432,6 +434,16 @@ def _run_stages(
         changes = refinement.changes
         rounds_run = refinement.rounds_run
 
+    options, vi_report = run_vi_ba_stage(
+        options, PosedModel(mapping.reconstruction, mapping.reference), mapped_meta, depth_threshold=config.vision_mapping.depth_threshold
+    )
+    if vi_report is not None:
+        print(f"[colsfm] VI-BA {to_json(vi_report)}")
+        if options.refine_camera_model or options.vi_ba.optimize_scale:
+            mounts = mapping.reference.vehicle_T_cam_by_camera_params_id(mapping.reconstruction)
+            mapped_meta = with_colmap_intrinsics(mapped_meta.with_extrinsics(mounts), mapping.reconstruction)
+            changes, focals = camera_model_changes(pose_graph.frames_meta, mapped_meta, mounts)
+
     # ── 8. export ────────────────────────────────────────────────────────────────────
     with timed_stage(ledger, "export"), watcher.stage_scope("export"):
         export: ExportStageResult = run_export_stage(staged, selection.frames_meta, mapped_meta, mapping, frames)
@@ -440,6 +452,7 @@ def _run_stages(
     summary: PipelineSummary = PipelineSummary(
         options=options,
         git_sha=git_sha(),
+        vi_ba=vi_report,
         num_input_keyframes=len(selection.frames_meta.keyframes),
         num_selected_keyframes=len(selection.selected.keyframes),
         num_rig_frames=len(selection.rig_frames),

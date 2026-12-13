@@ -20,7 +20,7 @@ import numpy as np
 import pycolmap
 from jaxtyping import Float, Float64
 from numpy import ndarray
-from serde import serde
+from serde import field, serde
 from serde.json import to_json
 
 from colsfm.ba_backend import BaBackend
@@ -142,6 +142,21 @@ class FocalChange:
     """The larger of the two relative changes, in percent."""
 
 
+@serde(deny_unknown_fields=True)
+@dataclass(frozen=True, slots=True)
+class ViBaReport:
+    num_edges: int
+    solve_seconds: float
+    termination: str
+    iterations: int
+    gravity: list[float]
+    gyro_bias: list[float]
+    accel_bias: list[float]
+    gyro_bias_norm: float
+    accel_bias_norm: float
+    scale: float
+
+
 @serde
 @dataclass(frozen=True, slots=True)
 class PipelineSummary:
@@ -182,6 +197,7 @@ class PipelineSummary:
     """Rounds the regularised refinement actually took before it converged."""
     focal_changes: tuple[FocalChange, ...] = ()
     """Per-camera focal movement the mapper produced under `--refine-camera-model`; empty when the flag is off."""
+    vi_ba: ViBaReport | None = field(default=None, skip_if_none=True)
     prior_alignment: PriorAlignment | None = None
     """The similarity `align_to_prior` applied to every exported product; None when it did not run."""
 

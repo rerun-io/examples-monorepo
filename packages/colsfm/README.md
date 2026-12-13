@@ -93,6 +93,23 @@ to COLMAP for verification and applies the same spatial cap as FlexGlue.
   Attention uses FP16. Position encoding and final assignment use FP32.
   Padding participates in attention, but padded indices cannot reach COLMAP.
 
+### Optional visual-inertial refinement
+
+For the local Linux build, follow [the pyceres ABI overlay instructions](../../recipes/pyceres-src/README.md)
+before running the IMU tests or enabling the solver. The locked pyceres cannot exchange Ceres objects with this pycolmap.
+
+Add `--options.use-imu` to `tools/run.py catalog` to run joint Ceres bundle adjustment after the visual rounds.
+The frame manifest identifies the recording. Include its IMU and sensor metadata layers when they are separate.
+The reader pairs angular rates and specific force under `/world/rig_00/imu_00` on the video clock.
+It skips gaps in coverage and frame intervals longer than `--options.vi-ba.max-imu-gap-s` (5 seconds).
+Missing streams leave the visual result unchanged.
+
+The default solve holds metric scale and the IMU mount fixed. Use `--options.vi-ba.optimize-scale`
+for an arbitrary-scale reconstruction. This scales the exported rig baselines too.
+`--options.vi-ba.optimize-imu-from-cam` allows a camera-referenced rig to refine the IMU mount.
+`summary.json` records the edge count, solve time, termination, gravity direction in the solver frame,
+mean biases (rad/s and m/s²), and metres per visual unit under `vi_ba`.
+
 ## What it is built on
 
 | Part | From |

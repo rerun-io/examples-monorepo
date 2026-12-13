@@ -15,7 +15,7 @@ does not state itself.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -72,7 +72,7 @@ from colsfm.prior_alignment import align_reconstruction, transform_frames_meta
 from colsfm.reconstruction import PosedModel, build_reconstruction, gauge_camera_params_id
 from colsfm.retrieval import RetrievalIndex, build_retrieval_index
 from colsfm.rig_geometry import RigFrameIndex, rig_frame_index, rig_geometry
-from colsfm.run_config import LoopPairsInMapper, PipelineOptions, SelectionOptions
+from colsfm.run_config import LoopPairsInMapper, PipelineOptions, SelectionOptions, ViBaOptions
 from colsfm.run_lifecycle import (
     LOOP_EDGES_NAME,
     POSE_GRAPH_DIR_NAME,
@@ -81,6 +81,7 @@ from colsfm.run_lifecycle import (
 from colsfm.run_report import (
     ExtrinsicChange,
     PriorAlignment,
+    ViBaReport,
     extrinsic_changes,
     write_loop_edges,
 )
@@ -665,6 +666,32 @@ def run_extrinsic_refinement_stage(
         changes=changes,
         rounds_run=len(refinement.rounds),
     )
+
+
+def run_vi_ba_stage(options: PipelineOptions, model: PosedModel, meta: FramesMeta, *, depth_threshold: float = 300.0) -> tuple[PipelineOptions, ViBaReport | None]:
+    """Reuse the video manifest while its private catalog is alive. Preserve legacy output on a visual-only run."""
+    if not options.use_imu:
+        return (options if options.vi_ba == ViBaOptions() else replace(options, vi_ba=ViBaOptions())), None
+
+    from rerun.catalog import CatalogClient
+
+    from colsfm.frame_manifest import FRAME_SOURCE_FILE, is_catalog_input, read_manifest
+    from colsfm.imu import read_catalog_imu
+
+    if is_catalog_input(options.input_dir):
+        source = read_manifest(options.input_dir / FRAME_SOURCE_FILE)
+        dataset = CatalogClient(source.catalog_url).get_dataset(name=source.dataset)
+        track = read_catalog_imu(dataset, source.segment, source.timeline)
+        if track is not None:
+            from colsfm.vi_ba import refine_visual_inertial
+
+            stamps = {f.synced_sample_id: f.timestamp_microseconds * 1000 for f in meta.rig_frames()}
+            report = refine_visual_inertial(
+                model.reconstruction, model.reference, track, stamps, options.vi_ba,
+                threads=options.ba_num_threads or 4, refine_camera_model=options.refine_camera_model, depth_threshold=depth_threshold,
+            )
+            return options, report
+    return replace(options, use_imu=False, vi_ba=ViBaOptions()), None
 
 
 @dataclass(frozen=True, slots=True)

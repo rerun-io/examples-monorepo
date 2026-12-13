@@ -82,3 +82,53 @@ def test_the_cli_takes_a_base_rrd_and_named_layers() -> None:
     assert isinstance(command, CatalogCommand)
     assert command.source.rrd == Path("base.rrd")
     assert command.source.layers == {"cube": Path("c.rrd"), "slam_rs": Path("s.rrd")}
+
+
+@pytest.mark.integration
+def test_recording_without_imu_keeps_visual_options(tmp_path: Path, synthetic_rig) -> None:
+    from dataclasses import replace
+
+    from serde.json import to_json
+
+    from colsfm.export import write_colmap_model
+    from colsfm.frame_manifest import FRAME_SOURCE_FILE, FrameSourceManifest, write_manifest
+    from colsfm.reconstruction import build_reconstruction
+    from colsfm.run_config import PipelineOptions
+    from colsfm.stages import run_vi_ba_stage
+
+    baseline = PipelineOptions(input_dir=tmp_path, output_dir=tmp_path / "out")
+    with serve_catalog_input(_local(tmp_path)) as c:
+        write_manifest(tmp_path / FRAME_SOURCE_FILE, FrameSourceManifest(c.catalog_url, c.dataset, c.segment, c.timeline, []))
+        meta = synthetic_rig.frames_meta
+        model = build_reconstruction(meta)
+        before = write_colmap_model(tmp_path / "main", model.reconstruction)
+        effective, report = run_vi_ba_stage(replace(baseline, use_imu=True), model, meta)
+        after = write_colmap_model(tmp_path / "candidate", model.reconstruction)
+        assert {f.name: f.read_bytes() for f in before.iterdir()} == {f.name: f.read_bytes() for f in after.iterdir()}
+        assert report is None
+        assert to_json(effective).encode() == to_json(baseline).encode()
+
+
+@pytest.mark.integration
+def test_unsynchronised_imu_on_logged_clock(tmp_path: Path) -> None:
+    import rerun as rr
+    from rerun.catalog import CatalogClient
+
+    from colsfm.imu import IMU, read_catalog_imu
+
+    base = tmp_path / "base.rrd"
+    recording = rr.RecordingStream("colsfm-test", recording_id="seg")
+    recording.save(base)
+    recording.log(IMU, rr.AnyValues(applied_time_shift_ns=1000), static=True)
+    for t in range(7):
+        recording.set_time("video_time", duration=np.timedelta64(t * 1000000, "ns"))
+        recording.log(IMU + ("/accel" if t % 2 == 0 else "/gyro"), rr.Scalars([float(t), 0.0, 1.0]))
+    recording.flush()
+    recording.disconnect()
+    with serve_catalog_input(CatalogInputConfig(dataset="test", rrd=base)) as src:
+        track = read_catalog_imu(CatalogClient(src.catalog_url).get_dataset(name=src.dataset), src.segment)
+        assert track is not None
+        assert track.applied_ns == 1000
+        np.testing.assert_array_equal(track.samples.t_ns, [1000000, 3000000, 5000000])
+        np.testing.assert_allclose(track.samples.accel[:, 0], [1.0, 3.0, 5.0])
+        np.testing.assert_array_equal(track.rig_T_imu, np.eye(4))
