@@ -96,7 +96,7 @@ impl Summary {
         }
         let mut sorted = values.to_vec();
         sorted.sort_by(f64::total_cmp);
-        let at = |q: f64| sorted[((sorted.len() - 1) as f64 * q).round() as usize];
+        let at = |q: f64| slam_rs::replay::percentile(&sorted, q);
         Self { count: values.len(), mean: values.iter().sum::<f64>() / values.len() as f64, p50: at(0.5), p95: at(0.95), max: at(1.0) }
     }
 }

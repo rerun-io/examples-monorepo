@@ -5,7 +5,8 @@ use crate::clip::ReplayInput;
 use slam_rs::backend::{BackendCounters, LoopCounts, MapResult};
 use slam_rs::config::VioConfig;
 use slam_rs::frontend::flow::FrontendOptions;
-use slam_rs::replay::{DriftStats, feed_imu_through, percentile};
+use slam_rs::live::Quantiles;
+use slam_rs::replay::{DriftStats, feed_imu_through};
 use slam_rs::{Backend, BackendRequest, ImageView, Vio, VioResult, select_backend};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -46,22 +47,6 @@ fn backend_json(
         obj["loops_verified"] = loops.verified.into();
     }
     obj
-}
-
-fn quantiles_json(samples: &[f64]) -> serde_json::Value {
-    if samples.is_empty() {
-        return serde_json::Value::Null;
-    }
-    let mut sorted = samples.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let mean = samples.iter().sum::<f64>() / samples.len() as f64;
-    serde_json::json!({
-        "mean": mean,
-        "p50": percentile(&sorted, 0.5),
-        "p95": percentile(&sorted, 0.95),
-        "p99": percentile(&sorted, 0.99),
-        "max": sorted.last().copied().unwrap_or(f64::NAN),
-    })
 }
 
 fn slice_views<'a>(resolution_wh: &[(usize, usize)], data: &'a [u8]) -> Vec<ImageView<'a>> {
@@ -290,9 +275,7 @@ pub(super) fn replay(
     } else {
         0.0
     };
-    let mean_ms: f64 = track_ms.iter().sum::<f64>() / track_ms.len().max(1) as f64;
-    let mut sorted: Vec<f64> = track_ms.clone();
-    sorted.sort_by(f64::total_cmp);
+    let track_q: Option<Quantiles> = Quantiles::of(&track_ms);
     let denom = processed_frames.max(1);
     let per_frame = |ns: u64| ns as f64 / 1e6 / denom as f64;
     let online = pace_period_s.map(|_| {
@@ -302,8 +285,8 @@ pub(super) fn replay(
             "processed_frames": processed_frames,
             "dropped_frames": dropped_frames,
             "late_frames": late_frames,
-            "call_latency_ms": quantiles_json(&call_latency_ms),
-            "pose_latency_ms": quantiles_json(&pose_latency_ms),
+            "call_latency_ms": Quantiles::of(&call_latency_ms),
+            "pose_latency_ms": Quantiles::of(&pose_latency_ms),
         })
     });
     let report = serde_json::json!({
@@ -337,8 +320,7 @@ pub(super) fn replay(
         "total_wall_s": total_wall_s,
         "real_time_factor": if wall_s > 0.0 { clip_duration_s / wall_s } else { 0.0 },
         "wall_ms_per_frameset": wall_s * 1e3 / denom as f64,
-        "track_ms": {"mean": mean_ms, "p50": percentile(&sorted, 0.5), "p95": percentile(&sorted, 0.95),
-                     "p99": percentile(&sorted, 0.99), "max": sorted.last().copied().unwrap_or(f64::NAN)},
+        "track_ms": track_q,
         "frontend_ms_mean": {"pyramid": per_frame(pyramid_ns), "detect": per_frame(detect_ns), "track": per_frame(track_ns),
                              "stereo": per_frame(stereo_ns), "imu": per_frame(imu_ns)},
         "backend": backend_json(backend_post_flush, Some(loop_counts_post.unwrap_or_default())),
@@ -360,13 +342,21 @@ pub(super) fn replay(
         })
         .transpose()?;
     write_outputs(outputs, &raw, report, camera, || vio.finish_map(run_gba))?;
+    let q = track_q.unwrap_or(Quantiles {
+        mean: 0.0,
+        p50: f64::NAN,
+        p95: f64::NAN,
+        p99: f64::NAN,
+        max: f64::NAN,
+    });
     println!(
-        "{}: {tracked}/{framesets} tracked (proc {processed_frames}, drop {dropped_frames}), wall {wall_s:.2} s = {:.2} ms/frameset (track mean {mean_ms:.2}, p50 {:.2}, p95 {:.2}, p99 {:.2})",
+        "{}: {tracked}/{framesets} tracked (proc {processed_frames}, drop {dropped_frames}), wall {wall_s:.2} s = {:.2} ms/frameset (track mean {:.2}, p50 {:.2}, p95 {:.2}, p99 {:.2})",
         clip.segment_id,
         wall_s * 1e3 / denom as f64,
-        percentile(&sorted, 0.5),
-        percentile(&sorted, 0.95),
-        percentile(&sorted, 0.99),
+        q.mean,
+        q.p50,
+        q.p95,
+        q.p99,
     );
     Ok(())
 }

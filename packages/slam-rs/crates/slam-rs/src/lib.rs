@@ -41,6 +41,7 @@ pub mod lie;
 pub mod linearize;
 pub mod marg;
 pub mod pyramid;
+pub mod live;
 pub mod replay;
 pub(crate) mod sched;
 pub mod types;
