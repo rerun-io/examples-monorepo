@@ -4,7 +4,7 @@
 # `pixi install` — the `slam-rs-build` pixi task compiles it explicitly.
 [workspace]
 resolver = "3"
-members = ["crates/slam-rs", "crates/slam-rs-py", "crates/slam-rs-cli", "crates/robocap-recorder"]
+members = ["crates/slam-rs", "crates/slam-rs-py", "crates/slam-rs-cli", "crates/robocap-recorder", "crates/slam-rs-ios"]
 
 [workspace.package]
 version = "0.1.0"

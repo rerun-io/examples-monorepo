@@ -6775,6 +6775,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "slam-rs-ios"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "slam-rs",
+]
+
+[[package]]
 name = "slam-rs-py"
 version = "0.1.0"
 dependencies = [

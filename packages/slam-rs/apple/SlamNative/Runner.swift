@@ -1,0 +1,91 @@
+import Foundation
+
+/// Runs one replay through the Rust C ABI on a background thread and publishes progress for the UI.
+@MainActor
+final class Runner: ObservableObject {
+    @Published var lines: [String] = []
+    @Published var frames: UInt64 = 0
+    @Published var tracked: UInt64 = 0
+    @Published var lastTrackMs: Double = 0
+    @Published var footprint: (Double, Double) = (0, 0)
+    @Published var thermal = Device.thermal()
+    @Published var running = false
+    private var timer: Timer?
+
+    func log(_ line: String) {
+        print(line)
+        fflush(stdout)
+        lines.append(line)
+    }
+
+    func start(_ launch: Launch) {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let clipDir = docs.appendingPathComponent("clips/\(launch.clip)")
+        let stamp = Int(Date().timeIntervalSince1970)
+        let runDir = docs.appendingPathComponent("runs/\(launch.clip)-\(launch.backend)-\(stamp)")
+        try? FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+        let bundled = Bundle.main.url(forResource: (launch.config as NSString).deletingPathExtension, withExtension: "json")
+        let docsConfig = docs.appendingPathComponent(launch.config)
+        let config = FileManager.default.fileExists(atPath: docsConfig.path) ? docsConfig : bundled
+        var request: [String: Any] = [
+            "clip_dir": clipDir.path, "config": config?.path ?? docsConfig.path, "backend": launch.backend,
+            "threads": launch.threads, "out_csv": runDir.appendingPathComponent("poses.csv").path,
+        ]
+        if let p = launch.paceFps { request["pace_fps"] = p }
+        if let n = launch.maxFrames { request["max_frames"] = n }
+        guard let data = try? JSONSerialization.data(withJSONObject: request), let json = String(data: data, encoding: .utf8) else { return }
+        let thermalStart = Device.thermal()
+        log("SLAMIOS start clip=\(launch.clip) backend=\(launch.backend) pace=\(launch.paceFps.map { String($0) } ?? "max") metal_device=\"\(Device.gpuName())\" thermal=\(thermalStart)")
+        running = true
+        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.poll() }
+        }
+        let autoquit = launch.autoquit
+        Thread.detachNewThread { [weak self] in
+            let out = slam_ios_replay(json)
+            let text = out.map { String(cString: $0) } ?? "{\"error\":\"null\"}"
+            slam_ios_free(out)
+            Task { @MainActor in
+                guard let self else { return }
+                self.poll()
+                self.timer?.invalidate()
+                self.running = false
+                try? text.write(to: runDir.appendingPathComponent("result.json"), atomically: true, encoding: .utf8)
+                let fp = Device.footprintMB()
+                var summary = ""
+                if let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                   let ok = obj["ok"] as? [String: Any] {
+                    summary = self.describe(ok)
+                } else {
+                    summary = "SLAMIOS error \(text)"
+                }
+                self.log(summary)
+                self.log(String(format: "SLAMIOS device peak_phys_mb=%.1f end_phys_mb=%.1f thermal_start=%@ thermal_end=%@ run_dir=%@",
+                                fp.1, fp.0, thermalStart, Device.thermal(), runDir.lastPathComponent))
+                if autoquit {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { exit(summary.hasPrefix("SLAMIOS error") ? 1 : 0) }
+                }
+            }
+        }
+    }
+
+    func describe(_ s: [String: Any]) -> String {
+        func num(_ v: Any?) -> String { (v as? NSNumber).map { String(format: "%.2f", $0.doubleValue) } ?? "nan" }
+        let track = s["track_ms"] as? [String: Any] ?? [:]
+        let front = s["frontend_ms"] as? [String: Any] ?? [:]
+        return "SLAMIOS summary lane=\(s["lane"] ?? "?") adapter=\"\(s["adapter"] ?? "?")\" tracked=\(s["tracked"] ?? "?")/\(s["framesets"] ?? "?") "
+            + "wall_s=\(num(s["wall_s"])) fps=\(num(s["fps"])) first_track_s=\(num(s["first_track_s"])) "
+            + "track_ms p50=\(num(track["p50"])) p95=\(num(track["p95"])) frontend_ms mean=\(num(front["mean"])) p95=\(num(front["p95"])) "
+            + "setup_s=\(num(s["setup_s"])) resets=\((s["resets"] as? [Any])?.count ?? 0)"
+    }
+
+    private func poll() {
+        var p = [UInt64](repeating: 0, count: 3)
+        slam_ios_progress(&p)
+        frames = p[0]
+        tracked = p[1]
+        lastTrackMs = Double(p[2]) / 1000
+        footprint = Device.footprintMB()
+        thermal = Device.thermal()
+    }
+}
