@@ -74,9 +74,11 @@ pub(super) const STEP_TOLERANCE: f64 = 1e-4;
 /// sitting cleanly above `f32` QR/Cholesky noise while matching full accuracy.
 pub(super) const STEP_TOLERANCE_F32: f64 = 1e-3;
 
-/// Speed threshold (m/s) below which a sliding window is treated as stationary
-/// so LM keeps the tighter `1e-4` step tolerance and avoids sub-mm drift.
-const STATIONARY_SPEED_M_S: f64 = 0.05;
+/// Speed (m/s) and keyframe-span (m) thresholds below which the entire sliding
+/// window is stationary so LM keeps the tighter `1e-4` step tolerance without
+/// triggering on brief pauses during moving trajectories.
+const STATIONARY_SPEED_M_S: f64 = 0.02;
+const STATIONARY_SPAN_M: f64 = 0.02;
 
 #[inline]
 pub(super) fn step_tolerance<S: Scalar>(cameras: usize, stationary: bool) -> S {
@@ -407,11 +409,19 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
                     let stationary_v2: S =
                         S::from_literal(STATIONARY_SPEED_M_S * STATIONARY_SPEED_M_S);
-                    let stationary: bool = !ba.frame_states.is_empty()
-                        && ba
-                            .frame_states
-                            .values()
-                            .all(|s| s.state().vel_w_i.norm_squared() < stationary_v2);
+                    let stationary_d2: S =
+                        S::from_literal(STATIONARY_SPAN_M * STATIONARY_SPAN_M);
+                    let stationary: bool = ba.frame_poses.len() >= 2
+                        && ba.frame_states.values().next_back().is_some_and(|latest| {
+                            let anchor = latest.state().t_w_i.translation;
+                            ba.frame_states.values().all(|s| {
+                                s.state().vel_w_i.norm_squared() < stationary_v2
+                                    && (s.state().t_w_i.translation - anchor).norm_squared()
+                                        < stationary_d2
+                            }) && ba.frame_poses.values().all(|p| {
+                                (p.pose().translation - anchor).norm_squared() < stationary_d2
+                            })
+                        });
                     if lm_converged(
                         f_diff,
                         step_norminf,
