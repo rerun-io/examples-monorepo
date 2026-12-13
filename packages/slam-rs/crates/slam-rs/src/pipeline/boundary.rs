@@ -115,8 +115,9 @@ impl Default for DivergenceLimits {
 impl DivergenceLimits {
     pub(super) const HANDHELD: Self = Self {
         max_speed_mps: 2.5,
+        // Both bias bounds allow three standard deviations of the bootstrap priors.
         max_accel_bias: 0.3,
-        max_gyro_bias: 0.05,
+        max_gyro_bias: 0.15,
         max_jump_m: 0.5,
     };
 }
@@ -342,6 +343,19 @@ mod tests {
             gyro_bias: [gyro_bias, 0.0, 0.0],
             accel_bias: [accel_bias, 0.0, 0.0],
         }
+    }
+
+    #[test]
+    fn handheld_accepts_a_stable_gyro_offset_inside_the_bootstrap_prior() {
+        let limits = DivergenceLimits::HANDHELD;
+        assert_eq!(
+            pose([0.; 3], 0.1, 0.06, 0.08).divergence(None, &limits),
+            None
+        );
+        assert_eq!(
+            pose([0.; 3], 0.1, 0.06, 0.16).divergence(None, &limits),
+            Some(Divergence::GyroBias(0.16))
+        );
     }
 
     #[test]
