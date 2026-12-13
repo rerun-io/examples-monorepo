@@ -115,14 +115,14 @@ impl TimeSync {
     /// A processed frame's tracks as unit bearings in the camera frame.
     pub fn push_frame(&mut self, t_ns: i64, bearings: HashMap<u64, Vector3<f64>>) {
         let t = t_ns as f64 * 1e-9;
-        if let Some((t0, previous)) = &self.previous {
-            if let Some(visual) = rotation_between(previous, &bearings) {
-                self.intervals.push_back(Interval {
-                    t0: *t0,
-                    t1: t,
-                    visual,
-                });
-            }
+        if let Some((t0, previous)) = &self.previous
+            && let Some(visual) = rotation_between(previous, &bearings)
+        {
+            self.intervals.push_back(Interval {
+                t0: *t0,
+                t1: t,
+                visual,
+            });
         }
         self.previous = Some((t, bearings));
         while self.intervals.front().is_some_and(|i| t - i.t0 > WINDOW_S) {

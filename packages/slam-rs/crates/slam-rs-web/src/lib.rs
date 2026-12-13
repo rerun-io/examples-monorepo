@@ -131,6 +131,7 @@ pub struct Session {
     /// One camera only: start gate and watchdog. `None` for stereo, whose
     /// path is unchanged.
     guard: Option<Guard>,
+    recovery: Option<slam_rs::MonoRecovery>,
 }
 
 /// `0` NeedMoreImu, `1` Tracking, `2` Buffered, `3` NoVisualFeatures.
@@ -190,6 +191,7 @@ impl Session {
             replay_pending: false,
             replaying: false,
             sync_steps: 0,
+            recovery: (cameras == 1 && inertial).then(slam_rs::MonoRecovery::default),
             guard: (cameras == 1 && !inertial).then(Guard::default),
         })
     }
@@ -495,11 +497,17 @@ impl Session {
 
     /// Restarts by the watchdog so far (one camera; 0 for stereo).
     pub fn restarts(&self) -> u32 {
-        self.guard.as_ref().map_or(0, |g| g.restarts)
+        self.recovery.as_ref().map_or_else(
+            || self.guard.as_ref().map_or(0, |g| g.restarts),
+            |r| r.resets.len() as u32,
+        )
     }
 
     /// Why the watchdog last restarted, `""` if never.
     pub fn last_restart_reason(&self) -> String {
+        if let Some((_, reason)) = self.recovery.as_ref().and_then(|r| r.resets.last()) {
+            return reason.to_string();
+        }
         self.guard
             .as_ref()
             .and_then(|g| g.last_reason)
@@ -555,6 +563,9 @@ impl Session {
         self.vio
             .push_imu(t_ns, gyro, accel)
             .map_err(|error| format!("push_imu: {error:?}"))?;
+        if let Some(r) = self.recovery.as_mut() {
+            r.push_imu(t_ns, gyro, accel);
+        }
         if let Some(history) = self.history.as_mut() {
             history.imu.push((t_ns, gyro, accel));
         }
@@ -698,9 +709,16 @@ impl Session {
                 data: &gray[camera * size..(camera + 1) * size],
             })
             .collect();
-        self.vio
-            .track(t_ns, &views)
-            .map_err(|error| format!("track: {error:?}"))
+        let mut result = self.vio.track(t_ns, &views).map_err(|e| e.to_string())?;
+        if self
+            .recovery
+            .as_mut()
+            .and_then(|r| r.inspect(&mut result))
+            .is_some()
+        {
+            self.vio.reset().map_err(|e| e.to_string())?;
+        }
+        Ok(result)
     }
 
     /// Hand the sync this frame's camera-0 tracks, and every
@@ -722,7 +740,7 @@ impl Session {
                 if camera.unproject(&pixel, &mut p) {
                     let b = nalgebra::Vector3::new(p[0], p[1], p[2]);
                     if b.norm() > 0.0 {
-                        bearings.insert(u64::from(id.0), b.normalize());
+                        bearings.insert(id.0, b.normalize());
                     }
                 }
             }

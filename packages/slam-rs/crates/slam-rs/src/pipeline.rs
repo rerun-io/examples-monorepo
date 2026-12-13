@@ -12,7 +12,7 @@ mod scale;
 mod tests;
 
 pub use boundary::{
-    Backend, Divergence, DivergenceLimits, FrontendTimings, ImageView, VioError, VioPose,
+    Backend, MonoRecovery, Divergence, DivergenceLimits, FrontendTimings, ImageView, VioError, VioPose,
     VioResult, VioStatus, pose_from_xyzw, pose_to_xyzw,
 };
 pub use lane::FrontendLane;

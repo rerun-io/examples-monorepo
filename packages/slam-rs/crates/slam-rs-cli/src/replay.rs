@@ -111,6 +111,11 @@ pub(super) fn replay(
     };
     let config: VioConfig = VioConfig::from_json_str(&config_text)
         .map_err(|error| format!("{}: {error:?}", config_path.display()))?;
+    let mut recovery = (clip.num_cameras == 1
+        && config.vio_bootstrap == slam_rs::config::VioBootstrap::Inertial)
+        .then(slam_rs::MonoRecovery::default);
+    let mut previous_reports = Vec::new();
+    let mut corrections = Vec::new();
     let framesets = clip.framesets;
     let frameset_bytes: usize = clip.resolution_wh.iter().map(|&(w, h)| w * h).sum();
 
@@ -172,6 +177,9 @@ pub(super) fn replay(
             t_ns,
             |row| row.t_ns,
             |row| {
+                if let Some(guard) = &mut recovery {
+                    guard.push_imu(row.t_ns, row.gyro, row.accel);
+                }
                 vio.push_imu(row.t_ns, row.gyro, row.accel)
                     .map_err(|error| format!("imu: {error}"))
             },
@@ -189,9 +197,18 @@ pub(super) fn replay(
         let lookahead =
             (!next_views.is_empty()).then(|| (clip.frame_t_ns[frame + 1], next_views.as_slice()));
         let call: Instant = Instant::now();
-        let result: VioResult = vio
+        let mut result: VioResult = vio
             .track_with_lookahead(t_ns, &views, lookahead)
             .map_err(|error| format!("frameset {frame}: {error}"))?;
+        if recovery
+            .as_mut()
+            .and_then(|g| g.inspect(&mut result))
+            .is_some()
+        {
+            previous_reports.extend(vio.bootstrap_report().cloned());
+            corrections.extend_from_slice(vio.scale_corrections());
+            vio.reset().map_err(|e| e.to_string())?;
+        }
         let done: Instant = Instant::now();
         track_ms.push(done.duration_since(call).as_secs_f64() * 1e3);
         processed_frames += 1;
@@ -240,10 +257,12 @@ pub(super) fn replay(
             counts.without_images, counts.images_stripped,
         );
     }
-    let report = vio.bootstrap_report();
+    previous_reports.extend(vio.bootstrap_report().cloned());
+    corrections.extend_from_slice(vio.scale_corrections());
+    let report = previous_reports.first();
     let mut rejected = std::collections::BTreeMap::new();
-    for a in report
-        .into_iter()
+    for a in previous_reports
+        .iter()
         .flat_map(|r| &r.attempts)
         .filter(|a| !a.accepted())
     {
@@ -292,9 +311,10 @@ pub(super) fn replay(
         "setup_s": setup_s,
         "first_frame_t_ns":clip.frame_t_ns.first(),
         "first_tracking_t_ns":raw.first().map(|p|p.0),
-        "bootstrap":{"attempts":report.map_or(0,|r|r.attempts.len()),"rejected":rejected,
+        "bootstrap":{"attempts":previous_reports.iter().map(|r|r.attempts.len()).sum::<usize>(),"rejected":rejected,
             "accepted_window_start_t_ns":report.and_then(|r|r.start_t_ns),"accept_solve_ms":report.and_then(|r|r.accept_solve_ms)},
-        "resets":[], "scale_corrections":vio.scale_corrections().iter().map(|(t,s,sigma)|serde_json::json!({"t_ns":t,"s":s,"sigma":sigma})).collect::<Vec<_>>(),
+        "resets":recovery.iter().flat_map(|g|&g.resets).map(|(t,e)|serde_json::json!({"t_ns":t,"reason":e.to_string()})).collect::<Vec<_>>(),
+        "scale_corrections":corrections.iter().map(|(t,s,sigma)|serde_json::json!({"t_ns":t,"s":s,"sigma":sigma})).collect::<Vec<_>>(),
         "wall_s": wall_s,
         "total_wall_s": total_wall_s,
         "real_time_factor": if wall_s > 0.0 { clip_duration_s / wall_s } else { 0.0 },

@@ -37,7 +37,7 @@
   "config.vio_extended_logging": false,
   "config.vio_obs_std_dev": 0.5,
   "config.vio_obs_huber_thresh": 1.0,
-  "config.vio_min_triangulation_dist": 0.01,
+  "config.vio_min_triangulation_dist": 0.03,
   "config.vio_max_iterations": 7,
   "config.vio_enforce_realtime": false,
   "config.vio_use_lm": true,
