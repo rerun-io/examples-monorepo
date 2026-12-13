@@ -372,7 +372,7 @@ impl LoopClosing {
                     .or_else(crate::sched::little_core_count)
                     .unwrap_or_else(|| {
                         std::thread::available_parallelism()
-                            .map_or(2, |n| (n.get() / 2).clamp(2, 4))
+                            .map_or(2, |n| (n.get() / 4).clamp(2, 4))
                     });
                 Some(
                     rayon::ThreadPoolBuilder::new()
