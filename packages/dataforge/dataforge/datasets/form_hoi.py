@@ -28,6 +28,7 @@ from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, Re
 from dataforge.datasets.form_hoi_body import read_mhr_params
 from dataforge.datasets.form_hoi_layers import DEPTH_CAM
 from dataforge.identity import SequenceIdentity
+from dataforge.layer_validation import LayerSpec
 from dataforge.records import decode, decode_values
 
 DATASET, EXTRACTED_MANIFEST, COLOUR_WH = "form-hoi", ".form_hoi_files.json", (1536, 1152)
@@ -103,9 +104,17 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
     final_per_raw, download_selects, gpu_reads_raw, gpu_step = 0.12, True, True, "dataforge-form-hoi-body"
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.OBJECT_POSE_LAYER, paths.OBJECT_MESH_LAYER, fl.DEPTH_LAYER, paths.MASKS_LAYER, fb.SOMA_LAYER, fb.MHR_LAYER, fl.FLOOR_LAYER)
     gpu_layers: ClassVar[tuple[str, ...]] = (fb.SOMA_LAYER,)
-    gpu_layer_properties: ClassVar[dict[str, dict[str, str]]] = {fb.SOMA_LAYER: {"soma:lod": fb.SOMA_LOD}}
-    gpu_layer_components: ClassVar[dict[str, dict[str, tuple[str, ...]]]] = {fb.SOMA_LAYER: {f"{schema.body_path(fb.SOMA_LAYER)}/mesh": ("Mesh3D:vertex_positions",), f"{schema.body_path(fb.SOMA_LAYER)}/joints": ("Points3D:positions",), f"{schema.body_path(fb.SOMA_LAYER)}/params": ("poses", "transl")}}
-    gpu_layer_static: ClassVar[dict[str, dict[str, tuple[str, ...]]]] = {fb.SOMA_LAYER: {f"{schema.body_path(fb.SOMA_LAYER)}/mesh": ("Mesh3D:triangle_indices",)}}
+    gpu_layer_specs: ClassVar[dict[str, LayerSpec]] = {
+        fb.SOMA_LAYER: LayerSpec(
+            properties={"soma:lod": fb.SOMA_LOD},
+            temporal_components={
+                f"{schema.body_path(fb.SOMA_LAYER)}/mesh": ("Mesh3D:vertex_positions",),
+                f"{schema.body_path(fb.SOMA_LAYER)}/joints": ("Points3D:positions",),
+                f"{schema.body_path(fb.SOMA_LAYER)}/params": ("poses", "transl"),
+            },
+            static_components={f"{schema.body_path(fb.SOMA_LAYER)}/mesh": ("Mesh3D:triangle_indices",)},
+        )
+    }
 
     @contextmanager
     def raw_lock(self, key: str) -> Iterator[None]:
@@ -171,22 +180,24 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
         targets, pending = self.pending_layers(identity, force=force, roots=[self.config.root])
         if not (pending := [layer for layer in pending if layer not in self.gpu_layers]):
             return targets[paths.BASE_LAYER]
-        with self.timer.stage("fetch"):
-            episode = fs.read_episode(source)
-        self.timer.capture_s = episode.count / fs.FRAME_RATE
-        conf, obj_id, obj_tf = episode.pose_valid.astype(np.float32), episode.metadata.object.id, np.where(episode.pose_valid[:, None, None], episode.object_poses, np.nan)
-        writers: dict[str, Callable[[rr.RecordingStream], None]] = {
-            paths.BASE_LAYER: lambda rec: fl.write_base(rec, episode, identity),
-            paths.OBJECT_POSE_LAYER: lambda rec: objects.log_object_pose(rec, obj_id, times_ns=episode.times_ns, frame_indices=episode.frame_indices, transforms=obj_tf, confidence=conf),
-            paths.OBJECT_MESH_LAYER: lambda rec: objects.log_object_mesh(rec, obj_id, times_ns=episode.times_ns, frame_indices=episode.frame_indices, asset=rr.Asset3D(contents=episode.object_mesh_path.read_bytes(), media_type="model/gltf-binary"), confidence=conf, posed=episode.pose_valid, trust_threshold=0.0),
-            paths.MASKS_LAYER: lambda rec: require_frames(fl.write_masks_layer(rec, episode), len(episode.cameras) * episode.count, "mask"),
-            fl.DEPTH_LAYER: lambda rec: require_frames(fl.write_depth_layer(rec, episode), len(episode.cameras) * episode.count, "depth"),
-            fb.MHR_LAYER: lambda rec: fb.write_mhr_layer(rec, mhr_layer_params(episode), times_ns=episode.times_ns, frame_indices=episode.frame_indices),
-        }
-        self.write_layers(identity, targets, [layer for layer in pending if layer != fl.FLOOR_LAYER], writers)
+        raw_pending: list[str] = [layer for layer in pending if layer != fl.FLOOR_LAYER]
+        if raw_pending:
+            with self.timer.stage("fetch"):
+                episode = fs.read_episode(source)
+            self.timer.capture_s = episode.count / fs.FRAME_RATE
+            conf, obj_id, obj_tf = episode.pose_valid.astype(np.float32), episode.metadata.object.id, np.where(episode.pose_valid[:, None, None], episode.object_poses, np.nan)
+            writers: dict[str, Callable[[rr.RecordingStream], None]] = {
+                paths.BASE_LAYER: lambda rec: fl.write_base(rec, episode, identity),
+                paths.OBJECT_POSE_LAYER: lambda rec: objects.log_object_pose(rec, obj_id, times_ns=episode.times_ns, frame_indices=episode.frame_indices, transforms=obj_tf, confidence=conf),
+                paths.OBJECT_MESH_LAYER: lambda rec: objects.log_object_mesh(rec, obj_id, times_ns=episode.times_ns, frame_indices=episode.frame_indices, asset=rr.Asset3D(contents=episode.object_mesh_path.read_bytes(), media_type="model/gltf-binary"), confidence=conf, posed=episode.pose_valid, trust_threshold=0.0),
+                paths.MASKS_LAYER: lambda rec: require_frames(fl.write_masks_layer(rec, episode), len(episode.cameras) * episode.count, "mask"),
+                fl.DEPTH_LAYER: lambda rec: require_frames(fl.write_depth_layer(rec, episode), len(episode.cameras) * episode.count, "depth"),
+                fb.MHR_LAYER: lambda rec: fb.write_mhr_layer(rec, mhr_layer_params(episode), times_ns=episode.times_ns, frame_indices=episode.frame_indices),
+            }
+            self.write_layers(identity, targets, raw_pending, writers)
         if fl.FLOOR_LAYER in pending:
-            with self.timer.stage(f"write:{fl.FLOOR_LAYER}"), self.layer_recording(identity, fl.FLOOR_LAYER, targets[fl.FLOOR_LAYER]) as rec:
-                fl.write_floor(rec, targets[paths.BASE_LAYER])
+            with self.timer.stage(f"write:{fl.FLOOR_LAYER}"):
+                fl.publish_floor(self, identity, targets[paths.BASE_LAYER], targets[fl.FLOOR_LAYER])
         return targets[paths.BASE_LAYER]
 
     def default_blueprint(self) -> rrb.Blueprint: return segment_layout(DRAWN_MODELS, cloud_rigs=(0,))

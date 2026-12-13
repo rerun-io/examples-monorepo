@@ -30,6 +30,7 @@ from simplecv.run_record import RunStart, start_run, write_run_record
 
 from dataforge import paths, video_encoding, writing
 from dataforge.identity import SequenceIdentity
+from dataforge.layer_validation import LayerSpec
 from dataforge.timing import SequenceTimer
 from dataforge.transports import RemoteFiles
 from dataforge.writing import TableFields
@@ -283,9 +284,7 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
 
     gpu_layers: ClassVar[tuple[str, ...]] = ()
     gpu_reads_raw: ClassVar[bool] = False
-    gpu_layer_properties: ClassVar[dict[str, dict[str, str]]] = {}
-    gpu_layer_components: ClassVar[dict[str, dict[str, tuple[str, ...]]]] = {}
-    gpu_layer_static: ClassVar[dict[str, dict[str, tuple[str, ...]]]] = {}
+    gpu_layer_specs: ClassVar[dict[str, LayerSpec]] = {}
     gpu_step: ClassVar[str] = "dataforge-soma-x"
 
     def raw_lock(self, key: str) -> AbstractContextManager[None]: return nullcontext()

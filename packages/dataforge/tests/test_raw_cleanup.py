@@ -191,9 +191,10 @@ def test_a_gpu_layer_must_match_recording_id_and_have_temporal_frames(tmp_path: 
     import numpy as np
 
     from dataforge.apis.tier import remove_converted_raw
+    from dataforge.layer_validation import LayerSpec
 
     run(tmp_path, monkeypatch, gpu_reads_raw=True)
-    monkeypatch.setattr(RobocapDataset, "gpu_layer_properties", {"gpu": {"gpu:lod": "xlo"}})
+    monkeypatch.setattr(RobocapDataset, "gpu_layer_specs", {"gpu": LayerSpec(properties={"gpu:lod": "xlo"})})
     # Property-only file (no temporal rows) must keep the raw.
     write_gpu_layer_with_lod(tmp_path, "s0", "xlo", frames=0)
     with pytest.raises(SystemExit, match=r"robocap__s0: gpu \(no temporal data\)"):
@@ -228,8 +229,17 @@ def test_a_gpu_layer_must_match_recording_id_and_have_temporal_frames(tmp_path: 
             columns=rr.Scalars.columns(scalars=[0.0] * 5),
             recording=rec,
         )
-    monkeypatch.setattr(RobocapDataset, "gpu_layer_components", {"gpu": {"/gpu/mesh": ("Mesh3D:vertex_positions",)}})
-    monkeypatch.setattr(RobocapDataset, "gpu_layer_static", {"gpu": {"/gpu/mesh": ("Mesh3D:triangle_indices",)}})
+    monkeypatch.setattr(
+        RobocapDataset,
+        "gpu_layer_specs",
+        {
+            "gpu": LayerSpec(
+                properties={"gpu:lod": "xlo"},
+                temporal_components={"/gpu/mesh": ("Mesh3D:vertex_positions",)},
+                static_components={"/gpu/mesh": ("Mesh3D:triangle_indices",)},
+            )
+        },
+    )
     target = tmp_path / "out" / "gpu" / "robocap__s0.rrd"
 
     def write_mesh(
@@ -368,9 +378,10 @@ def test_a_gpu_layer_of_an_older_layout_keeps_the_raw(tmp_path: Path, monkeypatc
     """Catches W9 P2-1: any existing version of a GPU layer counted as written, so a ``soma`` layer left at ``low`` from before
     the ``xlo`` layout let the cleanup delete the raw the new layer still needs. A layer of the current layout lets it go."""
     from dataforge.apis.tier import remove_converted_raw
+    from dataforge.layer_validation import LayerSpec
 
     run(tmp_path, monkeypatch, gpu_reads_raw=True)
-    monkeypatch.setattr(RobocapDataset, "gpu_layer_properties", {"gpu": {"gpu:lod": "xlo"}})
+    monkeypatch.setattr(RobocapDataset, "gpu_layer_specs", {"gpu": LayerSpec(properties={"gpu:lod": "xlo"})})
     write_gpu_layer_with_lod(tmp_path, "s0", "low")
     with pytest.raises(SystemExit, match=r"robocap__s0: gpu \(older layout: gpu:lod 'low', expected 'xlo'\)"):
         remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
@@ -384,7 +395,7 @@ def test_form_hoi_takes_only_an_xlo_soma_layer_as_written() -> None:
     """Catches the FORM-HOI cleanup accepting a ``soma`` layer of any level of detail (W9 P2-1)."""
     from dataforge.datasets.form_hoi import FormHoiDataset
 
-    assert FormHoiDataset.gpu_layer_properties == {"soma": {"soma:lod": "xlo"}}
+    assert FormHoiDataset.gpu_layer_specs["soma"].properties == {"soma:lod": "xlo"}
 
 
 def test_the_cleanup_deletes_the_segments_with_their_gpu_layer_and_keeps_the_others(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -608,3 +619,94 @@ def test_the_raw_check_counts_the_output_on_the_same_disk(tmp_path: Path, monkey
     with pytest.raises(SystemExit, match="does not fit"):
         form_hoi_hold(tmp_path, monkeypatch, free_gb=1050, extracted=(), output_shares_disk=True)
     form_hoi_hold(tmp_path / "other", monkeypatch, free_gb=1050, extracted=(), output_shares_disk=False)
+
+
+def test_final_sweep_does_not_unlink_a_raw_file_recreated_after_batch_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A path already unlinked by batch cleanup must only have empty parents pruned at the end, never unlinked again."""
+    from concurrent.futures import Future
+
+    from simplecv.run_record import start_run
+
+    from dataforge.apis import tier as tier_api
+    from dataforge.apis.convert import ConvertRecord
+    from dataforge.datasets.base import RemoteSequence
+
+    raw: Path = tmp_path / "raw"
+    (raw / "s0").mkdir(parents=True)
+    (raw / "s1").mkdir(parents=True)
+    own0: Path = raw / "s0/own.bin"
+    own1: Path = raw / "s1/own.bin"
+    shared_file: Path = raw / "shared.bin"
+    for p in (own0, own1, shared_file):
+        p.write_bytes(b"original")
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+
+    class _SyncPool:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def __enter__(self) -> "_SyncPool":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+        def submit(self, fn: object, *args: object) -> Future[ConvertRecord]:
+            fut: Future[ConvertRecord] = Future()
+            assert callable(fn)
+            fut.set_result(fn(*args))
+            return fut
+
+    def fake_discover(self: RobocapDataset) -> list[tuple[SequenceIdentity, str]]:
+        keys = self.config.sequences or ("s0", "s1")
+        return [(SequenceIdentity("robocap", (k,)), k) for k in keys]
+
+    def fake_raw_files(self: RobocapDataset, _identity: SequenceIdentity, source: str) -> tuple[Path, ...]:
+        return (raw / source / "own.bin", shared_file)
+
+    recreated: list[bool] = [False]
+
+    def fake_convert_in_batch(
+        _cfg: object, _run_start: object, identity: SequenceIdentity, _source: object, _version: object
+    ) -> ConvertRecord:
+        if identity.parts == ("s1",) and not recreated[0]:
+            # Batch 0 already unlinked own0; recreate it before batch 1 and the final sweep finish.
+            assert not own0.exists()
+            own0.parent.mkdir(parents=True, exist_ok=True)
+            own0.write_bytes(b"recreated-during-run")
+            recreated[0] = True
+        return ConvertRecord(
+            dataset="robocap",
+            recording_id=identity.recording_id,
+            converter_version="test",
+            started_at="2026-01-01T00:00:00Z",
+            stage_s={},
+            total_s=0.0,
+            capture_s=None,
+            layer_bytes={},
+            host="test",
+            skipped=False,
+        )
+
+    monkeypatch.setattr(RobocapDataset, "download", lambda self: None)
+    monkeypatch.setattr(RobocapDataset, "discover", fake_discover)
+    monkeypatch.setattr(RobocapDataset, "raw_files", fake_raw_files)
+    monkeypatch.setattr(RobocapDataset, "remote_files", lambda self: None)
+    monkeypatch.setattr(tier_api, "ProcessPoolExecutor", _SyncPool)
+    monkeypatch.setattr(tier_api, "convert_in_batch", fake_convert_in_batch)
+
+    rows = [
+        RemoteSequence("s0", 10, ("s0/own.bin", "shared.bin"), "g0"),
+        RemoteSequence("s1", 10, ("s1/own.bin", "shared.bin"), "g1"),
+    ]
+    cfg = tier_api.Config(tier="smoke", catalog_url="rerun+http://127.0.0.1:1", dataset=RobocapConfig(root=raw), batch_gb=1e-9, processes=1)
+    run_start = start_run(cfg, source=Path(__file__), environment="test")
+    tier_api.convert_overlapped(RobocapConfig(root=raw), rows, cfg, run_start)
+
+    assert recreated[0]
+    assert own0.is_file() and own0.read_bytes() == b"recreated-during-run", "recreated file must not be unlinked twice"
+    assert not own1.exists() and not own1.parent.exists(), "unrecreated empty parent should be pruned"
+    assert not shared_file.exists(), "deferred shared file must be removed in the final sweep"

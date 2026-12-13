@@ -1,7 +1,7 @@
 """``dataforge-form-hoi-body``: write the FORM-HOI ``soma`` GPU layer (runs in ``dataforge-soma-x``)."""
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Literal
@@ -10,12 +10,12 @@ import torch
 from simplecv.run_record import start_run
 
 from dataforge import paths
-from dataforge.apis.tier import gpu_layer_problem
 from dataforge.datasets.base import RUN_ENVIRONMENT
 from dataforge.datasets.form_hoi import DATASET, FormHoiConfig, FormHoiDataset
 from dataforge.datasets.form_hoi_body import SOMA_LAYER, SOMA_LOD, BodyTrack, SomaLod, read_soma_params, write_soma_layer
 from dataforge.datasets.form_hoi_forward import soma_track, soma_x_assets
 from dataforge.datasets.form_hoi_source import read_episode
+from dataforge.layer_validation import LayerSpec, layer_problem
 from dataforge.timing import SequenceTimer
 
 
@@ -37,7 +37,14 @@ def main(config: Config) -> None:
     for identity, source in episodes:
         targets, pending = dataset.pending_layers(identity, force=config.force, roots=[dataset.config.root])
         target, episode = targets[SOMA_LAYER], read_episode(source)
-        check = partial(gpu_layer_problem, recording_id=identity.recording_id, expected_props={"soma:lod": config.soma_lod}, expected_components=dataset.gpu_layer_components.get(SOMA_LAYER), expected_static=dataset.gpu_layer_static.get(SOMA_LAYER), expected_frames=episode.count, expected_times_ns=episode.times_ns)
+        spec: LayerSpec = replace(dataset.gpu_layer_specs[SOMA_LAYER], properties={"soma:lod": config.soma_lod})
+        check = partial(
+            layer_problem,
+            recording_id=identity.recording_id,
+            spec=spec,
+            expected_frames=episode.count,
+            expected_times_ns=episode.times_ns,
+        )
         if SOMA_LAYER not in pending:
             if (problem := check(target)) is None:
                 print(f"  {identity.recording_id}: {SOMA_LAYER} exists, skipped")

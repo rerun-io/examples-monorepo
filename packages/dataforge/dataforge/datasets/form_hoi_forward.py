@@ -23,7 +23,16 @@ def soma_track(params: SomaParams, *, assets: Path, lod: SomaLod, device: str) -
         raise ValueError(f"unexpected SOMA public skeleton: {names[0]!r}, {len(parents)} parents")
     links: tuple[tuple[int, int], ...] = tuple((parents[j] - 1, j - 1) for j in range(2, len(names)) if parents[j] >= 1)
     model.prepare_identity(torch.from_numpy(params.identity_coeffs[None]).to(device), torch.from_numpy(params.scale_params[None]).to(device), repose_to_bind_pose=True)
+    verts_chunks: list[np.ndarray] = []
+    joints_chunks: list[np.ndarray] = []
     with torch.no_grad():
-        outs: list[SOMAPoseOutput] = [model.pose(torch.from_numpy(params.poses[s : s + 256]).to(device), transl=torch.from_numpy(params.transl[s : s + 256]).to(device)) for s in range(0, len(params.poses), 256)]
-    verts, joints = np.concatenate([o.vertices.float().cpu().numpy() for o in outs]), np.concatenate([o.joints.float().cpu().numpy() for o in outs])
+        for start in range(0, len(params.poses), 256):
+            out: SOMAPoseOutput = model.pose(
+                torch.from_numpy(params.poses[start : start + 256]).to(device),
+                transl=torch.from_numpy(params.transl[start : start + 256]).to(device),
+            )
+            verts_chunks.append(out.vertices.float().cpu().numpy())
+            joints_chunks.append(out.joints.float().cpu().numpy())
+            del out
+    verts, joints = np.concatenate(verts_chunks), np.concatenate(joints_chunks)
     return BodyTrack("soma", lod, model.faces.cpu().numpy().astype(np.uint32), world_from_model(verts), world_from_model(joints), names[1:], links, {"identity_coeffs": params.identity_coeffs, "scale_params": params.scale_params}, {"poses": params.poses.reshape(len(params.poses), -1), "transl": params.transl}, SOMA_POSE_ENCODING)

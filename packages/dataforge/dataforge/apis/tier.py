@@ -25,7 +25,7 @@ import subprocess
 import sys
 import threading
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
@@ -34,9 +34,6 @@ from pathlib import Path
 from time import perf_counter
 from urllib.parse import unquote, urlparse
 
-import numpy as np
-import pyarrow as pa
-import rerun.chunk as rrc
 from rerun.catalog import CatalogClient, NotFoundError
 from simplecv.run_record import RunStart, start_run
 
@@ -48,6 +45,7 @@ from dataforge.datasets.base import RUN_ENVIRONMENT, DataforgeDataset, Dataforge
 from dataforge.datasets.registry import AnnotatedDatasetUnion
 from dataforge.datasets.robocap import RobocapConfig
 from dataforge.identity import SequenceIdentity
+from dataforge.layer_validation import LayerSpec, layer_problem
 from dataforge.timing import ConvertRecord, append_record
 from dataforge.transports import FetchFailure, FetchReport, RemoteFiles, iter_verified_many
 
@@ -440,101 +438,11 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
     for future in pending:
         if (error := future.exception()) is not None:
             raise error
-    for path in sorted(shared | prune_after):  # raw files shared across batches or unlinked before download stopped
+    for path in sorted(shared):  # raw files shared across batches, deferred until every user finished
         paths.remove_raw(path, root=dataset.raw_root)
+    for path in sorted(prune_after - shared):  # already unlinked by batch cleanup; only prune empty parent dirs
+        paths.prune_raw_parents(path, root=dataset.raw_root)
     return overlap
-
-
-def _non_empty(col: pa.Array) -> bool:
-    if col.null_count or not len(col):
-        return False
-    if isinstance(col, (pa.ListArray, pa.LargeListArray)):
-        return bool((np.diff(col.offsets.to_numpy(zero_copy_only=False)) > 0).all())
-    return col.type.list_size > 0 if isinstance(col, pa.FixedSizeListArray) else True
-
-
-def _sorted_clock(parts: list[tuple[np.ndarray, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
-    idx, t = np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
-    o: np.ndarray = np.argsort(idx)
-    return idx[o], t[o]
-
-
-def _scan_rrd(path: Path, recording_id: str) -> tuple[str | None, dict[str, object], dict[str, set[str]], dict[str, int], dict[str, list[tuple[np.ndarray, np.ndarray]]], dict[tuple[str, str], list[tuple[np.ndarray, np.ndarray]]]]:
-    reader = rrc.RrdReader(path)
-    if not (recs := reader.recordings()) or recs[0].recording_id != recording_id:
-        return f"wrong recording_id {recs[0].recording_id if recs else None!r}, expected {recording_id!r}", {}, {}, {}, {}, {}
-    pchunks, statics, rows, clocks, comps = [], {}, {}, {}, {}
-    for ch in reader.store().stream().to_chunks():
-        ent, b = ch.entity_path, ch.to_record_batch()
-        if ent.startswith("/__properties"):
-            pchunks.append(ch)
-        elif not ch.timeline_names:
-            statics.setdefault(ent, set()).update(c for c in b.schema.names if c != "rerun.controls.RowId" and _non_empty(b.column(c)))
-        else:
-            rows[ent] = rows.get(ent, 0) + ch.num_rows
-            if {"frame_index", "video_time"} <= set(b.schema.names) and not (b.column("frame_index").null_count or b.column("video_time").null_count):
-                pair = (b.column("frame_index").to_numpy(zero_copy_only=False), b.column("video_time").cast(pa.duration("ns")).cast(pa.int64()).to_numpy(zero_copy_only=False))
-                clocks.setdefault(ent, []).append(pair)
-                for c in set(b.schema.names) - {"rerun.controls.RowId", "frame_index", "video_time"}:
-                    if _non_empty(b.column(c)):
-                        comps.setdefault((ent, c), []).append(pair)
-    tbl = rrc.ChunkStore.from_chunks(pchunks).reader(index=None, contents="/__properties/**").to_arrow_table() if pchunks else None
-    props = {k.removeprefix("property:"): v[0] for k, v in (tbl.to_pylist()[0] if tbl is not None and tbl.num_rows else {}).items() if k.startswith("property:") and v and len(v) == 1}
-    return None, props, statics, rows, clocks, comps
-
-
-def gpu_layer_problem(
-    target: Path, *, recording_id: str, expected_props: Mapping[str, str] | None = None,
-    expected_components: Mapping[str, tuple[str, ...]] | None = None, expected_static: Mapping[str, tuple[str, ...]] | None = None,
-    expected_frames: int | None = None, expected_times_ns: np.ndarray | None = None, base: Path | None = None, require_temporal: bool = True,
-) -> str | None:
-    if not target.is_file() or not target.stat().st_size:
-        return "no file"
-    try:
-        n_frames, times_ns = expected_frames, expected_times_ns
-        if base is not None and (n_frames is None or (expected_components and times_ns is None)):
-            if not base.is_file() or not base.stat().st_size:
-                return "missing base layer"
-            b_err, b_props, _, _, b_clocks, _ = _scan_rrd(base, recording_id)
-            if b_err is not None:
-                return f"base {b_err}"
-            if not isinstance(bf := b_props.get("capture:num_frames"), int) or bf <= 0:
-                return f"base missing positive capture:num_frames ({bf!r})"
-            n_frames = bf if n_frames is None else n_frames
-            if expected_components and times_ns is None:
-                wanted = np.arange(bf, dtype=np.int64)
-                clocks_ok = [st for parts in b_clocks.values() for si, st in (_sorted_clock(parts),) if np.array_equal(si, wanted)]
-                if not clocks_ok or any(st[0] < 0 or (len(st) > 1 and not (np.diff(st) > 0).all()) or not np.array_equal(clocks_ok[0], st) for st in clocks_ok):
-                    return "base has invalid or disagreeing video_time clock" if clocks_ok else f"base missing frame clock for 0..{bf - 1}"
-                times_ns = clocks_ok[0]
-        err, props, statics, rows, _, comps = _scan_rrd(target, recording_id)
-        if err is not None:
-            return err
-        if expected_props and (stale := [f"{k} {props.get(k)!r}, expected {v!r}" for k, v in expected_props.items() if props.get(k) != v]):
-            return f"older layout: {'; '.join(stale)}"
-        if require_temporal and not rows:
-            return "no temporal data"
-        for ent, req in (expected_static or {}).items():
-            if missing := [c for c in req if c not in statics.get(ent, set())]:
-                return f"missing static {ent} components {missing}"
-        if expected_components:
-            if not n_frames or n_frames <= 0 or times_ns is None or len(times_ns) != n_frames:
-                return "missing expected frame count or video_time clock"
-            wanted = np.arange(n_frames, dtype=np.int64)
-            for ent, req in expected_components.items():
-                for comp in req:
-                    if not (parts := comps.get((ent, comp))):
-                        return f"missing temporal component {ent}:{comp}"
-                    si, st = _sorted_clock(parts)
-                    if not np.array_equal(si, wanted):
-                        return f"incomplete frames for {ent}:{comp}"
-                    if not np.array_equal(st, times_ns):
-                        return f"mismatched video_time for {ent}:{comp}"
-        elif n_frames is not None and n_frames > 0 and all(c != n_frames for c in rows.values()):
-            return f"incomplete frames ({min(rows.values())}, expected {n_frames})"
-    except (OSError, RuntimeError, ValueError) as error:
-        return f"unreadable rrd ({error})"
-    return None
 
 
 def remove_converted_raw(dataset: DataforgeDataset, converted: list[str]) -> None:
@@ -548,7 +456,18 @@ def remove_converted_raw(dataset: DataforgeDataset, converted: list[str]) -> Non
             if identity.recording_id not in wanted:
                 continue
             targets = dataset.targets(identity)
-            if problems := [f"{layer} ({p})" for layer in dataset.gpu_layers if (p := gpu_layer_problem(targets[layer], recording_id=identity.recording_id, expected_props=dataset.gpu_layer_properties.get(layer), expected_components=dataset.gpu_layer_components.get(layer), expected_static=dataset.gpu_layer_static.get(layer), base=targets[paths.BASE_LAYER]))]:
+            problems: list[str] = []
+            for layer in dataset.gpu_layers:
+                spec: LayerSpec = dataset.gpu_layer_specs.get(layer, LayerSpec())
+                problem: str | None = layer_problem(
+                    targets[layer],
+                    recording_id=identity.recording_id,
+                    spec=spec,
+                    base=targets[paths.BASE_LAYER],
+                )
+                if problem is not None:
+                    problems.append(f"{layer} ({problem})")
+            if problems:
                 unwritten[identity.recording_id] = problems
             else:
                 cleanup.remove(identity.recording_id)
@@ -560,7 +479,8 @@ def remove_converted_raw(dataset: DataforgeDataset, converted: list[str]) -> Non
 
 
 def check_stale_catalog_gpu_layers(dataset: DataforgeDataset, converted: list[str], *, tier: str, catalog_url: str) -> None:
-    if not dataset.gpu_layer_properties:
+    checked_layers: list[str] = [layer for layer, spec in dataset.gpu_layer_specs.items() if spec.properties]
+    if not checked_layers:
         return
     try:
         entry = CatalogClient(catalog_url).get_dataset(tiers.catalog_name(dataset.config.name, tier))
@@ -568,7 +488,7 @@ def check_stale_catalog_gpu_layers(dataset: DataforgeDataset, converted: list[st
         return
     reg_urls = {r["rerun_segment_id"]: {n: Path(unquote(urlparse(u).path)).resolve() for n, u in zip(r["rerun_layer_names"], r["rerun_storage_urls"], strict=True)} for r in entry.segment_table().select("rerun_segment_id", "rerun_layer_names", "rerun_storage_urls").to_arrow_table().to_pylist()}
     prefix = f"{dataset.config.name}__"
-    stale = [f"  {rid}/{layer}: catalog has {reg.name}, local rebuilt {local}" for rid in converted if rid in reg_urls for layer in dataset.gpu_layer_properties if (reg := reg_urls[rid].get(layer)) is not None and reg != (local := dataset.targets(SequenceIdentity(dataset.config.name, tuple(rid.removeprefix(prefix).split("__"))))[layer].resolve()) and local.is_file()]
+    stale = [f"  {rid}/{layer}: catalog has {reg.name}, local rebuilt {local}" for rid in converted if rid in reg_urls for layer in checked_layers if (reg := reg_urls[rid].get(layer)) is not None and reg != (local := dataset.targets(SequenceIdentity(dataset.config.name, tuple(rid.removeprefix(prefix).split("__"))))[layer].resolve()) and local.is_file()]
     if stale:
         raise SystemExit("catalog already has an older GPU layer registered (SKIP would leave it stale); run `dataforge-register --replace`:\n" + "\n".join(stale))
 
@@ -623,7 +543,7 @@ def main(config: Config) -> None:
         gpu_sequences: tuple[str, ...] | None = tuple(overlap.converted) if dataset.gpu_reads_raw else done.sequences
         command: list[str] = dataset.gpu_command(gpu_sequences)
         steps.append((dataset.gpu_step, lambda: subprocess.run(command, check=True)))
-        if dataset.gpu_layer_properties:
+        if any(spec.properties for spec in dataset.gpu_layer_specs.values()):
             steps.append(("catalog GPU check", lambda: check_stale_catalog_gpu_layers(done.setup(), overlap.converted, tier=config.tier, catalog_url=config.catalog_url)))
         if dataset.gpu_reads_raw and not config.keep_raw:  # convert kept the raw for the GPU step; it goes once that step ran
             steps.append(("raw cleanup", lambda: remove_converted_raw(done.setup(), overlap.converted)))

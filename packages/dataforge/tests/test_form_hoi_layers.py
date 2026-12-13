@@ -252,3 +252,64 @@ def test_missing_record_datetime_writes_typed_empty_string(tmp_path: Path, monke
     assert "record_datetime" in batch.schema.names
     assert batch.schema.field("record_datetime").type == pa.list_(pa.string())
     assert batch.column("record_datetime").to_pylist() == [[""]]
+
+
+def test_floor_rebuild_succeeds_with_raw_dir_absent_and_checks_collisions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both ``form_hoi_floor`` and ``FormHoiDataset.convert`` rebuild a missing ``floor`` layer from ``base`` alone
+    when the raw directory is completely absent, and validate concurrent writes on collision."""
+    import shutil
+
+    from dataforge import paths
+    from dataforge.apis import form_hoi_floor
+    from dataforge.datasets import form_hoi_layers, form_hoi_source
+    from dataforge.datasets.form_hoi import FormHoiConfig, FormHoiDataset
+    from dataforge.identity import SequenceIdentity
+
+    raw_root: Path = tmp_path / "raw"
+    out_root: Path = tmp_path / "out"
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(out_root))
+    episode_dir: Path = make_episode(raw_root)
+    episode = form_hoi_source.read_episode(episode_dir)
+    identity: SequenceIdentity = SequenceIdentity("form-hoi", (episode.sequence_id,))
+    monkeypatch.setattr(form_hoi_layers, "log_video_stream", lambda *args, **kwargs: episode.count)
+
+    base_path: Path = paths.rrd_path(out_root, layer=paths.BASE_LAYER, identity=identity)
+    base_path.parent.mkdir(parents=True, exist_ok=True)
+    with rr.RecordingStream("dataforge", recording_id=identity.recording_id) as rec:
+        rec.save(base_path, write_footer=True)
+        form_hoi_layers.write_base(rec, episode, identity)
+
+    # Delete the raw directory completely before any floor rebuild runs.
+    shutil.rmtree(raw_root)
+    assert not raw_root.exists()
+
+    # 1. Standalone CLI rebuilds floor from base alone.
+    form_hoi_floor.main(form_hoi_floor.Config(dataset=FormHoiConfig(root=raw_root), force=False))
+    floor_path: Path = paths.rrd_path(out_root, layer=form_hoi_layers.FLOOR_LAYER, identity=identity)
+    assert floor_path.is_file()
+    assert form_hoi_layers.floor_layer_problem(floor_path, recording_id=identity.recording_id) is None
+
+    # 2. Collision with a valid floor skips cleanly; collision with a wrong recording_id raises.
+    ds: FormHoiDataset = FormHoiConfig(root=raw_root).setup()
+    assert form_hoi_layers.publish_floor(ds, identity, base_path, floor_path) is False
+    bad_floor: Path = tmp_path / "bad_floor.rrd"
+    with rr.RecordingStream("dataforge", recording_id="form-hoi__other") as rec:
+        rec.save(bad_floor, write_footer=True)
+        form_hoi_layers.write_floor(rec, base_path)
+    with pytest.raises(RuntimeError, match="concurrent write left invalid floor"):
+        form_hoi_layers.publish_floor(ds, identity, base_path, bad_floor)
+
+    # 3. FormHoiDataset.convert skips read_episode when only floor is pending (raw dir absent).
+    floor_path.unlink()
+    for layer in ds.layers:
+        if layer in (paths.BASE_LAYER, form_hoi_layers.FLOOR_LAYER, "soma"):
+            continue
+        other: Path = paths.rrd_path(out_root, layer=layer, identity=identity)
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_bytes(b"existing")
+    ds.convert(identity, raw_root / episode.sequence_id, force=False)
+    assert floor_path.is_file()
+    assert form_hoi_layers.floor_layer_problem(floor_path, recording_id=identity.recording_id) is None
