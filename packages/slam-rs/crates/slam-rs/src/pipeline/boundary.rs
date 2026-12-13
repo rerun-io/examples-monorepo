@@ -365,3 +365,132 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn recovery_anchors_a_new_world_at_the_last_good_pose() {
+        let mut guard = MonoRecovery::default();
+        let mut p = VioPose {
+            world_from_rig: [1., 0., 0., 0., 0., 0., 1.],
+            velocity: [0.; 3],
+            accel_bias: [0.; 3],
+            gyro_bias: [0.; 3],
+        };
+        assert!(guard.check(&mut p).is_ok());
+        p.world_from_rig[0] = 2.;
+        assert!(matches!(guard.check(&mut p), Err(Divergence::Jump(_))));
+        p.world_from_rig[0] = 0.2;
+        assert!(guard.check(&mut p).is_ok());
+        assert_eq!(p.world_from_rig[0], 1.);
+        p.world_from_rig[0] = 0.3;
+        assert!(guard.check(&mut p).is_ok());
+        assert!((p.world_from_rig[0] - 1.1).abs() < 1e-10);
+    }
+}
+
+/// A reset discards the local estimator, but the replay keeps one world frame.
+#[derive(Debug, Default)]
+pub struct MonoRecovery {
+    last: Option<VioPose>,
+    last_world: Option<crate::lie::Se3<f64>>,
+    align: Option<crate::lie::Se3<f64>>,
+    restart: bool,
+    imu: std::collections::VecDeque<(i64, f64, f64)>,
+    hold: Option<[f64; 3]>,
+    shock_until: Option<i64>,
+    pub resets: Vec<(i64, Divergence)>,
+}
+
+impl MonoRecovery {
+    pub fn push_imu(&mut self, t: i64, g: [f64; 3], a: [f64; 3]) {
+        self.imu.push_back((
+            t,
+            nalgebra::Vector3::from(g).norm_squared(),
+            nalgebra::Vector3::from(a).norm(),
+        ));
+        while self.imu.front().is_some_and(|s| s.0 < t - 1_000_000_000) {
+            self.imu.pop_front();
+        }
+    }
+
+    fn check(&mut self, p: &mut VioPose) -> Result<(), Divergence> {
+        if let Some(reason) = p.divergence(
+            if self.restart {
+                None
+            } else {
+                self.last.as_ref()
+            },
+            &DivergenceLimits::default(),
+        ) {
+            self.restart = true;
+            self.hold = None;
+            return Err(reason);
+        }
+        let pose = pose_from_xyzw(&p.world_from_rig).ok_or(Divergence::NonFinite)?;
+        if self.restart {
+            self.align = self.last_world.map(|last| last * pose.inverse());
+            self.restart = false;
+        }
+        self.last = Some(*p);
+        if let Some(transform) = self.align {
+            p.world_from_rig = pose_to_xyzw(&(transform * pose));
+            p.velocity = (transform.rotation * nalgebra::Vector3::from(p.velocity)).into();
+        }
+        self.last_world = pose_from_xyzw(&p.world_from_rig);
+        Ok(())
+    }
+
+    /// Return a reset reason to the owner, which also owns the IMU feed cursor.
+    pub fn inspect(&mut self, result: &mut VioResult) -> Option<Divergence> {
+        let pose = result.pose.as_mut()?;
+        let t = result.t_ns;
+        if let Err(reason) = self.check(pose) {
+            self.restart = true;
+            self.resets.push((t, reason));
+            result.pose = None;
+            result.status = VioStatus::NoVisualFeatures;
+            return Some(reason);
+        }
+        let mut n = 0.;
+        let (mut energy, mut sum, mut squares) = (0., 0., 0.);
+        for &(_, g, a) in self
+            .imu
+            .iter()
+            .filter(|s| s.0 >= t - 500_000_000 && s.0 <= t)
+        {
+            n += 1.;
+            energy += g;
+            sum += a;
+            squares += a * a;
+        }
+        if n >= 5. {
+            let std = (squares / n - (sum / n).powi(2)).max(0.).sqrt();
+            let rate = (energy / n).sqrt();
+            if std > 3. {
+                self.shock_until = Some(t + 500_000_000);
+            }
+            if self.shock_until.is_some_and(|end| t < end) {
+                self.hold = None;
+                result.pose = None;
+                result.status = VioStatus::NoVisualFeatures;
+                return None;
+            }
+            if rate > 0.5 || std > 0.5 || nalgebra::Vector3::from(pose.velocity).norm() > 0.25 {
+                self.hold = None;
+            } else if rate < 0.1 && std < 0.15 && self.hold.is_none() {
+                self.hold = Some([
+                    pose.world_from_rig[0],
+                    pose.world_from_rig[1],
+                    pose.world_from_rig[2],
+                ]);
+            }
+            if let Some(position) = self.hold {
+                pose.world_from_rig[..3].copy_from_slice(&position);
+                pose.velocity = [0.; 3];
+            }
+        }
+        None
+    }
+}

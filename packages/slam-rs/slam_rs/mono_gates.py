@@ -101,7 +101,7 @@ class Score:
 def score(name: str, clip: Clip, folder: Path, tr: Times, pr: Points, span: int, r2: bool = False) -> Score:
     rows = np.loadtxt(folder / "poses.csv", delimiter=",", skiprows=1, ndmin=2)
     if r2:
-        resets = int(np.any(rows[:, 1] == 6))
+        resets = (folder / "log").read_text().count("watchdog restart")
         wall = float(rows[:, 9].sum() / 1000)
         rows = rows[rows[:, 1] == 1][:, [0, 2, 3, 4]]
     else:

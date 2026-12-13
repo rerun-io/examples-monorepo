@@ -410,10 +410,17 @@ impl InertialBootstrap {
             gravity_magnitude: self.gravity_magnitude,
             gyro_bias_prior: self.gyro_bias_prior,
         };
-        Ok((
-            solve_inertial_init(&problem, &self.options.solver)?,
-            tracks.len(),
-        ))
+        let mut outcome = solve_inertial_init(&problem, &self.options.solver)?;
+        // Rotor vibration can pass both inertial tests without enough translation to triangulate.
+        if self.calibration.t_i_c.len() == 1
+            && self.window_ns < 1_000_000_000
+            && outcome
+                .accepted()
+                .is_some_and(|s| s.positions_body0.last().is_some_and(|p| p.norm() < 0.03))
+        {
+            outcome.verdict = InitVerdict::Rejected(RejectReason::AtRest);
+        }
+        Ok((outcome, tracks.len()))
     }
 
     fn record(&mut self, outcome: &InertialInitOutcome, tracks: usize) {
