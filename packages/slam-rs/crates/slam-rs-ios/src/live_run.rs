@@ -92,6 +92,8 @@ pub struct LiveRun {
     frames_in: AtomicU64,
     dropped_busy: Arc<AtomicU64>,
     arkit_last: Mutex<Option<Vector3<f64>>>,
+    /// The first frame's K and the largest change from it so far, percent (`live::k_spread_pct`).
+    k_spread: Arc<Mutex<(Option<[f64; 4]>, f64)>>,
     worker: Mutex<Option<std::thread::JoinHandle<serde_json::Value>>>,
 }
 
@@ -121,15 +123,17 @@ impl LiveRun {
             ..LiveStatus::default()
         }));
         let dropped_busy = Arc::new(AtomicU64::new(0));
+        let k_spread = Arc::new(Mutex::new((None, 0.0)));
         // A short queue absorbs the tracker's occasional slow frame (bootstrap, keyframes); a frame that finds it full is
         // dropped, so latency stays under three frame periods.
         let (frames, rx) = sync_channel(FRAME_QUEUE);
         let worker = {
-            let (imu, status, dropped_busy, layers) = (imu.clone(), status.clone(), dropped_busy.clone(), layers.clone());
+            let (imu, status, dropped_busy, layers, k_spread) =
+                (imu.clone(), status.clone(), dropped_busy.clone(), layers.clone(), k_spread.clone());
             std::thread::Builder::new()
                 .name("slam-live".to_owned())
                 .spawn(move || {
-                    let mut worker = Worker::new(config, request, layers, imu, status.clone(), dropped_busy);
+                    let mut worker = Worker::new(config, request, layers, imu, status.clone(), dropped_busy, k_spread);
                     if let Err(error) = worker.run(rx) {
                         lock(&status).error = Some(error.clone());
                         log::warn!("slam-rs live: {error}");
@@ -147,6 +151,7 @@ impl LiveRun {
             frames_in: AtomicU64::new(0),
             dropped_busy,
             arkit_last: Mutex::new(None),
+            k_spread,
             worker: Mutex::new(Some(worker)),
         })
     }
@@ -181,6 +186,11 @@ impl LiveRun {
         arkit: Option<[f32; 16]>,
     ) -> Result<bool, String> {
         self.frames_in.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut spread = lock(&self.k_spread);
+            let first = *spread.0.get_or_insert([k.fx, k.fy, k.cx, k.cy]);
+            spread.1 = spread.1.max(crate::live::k_spread_pct(&first, &[k.fx, k.fy, k.cx, k.cy]));
+        }
         let pose = self.layers.frame(t_ns, [k.fx, k.fy, k.cx, k.cy], [width, height], arkit.as_ref());
         let arkit_position = pose.map(|(t, _)| t);
         if let Some(position) = arkit_position {
@@ -260,6 +270,7 @@ struct Worker {
     counters: [u64; 4],
     /// The estimator has reported a pose since its last start or reset.
     tracked_in_world: bool,
+    k_spread: Arc<Mutex<(Option<[f64; 4]>, f64)>>,
 }
 
 impl Worker {
@@ -270,6 +281,7 @@ impl Worker {
         imu: Arc<ImuFeed>,
         status: Arc<Mutex<LiveStatus>>,
         dropped_busy: Arc<AtomicU64>,
+        k_spread: Arc<Mutex<(Option<[f64; 4]>, f64)>>,
     ) -> Self {
         Self {
             config,
@@ -286,6 +298,7 @@ impl Worker {
             started: None,
             counters: [0; 4],
             tracked_in_world: false,
+            k_spread,
         }
     }
 
@@ -458,7 +471,8 @@ impl Worker {
             .with_component_from_data("fps", number(status.fps))
             .with_component_from_data("track_ms_p50", number(status.track_ms_p50))
             .with_component_from_data("track_ms_p95", number(status.track_ms_p95))
-            .with_component_from_data("seconds", number(status.seconds));
+            .with_component_from_data("seconds", number(status.seconds))
+            .with_component_from_data("k_spread_pct", number(lock(&self.k_spread).1));
         if let Some(d) = &drift {
             numbers = numbers
                 .with_component_from_data("arkit_pairs", integer(d.pairs as i64))

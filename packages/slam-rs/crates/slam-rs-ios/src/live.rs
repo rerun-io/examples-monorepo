@@ -151,6 +151,12 @@ pub fn downscale_area(plane: &[u8], width: usize, height: usize, stride: usize, 
     Ok(out)
 }
 
+/// The largest relative change of `[fx, fy, cx, cy]` from the run's first K, in percent: focus moves the intrinsics,
+/// and the estimator keeps the first frame's, so a run states how far they moved.
+pub fn k_spread_pct(first: &[f64; 4], k: &[f64; 4]) -> f64 {
+    first.iter().zip(k).map(|(a, b)| ((b - a) / a).abs() * 100.0).fold(0.0, f64::max)
+}
+
 /// The downscale factor that brings a sensor frame to about 640 px wide, the phone configuration's frame size.
 pub fn downscale_factor(width: usize) -> usize {
     (width / 640).max(1)
@@ -396,6 +402,14 @@ mod tests {
         assert!(downscale_area(&plane[..10], 6, 3, 8, 3).is_err());
         assert_eq!(downscale_factor(1920), 3);
         assert_eq!(downscale_factor(320), 1);
+    }
+
+    #[test]
+    fn the_k_spread_is_the_largest_relative_change() {
+        let first = [1500.0, 1500.0, 960.0, 720.0];
+        assert_eq!(k_spread_pct(&first, &first), 0.0);
+        let spread = k_spread_pct(&first, &[1531.5, 1500.0, 960.0, 720.0]);
+        assert!((spread - 2.1).abs() < 1e-9, "{spread}");
     }
 
     #[test]

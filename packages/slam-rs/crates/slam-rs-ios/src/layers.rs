@@ -145,7 +145,10 @@ impl Layers {
         }
     }
 
+    /// A stream's time cursor belongs to the calling thread, and iOS runs the camera and CoreMotion queues on shared
+    /// threads: a row would inherit the last frame's `frame_index` unless every write starts from a cleared cursor.
     fn set_time(&self, rec: &RecordingStream, t_ns: i64, frame: Option<i64>) {
+        rec.reset_time();
         rec.set_time(TIMELINE, std::time::Duration::from_nanos((t_ns - self.start_ns).max(0) as u64));
         if let Some(frame) = frame {
             rec.set_time_sequence(FRAME_INDEX, frame);
@@ -404,6 +407,26 @@ mod tests {
         let slam = &logged_entities(&storages)[4];
         assert!(slam.iter().any(|e| e == RIG), "the rig (and its frustum) must move: {slam:?}");
         assert!(slam.iter().any(|e| e == &format!("{RUN}/rig")));
+    }
+
+    #[test]
+    fn an_imu_row_after_a_frame_on_the_same_thread_has_no_frame_index() {
+        let (layers, storages) = memory_layers(0);
+        layers.frame(10, [500.0, 500.0, 320.0, 240.0], [640, 480], None);
+        layers.imu(false, 20, [0.0; 3]);
+        layers.flush();
+        let gyro_timelines: Vec<Vec<String>> = storages[0]
+            .take()
+            .iter()
+            .filter_map(|msg| match msg {
+                rerun::log::LogMsg::ArrowMsg(_, arrow) => re_chunk::Chunk::from_arrow_msg(arrow).ok(),
+                _ => None,
+            })
+            .filter(|chunk| chunk.entity_path().to_string() == format!("{IMU}/gyro"))
+            .map(|chunk| chunk.timelines().keys().map(|t| t.to_string()).collect())
+            .collect();
+        assert!(!gyro_timelines.is_empty());
+        assert!(gyro_timelines.iter().all(|t| !t.iter().any(|name| name == FRAME_INDEX)), "{gyro_timelines:?}");
     }
 
     #[test]

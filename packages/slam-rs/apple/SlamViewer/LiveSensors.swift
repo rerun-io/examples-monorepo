@@ -125,6 +125,10 @@ final class CameraSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private let queue = DispatchQueue(label: "slam-camera")
     private var savedK: [Double]?
     private var reported = false
+    private var device: AVCaptureDevice?
+    /// Uptime of the first frame; frames wait until the first autofocus settles (at most a second) and the lens is locked.
+    private var focusStarted: TimeInterval?
+    private var focusLocked = false
 
     static func unavailable() -> String? {
         AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) == nil ? "no back wide camera on this device" : nil
@@ -156,8 +160,11 @@ final class CameraSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
                 device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
             }
-            // Focus once on the scene, then hold (focus moves the intrinsics; the estimator keeps the first frame's).
+            // Focus once on the scene; captureOutput locks the lens there before any frame reaches slam-rs (focus moves
+            // K by up to 2 %, walk-1, and the estimator keeps the first frame's K).
             if device.isFocusModeSupported(.autoFocus) { device.focusMode = .autoFocus }
+            self.device = device
+            focusStarted = nil
             // Indoor auto exposure picks up to 1/30 s and smears features in hand-held motion; cap it.
             device.activeMaxExposureDuration = CMTime(value: 1, timescale: 250)
             device.unlockForConfiguration()
@@ -188,6 +195,19 @@ final class CameraSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        if !focusLocked, let device {
+            let now = ProcessInfo.processInfo.systemUptime
+            let started = focusStarted ?? now
+            focusStarted = started
+            if device.isAdjustingFocus && now - started < 1.0 { return }
+            if (try? device.lockForConfiguration()) != nil {
+                if device.isFocusModeSupported(.locked) { device.setFocusModeLocked(lensPosition: device.lensPosition) }
+                device.unlockForConfiguration()
+            }
+            focusLocked = true
+            FileHandle.standardError.write(Data("SLAMIOS camera focus locked lens_position=\(device.lensPosition) after \(String(format: "%.2f", now - started)) s\n".utf8))
+            return
+        }
         var k = savedK
         var source = "arkit-saved"
         if let data = CMGetAttachment(sampleBuffer, key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, attachmentModeOut: nil) as? Data,
