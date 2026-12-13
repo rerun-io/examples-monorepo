@@ -52,3 +52,80 @@ targets:
           - "CoreGraphics"
           - "-framework"
           - "Foundation"
+  SlamViewer:
+    type: application
+    platform: iOS
+    configFiles:
+      Debug: Signing.xcconfig
+      Release: Signing.xcconfig
+    sources:
+      - path: SlamViewer
+        excludes: ["Info.plist"]
+      - path: Resources
+        optional: true
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: SlamViewer
+        PRODUCT_BUNDLE_IDENTIFIER: com.emve.SlamViewer
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: SlamViewer/Info.plist
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-ObjC"
+          # Two Rust std copies (each with rust_eh_personality), C++ and ObjC exceed compact unwind's three
+          # personality slots; DWARF unwind tables (__eh_frame) still unwind panics.
+          - "-Wl,-no_compact_unwind"
+          - "$(SLAM_VIEWER_OBJ)"
+          - "$(RERUN_IOS_LIB)"
+          - "-liconv"
+          - "-lz"
+          - "-lresolv"
+          - "-lc++"
+          - "-framework"
+          - "UIKit"
+          - "-framework"
+          - "Foundation"
+          - "-framework"
+          - "AVFoundation"
+          - "-framework"
+          - "CoreAudio"
+          - "-framework"
+          - "Metal"
+          - "-framework"
+          - "MetalKit"
+          - "-framework"
+          - "QuartzCore"
+          - "-framework"
+          - "CoreGraphics"
+          - "-framework"
+          - "CoreFoundation"
+          - "-framework"
+          - "CoreText"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "SystemConfiguration"
+          - "-framework"
+          - "IOSurface"
+          - "-framework"
+          - "AudioToolbox"
+          - "-framework"
+          - "CoreVideo"
+          - "-framework"
+          - "CoreMedia"
+          - "-framework"
+          - "VideoToolbox"
+          - "-framework"
+          - "ImageIO"
+          - "-framework"
+          - "UniformTypeIdentifiers"
+          - "-framework"
+          - "GameController"
+          - "-framework"
+          - "CoreHaptics"
+          - "-framework"
+          - "Network"

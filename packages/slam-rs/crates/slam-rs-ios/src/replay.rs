@@ -174,11 +174,24 @@ pub fn summary_line(report: &serde_json::Value) -> String {
     )
 }
 
+/// One tracked frameset, handed to the observer after its track call (outside `track_ms`).
+pub struct FrameEvent<'a> {
+    pub index: usize,
+    pub t_ns: i64,
+    /// Camera 0's image, `resolution` gray8.
+    pub gray: &'a [u8],
+    pub resolution: (usize, usize),
+    /// The estimate this call returned and its time (a lagged estimator may answer for an earlier frame).
+    pub world_from_rig: Option<(i64, [f64; 7])>,
+    pub track_ms: f64,
+    pub vio: &'a Vio<f32>,
+}
+
 pub fn replay<R: std::io::Read>(
     input: ReplayInput<R>,
     request: &ReplayRequest,
     progress: &Progress,
-    mut on_pose: impl FnMut(i64, &[f64; 7]),
+    mut observe: impl FnMut(&FrameEvent<'_>) -> Result<(), String>,
 ) -> Result<serde_json::Value, String> {
     let ReplayInput {
         clip,
@@ -283,9 +296,21 @@ pub fn replay<R: std::io::Read>(
         );
         if let Some(pose) = &result.pose {
             raw.push((result.t_ns, pose.world_from_rig));
-            on_pose(result.t_ns, &pose.world_from_rig);
             progress.tracked.fetch_add(1, Ordering::Relaxed);
         }
+        let (w, h) = clip.resolution_wh[0];
+        observe(&FrameEvent {
+            index: frame,
+            t_ns,
+            gray: &current[..w * h],
+            resolution: (w, h),
+            world_from_rig: result
+                .pose
+                .as_ref()
+                .map(|pose| (result.t_ns, pose.world_from_rig)),
+            track_ms: elapsed_ms,
+            vio: &vio,
+        })?;
         progress.frames.store(frame + 1, Ordering::Relaxed);
         progress
             .last_track_us
@@ -295,7 +320,6 @@ pub fn replay<R: std::io::Read>(
         && let Some(pose) = &result.pose
     {
         raw.push((result.t_ns, pose.world_from_rig));
-        on_pose(result.t_ns, &pose.world_from_rig);
     }
     let total_wall_s = started.elapsed().as_secs_f64();
     let wall_s = (total_wall_s - frames.read_s()).max(0.0);
