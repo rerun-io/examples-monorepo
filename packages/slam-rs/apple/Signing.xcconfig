@@ -1,3 +1,7 @@
 // The team id lives in the git-ignored Signing.local.xcconfig (DEVELOPMENT_TEAM = <id>).
 #include? "Signing.local.xcconfig"
 SLAM_LIB_DIR = $(PROJECT_DIR)/../../../target/aarch64-apple-ios/release
+// SlamViewer links slam-rs (pre-linked with only its C symbols exported, see scripts/build-viewer.sh) beside the
+// rerun-ios-native viewer's static library.
+SLAM_VIEWER_OBJ = $(PROJECT_DIR)/build/viewer/slam_rs_ios_viewer.o
+RERUN_IOS_LIB = /Volumes/cvbuild/rerun-ios-native/target/aarch64-apple-ios/release/librerun_ios.a

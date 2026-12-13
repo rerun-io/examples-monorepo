@@ -5,12 +5,16 @@
 pub mod clip;
 pub mod replay;
 pub mod stream;
+#[cfg(feature = "viewer")]
+pub mod viewer;
+#[cfg(feature = "viewer")]
+pub mod viz;
 
 use replay::{Progress, ReplayRequest};
 use std::ffi::{CStr, CString, c_char};
 use std::sync::atomic::Ordering;
 
-static PROGRESS: Progress = Progress::new();
+pub(crate) static PROGRESS: Progress = Progress::new();
 
 /// The GPU runtime reports why a probe or a device failed through `log`; an iOS app has no logger, so these lines
 /// go to stderr (the devicectl console). `SLAM_IOS_LOG=info|debug` widens it.
@@ -37,7 +41,7 @@ impl log::Log for StderrLogger {
 
 static LOGGER: StderrLogger = StderrLogger;
 
-fn init_logger() {
+pub(crate) fn init_logger() {
     if log::set_logger(&LOGGER).is_ok() {
         let level = match std::env::var("SLAM_IOS_LOG").as_deref() {
             Ok("debug") => log::LevelFilter::Debug,
@@ -109,7 +113,7 @@ pub fn run_json(request_json: &str) -> String {
                     replay::load_dir(dir, &request)?,
                     &request,
                     &PROGRESS,
-                    |_, _| {},
+                    |_| Ok(()),
                 ),
                 (None, Some(url), Some(segment)) => {
                     let config = clip::read_text(&request.config)?;
@@ -117,7 +121,7 @@ pub fn run_json(request_json: &str) -> String {
                         stream::load(url, segment, config)?,
                         &request,
                         &PROGRESS,
-                        |_, _| {},
+                        |_| Ok(()),
                     )
                 }
                 _ => Err("request: give clip_dir, or stream_url and segment".to_owned()),

@@ -15,11 +15,14 @@ workspace = true
 [features]
 # The CubeCL frontend through wgpu (Metal on Apple devices).
 gpu-wgpu = ["slam-rs/gpu-wgpu", "dep:wgpu"]
+# SlamViewer: log the replay to a Rerun gRPC server inside the app, for the native viewer in the same process.
+viewer = ["dep:rerun"]
 
 [dependencies]
 slam-rs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
+rerun = { workspace = true, optional = true, features = ["sdk", "server"] }
 # Only to name the adapter in the summary; the same wgpu that CubeCL runs on (unified with kornia-staging-gpu).
 wgpu = { version = "30", optional = true, default-features = false }
