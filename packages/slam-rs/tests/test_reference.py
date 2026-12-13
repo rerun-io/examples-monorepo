@@ -288,7 +288,9 @@ def test_euroc_records_the_device_clock_in_video_time() -> None:
 
     MH_01_easy: the first cam0 frame at 1403636579758555392 ns, the capture start at 1403636579763555584 ns.
     """
-    assert _core.catalog_video_time_offset(1_403_636_579_758_555_392, 1_403_636_579_763_555_584) == 0
+    from slam_rs.catalog_feed import _video_time_offset_ns
+
+    assert _video_time_offset_ns(1_403_636_579_758_555_392, 1_403_636_579_763_555_584) == 0
 
 
 def test_tum_vi_has_its_own_tier_with_rootslams_four_groups_and_no_baseline(benchmarks: Benchmarks) -> None:

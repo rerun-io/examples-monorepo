@@ -4,23 +4,27 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from simplecv.catalog_rig_layout import CatalogComponent, parse_rig_layout
 from synthetic_segment import CAMERA_OFFSET_NS, CAPTURE_START_NS, FRAME_PERIOD_NS, FRAMES, NOISE, PER_FRAME_K1, write_segment
 
 from slam_rs import _core
-from slam_rs.catalog_feed import FeedOptions, LocalSegment, open_segment
+from slam_rs.catalog_feed import FeedOptions, LocalSegment, _select_vio_rig, _video_time_offset_ns, open_segment
 
 
 def test_the_layout_is_found_from_the_schema_alone() -> None:
     columns = [
-        ("/world/rig_00/cam_01/pinhole/video", "VideoStream:sample"),
-        ("/world/rig_00/cam_00/pinhole/video", "VideoStream:sample"),
-        ("/world/rig_00/imu_00/gyro", "Scalars:scalars"),
-        ("/world/rig_00/imu_00/accel", "Scalars:scalars"),
-        ("/preview/world/rig_00/cam_07/pinhole/video", "VideoStream:sample"),
+        CatalogComponent.parse(entity, comp, False)
+        for entity, comp in [
+            ("/world/rig_00/cam_01/pinhole/video", "VideoStream:sample"),
+            ("/world/rig_00/cam_00/pinhole/video", "VideoStream:sample"),
+            ("/world/rig_00/imu_00/gyro", "Scalars:scalars"),
+            ("/world/rig_00/imu_00/accel", "Scalars:scalars"),
+            ("/preview/world/rig_00/cam_07/pinhole/video", "VideoStream:sample"),
+        ]
     ]
-    assert _core.catalog_rig_layout(columns) == ("/world/rig_00", ["/world/rig_00/cam_00", "/world/rig_00/cam_01"], "/world/rig_00/imu_00")
+    assert _select_vio_rig(parse_rig_layout(columns)) == ("/world/rig_00", ["/world/rig_00/cam_00", "/world/rig_00/cam_01"], "/world/rig_00/imu_00")
     with pytest.raises(ValueError, match="no rig has both a video camera"):
-        _core.catalog_rig_layout(columns[:2])
+        _select_vio_rig(parse_rig_layout(columns[:2]))
 
 
 def test_the_frameset_tolerance_comes_from_the_stamps() -> None:
@@ -31,10 +35,10 @@ def test_the_frameset_tolerance_comes_from_the_stamps() -> None:
 
 def test_the_video_time_origin_comes_from_the_capture_start() -> None:
     # MSD counts from its capture start; RoboCap and EuRoC record the device clock itself.
-    assert _core.catalog_video_time_offset(0, 5_422_527_461_389) == 5_422_527_461_389
-    assert _core.catalog_video_time_offset(113_616_973_168, 113_677_029_000) == 0
+    assert _video_time_offset_ns(0, 5_422_527_461_389) == 5_422_527_461_389
+    assert _video_time_offset_ns(113_616_973_168, 113_677_029_000) == 0
     with pytest.raises(ValueError, match="start_time_ns"):
-        _core.catalog_video_time_offset(0, None)
+        _video_time_offset_ns(0, None)
 
 
 def test_channels_on_one_clock_pair_as_stored_and_others_are_interpolated() -> None:
@@ -43,11 +47,6 @@ def test_channels_on_one_clock_pair_as_stored_and_others_are_interpolated() -> N
     np.testing.assert_array_equal(same.accel_m_s2, np.full((3, 3), 2.0))
     shifted = _core.catalog_pair_imu(gyro_t, np.ones((3, 3)), gyro_t - 5, np.array([[0.0] * 3, [1.0] * 3, [2.0] * 3]))
     np.testing.assert_allclose(shifted.accel_m_s2[:, 0], [0.5, 1.5])
-
-
-def test_per_frame_intrinsics_take_the_median() -> None:
-    median, deviation = _core.catalog_median_rows([[1.0, 4.0], [2.0, 4.0], [9.0, 4.0]])
-    assert (median, deviation) == ([2.0, 4.0], 7.0)
 
 
 @pytest.mark.integration

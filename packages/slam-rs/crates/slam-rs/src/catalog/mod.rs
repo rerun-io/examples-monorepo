@@ -406,29 +406,6 @@ pub fn frameset_tolerance_ns(cameras: &[&[i64]]) -> Result<i64, CatalogError> {
     Ok((shortest - 1) / 2)
 }
 
-/// What to add to `video_time` to get the capture clock (`property:capture:start_time_ns`): 0 when `video_time`
-/// already is that clock, the start time when `video_time` counts from it.
-///
-/// The first video stamp says which: it sits near the start time on the capture clock (RoboCap starts 60 ms before
-/// it, EuRoC on it) and near zero on a relative timeline (MSD).
-pub fn video_time_offset_ns(
-    first_video_ns: i64,
-    capture_start_ns: Option<i64>,
-) -> Result<i64, CatalogError> {
-    let start = capture_start_ns.ok_or_else(|| {
-        CatalogError("the segment states no property:capture:start_time_ns, so whether video_time is the capture clock cannot be told".into())
-    })?;
-    let to_start = first_video_ns.abs_diff(start);
-    let to_zero = first_video_ns.unsigned_abs();
-    match to_start.cmp(&to_zero) {
-        std::cmp::Ordering::Less => Ok(0),
-        std::cmp::Ordering::Greater => Ok(start),
-        std::cmp::Ordering::Equal => Err(CatalogError(format!(
-            "video_time starts at {first_video_ns} ns, as far from 0 as from the capture start {start} ns"
-        ))),
-    }
-}
-
 /// Per-element median of per-frame values (numpy's: the mean of the two middle values for an even count), and the
 /// largest absolute deviation of any row from it.
 ///
@@ -754,26 +731,6 @@ mod tests {
         let other: &[i64] = &[1, 101, 201, 301];
         assert_eq!(frameset_tolerance_ns(&[same, other])?, 49);
         assert!(frameset_tolerance_ns(&[same, &[5]]).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn video_time_is_the_capture_clock_when_it_starts_near_the_capture_start()
-    -> Result<(), CatalogError> {
-        // RoboCap: 60 ms before the start; MSD: zero; EuRoC: on it.
-        assert_eq!(
-            video_time_offset_ns(113_616_973_168, Some(113_677_029_000))?,
-            0
-        );
-        assert_eq!(
-            video_time_offset_ns(0, Some(5_422_527_461_389))?,
-            5_422_527_461_389
-        );
-        assert_eq!(
-            video_time_offset_ns(1_403_636_579_758_555_392, Some(1_403_636_579_763_555_584))?,
-            0
-        );
-        assert!(video_time_offset_ns(0, None).is_err());
         Ok(())
     }
 

@@ -144,95 +144,13 @@ fn catalog_pair_imu<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (columns, rig=None, imu=None))]
-fn catalog_rig_layout(
-    columns: Vec<(String, String)>,
-    rig: Option<&str>,
-    imu: Option<&str>,
-) -> PyResult<(String, Vec<String>, String)> {
-    let columns: Vec<catalog::LayoutColumn<'_>> = columns
-        .iter()
-        .map(|(entity, component)| catalog::LayoutColumn { entity, component })
-        .collect();
-    let layout = catalog::rig_layout(&columns, rig, imu).map_err(value_error)?;
-    Ok((layout.rig, layout.cameras, layout.imu))
-}
-
-#[pyfunction]
-#[pyo3(signature = (cameras, names, wanted=None))]
-fn catalog_select_cameras(
-    cameras: Vec<String>,
-    names: Vec<Option<String>>,
-    wanted: Option<Vec<String>>,
-) -> PyResult<Vec<usize>> {
-    catalog::select_cameras(&cameras, &names, wanted.as_deref()).map_err(value_error)
-}
-
-#[pyfunction]
 fn catalog_frameset_tolerance(camera_t_ns: Vec<Vec<i64>>) -> PyResult<i64> {
     let cameras: Vec<&[i64]> = camera_t_ns.iter().map(Vec::as_slice).collect();
     catalog::frameset_tolerance_ns(&cameras).map_err(value_error)
 }
 
-#[pyfunction]
-#[pyo3(signature = (first_video_ns, capture_start_ns=None))]
-fn catalog_video_time_offset(first_video_ns: i64, capture_start_ns: Option<i64>) -> PyResult<i64> {
-    catalog::video_time_offset_ns(first_video_ns, capture_start_ns).map_err(value_error)
-}
-
-fn stored_transform(
-    translation: [f64; 3],
-    mat3x3: Option<[f64; 9]>,
-    quaternion_xyzw: Option<[f64; 4]>,
-    relation: Option<i64>,
-) -> catalog::StoredTransform {
-    catalog::StoredTransform {
-        mat3x3,
-        quaternion_xyzw,
-        translation,
-        relation,
-    }
-}
-
-#[pyfunction]
-#[pyo3(signature = (translation, mat3x3=None, quaternion_xyzw=None, relation=None))]
-fn catalog_imu_t_rig(
-    translation: [f64; 3],
-    mat3x3: Option<[f64; 9]>,
-    quaternion_xyzw: Option<[f64; 4]>,
-    relation: Option<i64>,
-) -> PyResult<[f64; 16]> {
-    stored_transform(translation, mat3x3, quaternion_xyzw, relation)
-        .sensor_t_rig()
-        .map_err(value_error)
-}
-
-#[pyfunction]
-#[pyo3(signature = (translation, mat3x3=None, quaternion_xyzw=None, relation=None))]
-fn catalog_child_from_parent(
-    translation: [f64; 3],
-    mat3x3: Option<[f64; 9]>,
-    quaternion_xyzw: Option<[f64; 4]>,
-    relation: Option<i64>,
-) -> PyResult<([f64; 9], [f64; 3])> {
-    stored_transform(translation, mat3x3, quaternion_xyzw, relation)
-        .child_from_parent()
-        .map_err(value_error)
-}
-
-#[pyfunction]
-fn catalog_median_rows(rows: Vec<Vec<f64>>) -> PyResult<(Vec<f64>, f64)> {
-    catalog::median_rows(&rows).map_err(value_error)
-}
-
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(catalog_rig_layout, module)?)?;
-    module.add_function(wrap_pyfunction!(catalog_select_cameras, module)?)?;
     module.add_function(wrap_pyfunction!(catalog_frameset_tolerance, module)?)?;
-    module.add_function(wrap_pyfunction!(catalog_video_time_offset, module)?)?;
-    module.add_function(wrap_pyfunction!(catalog_imu_t_rig, module)?)?;
-    module.add_function(wrap_pyfunction!(catalog_median_rows, module)?)?;
-    module.add_function(wrap_pyfunction!(catalog_child_from_parent, module)?)?;
     module.add_function(wrap_pyfunction!(catalog_camera_calib, module)?)?;
     module.add_function(wrap_pyfunction!(catalog_imu_calib, module)?)?;
     module.add_function(wrap_pyfunction!(catalog_frame_nearest_anchor, module)?)?;
