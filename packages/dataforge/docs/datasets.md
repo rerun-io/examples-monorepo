@@ -117,16 +117,10 @@ Inventory: [euroc.md](euroc.md#raw-inventory).
 
 ## FORM-HOI
 
-![FORM-HOI: the floor quad, the front camera depth cloud and the SOMA body in 3D, and the four colour views with SOMA over the person](media/datasets/form-hoi.webp)
+![FORM-HOI](media/datasets/form-hoi.webp)
 
-*`form-hoi__2026-03-31_14-27-09_wet_floor_sign_walk_around_04` at 15.5 s: the world with the floor quad, the front camera's
-depth cloud, the frustums and the SOMA body (top); the four colour views with SOMA over the person (bottom).*
-
-One person handles one object, filmed by four static stereo cameras (NVIDIA, 4,135 episodes, 61 objects, 22 persons).
-**Logged:** the four colour views, calibration, stereo depth (10-bit AV1 video), human and object masks, the object
-pose and textured mesh, the floor plane, the quality flags, SOMA body (mesh, joints, parameters) and MHR parameters.
-**Not logged yet:** the object symmetries, the interaction trim, the shipped MHR mesh and the upstream QA metrics.
-Inventory: [form-hoi.md](form-hoi.md#raw-inventory).
+Four static Hawk stereo cameras, one person handling one object (NVIDIA, 4,135 episodes, 61 objects, 22 persons).
+**Logged:** 4 colour views, calibration, 10-bit AV1 depth, human/object masks, object pose/mesh, floor quad, quality flags, SOMA body and MHR params. **Not logged:** symmetries, trim, shipped MHR mesh, QA metrics. Inventory: [form-hoi.md](form-hoi.md#raw-inventory).
 
 ## Gen-HumanEgo
 

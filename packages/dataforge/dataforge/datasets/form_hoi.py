@@ -7,7 +7,7 @@ import shutil
 import tarfile
 import tempfile
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
@@ -61,9 +61,8 @@ class EpisodeManifest:
             raise ValueError(f"invalid FORM-HOI manifest path in {self.files!r}")
 
 
-def _read_manifest(source: Path) -> EpisodeManifest | None:
-    m: Path = source / EXTRACTED_MANIFEST
-    if m.is_symlink():
+def _manifest(source: Path) -> EpisodeManifest | None:
+    if (m := source / EXTRACTED_MANIFEST).is_symlink():
         raise ValueError(f"refusing symlink manifest {m}")
     return decode(EpisodeManifest, m.read_text(), source=str(m)) if m.is_file() else None
 
@@ -71,31 +70,20 @@ def _read_manifest(source: Path) -> EpisodeManifest | None:
 def _owned_episode_files(source: Path) -> tuple[Path, ...]:
     if source.is_symlink():
         raise ValueError(f"refusing symlink episode directory {source}")
-    parsed = _read_manifest(source)
-    files: list[Path] = []
-    for cand in ([source / r for r in parsed.files] if parsed else fs.episode_files(source)):
-        if cand.exists() or cand.is_symlink():
-            paths.check_confined(cand, root=source)
-            if cand.is_file():
-                files.append(cand)
+    parsed = _manifest(source)
+    files = [c for c in ([source / r for r in parsed.files] if parsed else fs.episode_files(source)) if (c.exists() or c.is_symlink()) and (paths.check_confined(c, root=source) is None) and c.is_file()]
     meta = source / "hoi_metadata.yaml"
     return tuple([*(p for p in files if p == meta), *sorted(p for p in files if p != meta), *([source / EXTRACTED_MANIFEST] if parsed else [])])
 
 
 def _episode_complete(episode_dir: Path) -> bool:
-    if not episode_dir.is_dir() or episode_dir.is_symlink() or ((parsed := _read_manifest(episode_dir)) is not None and not parsed.files):
+    if not episode_dir.is_dir() or episode_dir.is_symlink() or ((parsed := _manifest(episode_dir)) is not None and not parsed.files):
         return False
     try:
         checks = [*(episode_dir / r for r in (parsed.files if parsed else ())), *fs.episode_files(episode_dir, require_depth_mkv=True)]
     except FileNotFoundError:
         return False
-    for cand in checks:
-        if not cand.exists() or cand.is_symlink():
-            return False
-        paths.check_confined(cand, root=episode_dir)
-        if not cand.is_file():
-            return False
-    return True
+    return all(c.exists() and not c.is_symlink() and paths.check_confined(c, root=episode_dir) is None and c.is_file() for c in checks)
 
 
 def sequence_group(sequence_id: str) -> str: return re.sub(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_|_\d+$", "", sequence_id)
@@ -119,15 +107,13 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
     gpu_layer_components: ClassVar[dict[str, dict[str, tuple[str, ...]]]] = {fb.SOMA_LAYER: {f"{schema.body_path(fb.SOMA_LAYER)}/mesh": ("Mesh3D:vertex_positions",), f"{schema.body_path(fb.SOMA_LAYER)}/joints": ("Points3D:positions",), f"{schema.body_path(fb.SOMA_LAYER)}/params": ("poses", "transl")}}
     gpu_layer_static: ClassVar[dict[str, dict[str, tuple[str, ...]]]] = {fb.SOMA_LAYER: {f"{schema.body_path(fb.SOMA_LAYER)}/mesh": ("Mesh3D:triangle_indices",)}}
 
-    def raw_lock(self, key: str) -> AbstractContextManager[None]:
-        @contextmanager
-        def _locked() -> Iterator[None]:
-            lock_dir = Path(tempfile.gettempdir()) / "dataforge-form-hoi-locks" / hashlib.sha256(str(self.config.root.resolve()).encode()).hexdigest()[:16]
-            lock_dir.mkdir(parents=True, exist_ok=True)
-            with (lock_dir / f"{key}.lock").open("w") as f:
-                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-                yield
-        return _locked()
+    @contextmanager
+    def raw_lock(self, key: str) -> Iterator[None]:
+        lock_dir = Path(tempfile.gettempdir()) / "dataforge-form-hoi-locks" / hashlib.sha256(str(self.config.root.resolve()).encode()).hexdigest()[:16]
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        with (lock_dir / f"{key}.lock").open("w") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            yield
 
     def gpu_command(self, sequences: tuple[str, ...] | None) -> list[str]:
         return ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", self.gpu_step, "--root", str(self.config.root.absolute()), *(("--sequences", *sequences) if sequences else ())]
@@ -159,7 +145,7 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
                     continue
                 if target.is_symlink():
                     raise ValueError(f"refusing symlink episode directory {target}")
-                partial, tar = Path(tempfile.mkdtemp(prefix=f".{key}.partial.", dir=root)), None
+                partial = Path(tempfile.mkdtemp(prefix=f".{key}.partial.", dir=root))
                 try:
                     tar = Path(hf_hub_download(fs.SOURCE_REPO, f"data/{key}.tar", repo_type="dataset", revision=fs.SOURCE_REVISION, local_dir=partial))
                     with tarfile.open(tar) as archive:
@@ -168,20 +154,16 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
                         archive.extractall(partial, filter="data")
                     extracted = partial / key
                     rels = tuple(sorted(p.relative_to(extracted).as_posix() for p in extracted.rglob("*") if p.is_file()))
-                    manifest_json = to_json(EpisodeManifest(files=rels))
+                    (extracted / EXTRACTED_MANIFEST).write_text(to_json(EpisodeManifest(files=rels)))
                     if not target.exists():
-                        (extracted / EXTRACTED_MANIFEST).write_text(manifest_json)
                         extracted.rename(target)
                     else:
-                        for rel in rels:
+                        for rel in (*rels, EXTRACTED_MANIFEST):
                             dest = target / rel
                             paths.check_confined(dest, root=target)
                             dest.parent.mkdir(parents=True, exist_ok=True)
                             (extracted / rel).replace(dest)
-                        (target / EXTRACTED_MANIFEST).write_text(manifest_json)
                 finally:
-                    if tar is not None:
-                        tar.unlink(missing_ok=True)
                     shutil.rmtree(partial, ignore_errors=True)
             print(f"{DATASET}: extracted {key} ({self.row_size(listed[key]) / 1e9:.2f} GB)")
 

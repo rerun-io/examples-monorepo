@@ -30,11 +30,6 @@ QUALITY_PATH, GROUND_PATH, FLOOR_LAYER, FLOOR_PATH = "/world/gt/quality/failure"
 DEPTH_LAYER, DEPTH_CAM, MM_PER_CODE, MASK_BATCH_FRAMES, MASK_ENCODE_THREADS = paths.DEPTH_LAYER, 1, 10.0, 64, 8
 DEPTH_METER: float = 1000.0 / MM_PER_CODE
 MASK_CLASSES: dict[str, tuple[int, tuple[int, int, int]]] = {"human": (1, (60, 140, 255)), "object": (2, (255, 170, 40))}
-_PROP_TYPES: dict[type, pa.DataType] = {bool: pa.bool_(), int: pa.int64(), float: pa.float64(), str: pa.string()}
-
-
-def _typed_props(recording: rr.RecordingStream, group: str, **items: str | int | float | pa.Array) -> None:
-    recording.send_property(group, rr.AnyValues(**{k: v if isinstance(v, pa.Array) else pa.array([v], type=_PROP_TYPES[type(v)]) for k, v in items.items()}))
 
 
 def write_base(recording: rr.RecordingStream, episode: FormHoiEpisode, identity: SequenceIdentity) -> None:
@@ -52,7 +47,7 @@ def write_base(recording: rr.RecordingStream, episode: FormHoiEpisode, identity:
     segs, meta = episode.failure_segments, episode.metadata
     rr.log(QUALITY_PATH, rr.AnyValues(segment_ids=pa.array([s.id for s in segs], type=pa.string()), categories=pa.array([s.failure_category for s in segs], type=pa.string()), reasons=pa.array([s.reason for s in segs], type=pa.string()), start_frames=pa.array([s.start_frame for s in segs], type=pa.int64()), end_frames=pa.array([s.end_frame for s in segs], type=pa.int64())), static=True, recording=recording)
     writing.send_capture_properties(recording, identity, num_frames=episode.count, num_cameras=len(episode.cameras), source_revision=SOURCE_REVISION, clock_source=CLOCK_SOURCE, source_resolution=pa.array(resolutions), task=meta.action_desc)
-    _typed_props(recording, "episode", object_id=meta.object.id, object_prompt=meta.object.prompt, person_id=meta.person.id, rig_name=meta.rig_name, calibration=meta.calib_seq_name, record_datetime=meta.record_datetime or "", failure_segments=len(segs), failure_frames=int(flagged.sum()), valid_object_poses=int(episode.pose_valid.sum()))
+    recording.send_property("episode", rr.AnyValues(object_id=meta.object.id, object_prompt=meta.object.prompt, person_id=meta.person.id, rig_name=meta.rig_name, calibration=meta.calib_seq_name, record_datetime=meta.record_datetime or "", failure_segments=len(segs), failure_frames=int(flagged.sum()), valid_object_poses=int(episode.pose_valid.sum())))
 
 
 def floor_inputs(base: Path) -> tuple[tuple[float, float, float, float], Float64[ndarray, "n 3"]]:
@@ -134,7 +129,7 @@ def write_depth_layer(recording: rr.RecordingStream, episode: FormHoiEpisode) ->
         if written != episode.count:
             raise ValueError(f"{episode.sequence_id}/{cam.name}: {written} depth frames, expected {episode.count}")
         total += written
-    _typed_props(recording, DEPTH_LAYER, decode="depth_m = 65535 / pixel - 1; pixel 0 = no depth", decode_source="github.com/AlexWUrobot/v2d-track1 reconstruction/modules/v2d_common/datatypes.py @ 04fba1fa", decode_status="verified on smoke (floor, cross-camera, body and object mesh)", num_frames=total, mm_per_code=MM_PER_CODE, range_m=pa.array([[MM_PER_CODE / 1000.0, dv.CODE_MAX / DEPTH_METER]], type=pa.list_(pa.float64())), source_step_mm_at_2m=source_step_mm(2.0), source_step_mm_at_8m=source_step_mm(8.0), value=f"z-depth along each view's optical axis, {MM_PER_CODE:g} mm per code; 0 is no depth; saturated at {dv.CODE_MAX / DEPTH_METER:.2f} m")
+    recording.send_property(DEPTH_LAYER, rr.AnyValues(decode="depth_m = 65535 / pixel - 1; pixel 0 = no depth", decode_source="github.com/AlexWUrobot/v2d-track1 reconstruction/modules/v2d_common/datatypes.py @ 04fba1fa", decode_status="verified on smoke (floor, cross-camera, body and object mesh)", num_frames=total, mm_per_code=MM_PER_CODE, range_m=pa.array([[MM_PER_CODE / 1000.0, dv.CODE_MAX / DEPTH_METER]], type=pa.list_(pa.float64())), source_step_mm_at_2m=source_step_mm(2.0), source_step_mm_at_8m=source_step_mm(8.0), value=f"z-depth along each view's optical axis, {MM_PER_CODE:g} mm per code; 0 is no depth; saturated at {dv.CODE_MAX / DEPTH_METER:.2f} m"))
     return total
 
 
@@ -179,5 +174,5 @@ def write_masks_layer(recording: rr.RecordingStream, episode: FormHoiEpisode) ->
             if written != episode.count:
                 raise ValueError(f"{episode.sequence_id}: {cam.view} has {written} mask frames, expected {episode.count}")
             total += written
-    _typed_props(recording, paths.MASKS_LAYER, encoding="EncodedSegmentationImage: indexed PNG of class ids at the source's full 1536x1152, lossless; 0 background, 1 human, 2 object (object where both source masks are set); labels in the AnnotationContext", kinds=pa.array([list(MASK_CLASSES)], type=pa.list_(pa.string())), num_frames=total)
+    recording.send_property(paths.MASKS_LAYER, rr.AnyValues(encoding="EncodedSegmentationImage: indexed PNG of class ids at the source's full 1536x1152, lossless; 0 background, 1 human, 2 object (object where both source masks are set); labels in the AnnotationContext", kinds=pa.array([list(MASK_CLASSES)], type=pa.list_(pa.string())), num_frames=total))
     return total

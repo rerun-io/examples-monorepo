@@ -24,6 +24,13 @@ RELEASE_FILES: tuple[str, ...] = ("hoi_metadata.yaml", "edex", "poses.npy", "pos
 def camera_name(view: str) -> str: return f"{view}_stereo_camera_left"
 
 
+def _depth_mkvs(root: Path, view: str, *, require: bool = True) -> list[Path]:
+    mkvs = sorted((root / "depth").glob(f"{camera_name(view)}.ffv1.*.mkv"))
+    if require and len(mkvs) != 1:
+        raise FileNotFoundError(f"{root}/depth: expected one {camera_name(view)}.ffv1.*.mkv, found {len(mkvs)}")
+    return mkvs
+
+
 def _check_rotation(rot: Float64[ndarray, "*batch 3 3"], what: str) -> None:
     if not np.allclose(rot @ np.swapaxes(rot, -1, -2), np.eye(3), atol=1e-4) or not np.all(np.linalg.det(rot) > 0.99):
         raise ValueError(f"{what}: rotation is not proper orthonormal")
@@ -206,10 +213,7 @@ class FormHoiEpisode:
     def human_mask_path(self, view: str) -> Path: return self.root / "human_masks" / f"{camera_name(view)}.h5"
     def object_mask_path(self, view: str) -> Path: return self.root / "object_masks" / f"{camera_name(view)}.h5"
 
-    def depth_video_path(self, view: str) -> Path:
-        if len(found := sorted((self.root / "depth").glob(f"{camera_name(view)}.ffv1.*.mkv"))) != 1:
-            raise FileNotFoundError(f"{self.root}/depth: expected one {camera_name(view)}.ffv1.*.mkv, found {len(found)}")
-        return found[0]
+    def depth_video_path(self, view: str) -> Path: return _depth_mkvs(self.root, view)[0]
 
     def failure_mask(self) -> Bool[ndarray, "n"]:
         flagged: Bool[ndarray, "n"] = np.zeros(self.count, dtype=bool)
@@ -219,14 +223,7 @@ class FormHoiEpisode:
 
 
 def episode_files(root: Path, *, require_depth_mkv: bool = False) -> list[Path]:
-    files = [root / name for name in RELEASE_FILES]
-    for view in VIEWS:
-        cam = camera_name(view)
-        mkvs = sorted((root / "depth").glob(f"{cam}.ffv1.*.mkv"))
-        if require_depth_mkv and len(mkvs) != 1:
-            raise FileNotFoundError(f"{root}/depth: expected one {cam}.ffv1.*.mkv, found {len(mkvs)}")
-        files += [root / f"videos/{cam}.mp4", root / f"human_masks/{cam}.h5", root / f"object_masks/{cam}.h5", root / f"depth/{cam}.h5", *mkvs]
-    return files
+    return [*(root / n for n in RELEASE_FILES), *(p for v in VIEWS for c in (camera_name(v),) for p in (root / f"videos/{c}.mp4", root / f"human_masks/{c}.h5", root / f"object_masks/{c}.h5", root / f"depth/{c}.h5", *_depth_mkvs(root, v, require=require_depth_mkv)))]
 
 
 def read_episode(root: Path) -> FormHoiEpisode:

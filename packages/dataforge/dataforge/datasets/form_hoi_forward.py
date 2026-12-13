@@ -4,8 +4,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from jaxtyping import Float32
-from numpy import ndarray
 from soma.body import SOMALayer, SOMAPoseOutput
 
 from dataforge.datasets.form_hoi_body import SOMA_POSE_ENCODING, BodyTrack, SomaLod, SomaParams, world_from_model
@@ -14,8 +12,7 @@ from dataforge.soma_x import soma_x_snapshot
 SOMA_X_FILES: tuple[str, ...] = ("SOMA_neutral.npz", "SOMA_procedural_transforms.json", "SOMA_template_rig.usda", "correctives_model.pt", "LICENSE", "MHR/*")
 
 
-def soma_x_assets(assets: Path | None) -> Path:
-    return assets if assets is not None else soma_x_snapshot(list(SOMA_X_FILES))
+def soma_x_assets(assets: Path | None) -> Path: return assets if assets is not None else soma_x_snapshot(list(SOMA_X_FILES))
 
 
 def soma_track(params: SomaParams, *, assets: Path, lod: SomaLod, device: str) -> BodyTrack:
@@ -26,11 +23,7 @@ def soma_track(params: SomaParams, *, assets: Path, lod: SomaLod, device: str) -
         raise ValueError(f"unexpected SOMA public skeleton: {names[0]!r}, {len(parents)} parents")
     links: tuple[tuple[int, int], ...] = tuple((parents[j] - 1, j - 1) for j in range(2, len(names)) if parents[j] >= 1)
     model.prepare_identity(torch.from_numpy(params.identity_coeffs[None]).to(device), torch.from_numpy(params.scale_params[None]).to(device), repose_to_bind_pose=True)
-    verts: list[Float32[ndarray, "b v 3"]] = []
-    joints: list[Float32[ndarray, "b 77 3"]] = []
     with torch.no_grad():
-        for s in range(0, len(params.poses), 256):
-            out: SOMAPoseOutput = model.pose(torch.from_numpy(params.poses[s : s + 256]).to(device), transl=torch.from_numpy(params.transl[s : s + 256]).to(device))
-            verts.append(out.vertices.float().cpu().numpy())
-            joints.append(out.joints.float().cpu().numpy())
-    return BodyTrack("soma", lod, model.faces.cpu().numpy().astype(np.uint32), world_from_model(np.concatenate(verts)), world_from_model(np.concatenate(joints)), names[1:], links, {"identity_coeffs": params.identity_coeffs, "scale_params": params.scale_params}, {"poses": params.poses.reshape(len(params.poses), -1), "transl": params.transl}, SOMA_POSE_ENCODING)
+        outs: list[SOMAPoseOutput] = [model.pose(torch.from_numpy(params.poses[s : s + 256]).to(device), transl=torch.from_numpy(params.transl[s : s + 256]).to(device)) for s in range(0, len(params.poses), 256)]
+    verts, joints = np.concatenate([o.vertices.float().cpu().numpy() for o in outs]), np.concatenate([o.joints.float().cpu().numpy() for o in outs])
+    return BodyTrack("soma", lod, model.faces.cpu().numpy().astype(np.uint32), world_from_model(verts), world_from_model(joints), names[1:], links, {"identity_coeffs": params.identity_coeffs, "scale_params": params.scale_params}, {"poses": params.poses.reshape(len(params.poses), -1), "transl": params.transl}, SOMA_POSE_ENCODING)

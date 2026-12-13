@@ -2,6 +2,7 @@
 
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
@@ -36,15 +37,14 @@ def main(config: Config) -> None:
     for identity, source in episodes:
         targets, pending = dataset.pending_layers(identity, force=config.force, roots=[dataset.config.root])
         target, episode = targets[SOMA_LAYER], read_episode(source)
-        check_kw = dict(recording_id=identity.recording_id, expected_props={"soma:lod": config.soma_lod}, expected_components=dataset.gpu_layer_components.get(SOMA_LAYER), expected_static=dataset.gpu_layer_static.get(SOMA_LAYER), expected_frames=episode.count, expected_times_ns=episode.times_ns)
+        check = partial(gpu_layer_problem, recording_id=identity.recording_id, expected_props={"soma:lod": config.soma_lod}, expected_components=dataset.gpu_layer_components.get(SOMA_LAYER), expected_static=dataset.gpu_layer_static.get(SOMA_LAYER), expected_frames=episode.count, expected_times_ns=episode.times_ns)
         if SOMA_LAYER not in pending:
-            if (problem := gpu_layer_problem(target, **check_kw)) is None:
+            if (problem := check(target)) is None:
                 print(f"  {identity.recording_id}: {SOMA_LAYER} exists, skipped")
                 continue
             print(f"  {identity.recording_id}: existing {SOMA_LAYER} unusable ({problem}), writing new version")
             target = paths.write_target(paths.rrd_path(paths.output_root(), layer=SOMA_LAYER, identity=identity), force=True)
-        assets = assets or soma_x_assets(config.assets)
-        dataset.timer, t0 = SequenceTimer(), time.perf_counter()
+        assets, dataset.timer, t0 = assets or soma_x_assets(config.assets), SequenceTimer(), time.perf_counter()
         if config.device == "cuda":
             torch.cuda.reset_peak_memory_stats()
         soma: BodyTrack = soma_track(read_soma_params(episode.soma_params_path), assets=assets, lod=config.soma_lod, device=config.device)
@@ -53,9 +53,8 @@ def main(config: Config) -> None:
             with dataset.layer_recording(identity, SOMA_LAYER, target, exclusive=True) as rec:
                 write_soma_layer(rec, soma, times_ns=episode.times_ns, frame_indices=episode.frame_indices)
         except FileExistsError:
-            if (problem := gpu_layer_problem(target, **check_kw)) is not None:
+            if (problem := check(target)) is not None:
                 raise RuntimeError(f"{target}: concurrent write left invalid {SOMA_LAYER} ({problem})") from None
             print(f"  {identity.recording_id}: {SOMA_LAYER} published concurrently, skipped")
             continue
-        size: int = target.stat().st_size
-        print(f"  {identity.recording_id}: soma {size / 1e6:.1f} MB ({size / episode.count / 1e3:.1f} KB/f); fwd {fwd_s:.2f} s, peak {peak:.0f} MB, total {time.perf_counter() - t0:.1f} s ({episode.count} f)")
+        print(f"  {identity.recording_id}: soma {target.stat().st_size / 1e6:.1f} MB ({target.stat().st_size / episode.count / 1e3:.1f} KB/f); fwd {fwd_s:.2f} s, peak {peak:.0f} MB, total {time.perf_counter() - t0:.1f} s ({episode.count} f)")

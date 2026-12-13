@@ -109,14 +109,13 @@ def _measure_view(episode: FormHoiEpisode, tracks: dict[BodyModel, BodyTrack], c
     ranges, cam_world, kernel, total = [], cam.world_T_cam[:3, 3], np.ones((5, 5), dtype=np.uint8), 0
     for i, (mask, codes) in enumerate(zip(mask_frames(episode.human_mask_path(cam.view), size_wh), iter_depth_pixels(episode.depth_video_path(cam.view), expected_shape=(depth_wh[1], depth_wh[0])), strict=True)):
         total += 1
-        if i not in measured:
-            continue
-        dmask = cv2.erode((cv2.resize(mask.astype(np.float32), depth_wh, interpolation=cv2.INTER_AREA) > 0.5).astype(np.uint8), kernel).astype(bool)
-        pts = depth_points_world(depth_m_from_pixels(codes), dmask, cam.depth_K, cam.world_T_cam)
-        ranges.append(np.linalg.norm(pts.astype(np.float64) - cam_world, axis=1))
-        for m, tr in tracks.items():
-            scores[m].append(mask_agreement(silhouette(tr.vertices[i], tr.faces, cam.K, cam.cam_T_world, size_wh), mask))
-            residuals[m].append(signed_depth_residual_mm(tr.vertices[i], tr.faces, pts, cam_world))
+        if i in measured:
+            dmask = cv2.erode((cv2.resize(mask.astype(np.float32), depth_wh, interpolation=cv2.INTER_AREA) > 0.5).astype(np.uint8), kernel).astype(bool)
+            pts = depth_points_world(depth_m_from_pixels(codes), dmask, cam.depth_K, cam.world_T_cam)
+            ranges.append(np.linalg.norm(pts.astype(np.float64) - cam_world, axis=1))
+            for m, tr in tracks.items():
+                scores[m].append(mask_agreement(silhouette(tr.vertices[i], tr.faces, cam.K, cam.cam_T_world, size_wh), mask))
+                residuals[m].append(signed_depth_residual_mm(tr.vertices[i], tr.faces, pts, cam_world))
     if total != episode.count or len(ranges) != len(frames):
         raise ValueError(f"{cam.view}: {total} total / {len(ranges)} measured, expected {episode.count} / {len(frames)}")
     return {m: ViewAgreement(np.array([a.iou for a in ags]), np.array([a.boundary_px for a in ags]), residuals[m], ranges) for m, ags in scores.items()}
@@ -125,12 +124,10 @@ def _measure_view(episode: FormHoiEpisode, tracks: dict[BodyModel, BodyTrack], c
 def check_episode(config: Config, episode: FormHoiEpisode, assets: Path) -> Alignment:
     from dataforge.datasets.form_hoi_forward import soma_track  # py-soma-x lives only in dataforge-soma-x
 
-    soma = soma_track(read_soma_params(episode.soma_params_path), assets=assets, lod=config.soma_lod, device=config.device)
-    mhr = mhr_track(read_mhr_params(episode.mhr_params_path), read_mhr_mesh(episode.mhr_mesh_path))
-    if len(soma.vertices) != episode.count or len(mhr.vertices) != episode.count:
-        raise ValueError(f"{episode.sequence_id}: soma={len(soma.vertices)}, mhr={len(mhr.vertices)} frames, expected {episode.count}")
-    tracks: dict[BodyModel, BodyTrack] = {"soma": soma, "mhr": mhr}
-    frames = np.arange(0, episode.count, config.stride)
+    tracks: dict[BodyModel, BodyTrack] = {"soma": soma_track(read_soma_params(episode.soma_params_path), assets=assets, lod=config.soma_lod, device=config.device), "mhr": mhr_track(read_mhr_params(episode.mhr_params_path), read_mhr_mesh(episode.mhr_mesh_path))}
+    if any(len(t.vertices) != episode.count for t in tracks.values()):
+        raise ValueError(f"{episode.sequence_id}: soma={len(tracks['soma'].vertices)}, mhr={len(tracks['mhr'].vertices)} frames, expected {episode.count}")
+    soma, mhr, frames = tracks["soma"], tracks["mhr"], np.arange(0, episode.count, config.stride)
     diff = soma.joints[frames][:, [soma.joint_names.index(s) for s, _ in JOINT_PAIRS]].astype(np.float64) - mhr.joints[frames][:, [mhr.joint_names.index(m) for _, m in JOINT_PAIRS]]
     with ThreadPoolExecutor(max_workers=len(episode.cameras)) as pool:
         futs = [pool.submit(_measure_view, episode, tracks, cam, frames) for cam in episode.cameras]
@@ -151,17 +148,13 @@ def _print_table(identity: SequenceIdentity, alignment: Alignment) -> None:
         jm, jmed, jp95, jmax = _stats(alignment.joint_mm[sel].reshape(-1))
         sm, smed, sp95, smax = _stats(np.concatenate([v for v, k in zip(alignment.surface_mm, sel, strict=True) if k]))
         pj = np.nanmedian(alignment.joint_mm[sel], axis=0)
-        worst = ", ".join(f"{JOINT_PAIRS[i][0]} {pj[i]:.0f}" for i in np.argsort(pj)[::-1][:3])
-        off = ", ".join(f"{v:.1f}" for v in alignment.joint_offset_mm[sel].mean(axis=0))
-        print(f"  {identity.recording_id} [{label}, {int(sel.sum())} frames]\n    SOMA-MHR joints mm  mean {jm:.1f} median {jmed:.1f} p95 {jp95:.1f} max {jmax:.1f}; worst (median): {worst}\n    SOMA-MHR surface mm mean {sm:.1f} median {smed:.1f} p95 {sp95:.1f} max {smax:.1f}\n    mean SOMA-MHR joint offset mm (x, y, z): {off}")
+        print(f"  {identity.recording_id} [{label}, {int(sel.sum())} frames]\n    SOMA-MHR joints mm  mean {jm:.1f} median {jmed:.1f} p95 {jp95:.1f} max {jmax:.1f}; worst (median): {', '.join(f'{JOINT_PAIRS[i][0]} {pj[i]:.0f}' for i in np.argsort(pj)[::-1][:3])}\n    SOMA-MHR surface mm mean {sm:.1f} median {smed:.1f} p95 {sp95:.1f} max {smax:.1f}\n    mean SOMA-MHR joint offset mm (x, y, z): {', '.join(f'{v:.1f}' for v in alignment.joint_offset_mm[sel].mean(axis=0))}")
         for (m, v), ag in alignment.views.items():
-            im, imed, _, _ = _stats(ag.iou[sel])
-            em, emed, ep95, _ = _stats(ag.boundary_px[sel])
+            (im, imed, _, _), (em, emed, ep95, _) = _stats(ag.iou[sel]), _stats(ag.boundary_px[sel])
             print(f"    {m:4s} {v:5s} mask IoU mean {im:.3f} median {imed:.3f}; boundary px mean {em:.1f} median {emed:.1f} p95 {ep95:.1f}")
         print(f"    depth residual (mm, + = depth behind mesh), points inside the eroded human mask; signed median per range bin {RANGE_BINS_M[1:-1]} m")
         for (m, v), ag in alignment.views.items():
-            signed = np.concatenate([np.zeros(0), *(r for r, k in zip(ag.depth_mm, sel, strict=True) if k)])
-            dist = np.concatenate([np.zeros(0), *(r for r, k in zip(ag.depth_range_m, sel, strict=True) if k)])
+            signed, dist = (np.concatenate([np.zeros(0), *(r for r, k in zip(arr, sel, strict=True) if k)]) for arr in (ag.depth_mm, ag.depth_range_m))
             s_med, a_med, a_p95, r_med = (float(np.median(signed)), float(np.median(np.abs(signed))), float(np.percentile(np.abs(signed), 95)), float(np.median(dist))) if len(signed) else (float("nan"),) * 4
             bins = [f"{np.median(signed[(dist >= lo) & (dist < hi)]):+.0f}" if len(signed) and ((dist >= lo) & (dist < hi)).any() else "-" for lo, hi in zip(RANGE_BINS_M[:-1], RANGE_BINS_M[1:], strict=True)]
             print(f"    {m:4s} {v:5s} signed median {s_med:+6.1f} |median| {a_med:5.1f} p95 {a_p95:6.1f} n {len(signed):7d} range {r_med:.2f} m; by range: {' '.join(bins)}")

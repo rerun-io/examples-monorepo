@@ -171,7 +171,6 @@ def log_body_geometry(recording: rr.RecordingStream, track: BodyTrack, *, times_
     mesh_path, joints_path = f"{body}/mesh", f"{body}/joints"
     meshes.log_mesh_topology(recording, mesh_path, topology=track.faces, albedo_factor=(0.8, 0.4, 0.2, 0.6))
     log_skeleton_static(recording, body, joints_path, label=f"{track.model.upper()} joints", joint_names=track.joint_names, links=track.links, radius_m=0.01)
-    for s in range(0, len(times_ns), 32):
-        r = slice(s, s + 32)
+    for r in (slice(s, s + 32) for s in range(0, len(times_ns), 32)):
         meshes.log_mesh_frames(recording, mesh_path, times_ns=times_ns[r], frame_indices=frame_indices[r], vertices=track.vertices[r], trusted=[True] * len(times_ns[r]))
     rr.send_columns(joints_path, indexes=[time_column(times_ns), frame_index_column(frame_indices)], columns=rr.Points3D.columns(positions=track.joints.reshape(-1, 3)).partition([len(track.joint_names)] * len(times_ns)), recording=recording)
