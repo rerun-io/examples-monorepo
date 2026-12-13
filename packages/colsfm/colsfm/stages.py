@@ -71,7 +71,7 @@ from colsfm.pairs import pair_mix, select_pairs
 from colsfm.pose_graph import PoseGraphEdge, PoseGraphResult, RigNode, sequential_edges, solve_pose_graph
 from colsfm.prior_alignment import align_reconstruction, transform_frames_meta
 from colsfm.reconstruction import PosedModel, build_reconstruction, gauge_camera_params_id
-from colsfm.retrieval import RetrievalIndex, build_retrieval_index
+from colsfm.retrieval import ALIKED_DESCRIPTOR_DIM, RetrievalIndex, build_retrieval_index
 from colsfm.rig_geometry import RigFrameIndex, rig_frame_index, rig_geometry
 from colsfm.run_config import LoopPairsInMapper, PipelineOptions, SelectionOptions
 from colsfm.run_lifecycle import (
@@ -380,6 +380,29 @@ def _warn_about_closed_loop_gates(pose_graph_config: PoseGraphConfig) -> None:
     )
 
 
+def _resident_descriptors_fp32(feature_cache: ResidentFeatureCache, chunk_images: int = 256) -> dict[int, Descriptors]:
+    """Copy GPU-resident FP16 descriptors to host in chunked FP16 transfers and cast to FP32 on CPU."""
+    import torch
+
+    items = list(feature_cache.images.items())
+    result: dict[int, Descriptors] = {}
+    for start in range(0, len(items), chunk_images):
+        batch = items[start : start + chunk_images]
+        non_empty = [(image_id, item.descriptors_fp16) for image_id, item in batch if item.descriptors_fp16.shape[0] > 0]
+        for image_id, item in batch:
+            if item.descriptors_fp16.shape[0] == 0:
+                result[image_id] = np.empty((0, ALIKED_DESCRIPTOR_DIM), dtype=np.float32)
+        if not non_empty:
+            continue
+        host_fp16 = torch.cat([tensor for _, tensor in non_empty], dim=0).cpu().numpy()
+        offset: int = 0
+        for image_id, tensor in non_empty:
+            count: int = int(tensor.shape[0])
+            result[image_id] = host_fp16[offset : offset + count].astype(np.float32)
+            offset += count
+    return result
+
+
 def run_loop_closure_stage(
     frames_meta: FramesMeta,
     database_path: Path,
@@ -418,8 +441,7 @@ def run_loop_closure_stage(
     _warn_about_closed_loop_gates(pose_graph_config)
 
     descriptors: dict[int, Descriptors] = (
-        read_descriptors_from_database(database_path) if feature_cache is None else
-        {i: item.descriptors_fp16.float().cpu().numpy() for i, item in feature_cache.images.items()}
+        read_descriptors_from_database(database_path) if feature_cache is None else _resident_descriptors_fp32(feature_cache)
     )
     if not descriptors:
         print("[colsfm] loop closure: the database holds no descriptors; no loop edges")
@@ -439,7 +461,11 @@ def run_loop_closure_stage(
     config: LoopClosureConfig = LoopClosureConfig.from_pose_graph(pose_graph_config)
     # Read once and handed to the plan: the keypoints are the same file either side of
     # the batch match, and on RoboCap they are 148 MB.
-    keypoints: dict[int, Keypoints] = read_keypoints_batch(database_path, index.image_ids, dtype=np.float64)
+    keypoints: dict[int, Keypoints] = (
+        read_keypoints_batch(database_path, index.image_ids, dtype=np.float64)
+        if feature_cache is None
+        else {image_id: feature_cache.images[image_id].keypoints_xy.astype(np.float64) for image_id in index.image_ids}
+    )
 
     # Learned before the loop stage matches anything: the database holds stage 4's pairs only.
     rig_index: RigFrameIndex = rig_frame_index(frames_meta)
@@ -463,8 +489,13 @@ def run_loop_closure_stage(
         f"{len(plan.mapper_only_rig_pairs)} more rig pairs beyond the prior bound but inside the {radius_m:.1f} m covisibility radius "
         "matched for the mapper only"
     )
+    if feature_cache is not None:
+        # Retrieval has already read descriptors; release GPU cache before any FlexGlue pass runs.
+        feature_cache.retain_for_loops = False
     if missing_pairs:
         match_pairs(database_path, missing_pairs, matching_options, frames, feature_cache)
+    elif feature_cache is not None:
+        feature_cache.images.clear()
 
     # One handle for the whole verification pass: a plan of tens of thousands of pairs
     # would otherwise pay a SQLite open and close per `match_fn` call.

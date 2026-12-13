@@ -105,7 +105,7 @@ from colsfm.features import ExtractionReport, ResidentFeatureCache
 from colsfm.frame_manifest import FrameSource
 from colsfm.frames import open_frame_source
 from colsfm.frames_meta import FRAMES_META_NAME, FramesMeta, RigFrame, write_frames_meta
-from colsfm.inference import frames_device
+from colsfm.inference import frames_device, release_cuda_cache
 from colsfm.mapping import MappingOptions, MappingResult
 from colsfm.matching import (
     MatchingOptions,
@@ -413,6 +413,7 @@ def _run_stages(
             loop_pairs_in_mapper=options.loop_pairs_in_mapper,
         )
     del feature_cache
+    release_cuda_cache()
     watcher.on_loop_closure(loops)
 
     # ── 6. pose graph ────────────────────────────────────────────────────────────────

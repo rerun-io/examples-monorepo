@@ -19,9 +19,10 @@ from torch import Tensor
 from trtkit.tensorrt_runtime import TensorRtDynamicRuntime
 
 from colsfm.database import Descriptors, ImagePair, Keypoints, MatchIndices, read_descriptors_from_database, read_keypoints_batch
-from colsfm.features import ResidentFeatureCache
+from colsfm.features import BLOB_MAX_KEYPOINTS, ResidentFeatureCache
 from colsfm.frame_manifest import FrameSource
 from colsfm.frames_meta import FRAMES_META_NAME, KeyframeMeta, read_frames_meta
+from colsfm.inference import release_cuda_cache
 from colsfm.loop_pose import bearings_of
 from colsfm.matching import (
     MatchingOptions,
@@ -35,6 +36,7 @@ from colsfm.matching import (
 )
 from colsfm.matching_trt import normalize_keypoints_raco
 from colsfm.model_assets import RACO_BATCHED_LIGHTGLUE_ONNX_PATH, RACO_BATCHED_LIGHTGLUE_TOP_K
+from colsfm.retrieval import ALIKED_DESCRIPTOR_DIM
 from colsfm.tensorrt_runtime import ShapeProfile, resolve_engine
 from colsfm.verification import ChunkedVerifier, PairToVerify
 
@@ -117,7 +119,7 @@ def batched_runtime() -> TensorRtDynamicRuntime:
     """Build the fixed K-point LightGlue+ TensorRT engine once per machine."""
     profiles: dict[str, ShapeProfile] = {
         name: ((1, HIGH_ROLL_TOP_K, d), (16, HIGH_ROLL_TOP_K, d), (32, HIGH_ROLL_TOP_K, d))
-        for name, d in (("kpts0", 2), ("kpts1", 2), ("desc0", 128), ("desc1", 128))
+        for name, d in (("kpts0", 2), ("kpts1", 2), ("desc0", ALIKED_DESCRIPTOR_DIM), ("desc1", ALIKED_DESCRIPTOR_DIM))
     }
     return TensorRtDynamicRuntime(resolve_engine(RACO_BATCHED_LIGHTGLUE_ONNX_PATH, profiles), direct_binding=True)
 
@@ -127,37 +129,53 @@ class ResidentFeatures:
     pixels: dict[int, Keypoints]
     rows: dict[int, int]
     descriptors: Float16[Tensor, "images n 128"]
-    points: Float32[Tensor, "images n 2"]
-    rays: Float32[Tensor, "images n 3"]
+    points: Float32[Tensor, "images n 2"] | None
+    rays: Float32[Tensor, "images n 3"] | None
     counts: Int64[Tensor, "images"]
 
 
 def load_features(
-    path: Path, ids: list[int], cameras: dict[int, pycolmap.Camera], need_rays: bool, feature_cache: ResidentFeatureCache | None = None
+    path: Path,
+    ids: list[int],
+    cameras: dict[int, pycolmap.Camera],
+    need_rays: bool,
+    feature_cache: ResidentFeatureCache | None = None,
+    *,
+    need_points: bool = True,
 ) -> ResidentFeatures:
-    """Upload each image once, keeping descriptor normalization memory bounded on DB reads."""
+    """Upload each image once, sizing tensors to the batch's actual keypoint max and skipping unused modalities."""
     pixels: dict[int, Keypoints] = (
         read_keypoints_batch(path, ids) if feature_cache is None else {i: feature_cache.images[i].keypoints_xy for i in ids}
     )
     descriptors: dict[int, Descriptors] = read_descriptors_from_database(path, ids) if feature_cache is None else {}
     rows: dict[int, int] = {image: i for i, image in enumerate(ids)}
-    points: Float32[np.ndarray, "images 2048 2"] = np.zeros((len(ids), 2048, 2), np.float32)
-    rays: Float32[np.ndarray, "images 2048 3"] = np.zeros((len(ids), 2048, 3), np.float32)
-    features: Float16[Tensor, "images 2048 128"] = torch.zeros((len(ids), 2048, 128), device="cuda", dtype=torch.float16)
+    max_n: int = max((len(pixels[image]) for image in ids), default=0)
+    if max_n > BLOB_MAX_KEYPOINTS:
+        raise ValueError(f"Expected up to {BLOB_MAX_KEYPOINTS} RaCo features per image, got {max_n}")
+    width: int = max(max_n, 1)
+    points_np: Float32[np.ndarray, "images n 2"] | None = np.zeros((len(ids), width, 2), np.float32) if need_points else None
+    rays_np: Float32[np.ndarray, "images n 3"] | None = np.zeros((len(ids), width, 3), np.float32) if need_rays else None
+    features: Float16[Tensor, "images n 128"] = torch.zeros((len(ids), width, ALIKED_DESCRIPTOR_DIM), device="cuda", dtype=torch.float16)
     for idx, image in enumerate(ids):
         n: int = len(pixels[image])
-        if n > 2048 or (feature_cache is None and descriptors[image].shape != (n, 128)):
-            raise ValueError(f"Expected up to 2048 RaCo features for image {image}")
+        if feature_cache is None and descriptors[image].shape != (n, ALIKED_DESCRIPTOR_DIM):
+            raise ValueError(f"Expected ({n}, {ALIKED_DESCRIPTOR_DIM}) RaCo descriptors for image {image}")
         camera: pycolmap.Camera = cameras[image]
         if feature_cache is None:
             features[idx, :n] = torch.nn.functional.normalize(torch.from_numpy(descriptors.pop(image)).cuda(), dim=-1)
         else:
             features[idx, :n] = feature_cache.images[image].descriptors_fp16
-        points[idx, :n] = normalize_keypoints_raco(pixels[image], camera.width, camera.height)[0]
-        if need_rays and n:
-            rays[idx, :n] = bearings_of(camera, pixels[image].astype(np.float64))
+        if points_np is not None and n:
+            points_np[idx, :n] = normalize_keypoints_raco(pixels[image], camera.width, camera.height)[0]
+        if rays_np is not None and n:
+            rays_np[idx, :n] = bearings_of(camera, pixels[image].astype(np.float64))
     return ResidentFeatures(
-        pixels, rows, features, torch.from_numpy(points).cuda(), torch.from_numpy(rays).cuda(), torch.tensor([len(pixels[i]) for i in ids], device="cuda")
+        pixels,
+        rows,
+        features,
+        None if points_np is None else torch.from_numpy(points_np).cuda(),
+        None if rays_np is None else torch.from_numpy(rays_np).cuda(),
+        torch.tensor([len(pixels[i]) for i in ids], device="cuda"),
     )
 
 
@@ -174,12 +192,16 @@ def match_chunks(
         return
     indices: Int64[Tensor, "pairs 2"] = torch.tensor([(features.rows[i], features.rows[j]) for i, j in pairs], device="cuda")
     descriptors: Float16[Tensor, "images n 128"] = features.descriptors
-    points: Float32[Tensor, "images n 2"] = features.points
+    points: Float32[Tensor, "images n 2"] | None = features.points
     order: dict[int, Int64[np.ndarray, "n"]] = {}
     transforms: Float32[Tensor, "pairs 3 4"] | None = None
     if runtime is not None:
+        if points is None:
+            raise ValueError("Batched LightGlue+ matching requires normalized keypoint coordinates")
+        needed_images: set[int] = {image for pair in pairs for image in pair}
         gather: Int64[np.ndarray, "images k"] = np.zeros((len(features.rows), HIGH_ROLL_TOP_K), np.int64)
-        for image, row_index in features.rows.items():
+        for image in needed_images:
+            row_index: int = features.rows[image]
             selected: Int64[np.ndarray, "kept"] = (
                 np.argsort(-feature_cache.images[image].scores, kind="stable")[:HIGH_ROLL_TOP_K].astype(np.int64, copy=False)
                 if feature_cache is not None
@@ -189,9 +211,11 @@ def match_chunks(
             gather[row_index, : len(selected)] = selected
         ranks: Int64[Tensor, "images k"] = torch.from_numpy(gather).cuda()
         padding: Bool[Tensor, "images k"] = torch.arange(HIGH_ROLL_TOP_K, device="cuda")[None] >= features.counts[:, None]
-        descriptors = descriptors.gather(1, ranks[..., None].expand(-1, -1, 128)).masked_fill_(padding[..., None], 0)
+        descriptors = descriptors.gather(1, ranks[..., None].expand(-1, -1, ALIKED_DESCRIPTOR_DIM)).masked_fill_(padding[..., None], 0)
         points = points.gather(1, ranks[..., None].expand(-1, -1, 2)).masked_fill_(padding[..., None], 0)
     else:
+        if features.rays is None:
+            raise ValueError("Pose-guided matching requires camera rays")
         transforms = torch.tensor(np.stack([(poses[j].inverse() * poses[i]).matrix() for i, j in pairs]), device="cuda", dtype=torch.float32)
     batch_size: int = 64 if runtime is None else 16
     stride: int = options.verify.verify_chunk_pairs
@@ -204,12 +228,13 @@ def match_chunks(
             left, right = indices[offset:end].unbind(1)
             first, second = descriptors.index_select(0, left), descriptors.index_select(0, right)
             if runtime is None:
-                assert transforms is not None
+                assert transforms is not None and features.rays is not None
                 relative: Float32[Tensor, "b 3 4"] = transforms[offset:end]
                 similarity: Float16[Tensor, "b n m"] = first @ second.transpose(1, 2)
                 similarity.masked_fill_(~epipolar_mask(features.rays[left], features.rays[right], relative[:, :, :3], relative[:, :, 3]), -torch.inf)
                 results.append(mutual_matches(similarity))
             else:
+                assert points is not None
                 outputs: dict[str, Tensor] = runtime({"desc0": first, "desc1": second, "kpts0": points[left], "kpts1": points[right]})
                 source: Int32[Tensor, "b n"] = outputs["source"]
                 accepted: Bool[Tensor, "b n"] = (
@@ -273,7 +298,7 @@ def match_resident(
         ids: list[int] = sorted({image for pair in guided + learned for image in pair})
         with pycolmap.Database.open(path) as database:
             cameras, sizes = verifier_inputs(database)
-            features: ResidentFeatures = load_features(path, ids, cameras, bool(guided), feature_cache)
+            features: ResidentFeatures = load_features(path, ids, cameras, bool(guided), feature_cache, need_points=bool(learned))
             with ChunkedVerifier(cameras, verification_options(options), spatial_cap(options, sizes), options.verify) as verifier:
                 for group, use_engine in ((guided, False), (learned, True)):
                     if not group:
@@ -284,6 +309,7 @@ def match_resident(
         del features
     if feature_cache is not None and not feature_cache.retain_for_loops:
         feature_cache.images.clear()
+    release_cuda_cache()
     if flex:
         from colsfm.flexglue_trt import match_pairs_flexglue
 

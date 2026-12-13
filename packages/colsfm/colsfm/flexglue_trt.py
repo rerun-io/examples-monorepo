@@ -49,7 +49,7 @@ from trtkit.trt_builder import onnx_content_hash
 from colsfm.database import ImagePair, KeypointsXY
 from colsfm.flexglue_fp8 import check_fp8_graph
 from colsfm.frames import FrameSource, open_frame_source
-from colsfm.inference import frames_device, runtime_device
+from colsfm.inference import available_cuda_memory_bytes, frames_device, runtime_device
 from colsfm.matching import (
     FLEXGLUE_MODEL_FILES,
     FlexGlueOptions,
@@ -75,18 +75,17 @@ MATCHER_MAX_KEYPOINTS: Final[int] = 4096
 FEATURE_CACHE_IMAGES: Final[int] = 512
 """Dense feature maps kept on the GPU (4 MB each, 2 GB): a few hundred rig frames of sequential pairs stay resident."""
 
+LARGE_FEATURE_CACHE_IMAGES: Final[int] = 2048
+"""Expanded dense feature-map cache (2048 images, ~8 GiB) used when at least `LARGE_CACHE_MIN_FREE_BYTES` is available."""
+
+LARGE_CACHE_MIN_FREE_BYTES: Final[int] = 16 << 30
+"""Available GPU memory threshold (16 GiB) above which FlexGlue expands its GPU dense-map cache."""
+
 
 def gpu_cache_capacity() -> int:
-    """Allow 8 GiB for dense maps when >= 16 GiB is free (including Linux page cache on integrated GPUs)."""
-    free, total = torch.cuda.mem_get_info()
-    available: int = free
-    if torch.cuda.get_device_properties(torch.cuda.current_device()).is_integrated:
-        # On Linux cudaMemGetInfo can exclude clean file pages, including the input videos.
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            if line.startswith("MemAvailable:"):
-                available = max(free, min(total, int(line.split()[1]) * 1024))
-                break
-    return 2048 if available >= 16 << 30 else FEATURE_CACHE_IMAGES
+    """Use `LARGE_FEATURE_CACHE_IMAGES` (2048 images, ~8 GiB) when >= 16 GiB is available, else `FEATURE_CACHE_IMAGES`."""
+    available, _ = available_cuda_memory_bytes()
+    return LARGE_FEATURE_CACHE_IMAGES if available >= LARGE_CACHE_MIN_FREE_BYTES else FEATURE_CACHE_IMAGES
 
 
 DESCRIPTOR_BATCH: Final[int] = 8

@@ -273,7 +273,7 @@ def store_feature_batch(
                 feature_cache.images[task.image_id] = ImageFeatures(keypoints_xy, selected, scores[kept])
                 continue
             if features.descriptors_bnd is None:
-                continue
+                raise ValueError("Non-resident extraction requires host descriptors")
             descriptors: Descriptors = np.ascontiguousarray(features.descriptors_bnd[index][kept])
             database.write_descriptors(
                 task.image_id,
@@ -370,7 +370,7 @@ def run_native_extraction(
         )
 
     # Leave the default stream free for NVDEC while TensorRT waits on preprocessing and copies its outputs.
-    inference_stream = torch.cuda.Stream() if feature_cache is not None and open_runtime is None else None
+    inference_stream = torch.cuda.Stream() if open_runtime is None and torch.cuda.is_available() else None
     with (
         pycolmap.Database.open(database_path) as database,
         ThreadPoolExecutor(1) as decoder,

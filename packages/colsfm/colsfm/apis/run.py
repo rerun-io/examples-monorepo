@@ -29,14 +29,13 @@ from simplecv.catalog_layers import register_layer
 from simplecv.run_record import RunStart, start_run
 
 from colsfm import DATA_DIR, MODEL_DIR_ENV
-from colsfm.benchmark import RunArtifacts, rig_track_from_frames_meta
+from colsfm.benchmark import RunArtifacts
 from colsfm.calibrate import CalibrateOptions, calibrate
 from colsfm.catalog import CatalogInputConfig, PreparedInput, prepare_catalog_input, serve_catalog_input
 from colsfm.export import RuntimeRecord
 from colsfm.frame_manifest import FRAME_SOURCE_FILE, read_manifest
 from colsfm.mapping import MappingResult
 from colsfm.pipeline import PipelineObserver, StageResult, run_pipeline, run_stage
-from colsfm.reconstruction import registered_image_names
 from colsfm.rerun_layer import DEFAULT_SOURCE, LayerSummary, write_run_layer
 from colsfm.run_config import PipelineOptions, SelectionOptions
 from colsfm.run_lifecycle import SUMMARY_NAME, CheapStageName
@@ -64,18 +63,23 @@ class RunCommand:
 class LayerObserver(PipelineObserver):
     """Retain the final aligned model only for runs that immediately write a layer."""
 
+    def __init__(self) -> None:
+        self.export: ExportStageResult | None = None
+        self.mapping: MappingResult | None = None
+
     def on_export(self, result: ExportStageResult, mapping: MappingResult) -> None:
-        self.export: ExportStageResult = result
-        self.mapping: MappingResult = mapping
+        self.export = result
+        self.mapping = mapping
 
     def artifacts(self, summary: PipelineSummary) -> RunArtifacts:
-        """Use the same registration and timing conventions as read_run."""
-        return RunArtifacts(
+        """Build `RunArtifacts` via the shared `RunArtifacts.from_run` convention."""
+        if self.export is None or self.mapping is None:
+            raise RuntimeError("LayerObserver.artifacts() called before export stage completed")
+        return RunArtifacts.from_run(
             name=DEFAULT_SOURCE,
             run_dir=summary.options.output_dir,
             reconstruction=self.mapping.reconstruction,
             frames_meta=self.export.optimised,
-            track=rig_track_from_frames_meta(self.export.optimised, keep_image_names=registered_image_names(self.mapping.reconstruction)),
             every_frame=self.export.every_frame,
             runtime_seconds_by_stage=stage_runtime_seconds([RuntimeRecord(stage, seconds) for stage, seconds in summary.stage_seconds.items()]),
         )
