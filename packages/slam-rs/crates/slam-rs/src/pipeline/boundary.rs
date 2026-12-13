@@ -113,13 +113,17 @@ impl Default for DivergenceLimits {
 }
 
 impl DivergenceLimits {
-    pub(super) const HANDHELD: Self = Self {
-        max_speed_mps: 2.5,
-        // Both bias bounds allow three standard deviations of the bootstrap priors.
-        max_accel_bias: 0.3,
-        max_gyro_bias: 0.15,
-        max_jump_m: 0.5,
-    };
+    pub(super) fn handheld() -> Self {
+        // A short moving start can hide a real bias. Allow three bootstrap
+        // standard deviations before attributing the offset to divergence.
+        let prior = kornia_staging_slam::init::inertial::InertialInitOptions::default();
+        Self {
+            max_speed_mps: 2.5,
+            max_accel_bias: 3. * prior.accel_bias_sigma,
+            max_gyro_bias: 3. * prior.gyro_bias_sigma,
+            ..Self::default()
+        }
+    }
 }
 
 /// Why [`VioPose::divergence`] rejected a pose; each value is the measured one.
@@ -347,7 +351,7 @@ mod tests {
 
     #[test]
     fn handheld_accepts_a_stable_gyro_offset_inside_the_bootstrap_prior() {
-        let limits = DivergenceLimits::HANDHELD;
+        let limits = DivergenceLimits::handheld();
         assert_eq!(
             pose([0.; 3], 0.1, 0.06, 0.08).divergence(None, &limits),
             None
@@ -386,236 +390,5 @@ mod tests {
             pose([f64::NAN, 0.0, 0.0], 0.0, 0.0, 0.0).divergence(None, &limits),
             Some(Divergence::NonFinite)
         );
-    }
-}
-
-#[cfg(test)]
-mod recovery_tests {
-    use super::*;
-    #[test]
-    fn a_handheld_restart_uses_the_last_physical_pose() {
-        let mut guard = MonoRecovery::for_config(&crate::config::VioConfig {
-            vio_handheld: true,
-            ..Default::default()
-        });
-        let mut pose = VioResult {
-            t_ns: 0,
-            status: VioStatus::Tracking,
-            pose: Some(VioPose {
-                world_from_rig: [1., 0., 0., 0., 0., 0., 1.],
-                velocity: [0.; 3],
-                accel_bias: [0.; 3],
-                gyro_bias: [0.; 3],
-            }),
-        };
-        assert_eq!(guard.inspect(&mut pose), None);
-        for i in 1..=10 {
-            guard.push_imu(i * 10_000_000, [0.; 3], [0., 0., 20. * (i % 2) as f64]);
-        }
-        let mut withheld = pose;
-        withheld.t_ns = 100_000_000;
-        if let Some(p) = &mut withheld.pose {
-            p.world_from_rig[0] = 1.02;
-        }
-        assert_eq!(guard.inspect(&mut withheld), None);
-        assert!(withheld.pose.is_none());
-        for (t_ns, speed, bias) in [(110_000_000, 0.1, 0.5), (120_000_000, 3., 0.)] {
-            let mut bad = pose;
-            bad.t_ns = t_ns;
-            if let Some(p) = &mut bad.pose {
-                p.world_from_rig[0] = 1.1;
-                p.accel_bias[0] = bias;
-                p.velocity[0] = speed;
-            }
-            assert!(guard.inspect(&mut bad).is_some());
-            assert!(bad.pose.is_none());
-        }
-        pose.t_ns = 2_000_000_000;
-        if let Some(p) = &mut pose.pose {
-            p.world_from_rig[0] = 0.;
-        }
-        assert_eq!(guard.inspect(&mut pose), None);
-        assert_eq!(pose.pose.map(|p| p.world_from_rig[0]), Some(1.));
-    }
-
-    #[test]
-    fn quiet_imu_does_not_hide_steady_translation() {
-        let mut guard = MonoRecovery::default();
-        let mut report = |t_ns, x, speed| {
-            guard.push_imu(t_ns, [0.; 3], [0., 0., 9.81]);
-            let mut result = VioResult {
-                status: VioStatus::Tracking,
-                t_ns,
-                pose: Some(VioPose {
-                    world_from_rig: [x, 0., 0., 0., 0., 0., 1.],
-                    velocity: [speed, 0., 0.],
-                    accel_bias: [0.; 3],
-                    gyro_bias: [0.; 3],
-                }),
-            };
-            assert_eq!(guard.inspect(&mut result), None);
-            result.pose.map(|pose| pose.world_from_rig[0])
-        };
-        for i in 0..=50 {
-            report(i * 10_000_000, 0., 0.);
-        }
-        assert_eq!(report(510_000_000, 0.0001, 0.01), Some(0.));
-        assert_eq!(report(520_000_000, 0.001, 0.1), Some(0.001));
-        for i in 1..=150 {
-            let x = 0.001 + 0.0003 * i as f64;
-            let published = report(520_000_000 + 10_000_000 * i, x, 0.03);
-            assert!(published.is_some_and(|p| (p - x).abs() <= 0.025));
-        }
-    }
-
-    #[test]
-    fn recovery_anchors_a_new_world_at_the_last_good_pose() {
-        let mut guard = MonoRecovery::default();
-        let mut report = |x| {
-            let mut result = VioResult {
-                t_ns: 0,
-                status: VioStatus::Tracking,
-                pose: Some(VioPose {
-                    world_from_rig: [x, 0., 0., 0., 0., 0., 1.],
-                    velocity: [0.; 3],
-                    accel_bias: [0.; 3],
-                    gyro_bias: [0.; 3],
-                }),
-            };
-            (
-                guard.inspect(&mut result),
-                result.pose.map(|p| p.world_from_rig[0]),
-            )
-        };
-        assert_eq!(report(1.), (None, Some(1.)));
-        assert!(matches!(report(2.), (Some(Divergence::Jump(_)), None)));
-        assert_eq!(report(0.2), (None, Some(1.)));
-        assert!(report(0.3).1.is_some_and(|x| (x - 1.1).abs() < 1e-10));
-    }
-}
-
-/// A reset discards the local estimator, but the replay keeps one world frame.
-#[derive(Debug, Default)]
-pub struct MonoRecovery {
-    limits: DivergenceLimits,
-    last: Option<VioPose>,
-    last_world: Option<crate::lie::Se3<f64>>,
-    align: Option<crate::lie::Se3<f64>>,
-    restart: bool,
-    imu: std::collections::VecDeque<(i64, f64, f64)>,
-    hold: Option<[f64; 3]>,
-    shock_until: Option<i64>,
-    pub resets: Vec<(i64, Divergence)>,
-}
-
-impl MonoRecovery {
-    pub fn for_config(config: &crate::config::VioConfig) -> Self {
-        Self {
-            // Walking with a phone allows much less speed and residual sensor
-            // bias than the general rig limits, even before a jump is visible.
-            limits: if config.vio_handheld {
-                DivergenceLimits::HANDHELD
-            } else {
-                DivergenceLimits::default()
-            },
-            ..Default::default()
-        }
-    }
-
-    pub fn push_imu(&mut self, t: i64, g: [f64; 3], a: [f64; 3]) {
-        self.imu.push_back((
-            t,
-            nalgebra::Vector3::from(g).norm_squared(),
-            nalgebra::Vector3::from(a).norm(),
-        ));
-        while self.imu.front().is_some_and(|s| s.0 < t - 1_000_000_000) {
-            self.imu.pop_front();
-        }
-    }
-
-    fn check(&mut self, p: &mut VioPose) -> Result<(), Divergence> {
-        if let Some(reason) = p.divergence(
-            if self.restart {
-                None
-            } else {
-                self.last.as_ref()
-            },
-            &self.limits,
-        ) {
-            self.restart = true;
-            self.hold = None;
-            return Err(reason);
-        }
-        let pose = pose_from_xyzw(&p.world_from_rig).ok_or(Divergence::NonFinite)?;
-        if self.restart {
-            self.align = self.last_world.map(|last| last * pose.inverse());
-            self.restart = false;
-        }
-        self.last = Some(*p);
-        if let Some(transform) = self.align {
-            p.world_from_rig = pose_to_xyzw(&(transform * pose));
-            p.velocity = (transform.rotation * nalgebra::Vector3::from(p.velocity)).into();
-        }
-        Ok(())
-    }
-
-    /// Return a reset reason to the owner, which also owns the IMU feed cursor.
-    pub fn inspect(&mut self, result: &mut VioResult) -> Option<Divergence> {
-        let pose = result.pose.as_mut()?;
-        let t = result.t_ns;
-        if let Err(reason) = self.check(pose) {
-            self.restart = true;
-            self.resets.push((t, reason));
-            result.pose = None;
-            result.status = VioStatus::NoVisualFeatures;
-            return Some(reason);
-        }
-        let mut n = 0.;
-        let (mut energy, mut sum, mut squares) = (0., 0., 0.);
-        for &(_, g, a) in self
-            .imu
-            .iter()
-            .filter(|s| s.0 >= t - 500_000_000 && s.0 <= t)
-        {
-            n += 1.;
-            energy += g;
-            sum += a;
-            squares += a * a;
-        }
-        if n >= 5. {
-            let std = (squares / n - (sum / n).powi(2)).max(0.).sqrt();
-            let rate = (energy / n).sqrt();
-            if std > 3. {
-                self.shock_until = Some(t + 500_000_000);
-            }
-            if self.shock_until.is_some_and(|end| t < end) {
-                self.hold = None;
-                result.pose = None;
-                result.status = VioStatus::NoVisualFeatures;
-                return None;
-            }
-            // The IMU cannot distinguish a steady glide from rest. Bound hidden
-            // motion by one half-second window at the motion onset speed.
-            const MOTION_MPS: f64 = 0.05;
-            let position = nalgebra::Vector3::from_row_slice(&pose.world_from_rig[..3]);
-            let moved = self.hold.is_some_and(|held| {
-                (position - nalgebra::Vector3::from(held)).norm() > MOTION_MPS * 0.5
-            });
-            if rate > 0.5
-                || std > 0.5
-                || moved
-                || nalgebra::Vector3::from(pose.velocity).norm() > MOTION_MPS
-            {
-                self.hold = None;
-            } else if rate < 0.1 && std < 0.15 && self.hold.is_none() {
-                self.hold = Some(position.into());
-            }
-            if let Some(position) = self.hold {
-                pose.world_from_rig[..3].copy_from_slice(&position);
-                pose.velocity = [0.; 3];
-            }
-        }
-        self.last_world = pose_from_xyzw(&pose.world_from_rig);
-        None
     }
 }

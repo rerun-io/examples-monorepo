@@ -1,4 +1,3 @@
-//! Inertial-only metric refinement with fixed visual keyframe poses.
 use crate::imu::{self, Popped};
 use crate::types::PoseVelBiasState;
 use kornia_staging_sensors::imu::{IntegratedImuMeasurement, NavState};
@@ -48,27 +47,15 @@ impl Window {
     }
 
     fn fit(&self, calib: &crate::calib::Calibration<f64>) -> Option<(f64, f64)> {
-        let noise = imu::noise_from_calibration(calib).ok()?;
-        let densities = imu::NoiseDensities {
-            accel: calib.accel_noise_std.map(|x| x * x),
-            gyro: calib.gyro_noise_std.map(|x| x * x),
-        };
+        let noise = imu::NoiseModel::per_step(calib);
         let mut samples = self.samples.iter().copied();
         let mut pending = None;
         let mut edges = Vec::new();
         for pair in self.poses.windows(2) {
             let (t, u) = (pair[0].timestamp_ns, pair[1].timestamp_ns);
             let mut edge = IntegratedImuMeasurement::new(t, &Vector3::zeros(), &Vector3::zeros());
-            pending = imu::accumulate_to_with(
-                &mut edge,
-                pending,
-                || samples.next(),
-                t,
-                u,
-                &noise,
-                Some(&densities),
-            )
-            .ok()?;
+            pending =
+                imu::accumulate(&mut edge, pending, || samples.next(), t, u, Some(noise)).ok()?;
             edges.push(edge);
         }
         solve(&self.poses, &edges, calib.gravity_ms2)
@@ -83,7 +70,7 @@ fn solve(
     if poses.len() < 5 {
         return None;
     }
-    // Shared log scale, gravity tangent and biases precede the per-keyframe velocities.
+    // Each residual needs only the shared nine parameters and its two adjacent velocities.
     let mut x = DVector::<f64>::zeros(9 + 3 * poses.len());
     for (i, pose) in poses.iter().enumerate() {
         x.rows_mut(9 + 3 * i, 3).copy_from(&pose.vel_w_i);
@@ -132,7 +119,6 @@ fn solve(
                 whitened
             };
             let r = residual(&x);
-            // Each edge touches only two velocity blocks.
             let index = |col: usize| if col < 9 { col } else { col + i * 3 };
             let mut j = nalgebra::SMatrix::<f64, 9, 15>::zeros();
             for col in 0..15 {

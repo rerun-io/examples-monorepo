@@ -55,13 +55,13 @@ use crate::calib::Calibration;
 use crate::config::{LinearizationType, VioConfig};
 use crate::duration_ns;
 use crate::frontend::parallel::WorkPool;
+use crate::imu::NoiseModel;
 use crate::imu::{ImuLinData, Popped, gravity, gravity_from_first_accel};
 use crate::lie::{Se3, eigen_maxi};
 use crate::types::{
     AbsOrderMap, FrameId, KeypointId, LandmarkId, MargLinData, POSE_VEL_BIAS_SIZE,
     PoseVelBiasState, PoseVelBiasStateWithLin, TimeCamId,
 };
-use kornia_staging_sensors::imu::ImuNoise;
 
 pub use error::{EstimatorError, WindowRole};
 pub use initial::InitialState;
@@ -186,7 +186,7 @@ pub struct SqrtKeypointVio<S: Scalar> {
     /// The estimator's own preintegration noise ( of the constructor
     /// body). The frontend runs a second, independent preintegrator (D24) and
     /// the two are deliberately not shared.
-    noise: ImuNoise<S>,
+    noise: NoiseModel<S>,
     /// The gyro and accel bias the caller initialised with, re-used for every
     /// new `IntegratedImuMeasurement` before the first state exists.
     initial_bias_gyro: Vector3<S>,
@@ -346,7 +346,12 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
         validate_scalars(&calibration, &config)?;
 
-        let noise: ImuNoise<S> = crate::imu::noise_from_calibration(&calibration)?;
+        let fixed = crate::imu::noise_from_calibration(&calibration)?;
+        let noise = if config.port_imu_noise_per_step {
+            NoiseModel::per_step(&calibration)
+        } else {
+            NoiseModel::Fixed(fixed)
+        };
         let gyro_bias_sqrt_weight: Vector3<S> = calibration.gyro_bias_std.map(|v| S::one() / v);
         let accel_bias_sqrt_weight: Vector3<S> = calibration.accel_bias_std.map(|v| S::one() / v);
 
@@ -653,22 +658,16 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
             // the loop `IntegratedImuMeasurement::accumulate_to`
             // owns for both preintegrators.
-            let noise: ImuNoise<S> = self.noise;
+            let noise: NoiseModel<S> = self.noise;
             let pending: Option<Popped<S>> = self.pending.take();
             let (skip_past_ns, until_ns): (i64, i64) = (prev.t_ns, frame.t_ns);
-            let densities: Option<crate::imu::NoiseDensities<S>> =
-                self.config.port_imu_noise_per_step.then(|| crate::imu::NoiseDensities {
-                    accel: self.ba.calib.accel_noise_std.map(|x| x * x),
-                    gyro: self.ba.calib.gyro_noise_std.map(|x| x * x),
-                });
-            self.pending = crate::imu::accumulate_to_with(
+            self.pending = crate::imu::accumulate(
                 &mut pim,
                 pending,
                 || self.pop_calibrated(),
                 skip_past_ns,
                 until_ns,
-                &noise,
-                densities.as_ref(),
+                Some(noise),
             )?;
             meas = Some(pim);
         }

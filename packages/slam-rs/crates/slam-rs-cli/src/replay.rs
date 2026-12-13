@@ -112,8 +112,26 @@ pub(super) fn replay(
     let config: VioConfig = VioConfig::from_json_str(&config_text)
         .map_err(|error| format!("{}: {error:?}", config_path.display()))?;
     let mut recovery = (clip.num_cameras == 1).then(|| slam_rs::MonoRecovery::for_config(&config));
-    let mut previous_reports = Vec::new();
+    let mut attempts = 0usize;
+    let mut rejected = std::collections::BTreeMap::new();
+    let mut first_start = None;
+    let mut first_solve_ms = None;
     let mut corrections = Vec::new();
+    // A reset destroys the estimator report. Keep only the counters and first solve.
+    let mut record_run = |vio: &Vio<f32>| {
+        if let Some(report) = vio.bootstrap_report() {
+            attempts += report.attempts.len();
+            first_start = first_start.or(report.start_t_ns);
+            first_solve_ms = first_solve_ms.or(report.accept_solve_ms);
+            for a in report.attempts.iter().filter(|a| !a.accepted()) {
+                let reason = slam_rs::bootstrap::verdict_name(&a.verdict);
+                *rejected.entry(reason).or_insert(0usize) += 1;
+            }
+        }
+        for (t, s, sigma) in vio.scale_corrections() {
+            corrections.push(serde_json::json!({"t_ns": t, "s": s, "sigma": sigma}));
+        }
+    };
     let framesets = clip.framesets;
     let frameset_bytes: usize = clip.resolution_wh.iter().map(|&(w, h)| w * h).sum();
 
@@ -203,8 +221,7 @@ pub(super) fn replay(
             .and_then(|g| g.inspect(&mut result))
             .is_some()
         {
-            previous_reports.extend(vio.bootstrap_report().cloned());
-            corrections.extend_from_slice(vio.scale_corrections());
+            record_run(&vio);
             vio.reset().map_err(|e| e.to_string())?;
         }
         let done: Instant = Instant::now();
@@ -259,19 +276,12 @@ pub(super) fn replay(
             counts.without_images, counts.images_stripped,
         );
     }
-    previous_reports.extend(vio.bootstrap_report().cloned());
-    corrections.extend_from_slice(vio.scale_corrections());
-    let report = previous_reports.first();
-    let mut rejected = std::collections::BTreeMap::new();
-    for a in previous_reports
+    record_run(&vio);
+    let resets: Vec<_> = recovery
         .iter()
-        .flat_map(|r| &r.attempts)
-        .filter(|a| !a.accepted())
-    {
-        *rejected
-            .entry(slam_rs::bootstrap::verdict_name(&a.verdict))
-            .or_insert(0usize) += 1;
-    }
+        .flat_map(|g| &g.resets)
+        .map(|(t, reason)| serde_json::json!({"t_ns": t, "reason": reason.to_string()}))
+        .collect();
     let total_wall_s: f64 = started.elapsed().as_secs_f64();
     let io_read_s: f64 = pixels.read_s();
     let wall_s: f64 = (total_wall_s - io_read_s).max(0.0);
@@ -311,12 +321,16 @@ pub(super) fn replay(
         "load_s": load_s,
         "io_read_s": io_read_s,
         "setup_s": setup_s,
-        "first_frame_t_ns":clip.frame_t_ns.first(),
-        "first_tracking_t_ns":raw.first().map(|p|p.0),
-        "bootstrap":{"attempts":previous_reports.iter().map(|r|r.attempts.len()).sum::<usize>(),"rejected":rejected,
-            "accepted_window_start_t_ns":report.and_then(|r|r.start_t_ns),"accept_solve_ms":report.and_then(|r|r.accept_solve_ms)},
-        "resets":recovery.iter().flat_map(|g|&g.resets).map(|(t,e)|serde_json::json!({"t_ns":t,"reason":e.to_string()})).collect::<Vec<_>>(),
-        "scale_corrections":corrections.iter().map(|(t,s,sigma)|serde_json::json!({"t_ns":t,"s":s,"sigma":sigma})).collect::<Vec<_>>(),
+        "first_frame_t_ns": clip.frame_t_ns.first(),
+        "first_tracking_t_ns": raw.first().map(|p| p.0),
+        "bootstrap": {
+            "attempts": attempts,
+            "rejected": rejected,
+            "accepted_window_start_t_ns": first_start,
+            "accept_solve_ms": first_solve_ms,
+        },
+        "resets": resets,
+        "scale_corrections": corrections,
         "wall_s": wall_s,
         "total_wall_s": total_wall_s,
         "real_time_factor": if wall_s > 0.0 { clip_duration_s / wall_s } else { 0.0 },

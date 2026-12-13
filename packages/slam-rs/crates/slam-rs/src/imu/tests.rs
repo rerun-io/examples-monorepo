@@ -300,19 +300,10 @@ fn per_step_velocity_variance_is_independent_of_frame_split() {
     let zero = Vector3::<f64>::zeros();
     let mut m = IntegratedImuMeasurement::new(0, &zero, &zero);
     let mut samples = [3_000_000, 12_000_000].into_iter().map(|t| (t, zero, zero));
-    let densities = NoiseDensities {
+    let noise = NoiseModel::PerStep {
         accel: Vector3::repeat(2.0),
         gyro: Vector3::repeat(1.0),
     };
-    accumulate_to_with(
-        &mut m,
-        None,
-        || samples.next(),
-        0,
-        10_000_000,
-        &noise_from_std_dev(),
-        Some(&densities),
-    )
-    .unwrap();
+    accumulate(&mut m, None, || samples.next(), 0, 10_000_000, Some(noise)).unwrap();
     assert_abs_diff_eq!(m.cov()[(6, 6)], 0.02, epsilon = 1e-10);
 }

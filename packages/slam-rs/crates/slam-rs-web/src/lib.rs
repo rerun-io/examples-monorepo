@@ -406,6 +406,26 @@ mod tests {
     }
 
     #[test]
+    fn a_positive_clock_offset_queues_the_frame_until_imu_arrives() {
+        let calib = calib().replace("offset_ns\": 0", "offset_ns\": 30000000");
+        let mut session =
+            Session::new(CONFIG, r#"{"port.online_time_sync":true}"#, &calib).unwrap();
+        assert_eq!(session.time_offset_ns(), 30_000_000);
+        let gray = vec![0; 320 * 240];
+        for t in [0, 10_000_000, 20_000_000] {
+            session.push_imu(t, [0.; 3], [0., 0., 9.81]).unwrap();
+        }
+        let waiting = session.push_frame(0, &gray, 320, 240).unwrap();
+        assert_eq!(waiting[0], status_code(VioStatus::NeedMoreImu));
+        session
+            .push_imu(40_000_000, [0.; 3], [0., 0., 9.81])
+            .unwrap();
+        let ready = session.push_frame(33_333_333, &gray, 320, 240).unwrap();
+        assert_eq!(ready[0], status_code(VioStatus::NoVisualFeatures));
+        assert_eq!(ready[1], 0.);
+    }
+
+    #[test]
     fn a_stationary_camera_stays_in_the_inertial_bootstrap() {
         let mut s = Session::new(CONFIG, "", &calib()).unwrap();
         let gray: Vec<u8> = (0..320 * 240)
