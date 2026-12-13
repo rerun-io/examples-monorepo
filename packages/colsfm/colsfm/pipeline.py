@@ -117,6 +117,7 @@ from colsfm.run_lifecycle import (
     EXTRINSIC_REFINEMENT_STAGE,
     KEYFRAME_DIR_NAME,
     SUMMARY_NAME,
+    VI_BA_STAGE,
     CheapStageName,
     RunWorkspace,
     StageLedger,
@@ -131,6 +132,7 @@ from colsfm.run_report import (
     FocalChange,
     MappingStats,
     PipelineSummary,
+    ViBaReport,
     camera_model_changes,
 )
 from colsfm.stages import (
@@ -257,6 +259,14 @@ class PipelineObserver:
             result: The refined model, the re-calibrated collection and the movement.
         """
 
+    def on_vi_ba(self, report: ViBaReport | None, mapping: MappingResult) -> None:
+        """Stage 7c finished; only called when a catalog IMU track was resolved.
+
+        Args:
+            report: The visual-inertial solve report, or None if no rig intervals were covered.
+            mapping: The mapping result updated in place by VI-BA.
+        """
+
     def on_export(self, result: ExportStageResult, mapping: MappingResult) -> None:
         """Stage 8 finished and every artifact but `summary.json` is on disk.
 
@@ -305,7 +315,7 @@ def run_pipeline(options: PipelineOptions, observer: PipelineObserver | None = N
     # matching and loop closure had already been paid for and the previous run's
     # database had already been deleted.
     resolved: ResolvedRun = resolve_run(options)
-    stages: tuple[StageName, ...] = stage_names(plan_runs_extrinsic_stage(options))
+    stages: tuple[StageName, ...] = stage_names(plan_runs_extrinsic_stage(options), vi_ba=resolved.imu is not None)
     workspace: RunWorkspace = open_workspace(options.output_dir, stages)
     # Every stage writes into the staging directory, the database included, because
     # the stages take an options object whose `output_dir` is that directory. The
@@ -425,10 +435,6 @@ def _run_stages(
     changes: tuple[ExtrinsicChange, ...] = ()
     rounds_run: int = 0
     focals: tuple[FocalChange, ...] = ()
-    if options.refine_camera_model and mapping.refined_extrinsics is not None:
-        # The mapper freed the rig and the intrinsics; `sparse/` is written from its reconstruction, and so is this.
-        mapped_meta = with_colmap_intrinsics(pose_graph.frames_meta.with_extrinsics(mapping.refined_extrinsics), mapping.reconstruction)
-        changes, focals = camera_model_changes(pose_graph.frames_meta, mapped_meta, mapping.refined_extrinsics)
     if plan_runs_extrinsic_stage(options):
         with timed_stage(ledger, EXTRINSIC_REFINEMENT_STAGE), watcher.stage_scope(EXTRINSIC_REFINEMENT_STAGE):
             refinement: ExtrinsicRefinementStageResult = run_extrinsic_refinement_stage(
@@ -440,15 +446,26 @@ def _run_stages(
         changes = refinement.changes
         rounds_run = refinement.rounds_run
 
-    vi_report = run_vi_ba_stage(
-        options, PosedModel(mapping.reconstruction, mapping.reference), mapped_meta, resolved.imu, depth_threshold=config.vision_mapping.depth_threshold
-    )
-    if vi_report is not None:
-        print(f"[colsfm] VI-BA {to_json(vi_report)}")
-        if options.refine_camera_model:
-            mounts = mapping.reference.vehicle_T_cam_by_camera_params_id(mapping.reconstruction)
-            mapped_meta = with_colmap_intrinsics(mapped_meta.with_extrinsics(mounts), mapping.reconstruction)
-            changes, focals = camera_model_changes(pose_graph.frames_meta, mapped_meta, mounts)
+    # ── 7c. visual-inertial bundle adjustment ────────────────────────────────────────
+    vi_report: ViBaReport | None = None
+    if resolved.imu is not None:
+        with timed_stage(ledger, VI_BA_STAGE), watcher.stage_scope(VI_BA_STAGE):
+            vi_report = run_vi_ba_stage(
+                options,
+                PosedModel(mapping.reconstruction, mapping.reference),
+                mapped_meta,
+                resolved.imu,
+                depth_threshold=config.vision_mapping.depth_threshold,
+            )
+            if vi_report is not None:
+                print(f"[colsfm] VI-BA {to_json(vi_report)}")
+        watcher.on_vi_ba(vi_report, mapping)
+
+    # `MappingResult.refined_extrinsics` reads the live reconstruction, and stage 7b excludes
+    # `refine_camera_model`, so one pass after VI-BA covers both visual and visual-inertial runs.
+    if options.refine_camera_model and mapping.refined_extrinsics is not None:
+        mapped_meta = with_colmap_intrinsics(pose_graph.frames_meta.with_extrinsics(mapping.refined_extrinsics), mapping.reconstruction)
+        changes, focals = camera_model_changes(pose_graph.frames_meta, mapped_meta, mapping.refined_extrinsics)
 
     # ── 8. export ────────────────────────────────────────────────────────────────────
     with timed_stage(ledger, "export"), watcher.stage_scope("export"):

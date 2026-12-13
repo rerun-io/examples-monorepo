@@ -303,7 +303,8 @@ def galileo_refined_run(galileo_input_dir: Path, tmp_path_factory: pytest.TempPa
 def test_the_refined_run_records_a_second_mapping_pass(galileo_refined_run: PipelineSummary) -> None:
     """`runtime.csv` gains one row, `extrinsic_refinement`, between mapping and export."""
     expected: list[str] = list(stage_names(optimize_extrinsics=True))
-    assert expected == list(ALL_STAGE_NAMES) == [*STAGE_NAMES[:-1], "extrinsic_refinement", "export"]
+    assert expected == [*STAGE_NAMES[:-1], "extrinsic_refinement", "export"]
+    assert stage_names(optimize_extrinsics=True, vi_ba=True) == ALL_STAGE_NAMES
     records: list[RuntimeRecord] = read_runtime_records(galileo_refined_run.options.output_dir / RUNTIME_CSV_NAME)
     assert [record.command for record in records] == expected
     assert list(galileo_refined_run.stage_seconds) == expected

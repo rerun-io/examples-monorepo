@@ -61,6 +61,7 @@ STAGE_BY_PIPELINE_STAGE: Final[dict[str, Stage]] = {
     "pose_graph": "pose_graph",
     "reconstruction": "mapping",
     "extrinsic_refinement": "mapping",
+    "vi_ba": "mapping",
     "export": "export",
 }
 """Every `colsfm.pipeline` stage name, mapped onto the plan's row it belongs to.

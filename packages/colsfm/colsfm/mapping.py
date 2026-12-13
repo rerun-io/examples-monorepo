@@ -157,8 +157,9 @@ inside the pycolmap solve by construction); and `refine_focal_length` must equal
 
 from __future__ import annotations
 
+import contextlib
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -185,6 +186,7 @@ from colsfm.mapping_result import MappingResult, PolishStats, RoundCallback, Rou
 from colsfm.point_filters import (
     _filter_points,
     _FilterCounts,
+    filter_after_bundle_adjustment,
     filter_degenerate_points,
     filter_past_rational_pole,
     filter_projection_failures,
@@ -508,6 +510,54 @@ class BundleAdjustmentSolve:
         return self.num_diverged + self.num_past_pole
 
 
+def ba_config(
+    reconstruction: pycolmap.Reconstruction,
+    gauge_frame_id: int,
+    fixed_camera_params_id: int | None = None,
+) -> pycolmap.BundleAdjustmentConfig:
+    """Build the global bundle-adjustment config shared by every visual and visual-inertial solve.
+
+    Args:
+        reconstruction: Model whose registered images enter the solve.
+        gauge_frame_id: Frame whose `rig_from_world` pose is held constant as the gauge.
+        fixed_camera_params_id: Optional camera whose `sensor_from_rig` stays constant while
+            other rig extrinsics are refined (ignored if it is already the reference sensor).
+
+    Returns:
+        Configured `pycolmap.BundleAdjustmentConfig`.
+    """
+    config: pycolmap.BundleAdjustmentConfig = pycolmap.BundleAdjustmentConfig()
+    for image_id in registered_image_ids(reconstruction):
+        config.add_image(image_id)
+    config.set_constant_rig_from_world_pose(gauge_frame_id)
+    if fixed_camera_params_id is not None:
+        fixed_sensor: pycolmap.sensor_t = camera_sensor_id(fixed_camera_params_id)
+        if not reconstruction.rig(RIG_ID).is_ref_sensor(fixed_sensor):
+            config.set_constant_sensor_from_rig_pose(fixed_sensor)
+    return config
+
+
+@contextlib.contextmanager
+def fixed_sensor_poses_preserved(
+    reconstruction: pycolmap.Reconstruction,
+    ba_options: pycolmap.BundleAdjustmentOptions,
+) -> Generator[None, None, None]:
+    """Keep fixed `sensor_from_rig` extrinsics bit-exact across Ceres problem construction and solve.
+
+    Ceres normalises even constant sensor quaternions when constructing the problem; saving and
+    restoring them guarantees every fixed-rig solve leaves `sensor_from_rig` untouched.
+    """
+    fixed: list[tuple[pycolmap.Rig, pycolmap.sensor_t, pycolmap.Rigid3d]] = []
+    if ba_options.backend == BUNDLE_ADJUSTMENT_BACKEND["ceres"] and not ba_options.refine_sensor_from_rig:
+        for rig in reconstruction.rigs.values():
+            fixed.extend((rig, sensor, copy(pose)) for sensor, pose in rig.non_ref_sensors.items() if pose is not None)
+    try:
+        yield
+    finally:
+        for rig, sensor, pose in fixed:
+            rig.set_sensor_from_rig(sensor, pose)
+
+
 def solve_bundle_adjustment(
     reconstruction: pycolmap.Reconstruction,
     ba_options: pycolmap.BundleAdjustmentOptions,
@@ -557,32 +607,15 @@ def solve_bundle_adjustment(
     # Before the adjuster is built: Ceres evaluates every observation it is handed, and one at a rational pole is
     # infinite there or within a finite-difference step of it.
     num_past_pole_before: int = filter_past_rational_pole(observation_manager, reconstruction)
-    config: pycolmap.BundleAdjustmentConfig = pycolmap.BundleAdjustmentConfig()
-    for image_id in registered_image_ids(reconstruction):
-        config.add_image(image_id)
-    config.set_constant_rig_from_world_pose(gauge_frame_id)
-    if fixed_camera_params_id is not None:
-        fixed_sensor: pycolmap.sensor_t = camera_sensor_id(fixed_camera_params_id)
-        if not reconstruction.rig(RIG_ID).is_ref_sensor(fixed_sensor):
-            config.set_constant_sensor_from_rig_pose(fixed_sensor)
-    # Ceres normalizes even constant sensor quaternions when constructing the problem.
-    fixed: list[tuple[pycolmap.Rig, pycolmap.sensor_t, pycolmap.Rigid3d]] = []
-    if ba_options.backend == BUNDLE_ADJUSTMENT_BACKEND["ceres"] and not ba_options.refine_sensor_from_rig:
-        for rig in reconstruction.rigs.values():
-            fixed.extend((rig, sensor, copy(pose)) for sensor, pose in rig.non_ref_sensors.items() if pose is not None)
-    adjuster: pycolmap.BundleAdjuster = pycolmap.create_default_bundle_adjuster(ba_options, config, reconstruction)
-    started: float = time.perf_counter()
-    summary: pycolmap.BundleAdjustmentSummary = adjuster.solve()
-    seconds: float = time.perf_counter() - started
-    for rig, sensor, pose in fixed:
-        rig.set_sensor_from_rig(sensor, pose)
+    config: pycolmap.BundleAdjustmentConfig = ba_config(reconstruction, gauge_frame_id, fixed_camera_params_id)
+    with fixed_sensor_poses_preserved(reconstruction, ba_options):
+        adjuster: pycolmap.BundleAdjuster = pycolmap.create_default_bundle_adjuster(ba_options, config, reconstruction)
+        started: float = time.perf_counter()
+        summary: pycolmap.BundleAdjustmentSummary = adjuster.solve()
+        seconds: float = time.perf_counter() - started
     if not summary.is_solution_usable():
         raise SolverFailure(f"bundle adjustment ended {summary.termination_type.name} without a usable solution")
-    num_diverged: int = filter_degenerate_points(observation_manager, reconstruction, depth_threshold) + filter_projection_failures(
-        observation_manager, reconstruction
-    )
-    num_past_pole_after: int = filter_past_rational_pole(observation_manager, reconstruction)
-    reconstruction.update_point_3d_errors()
+    num_diverged, num_past_pole_after = filter_after_bundle_adjustment(observation_manager, reconstruction, depth_threshold)
     return BundleAdjustmentSolve(
         summary=summary,
         seconds=seconds,

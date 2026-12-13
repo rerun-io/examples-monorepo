@@ -100,7 +100,7 @@ def test_recording_without_imu_keeps_visual_options(tmp_path: Path, synthetic_ri
         model = build_reconstruction(meta)
         before = colmap_model_bytes(tmp_path, "main", model.reconstruction)
         track = resolve_imu(baseline)
-        report = run_vi_ba_stage(baseline, model, meta, track)
+        report = run_vi_ba_stage(baseline, model, meta, track, depth_threshold=300.0)
         after = colmap_model_bytes(tmp_path, "candidate", model.reconstruction)
         assert before == after
         assert track is None and report is None

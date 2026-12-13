@@ -305,6 +305,29 @@ def filter_past_rational_pole(observation_manager: pycolmap.ObservationManager, 
     return before - reconstruction.compute_num_observations()
 
 
+def filter_after_bundle_adjustment(
+    observation_manager: pycolmap.ObservationManager,
+    reconstruction: pycolmap.Reconstruction,
+    depth_threshold: float,
+) -> tuple[int, int]:
+    """Run every post-BA point guard in canonical order and refresh stored 3D point errors.
+
+    Args:
+        observation_manager: Bookkeeping bound to `reconstruction`.
+        reconstruction: Solved model to guard in place.
+        depth_threshold: Range bound for `filter_degenerate_points`, metres.
+
+    Returns:
+        `(num_diverged, num_past_pole_after)` counts removed by the guards.
+    """
+    num_diverged: int = filter_degenerate_points(observation_manager, reconstruction, depth_threshold) + filter_projection_failures(
+        observation_manager, reconstruction
+    )
+    num_past_pole_after: int = filter_past_rational_pole(observation_manager, reconstruction)
+    reconstruction.update_point_3d_errors()
+    return num_diverged, num_past_pole_after
+
+
 def _filter_points(
     observation_manager: pycolmap.ObservationManager,
     reconstruction: pycolmap.Reconstruction,

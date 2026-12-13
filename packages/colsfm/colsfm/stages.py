@@ -680,7 +680,7 @@ def run_vi_ba_stage(
     meta: FramesMeta,
     track: ImuTrack | None,
     *,
-    depth_threshold: float = 300.0,
+    depth_threshold: float,
 ) -> ViBaReport | None:
     """Refine the mapped reconstruction with the pre-probed IMU track, performing no catalog I/O."""
     if track is None:

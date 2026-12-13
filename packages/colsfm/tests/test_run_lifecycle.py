@@ -71,10 +71,12 @@ def test_a_stage_that_raises_is_absent_from_both(tmp_path: Path) -> None:
 
 
 def test_the_extrinsics_run_records_one_more_stage() -> None:
-    """`--optimize-extrinsics` adds the second mapping pass, and only that."""
+    """`--optimize-extrinsics` and `vi_ba` add their own stages without affecting visual-only runs."""
     assert stage_names(optimize_extrinsics=False) == STAGE_NAMES
-    assert stage_names(optimize_extrinsics=True) == ALL_STAGE_NAMES
-    assert set(ALL_STAGE_NAMES) - set(STAGE_NAMES) == {"extrinsic_refinement"}
+    assert stage_names(optimize_extrinsics=True) == (*STAGE_NAMES[:-1], "extrinsic_refinement", "export")
+    assert stage_names(optimize_extrinsics=False, vi_ba=True) == (*STAGE_NAMES[:-1], "vi_ba", "export")
+    assert stage_names(optimize_extrinsics=True, vi_ba=True) == ALL_STAGE_NAMES
+    assert set(ALL_STAGE_NAMES) - set(STAGE_NAMES) == {"extrinsic_refinement", "vi_ba"}
 
 
 # ─────────────────────────────────────────────────────────────────────────────

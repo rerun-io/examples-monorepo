@@ -71,12 +71,22 @@ def test_joint_solve(camera_reference: bool, model: str, count: int) -> None:
 
     before = ate()
     stamps = {i: i * 200_000_000 for i in truth}
-    limited = refine_visual_inertial(c.Reconstruction(rec), ref, track, stamps, max_num_iterations=1)
+    before_sensors = {
+        (rig_id, sensor): (pose.rotation.quat.copy(), pose.translation.copy())
+        for rig_id, rig in rec.rigs.items()
+        for sensor, pose in rig.non_ref_sensors.items()
+        if pose is not None
+    }
+    limited = refine_visual_inertial(c.Reconstruction(rec), ref, track, stamps, depth_threshold=300.0, max_num_iterations=1)
     assert limited and limited.termination == "NO_CONVERGENCE"
     assert limited.iterations == 1
-    report = refine_visual_inertial(rec, ref, track, stamps)
+    report = refine_visual_inertial(rec, ref, track, stamps, depth_threshold=300.0)
     assert report and report.termination == "CONVERGENCE" and report.iterations > 0
-    assert report.scale == pytest.approx(1.0)
+    for (rig_id, sensor), (quat, trans) in before_sensors.items():
+        after_pose = rec.rig(rig_id).sensor_from_rig(sensor)
+        assert after_pose is not None
+        np.testing.assert_array_equal(after_pose.rotation.quat, quat)
+        np.testing.assert_array_equal(after_pose.translation, trans)
     assert ate() < min(0.02, before * 0.5)
     np.testing.assert_allclose(report.gravity, G / 9.81, atol=0.003)
     np.testing.assert_allclose(report.gyro_bias, BG, atol=0.001)
@@ -123,7 +133,7 @@ def test_visual_only_model_is_byte_identical(capsys: pytest.CaptureFixture[str],
     before = colmap_model_bytes(tmp_path, "main", model.reconstruction)
     options = replace(baseline, imu="off" if disabled else "auto")
     track = resolve_imu(options)
-    report = run_vi_ba_stage(options, model, meta, track)
+    report = run_vi_ba_stage(options, model, meta, track, depth_threshold=300.0)
     after = colmap_model_bytes(tmp_path, "candidate", model.reconstruction)
     assert track is None and report is None
     expected = "off: disabled (--options.imu off)" if disabled else "off (auto): not a catalog input"

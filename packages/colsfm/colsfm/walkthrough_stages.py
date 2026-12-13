@@ -248,6 +248,16 @@ STAGE_CARDS: Final[dict[StageName, StageCard]] = {
         module="`colsfm.extrinsic_refinement`, `colsfm.mapping`",
         figure="Extrinsic Refinement (§4.4), third row.",
     ),
+    "vi_ba": StageCard(
+        title="7c · Visual-inertial BA",
+        computes=(
+            "Jointly refines rig poses, landmarks, world gravity direction, per-frame velocities, and IMU biases by "
+            "coupling COLMAP reprojection factors with RK4-preintegrated IMU factors over covered rig intervals."
+        ),
+        replaces="Joint visual-inertial bundle adjustment (`--options.imu auto|on`)",
+        module="`colsfm.imu`, `colsfm.vi_ba`",
+        figure="Joint visual-inertial refinement after visual mapping.",
+    ),
     "export": StageCard(
         title="8 · Export",
         computes=(

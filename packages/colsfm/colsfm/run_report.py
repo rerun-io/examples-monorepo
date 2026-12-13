@@ -145,16 +145,26 @@ class FocalChange:
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
 class ViBaReport:
+    """Summary of the joint visual-inertial bundle-adjustment solve (`colsfm.vi_ba`)."""
+
     num_edges: int
+    """Number of preintegrated IMU edges connecting consecutive registered rig frames."""
     solve_seconds: float
+    """Wall-clock duration of the Ceres solve, seconds."""
     termination: str
+    """Ceres termination status name (e.g. `CONVERGENCE`, `NO_CONVERGENCE`)."""
     iterations: int
+    """Number of solver iterations taken."""
     gravity: list[float]
+    """Estimated unit gravity direction in the world frame (`[gx, gy, gz]`)."""
     gyro_bias: list[float]
+    """Mean estimated gyroscope bias across inertial states, rad/s (`[bx, by, bz]`)."""
     accel_bias: list[float]
+    """Mean estimated accelerometer bias across inertial states, m/s^2 (`[bx, by, bz]`)."""
     gyro_bias_norm: float
+    """Euclidean norm of `gyro_bias`, rad/s."""
     accel_bias_norm: float
-    scale: float
+    """Euclidean norm of `accel_bias`, m/s^2."""
 
 
 @serde
