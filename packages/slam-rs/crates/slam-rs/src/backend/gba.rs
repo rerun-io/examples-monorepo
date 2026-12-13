@@ -327,8 +327,16 @@ pub fn solve(
     let gba_threads = if config.gba_threads.get() == 2 {
         match crate::sched::big_core_count() {
             Some(big) => big.max(2),
-            None => std::thread::available_parallelism()
-                .map_or(2, |n| n.get().clamp(2, 8)),
+            None => std::thread::available_parallelism().map_or(2, |n| {
+                #[cfg(target_os = "linux")]
+                {
+                    n.get().clamp(2, 12)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    n.get().clamp(2, 8)
+                }
+            }),
         }
     } else {
         config.gba_threads.get()

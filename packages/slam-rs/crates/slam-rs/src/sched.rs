@@ -158,15 +158,34 @@ fn pin_and_boost(pick: fn(&CoreLayout) -> &[usize]) {
     let _ = pin_cpus_within(pick(layout), allowed);
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn set_darwin_qos(class: u32) {
+    // SAFETY: `pthread_set_qos_class_self_np` is a Darwin libsystem C symbol that only sets
+    // the calling thread's scheduling QoS hint (P-core vs E-core cluster selection).
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    // SAFETY: `class` is a valid Darwin `qos_class_t` constant and relative priority 0 is valid.
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(class, 0);
+    }
+}
+
 pub(crate) fn tune_worker_thread() {
     #[cfg(target_os = "linux")]
     pin_and_boost(|l| &l.big);
+    // QOS_CLASS_USER_INTERACTIVE (0x21) keeps VIO/frontend/GBA on Apple Silicon P-cores.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    set_darwin_qos(0x21);
 }
 
 #[cfg(feature = "backend")]
 pub(crate) fn tune_little_worker_thread() {
     #[cfg(target_os = "linux")]
     pin_and_boost(|l| &l.little);
+    // QOS_CLASS_UTILITY (0x11) routes async loop closing to Apple Silicon E-cores.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    set_darwin_qos(0x11);
 }
 
 #[cfg(test)]

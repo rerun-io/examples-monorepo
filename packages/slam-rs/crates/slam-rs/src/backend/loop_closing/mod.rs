@@ -363,20 +363,27 @@ impl LoopClosing {
             counts: LoopCounts::default(),
             pgo: PgoState::default(),
             orb_scratch: Vec::new(),
-            pool: config
-                .threads
-                .map(std::num::NonZeroUsize::get)
-                .or_else(crate::sched::little_core_count)
-                .map(|threads| {
+            pool: {
+                // Always isolate async loop closing from Rayon's global pool so it never
+                // steals VIO/P-core threads on homogeneous x86_64 or Apple Silicon hosts.
+                let threads = config
+                    .threads
+                    .map(std::num::NonZeroUsize::get)
+                    .or_else(crate::sched::little_core_count)
+                    .unwrap_or_else(|| {
+                        std::thread::available_parallelism()
+                            .map_or(2, |n| (n.get() / 2).clamp(2, 4))
+                    });
+                Some(
                     rayon::ThreadPoolBuilder::new()
                         .num_threads(threads)
                         .thread_name(|i| format!("slam-rs-loop-{i}"))
                         .start_handler(|_| crate::sched::tune_little_worker_thread())
                         .build()
                         .map(Arc::new)
-                        .map_err(|error| error.to_string())
-                })
-                .transpose()?,
+                        .map_err(|error| error.to_string())?,
+                )
+            },
         }))
     }
 

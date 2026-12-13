@@ -199,7 +199,22 @@ impl<S: Scalar> Vio<S> {
             Backend::Cpu => frontend.cpu_pool(),
             Backend::Gpu => {
                 let default_threads: usize = crate::sched::big_core_count().unwrap_or_else(|| {
-                    std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4))
+                    std::thread::available_parallelism().map_or(2, |n| {
+                        #[cfg(target_os = "linux")]
+                        {
+                            // High-core homogeneous desktops scale cleanly to 6 VIO workers;
+                            // Apple Silicon / smaller CPUs stay capped at 4 (P-core cluster).
+                            if n.get() >= 12 {
+                                6
+                            } else {
+                                n.get().clamp(2, 4)
+                            }
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            n.get().clamp(2, 4)
+                        }
+                    })
                 });
                 let threads = options.threads.max(default_threads);
                 Some(
