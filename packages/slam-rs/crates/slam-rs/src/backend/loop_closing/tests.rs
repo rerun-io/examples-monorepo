@@ -1148,20 +1148,51 @@ fn an_island_landmark_its_keyframe_never_described_matches_nothing() {
     let keypoints = s.backend.map().keyframe(C).unwrap().keypoints.clone();
     let loops = s.backend.loops.as_mut().unwrap();
     let images = loops.images.remove(&C).unwrap();
-    let (_, mut orb_scratch) = loops.index(C, &keypoints, &images);
-    let mut validate = |backend: &mut MapBackend| {
+    let mut orb_scratch: Vec<CamOrbScratch> = (0..keypoints.len())
+        .map(|_| CamOrbScratch::default())
+        .collect();
+    let prepared: Vec<Option<PreparedOrbU8<'_>>> = orb_scratch
+        .iter_mut()
+        .enumerate()
+        .map(|(cam, sc)| images.get(cam).and_then(|img| sc.prepare(img)))
+        .collect();
+    loops.index(C, &keypoints, images.len(), &prepared);
+    let validate = |backend: &MapBackend| {
         let loops = backend.loops.as_ref().unwrap();
         let mut query = LoopQuery::new(
             C,
             &loops.descriptors[&C],
             &keypoints,
             &images,
-            &mut orb_scratch,
+            &prepared,
         );
         let initial = loops.initial_matches(&query, A).unwrap();
-        backend.validate(&mut query, A, initial).unwrap()
+        let island: Vec<FrameId> = std::iter::once(A)
+            .chain(backend.graph.top_covisible(A, loops.config.island_size))
+            .collect();
+        let ours = &loops.descriptors[&C];
+        let matching = loops.matching();
+        for &kf in &island {
+            if let Some(described) = loops.descriptors.get(&kf) {
+                let sets: Vec<DescriptorSet> = described
+                    .iter()
+                    .enumerate()
+                    .map(|(cam, by_id)| {
+                        let ids = backend.map.landmarks_in_image(TimeCamId::new(kf, cam));
+                        DescriptorSet::from_ordered(
+                            ids.filter_map(|lm| Some((lm.0, *by_id.get(lm.0)?))),
+                        )
+                    })
+                    .collect();
+                query.island_matches.insert(kf, match_cameras(ours, &sets, matching));
+            }
+        }
+        backend
+            .validate_readonly(&query, A, initial, &island)
+            .0
+            .unwrap()
     };
-    let before = validate(&mut s.backend);
+    let before = validate(&s.backend);
     let loops = s.backend.loops.as_mut().unwrap();
     let described = &mut loops.descriptors.get_mut(&C).unwrap()[0];
     let index = described.ids.binary_search(&9_999_999).unwrap_err();
@@ -1173,7 +1204,7 @@ fn an_island_landmark_its_keyframe_never_described_matches_nothing() {
             .map
             .add_observation(hosted, TimeCamId::new(A2, 0), Vector2::new(5.0, 5.0))
     );
-    let after = validate(&mut s.backend);
+    let after = validate(&s.backend);
     assert_eq!(after.stages, before.stages);
 }
 
