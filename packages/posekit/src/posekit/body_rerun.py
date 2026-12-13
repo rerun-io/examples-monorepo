@@ -86,8 +86,10 @@ def log_people(
     depth_meters: Float32[ndarray, "h w"] | None = None,
     depth_confidence: Float32[ndarray, "h w"] | None = None,
     depth_intrinsics: Float32[ndarray, "3 3"] | None = None,
-) -> None:
-    """Log one frame: image, boxes, 2D joints, segmentation, 3D joints and meshes, and optional depth clouds.
+    previous_people: int = 0,
+) -> int:
+    """Log one frame: image, boxes, 2D joints, segmentation, 3D joints and meshes, and optional depth clouds; clear
+    the people of the previous frame that this one lacks. Returns the people logged, the next frame's ``previous_people``.
 
     Args:
         people: The frame's people (every row belongs to this frame).
@@ -98,6 +100,7 @@ def log_people(
         depth_meters: Metric depth of the frame (MoGe-2), for the depth point clouds.
         depth_confidence: Its per-pixel confidence.
         depth_intrinsics: The intrinsics the depth was estimated with.
+        previous_people: People the previous frame on the same timeline logged under ``parent_log_path``.
 
     Raises:
         ValueError: If depth is given without the frame, which colours the depth clouds.
@@ -117,10 +120,12 @@ def log_people(
     intrinsics = Intrinsics(camera_conventions="RDF", fl_x=focal, fl_y=focal, cx=width / 2.0, cy=height / 2.0, height=height, width=width)
     extrinsics = Extrinsics(world_R_cam=np.eye(3, dtype=np.float32), world_t_cam=np.zeros(3, dtype=np.float32))
     log_pinhole(camera=PinholeParameters(intrinsics=intrinsics, extrinsics=extrinsics, name="pinhole"), cam_log_path=cam_log_path)
-    rr.log(str(pred_log_path), rr.Clear(recursive=True))
     if frame is not None:
         rr.log(str(pinhole_log_path / "image"), rr.Image(frame, color_model=rr.ColorModel.RGB).compress(jpeg_quality=90))
-    rr.log(str(mesh_root_path), rr.Clear(recursive=True))
+    # Flat clears, one per entity: Rerun 0.45 deprecated recursive clears.
+    for index in range(people.num_people, previous_people):
+        for path in (f"{pred_log_path}/bbox_{index}", f"{pred_log_path}/uv_{index}", f"{mesh_root_path}/kpts3d_{index}", f"{mesh_root_path}/mesh_{index}"):
+            rr.log(path, rr.Clear(recursive=False))
 
     boxes: Float32[ndarray, "n 4"] = people.boxes.cpu().numpy()
     uv: Float32[ndarray, "n 70 2"] = people.keypoints.xy.cpu().numpy()
@@ -152,8 +157,11 @@ def log_people(
         )
     if np.any(segmentation != SEG_CLASS_OFFSET):
         rr.log(f"{pred_log_path}/segmentation_ids", rr.SegmentationImage(segmentation))
+    elif previous_people > 0:
+        rr.log(f"{pred_log_path}/segmentation_ids", rr.Clear(recursive=False))
     if frame is not None and depth_meters is not None and depth_confidence is not None and depth_intrinsics is not None:
         log_depth_clouds(frame, depth_meters, depth_confidence, depth_intrinsics, people_mask, parent_log_path / "depth")
+    return people.num_people
 
 
 def log_depth_clouds(
@@ -171,7 +179,6 @@ def log_depth_clouds(
 
     height: int = int(rgb.shape[0])
     width: int = int(rgb.shape[1])
-    rr.log(str(depth_log_root), rr.Clear(recursive=True))
     depth: Float32[ndarray, "h w"] = np.nan_to_num(depth_meters.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     depth = depth * np.logical_not(depth_edges_mask(depth, threshold=0.01)) * (confidence >= MIN_DEPTH_CONFIDENCE)
     grid_u, grid_v = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
@@ -181,6 +188,7 @@ def log_depth_clouds(
     valid: Bool[ndarray, "h w"] = (depth > 0.0) & np.isfinite(depth)
     for name, keep in (("full_depth", valid), ("background_depth", valid & ~people_mask), ("foreground_depth", valid & people_mask)):
         if not np.any(keep):
+            rr.log(f"{depth_log_root}/{name}_point_cloud", rr.Clear(recursive=False))
             continue
         positions: Float32[ndarray, "p 3"] = points[keep]
         colors: UInt8[ndarray, "p 3"] = rgb[keep]

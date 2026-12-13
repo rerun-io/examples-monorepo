@@ -93,11 +93,12 @@ class Body3dPipeline:
         return Body3dFrame(people, detections, camera, depth, confidence)
 
 
-def log_body3d_frame(frame: Body3dFrame, rgb: UInt8[ndarray, "h w 3"], *, log_depth: bool) -> None:
-    """Log one reconstructed image under ``/world`` (image, overlays, joints, meshes, optional depth clouds)."""
+def log_body3d_frame(frame: Body3dFrame, rgb: UInt8[ndarray, "h w 3"], *, log_depth: bool, previous_people: int = 0) -> int:
+    """Log one reconstructed image under ``/world`` (image, overlays, joints, meshes, optional depth clouds); returns
+    :func:`~posekit.body_rerun.log_people`'s count, the next image's ``previous_people``."""
     masks: Bool[ndarray, "n h w"] | None = None if frame.detections.masks is None else frame.detections.masks.cpu().numpy()
     with_depth: bool = log_depth and frame.depth_meters is not None and frame.camera is not None
-    log_people(
+    return log_people(
         frame.people,
         rgb,
         Path("/world"),
@@ -105,6 +106,7 @@ def log_body3d_frame(frame: Body3dFrame, rgb: UInt8[ndarray, "h w 3"], *, log_de
         depth_meters=frame.depth_meters if with_depth else None,
         depth_confidence=frame.depth_confidence if with_depth else None,
         depth_intrinsics=frame.camera.intrinsics.astype(np.float32) if with_depth and frame.camera is not None else None,
+        previous_people=previous_people,
     )
 
 
@@ -189,6 +191,7 @@ def main(config: Body3dConfig) -> None:
     rr.log("/", rr.ViewCoordinates.RDF, static=True)
     pipeline = Body3dPipeline(config.body, config.segmenter, prompt=config.prompt, estimate_fov=config.estimate_fov and camera is None)
     people: int = 0
+    shown: int = 0  # people the previous frame or image logged, which the next one clears if it has fewer
     if config.video_path is not None:
         video_times_ns: Int64[ndarray, "num_frames"] = log_video(config.video_path, Path("/world/cam/pinhole/image"), timeline=VIDEO_TIMELINE)
         for start, frames_rgb in video_chunks(config.video_path, config.frame_batch_size, config.max_frames):
@@ -203,7 +206,7 @@ def main(config: Body3dConfig) -> None:
                 rows: Tensor = torch.nonzero(result.keypoints.frame_indices == local).flatten()
                 masks: ndarray | None = None if detections.masks is None else detections.masks[detections.frame_indices == local].cpu().numpy()
                 rr.set_time(VIDEO_TIMELINE, duration=np.timedelta64(int(video_times_ns[start + local]), "ns"))
-                log_people(result.take(rows), frame_hw, Path("/world"), masks=masks)
+                shown = log_people(result.take(rows), frame_hw, Path("/world"), masks=masks, previous_people=shown)
             people += result.num_people
     else:
         for index, path in enumerate(tqdm(images, desc="posekit body3d")):
@@ -213,6 +216,6 @@ def main(config: Body3dConfig) -> None:
             if frame.people.num_people == 0:
                 print(f"[warn] No people in {path}; skipping.")
                 continue
-            log_body3d_frame(frame, rgb, log_depth=log_depth)
+            shown = log_body3d_frame(frame, rgb, log_depth=log_depth, previous_people=shown)
             people += frame.people.num_people
     print(f"[posekit] reconstructed {people} people")

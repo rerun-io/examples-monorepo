@@ -288,8 +288,9 @@ def reference_preview_entity(proposal: int) -> str:
     return f"{PREVIEWS}/rcp/{proposal:02d}"
 
 
-def _time_panel(timeline: str, *, playing: bool) -> rrb.TimePanel:
-    return rrb.TimePanel(timeline=timeline, play_state="playing" if playing else "following", loop_mode="all" if playing else None, state="collapsed")
+def _time_panel(timeline: str, *, loop: bool) -> rrb.TimePanel:
+    # Rerun 0.45 dropped the play state from blueprints: the viewer plays a file and follows a live stream.
+    return rrb.TimePanel(timeline=timeline, loop_mode="all" if loop else None, state="collapsed")
 
 
 def motion_blueprint() -> rrb.Blueprint:
@@ -300,7 +301,7 @@ def motion_blueprint() -> rrb.Blueprint:
             rrb.TextLogView(origin=PROGRESS, name="Progress"),
             column_shares=[2.0, 1.0],
         ),
-        _time_panel(VIDEO_TIME, playing=True),
+        _time_panel(VIDEO_TIME, loop=True),
         collapse_panels=True,
     )
 
@@ -314,7 +315,7 @@ def body_blueprint() -> rrb.Blueprint:
             rrb.TextLogView(origin=PROGRESS, name="Progress"),
             column_shares=[2.0, 1.0, 1.0],
         ),
-        _time_panel(VIDEO_TIME, playing=True),
+        _time_panel(VIDEO_TIME, loop=True),
         collapse_panels=True,
     )
 
@@ -339,9 +340,9 @@ def skeleton_blueprint(num_views: int) -> rrb.Blueprint:
             ),
             column_shares=[3.0, 1.0],
         ),
-        # Not playing: this layout is up while upstream encodes the conditioning, and a viewer on the same machine
+        # No loop: this layout is up while upstream encodes the conditioning, and a viewer on the same machine
         # decoding every skeleton video on a loop slows that encode (pose conditioning 6 -> 23 s on the 5090).
-        _time_panel(VIDEO_TIME, playing=False),
+        _time_panel(VIDEO_TIME, loop=False),
         collapse_panels=True,
     )
 
@@ -361,7 +362,7 @@ def diffusion_blueprint(num_views: int, num_references: int = 0) -> rrb.Blueprin
     previews: rrb.Container = targets if num_references == 0 else rrb.Vertical(_grid(num_references, reference_preview_entity), targets, row_shares=[1.0, 2.0])
     return rrb.Blueprint(
         rrb.Horizontal(previews, rrb.TextLogView(origin=PROGRESS, name="Progress"), column_shares=[3.0, 1.0]),
-        _time_panel(DIFFUSION_TIMELINE, playing=False),
+        _time_panel(DIFFUSION_TIMELINE, loop=False),
         collapse_panels=True,
     )
 
@@ -376,7 +377,7 @@ def result_blueprint(num_views: int, world_view: rrb.Spatial3DView | None = None
     rows: float = float(-(-num_views // min(num_views, 6)))
     return rrb.Blueprint(
         rrb.Vertical(top, _grid(num_views, pinhole_entity, "video"), row_shares=[2.0, max(1.0, rows / 2.0)]),
-        _time_panel(VIDEO_TIME, playing=True),
+        _time_panel(VIDEO_TIME, loop=True),
         collapse_panels=True,
     )
 
@@ -396,7 +397,7 @@ def training_blueprint() -> rrb.Blueprint:
             rrb.Vertical(rrb.TimeSeriesView(origin=TRAIN_SCALARS, name="Losses"), rrb.TextLogView(origin=PROGRESS, name="Progress")),
             column_shares=[2.0, 1.0],
         ),
-        _time_panel(TRAIN_TIMELINE, playing=False),
+        _time_panel(TRAIN_TIMELINE, loop=False),
         collapse_panels=True,
     )
 
@@ -405,7 +406,7 @@ def mattes_blueprint(num_views: int) -> rrb.Blueprint:
     """Phase 6 (the person's mattes): each generated view above its BiRefNet matte."""
     return rrb.Blueprint(
         rrb.Vertical(_grid(num_views, pinhole_entity, "video"), _grid(num_views, lambda view: f"{MATTES}/{view:02d}")),
-        _time_panel(VIDEO_TIME, playing=False),
+        _time_panel(VIDEO_TIME, loop=False),
         collapse_panels=True,
     )
 
@@ -414,7 +415,7 @@ def prior_blueprint(num_views: int) -> rrb.Blueprint:
     """Phase 7 (the MoGe-2 prior): each view's depth above its normals."""
     return rrb.Blueprint(
         rrb.Vertical(_grid(num_views, lambda view: f"{PRIOR}/{view:02d}/depth"), _grid(num_views, lambda view: f"{PRIOR}/{view:02d}/normals")),
-        _time_panel(VIDEO_TIME, playing=False),
+        _time_panel(VIDEO_TIME, loop=False),
         collapse_panels=True,
     )
 

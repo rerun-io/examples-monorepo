@@ -158,7 +158,7 @@ class CatalogPredictionLayerConfig:
     capture_native_viewer_screenshots: bool = True
     """Capture one native Rerun Viewer screenshot per exo camera after layer registration."""
     capture_open_viewer_screenshots: bool = False
-    """Capture screenshots from an already-running Rerun Viewer via ``ViewerClient``."""
+    """Capture screenshots from an already-running Rerun Viewer via ``rerun.Viewer``."""
     viewer_addr: str = "127.0.0.1:9876"
     """Rerun Viewer control address used when ``capture_open_viewer_screenshots`` is true."""
     viewer_window_size: str = "1920x1080"
@@ -1255,9 +1255,9 @@ def capture_open_viewer_screenshots(
     viewer_addr: str,
 ) -> None:
     """Capture required screenshots from an already-configured native Rerun Viewer."""
-    from rerun.experimental import ViewerClient
+    from rerun import Viewer
 
-    client: Any = ViewerClient(viewer_addr)
+    client: Any = Viewer(viewer_addr)
     for target in targets:
         target.screenshot_path.parent.mkdir(parents=True, exist_ok=True)
         client.save_screenshot(str(target.screenshot_path))

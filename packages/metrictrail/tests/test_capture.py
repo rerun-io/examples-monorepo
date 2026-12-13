@@ -171,7 +171,7 @@ def test_a_recovery_pass_gets_its_own_mesh_subtree_and_hides_the_earlier_one(tmp
     blocks1 = {path for path, _, _ in rows if path.startswith(f"{pass1}/blocks/")}
     assert blocks0 and blocks1
     assert {path.rsplit("/", 1)[1] for path in blocks0}.isdisjoint(path.rsplit("/", 1)[1] for path in blocks1), "other walls, other blocks"
-    assert (pass0, True, []) in rows, "the recovery pass hides pass 0 with a static recursive clear"
+    assert all((path, True, []) in rows for path in blocks0), "the recovery pass hides each pass 0 block with a static flat clear"
     assert not any(static for path, static, _ in rows if path.startswith(pass1)), "the recovery pass stays on the timeline"
     assert [frames for path, _, frames in rows if path == f"{pass1}/full"] == [[2]], "its own last integrated frame"
     assert not any(path == f"{pass0}/full" for path, _, _ in rows), "pass 0 never finished"

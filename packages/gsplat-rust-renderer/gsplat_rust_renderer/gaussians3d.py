@@ -65,7 +65,7 @@ def log_ply(path: Path, *, entity: str = SPLATS_ENTITY, recording: rr.RecordingS
         source.save(rrd)
         try:
             # Allocate the clear before imported row IDs, in the private recording.
-            rr.log("/splats.ply", rr.Clear(recursive=True), static=True, recording=source)
+            rr.log("/splats.ply", rr.Clear(recursive=False), static=True, recording=source)
             rr.log_file_from_contents("splats.ply", path.read_bytes(), static=True, recording=source)
             source.flush(timeout_sec=30.0)
         finally:

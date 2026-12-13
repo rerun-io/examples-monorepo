@@ -150,8 +150,9 @@ class RerunTyroConfig:
             self.rec_stream = rr.get_global_data_recording()  # type: ignore[assignment]
 
         if self.serve:
-            rr.serve_grpc(server_memory_limit=self.server_memory_limit)
-            rr.serve_web_viewer(open_browser=not self.headless)
+            # Since Rerun 0.46 the server moves to a free port when 9876 is busy: the web viewer connects to the URI it returns.
+            grpc_uri: str = rr.serve_grpc(server_memory_limit=self.server_memory_limit)
+            rr.serve_web_viewer(open_browser=not self.headless, connect_to=grpc_uri)
         elif self.connect:
             # Send logging data to a separate, already-running `rerun` process
             # (honors ``port`` so multiple viewers can coexist on one machine).

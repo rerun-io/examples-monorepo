@@ -2,7 +2,7 @@
 
 The seam is `colsfm.walkthrough.run_walkthrough`: one config in, one `.rrd` out
 plus a cuSFM-layout workspace on disk. Every assertion goes through
-`rerun.experimental.RrdReader`, so what is checked is what landed in the file,
+`rerun.chunk.RrdReader`, so what is checked is what landed in the file,
 not what the logging calls were handed. The expected entity paths are written
 out as literals rather than imported from the module under test — importing them
 would make each assertion agree with the code by construction.

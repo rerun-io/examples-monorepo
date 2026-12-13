@@ -19,8 +19,8 @@ import rerun.blueprint as rrb
 import tyro
 from jaxtyping import Float32, Float64, UInt8
 from PIL import Image
+from rerun import Viewer
 from rerun.encodings import EntityPathLike
-from rerun.experimental import ViewerClient
 from serde.json import to_json
 
 from gsplat_rust_renderer.asog_decode import AsogFrame, DecodedAsog, decode_sh, evaluate
@@ -47,7 +47,7 @@ class Config:
     """sog mode: a bundled .sog, a meta.json or its directory."""
 
 
-def capture(viewer: ViewerClient, view: rrb.Spatial3DView, path: Path, allow_blank: bool = False, ready: Callable[[UInt8[np.ndarray, "h w 3"]], bool] | None = None) -> UInt8[np.ndarray, "h w 3"]:
+def capture(viewer: Viewer, view: rrb.Spatial3DView, path: Path, allow_blank: bool = False, ready: Callable[[UInt8[np.ndarray, "h w 3"]], bool] | None = None) -> UInt8[np.ndarray, "h w 3"]:
     """Poll fresh screenshots until visible pixels settle, with a bounded deadline."""
     recording = rr.get_global_data_recording()
     if recording is not None:
@@ -84,7 +84,7 @@ def capture(viewer: ViewerClient, view: rrb.Spatial3DView, path: Path, allow_bla
     raise RuntimeError(f"Viewer pixels did not settle: {path}")
 
 
-def seek(viewer: ViewerClient, timeline: str, *, sequence: int | None = None, duration_ns: int | None = None) -> int:
+def seek(viewer: Viewer, timeline: str, *, sequence: int | None = None, duration_ns: int | None = None) -> int:
     """Move the paused time cursor to a sequence frame or a duration (ns) and wait until the viewer state reports it.
 
     `set_time` returns before the cursor lands: a capture right after it can settle on two equal frames of the
@@ -112,12 +112,12 @@ def seek(viewer: ViewerClient, timeline: str, *, sequence: int | None = None, du
         time.sleep(0.2)
 
 
-def cursor_at(viewer: ViewerClient, timeline: str, value: int) -> bool:
+def cursor_at(viewer: Viewer, timeline: str, value: int) -> bool:
     """Whether the viewer's time cursor is on `timeline` at `value` (a sequence frame or nanoseconds)."""
     return any(r.current_timeline == timeline and r.current_time == value for r in viewer.get_state().recordings)
 
 
-def wait_for_view(viewer: ViewerClient, view: rrb.Spatial3DView) -> None:
+def wait_for_view(viewer: Viewer, view: rrb.Spatial3DView) -> None:
     """Wait until the viewer shows `view`, i.e. it has applied the blueprint that holds it."""
     deadline: float = time.monotonic() + 30.0
     while not any(v.view_id == view.id for v in viewer.get_state().views):
@@ -146,7 +146,7 @@ def splat_view(background: tuple[int, int, int], eye: rrb.EyeControls3D | None, 
 STOCK_VIEWER: str = str(Path(sys.executable).parent / "rerun")
 
 
-def spawn_viewer(binary: str) -> ViewerClient:
+def spawn_viewer(binary: str) -> Viewer:
     """Start an owned headless viewer on a free port; the client is a context manager.
 
     Every viewer must report the SDK's Rerun version, or its pixels prove nothing about this release. As in
@@ -155,7 +155,7 @@ def spawn_viewer(binary: str) -> ViewerClient:
     """
     log_filter: str = f"{os.environ.get('RUST_LOG', 'info')},re_viewer::headless=warn"
     with patch.dict(os.environ, {"RUST_LOG": log_filter}):
-        viewer = ViewerClient.spawn(headless=True, port=free_port(), executable_path=binary, hide_welcome_screen=True)
+        viewer = Viewer.spawn(headless=True, port=free_port(), executable_path=binary, hide_welcome_screen=True)
     version: str | None = viewer.get_state().viewer_version
     if version != rr.__version__:
         viewer.close()
@@ -245,7 +245,7 @@ def check_depth_and_framing(config: Config) -> None:
         rr.disconnect()
 
 
-def check_views(viewer: ViewerClient, config: Config) -> None:
+def check_views(viewer: Viewer, config: Config) -> None:
     """Check shared uploads and independent blueprint modes."""
     rr.log("world/splats", rr.GaussianSplats3D(centers=[[0.0, 0.0, 0.0]], scales=[0.0001] * 3, colors=[255, 0, 0, 255], spherical_harmonics_degree=0), static=True)
     views: list[rrb.Spatial3DView] = [splat_view((0, 0, 0),
@@ -262,7 +262,7 @@ def check_views(viewer: ViewerClient, config: Config) -> None:
     assert peaks[0] > 80 and peaks[1] < 16, "Blueprint mode override did not reach the shared core"
 
 
-def check_relog(viewer: ViewerClient, config: Config) -> None:
+def check_relog(viewer: Viewer, config: Config) -> None:
     """Check replacement after optional-field and count updates."""
     view = splat_view((0, 0, 0),
         rrb.EyeControls3D(position=(0.0, 0.0, 5.0), look_target=(0.0, 0.0, 0.0), eye_up=(0.0, 1.0, 0.0)), contents=["world/splats"])
@@ -406,7 +406,7 @@ def check_hexels_tracked(config: Config, ply: Path) -> None:
             rr.set_time("frame", sequence=frame)
             rr.log("/world/orbit_cam", rr.Transform3D(translation=pose[:3, 3], mat3x3=pose[:3, :3]))
         view = splat_view((0, 0, 0), rrb.EyeControls3D(tracking_entity="/world/orbit_cam"), contents=[HEXELS_ENTITY, "/world/orbit_cam"])
-        rr.send_blueprint(rrb.Blueprint(view, rrb.TimePanel(timeline="frame", play_state="paused"), collapse_panels=True))
+        rr.send_blueprint(rrb.Blueprint(view, rrb.TimePanel(timeline="frame"), collapse_panels=True))
         recording = rr.get_global_data_recording()
         assert recording is not None
         recording.flush(timeout_sec=30.0)

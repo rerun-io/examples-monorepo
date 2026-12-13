@@ -90,3 +90,11 @@ def test_depth_clouds_need_the_frame() -> None:
     depth: Float32[ndarray, "h w"] = np.ones((HEIGHT, WIDTH), dtype=np.float32)
     with pytest.raises(ValueError, match="Depth clouds need the frame"):
         log_people(one_person(), (HEIGHT, WIDTH), ROOT, depth_meters=depth, depth_confidence=depth, depth_intrinsics=np.eye(3, dtype=np.float32))
+
+
+def test_a_frame_with_fewer_people_clears_the_rest_flat(logged: dict[str, Any]) -> None:
+    assert log_people(one_person(), (HEIGHT, WIDTH), ROOT, masks=person_mask(), previous_people=2) == 1
+    for entity in ("/world/cam/pinhole/pred/bbox_1", "/world/cam/pinhole/pred/uv_1", "/world/pred/kpts3d_1", "/world/pred/mesh_1"):
+        assert isinstance(logged[entity], rr.Clear), entity
+        assert logged[entity].is_recursive.as_arrow_array().to_pylist() == [False]
+    assert not isinstance(logged["/world/pred/mesh_0"], rr.Clear)
