@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Self
 
 import numpy as np
 import pytest
@@ -40,7 +41,7 @@ class _CountingRuntime:
     def close(self) -> None:
         type(self).alive -= 1
 
-    def __enter__(self) -> "_CountingRuntime":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_: object) -> None:
@@ -110,3 +111,65 @@ def test_a_lower_pixel_budget_lowers_each_cube_face_engine_batch_and_the_default
     engine = select_raco_engine((800, 800), "dynamic", 1_920_000)
     assert raco_dynamic_profile((800, 800), engine.maximum_batch_size)[ALIKED_IMAGE_BINDING][2] == (3, 3, 800, 800)
     assert raco_dynamic_profile((800, 800)) == raco_dynamic_profile((800, 800), 7)
+
+
+@pytest.mark.parametrize("skip", [True, False])
+def test_prefetched_batches_preserve_order_and_copy_reused_bindings(tmp_path: Path, skip: bool) -> None:
+    import pycolmap
+
+    from colsfm.database import read_descriptors_from_database
+
+    class ReusingRuntime(_CountingRuntime):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path, 32, 32)
+            self.outputs = super().__call__({"image": torch.zeros((1, 3, 32, 32))})
+            self.calls: int = 0
+
+        def __call__(self, inputs: dict[str, Tensor]) -> dict[str, Tensor]:
+            self.calls += 1
+            self.outputs["keypoints"].fill_(self.calls / 16)
+            self.outputs["descriptors"].fill_(self.calls)
+            return self.outputs
+
+    tasks = [ImageTask(i, str(i), 32, 32) for i in range(1, 9)]
+    database_path: Path = tmp_path / "ordered.db"
+    with pycolmap.Database.open(database_path) as database:
+        camera = pycolmap.Camera.create_from_model_name(1, "PINHOLE", 20.0, 32, 32)
+        database.write_camera(camera, use_camera_id=True)
+        for task in tasks:
+            database.write_image(pycolmap.Image(name=task.name, camera_id=1, image_id=task.image_id), use_image_id=True)
+    run_native_extraction(
+        database_path,
+        [ExtractionGroup(tmp_path / "fake", tasks)],
+        RACO_MODEL,
+        FixedFrames({task.name: (32, 32) for task in tasks}, random=False),
+        min_score=0.0,
+        max_num_features=2,
+        batch_size=1,
+        open_runtime=ReusingRuntime,
+        skip_descriptor_db_write=skip,
+    )
+    with pycolmap.Database.open(database_path) as database:
+        for task in tasks:
+            np.testing.assert_array_equal(database.read_keypoints(task.image_id), np.full((2, 2), 15.5 + task.image_id))
+            assert database.exists_descriptors(task.image_id) == (not skip)
+    if not skip:
+        assert read_descriptors_from_database(database_path, [1])[1][0, 0] == 1
+
+
+def test_raco_precision_and_descriptor_constraints(tmp_path: Path) -> None:
+    from colsfm.run_config import PipelineOptions
+
+    with pytest.raises(ValueError, match="loop"):
+        PipelineOptions(tmp_path, tmp_path, skip_descriptor_db_write=True)
+    with pytest.raises(ValueError, match="flexglue"):
+        PipelineOptions(tmp_path, tmp_path, skip_descriptor_db_write=True, loop_closure=False, matching_backend="raco")
+    with pytest.raises(ValueError, match="tensorrt"):
+        PipelineOptions(tmp_path, tmp_path, raco_precision="fp16", inference_runtime="onnxruntime")
+
+
+def test_large_pixel_budget_allows_sixteen_only_when_explicit() -> None:
+    from colsfm.features_raco import dynamic_batch_ceiling
+
+    assert dynamic_batch_ceiling((800, 800), 10_240_000) == 16
+    assert dynamic_batch_ceiling((256, 256)) == 8

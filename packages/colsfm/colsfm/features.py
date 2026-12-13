@@ -62,6 +62,8 @@ FeatureBackend: TypeAlias = Literal["pycolmap", "raco"]
 `raco` is `colsfm.features_raco` — fabio-sim's RaCo-ALIKED through a batch-dynamic engine that runs 8 images at once.
 A checkout without its graph is told to export one or to pass `--features-backend pycolmap` (`colsfm.model_assets`)."""
 
+RacoPrecision: TypeAlias = Literal["fp32", "fp16"]
+
 RacoEngineChoice: TypeAlias = Literal["auto", "fixed", "dynamic"]
 """Which RaCo engine runs an image once `native_resolution` is on.
 
@@ -135,11 +137,15 @@ class FeatureOptions:
     whichever engine `raco_engine` picks for that size. False is the legacy
     stretch on the fixed-shape graph, which is what `docs/kitti-06-results.md`
     §9 measured. `pycolmap` ignores it: it is already native."""
+    skip_descriptor_db_write: bool = False
+    """Store only keypoints when FlexGlue runs without loop closure."""
     raco_batch_pixels: int | None = None
     """On `raco` only: the shape-dynamic engines' pixel budget per execution (`PipelineOptions.raco_batch_pixels`);
     None keeps `colsfm.features_raco.BATCH_PIXEL_BUDGET`."""
     inference_runtime: InferenceRuntime = "tensorrt"
     """On `raco` only: TensorRT engines on the GPU, or the same graphs on ONNX Runtime's CPU provider."""
+    raco_precision: RacoPrecision = "fp32"
+    """Convolution precision for the TensorRT extractor."""
     raco_engine: RacoEngineChoice = "auto"
     """On `raco` with `native_resolution` only: which engine runs each size.
 
@@ -291,7 +297,7 @@ def extract_features(
     if options.backend == "raco":
         # Imported here, not at module scope: TensorRT and `cuda-python` are only needed by this branch, and a machine
         # without a usable engine must still be able to run the `pycolmap` backend.
-        from colsfm.features_raco import extract_raco
+        from colsfm.features_raco import DEFAULT_BATCH_SIZE, EXPLICIT_MAXIMUM_BATCH_SIZE, extract_raco
         from colsfm.frames import open_frame_source
 
         # The graph's `scores` output is a selection rank, not a detector response, so the blob's
@@ -305,8 +311,11 @@ def extract_features(
                 min_score=RACO_MIN_SCORE,
                 max_num_features=options.max_num_features,
                 native_resolution=options.native_resolution,
+                precision=options.raco_precision,
+                skip_descriptor_db_write=options.skip_descriptor_db_write,
                 raco_engine=options.raco_engine,
                 batch_pixels=options.raco_batch_pixels,
+                batch_size=DEFAULT_BATCH_SIZE if options.raco_batch_pixels is None else EXPLICIT_MAXIMUM_BATCH_SIZE,
                 frames=source,
                 masks=masks,
                 inference_runtime=options.inference_runtime,

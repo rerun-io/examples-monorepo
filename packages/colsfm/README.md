@@ -45,9 +45,25 @@ framesets are every `cube_stride`-th video frame, every second frameset): half t
 | `--inference-runtime` | `tensorrt` (engines for RaCo, LightGlue+ and FlexGlue, on the GPU) | `onnxruntime`: the same graphs (FlexGlue: COLMAP's own fp32 ones) on ONNX Runtime's CPU provider, frames decoded on the CPU; no GPU and no engine, much slower |
 
 The RaCo graphs are exported, not shipped: a run that cannot find them **stops** and names `colsfm-raco-export` (a silent
-change of extractor would be a different experiment under the same name). TensorRT 11 builds strongly typed engines; both
-graphs run in fp32/TF32 (the `fp16-trunk` rewrite fails to parse on RaCo's mixed Float/Half Add, a follow-up). Engines are
-cached per machine by trtkit.
+change of extractor would be a different experiment under the same name). TensorRT 11 builds strongly typed engines.
+RaCo defaults to FP32/TF32. The optional FP16 rewrite keeps pixel arithmetic in FP32 and casts both sides of each
+residual addition to the same type. trtkit caches the graphs and engines per machine.
+
+### Performance options
+
+Run `pixi run --frozen -e colsfm-dev colsfm-build-bulk` once in the environment you use for reconstruction.
+Repeat after changing COLMAP or `bulk.cpp`. Use `-e colsfm` for the production environment. This optional extension
+scans points, tracks and colours in C++. The Python implementation remains available when the extension is absent.
+The CASPAR probe caches successful results under `~/.cache/colsfm` for each binary, GPU and driver.
+
+| Catalog option | Default | Effect |
+|---|---|---|
+| `--options.raco-precision fp16` | `fp32` | Use FP16 convolutions on TensorRT. Keypoint rankings can change. |
+| `--options.raco-batch-pixels` | 4,669,440 | Cap dynamic batches by pixel count. For 800×800 images, 5,120,000 allows eight and 10,240,000 allows sixteen. |
+| `--options.skip-descriptor-db-write` | off | Store keypoints only. Requires RaCo, FlexGlue and `--options.no-loop-closure`. TensorRT also skips descriptor inference. |
+| `--options.triangulation-min-gain-ratio` | 0 | Stop after a pass adds fewer observations than this fraction of pass zero. Zero retains the original stopping rule. |
+| `--options.ba-rounds` | profile value | Change the number of outer BA rounds. This also changes the intermediate reprojection gates. |
+| `--options.export-format` | `text` | Use `binary` for faster COLMAP output or `both` for readers that require text. |
 
 ## What it is built on
 

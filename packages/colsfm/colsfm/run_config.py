@@ -30,7 +30,7 @@ from colsfm import RESOURCES_DIR
 from colsfm.ba_backend import BaBackend, BaExecutionPlan, resolve_ba_plan
 from colsfm.config import CusfmConfig
 from colsfm.export import ExportFormat
-from colsfm.features import DeviceChoice, FeatureBackend, FeatureOptions
+from colsfm.features import DeviceChoice, FeatureBackend, FeatureOptions, RacoPrecision
 from colsfm.frame_manifest import is_catalog_input
 from colsfm.frames_meta import FRAMES_META_NAME
 from colsfm.inference import InferenceRuntime
@@ -238,6 +238,10 @@ class PipelineOptions:
     """Stop after a pass adds less than this fraction of the first pass's observations."""
     ba_rounds: int | None = None
     """Override the profile's outer bundle adjustment round count."""
+    raco_precision: RacoPrecision = "fp32"
+    """Convolution precision for RaCo on TensorRT."""
+    skip_descriptor_db_write: bool = False
+    """Store only keypoints when FlexGlue runs without loop closure."""
     raco_batch_pixels: int | None = None
     """On `raco` only: pixels (batch x height x width) one shape-dynamic RaCo execution may hold, which sets each size
     group's batch ceiling and so its execution context's memory (about 1.2 GB per million pixels on the 5090). None keeps
@@ -264,6 +268,12 @@ class PipelineOptions:
     inference_runtime: InferenceRuntime = "tensorrt"
     """What runs the `raco` and `flexglue` graphs: TensorRT engines on the GPU, or the same graphs on ONNX Runtime's CPU
     provider, with the frames decoded on the CPU: a run (or a test lane) with no GPU and no engine."""
+
+    def __post_init__(self) -> None:
+        if self.skip_descriptor_db_write and (self.features_backend != "raco" or self.loop_closure or self.matching_backend != "flexglue"):
+            raise ValueError("Skipping descriptors requires raco, flexglue and no loop closure")
+        if self.raco_precision == "fp16" and (self.features_backend != "raco" or self.inference_runtime != "tensorrt"):
+            raise ValueError("FP16 requires raco with tensorrt")
 
     @property
     def selection(self) -> SelectionOptions:
@@ -443,6 +453,8 @@ def resolve_run(options: PipelineOptions) -> ResolvedRun:
             backend=options.features_backend,
             num_threads=options.num_threads,
             device=options.device,
+            raco_precision=options.raco_precision,
+            skip_descriptor_db_write=options.skip_descriptor_db_write,
             raco_batch_pixels=options.raco_batch_pixels,
             inference_runtime=options.inference_runtime,
         ),

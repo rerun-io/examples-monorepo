@@ -159,6 +159,7 @@ def test_a_flat_batch_one_output_and_a_batched_one_arrive_in_the_same_shape() ->
     )
 
     assert flat.keypoints_bn2.shape == (1, 4, 2)
+    assert flat.descriptors_bnd is not None
     assert flat.descriptors_bnd.shape == (1, 4, 8)
     assert flat.scores_bn.shape == (1, 4)
     np.testing.assert_array_equal(flat.keypoints_bn2, ranked.keypoints_bn2)
@@ -177,6 +178,7 @@ def test_a_multi_image_batch_keeps_each_image_in_its_own_row() -> None:
     )
 
     np.testing.assert_array_equal(features.keypoints_bn2[1], keypoints[1])
+    assert features.descriptors_bnd is not None
     np.testing.assert_array_equal(features.descriptors_bnd[2], descriptors[2])
     np.testing.assert_array_equal(features.scores_bn[0], scores[0])
 
@@ -311,3 +313,10 @@ def test_the_raco_model_takes_one_image_binding_and_stores_aliked_descriptors() 
     assert isinstance(RACO_MODEL, NativeModel)
     assert RACO_MODEL.image_binding == "image"
     assert RACO_MODEL.descriptor_type == DESCRIPTOR_TYPE
+
+
+def test_missing_descriptors_require_opt_in() -> None:
+    outputs = {"scores": np.ones(1, dtype=np.float32), "keypoints": np.zeros((1, 2), dtype=np.float32)}
+    with pytest.raises(KeyError, match="descriptors"):
+        FeatureBatch.from_bindings(outputs, 1)
+    assert FeatureBatch.from_bindings(outputs, 1, keypoints_only=True).descriptors_bnd is None
