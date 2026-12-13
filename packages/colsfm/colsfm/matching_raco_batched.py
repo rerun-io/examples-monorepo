@@ -161,7 +161,7 @@ def match_chunks(
         points = points.gather(1, ranks[..., None].expand(-1, -1, 2)).masked_fill_(padding[..., None], 0)
     if runtime is None:
         transforms = torch.tensor(np.stack([(poses[j].inverse() * poses[i]).matrix() for i, j in pairs]), device="cuda", dtype=torch.float32)
-    batch_size = 64 if runtime is None else (32 if order else 16)
+    batch_size: int = 64 if runtime is None else 16
 
     def enqueue(start: int) -> PendingMatches:
         chunk: list[ImagePair] = pairs[start : start + options.verify.verify_chunk_pairs]
