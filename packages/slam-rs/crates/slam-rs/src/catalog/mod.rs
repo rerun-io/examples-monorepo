@@ -1,9 +1,12 @@
 //! How any `exoego:v2` segment is read: rig layout, frameset association, IMU pairing and the clock rules.
 //!
 //! Every rule here is derived from the segment itself (its schema, statics and timestamps), never from a
-//! dataset name. The CLI reads the catalog with these rules; Python calls the same functions through `_core`,
-//! so the two readers cannot disagree. No I/O happens here.
+//! dataset name. [`reader`] (the `catalog` feature) reads a catalog segment with these rules; Python calls the same
+//! functions through `_core`, so the two readers cannot disagree. No I/O happens in this module itself.
 use crate::calib::catalog::CatalogError;
+
+#[cfg(feature = "catalog")]
+pub mod reader;
 
 /// One gyroscope sample with acceleration on the same timestamp.
 #[derive(Debug, PartialEq)]

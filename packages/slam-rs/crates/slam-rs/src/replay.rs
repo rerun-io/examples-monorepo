@@ -138,7 +138,7 @@ mod tests {
             |&t| t,
             |&t| {
                 fed.push(t);
-                Ok(())
+                Ok::<(), ()>(())
             },
         )?;
         assert_eq!(fed, [10, 20, 30]);
@@ -149,7 +149,7 @@ mod tests {
             |&t| t,
             |&t| {
                 fed.push(t);
-                Ok(())
+                Ok::<(), ()>(())
             },
         )?;
         assert_eq!(fed, [10, 20, 30, 40]);
