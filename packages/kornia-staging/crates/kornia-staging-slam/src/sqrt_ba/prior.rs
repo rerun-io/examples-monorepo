@@ -59,7 +59,7 @@ fn transpose_prior_f32(j_slice: &[f32], nrows: usize, ncols: usize, stride: usiz
 /// Bit-exact non-FMA NEON row-major outer-product SYRK for `PriorLinearization::add_dense`.
 /// Every lane sums `k = 0..k_lim` in exact left-to-right non-FMA order (0 ULP drift vs scalar `dot`).
 #[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, clippy::too_many_arguments)]
 unsafe fn add_dense_syrk_neon_f32(
     j_slice: &[f32],
     rhs_term: &[f32],
@@ -122,11 +122,10 @@ unsafe fn add_dense_syrk_neon_f32(
                 vst1q_f32(tmp[1].as_mut_ptr(), a1);
                 vst1q_f32(tmp[2].as_mut_ptr(), a2);
                 vst1q_f32(tmp[3].as_mut_ptr(), a3);
-                for jj in 0..4 {
+                for (jj, col_tmp) in tmp.iter().enumerate() {
                     let col_j = j + jj;
                     let dst_col = hp.add(col_j * h_rows + i);
-                    for ii in 0..4 {
-                        let v = tmp[jj][ii];
+                    for (ii, &v) in col_tmp.iter().enumerate() {
                         *dst_col.add(ii) += v;
                         *hp.add((i + ii) * h_rows + col_j) += v;
                     }

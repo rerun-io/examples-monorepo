@@ -106,7 +106,7 @@ fn scan_row(
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is mandatory on aarch64; `Descriptor256` is `[u64; 4]` = 32 contiguous bytes.
-        return unsafe { scan_row_neon(i, query, candidates, limit, b_nearest) };
+        unsafe { scan_row_neon(i, query, candidates, limit, b_nearest) }
     }
     #[cfg(target_arch = "x86_64")]
     {

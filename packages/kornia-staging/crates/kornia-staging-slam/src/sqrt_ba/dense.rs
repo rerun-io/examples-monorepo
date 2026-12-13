@@ -683,11 +683,11 @@ unsafe fn accumulate_pose6_neon_f32(
             vget_low_f32(d2[2]),
             vget_high_f32(d2[2]),
         ];
-        for k in 0..4 {
-            vst1q_f32(tmp4.as_mut_ptr(), d4[k]);
+        for (k, &dk) in d4.iter().enumerate() {
+            vst1q_f32(tmp4.as_mut_ptr(), dk);
             let hp = h_ptr.add((base_i + k) * n + base_i);
-            for l in k..4 {
-                *hp.add(l) += tmp4[l];
+            for (l, &val) in tmp4.iter().enumerate().skip(k) {
+                *hp.add(l) += val;
             }
             vst1_f32(hp.add(4), vadd_f32(vld1_f32(hp.add(4)), d2_rows[k]));
         }
