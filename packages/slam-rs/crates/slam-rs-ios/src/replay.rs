@@ -3,7 +3,7 @@
 
 use crate::clip::{Clip, FrameReader, parse_imu, read_clip, read_text};
 use slam_rs::calib::Calibration;
-use slam_rs::catalog_timing::ImuRow;
+use slam_rs::catalog::ImuRow;
 use slam_rs::config::VioConfig;
 use slam_rs::frontend::flow::FrontendOptions;
 use slam_rs::replay::{feed_imu_through, percentile};

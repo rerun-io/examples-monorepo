@@ -4,7 +4,7 @@ use slam_rs::calib::Calibration;
 use std::path::Path;
 
 /// The fields of `clip.json` the replay reads.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub(super) struct Clip {
     pub(super) segment_id: String,
     pub(super) num_cameras: usize,
@@ -248,4 +248,35 @@ pub(super) fn load_clip(
         imu,
         pixels,
     })
+}
+
+/// Write `input` as a clip directory that [`load_clip`] (with `--frames <dir>/frames.u8`) and the iOS replay read:
+/// `clip.json`, `calib.json`, `imu.csv` and the gray8 framesets in one raw `frames.u8`. `clip.json` is written last,
+/// so its presence marks a complete clip.
+pub(super) fn write_clip(input: &ReplayInput, dir: &Path) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let PixelSource::Memory(pixels) = &input.pixels else {
+        return Err("write_clip needs the framesets in memory".into());
+    };
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).map_err(|error| format!("{}: {error}", path.display()))
+    };
+    std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let calibration = input
+        .calibration
+        .to_json_string()
+        .map_err(|error| format!("calib.json: {error:?}"))?;
+    write("calib.json", calibration.as_bytes())?;
+    let mut imu = String::from("#t_ns,gyro_x,gyro_y,gyro_z,accel_x,accel_y,accel_z\n");
+    for row in &input.imu {
+        let [gx, gy, gz] = row.gyro;
+        let [ax, ay, az] = row.accel;
+        // `{:?}` keeps every bit of an f64, so the clip replays as the catalog does.
+        let _ = writeln!(imu, "{},{gx:?},{gy:?},{gz:?},{ax:?},{ay:?},{az:?}", row.t_ns);
+    }
+    write("imu.csv", imu.as_bytes())?;
+    write("frames.u8", pixels)?;
+    let clip = serde_json::to_string(&input.clip).map_err(|error| format!("clip.json: {error}"))?;
+    write("clip.json", clip.as_bytes())
 }
