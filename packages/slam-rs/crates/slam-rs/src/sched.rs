@@ -42,11 +42,10 @@ fn intersect_cpus(target: &[usize], allowed: &[usize]) -> Vec<usize> {
 
 fn allowed_subset(target: &[usize]) -> Vec<usize> {
     #[cfg(target_os = "linux")]
-    let target: Vec<usize> = match initial_affinity_cpus() {
-        Some(allowed) => intersect_cpus(target, allowed),
-        None => target.to_vec(),
-    };
-    without_reserved(&target, reserved_cpus())
+    if let Some(allowed) = initial_affinity_cpus() {
+        return without_reserved(&intersect_cpus(target, allowed), reserved_cpus());
+    }
+    without_reserved(target, reserved_cpus())
 }
 
 /// Parse a CPU list such as `4,5` or `0-2,6`. Malformed items are skipped with a warning.
