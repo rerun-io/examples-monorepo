@@ -38,7 +38,6 @@ from dataforge.datasets.mamma_layers import (
     decode_gray,
     log_cameras,
     log_person_masks,
-    palette_png,
     row_lists,
     stored_pixels,
     stored_size,
@@ -90,6 +89,7 @@ from dataforge.logging_toolkit import (
     log_video_stream,
     time_column,
 )
+from dataforge.masks import palette_png
 from dataforge.records import read_json
 from dataforge.timing import SequenceTimer
 from dataforge.transports import HfFileInfo

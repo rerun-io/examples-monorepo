@@ -237,14 +237,31 @@ def unlink_raw(path: Path, *, root: Path) -> Path:
     return real
 
 
+def check_confined(path: Path, *, root: Path) -> None:
+    """Reject symlinks along ``root``..``path`` or a path escaping/equal to ``root``."""
+    if root.is_symlink():
+        raise ValueError(f"refusing symlink root {root}")
+    cur: Path = path
+    while cur != root and cur != cur.parent:
+        if cur.is_symlink():
+            raise ValueError(f"refusing symlink {cur}")
+        cur = cur.parent
+    base, real = root.resolve(), path.resolve()
+    if not real.is_relative_to(base) or real == base:
+        raise ValueError(f"path {path} is outside {root}")
+
+
+def prune_raw_parents(path: Path, *, root: Path) -> None:
+    base, parent = root.resolve(), path.parent.resolve()
+    while parent != base and parent.is_relative_to(base) and parent.is_dir() and not any(parent.iterdir()):
+        parent.rmdir()
+        parent = parent.parent
+
+
 def remove_raw(path: Path, *, root: Path) -> None:
     """Delete one raw file below ``root`` and every directory that leaves empty up to ``root``.
 
     Raises:
         ValueError: ``path`` is not below ``root``.
     """
-    base: Path = root.resolve()
-    parent: Path = unlink_raw(path, root=root).parent
-    while parent != base and parent.is_dir() and not any(parent.iterdir()):
-        parent.rmdir()
-        parent = parent.parent
+    prune_raw_parents(unlink_raw(path, root=root), root=root)

@@ -395,6 +395,30 @@ def mesh_bounding_geometry(vertices: Float64[ndarray, "n 3"]) -> tuple[Float64[n
     return center, radius
 
 
+FLOOR_RGBA, FLOOR_MARGIN_M = (70, 80, 90, 110), 2.0
+
+
+def floor_quad(plane: tuple[float, float, float, float], camera_centres: Float64[ndarray, "n 3"], *, margin_m: float = FLOOR_MARGIN_M) -> Float32[ndarray, "4 3"]:
+    """Square floor on ``Ax+By+Cz+D=0`` CCW about the camera-facing normal, centred under the rig."""
+    coeffs = np.asarray(plane, dtype=np.float64)
+    scale = float(np.linalg.norm(coeffs[:3]))
+    if not np.isfinite(coeffs).all() or not camera_centres.shape[0] or not np.isfinite(camera_centres).all() or not (np.isfinite(margin_m) and margin_m >= 0.0) or scale <= 1e-12:
+        raise ValueError(f"invalid floor_quad inputs: plane={plane}, margin_m={margin_m}")
+    normal, offset, centroid = coeffs[:3] / scale, float(coeffs[3]) / scale, camera_centres.mean(axis=0)
+    if normal @ centroid + offset < 0.0:  # plane fit sign is arbitrary; face the rig
+        normal, offset = -normal, -offset
+    centre = centroid - (normal @ centroid + offset) * normal
+    ref = np.array([1.0, 0.0, 0.0] if abs(normal[0]) < 0.9 else [0.0, 1.0, 0.0])
+    u = (v := ref - (ref @ normal) * normal) / np.linalg.norm(v)
+    basis = np.stack([u, np.cross(normal, u)])
+    half = float(np.abs((camera_centres - centre) @ basis.T).max()) + margin_m
+    return (centre + np.array([[-half, -half], [half, -half], [half, half], [-half, half]]) @ basis).astype(np.float32)
+
+
+def floor_mesh(plane: tuple[float, float, float, float], camera_centres: Float64[ndarray, "n 3"], *, margin_m: float = FLOOR_MARGIN_M) -> rr.Mesh3D:
+    return rr.Mesh3D(vertex_positions=floor_quad(plane, camera_centres, margin_m=margin_m), triangle_indices=[[0, 1, 2], [0, 2, 3]], vertex_colors=[FLOOR_RGBA] * 4)
+
+
 def orbit_eye_position(
     look_target_xyz: Float64[ndarray, "3"],
     bounding_radius_m: float,

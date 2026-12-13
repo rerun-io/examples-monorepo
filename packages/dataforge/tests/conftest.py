@@ -331,6 +331,12 @@ def raw_asset(what: str, path: Path) -> Path:
     return path
 
 
+FORM_HOI_PROBE: Path = Path(
+    os.environ.get("FORM_HOI_PROBE_EPISODE", "/mnt/nas/ssd-8tb/scratch/form-hoi-probe/episode/2026-04-07_13-27-49_big_fish_hook_rotate_01")
+)
+"""An extracted FORM-HOI episode (the smallest smoke sequence) for the form-hoi integration tests."""
+
+
 INSV_CLIP: str = "VID_20261116_125200_00_003.insv"
 """The Insta360 X4 Air clip the Insta360 tests open (2.3 GB, 2026-11-16, 7724 framesets)."""
 
@@ -558,11 +564,44 @@ def content_rules(view: rrb.View) -> list[str]:
     return [str(rule) for rule in contents]
 
 
+class MemoryNpz(dict[str, object]):
+    """In-memory stand-in for ``numpy.lib.npyio.NpzFile`` so unit tests never write ``.npz`` files."""
+
+    def __enter__(self) -> MemoryNpz:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+_SYNTHETIC_NUMPY: dict[Path, object] = {}
+
+
+def register_synthetic_numpy(path: Path, value: object) -> Path:
+    """Create a placeholder file at ``path`` and serve ``value`` from ``np.load`` without writing ``.npy``/``.npz``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"")
+    _SYNTHETIC_NUMPY[path.resolve()] = value
+    return path
+
+
 @pytest.fixture(autouse=True)
-def fresh_hub_listings() -> Iterator[None]:
+def fresh_hub_listings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Each test lists its own (fake) Hub: ``transports`` keeps a commit's listing for the process."""
     from dataforge import transports
 
+    real_load = np.load
+
+    def _load(file: object, *args: object, **kwargs: object) -> object:
+        if isinstance(file, (str, os.PathLike)):
+            key: Path = Path(file).resolve()
+            if key in _SYNTHETIC_NUMPY:
+                return _SYNTHETIC_NUMPY[key]
+        return real_load(file, *args, **kwargs)  # pyrefly: ignore[bad-argument-type]
+
+    monkeypatch.setattr(np, "load", _load)
+    _SYNTHETIC_NUMPY.clear()
     transports._commit_listing.cache_clear()
     yield
+    _SYNTHETIC_NUMPY.clear()
     transports._commit_listing.cache_clear()

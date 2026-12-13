@@ -180,20 +180,13 @@ def frame_index_column(indices: Int64[ndarray, "n"]) -> rr.TimeColumn:
     return rr.TimeColumn(schema.FRAME_INDEX, sequence=indices)
 
 
-FRAME_INDEX_FIELD: pa.Field = (
-    rrc.Chunk.from_columns("/", indexes=[frame_index_column(np.array([0], dtype=np.int64))], columns=rr.Scalars.columns(scalars=[0.0]))
-    .to_record_batch()
-    .schema.field(schema.FRAME_INDEX)
-)
-"""Rerun-derived sequence field shared by video sample and keyframe chunks."""
+def _index_field(column: rr.TimeColumn, name: str) -> pa.Field:
+    return rrc.Chunk.from_columns("/", indexes=[column], columns=rr.Scalars.columns(scalars=[0.0])).to_record_batch().schema.field(name)
 
 
-CAPTURE_TIME_FIELD: pa.Field = (
-    rrc.Chunk.from_columns("/", indexes=[capture_column(np.array([0], dtype=np.int64))], columns=rr.Scalars.columns(scalars=[0.0]))
-    .to_record_batch()
-    .schema.field(schema.CAPTURE_TIMELINE)
-)
-"""Rerun-derived duration field shared by capture-time video chunks."""
+FRAME_INDEX_FIELD: pa.Field = _index_field(frame_index_column(np.array([0], dtype=np.int64)), schema.FRAME_INDEX)
+VIDEO_TIME_FIELD: pa.Field = _index_field(time_column(np.array([0], dtype=np.int64)), schema.TIMELINE)
+CAPTURE_TIME_FIELD: pa.Field = _index_field(capture_column(np.array([0], dtype=np.int64)), schema.CAPTURE_TIMELINE)
 
 
 def log_rig_node(
@@ -244,6 +237,7 @@ def log_video_stream(
     capture_time: bool = False,
     times_ns: Int64[ndarray, "n_samples"] | None = None,
     frame_indices: Int64[ndarray, "n"] | None = None,
+    gop: int | None = None,
 ) -> int:
     """Remux one mp4 as a ``VideoStream``, optionally retimed, and count its samples.
 
@@ -286,6 +280,8 @@ def log_video_stream(
         times_ns: Exact ``video_time`` per sample, in presentation order; must
             hold one value per sample in the file.
         frame_indices: Optional Int64[ndarray, "n"] source indices; requires times_ns.
+        gop: Keyframe interval of the re-encode a B-frame source forces; None keeps the source's own. A long source GOP
+            (FORM-HOI's 250 frames) makes every seek decode that many frames before the view updates. No effect on a remux.
 
     Returns:
         Number of video samples written.
@@ -368,7 +364,7 @@ def log_video_stream(
         mode="stream",
         entity_path=entity_path,
         timeline_name=schema.TIMELINE,
-        transcode=rr.experimental.Mp4TranscodeOptions(try_gpu=True, ffmpeg_override=ffmpeg_override),
+        transcode=rr.experimental.Mp4TranscodeOptions(gop_size=gop, try_gpu=True, ffmpeg_override=ffmpeg_override),
     )
     def with_capture_time(chunk: rrc.Chunk) -> list[rrc.Chunk]:
         batch: pa.RecordBatch = chunk.to_record_batch()

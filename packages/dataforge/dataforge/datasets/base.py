@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -282,7 +282,16 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
     """Converted segments per listed ``remote_sequences`` row (1.0 when each row is one segment; higher for multi-segment archive listings)."""
 
     gpu_layers: ClassVar[tuple[str, ...]] = ()
-    """Layers ``dataforge-convert`` leaves to the GPU step ``dataforge-soma-x`` (its own environment)."""
+    gpu_reads_raw: ClassVar[bool] = False
+    gpu_layer_properties: ClassVar[dict[str, dict[str, str]]] = {}
+    gpu_layer_components: ClassVar[dict[str, dict[str, tuple[str, ...]]]] = {}
+    gpu_layer_static: ClassVar[dict[str, dict[str, tuple[str, ...]]]] = {}
+    gpu_step: ClassVar[str] = "dataforge-soma-x"
+
+    def raw_lock(self, key: str) -> AbstractContextManager[None]: return nullcontext()
+
+    def gpu_command(self, sequences: tuple[str, ...] | None) -> list[str]:
+        return ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", self.gpu_step, "--dataset", self.config.name, *(("--sequences", *sequences) if sequences else ())]
 
     trail_rigs: ClassVar[tuple[int, ...]] = ()
     """Moving rigs that get a derived head trail (``dataforge-trail``, layer ``trail``) and whose 3D views show it; empty
@@ -297,7 +306,14 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
 
     @contextmanager
     def layer_recording(
-        self, identity: SequenceIdentity, layer: str, target: Path, blueprint: rrb.Blueprint | None = None, *, started_at: str | None = None
+        self,
+        identity: SequenceIdentity,
+        layer: str,
+        target: Path,
+        blueprint: rrb.Blueprint | None = None,
+        *,
+        started_at: str | None = None,
+        exclusive: bool = False,
     ) -> Iterator[rr.RecordingStream]:
         """Open one layer's atomic recording (``writing.atomic_recording``); on a clean exit it gets its run record
         (:mod:`simplecv.run_record`), timed from the sequence's start: ``started_at`` (ISO 8601) for a caller that times
@@ -321,6 +337,7 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
             default_blueprint=(self.default_blueprint() if blueprint is None else blueprint) if base else None,
             send_properties=base,
             optimize=layer in self.optimized_layers,
+            exclusive=exclusive,
         ) as recording:
             yield recording
             write_run_record(recording, sequence.finish(layer, identity.recording_id))
@@ -344,6 +361,10 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         if row.size_bytes is None:
             raise ValueError(f"{type(self).__name__} listed {row.key} without a size and fetches none")
         return row.size_bytes
+
+    def raw_present(self, row: RemoteSequence) -> bool:
+        """Whether every file in ``row.files`` already exists under ``raw_root`` (empty ``files`` counts as absent)."""
+        return bool(row.files) and all((self.raw_root / name).exists() for name in row.files)
 
     @abstractmethod
     def discover(self) -> list[tuple[SequenceIdentity, SourceT]]:

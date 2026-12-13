@@ -282,3 +282,19 @@ def test_catalog_checks_only_requested_segments() -> None:
     assert read_catalog_depth_meters(selection, "/d", ["linear"]) == {"linear": 500.0}
     with pytest.raises(ValueError, match=r"mapped.*/d.*shift"):
         read_catalog_depth_meters(selection, "/d", ["linear", "mapped"])
+
+
+def test_encode_depth_batches_keeps_order_and_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bug: the double-buffered encode yields a batch twice, drops the last one, or pairs samples with another batch's rows,
+    so depth frames land on the wrong video_time."""
+    import simplecv.depth_video as depth_video
+
+    def fake_encode(codes: list[UInt16[ndarray, "h w"]], **_: object) -> list[bytes]:
+        return [bytes([int(frame[0, 0])]) for frame in codes]
+
+    monkeypatch.setattr(depth_video, "encode_depth_av1", fake_encode)
+    frames: list[UInt16[ndarray, "h w"]] = [np.full((2, 2), index, dtype=np.uint16) for index in range(7)]
+    batches = (frames[start : start + 3] for start in range(0, 7, 3))
+    got = list(depth_video.encode_depth_batches(batches))
+    assert [rows for rows, _ in got] == [slice(0, 3), slice(3, 6), slice(6, 7)]
+    assert [sample for _, samples in got for sample in samples] == [bytes([index]) for index in range(7)]
