@@ -24,12 +24,8 @@ pub fn decode<K, D: AsRef<[u8]>>(
     );
     let mut cmd = Command::new("ffmpeg");
     cmd.args(args.split_whitespace());
-    y4m_luma(&run(
-        &mut cmd,
-        input,
-        Duration::from_secs(30),
-        MAX_PIXELS * 6 + 65536,
-    )?)
+    let limit = MAX_PIXELS * 6 + 65536;
+    y4m_luma(&run(&mut cmd, input, Duration::from_secs(30), limit)?)
 }
 
 pub fn y4m_luma(output: &[u8]) -> Result<LumaFrame, DecodeError> {
@@ -44,7 +40,7 @@ pub fn y4m_luma(output: &[u8]) -> Result<LumaFrame, DecodeError> {
     let tag = |t| fields.clone().find_map(|s| s.strip_prefix(t));
     let parse_u32 = |t| tag(t).and_then(|s| s.parse::<u32>().ok()).ok_or_else(bad);
     let (width, height) = (parse_u32('W')?, parse_u32('H')?);
-    let (bits, chroma) = match tag('C').ok_or_else(bad)? {
+    let (bit_depth, chroma) = match tag('C').ok_or_else(bad)? {
         "mono" => (8, false),
         "mono10" => (10, false),
         "mono12" => (12, false),
@@ -56,7 +52,7 @@ pub fn y4m_luma(output: &[u8]) -> Result<LumaFrame, DecodeError> {
     let (w, h, bpp) = (
         width as usize,
         height as usize,
-        if bits == 8 { 1 } else { 2 },
+        if bit_depth == 8 { 1 } else { 2 },
     );
     let pixels = w
         .checked_mul(h)
@@ -70,7 +66,7 @@ pub fn y4m_luma(output: &[u8]) -> Result<LumaFrame, DecodeError> {
     Ok(LumaFrame {
         width,
         height,
-        bit_depth: bits,
+        bit_depth,
         data: data[..luma].to_vec().into(),
     })
 }
@@ -99,13 +95,9 @@ fn run(
                 .stderr(Stdio::piped())
                 .spawn()?,
         );
-        let (Some(mut stdin), Some(stdout), Some(mut stderr)) = (
-            child.0.stdin.take(),
-            child.0.stdout.take(),
-            child.0.stderr.take(),
-        ) else {
-            return Err(io::Error::other("missing FFmpeg pipes").into());
-        };
+        let mut stdin = child.0.stdin.take().unwrap();
+        let stdout = child.0.stdout.take().unwrap();
+        let mut stderr = child.0.stderr.take().unwrap();
         let (tx, rx) = mpsc::sync_channel::<io::Result<()>>(3);
         let (t1, t2) = (tx.clone(), tx.clone());
         scope.spawn(move || drop(t1.send(input.into_iter().try_for_each(|u| stdin.write_all(u)))));
@@ -132,23 +124,18 @@ fn run(
             rx.recv_timeout(timeout.saturating_sub(start.elapsed()))
                 .map_err(|_| timed_out())??;
         }
-        loop {
+        while start.elapsed() < timeout {
             if let Some(status) = child.0.try_wait()? {
                 return Ok(status);
             }
-            if start.elapsed() >= timeout {
-                return Err(timed_out());
-            }
             std::thread::sleep(Duration::from_millis(1));
         }
+        Err(timed_out())
     })?;
-    if !status.success() {
-        return Err(DecodeError::Ffmpeg(format!(
-            "{status}: {}",
-            String::from_utf8_lossy(&diag)
-        )));
-    }
-    Ok(output)
+    status
+        .success()
+        .then_some(output)
+        .ok_or_else(|| DecodeError::Ffmpeg(format!("{status}: {}", String::from_utf8_lossy(&diag))))
 }
 
 fn check_sequence_headers(unit: &[u8], checked: &mut Vec<u8>) -> Result<(), DecodeError> {
@@ -190,9 +177,7 @@ fn ue(bits: &mut impl Iterator<Item = u8>) -> Option<u32> {
 // H.265 §7.3.2.2.1. Rerun rejects x265 lossless level 255 and reports only the highest layer.
 fn sps_reorders(payload: &[u8]) -> Option<bool> {
     let layers = (payload.first()? >> 1) & 7;
-    if layers > 6 {
-        return None;
-    }
+    (layers <= 6).then_some(())?;
     let mut bits = payload
         .iter()
         .enumerate()
@@ -207,10 +192,12 @@ fn sps_reorders(payload: &[u8]) -> Option<bool> {
         bits.nth(skip as usize - 1)?;
     }
     ue(&mut bits)?;
-    if ue(&mut bits)? == 3 {
+    let chroma = ue(&mut bits)?;
+    if chroma == 3 {
         bits.next()?;
     }
-    let ((), ()) = (ue(&mut bits).map(|_| ())?, ue(&mut bits).map(|_| ())?);
+    ue(&mut bits)?;
+    ue(&mut bits)?;
     for _ in 0..if bits.next()? == 0 { 3 } else { 7 } {
         ue(&mut bits)?;
     }
@@ -236,36 +223,32 @@ mod tests {
             pid = ChildGuard(Command::new("sleep").arg("30").spawn()?).0.id();
             Err(io::Error::other("input thread startup failed"))
         })();
-        assert!(
-            err.is_err() && pid != 0 && !std::path::Path::new(&format!("/proc/{pid}")).exists()
-        );
+        let proc_dir = format!("/proc/{pid}");
+        assert!(err.is_err() && pid != 0 && !std::path::Path::new(&proc_dir).exists());
     }
 
     #[test]
     fn timeout_and_output_limits_bound_child() {
-        let err = run(
-            Command::new("sleep").arg("30"),
-            vec![&vec![0; 1024 * 1024]],
-            Duration::from_millis(100),
-            32,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("timed out"), "{err}");
-        let err = run(
-            Command::new("yes").arg("data"),
-            vec![],
-            Duration::from_secs(5),
-            32,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("output limit"), "{err}");
-        let err = run(
-            Command::new("sh").args(["-c", "head -c 1000000 /dev/zero >&2; exit 1"]),
-            vec![],
-            Duration::from_secs(5),
-            32,
-        )
-        .unwrap_err();
+        let big = vec![0; 1024 * 1024];
+        for (cmd, args, inp, ms, expect) in [
+            ("sleep", &["30"][..], Some(big.as_slice()), 100, "timed out"),
+            ("yes", &["data"], None, 5000, "output limit"),
+        ] {
+            let mut c = Command::new(cmd);
+            c.args(args);
+            let err = run(
+                &mut c,
+                inp.into_iter().collect(),
+                Duration::from_millis(ms),
+                32,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(expect), "{err}");
+        }
+        let mut c = Command::new("sh");
+        c.args(["-c", "head -c 1000000 /dev/zero >&2; exit 1"]);
+        let err = run(&mut c, vec![], Duration::from_secs(5), 32).unwrap_err();
         assert!((65536..66000).contains(&err.to_string().len()));
     }
 }

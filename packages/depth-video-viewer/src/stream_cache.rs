@@ -251,22 +251,21 @@ pub fn decode_png(hash: StoredBlobCacheKey, bytes: &[u8]) -> anyhow::Result<Imag
     buf.truncate(frame.buffer_size());
     let datatype = match frame.bit_depth {
         png::BitDepth::Sixteen => {
-            buf.as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .for_each(|p| p.swap(0, 1));
+            for p in buf.as_chunks_mut::<2>().0 {
+                p.swap(0, 1);
+            }
             ChannelDatatype::U16
         }
         png::BitDepth::Eight => ChannelDatatype::U8,
         packed => {
             let (bits, mask) = (packed as usize, (1_u8 << packed as usize) - 1);
-            let mut ids = Vec::with_capacity(pixels as usize);
-            for line in buf.chunks_exact(frame.line_size) {
-                for x in 0..frame.width as usize {
-                    ids.push((line[x * bits / 8] >> (8 - bits - (x * bits) % 8)) & mask);
-                }
-            }
-            buf = ids;
+            buf = buf
+                .chunks_exact(frame.line_size)
+                .flat_map(|row| {
+                    (0..frame.width as usize)
+                        .map(move |x| (row[x * bits / 8] >> (8 - bits - (x * bits) % 8)) & mask)
+                })
+                .collect();
             ChannelDatatype::U8
         }
     };
@@ -317,9 +316,9 @@ impl re_byte_size::MemUsageTreeCapture for StreamCache {
             .streams
             .values()
             .map(|s| {
-                let last = s.decoder.last().map_or(0, |f| f.data.len());
-                let metres = s.metres.as_ref().map_or(0, |(_, _, b)| b.len());
-                last + metres + s.keyframes.capacity() * size_of::<SampleKey>()
+                s.decoder.last().map_or(0, |f| f.data.len())
+                    + s.metres.as_ref().map_or(0, |(_, _, b)| b.len())
+                    + s.keyframes.capacity() * size_of::<SampleKey>()
             })
             .sum();
         re_byte_size::MemUsageTree::Bytes((images + streams) as u64)
@@ -365,9 +364,6 @@ pub(crate) mod tests {
             self.cache
                 .on_store_events(&ev.iter().collect::<Vec<_>>(), &self.db);
         }
-        fn add_seq(&mut self, r: std::ops::Range<usize>) {
-            self.add(&seq_chunk(r));
-        }
         fn manifest(&mut self, chunks: &[&Arc<Chunk>]) {
             let mut b = re_chunk_index::RrdManifestBuilder::default();
             for (i, c) in chunks.iter().enumerate() {
@@ -378,9 +374,8 @@ pub(crate) mod tests {
                 b.append(&c.to_chunk_batch().unwrap(), span, 100).unwrap();
             }
             let raw = b.build(self.db.store_id().clone()).unwrap();
-            let ev = self.db.add_rrd_manifest_message(Arc::new(
-                re_chunk_index::RrdManifest::try_new(&raw).unwrap(),
-            ));
+            let m = Arc::new(re_chunk_index::RrdManifest::try_new(&raw).unwrap());
+            let ev = self.db.add_rrd_manifest_message(m);
             self.cache
                 .on_store_events(&ev.iter().collect::<Vec<_>>(), &self.db);
         }
@@ -390,14 +385,8 @@ pub(crate) mod tests {
             codec: VideoCodec,
             map: Option<DepthMapping>,
         ) -> Result<Shown<Option<Blob>>, DecodeError> {
-            self.cache.depth(
-                &self.db,
-                &ENTITY.into(),
-                *timeline().name(),
-                TimeInt::new_temporal(t),
-                codec,
-                map,
-            )
+            let (p, tl, t) = (ENTITY.into(), *timeline().name(), TimeInt::new_temporal(t));
+            self.cache.depth(&self.db, &p, tl, t, codec, map)
         }
         fn shown(&mut self, t: i64) -> Result<Shown<Option<Blob>>, DecodeError> {
             self.depth(t, VideoCodec::AV1, None)
@@ -460,12 +449,12 @@ pub(crate) mod tests {
                 None => chunk(&[(1, vec![])]),
                 Some((p, c)) => {
                     let tp = TimePoint::from_iter([(timeline(), 1)]);
-                    Arc::new(
-                        ChunkBuilder::new(ChunkId::new(), p.into())
-                            .with_archetype(RowId::new(), tp, &c)
-                            .build()
-                            .unwrap(),
-                    )
+                    let b = ChunkBuilder::new(ChunkId::new(), p.into()).with_archetype(
+                        RowId::new(),
+                        tp,
+                        &c,
+                    );
+                    Arc::new(b.build().unwrap())
                 }
             };
             e.db.add_chunk(&tomb).unwrap();
@@ -498,9 +487,9 @@ pub(crate) mod tests {
         e.assert_frame(1, 1);
 
         let mut e = Env::new();
-        e.add_seq(0..5);
+        e.add(&seq_chunk(0..5));
         e.assert_frame(4, 4);
-        e.add_seq(5..8);
+        e.add(&seq_chunk(5..8));
         assert!(
             e.cache
                 .last_depth(EntityPath::from(ENTITY).hash(), *timeline().name())
@@ -535,26 +524,25 @@ pub(crate) mod tests {
         e.assert_frame(3, 3);
 
         let mut e = Env::new();
-        e.add_seq(0..3);
+        e.add(&seq_chunk(0..3));
         let maps = [
             DepthMapping::new(0.1, 10.0, None, true).unwrap(),
             DepthMapping::new(0.5, 4.0, None, true).unwrap(),
         ];
-        let mut seen = Vec::new();
-        for m in maps {
-            let Ok(Shown::Frame(Decoded { frame, .. }, Some(metres))) =
-                e.depth(2, VideoCodec::AV1, Some(m))
-            else {
-                panic!();
-            };
-            assert_eq!(codes(&frame), expected(2));
-            assert_eq!(
-                metres.as_ref() as &[u8],
-                m.to_metres(&frame).unwrap().as_ref() as &[u8]
-            );
-            seen.push(metres);
-        }
-        assert_ne!(seen[0].as_ref() as &[u8], seen[1].as_ref() as &[u8]);
+        let seen: Vec<_> = maps
+            .into_iter()
+            .map(|m| {
+                let Ok(Shown::Frame(Decoded { frame, .. }, Some(metres))) =
+                    e.depth(2, VideoCodec::AV1, Some(m))
+                else {
+                    panic!();
+                };
+                assert_eq!(codes(&frame), expected(2));
+                assert_eq!(&metres[..], &m.to_metres(&frame).unwrap()[..]);
+                metres
+            })
+            .collect();
+        assert_ne!(&seen[0][..], &seen[1][..]);
         #[cfg(not(target_arch = "wasm32"))]
         {
             e.assert_frame(1, 1);

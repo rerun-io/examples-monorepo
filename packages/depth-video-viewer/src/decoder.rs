@@ -310,12 +310,9 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        {
-            let mut stdin = child.stdin.take().unwrap();
-            for f in frames {
-                stdin.write_all(f).unwrap();
-            }
-        }
+        let mut stdin = child.stdin.take().unwrap();
+        frames.iter().for_each(|f| stdin.write_all(f).unwrap());
+        drop(stdin);
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success());
         let bytes = out.stdout;
@@ -381,14 +378,13 @@ mod tests {
             ("yuv420p10le", 10),
             ("yuv420p12le", 12),
         ] {
-            let mut input = Vec::new();
-            for i in 0..4096_u16 {
-                if bits == 8 {
-                    input.push(i as u8);
-                } else {
-                    input.extend_from_slice(&(i % (1 << bits)).to_le_bytes());
-                }
-            }
+            let mut input: Vec<u8> = if bits == 8 {
+                (0..4096_u16).map(|i| i as u8).collect()
+            } else {
+                (0..4096_u16)
+                    .flat_map(|i| (i % (1 << bits)).to_le_bytes())
+                    .collect()
+            };
             let exp0 = input.clone();
             if fmt.starts_with("yuv") {
                 input.resize(input.len() * 3 / 2, 0);
@@ -399,11 +395,7 @@ mod tests {
             let mut dec = StreamDecoder::new(Codec::H265).unwrap();
             for (t, px) in [(1, &exp1), (0, &exp0), (1, &exp1)] {
                 let f = dec.frame(&samples, t).unwrap();
-                assert_eq!(
-                    (f.bit_depth, f.data.as_ref() as &[u8]),
-                    (bits, px.as_slice()),
-                    "{fmt}"
-                );
+                assert_eq!((f.bit_depth, &f.data[..]), (bits, px.as_slice()), "{fmt}");
             }
         }
         assert!(y4m_luma(b"junk W1 H1 Cmono\nFRAME\nx").is_err());
@@ -411,7 +403,7 @@ mod tests {
         let mut out = b"YUV4MPEG2 W2 H2 C420jpeg\nFRAME\n12345".to_vec();
         assert!(y4m_luma(&out).is_err());
         out.push(6);
-        assert_eq!(y4m_luma(&out).unwrap().data.as_ref() as &[u8], b"1234");
+        assert_eq!(&y4m_luma(&out).unwrap().data[..], b"1234");
         out.extend_from_slice(b"FRAME\n654321");
         assert!(y4m_luma(&out).is_err());
     }
