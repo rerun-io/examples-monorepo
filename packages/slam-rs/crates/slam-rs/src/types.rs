@@ -192,6 +192,15 @@ pub struct MargLinData<S: Scalar> {
     pub b: DVector<S>,
 }
 
+impl<S: Scalar> MargLinData<S> {
+    pub(crate) fn rescale(&mut self, scale:S){
+        for (_,offset,size) in self.order.iter(){
+            self.h.columns_mut(offset,3).scale_mut(S::one()/scale);
+            if size==POSE_VEL_BIAS_SIZE { self.h.columns_mut(offset+6,3).scale_mut(S::one()/scale); }
+        }
+    }
+}
+
 impl<S: Scalar> Default for MargLinData<S> {
     /// An empty square-root prior.
     fn default() -> Self {
@@ -353,6 +362,13 @@ impl<S: Scalar> Default for PoseStateWithLin<S> {
 }
 
 impl<S: Scalar> PoseStateWithLin<S> {
+    pub(crate) fn rescale(&mut self, anchor:Vector3<S>, scale:S){
+        for pose in [&mut self.pose_linearized.t_w_i,&mut self.t_w_i_current] {
+            pose.translation=anchor+(pose.translation-anchor)*scale;
+        }
+        self.delta.fixed_rows_mut::<3>(0).scale_mut(scale);
+        self.backup();
+    }
     /// A pose block at a timestamp.
     pub fn new(t_ns: i64, t_w_i: Se3<S>, linearized: bool) -> Self {
         Self {
@@ -485,6 +501,15 @@ impl<S: Scalar> Default for PoseVelBiasStateWithLin<S> {
 }
 
 impl<S: Scalar> PoseVelBiasStateWithLin<S> {
+    pub(crate) fn rescale(&mut self,anchor:Vector3<S>,scale:S){
+        for state in [&mut self.state_linearized,&mut self.state_current] {
+            state.t_w_i.translation=anchor+(state.t_w_i.translation-anchor)*scale;
+            state.vel_w_i*=scale;
+        }
+        self.delta.fixed_rows_mut::<3>(0).scale_mut(scale);
+        self.delta.fixed_rows_mut::<3>(6).scale_mut(scale);
+        self.backup();
+    }
     /// A state block from a plain state.
     pub fn new(state: PoseVelBiasState<S>, linearized: bool) -> Self {
         Self {
@@ -888,4 +913,19 @@ mod tests {
             prop_assert_eq!(order.items(), sizes.len());
         }
     }
+}
+
+#[test]
+fn rescaled_marginal_prior_preserves_cost() {
+    let mut prior=MargLinData::<f64>::default();
+    assert!(prior.order.push(1,6).is_ok());
+    assert!(prior.order.push(2,15).is_ok());
+    prior.h=DMatrix::identity(21,21);
+    prior.b=DVector::repeat(21,0.3);
+    let x=DVector::from_fn(21,|i,_| i as f64);
+    let cost=(&prior.h*&x+&prior.b).norm_squared();
+    prior.rescale(2.);
+    let mut y=x;
+    for i in [0,1,2,6,7,8,12,13,14] { y[i]*=2.; }
+    assert!(((&prior.h*y+prior.b).norm_squared()-cost).abs()<1e-8);
 }

@@ -270,6 +270,7 @@ pub struct InertialBootstrap {
     last_attempt_t_ns: Option<i64>,
     report: BootstrapReport,
     gyro_bias_prior: Option<Vector3<f64>>,
+    velocity_sigma_factor: f64,
 }
 
 fn seconds_to_ns(s: f64) -> i64 {
@@ -307,6 +308,7 @@ impl InertialBootstrap {
             last_attempt_t_ns: None,
             report: BootstrapReport::default(),
             gyro_bias_prior: None,
+            velocity_sigma_factor: 1.,
         })
     }
 
@@ -526,7 +528,9 @@ impl InertialBootstrap {
             let velocity_sigma: f64 = outcome
                 .quality
                 .scale_sigma
-                .map_or(f64::INFINITY, |s| s * solution.velocity_world.norm())
+                .map_or(f64::INFINITY, |s| {
+                    self.velocity_sigma_factor * s * solution.velocity_world.norm()
+                })
                 .max(self.options.velocity_sigma_floor);
             let initial = InitialState {
                 t_ns: first,
@@ -606,7 +610,7 @@ impl BootstrapPhase {
         }
         // The recording's own magnitude, as the estimator uses.
         let gravity_magnitude: f64 = calibration.gravity_ms2;
-        Ok(Self::Running(Box::new(InertialBootstrap::new(
+        let mut driver = InertialBootstrap::new(
             calibration.clone(),
             gravity_magnitude,
             BootstrapOptions {
@@ -616,7 +620,11 @@ impl BootstrapPhase {
                 timeout_s: config.vio_bootstrap_timeout_s,
                 ..Default::default()
             },
-        )?)))
+        )?;
+        if calibration.t_i_c.len() == 1 {
+            driver.velocity_sigma_factor = config.vio_velocity_sigma_factor;
+        }
+        Ok(Self::Running(Box::new(driver)))
     }
 
     pub(super) fn is_running(&self) -> bool {

@@ -1031,3 +1031,13 @@ fn cast_pixel<S: Scalar>(pixel: &Vector2<f32>) -> Vector2<S> {
 
 #[cfg(test)]
 mod tests;
+
+impl<S: Scalar> SqrtKeypointVio<S> {
+    pub(crate) fn rescale(&mut self,scale:S){
+        let Some(anchor)=self.state().map(|s|s.t_w_i.translation) else {return};
+        for state in self.ba.frame_states.values_mut(){ state.rescale(anchor,scale); }
+        for pose in self.ba.frame_poses.values_mut(){ pose.rescale(anchor,scale); }
+        for landmark in self.ba.lmdb.landmarks_mut(){ landmark.inv_dist/=scale; landmark.backup(); }
+        self.marg_data.rescale(scale);
+    }
+}
