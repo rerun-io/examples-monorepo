@@ -6,7 +6,6 @@ use kornia_staging_algebra::Scalar;
 use kornia_staging_slam::sqrt_ba::DenseBlock;
 use nalgebra::{DMatrix, DVector, Matrix2x3, Matrix2x6, Vector2};
 
-use crate::ba_base::linearize_point;
 use crate::camera::SlamCamera;
 use crate::landmark::Landmark;
 use crate::lie::{c};
@@ -315,6 +314,19 @@ impl<S: Scalar> LandmarkBlock<S> {
         let res_col = self.qr.compact_residual_column();
 
         let mut error_sum: S = S::zero();
+        let inv_obs_std: S = S::one() / options.obs_std_dev;
+        let inv_obs_std2: S = S::one() / (options.obs_std_dev * options.obs_std_dev);
+        // Unproject the landmark's stereographic direction once across all its observations.
+        let (bearing, chart_jac): ([S; 4], Option<[[S; 4]; 2]>) = if self.is_fixed {
+            (
+                kornia_staging_3d::pose::stereographic_unproject(lm.direction.into()),
+                None,
+            )
+        } else {
+            let (p, j) =
+                kornia_staging_3d::pose::stereographic_unproject_with_jacobian(lm.direction.into());
+            (p, Some(j))
+        };
 
         for (i, obs) in self.observations.iter().enumerate() {
             let Some(rel_idx) = obs.rel_pose else {
@@ -345,23 +357,21 @@ impl<S: Scalar> LandmarkBlock<S> {
             let mut d_res_d_xi: Matrix2x6<S> = Matrix2x6::zeros();
             let mut d_res_d_p: Matrix2x3<S> = Matrix2x3::zeros();
 
-            let valid: bool = linearize_point(
+            let valid: bool = kornia_staging_slam::factors::linearize_point_bearing(
                 kpt_obs,
-                lm,
+                bearing,
+                chart_jac,
+                lm.inv_dist,
                 &rel.t_t_h,
-                cam,
+                &cam.inner,
                 &mut res,
                 &mut LinearizePointOut {
                     d_res_d_xi: (!same_image).then_some(&mut d_res_d_xi),
-                    d_res_d_p: Some(&mut d_res_d_p),
+                    d_res_d_p: (!self.is_fixed).then_some(&mut d_res_d_p),
                     proj: None,
                 },
-            );
-
-            // `if (is_fixed_) d_res_d_p.setZero()`.
-            if self.is_fixed {
-                d_res_d_p.fill(S::zero());
-            }
+            )
+            .is_ok();
 
             if options.use_valid_projections_only && !valid {
                 continue;
@@ -376,7 +386,7 @@ impl<S: Scalar> LandmarkBlock<S> {
                 );
                 d_res_d_xi.fill(S::zero());
             }
-            if !d_res_d_p.iter().all(|v| v.is_finite()) {
+            if !self.is_fixed && !d_res_d_p.iter().all(|v| v.is_finite()) {
                 log::warn!(
                     "d_res_d_p is not valid, lm = Landmark(id={:?}, host_kf_id={:?})",
                     self.lm_id,
@@ -389,16 +399,23 @@ impl<S: Scalar> LandmarkBlock<S> {
             // reduction, so there is only one order to take.
             let res_squared: S = res[0] * res[0] + res[1] * res[1];
             let (weighted_error, weight) = compute_error_weight(res_squared, options);
-            let sqrt_weight: S = weight.sqrt() / options.obs_std_dev;
-            error_sum += weighted_error / (options.obs_std_dev * options.obs_std_dev);
+            let sqrt_weight: S = if weight == S::one() {
+                inv_obs_std
+            } else {
+                weight.sqrt() * inv_obs_std
+            };
+            error_sum += weighted_error * inv_obs_std2;
 
-            for r in 0..2 {
+            if !self.is_fixed {
                 for col in 0..3 {
-                    self.compact[(lm_col + col) * stride + obs_idx + r] =
-                        sqrt_weight * d_res_d_p[(r, col)];
+                    let off = (lm_col + col) * stride + obs_idx;
+                    self.compact[off] = sqrt_weight * d_res_d_p[(0, col)];
+                    self.compact[off + 1] = sqrt_weight * d_res_d_p[(1, col)];
                 }
-                self.compact[res_col * stride + obs_idx + r] = sqrt_weight * res[r];
             }
+            let res_off = res_col * stride + obs_idx;
+            self.compact[res_off] = sqrt_weight * res[0];
+            self.compact[res_off + 1] = sqrt_weight * res[1];
 
             if !same_image {
                 d_res_d_xi *= sqrt_weight;

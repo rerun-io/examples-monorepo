@@ -9,9 +9,7 @@ use kornia_staging_algebra::{
     lie::{RigidTransform, Rotation3},
     Scalar,
 };
-use nalgebra::{
-    Matrix2x3, Matrix2x6, Matrix3, Matrix3x2, Matrix4, Matrix6, Vector2, Vector4,
-};
+use nalgebra::{Matrix2x3, Matrix2x6, Matrix3, Matrix3x2, Matrix4, Matrix6, Vector2, Vector4};
 
 /// The host-camera to target-camera transform and its two 6x6 Jacobians.
 ///
@@ -122,16 +120,49 @@ pub fn linearize_point<S: Scalar>(
             None,
         )
     };
-    let mut p_h_3d = Vector4::from(point);
-    p_h_3d[3] = inverse_distance;
+    linearize_point_bearing(
+        observation,
+        point,
+        chart_jacobian,
+        inverse_distance,
+        target_from_host,
+        camera,
+        residual,
+        out,
+    )
+}
+
+/// Variant of [`linearize_point`] taking a precomputed stereographic bearing and chart Jacobian
+/// so callers with multiple observations of one landmark unproject the host direction once.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn linearize_point_bearing<S: Scalar>(
+    observation: &Vector2<S>,
+    point: [S; 4],
+    chart_jacobian: Option<[[S; 4]; 2]>,
+    inverse_distance: S,
+    target_from_host: &Matrix4<S>,
+    camera: &kornia_staging_3d::camera::CameraModelKind<S>,
+    residual: &mut Vector2<S>,
+    out: &mut LinearizePointOut<'_, S>,
+) -> Result<(), kornia_staging_3d::camera::ProjectionReject> {
     let t_t_h = target_from_host;
-    let p_t_3d = t_t_h * p_h_3d;
+    let px = t_t_h[(0, 0)] * point[0]
+        + t_t_h[(0, 1)] * point[1]
+        + t_t_h[(0, 2)] * point[2]
+        + t_t_h[(0, 3)] * inverse_distance;
+    let py = t_t_h[(1, 0)] * point[0]
+        + t_t_h[(1, 1)] * point[1]
+        + t_t_h[(1, 2)] * point[2]
+        + t_t_h[(1, 3)] * inverse_distance;
+    let pz = t_t_h[(2, 0)] * point[0]
+        + t_t_h[(2, 1)] * point[1]
+        + t_t_h[(2, 2)] * point[2]
+        + t_t_h[(2, 3)] * inverse_distance;
     let mut point_j = [[S::zero(); 3]; 2];
     let needs_jacobian = out.d_res_d_xi.is_some() || out.d_res_d_p.is_some();
-    let (pixel, status) = camera.project_with_status(
-        [p_t_3d[0], p_t_3d[1], p_t_3d[2]],
-        needs_jacobian.then_some(&mut point_j),
-    );
+    let (pixel, status) =
+        camera.project_with_status([px, py, pz], needs_jacobian.then_some(&mut point_j));
     *residual = Vector2::from(pixel);
     if let Some(proj) = out.proj.as_deref_mut() {
         proj[0] = pixel[0];
@@ -141,11 +172,10 @@ pub fn linearize_point<S: Scalar>(
     if let Some(proj) = out.proj.as_deref_mut() {
         proj[0] = residual[0];
         proj[1] = residual[1];
-        proj[2] = p_t_3d[3] / p_t_3d.fixed_rows::<3>(0).norm();
+        proj[2] = inverse_distance / (px * px + py * py + pz * pz).sqrt();
     }
     *residual -= observation;
     if let Some(d_res_d_xi) = out.d_res_d_xi.as_deref_mut() {
-        let (px, py, pz) = (p_t_3d[0], p_t_3d[1], p_t_3d[2]);
         for r in 0..2 {
             let (j0, j1, j2) = (point_j[r][0], point_j[r][1], point_j[r][2]);
             d_res_d_xi[(r, 0)] = j0 * inverse_distance;
@@ -169,12 +199,15 @@ pub fn linearize_point<S: Scalar>(
             chart_jacobian[0][2],
             chart_jacobian[1][2],
         );
-        let rot = t_t_h.fixed_view::<3, 3>(0, 0);
-        let jpp_01 = rot * jup;
-        let mut jpp = Matrix3::zeros();
-        jpp.fixed_view_mut::<3, 2>(0, 0).copy_from(&jpp_01);
-        jpp.set_column(2, &t_t_h.fixed_view::<3, 1>(0, 3));
-        *d_res_d_p = jp * jpp;
+        let jpp_01 = t_t_h.fixed_view::<3, 3>(0, 0) * jup;
+        let dp_01 = jp * jpp_01;
+        let dp_2 = jp * t_t_h.fixed_view::<3, 1>(0, 3);
+        d_res_d_p[(0, 0)] = dp_01[(0, 0)];
+        d_res_d_p[(1, 0)] = dp_01[(1, 0)];
+        d_res_d_p[(0, 1)] = dp_01[(0, 1)];
+        d_res_d_p[(1, 1)] = dp_01[(1, 1)];
+        d_res_d_p[(0, 2)] = dp_2[0];
+        d_res_d_p[(1, 2)] = dp_2[1];
     }
     Ok(())
 }

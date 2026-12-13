@@ -107,9 +107,11 @@ fn cameras(rig: &Rig) -> Vec<Camera<'_, f64, CameraModelKind<f64>>> {
     rig.iter()
         .map(|c| {
             let cam_from_imu = c.imu_from_camera.inverse();
+            let rot_cam_imu = cam_from_imu.rotation.matrix();
             Camera {
                 model: &c.model,
-                adjoint: cam_from_imu.adjoint(),
+                rot_cam_imu,
+                hat_t_rot: Rotation3::hat(&cam_from_imu.translation) * rot_cam_imu,
                 cam_from_imu,
             }
         })

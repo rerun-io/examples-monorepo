@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use kornia_staging_slam::sqrt_ba::{eliminate_blocks, linearize_blocks};
 use nalgebra::{DMatrix, DVector, Matrix4, Matrix6};
 
-use crate::ba_base::{BaError, BundleAdjustmentBase, linearize_point, marg_prior};
+use crate::ba_base::{BaError, BundleAdjustmentBase, marg_prior};
 use crate::frontend::parallel::WorkPool;
 use crate::imu::{ImuBlock, ImuLinData};
 use crate::landmark::Landmark;
@@ -18,7 +18,7 @@ use crate::lie::Se3;
 use crate::linearize::landmark_block::{LandmarkBlock, LandmarkBlockOptions};
 use crate::linearize::{DenseSystem, LinearizeError, RelPoseLin, linearize_relative_pose};
 use crate::types::{AbsOrderMap, FrameId, LandmarkId, MargLinData, POSE_VEL_BIAS_SIZE, TimeCamId};
-use kornia_staging_slam::factors::{LinearizePointOut, irls_huber_cost};
+use kornia_staging_slam::factors::irls_huber_cost;
 use nalgebra::Vector2;
 use rayon::prelude::*;
 
@@ -616,15 +616,23 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                 let cam = &cameras[tcid_t.cam_id];
                 for &(slot, pixel) in obs_list {
                     let kpt_pos = &landmarks[slot];
-                    let mut res = Vector2::zeros();
-                    if linearize_point(
-                        &pixel,
-                        kpt_pos,
-                        &t_t_h,
-                        cam,
-                        &mut res,
-                        &mut LinearizePointOut::default(),
-                    ) {
+                    let point =
+                        kornia_staging_3d::pose::stereographic_unproject(kpt_pos.direction.into());
+                    let idist = kpt_pos.inv_dist;
+                    let px = t_t_h[(0, 0)] * point[0]
+                        + t_t_h[(0, 1)] * point[1]
+                        + t_t_h[(0, 2)] * point[2]
+                        + t_t_h[(0, 3)] * idist;
+                    let py = t_t_h[(1, 0)] * point[0]
+                        + t_t_h[(1, 1)] * point[1]
+                        + t_t_h[(1, 2)] * point[2]
+                        + t_t_h[(1, 3)] * idist;
+                    let pz = t_t_h[(2, 0)] * point[0]
+                        + t_t_h[(2, 1)] * point[1]
+                        + t_t_h[(2, 2)] * point[2]
+                        + t_t_h[(2, 3)] * idist;
+                    if let Ok(proj) = cam.inner.project([px, py, pz]) {
+                        let res = Vector2::new(proj[0] - pixel[0], proj[1] - pixel[1]);
                         let e = res.norm();
                         let (_, cost) = irls_huber_cost(&res, e, huber, obs_std);
                         local_error += cost;
