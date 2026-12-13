@@ -44,6 +44,7 @@ final class MotionSource {
 /// Push one bi-planar YUV pixel buffer's luma plane; the frame stays in its sensor orientation (the calibration's
 /// camera-IMU mount assumes that).
 private func pushLuma(_ buffer: CVPixelBuffer, t: TimeInterval, k: [Double], arkit: [Float]?) {
+    LiveVideo.encoder?.encode(buffer, t: t)
     CVPixelBufferLockBaseAddress(buffer, .readOnly)
     defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
     guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return }

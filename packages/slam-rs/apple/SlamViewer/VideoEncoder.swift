@@ -1,0 +1,100 @@
+import CoreMedia
+import Foundation
+import VideoToolbox
+
+/// The camera as H.264 from the hardware encoder, for the run's `video_wide` layer: Baseline (the catalog reader's
+/// OpenH264 decodes it), no B-frames (Rerun's VideoStream needs decode order = presentation order), a keyframe every
+/// second, parameter sets in front of each keyframe (Annex B).
+final class VideoEncoder {
+    private var session: VTCompressionSession?
+    private let queue = DispatchQueue(label: "slam-encoder")
+    private(set) var failures = 0
+
+    init?(width: Int32, height: Int32) {
+        var session: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: nil, width: width, height: height, codecType: kCMVideoCodecType_H264,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil,
+            compressionSessionOut: &session)
+        guard status == noErr, let session else { return nil }
+        let set = { (key: CFString, value: CFTypeRef) in VTSessionSetProperty(session, key: key, value: value) }
+        set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
+        set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel)
+        set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
+        set(kVTCompressionPropertyKey_MaxKeyFrameInterval, 60 as CFNumber)
+        set(kVTCompressionPropertyKey_ExpectedFrameRate, 60 as CFNumber)
+        set(kVTCompressionPropertyKey_AverageBitRate, 12_000_000 as CFNumber)
+        VTCompressionSessionPrepareToEncodeFrames(session)
+        self.session = session
+    }
+
+    /// Encode one frame stamped with its capture time (system uptime, seconds); the sample goes to the run.
+    func encode(_ buffer: CVPixelBuffer, t: TimeInterval) {
+        guard let session else { return }
+        let pts = CMTime(value: CMTimeValue((t * 1e9).rounded()), timescale: 1_000_000_000)
+        let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: pts, duration: .invalid,
+                                                     frameProperties: nil, infoFlagsOut: nil) { [weak self] status, _, sample in
+            guard status == noErr, let sample, let annexB = VideoEncoder.annexB(sample) else {
+                self?.queue.async { self?.failures += 1 }
+                return
+            }
+            let tNs = Int64((CMSampleBufferGetPresentationTimeStamp(sample).seconds * 1e9).rounded())
+            annexB.withUnsafeBytes { raw in
+                slam_live_push_video(tNs, raw.bindMemory(to: UInt8.self).baseAddress, annexB.count)
+            }
+        }
+        if status != noErr { failures += 1 }
+    }
+
+    func finish() {
+        guard let session else { return }
+        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        VTCompressionSessionInvalidate(session)
+        self.session = nil
+    }
+
+    /// AVCC (4-byte lengths) to Annex B (start codes), with SPS and PPS in front of a keyframe.
+    static func annexB(_ sample: CMSampleBuffer) -> Data? {
+        guard let block = CMSampleBufferGetDataBuffer(sample) else { return nil }
+        var out = Data()
+        let startCode: [UInt8] = [0, 0, 0, 1]
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
+        let keyframe = !(attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false)
+        if keyframe, let format = CMSampleBufferGetFormatDescription(sample) {
+            var count = 0
+            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: 0, parameterSetPointerOut: nil,
+                                                               parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil)
+            for index in 0..<count {
+                var pointer: UnsafePointer<UInt8>?
+                var size = 0
+                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: index, parameterSetPointerOut: &pointer,
+                                                                      parameterSetSizeOut: &size, parameterSetCountOut: nil,
+                                                                      nalUnitHeaderLengthOut: nil) == noErr, let pointer {
+                    out.append(contentsOf: startCode)
+                    out.append(pointer, count: size)
+                }
+            }
+        }
+        var length = 0
+        var pointer: UnsafeMutablePointer<CChar>?
+        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &pointer) == noErr,
+              let pointer else { return nil }
+        let bytes = UnsafeRawPointer(pointer).assumingMemoryBound(to: UInt8.self)
+        var offset = 0
+        while offset + 4 <= length {
+            let nalLength = Int(bytes[offset]) << 24 | Int(bytes[offset + 1]) << 16 | Int(bytes[offset + 2]) << 8 | Int(bytes[offset + 3])
+            offset += 4
+            guard offset + nalLength <= length else { return nil }
+            out.append(contentsOf: startCode)
+            out.append(bytes + offset, count: nalLength)
+            offset += nalLength
+        }
+        return out
+    }
+}
+
+/// The encoder of the run in progress; the camera sources hand it every frame.
+enum LiveVideo {
+    nonisolated(unsafe) static var encoder: VideoEncoder?
+}

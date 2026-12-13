@@ -21,7 +21,7 @@ RERUN_LIB=/Volumes/cvbuild/rerun-ios-native/target/$TARGET/release/librerun_ios.
 # The C ABI of crates/slam-rs-ios (lib.rs, viewer.rs).
 printf '%s\n' _slam_ios_replay _slam_ios_free _slam_ios_progress _slam_ios_stop _slam_ios_start_viewer \
   _slam_ios_viewer_replay _slam_live_start _slam_live_push_gyro _slam_live_push_accel _slam_live_push_frame \
-  _slam_live_status _slam_live_stop > "$OUTDIR/exported.txt"
+  _slam_live_status _slam_live_stop _slam_live_push_video _slam_ios_log_start > "$OUTDIR/exported.txt"
 xcrun -sdk $SDK ld -r -arch arm64 -platform_version $PLATFORM 17.0 27.2 -all_load \
   -exported_symbols_list "$OUTDIR/exported.txt" "$LIB" -o "$OUTDIR/slam_rs_ios_viewer.o"
 ls -l "$OUTDIR/slam_rs_ios_viewer.o" | awk '{print "slam object bytes", $5}'
@@ -51,5 +51,7 @@ RC=$(cat "$DONE")
 if [ "$RC" != 0 ]; then grep -E "error:|duplicate symbol|BUILD FAILED|Undefined" "$LOG" | sort | uniq -c | sort -rn | head -30; echo "RESULT: build failed rc=$RC log=$LOG"; exit 1; fi
 APP="$DERIVED/Build/Products/$PRODUCTS/SlamViewer.app"
 ls -l "$APP/SlamViewer" | awk '{print "binary bytes", $5}'
+# NO_INSTALL=1: build only, for a device that is in use.
+if [ "${NO_INSTALL:-0}" = 1 ]; then echo "RESULT: built (not installed): $APP"; exit 0; fi
 if [ $SIM = 1 ]; then xcrun simctl install "$UDID" "$APP"; else xcrun devicectl device install app --device "$UDID" "$APP" > "$DERIVED/install.log" 2>&1 || { tail -3 "$DERIVED/install.log"; echo "RESULT: built, install failed (app: $APP)"; exit 1; }; fi
 echo "RESULT: installed"

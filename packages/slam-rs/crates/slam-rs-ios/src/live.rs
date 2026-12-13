@@ -179,10 +179,10 @@ impl Intrinsics {
 }
 
 /// The phone IMU noise of the ARKitScenes clips (mono-init-r2's phone values x0.5).
-const GYRO_NOISE: f64 = 0.0036;
-const ACCEL_NOISE: f64 = 0.0072;
-const GYRO_BIAS: f64 = 2.55e-6;
-const ACCEL_BIAS: f64 = 1.05e-5;
+pub const GYRO_NOISE: f64 = 0.0036;
+pub const ACCEL_NOISE: f64 = 0.0072;
+pub const GYRO_BIAS: f64 = 2.55e-6;
+pub const ACCEL_BIAS: f64 = 1.05e-5;
 
 /// imu_from_camera rotation `[qx, qy, qz, qw]` for an unrotated sensor buffer: the nominal iPad mount rule
 /// `rig_R_imu = Rz((3 - q) * 90 deg) * Rx(180 deg)` (#1031) at q = 0, inverted, the rotation the 41126458 clip uses.

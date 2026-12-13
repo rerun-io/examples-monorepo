@@ -23,10 +23,15 @@ slam-rs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
+libc.workspace = true
 nalgebra.workspace = true
 rerun = { workspace = true, optional = true, features = ["sdk", "server"] }
 # Only to name the adapter in the summary; the same wgpu that CubeCL runs on (unified with kornia-staging-gpu).
 wgpu = { version = "30", optional = true, default-features = false }
+
+[dev-dependencies]
+# The host test encodes a clip's frames as the iPad's hardware encoder would (H.264, Annex B).
+openh264 = { version = "=0.9.8", default-features = false, features = ["source"] }
 
 [[example]]
 name = "live_from_clip"

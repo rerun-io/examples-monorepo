@@ -182,6 +182,7 @@ pub extern "C" fn slam_ios_viewer_replay() -> bool {
             let run_dir = documents()?.join("runs").join(format!("{}-{}{source}-viewer-{}", args.clip, args.backend, stamp()));
             std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
             let name = run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("replay").to_owned();
+            crate::logtee::set_run_log(Some(&run_dir.join("log.txt")));
             eprintln!("SLAMIOS viewer run_dir={name}");
             let mut viz = Viz::for_run(&proxy_url(), &name, &run_dir.join("run.rrd"))?;
             let summary = run(&args, &mut viz, &run_dir)?;
@@ -196,24 +197,44 @@ pub extern "C" fn slam_ios_viewer_replay() -> bool {
             }
             Err(error) => eprintln!("SLAMIOS error {error}"),
         }
+        crate::logtee::set_run_log(None);
     });
     true
 }
 
-/// Start a live run: `{"arkit": bool}`. Returns `{"ok": "<run dir>"}` or `{"error": ...}`. Free with `slam_ios_free`.
+/// Copy stderr into `Documents/logs/app-<stamp>.log` and each run's `log.txt` (`logtee`). Call first in `main`.
+#[unsafe(no_mangle)]
+pub extern "C" fn slam_ios_log_start() {
+    if let Ok(documents) = documents() {
+        let path = documents.join("logs").join(format!("app-{}.log", stamp()));
+        if let Err(error) = crate::logtee::start(&path) {
+            eprintln!("SLAMIOS error log tee: {error}");
+        }
+    }
+}
+
+/// Start a live run: `{"arkit": bool, "start_ns": <system uptime, ns>}`. The run is a dataforge segment in
+/// `Documents/runs/<sequence>/` (one `.rrd` per layer, `log.txt`). Returns `{"ok": "<sequence>"}` or `{"error": ...}`.
+/// Free with `slam_ios_free`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn slam_live_start(request_json: *const c_char) -> *mut c_char {
     let text = if request_json.is_null() { String::new() } else { unsafe { CStr::from_ptr(request_json) }.to_string_lossy().into_owned() };
     let outcome = (|| -> Result<String, String> {
         let options: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("request: {e}"))?;
         let arkit = options["arkit"].as_bool().unwrap_or(false);
-        let run_dir = documents()?.join("runs").join(format!("live-{}-{}", if arkit { "arkit" } else { "slam" }, stamp()));
+        let start_ns = options["start_ns"].as_i64().ok_or("request: start_ns (system uptime, ns) is required")?;
+        let sequence = format!("live-{}-{}", if arkit { "arkit" } else { "slam" }, stamp());
+        let run_dir = documents()?.join("runs").join(&sequence);
+        std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
+        crate::logtee::set_run_log(Some(&run_dir.join("log.txt")));
+        eprintln!("SLAMIOS live start run_dir={sequence} recording_id={}", crate::layers::recording_id(&sequence));
         let request = LiveRequest {
             config: config_path()?,
-            run_dir: run_dir.clone(),
+            run_dir,
             arkit,
             backend: options["backend"].as_str().unwrap_or("gpu").to_owned(),
-            proxy_url: proxy_url(),
+            proxy_url: Some(proxy_url()),
+            start_ns,
         };
         let run = LiveRun::start(request)?;
         let mut live = LIVE.write().unwrap_or_else(|p| p.into_inner());
@@ -221,17 +242,26 @@ pub unsafe extern "C" fn slam_live_start(request_json: *const c_char) -> *mut c_
             previous.stop();
         }
         *live = Some(Arc::new(run));
-        Ok(run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_owned())
+        Ok(sequence)
     })();
     match outcome {
-        Ok(dir) => {
-            eprintln!("SLAMIOS live start run_dir={dir}");
-            c_json(&serde_json::json!({ "ok": dir }))
-        }
+        Ok(sequence) => c_json(&serde_json::json!({ "ok": sequence })),
         Err(error) => {
             eprintln!("SLAMIOS error {error}");
+            crate::logtee::set_run_log(None);
             c_json(&serde_json::json!({ "error": error }))
         }
+    }
+}
+
+/// One encoded access unit of the camera (Annex B, H.264, parameter sets on keyframes) at its frame's uptime, ns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn slam_live_push_video(t_ns: i64, sample: *const u8, len: usize) {
+    if sample.is_null() {
+        return;
+    }
+    if let Some(run) = live() {
+        run.push_video(t_ns, unsafe { std::slice::from_raw_parts(sample, len) });
     }
 }
 
@@ -297,6 +327,7 @@ pub extern "C" fn slam_live_stop() -> *mut c_char {
     let run = LIVE.write().unwrap_or_else(|p| p.into_inner()).take();
     let summary = run.map_or(serde_json::json!({"error": "no live run"}), |run| run.stop());
     eprintln!("SLAMIOS live stop {summary}");
+    crate::logtee::set_run_log(None);
     c_json(&summary)
 }
 

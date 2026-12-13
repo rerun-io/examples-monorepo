@@ -12,6 +12,8 @@ void slam_live_push_gyro(int64_t t_ns, double x, double y, double z);
 void slam_live_push_accel(int64_t t_ns, double x, double y, double z);
 bool slam_live_push_frame(int64_t t_ns, const uint8_t *plane, size_t width, size_t height, size_t stride,
                           const double *k, const float *arkit_world_from_camera);
+void slam_live_push_video(int64_t t_ns, const uint8_t *sample, size_t len);
+void slam_ios_log_start(void);
 char *slam_live_status(void);
 char *slam_live_stop(void);
 void rerun_ios_set_extra_insets(float top, float bottom);

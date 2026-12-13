@@ -1,10 +1,10 @@
-//! One live run on the device's sensors: IMU and frames come in from the sensor threads, a worker thread tracks and
-//! logs to the in-app viewer, and the UI polls [`LiveRun::status`].
+//! One live run on the device's sensors: IMU, frames and the hardware encoder's video come in from the sensor threads
+//! and go to the run's dataforge layers (`layers`); a worker thread tracks and writes the `slam_rs` result layer; the UI
+//! polls [`LiveRun::status`].
 
-use crate::live::{Drift, DriftReport, ImuFeed, ImuPairer, Intrinsics, arkit_position, calibration_json, specific_force_from_coremotion};
-use crate::replay::FrameEvent;
-use crate::viz::{CameraModel, Viz};
-use nalgebra::{UnitQuaternion, Vector3};
+use crate::layers::{ImuNoise, Layers, integer, number, text};
+use crate::live::{Drift, DriftReport, ImuFeed, ImuPairer, Intrinsics, calibration_json, specific_force_from_coremotion};
+use nalgebra::{Isometry3, Point3, Quaternion, Translation3, UnitQuaternion, Vector3};
 use slam_rs::calib::Calibration;
 use slam_rs::config::VioConfig;
 use slam_rs::frontend::flow::FrontendOptions;
@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 /// How long the worker waits for the IMU to cover a frame before it drops the frame (CoreMotion delivers in batches).
 const IMU_WAIT: Duration = Duration::from_millis(200);
-/// Drift and the readout are recomputed every this many frames (the alignment is O(frames so far)).
-const READOUT_EVERY: u64 = 15;
+/// Drift, the status and the static path are refreshed every this many frames (the alignment is O(frames so far)).
+const PUBLISH_EVERY: u64 = 15;
 /// Frames waiting for the worker.
 const FRAME_QUEUE: usize = 3;
 /// CoreMotion's raw sensors run at the 100 Hz the app asks for.
@@ -29,19 +29,24 @@ const IMU_RATE_HZ: f64 = 100.0;
 #[serde(deny_unknown_fields)]
 pub struct LiveRequest {
     pub config: PathBuf,
+    /// The segment's folder; its name is the sequence of the recording id.
     pub run_dir: PathBuf,
     /// ARKit supplies the frames and its pose for each, compared with slam-rs's.
     pub arkit: bool,
     #[serde(default = "gpu")]
     pub backend: String,
-    pub proxy_url: String,
+    /// The in-app server the viewer shows; None writes the layer files only.
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    /// System uptime at the start, ns: `video_time` 0.
+    pub start_ns: i64,
 }
 
 fn gpu() -> String {
     "gpu".to_owned()
 }
 
-/// What the UI and the summary show.
+/// What the UI shows.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct LiveStatus {
     pub mode: &'static str,
@@ -67,30 +72,45 @@ struct Frame {
     width: usize,
     height: usize,
     k: Intrinsics,
-    arkit: Option<[f32; 16]>,
+    /// ARKit's camera position in the base's z-up world.
+    arkit: Option<Vector3<f64>>,
 }
 
 /// Shared by the sensor threads (push_*), the UI (status) and the stop call, so every method takes `&self`.
 pub struct LiveRun {
+    layers: Arc<Layers>,
     imu: Arc<ImuFeed>,
     pairer: Mutex<ImuPairer>,
     frames: Mutex<Option<SyncSender<Frame>>>,
     status: Arc<Mutex<LiveStatus>>,
     frames_in: AtomicU64,
     dropped_busy: Arc<AtomicU64>,
+    arkit_last: Mutex<Option<Vector3<f64>>>,
     worker: Mutex<Option<std::thread::JoinHandle<serde_json::Value>>>,
+}
+
+fn noise() -> ImuNoise {
+    ImuNoise {
+        rate_hz: IMU_RATE_HZ,
+        gyro: crate::live::GYRO_NOISE,
+        accel: crate::live::ACCEL_NOISE,
+        gyro_bias: crate::live::GYRO_BIAS,
+        accel_bias: crate::live::ACCEL_BIAS,
+    }
 }
 
 impl LiveRun {
     pub fn start(request: LiveRequest) -> Result<Self, String> {
         let config_text = std::fs::read_to_string(&request.config).map_err(|e| format!("{}: {e}", request.config.display()))?;
         let config = VioConfig::from_json_str(&config_text).map_err(|e| format!("config: {e:?}"))?;
-        std::fs::create_dir_all(&request.run_dir).map_err(|e| e.to_string())?;
-        let name = request.run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("live").to_owned();
-        let viz = Viz::for_run(&request.proxy_url, &name, &request.run_dir.join("run.rrd"))?;
+        let sequence = request.run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("live").to_owned();
+        let mode = if request.arkit { "slam-rs + ARKit" } else { "slam-rs only" };
+        let layers = Arc::new(Layers::open(request.proxy_url.as_deref(), &request.run_dir, &sequence, request.start_ns)?);
+        let [qx, qy, qz, qw] = crate::live::IMU_FROM_CAMERA_Q0;
+        layers.statics(&UnitQuaternion::from_quaternion(Quaternion::new(qw, qx, qy, qz)), &noise(), mode)?;
         let imu = Arc::new(ImuFeed::default());
         let status = Arc::new(Mutex::new(LiveStatus {
-            mode: if request.arkit { "slam-rs + ARKit" } else { "slam-rs only" },
+            mode,
             state: "waiting for frames".to_owned(),
             ..LiveStatus::default()
         }));
@@ -99,13 +119,12 @@ impl LiveRun {
         // dropped, so latency stays under three frame periods.
         let (frames, rx) = sync_channel(FRAME_QUEUE);
         let worker = {
-            let (imu, status, dropped_busy) = (imu.clone(), status.clone(), dropped_busy.clone());
+            let (imu, status, dropped_busy, layers) = (imu.clone(), status.clone(), dropped_busy.clone(), layers.clone());
             std::thread::Builder::new()
                 .name("slam-live".to_owned())
                 .spawn(move || {
-                    let mut worker = Worker::new(config, request, viz, imu, status.clone(), dropped_busy);
-                    let summary = worker.run(rx);
-                    if let Err(error) = &summary {
+                    let mut worker = Worker::new(config, request, layers, imu, status.clone(), dropped_busy);
+                    if let Err(error) = worker.run(rx) {
                         lock(&status).error = Some(error.clone());
                         log::warn!("slam-rs live: {error}");
                     }
@@ -114,29 +133,39 @@ impl LiveRun {
                 .map_err(|e| e.to_string())?
         };
         Ok(Self {
+            layers,
             imu,
             pairer: Mutex::new(ImuPairer::default()),
             frames: Mutex::new(Some(frames)),
             status,
             frames_in: AtomicU64::new(0),
             dropped_busy,
+            arkit_last: Mutex::new(None),
             worker: Mutex::new(Some(worker)),
         })
     }
 
     pub fn push_gyro(&self, t_ns: i64, gyro: [f64; 3]) {
+        self.layers.imu(false, t_ns, gyro);
         let rows = lock(&self.pairer).push_gyro(t_ns, gyro);
         rows.into_iter().for_each(|row| self.imu.push(row));
     }
 
     /// `accel_g` as CoreMotion reports it.
     pub fn push_accel(&self, t_ns: i64, accel_g: [f64; 3]) {
-        let rows = lock(&self.pairer).push_accel(t_ns, specific_force_from_coremotion(accel_g));
+        let accel = specific_force_from_coremotion(accel_g);
+        self.layers.imu(true, t_ns, accel);
+        let rows = lock(&self.pairer).push_accel(t_ns, accel);
         rows.into_iter().for_each(|row| self.imu.push(row));
     }
 
-    /// A sensor-resolution luma plane with its intrinsics; downscaled here, on the sensor thread, so the worker only
-    /// tracks. Returns `false` when the worker was busy and the frame was dropped.
+    /// One encoded access unit of the camera (Annex B), in frame order.
+    pub fn push_video(&self, t_ns: i64, sample: &[u8]) {
+        self.layers.video_sample(t_ns, sample);
+    }
+
+    /// A sensor-resolution luma plane with its intrinsics. Every frame goes to the base layer (K, ARKit's pose); the
+    /// downscaled copy goes to the worker unless it is busy. Returns whether the worker took the frame.
     pub fn push_frame(
         &self,
         t_ns: i64,
@@ -146,6 +175,15 @@ impl LiveRun {
         arkit: Option<[f32; 16]>,
     ) -> Result<bool, String> {
         self.frames_in.fetch_add(1, Ordering::Relaxed);
+        let pose = self.layers.frame(t_ns, [k.fx, k.fy, k.cx, k.cy], [width, height], arkit.as_ref());
+        let arkit_position = pose.map(|(t, _)| t);
+        if let Some(position) = arkit_position {
+            let mut last = lock(&self.arkit_last);
+            if let Some(previous) = *last {
+                self.layers.rig_trail(t_ns, previous, position);
+            }
+            *last = Some(position);
+        }
         let Some(sender) = lock(&self.frames).clone() else {
             return Ok(false);
         };
@@ -157,7 +195,7 @@ impl LiveRun {
             width: width / factor,
             height: height / factor,
             k: k.downscaled(factor),
-            arkit,
+            arkit: arkit_position,
         };
         match sender.try_send(frame) {
             Ok(()) => Ok(true),
@@ -175,7 +213,7 @@ impl LiveRun {
         status
     }
 
-    /// Stop the run, wait for the worker and return its summary.
+    /// Stop the run, wait for the worker (which writes the result layer) and flush every layer.
     pub fn stop(&self) -> serde_json::Value {
         lock(&self.frames).take();
         let worker = lock(&self.worker).take();
@@ -183,6 +221,7 @@ impl LiveRun {
             .and_then(|worker| worker.join().ok())
             .unwrap_or_else(|| serde_json::json!({"error": "the live worker panicked"}));
         summary["frames_in"] = self.frames_in.load(Ordering::Relaxed).into();
+        self.layers.flush();
         summary
     }
 }
@@ -191,17 +230,26 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// One tracked pose: its time, world_from_imu (the estimator's rig) and the camera position.
+struct Pose {
+    t_ns: i64,
+    world_from_imu: Isometry3<f64>,
+    camera: Vector3<f64>,
+}
+
 struct Worker {
     config: VioConfig,
     request: LiveRequest,
-    viz: Viz,
+    layers: Arc<Layers>,
     imu: Arc<ImuFeed>,
     status: Arc<Mutex<LiveStatus>>,
     dropped_busy: Arc<AtomicU64>,
     vio: Option<(Vio<f32>, Option<slam_rs::MonoRecovery>)>,
+    /// imu_T_cam of the estimator (with the configured lever arm).
+    imu_t_cam: Isometry3<f64>,
     drift: Drift,
-    /// `(t_ns, slam-rs camera position, ARKit camera position)` for the files at stop.
-    rows: Vec<(i64, Vector3<f64>, Option<Vector3<f64>>)>,
+    /// Poses of the current slam-rs world (since the last reset).
+    poses: Vec<Pose>,
     track_ms: SampleWindow,
     started: Option<Instant>,
     counters: [u64; 4],
@@ -213,7 +261,7 @@ impl Worker {
     fn new(
         config: VioConfig,
         request: LiveRequest,
-        viz: Viz,
+        layers: Arc<Layers>,
         imu: Arc<ImuFeed>,
         status: Arc<Mutex<LiveStatus>>,
         dropped_busy: Arc<AtomicU64>,
@@ -221,13 +269,14 @@ impl Worker {
         Self {
             config,
             request,
-            viz,
+            layers,
             imu,
             status,
             dropped_busy,
             vio: None,
+            imu_t_cam: Isometry3::identity(),
             drift: Drift::default(),
-            rows: Vec::new(),
+            poses: Vec::new(),
             track_ms: SampleWindow::new(600),
             started: None,
             counters: [0; 4],
@@ -238,7 +287,6 @@ impl Worker {
     /// The estimator is built on the first frame: its intrinsics come with the frames.
     fn build(&mut self, frame: &Frame) -> Result<(), String> {
         let calib_text = calibration_json(frame.k, frame.width, frame.height, IMU_RATE_HZ);
-        let _ = std::fs::write(self.request.run_dir.join("calib.json"), &calib_text);
         let calibration: Calibration<f64> = Calibration::from_json_str(&calib_text).map_err(|e| format!("calib: {e:?}"))?;
         let backend = select_backend(self.request.backend.parse::<BackendRequest>()?).map_err(|e| format!("backend: {e}"))?;
         let recovery = (self.config.vio_bootstrap == slam_rs::config::VioBootstrap::Inertial)
@@ -250,28 +298,23 @@ impl Worker {
         let vio = Vio::with_backend(self.config.clone(), calibration, options, backend).map_err(|e| format!("Vio: {e}"))?;
         let t_i_c = vio.calibration().t_i_c[0];
         let q = t_i_c.rotation.quaternion();
-        let t = t_i_c.translation;
-        self.viz.camera(&CameraModel {
-            focal: [frame.k.fx as f32, frame.k.fy as f32],
-            center: [frame.k.cx as f32, frame.k.cy as f32],
-            resolution: [frame.width as f32, frame.height as f32],
-            imu_from_camera: ([t.x as f32, t.y as f32, t.z as f32], [q.i as f32, q.j as f32, q.k as f32, q.w as f32]),
-        })?;
+        let t = Vector3::from(t_i_c.translation).cast::<f64>();
+        self.imu_t_cam = Isometry3::from_parts(
+            Translation3::from(t),
+            UnitQuaternion::from_quaternion(Quaternion::new(f64::from(q.w), f64::from(q.i), f64::from(q.j), f64::from(q.k))),
+        );
         lock(&self.status).adapter = crate::adapter_name(backend);
         self.vio = Some((vio, recovery));
         Ok(())
     }
 
     fn run(&mut self, frames: Receiver<Frame>) -> Result<(), String> {
-        let mut index: u64 = 0;
         while let Ok(frame) = frames.recv() {
             if self.vio.is_none() {
                 self.build(&frame)?;
                 self.started = Some(Instant::now());
             }
-            let worker_started = Instant::now();
             let Some((vio, recovery)) = self.vio.as_mut() else { break };
-            let viz = &mut self.viz;
             let covered = self.imu.feed_through(frame.t_ns, IMU_WAIT, |row| {
                 if let Some(r) = recovery.as_mut() {
                     r.push_imu(row.t_ns, row.gyro, row.accel);
@@ -279,8 +322,6 @@ impl Worker {
                 if let Err(error) = vio.push_imu(row.t_ns, row.gyro, row.accel) {
                     log::warn!("slam-rs live: imu: {error}");
                 }
-                viz.set_time(row.t_ns);
-                viz.imu(row.gyro, row.accel);
             });
             if !covered {
                 self.counters[1] += 1;
@@ -298,80 +339,81 @@ impl Worker {
             if reset {
                 vio.reset().map_err(|e| e.to_string())?;
             }
-            let track_ms = call.elapsed().as_secs_f64() * 1e3;
-            self.track_ms.push(track_ms);
-            let camera_pose = result.pose.as_ref().map(|pose| {
-                let p = pose.world_from_rig;
-                let world_from_rig = nalgebra::Isometry3::from_parts(
-                    nalgebra::Translation3::new(p[0], p[1], p[2]),
-                    UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(p[6], p[3], p[4], p[5])),
-                );
-                let t_i_c = vio.calibration().t_i_c[0];
-                (world_from_rig * nalgebra::Point3::from(Vector3::from(t_i_c.translation).cast::<f64>())).coords
-            });
-            let arkit = frame.arkit.as_ref().map(arkit_position);
+            self.track_ms.push(call.elapsed().as_secs_f64() * 1e3);
+            self.counters[3] += 1;
             if reset {
                 self.tracked_in_world = false;
                 self.counters[2] += 1;
                 self.drift.clear();
-                self.viz.clear_trajectory();
+                self.poses.clear();
             }
             if result.status == VioStatus::Tracking
-                && let Some(camera) = camera_pose
+                && let Some(pose) = &result.pose
             {
+                let p = pose.world_from_rig;
+                let world_from_imu = Isometry3::from_parts(
+                    Translation3::new(p[0], p[1], p[2]),
+                    UnitQuaternion::from_quaternion(Quaternion::new(p[6], p[3], p[4], p[5])),
+                );
+                let camera = (world_from_imu * Point3::from(self.imu_t_cam.translation.vector)).coords;
                 self.tracked_in_world = true;
                 self.counters[0] += 1;
-                if let Some(a) = arkit {
+                if let Some(a) = frame.arkit {
                     self.drift.push(camera, a);
                 }
-                self.rows.push((result.t_ns, camera, arkit));
+                let previous = self.poses.last().map(|pose| (pose.world_from_imu, pose.camera));
+                self.poses.push(Pose { t_ns: result.t_ns, world_from_imu, camera });
+                // In the ARKit mode the run is drawn in ARKit's world (the base's), aligned as the comparison stands now;
+                // the finished layer re-sends every pose with the final alignment.
+                let shown = self.shown();
+                let (position, rotation) = shown(&world_from_imu, camera);
+                let from = previous.map(|(w, c)| shown(&w, c).0);
+                self.layers.slam_pose(result.t_ns, position, &rotation, from);
             }
-            let event = FrameEvent {
-                index: index as usize,
-                t_ns: frame.t_ns,
-                gray: &frame.gray,
-                resolution: (frame.width, frame.height),
-                world_from_rig: result.pose.as_ref().map(|pose| (result.t_ns, pose.world_from_rig)),
-                track_ms,
-                vio,
-            };
-            self.viz.frame(&event)?;
-            self.counters[3] += 1;
-            self.viz.scalar(&crate::viz::paths::stat("tracking"), if result.status == VioStatus::Tracking { 1.0 } else { 0.0 });
-            // IMU wait + track + logging: above the frame period, frames start to drop.
-            self.viz.scalar(&crate::viz::paths::stat("worker_ms"), worker_started.elapsed().as_secs_f64() * 1e3);
-            index += 1;
-            if index.is_multiple_of(READOUT_EVERY) {
-                self.publish(Some(status_name(result.status, self.tracked_in_world)));
+            if self.counters[3].is_multiple_of(PUBLISH_EVERY) {
+                let state = status_name(result.status, self.tracked_in_world);
+                self.publish(state);
             }
         }
         Ok(())
     }
 
-    fn publish(&mut self, state: Option<&str>) -> Option<DriftReport> {
-        let report = self.drift.report();
-        if let Some((drift, se3)) = &report {
-            // ARKit's camera path in the slam-rs world: invert the slam-rs -> ARKit alignment.
-            let inverse = se3.rotation.transpose();
-            let points: Vec<[f32; 3]> = self
-                .drift
-                .arkit
-                .iter()
-                .map(|a| {
-                    let p = inverse * (a - se3.translation);
-                    [p.x as f32, p.y as f32, p.z as f32]
-                })
-                .collect();
-            self.viz.arkit_trajectory(&points);
-            self.viz.scalar(&crate::viz::paths::stat("drift_se3_rmse_m"), drift.se3_rmse_m);
-            self.viz.scalar(&crate::viz::paths::stat("drift_now_m"), drift.se3_last_m);
+    /// Maps the estimator's world into the world the layer draws in: ARKit's (base) when an alignment exists.
+    fn shown(&self) -> impl Fn(&Isometry3<f64>, Vector3<f64>) -> (Vector3<f64>, UnitQuaternion<f64>) + use<> {
+        let alignment = self.drift.report().map(|(_, a)| a);
+        move |world_from_imu: &Isometry3<f64>, camera: Vector3<f64>| match &alignment {
+            Some(a) => (
+                a.rotation * camera + a.translation,
+                UnitQuaternion::from_matrix(&a.rotation) * world_from_imu.rotation,
+            ),
+            None => (camera, world_from_imu.rotation),
         }
+    }
+
+    fn landmarks(&self) -> Vec<[f32; 3]> {
+        let Some((vio, _)) = &self.vio else { return Vec::new() };
+        let alignment = self.drift.report().map(|(_, a)| a);
+        vio.estimator()
+            .snapshot()
+            .landmarks
+            .iter()
+            .map(|l| {
+                let p = Vector3::new(f64::from(l.position_w.x), f64::from(l.position_w.y), f64::from(l.position_w.z));
+                let p = alignment.as_ref().map_or(p, |a| a.rotation * p + a.translation);
+                [p.x as f32, p.y as f32, p.z as f32]
+            })
+            .collect()
+    }
+
+    fn publish(&mut self, state: &str) -> Option<DriftReport> {
+        let report = self.drift.report().map(|(drift, _)| drift);
+        let shown = self.shown();
+        let path: Vec<Vector3<f64>> = self.poses.iter().map(|p| shown(&p.world_from_imu, p.camera).0).collect();
+        self.layers.slam_path(&path, &self.landmarks());
         let seconds = self.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
         let q = self.track_ms.percentiles([0.5, 0.95]);
         let mut status = lock(&self.status);
-        if let Some(state) = state {
-            state.clone_into(&mut status.state);
-        }
+        state.clone_into(&mut status.state);
         status.processed = self.counters[3];
         status.tracked = self.counters[0];
         status.dropped_imu = self.counters[1];
@@ -381,25 +423,52 @@ impl Worker {
         status.fps = if seconds > 0.0 { self.counters[3] as f64 / seconds } else { 0.0 };
         status.track_ms_p50 = q[0];
         status.track_ms_p95 = q[1];
-        status.drift = report.map(|(drift, _)| drift);
-        self.viz.scalar(&crate::viz::paths::stat("fps"), status.fps);
-        self.viz.readout(&readout(&status));
-        status.drift
+        status.drift = report;
+        report
     }
 
+    /// The finished `slam_rs` layer: every pose of the last world re-sent in the final world, the path, the run node's
+    /// metadata and the run's numbers as the `slam_rs` recording property.
     fn finish(mut self) -> serde_json::Value {
-        let drift = self.publish(Some("stopped"));
-        let status = lock(&self.status).clone();
-        let mut csv = String::from("#t_ns,slam_x,slam_y,slam_z,arkit_x,arkit_y,arkit_z\n");
-        for (t, s, a) in &self.rows {
-            let a = a.map_or("nan,nan,nan".to_owned(), |a| format!("{},{},{}", a.x, a.y, a.z));
-            csv.push_str(&format!("{t},{},{},{},{a}\n", s.x, s.y, s.z));
+        let drift = self.publish("stopped");
+        let shown = self.shown();
+        let mut previous = None;
+        for pose in &self.poses {
+            let (position, rotation) = shown(&pose.world_from_imu, pose.camera);
+            self.layers.slam_pose(pose.t_ns, position, &rotation, previous);
+            previous = Some(position);
         }
-        let _ = std::fs::write(self.request.run_dir.join("camera_positions.csv"), csv);
-        let summary = serde_json::json!({"status": status, "drift": drift});
-        let _ = std::fs::write(self.request.run_dir.join("summary.json"), summary.to_string());
-        self.viz.summary(&format!("SLAMIOS live {}", serde_json::to_string(&status).unwrap_or_default()));
-        summary
+        let status = lock(&self.status).clone();
+        let world = if drift.is_some() { "ARKit's (base) world, SE(3)-aligned over the run" } else { "the estimator's own gravity-aligned world" };
+        let mut numbers = rerun::AnyValues::default()
+            .with_component_from_data("frames_in", integer(status.frames_in as i64))
+            .with_component_from_data("processed", integer(status.processed as i64))
+            .with_component_from_data("tracked", integer(status.tracked as i64))
+            .with_component_from_data("dropped_busy", integer(status.dropped_busy as i64))
+            .with_component_from_data("dropped_imu", integer(status.dropped_imu as i64))
+            .with_component_from_data("resets", integer(status.resets as i64))
+            .with_component_from_data("fps", number(status.fps))
+            .with_component_from_data("track_ms_p50", number(status.track_ms_p50))
+            .with_component_from_data("track_ms_p95", number(status.track_ms_p95))
+            .with_component_from_data("seconds", number(status.seconds));
+        if let Some(d) = &drift {
+            numbers = numbers
+                .with_component_from_data("arkit_pairs", integer(d.pairs as i64))
+                .with_component_from_data("arkit_path_m", number(d.arkit_path_m))
+                .with_component_from_data("ate_se3_m", number(d.se3_rmse_m))
+                .with_component_from_data("end_error_se3_m", number(d.se3_last_m))
+                .with_component_from_data("ate_sim3_m", number(d.sim3_rmse_m))
+                .with_component_from_data("sim3_scale", number(d.sim3_scale));
+        }
+        self.layers.slam_summary(
+            &rerun::AnyValues::default()
+                .with_component_from_data("source", text("slam-rs live on the iPad"))
+                .with_component_from_data("backend", text(&status.adapter))
+                .with_component_from_data("mode", text(status.mode))
+                .with_component_from_data("world", text(world)),
+            &numbers,
+        );
+        serde_json::json!({"status": status, "drift": drift})
     }
 }
 
@@ -415,64 +484,10 @@ fn status_name(status: VioStatus, tracked_in_world: bool) -> &'static str {
     }
 }
 
-/// Before the first tracked frame the percentiles are NaN.
-fn ms(value: f64) -> String {
-    if value.is_finite() { format!("{value:.2}") } else { "-".to_owned() }
-}
-
-/// The markdown of the viewer's readout panel.
-pub fn readout(status: &LiveStatus) -> String {
-    let mut text = format!(
-        "| {} | {} |\n|---|---|\n| adapter | {} |\n| frames | {} processed, {} tracked ({:.0} %), {} dropped busy, {} waiting for IMU |\n| speed | {:.1} fps, track {} / {} ms (p50 / p95) |\n| resets | {} |\n",
-        status.mode,
-        status.state,
-        status.adapter,
-        status.processed,
-        status.tracked,
-        100.0 * status.tracked as f64 / status.processed.max(1) as f64,
-        status.dropped_busy,
-        status.dropped_imu,
-        status.fps,
-        ms(status.track_ms_p50),
-        ms(status.track_ms_p95),
-        status.resets,
-    );
-    if let Some(d) = &status.drift {
-        text.push_str(&format!(
-            "| drift vs ARKit | SE(3) RMSE {:.3} m, now {:.3} m; Sim(3) RMSE {:.3} m, scale {:.3} |\n| ARKit path | {:.2} m over {} frames |\n",
-            d.se3_rmse_m, d.se3_last_m, d.sim3_rmse_m, d.sim3_scale, d.arkit_path_m, d.pairs
-        ));
-    }
-    text
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_readout_names_the_mode_and_shows_drift_only_with_arkit() {
-        let mut status = LiveStatus {
-            track_ms_p50: f64::NAN,
-            track_ms_p95: f64::NAN,
-            mode: "slam-rs only",
-            state: "tracking".into(),
-            processed: 10,
-            tracked: 5,
-            ..LiveStatus::default()
-        };
-        let text = readout(&status);
-        assert!(text.starts_with("| slam-rs only | tracking |") && text.contains("(50 %)"), "{text}");
-        assert!(!text.contains("drift vs ARKit"));
-        assert!(text.contains("track - / - ms"), "{text}");
-        status.drift = Some(DriftReport {
-            pairs: 3,
-            se3_rmse_m: 0.012,
-            ..DriftReport::default()
-        });
-        assert!(readout(&status).contains("SE(3) RMSE 0.012 m"));
-    }
 
     #[test]
     fn a_still_start_asks_for_motion_and_later_losses_say_no_features() {
@@ -483,13 +498,11 @@ mod tests {
     }
 
     #[test]
-    fn a_request_needs_the_mode_and_the_paths() {
-        let request: LiveRequest = serde_json::from_str(
-            r#"{"config": "/c.json", "run_dir": "/r", "arkit": true, "proxy_url": "rerun+http://127.0.0.1:9877/proxy"}"#,
-        )
-        .unwrap();
-        assert!(request.arkit);
+    fn a_request_needs_the_mode_the_paths_and_the_start() {
+        let request: LiveRequest =
+            serde_json::from_str(r#"{"config": "/c.json", "run_dir": "/r", "arkit": true, "start_ns": 5}"#).unwrap();
+        assert!(request.arkit && request.proxy_url.is_none());
         assert_eq!(request.backend, "gpu");
-        assert!(serde_json::from_str::<LiveRequest>(r#"{"config": "/c", "run_dir": "/r"}"#).is_err());
+        assert!(serde_json::from_str::<LiveRequest>(r#"{"config": "/c", "run_dir": "/r", "arkit": false}"#).is_err());
     }
 }

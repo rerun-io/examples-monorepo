@@ -4,6 +4,7 @@
 #import <UIKit/UIKit.h>
 #include <crt_externs.h>
 #include <mach/mach.h>
+#include <os/proc.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,6 +13,7 @@
 
 extern void rerun_ios_main(void);
 extern uint16_t slam_ios_start_viewer(void);
+extern void slam_ios_log_start(void);
 
 // winit's UIScene backport needs the scene delegate the Info.plist names; the window is winit's.
 @interface RerunSceneDelegate : UIResponder <UIWindowSceneDelegate>
@@ -63,6 +65,8 @@ static void add_viewer_defaults(int argc, char *argv[], uint16_t port) {
     static char url_flag[] = "--url";
     static char url[64];
     static char hide[] = "--hide-panels";
+    static char mem_flag[] = "--memory-limit-mb";
+    static char mem[32];
     int n = 0;
     int has_url = 0;
     for (int i = 0; i < argc && n < 60; i++) {
@@ -77,6 +81,14 @@ static void add_viewer_defaults(int argc, char *argv[], uint16_t port) {
         args[n++] = url;
     }
     args[n++] = hide;
+    // The viewer's own default caps it at 1000 MB; give it what this device really has, minus room for slam-rs, the
+    // encoder and the system (the process is killed past os_proc_available_memory).
+    uint64_t available_mb = os_proc_available_memory() / 1000000;
+    if (available_mb > 3000) {
+        snprintf(mem, sizeof mem, "%llu", (unsigned long long)(available_mb - 1500));
+        args[n++] = mem_flag;
+        args[n++] = mem;
+    }
     args[n] = NULL;
     *_NSGetArgc() = n;
     *_NSGetArgv() = args;
@@ -86,9 +98,10 @@ int main(int argc, char *argv[]) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [UIApplication sharedApplication].idleTimerDisabled = YES;
     });
+    slam_ios_log_start();
     uint16_t port = slam_ios_start_viewer();
     add_viewer_defaults(argc, argv, port);
-    fprintf(stderr, "SLAMIOS viewer grpc port=%u\n", port);
+    fprintf(stderr, "SLAMIOS viewer grpc port=%u memory_available_mb=%llu\n", port, (unsigned long long)(os_proc_available_memory() / 1000000));
     rerun_ios_main();
     return 0;
 }

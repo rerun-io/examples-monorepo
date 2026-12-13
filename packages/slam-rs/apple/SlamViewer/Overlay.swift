@@ -44,7 +44,8 @@ final class RunModel: ObservableObject {
                 line = "error: \(missing)"
                 return
             }
-            let result = takeJSON(slam_live_start("{\"arkit\": \(withARKit)}"))
+            let startNs = Int64((ProcessInfo.processInfo.systemUptime * 1e9).rounded())
+            let result = takeJSON(slam_live_start("{\"arkit\": \(withARKit), \"start_ns\": \(startNs)}"))
             if let error = result["error"] as? String {
                 line = "error: \(error)"
                 return
@@ -76,6 +77,9 @@ final class RunModel: ObservableObject {
     }
 
     private func startSensors() {
+        // Both sources deliver the wide camera at 1920x1440 (CameraSource's format, ARKit's video format).
+        LiveVideo.encoder = VideoEncoder(width: 1920, height: 1440)
+        if LiveVideo.encoder == nil { log("SLAMIOS error no hardware H.264 encoder: the run has no video layer") }
         let failure: String?
         if withARKit {
             let source = ARSource()
@@ -118,6 +122,8 @@ final class RunModel: ObservableObject {
     }
 
     private func stopSensors() {
+        LiveVideo.encoder?.finish()
+        LiveVideo.encoder = nil
         motion.stop()
         camera?.stop()
         arkit?.stop()

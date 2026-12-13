@@ -1,8 +1,9 @@
-"""The SlamViewer layouts (live and replay), after dataforge's ARKitScenes rig layout (``arkitscenes_blueprint.capture_layout``,
-``blueprints.rig_blueprint``): a large 3D view of the world with slam-rs's and ARKit's trails beside the camera pane, over
-the IMU plots, with the tracker's numbers in a thin strip. The app opens the file that matches its screen's orientation.
+"""The SlamViewer layouts, after dataforge's ARKitScenes rig layout (``arkitscenes_blueprint.capture_layout``,
+``blueprints.rig_blueprint``): a large 3D view of the world with slam-rs's trail (``slam_rs`` layer) and the rig's, which
+ARKit moves (``base`` + ``trail`` layers), beside the camera's video, over the IMU plots. The app opens the file that matches
+its screen's orientation.
 
-Entity paths are crates/slam-rs-ios/src/viz.rs ``paths`` (the dataforge schema). Writes ``slam_viewer_{portrait,landscape}.rbl``.
+Entity paths are a live run's dataforge layers (crates/slam-rs-ios/src/layers.rs). Writes ``slam_viewer_{portrait,landscape}.rbl``.
 
     pixi run -e slam-rs-dev --frozen python packages/slam-rs/apple/host/live_blueprint.py --out packages/slam-rs/apple/blueprints
 """
@@ -14,14 +15,14 @@ import rerun as rr
 import rerun.blueprint as rrb
 import tyro
 
-APPLICATION_ID: str = "slam_rs_ipad"
-"""The recordings' application id (viz.rs): a blueprint applies to every recording of it."""
+APPLICATION_ID: str = "ipad-live"
+"""The layers' application id (layers.rs ``DATASET``): a blueprint applies to every recording of it."""
 TIMELINE: str = "video_time"
 RIG: str = "/world/rig_00"
 PINHOLE: str = f"{RIG}/cam_00/pinhole"
 IMU: str = f"{RIG}/imu_00"
-RUNS: tuple[str, ...] = ("slam_rs", "arkit")
-"""Pose sources: slam-rs always, ARKit in the side-by-side mode."""
+RUNS: tuple[str, ...] = ("slam_rs", "rig_00")
+"""Pose sources: slam-rs (its result layer), and the rig's own trail, which ARKit's poses draw in the side-by-side mode."""
 TRAIL_WINDOW_S: float = 10.0
 """dataforge's TRAIL_WINDOW_S: the bright part of a path."""
 TRAIL_RADIUS_UI_POINTS: float = 2.5
@@ -50,7 +51,7 @@ def world_view() -> rrb.Spatial3DView:
         overrides[f"/world/runs/{run}/trail"] = [trail_window(), rr.LineStrips3D.from_fields(radii=rr.Radius.ui_points(TRAIL_RADIUS_UI_POINTS))]
         overrides[f"/world/runs/{run}/trajectory"] = [rr.LineStrips3D.from_fields(radii=rr.Radius.ui_points(TRAJECTORY_RADIUS_UI_POINTS))]
     return rrb.Spatial3DView(
-        name="World: slam-rs (blue) and ARKit (orange)",
+        name="World: slam-rs (blue) and ARKit's rig (orange)",
         origin="/world",
         contents=["$origin/**", f"- {IMU}/**"],
         line_grid=rrb.archetypes.LineGrid3D(visible=True, plane=rr.components.Plane3D.XY.with_distance(FLOOR_M)),
@@ -59,18 +60,15 @@ def world_view() -> rrb.Spatial3DView:
 
 
 def camera_pane() -> rrb.Spatial2DView:
-    """The wide camera as slam-rs sees it (gray, 640x480, sensor orientation) with its tracked features."""
-    return rrb.Spatial2DView(name="wide (slam-rs input, tracks)", origin=PINHOLE, contents=[f"{PINHOLE}/**"])
+    """The wide camera's video (sensor orientation), what slam-rs tracks after a 3x downscale."""
+    return rrb.Spatial2DView(name="wide", origin=PINHOLE, contents=[f"{PINHOLE}/**"])
 
 
 def bottom_row() -> rrb.Horizontal:
-    """The IMU plots, then the tracker's timing and the readout: small, one row."""
+    """The IMU plots, as every dataforge rig layout's bottom row."""
     return rrb.Horizontal(
         rrb.TimeSeriesView(name="Gyroscope", origin=IMU, contents=f"{IMU}/gyro", plot_legend=rrb.PlotLegend(visible=False)),
         rrb.TimeSeriesView(name="Accelerometer", origin=IMU, contents=f"{IMU}/accel", plot_legend=rrb.PlotLegend(visible=False)),
-        rrb.TimeSeriesView(name="track / worker ms", origin="/stats", contents=["/stats/track_ms", "/stats/worker_ms"], plot_legend=rrb.PlotLegend(visible=False)),
-        rrb.TextDocumentView(name="readout", origin="/stats/readout"),
-        column_shares=[2, 2, 2, 3],
     )
 
 

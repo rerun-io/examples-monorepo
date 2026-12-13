@@ -5,7 +5,10 @@
 pub mod clip;
 pub mod live;
 #[cfg(feature = "viewer")]
+pub mod layers;
+#[cfg(feature = "viewer")]
 pub mod live_run;
+pub mod logtee;
 pub mod replay;
 pub mod stream;
 #[cfg(feature = "viewer")]
@@ -20,7 +23,8 @@ use std::sync::atomic::Ordering;
 pub(crate) static PROGRESS: Progress = Progress::new();
 
 /// The GPU runtime reports why a probe or a device failed through `log`; an iOS app has no logger, so these lines
-/// go to stderr (the devicectl console). `SLAM_IOS_LOG=info|debug` widens it.
+/// go to stderr (the devicectl console, and through `logtee` the app's and the run's log files). Info by default,
+/// `SLAM_IOS_LOG=debug` (or `-log debug`) widens it.
 struct StderrLogger;
 
 impl log::Log for StderrLogger {
@@ -46,10 +50,12 @@ static LOGGER: StderrLogger = StderrLogger;
 
 pub(crate) fn init_logger() {
     if log::set_logger(&LOGGER).is_ok() {
+        let debug_arg = std::env::args().collect::<Vec<_>>().windows(2).any(|w| w[0] == "-log" && w[1] == "debug");
         let level = match std::env::var("SLAM_IOS_LOG").as_deref() {
+            _ if debug_arg => log::LevelFilter::Debug,
             Ok("debug") => log::LevelFilter::Debug,
             Ok("info") => log::LevelFilter::Info,
-            _ => log::LevelFilter::Warn,
+            _ => log::LevelFilter::Info,
         };
         log::set_max_level(level);
     }
