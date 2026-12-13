@@ -6791,7 +6791,6 @@ name = "slam-rs-web"
 version = "0.1.0"
 dependencies = [
  "nalgebra",
- "serde_json",
  "slam-rs",
  "wasm-bindgen",
 ]

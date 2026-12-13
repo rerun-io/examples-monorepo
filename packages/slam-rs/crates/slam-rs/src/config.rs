@@ -53,8 +53,7 @@ pub enum KeyframeMargCriteria {
 /// How the estimator gets its first state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum VioBootstrap {
-    /// First-frameset stereo landmarks, gravity from one accelerometer
-    /// sample, zero velocity. Today's behaviour, bit for bit.
+    /// A single camera has no stereo baseline, so it always uses inertial initialization.
     #[default]
     #[serde(rename = "stereo")]
     Stereo,
@@ -240,26 +239,14 @@ pub struct VioConfig {
     /// Supported by the CPU tracker and fused GPU kernels; must be finite and positive.
     #[serde(rename = "port.klt_exit_step_px")]
     pub port_klt_exit_step_px: Option<f32>,
-    /// Give every IMU preintegration step the variance of its own length
-    /// (`density² · dt`) instead of Basalt's per-sample variance
-    /// (`density² · rate`, scaled by `dt²`), which is right only for steps one
-    /// sample period long. At 1-2 IMU samples per frame interval (a phone's
-    /// 60 Hz `devicemotion` at 30-60 fps) Basalt's model undercounts an
-    /// interval's covariance by 17-33% and depends on the declared
-    /// `imu_update_rate`; this one does not. Off keeps Basalt bit for bit.
-    /// Adapted from visloc-rs `vio_imu_noise_per_step` (MIT OR Apache-2.0).
+    /// Phone frames split IMU sample periods. Fixed per-sample noise underestimates
+    /// covariance on the resulting partial steps.
     #[serde(rename = "port.imu_noise_per_step")]
     pub port_imu_noise_per_step: bool,
-    /// Estimate the camera-IMU time offset online (monocular phone path) by
-    /// matching frame-to-frame visual rotations with the gyroscope, and shift
-    /// later frame timestamps by it. Read by the `slam-rs-web` session, not by
-    /// the core. Adapted from visloc-rs `bindings/wasm/src/sync.rs`.
+    /// Browser frame and motion timestamps can come from different clocks.
     #[serde(rename = "port.online_time_sync")]
     pub port_online_time_sync: bool,
-    /// Centre Basalt's zero-order hold on each IMU sample by stamping samples
-    /// half a declared period (`imu_update_rate`) later. Basalt holds a
-    /// sample's value over the interval ending at it, a half-period lag that
-    /// is negligible at 200-1000 Hz and biases a 60 Hz phone IMU by 8 ms.
+    /// The end-of-step hold alone introduces an 8 ms lag at 60 Hz.
     #[serde(rename = "port.imu_centered_hold")]
     pub port_imu_centered_hold: bool,
 
@@ -461,6 +448,7 @@ pub struct VioConfig {
 impl Default for VioConfig {
     /// `VioConfig::VioConfig()`.
     fn default() -> Self {
+        let bootstrap = crate::bootstrap::BootstrapOptions::default();
         Self {
             optical_flow_type: "frame_to_frame".to_owned(),
             optical_flow_detection_grid_size: 50,
@@ -526,10 +514,10 @@ impl Default for VioConfig {
             vio_handheld: false,
             vio_mono_camera_offset_m: None,
             vio_velocity_sigma_factor: 1.,
-            vio_bootstrap_timeout_s: 30.0,
-            vio_bootstrap_slide_s: 0.5,
-            vio_bootstrap_grow_s: 3.0,
-            vio_bootstrap_window_s: 2.0,
+            vio_bootstrap_timeout_s: bootstrap.timeout_s,
+            vio_bootstrap_slide_s: bootstrap.slide_s,
+            vio_bootstrap_grow_s: bootstrap.grow_s,
+            vio_bootstrap_window_s: bootstrap.window_s,
 
             backend_enabled: true,
             backend_mode: BackendMode::Offline,

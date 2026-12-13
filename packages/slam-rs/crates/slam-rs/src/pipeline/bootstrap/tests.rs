@@ -617,3 +617,12 @@ fn mono_waits_at_rest_and_retains_a_bias_prior() {
     );
     assert!(run.driver.gyro_bias_prior.is_some());
 }
+
+#[test]
+fn a_single_camera_cannot_start_from_stereo_triangulation() {
+    let mut rig = calibration();
+    rig.t_i_c.truncate(1);
+    rig.intrinsics.truncate(1);
+    let phase = BootstrapPhase::for_config(&VioConfig::default(), &rig).unwrap();
+    assert!(phase.is_running());
+}
