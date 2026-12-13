@@ -502,7 +502,21 @@ unsafe fn accumulate_compact_qj_avx2_f32(
     let m = qj.len();
     let qp = qj.as_mut_ptr();
     let mut r = 0usize;
-    while r + 8 <= m {
+    while r + 16 <= m {
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut col_ptr = compact.add(r);
+        for &x in xs {
+            let vx = _mm256_set1_ps(x);
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_loadu_ps(col_ptr), vx));
+            a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_loadu_ps(col_ptr.add(8)), vx));
+            col_ptr = col_ptr.add(num_rows);
+        }
+        _mm256_storeu_ps(qp.add(r), a0);
+        _mm256_storeu_ps(qp.add(r + 8), a1);
+        r += 16;
+    }
+    if r + 8 <= m {
         let mut a0 = _mm256_setzero_ps();
         let mut col_ptr = compact.add(r);
         for &x in xs {

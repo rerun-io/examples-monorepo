@@ -80,16 +80,27 @@ fn cholesky_solve_body<const USE_AVX2: bool>(a: &mut [f64], rhs: &mut [f64], n: 
                     vdupq_n_f64(l2),
                     vdupq_n_f64(l3),
                 );
-                while i + 2 <= rem {
-                    let p0 = vmulq_f64(vld1q_f64(s0.add(i)), vl0);
-                    let p1 = vmulq_f64(vld1q_f64(s1.add(i)), vl1);
-                    let p2 = vmulq_f64(vld1q_f64(s2.add(i)), vl2);
-                    let p3 = vmulq_f64(vld1q_f64(s3.add(i)), vl3);
+                while i + 4 <= rem {
+                    let mut d0 = vld1q_f64(dst.add(i));
+                    let mut d1 = vld1q_f64(dst.add(i + 2));
+                    d0 = vsubq_f64(d0, vmulq_f64(vld1q_f64(s0.add(i)), vl0));
+                    d1 = vsubq_f64(d1, vmulq_f64(vld1q_f64(s0.add(i + 2)), vl0));
+                    d0 = vsubq_f64(d0, vmulq_f64(vld1q_f64(s1.add(i)), vl1));
+                    d1 = vsubq_f64(d1, vmulq_f64(vld1q_f64(s1.add(i + 2)), vl1));
+                    d0 = vsubq_f64(d0, vmulq_f64(vld1q_f64(s2.add(i)), vl2));
+                    d1 = vsubq_f64(d1, vmulq_f64(vld1q_f64(s2.add(i + 2)), vl2));
+                    d0 = vsubq_f64(d0, vmulq_f64(vld1q_f64(s3.add(i)), vl3));
+                    d1 = vsubq_f64(d1, vmulq_f64(vld1q_f64(s3.add(i + 2)), vl3));
+                    vst1q_f64(dst.add(i), d0);
+                    vst1q_f64(dst.add(i + 2), d1);
+                    i += 4;
+                }
+                if i + 2 <= rem {
                     let mut d = vld1q_f64(dst.add(i));
-                    d = vsubq_f64(d, p0);
-                    d = vsubq_f64(d, p1);
-                    d = vsubq_f64(d, p2);
-                    d = vsubq_f64(d, p3);
+                    d = vsubq_f64(d, vmulq_f64(vld1q_f64(s0.add(i)), vl0));
+                    d = vsubq_f64(d, vmulq_f64(vld1q_f64(s1.add(i)), vl1));
+                    d = vsubq_f64(d, vmulq_f64(vld1q_f64(s2.add(i)), vl2));
+                    d = vsubq_f64(d, vmulq_f64(vld1q_f64(s3.add(i)), vl3));
                     vst1q_f64(dst.add(i), d);
                     i += 2;
                 }
@@ -107,16 +118,27 @@ fn cholesky_solve_body<const USE_AVX2: bool>(a: &mut [f64], rhs: &mut [f64], n: 
                         _mm256_set1_pd(l2),
                         _mm256_set1_pd(l3),
                     );
-                    while i + 4 <= rem {
-                        let p0 = _mm256_mul_pd(_mm256_loadu_pd(s0.add(i)), vl0);
-                        let p1 = _mm256_mul_pd(_mm256_loadu_pd(s1.add(i)), vl1);
-                        let p2 = _mm256_mul_pd(_mm256_loadu_pd(s2.add(i)), vl2);
-                        let p3 = _mm256_mul_pd(_mm256_loadu_pd(s3.add(i)), vl3);
+                    while i + 8 <= rem {
+                        let mut d0 = _mm256_loadu_pd(dst.add(i));
+                        let mut d1 = _mm256_loadu_pd(dst.add(i + 4));
+                        d0 = _mm256_sub_pd(d0, _mm256_mul_pd(_mm256_loadu_pd(s0.add(i)), vl0));
+                        d1 = _mm256_sub_pd(d1, _mm256_mul_pd(_mm256_loadu_pd(s0.add(i + 4)), vl0));
+                        d0 = _mm256_sub_pd(d0, _mm256_mul_pd(_mm256_loadu_pd(s1.add(i)), vl1));
+                        d1 = _mm256_sub_pd(d1, _mm256_mul_pd(_mm256_loadu_pd(s1.add(i + 4)), vl1));
+                        d0 = _mm256_sub_pd(d0, _mm256_mul_pd(_mm256_loadu_pd(s2.add(i)), vl2));
+                        d1 = _mm256_sub_pd(d1, _mm256_mul_pd(_mm256_loadu_pd(s2.add(i + 4)), vl2));
+                        d0 = _mm256_sub_pd(d0, _mm256_mul_pd(_mm256_loadu_pd(s3.add(i)), vl3));
+                        d1 = _mm256_sub_pd(d1, _mm256_mul_pd(_mm256_loadu_pd(s3.add(i + 4)), vl3));
+                        _mm256_storeu_pd(dst.add(i), d0);
+                        _mm256_storeu_pd(dst.add(i + 4), d1);
+                        i += 8;
+                    }
+                    if i + 4 <= rem {
                         let mut d = _mm256_loadu_pd(dst.add(i));
-                        d = _mm256_sub_pd(d, p0);
-                        d = _mm256_sub_pd(d, p1);
-                        d = _mm256_sub_pd(d, p2);
-                        d = _mm256_sub_pd(d, p3);
+                        d = _mm256_sub_pd(d, _mm256_mul_pd(_mm256_loadu_pd(s0.add(i)), vl0));
+                        d = _mm256_sub_pd(d, _mm256_mul_pd(_mm256_loadu_pd(s1.add(i)), vl1));
+                        d = _mm256_sub_pd(d, _mm256_mul_pd(_mm256_loadu_pd(s2.add(i)), vl2));
+                        d = _mm256_sub_pd(d, _mm256_mul_pd(_mm256_loadu_pd(s3.add(i)), vl3));
                         _mm256_storeu_pd(dst.add(i), d);
                         i += 4;
                     }

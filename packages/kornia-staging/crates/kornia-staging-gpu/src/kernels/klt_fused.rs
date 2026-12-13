@@ -652,6 +652,7 @@ fn fused_kernel(
                 let sy = reduce_16(sy_l, plane_is_16);
                 let st = reduce_16(st_l, plane_is_16);
                 let inv_mean = points / sum;
+                let template_full = points == f32::cast_from(taps);
                 let mut h00_l = 0.0f32;
                 let mut h10_l = 0.0f32;
                 let mut h11_l = 0.0f32;
@@ -757,7 +758,12 @@ fn fused_kernel(
                         let inc0 = -reduce_16(i0_l, plane_is_16);
                         let inc1 = -reduce_16(i1_l, plane_is_16);
                         let inc2 = -reduce_16(i2_l, plane_is_16);
-                        let residuals = reduce_16(ok_l, plane_is_16);
+                        // When every template tap was in-bounds (`dv >= 0`), `ok_l` equals `pts_t`.
+                        let residuals = if template_full {
+                            points
+                        } else {
+                            reduce_16(ok_l, plane_is_16)
+                        };
                         let norm = max(f32::abs(inc0), max(f32::abs(inc1), f32::abs(inc2)));
                         alive = !(sum < f32::new(f32::EPSILON))
                             && residuals * 2.0f32 > taps as f32
