@@ -12,6 +12,7 @@ pixi tasks run with ``cwd = packages/dataforge``):
 from __future__ import annotations
 
 import os
+import shutil
 from collections.abc import Iterable, Sequence, Set
 from datetime import datetime
 from pathlib import Path
@@ -234,6 +235,20 @@ def unlink_raw(path: Path, *, root: Path) -> Path:
     if not real.is_relative_to(base) or real == base:
         raise ValueError(f"raw file {path} is outside the raw root {root}")
     real.unlink(missing_ok=True)
+    return real
+
+
+def remove_raw_tree(directory: Path, *, root: Path) -> Path:
+    """Delete one raw directory below ``root`` and everything in it in one call; return its resolved path.
+
+    Raises:
+        ValueError: ``directory`` is not below ``root``.
+    """
+    base: Path = root.resolve()
+    real: Path = directory.resolve()
+    if not real.is_relative_to(base) or real == base:
+        raise ValueError(f"raw directory {directory} is outside the raw root {root}")
+    shutil.rmtree(real)
     return real
 
 

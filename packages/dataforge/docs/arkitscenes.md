@@ -34,6 +34,11 @@ pixi run -e dataforge --frozen dataforge-download arkitscenes --sequences 474304
 - Every pending asset of the selection gets a `HEAD` (32 at a time), then goes through `transports.iter_verified_many`
   over 32 streams, each range bound to its `ETag`; each zip is extracted as it lands. A present file or extracted folder is
   skipped; an interrupted file restarts.
+- `--base-only` (on `download`, `convert` and `tier`) rebuilds the base layer alone: it fetches the MOV, the trajectory and the
+  `lowres_depth`, `lowres_wide_intrinsics` and `ultrawide_intrinsics` zips, keeps the zips packed (the base reads the depth
+  file names and the pincam values straight from them) and writes no other layer. About 18,000 fewer files a capture to
+  extract and delete; the mesh, annotation and confidence are not fetched.
+- Zips are extracted in a child process. A converted capture's raw folders that convert read whole are deleted in one call.
 - Raw root `ArkitscenesConfig.root` (default `paths.raw_root() / "arkitscenes"`, `--root` or `DATAFORGE_RAW_ROOT`),
   laid out as Apple's `raw/`: `metadata.csv` and `<fold>/<video_id>/`. `convert` deletes a converted capture's files
   unless `--keep-raw`; `metadata.csv` stays.

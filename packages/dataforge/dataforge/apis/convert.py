@@ -68,17 +68,32 @@ class RawCleanup:
         self.unlinked: set[Path] = set()
 
     def converted(self, record: ConvertRecord) -> list[Path]:
-        """Unlink a sequence's raw files once it converted cleanly; a failed one keeps its own and every shared one.
+        """Unlink a sequence's raw files once it converted cleanly; a failed one keeps its own and every shared one. A folder
+        whose every entry the sequence read goes whole, in one call.
 
         Empty parent directories are deferred until :meth:`prune` (or a caller's end-of-run ``paths.remove_raw`` sweep)
-        so concurrent downloads never collide with a pruned parent directory. Returns the paths unlinked by this call.
+        so concurrent downloads never collide with a pruned parent directory. Returns the paths (files, or whole folders) unlinked by this call.
         """
         if record.error is not None or self.root is None:
             return []
-        unlinked: list[Path] = []
+        finished: list[Path] = []
         for path in self.files[record.recording_id]:
             self.users[path] -= 1
             if self.users[path] == 0:
+                finished.append(path)
+        by_directory: dict[Path, set[Path]] = {}
+        for path in finished:
+            by_directory.setdefault(path.parent, set()).add(path)
+        unlinked: list[Path] = []
+        for directory, members in by_directory.items():
+            # A folder convert read whole (ARKitScenes' thousands of depth PNGs) goes in one call: per-file unlinks
+            # resolve every path, which over NFS took 22-120 s a capture (2026-12-13).
+            if len(members) > 1 and directory.is_dir() and set(directory.iterdir()) == members:
+                unlinked.append(paths.remove_raw_tree(directory, root=self.root))
+                self.deleted += len(members)
+                self.unlinked.add(directory)
+                continue
+            for path in sorted(members):
                 paths.unlink_raw(path, root=self.root)
                 self.deleted += 1
                 self.unlinked.add(path)

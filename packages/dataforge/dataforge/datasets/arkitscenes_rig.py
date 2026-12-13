@@ -170,11 +170,11 @@ def interpolate_sky_angles(trajectory: Trajectory, timestamps: Float64[np.ndarra
     return sky_angles(rotations.as_quat())
 
 
-def load_intrinsics(paths: list[Path]) -> Intrinsics:
-    """Read pincam files into timestamped calibration matrices."""
+def intrinsics_from_texts(paths: list[Path], texts: list[str]) -> Intrinsics:
+    """Pincam files (named by their timestamp, values in ``texts``) as timestamped calibration matrices."""
     matrices: list[np.ndarray] = []
-    for path in paths:
-        values: Float64[np.ndarray, "6"] = np.asarray([float(value) for value in path.read_text().split()], dtype=np.float64)
+    for text in texts:
+        values: Float64[np.ndarray, "6"] = np.asarray([float(value) for value in text.split()], dtype=np.float64)
         matrix: Float64[np.ndarray, "3 3"] = np.asarray([[values[2], 0.0, values[4]], [0.0, values[3], values[5]], [0.0, 0.0, 1.0]], dtype=np.float64)
         matrices.append(matrix)
     timestamps_array: Float64[np.ndarray, "n"] = path_timestamps(paths)

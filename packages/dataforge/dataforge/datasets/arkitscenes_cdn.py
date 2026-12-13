@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import csv
 import shutil
-import zipfile
+import subprocess
+import sys
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -141,8 +142,9 @@ def extract_zip(zip_path: Path, video_dir: Path, folder_name: str) -> None:
     staging: Path = video_dir / f".{folder_name}.extracting"
     if staging.exists():
         shutil.rmtree(staging)
-    with zipfile.ZipFile(zip_path, "r") as archive:
-        archive.extractall(staging)
+    # In a child process: extracting thousands of members in this one holds the GIL the download streams share
+    # (measured 2026-12-13: 147-260 s a capture beside 32 streams, against seconds alone).
+    subprocess.run([sys.executable, "-m", "zipfile", "-e", str(zip_path), str(staging)], check=True)
 
     final_dir: Path = video_dir / folder_name
     wrapped: Path = staging / folder_name
@@ -178,8 +180,11 @@ def asset_url(metadata: VideoMetadata, filename: str) -> str:
     return f"{ARKITSCENES_URL}/raw/{metadata.fold}/{metadata.video_id}/{filename}"
 
 
-def plan_video_downloads(metadata: VideoMetadata, assets: tuple[RawAsset, ...], root: Path) -> list[PlannedDownload]:
-    """Plan the still-pending applicable assets for one sequence under the raw ``root``."""
+def plan_video_downloads(metadata: VideoMetadata, assets: tuple[RawAsset, ...], root: Path, *, packed: bool = False) -> list[PlannedDownload]:
+    """Plan the still-pending applicable assets for one sequence under the raw ``root``.
+
+    With ``packed`` (a base-only rebuild, which reads its zips without extracting them) a zip on disk is present too.
+    """
     video_dir: Path = root / metadata.fold / metadata.video_id
     plans: list[PlannedDownload] = []
     for asset in dict.fromkeys(assets):
@@ -189,7 +194,7 @@ def plan_video_downloads(metadata: VideoMetadata, assets: tuple[RawAsset, ...], 
         is_zip: bool = filename.endswith(".zip")
         dst_path: Path = video_dir / filename
         extracted_path: Path = video_dir / filename.removesuffix(".zip")
-        if (is_zip and extracted_path.is_dir()) or (not is_zip and dst_path.exists()):
+        if (is_zip and (extracted_path.is_dir() or (packed and dst_path.is_file()))) or (not is_zip and dst_path.exists()):
             continue
         plans.append(PlannedDownload(metadata.video_id, asset, filename, asset_url(metadata, filename), dst_path, is_zip))
     return plans
@@ -257,8 +262,9 @@ def unpack(plan: PlannedDownload) -> Path:
     return plan.dst_path.parent / plan.filename.removesuffix(".zip")
 
 
-def fetch_assets(plans: list[PlannedDownload]) -> dict[str, list[str]]:
-    """Fetch every planned asset at once over ``STREAMS`` streams (``asset_jobs``) and extract each zip as it lands.
+def fetch_assets(plans: list[PlannedDownload], *, extract: bool = True) -> dict[str, list[str]]:
+    """Fetch every planned asset at once over ``STREAMS`` streams (``asset_jobs``) and extract each zip as it lands
+    (``extract``; a base-only rebuild keeps them packed).
 
     An asset whose ``HEAD`` or transfer fails is reported, the others go on.
 
@@ -273,5 +279,6 @@ def fetch_assets(plans: list[PlannedDownload]) -> dict[str, list[str]]:
         failed[by_dest[lost.job.dest].video_id].append(by_dest[lost.job.dest].asset)
 
     for result in transports.iter_verified_many(jobs, workers=STREAMS, config=transports.HEDGED, on_failure=failure):
-        unpack(by_dest[result.job.dest])
+        if extract:
+            unpack(by_dest[result.job.dest])
     return dict(failed)

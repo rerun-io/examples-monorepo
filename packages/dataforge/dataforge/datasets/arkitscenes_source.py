@@ -6,8 +6,9 @@ gravity-measured quarter turns. IMU acceleration and gyro Scalars stay in the or
 ``rig_T_imu`` maps them into the baked rig frame.
 """
 
+import zipfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import numpy as np
 import pyarrow as pa
@@ -42,7 +43,7 @@ from dataforge.datasets.arkitscenes_rig import (
     Intrinsics,
     Trajectory,
     baked_rig_from_device,
-    load_intrinsics,
+    intrinsics_from_texts,
     load_trajectory,
     measured_orientation_quarter_turns,
     orientation_ambiguity,
@@ -63,9 +64,35 @@ LOWRES_TO_WIDE: float = 7.5
 """The wide camera's K is the lowres K scaled by 1920 / 256."""
 
 
-def sorted_timestamped_paths(directory: Path, suffix: str = ".png") -> list[Path]:
-    """List assets in timestamp order."""
-    return sorted(directory.glob(f"*{suffix}"), key=timestamp_from_path)
+def _zip_members(archive: zipfile.ZipFile, suffix: str) -> dict[str, str]:
+    """File name -> member name of the ``suffix`` files of an asset zip, wrapped in ``<folder>/`` or not."""
+    return {PurePosixPath(member).name: member for member in archive.namelist() if member.endswith(suffix) and not member.endswith("/")}
+
+
+def list_asset(capture_dir: Path, folder: str, suffix: str) -> list[Path]:
+    """The ``suffix`` files of one asset folder in timestamp order, as ``<capture_dir>/<folder>/<name>``.
+
+    The folder may still be Apple's ``<folder>.zip``: a base-only rebuild never extracts it, and only the names (and the
+    pincam values, ``asset_texts``) are read. An absent asset lists nothing.
+    """
+    directory: Path = capture_dir / folder
+    if directory.is_dir():
+        return sorted(directory.glob(f"*{suffix}"), key=timestamp_from_path)
+    packed: Path = capture_dir / f"{folder}.zip"
+    if not packed.is_file():
+        return []
+    with zipfile.ZipFile(packed) as archive:
+        names: list[str] = list(_zip_members(archive, suffix))
+    return sorted((directory / name for name in names), key=timestamp_from_path)
+
+
+def asset_texts(capture_dir: Path, folder: str, paths: list[Path]) -> list[str]:
+    """The text of each listed file (``list_asset``), from the folder or from the zip it is still packed in."""
+    if (capture_dir / folder).is_dir():
+        return [path.read_text() for path in paths]
+    with zipfile.ZipFile(capture_dir / f"{folder}.zip") as archive:
+        members: dict[str, str] = _zip_members(archive, "")
+        return [archive.read(members[path.name]).decode() for path in paths]
 
 
 def depth_codes(depth_mm: UInt16[ndarray, "*frames h w"]) -> UInt16[ndarray, "*frames h w"]:
@@ -154,7 +181,7 @@ def read_capture(sequence_dir: Path, metadata: VideoMetadata) -> Capture:
     video_id: str = metadata.video_id
     mov_path: Path = sequence_dir / f"{video_id}.mov"
     metadata_packets: dict[int, list[MetadataPacket]] = demux_metadata_streams(mov_path, (1, 3, 4, 5, 10))
-    depth_paths: list[Path] = sorted_timestamped_paths(sequence_dir / "lowres_depth")
+    depth_paths: list[Path] = list_asset(sequence_dir, "lowres_depth", ".png")
     alignment: ClockAlignment = recover_clock_from_packets(metadata_packets[1], metadata_packets[3], depth_paths)
     if alignment.within_two_ms_fraction < CLOCK_ACCEPTANCE_FRACTION:
         raise ValueError(f"{video_id}: clock validation failed: only {alignment.within_two_ms_fraction:.3%} within 2 ms")
@@ -165,7 +192,8 @@ def read_capture(sequence_dir: Path, metadata: VideoMetadata) -> Capture:
     )
     trajectory_sparse_unbaked: Trajectory = load_trajectory(sequence_dir / "lowres_wide.traj")
     imu: ImuSamples = decode_imu(mov_path)
-    lowres_intrinsics: Intrinsics = load_intrinsics(sorted((sequence_dir / "lowres_wide_intrinsics").glob("*.pincam")))
+    lowres_pincams: list[Path] = list_asset(sequence_dir, "lowres_wide_intrinsics", ".pincam")
+    lowres_intrinsics: Intrinsics = intrinsics_from_texts(lowres_pincams, asset_texts(sequence_dir, "lowres_wide_intrinsics", lowres_pincams))
     wide_intrinsics: Intrinsics = scale_intrinsics(lowres_intrinsics, LOWRES_TO_WIDE)
     trajectory_unbaked: Trajectory = resample_trajectory(trajectory_sparse_unbaked, lowres_intrinsics.timestamps)
     unbaked_sky_angles: Float64[ndarray, "n"] = sky_angles(trajectory_unbaked.quaternion_xyzw)
@@ -176,7 +204,8 @@ def read_capture(sequence_dir: Path, metadata: VideoMetadata) -> Capture:
         f"{video_id} orientation: label={metadata.sky_direction}, source=measured_gravity, quarter_turns={quarter_turns}, "
         f"spread={np.rad2deg(circular_spread):.2f}deg boundary_distance={np.rad2deg(boundary_distance):.2f}deg{warning}"
     )
-    ultrawide_intrinsics: Intrinsics = load_intrinsics(sorted((sequence_dir / "ultrawide_intrinsics").glob("*.pincam")))
+    ultrawide_pincams: list[Path] = list_asset(sequence_dir, "ultrawide_intrinsics", ".pincam")
+    ultrawide_intrinsics: Intrinsics = intrinsics_from_texts(ultrawide_pincams, asset_texts(sequence_dir, "ultrawide_intrinsics", ultrawide_pincams))
     wide_intrinsics, wide_resolution = rotate_intrinsics_sequence(wide_intrinsics, WIDE_RESOLUTION, quarter_turns)
     lowres_intrinsics, lowres_resolution = rotate_intrinsics_sequence(lowres_intrinsics, LOWRES_RESOLUTION, quarter_turns)
     ultrawide_intrinsics, ultrawide_resolution = rotate_intrinsics_sequence(ultrawide_intrinsics, ULTRAWIDE_RESOLUTION, quarter_turns)
@@ -221,5 +250,5 @@ def read_capture(sequence_dir: Path, metadata: VideoMetadata) -> Capture:
         imu=imu,
         distortions=decode_camera_distortions_from_packets(metadata_packets[10]),
         depth_paths=depth_paths,
-        confidence_paths=sorted_timestamped_paths(sequence_dir / "confidence"),
+        confidence_paths=list_asset(sequence_dir, "confidence", ".png"),
     )
