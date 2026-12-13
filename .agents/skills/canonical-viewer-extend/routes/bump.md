@@ -1,7 +1,8 @@
 # Rerun version bump
 
-`gradio-rerun-canonical` requires `rerun-sdk ==<version>` and `common` pins both exactly, so the SDK pin cannot
-move first, and merging the source before its packages exist deadlocks. Pablo agrees to this order once:
+`gradio-rerun-canonical` requires `rerun-sdk ==<version>` and `common` pins it exactly beside its `rerun-sdk X.Y.*`
+pin, so the SDK pin cannot move to a new series first (`pixi lock` fails on the old `gradio-rerun-canonical`), and
+merging the source before its packages exist deadlocks. Pablo agrees to this order once:
 
 1. Drop first: read each README "Rerun patches" row's "Drop when" against the new tag, and delete each patch whose
    condition holds, with its row. Done when every row has been read and no row's condition holds.
