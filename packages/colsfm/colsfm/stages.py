@@ -37,8 +37,8 @@ from colsfm.database import (
 )
 from colsfm.export import (
     EVERY_FRAME_METADATA_SUBPATH,
+    KEYFRAME_METADATA_SUBPATH,
     write_colmap_model,
-    write_optimised_frames_meta,
     write_pose_files,
     write_tum_file,
 )
@@ -68,6 +68,7 @@ from colsfm.matching import (
 )
 from colsfm.pairs import pair_mix, select_pairs
 from colsfm.pose_graph import PoseGraphEdge, PoseGraphResult, RigNode, sequential_edges, solve_pose_graph
+from colsfm.prior_alignment import align_reconstruction, transform_frames_meta
 from colsfm.reconstruction import PosedModel, build_reconstruction, gauge_camera_params_id
 from colsfm.retrieval import RetrievalIndex, build_retrieval_index
 from colsfm.rig_geometry import RigFrameIndex, rig_frame_index, rig_geometry
@@ -79,6 +80,7 @@ from colsfm.run_lifecycle import (
 )
 from colsfm.run_report import (
     ExtrinsicChange,
+    PriorAlignment,
     extrinsic_changes,
     write_loop_edges,
 )
@@ -678,6 +680,8 @@ class ExportStageResult:
     """Points that got a colour from the source imagery."""
     pose_files: list[Path]
     """Every TUM trajectory written, per-camera files first."""
+    prior_alignment: PriorAlignment | None = None
+    """Similarity applied to the model and poses before publication."""
 
 
 def run_export_stage(
@@ -700,16 +704,23 @@ def run_export_stage(
     """
     num_coloured: int = colour_points(mapping.reconstruction, frames)
     print(f"[colsfm] export: coloured {num_coloured}/{mapping.num_points3D} points from the source imagery")
-    write_colmap_model(options.output_dir, mapping.reconstruction)
     # `camera_to_world` comes straight off the adjusted reconstruction, so it stays
     # consistent with whatever extrinsics were just written next to it.
-    optimised: FramesMeta = write_optimised_frames_meta(options.output_dir, mapped_meta, optimised_camera_poses(mapping.reconstruction), "ALIGNMENT")
+    optimised: FramesMeta = mapped_meta.with_camera_to_world(optimised_camera_poses(mapping.reconstruction), "ALIGNMENT")
     registered: set[int] = {int(image_id) for image_id, image in mapping.reconstruction.images.items() if image.has_pose}
     every_frame: FramesMeta = every_frame_meta(input_meta, optimised, registered)
+    alignment: PriorAlignment | None = align_reconstruction(mapping.reconstruction, input_meta) if options.align_to_prior else None
+    transform: pycolmap.Sim3d | None = alignment.sim3d() if alignment is not None else None
+    # Align vehicle poses separately because a similarity scales offsets but calibration stays metric.
+    written: list[Path] = write_pose_files(options.output_dir, every_frame, alignment=transform)
+    if transform is not None:
+        optimised = transform_frames_meta(optimised, transform)
+        every_frame = transform_frames_meta(every_frame, transform)
+    write_colmap_model(options.output_dir, mapping.reconstruction, options.export_format)
+    write_frames_meta(options.output_dir / KEYFRAME_METADATA_SUBPATH, optimised)
     write_frames_meta(options.output_dir / EVERY_FRAME_METADATA_SUBPATH, every_frame)
-    written: list[Path] = write_pose_files(options.output_dir, every_frame)
     print(
         f"[colsfm] export: sparse/ model, kpmap/keyframes/{FRAMES_META_NAME}, every-frame poses for {len(every_frame.rig_frames())} rig frames "
         f"({len(optimised.rig_frames())} mapped), {len(written)} TUM files"
     )
-    return ExportStageResult(optimised=optimised, every_frame=every_frame, num_coloured=num_coloured, pose_files=written)
+    return ExportStageResult(optimised=optimised, every_frame=every_frame, num_coloured=num_coloured, pose_files=written, prior_alignment=alignment)

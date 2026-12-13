@@ -337,6 +337,7 @@ def write_run_layer(
     frames: FrameSourceManifest | None = None,
     view: ViewRigSource | None = None,
     record: RunRecord | None = None,
+    artifacts: RunArtifacts | None = None,
 ) -> LayerSummary:
     """Write one finished run as a layer of `segment`.
 
@@ -349,6 +350,7 @@ def write_run_layer(
         frames: The run's frame source, for a catalog input: the frusta then reference their pictures in the segment's
             video streams (`log_frame_references`).
         view: With `frames`, the prior and the segment's viewing frames: the layer then carries `rig_view` (`log_view_rig`).
+        artifacts: Already exported model, poses and stage timings. None loads the run from disk.
         record: The run record of the process that ran it (:mod:`simplecv.run_record`), written into the layer.
 
     Returns:
@@ -359,7 +361,8 @@ def write_run_layer(
     """
     if view is not None and frames is None:
         raise ValueError("a viewing rig needs the run's frame source (frames)")
-    artifacts: RunArtifacts = read_run(run_dir, source)
+    if artifacts is None:
+        artifacts = read_run(run_dir, source)
     reconstruction: pycolmap.Reconstruction = artifacts.reconstruction
     registered: set[str] = {image.name for image in reconstruction.images.values() if image.has_pose}
     # One pose per input frame when the run wrote them; a run without them carries its registered keyframes.

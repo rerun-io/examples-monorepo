@@ -29,6 +29,7 @@ from serde import serde
 from colsfm import RESOURCES_DIR
 from colsfm.ba_backend import BaBackend, BaExecutionPlan, resolve_ba_plan
 from colsfm.config import CusfmConfig
+from colsfm.export import ExportFormat
 from colsfm.features import DeviceChoice, FeatureBackend, FeatureOptions
 from colsfm.frame_manifest import is_catalog_input
 from colsfm.frames_meta import FRAMES_META_NAME
@@ -231,6 +232,8 @@ class PipelineOptions:
     cameras against their input poses (`colsfm.prior_alignment`): `sparse/`, `kpmap/`, the TUM files and the catalog
     layer. For a metric prior (visual-inertial SLAM) whose frame the rest of a pipeline lives in; bundle adjustment
     itself lets scale and heading drift (scale 0.80 on an Insta360 walk-through)."""
+    export_format: ExportFormat = "text"
+    """COLMAP sparse model format."""
     triangulation_min_gain_ratio: float = 0.0
     """Stop after a pass adds less than this fraction of the first pass's observations."""
     ba_rounds: int | None = None
