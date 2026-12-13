@@ -25,8 +25,6 @@ pub enum DampedSolveError {
     NonFinite,
 }
 
-/// Solve a diagonally scaled symmetric positive definite system `L L^T x = rhs` in place.
-/// `a` stores the column-major lower triangle (`row >= col`, stride `n`). Returns `false` if not SPD.
 #[inline]
 fn cholesky_solve_in_place(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
     for j in 0..n {
@@ -44,84 +42,68 @@ fn cholesky_solve_in_place(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
         let inv_l_jj = 1.0 / l_jj;
         // Left-looking column-major AXPY keeps inner loop unit-stride for NEON/AVX2 vectorization.
         for k in 0..j {
-            let l_jk = a[k * n + j];
-            let col_k = k * n;
-            for i in (j + 1)..n {
-                a[col_j + i] -= a[col_k + i] * l_jk;
-            }
+            let (l_jk, col_k) = (a[k * n + j], k * n);
+            for i in (j + 1)..n { a[col_j + i] -= a[col_k + i] * l_jk; }
         }
-        for i in (j + 1)..n {
-            a[col_j + i] *= inv_l_jj;
-        }
+        for i in (j + 1)..n { a[col_j + i] *= inv_l_jj; }
     }
-    // Forward substitution: L y = rhs
     for j in 0..n {
         let col_j = j * n;
         let yj = rhs[j] / a[col_j + j];
         rhs[j] = yj;
-        for i in (j + 1)..n {
-            rhs[i] -= a[col_j + i] * yj;
-        }
+        for i in (j + 1)..n { rhs[i] -= a[col_j + i] * yj; }
     }
-    // Back substitution: L^T x = y
     for j in (0..n).rev() {
         let col_j = j * n;
         let mut sum = rhs[j];
-        for i in (j + 1)..n {
-            sum -= a[col_j + i] * rhs[i];
-        }
+        for i in (j + 1)..n { sum -= a[col_j + i] * rhs[i]; }
         rhs[j] = sum / a[col_j + j];
     }
     true
 }
 
-/// Scale, factor, and solve `(H + diag(max(lambda * diag(H), min_lambda))) x = b` via
-/// lower-triangular Cholesky into `increment`; returns `false` when LU fallback is needed.
-#[allow(clippy::too_many_arguments)]
+#[inline]
+fn damped_diag<S: Scalar>(h_ii: S, lambda: S, min_lambda: S) -> f64 {
+    let d = h_ii * lambda;
+    // Comparison rather than max() retains a NaN on the left.
+    h_ii.to_f64() + (if d < min_lambda { min_lambda } else { d }).to_f64()
+}
+
 fn scaled_cholesky<S: Scalar>(
     h_slice: &[S],
     b_slice: &[S],
-    lambda: S,
-    min_lambda: S,
-    size: usize,
+    (lambda, min_lambda): (S, S),
     lower: &mut [f64],
     scales: &mut [f64],
     rhs: &mut [f64],
     increment: &mut DVector<S>,
 ) -> bool {
+    let size = b_slice.len();
     for i in 0..size {
-        let h_ii = h_slice[i * size + i];
-        let diagonal = h_ii * lambda;
-        let damped = if diagonal < min_lambda {
-            min_lambda
-        } else {
-            diagonal
-        };
-        let diag_val = h_ii.to_f64() + damped.to_f64();
+        let diag_val = damped_diag(h_slice[i * size + i], lambda, min_lambda);
         let scale = diag_val.abs().sqrt();
-        scales[i] = if scale > 0.0 { scale } else { 1.0 };
-        lower[i * size + i] = diag_val / (scales[i] * scales[i]);
-        rhs[i] = b_slice[i].to_f64() / scales[i];
+        let s = if scale > 0.0 { scale } else { 1.0 };
+        scales[i] = s;
+        lower[i * size + i] = diag_val / (s * s);
+        rhs[i] = b_slice[i].to_f64() / s;
     }
     for col in 0..size {
-        let inv_sc = 1.0 / scales[col];
-        let col_off = col * size;
+        let (inv_sc, col_off) = (1.0 / scales[col], col * size);
         for row in (col + 1)..size {
-            let sym =
-                0.5 * (h_slice[col_off + row].to_f64() + h_slice[row * size + col].to_f64());
+            let sym = 0.5 * (h_slice[col_off + row].to_f64() + h_slice[row * size + col].to_f64());
             lower[col_off + row] = sym * inv_sc / scales[row];
         }
     }
-    if cholesky_solve_in_place(lower, rhs, size) {
-        let mut ok = true;
-        for i in 0..size {
-            let v = S::from_literal(rhs[i] / scales[i]);
-            increment[i] = v;
-            ok &= v.is_finite();
-        }
-        return ok;
+    if !cholesky_solve_in_place(lower, rhs, size) {
+        return false;
     }
-    false
+    let mut ok = true;
+    for i in 0..size {
+        let v = S::from_literal(rhs[i] / scales[i]);
+        increment[i] = v;
+        ok &= v.is_finite();
+    }
+    ok
 }
 
 /// Attempt `(H + diag(max(lambda * diag(H), min_lambda))) x = b` in f64.
@@ -151,112 +133,43 @@ pub fn solve_scaled_damped<S: Scalar>(
     if size == 0 || h.shape() != (size, size) || increment.len() != size {
         return Err(DampedSolveError::ShapeMismatch);
     }
-
-    let h_slice = h.as_slice();
-    let b_slice = b.as_slice();
-
+    let (h_slice, b_slice) = (h.as_slice(), b.as_slice());
     if size == 1 {
-        let h_00 = h_slice[0];
-        let diagonal = h_00 * lambda;
-        let damped = if diagonal < min_lambda {
-            min_lambda
-        } else {
-            diagonal
-        };
-        let v = S::from_literal(b_slice[0].to_f64() / (h_00.to_f64() + damped.to_f64()));
-        if v.is_finite() {
-            increment[0] = v;
-            return Ok(());
-        }
-        return Err(DampedSolveError::NonFinite);
+        let v = S::from_literal(b_slice[0].to_f64() / damped_diag(h_slice[0], lambda, min_lambda));
+        return if v.is_finite() { increment[0] = v; Ok(()) } else { Err(DampedSolveError::NonFinite) };
     }
-
     // Stack path for frame-update systems (15x15); larger keyframe systems reuse per-thread buffers.
     let solved = if size <= 16 {
-        let mut lower = [0.0f64; 256];
-        let mut scales = [1.0f64; 16];
-        let mut rhs = [0.0f64; 16];
-        scaled_cholesky(
-            h_slice,
-            b_slice,
-            lambda,
-            min_lambda,
-            size,
-            &mut lower[..size * size],
-            &mut scales[..size],
-            &mut rhs[..size],
-            increment,
-        )
+        let (mut lower, mut scales, mut rhs) = ([0.0f64; 256], [1.0f64; 16], [0.0f64; 16]);
+        scaled_cholesky(h_slice, b_slice, (lambda, min_lambda), &mut lower[..size * size], &mut scales[..size], &mut rhs[..size], increment)
     } else {
         DAMPED_SCRATCH.with(|cell| {
-            let mut sc = cell.borrow_mut();
+            let sc = &mut *cell.borrow_mut();
             let nn = size * size;
-            if sc.lower.len() < nn {
-                sc.lower.resize(nn, 0.0);
-            }
-            if sc.scales.len() < size {
-                sc.scales.resize(size, 1.0);
-            }
-            if sc.rhs.len() < size {
-                sc.rhs.resize(size, 0.0);
-            }
-            let DampedSolveScratch {
-                lower,
-                scales,
-                rhs,
-            } = &mut *sc;
-            scaled_cholesky(
-                h_slice,
-                b_slice,
-                lambda,
-                min_lambda,
-                size,
-                &mut lower[..nn],
-                &mut scales[..size],
-                &mut rhs[..size],
-                increment,
-            )
+            if sc.lower.len() < nn { sc.lower.resize(nn, 0.0); }
+            if sc.scales.len() < size { sc.scales.resize(size, 1.0); }
+            if sc.rhs.len() < size { sc.rhs.resize(size, 0.0); }
+            scaled_cholesky(h_slice, b_slice, (lambda, min_lambda), &mut sc.lower[..nn], &mut sc.scales[..size], &mut sc.rhs[..size], increment)
         })
     };
     if solved {
         return Ok(());
     }
-
     // Fallback to FullPivLU for rounded indefinite or rank-deficient systems.
     let mut working = h.map(|value| value.to_f64());
-    for i in 0..size {
-        let diagonal = h[(i, i)] * lambda;
-        // A comparison rather than f32/f64::max retains a NaN on the left.
-        let damped = if diagonal < min_lambda {
-            min_lambda
-        } else {
-            diagonal
-        };
-        working[(i, i)] += damped.to_f64();
-    }
-    let scales = DVector::from_iterator(
-        size,
-        (0..size).map(|i| {
-            let scale = working[(i, i)].abs().sqrt();
-            if scale > 0.0 {
-                scale
-            } else {
-                1.0
-            }
-        }),
-    );
+    for i in 0..size { working[(i, i)] = damped_diag(h[(i, i)], lambda, min_lambda); }
+    let scales = DVector::from_iterator(size, (0..size).map(|i| {
+        let s = working[(i, i)].abs().sqrt();
+        if s > 0.0 { s } else { 1.0 }
+    }));
     for col in 0..size {
-        for row in 0..size {
-            working[(row, col)] /= scales[row] * scales[col];
-        }
+        for row in 0..size { working[(row, col)] /= scales[row] * scales[col]; }
     }
     let factor = nalgebra::linalg::FullPivLU::new(working);
     let mut solution = b.map(|value| value.to_f64());
     solution.component_div_assign(&scales);
     if factor.solve_mut(&mut solution) {
-        for i in 0..size {
-            increment[i] = S::from_literal(solution[i] / scales[i]);
-        }
+        for i in 0..size { increment[i] = S::from_literal(solution[i] / scales[i]); }
     } else {
         increment.fill(S::from_literal(f64::NAN));
     }
