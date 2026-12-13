@@ -5,15 +5,16 @@ recordings look as they did: ``/world/cam/pinhole/{image,pred/...}`` for 2D, ``/
 and ``/world/depth/*_point_cloud`` for MoGe-2 depth.
 """
 
-from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
 from jaxtyping import Bool, Float32, Int32, UInt8
 from numpy import ndarray
+from rerun.recording_stream import active_recording_stream
 from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
 from simplecv.rerun_log_utils import log_pinhole
 
@@ -40,8 +41,6 @@ SEG_OVERLAY_ALPHA: int = 242
 """Segmentation overlay opacity (0-255)."""
 MAX_POINT_CLOUD_POINTS: int = 50_000
 """Depth clouds above this size are voxel-downsampled."""
-MAX_TRACKED_RECORDINGS: int = 32
-"""Bound the convenience logger cache used when callers invoke :func:`log_people` without an explicit :class:`PeopleLogger`."""
 MIN_DEPTH_CONFIDENCE: float = 0.5
 """Depth pixels below this MoGe-2 confidence are dropped."""
 KEYPOINT_IDS: list[int] = list(range(MHR_70.num_keypoints))
@@ -130,21 +129,28 @@ class PeopleLogger:
             log_depth_clouds(frame, depth_meters, depth_confidence, depth_intrinsics, people_mask, self.parent_log_path / "depth")
 
 
-_RECORDING_LOGGERS: OrderedDict[tuple[str | None, str], PeopleLogger] = OrderedDict()
-"""Bounded LRU fallback keyed by (recording id, parent path) for direct :func:`log_people` calls."""
+_RECORDING_LOGGERS: WeakKeyDictionary[rr.RecordingStream, dict[str, PeopleLogger]] = WeakKeyDictionary()
+"""Per-recording logger state for active ``RecordingStream`` contexts, freed when the stream is garbage-collected."""
+_GLOBAL_RECORDING: tuple[str | None, dict[str, PeopleLogger]] = (None, {})
+"""Fallback per-root logger state for the single active global recording (``rr.init``) when no stream context is entered."""
 
 
 def _logger_for(parent_log_path: Path) -> PeopleLogger:
-    recording = rr.get_data_recording()
-    key: tuple[str | None, str] = (None if recording is None else recording.get_recording_id(), str(parent_log_path))
-    logger: PeopleLogger | None = _RECORDING_LOGGERS.get(key)
+    global _GLOBAL_RECORDING
+    active: rr.RecordingStream | None = active_recording_stream.get(None)
+    if active is not None:
+        by_root: dict[str, PeopleLogger] = _RECORDING_LOGGERS.setdefault(active, {})
+    else:
+        recording: rr.RecordingStream | None = rr.get_data_recording()
+        rec_id: str | None = None if recording is None else recording.get_recording_id()
+        if _GLOBAL_RECORDING[0] != rec_id:
+            _GLOBAL_RECORDING = (rec_id, {})
+        by_root = _GLOBAL_RECORDING[1]
+    root: str = str(parent_log_path)
+    logger: PeopleLogger | None = by_root.get(root)
     if logger is None:
         logger = PeopleLogger(parent_log_path)
-        _RECORDING_LOGGERS[key] = logger
-        if len(_RECORDING_LOGGERS) > MAX_TRACKED_RECORDINGS:
-            _RECORDING_LOGGERS.popitem(last=False)
-    else:
-        _RECORDING_LOGGERS.move_to_end(key)
+        by_root[root] = logger
     return logger
 
 
@@ -205,8 +211,8 @@ def log_people(
         depth_meters: Metric depth of the frame (MoGe-2), for the depth point clouds.
         depth_confidence: Its per-pixel confidence.
         depth_intrinsics: The intrinsics the depth was estimated with.
-        logger: Optional per-recording state owned by the caller; when omitted, falls back to a bounded
-            per-(recording_id, parent_log_path) tracker.
+        logger: Optional per-recording state owned by the caller; when omitted, falls back to the
+            recording-scoped per-root tracker.
 
     Raises:
         ValueError: If depth is given without the frame, which colours the depth clouds.

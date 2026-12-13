@@ -111,7 +111,7 @@ def log_body3d_frame(
         depth_meters=frame.depth_meters if with_depth else None,
         depth_confidence=frame.depth_confidence if with_depth else None,
         depth_intrinsics=frame.camera.intrinsics.astype(np.float32) if with_depth and frame.camera is not None else None,
-        logger=people_logger if people_logger is not None else PeopleLogger(Path("/world")),
+        logger=people_logger,
     )
 
 
