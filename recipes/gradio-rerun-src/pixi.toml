@@ -1,6 +1,6 @@
 [package]
 name = "gradio-rerun-src"
-version = "0.44.0.edaf177"
+version = "0.46.1.c879ad2"
 
 [package.build]
 backend = { name = "pixi-build-rattler-build", version = "*" }

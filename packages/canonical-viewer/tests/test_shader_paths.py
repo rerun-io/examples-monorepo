@@ -1,10 +1,12 @@
 """re_renderer finds its embedded shaders when the compiler remaps a dependency's root to `/proc/self/cwd`
-(patches/re_renderer-0.44.0-remapped-shader-path.patch).
+(patches/re_renderer-0.46.1-remapped-shader-path.patch).
 
 kache, the fleet's rustc wrapper, passes `--remap-path-prefix <crate dir>=/proc/self/cwd` for crates outside the
 workspace, such as the patched Rerun crates: `file!()` then starts with `/proc/self/cwd`, while `CARGO_MANIFEST_DIR`
-keeps the real directory. The patched `include_file!` from the prepared checkout is compiled into a stub crate with
-re_renderer's embedded-shader lookup, once as built and once remapped, and must resolve the same shader both times.
+keeps the real directory. Rerun 0.46's `crate_relative_path` finds the crate by its directory name in `file!()`, which
+this remap removes, so stock 0.46.1 panics on the first embedded shader. The prepared checkout's `include_file!` and
+`crate_relative_path` are compiled into a stub crate with re_renderer's embedded-shader lookup, once as built and once
+remapped, and must resolve the same shader both times.
 """
 
 import os
@@ -27,6 +29,11 @@ pub mod external {
         impl<T> Context<T> for Result<T, String> {
             fn with_context<C: std::fmt::Display, F: FnOnce() -> C>(self, context: F) -> Result<T, String> {
                 self.map_err(|err| format!("{}: {err}", context()))
+            }
+        }
+        impl<T> Context<T> for Option<T> {
+            fn with_context<C: std::fmt::Display, F: FnOnce() -> C>(self, context: F) -> Result<T, String> {
+                self.ok_or_else(|| context().to_string())
             }
         }
     }
@@ -66,11 +73,14 @@ pub mod draw_phases;
 
 
 def include_file_macro(checkout: Path) -> str:
-    """The embedded-shader `include_file!` (the `not(load_shaders_from_disk)` variant) of the prepared re_renderer."""
+    """The embedded-shader `include_file!` (the `not(load_shaders_from_disk)` variant) of the prepared re_renderer, and
+    the `crate_relative_path` it calls."""
     source: str = (checkout / FILE_SERVER).read_text()
-    match: re.Match[str] | None = re.search(r"#\[cfg\(not\(load_shaders_from_disk\)\)\]\n(macro_rules! include_file \{.*?\n\})\n", source, re.S)
-    assert match is not None, f"include_file! not found in {FILE_SERVER}"
-    return match.group(1)
+    macro: re.Match[str] | None = re.search(r"#\[cfg\(not\(load_shaders_from_disk\)\)\]\n(macro_rules! include_file \{.*?\n\})\n", source, re.S)
+    assert macro is not None, f"include_file! not found in {FILE_SERVER}"
+    function: re.Match[str] | None = re.search(r"^(pub fn crate_relative_path\(.*?\n\})\n", source, re.S | re.M)
+    assert function is not None, f"crate_relative_path not found in {FILE_SERVER}"
+    return macro.group(1) + "\n\n" + function.group(1)
 
 
 def resolve_shader(root: Path, rustflags: str) -> subprocess.CompletedProcess[str]:

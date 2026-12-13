@@ -1,6 +1,6 @@
 """The benchmark recording, checked by reading a saved `.rrd` back.
 
-Every assertion goes through `rerun.experimental.RrdReader`, so what is checked
+Every assertion goes through `rerun.chunk.RrdReader`, so what is checked
 is what landed in the file, not what the logging calls were handed. NOTES.md
 gotcha 9 applies: chunk record batches carry **bare** component names
 (`Transform3D:translation`), not the entity-path-prefixed names the catalog

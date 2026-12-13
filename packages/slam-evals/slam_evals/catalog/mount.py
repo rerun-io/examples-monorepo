@@ -34,6 +34,8 @@ import atexit
 import tempfile
 import weakref
 from collections import defaultdict
+from collections.abc import Sequence
+from os import PathLike
 from pathlib import Path
 
 import rerun as rr
@@ -186,7 +188,8 @@ def mount_catalog(
         f"({len(layer_files)} layer files across {len(sources)} sources: {', '.join(s.lower() for s in sources)})…",
         flush=True,
     )
-    server = rr.server.Server(datasets={src.lower(): [] for src in sources}, port=port)
+    datasets: dict[str, str | PathLike[str] | Sequence[str | PathLike[str]]] = {src.lower(): [] for src in sources}
+    server = rr.server.Server(datasets=datasets, port=port)
     client = server.client()
 
     outer = tqdm(

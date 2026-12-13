@@ -1,6 +1,6 @@
 //! Renders a point cloud from a depth texture and a set of intrinsics, coloured from a colour texture.
 //!
-//! A copy of Rerun 0.44.0's `re_renderer/shader/depth_cloud.wgsl` (its `TODO(cmc): albedo textures`), with one change:
+//! A copy of Rerun 0.46.1's `re_renderer/shader/depth_cloud.wgsl` (its `TODO(cmc): albedo textures`), with one change:
 //! each point takes the colour of the colour texture's pixel at the same normalized position instead of the colormap.
 //! Used by `src/color_cloud.rs` (depth-video-viewer); re-sync with each Rerun bump.
 

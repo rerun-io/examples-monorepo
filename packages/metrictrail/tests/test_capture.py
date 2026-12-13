@@ -116,13 +116,14 @@ def test_live_surface_grows_temporal_blocks_then_ends_as_one_mesh(tmp_path: Path
     assert surface.integrated == 3
     mesh_chunks = [chunk for chunk in RrdReader(rrd).stream() if str(chunk.entity_path).startswith("/" + entities.DPVO_MESH)]
     assert mesh_chunks and not any(chunk.is_static for chunk in mesh_chunks), "on the timeline, so scrubbing shows the growth"
-    block_frames = {
-        frame
-        for chunk in mesh_chunks
-        if str(chunk.entity_path).startswith(f"/{entities.DPVO_MESH}/pass_0/blocks/")
-        for frame in chunk.to_record_batch().column(entities.FRAME_TIMELINE).to_pylist()
-    }
-    assert block_frames == {1}, "the blocks after the second integrated frame (log_every=2)"
+    block_batches = [
+        chunk.to_record_batch() for chunk in mesh_chunks if str(chunk.entity_path).startswith(f"/{entities.DPVO_MESH}/pass_0/blocks/")
+    ]
+    # Each block is cleared on its own entity at the end (flat clears since Rerun 0.45), so meshes and clears are told apart.
+    mesh_frames = {f for b in block_batches if any("Mesh3D" in n for n in b.schema.names) for f in b.column(entities.FRAME_TIMELINE).to_pylist()}
+    clear_frames = {f for b in block_batches if any("Clear" in n for n in b.schema.names) for f in b.column(entities.FRAME_TIMELINE).to_pylist()}
+    assert mesh_frames == {1}, "the blocks after the second integrated frame (log_every=2)"
+    assert clear_frames == {2}, "the blocks give way to the one mesh at the last integrated frame"
     full_frames = [
         chunk.to_record_batch().column(entities.FRAME_TIMELINE).to_pylist() for chunk in mesh_chunks if str(chunk.entity_path) == f"/{entities.DPVO_MESH}/pass_0/full"
     ]
@@ -171,7 +172,7 @@ def test_a_recovery_pass_gets_its_own_mesh_subtree_and_hides_the_earlier_one(tmp
     blocks1 = {path for path, _, _ in rows if path.startswith(f"{pass1}/blocks/")}
     assert blocks0 and blocks1
     assert {path.rsplit("/", 1)[1] for path in blocks0}.isdisjoint(path.rsplit("/", 1)[1] for path in blocks1), "other walls, other blocks"
-    assert (pass0, True, []) in rows, "the recovery pass hides pass 0 with a static recursive clear"
+    assert all((path, True, []) in rows for path in blocks0), "the recovery pass hides each pass 0 block with a static flat clear"
     assert not any(static for path, static, _ in rows if path.startswith(pass1)), "the recovery pass stays on the timeline"
     assert [frames for path, _, frames in rows if path == f"{pass1}/full"] == [[2]], "its own last integrated frame"
     assert not any(path == f"{pass0}/full" for path, _, _ in rows), "pass 0 never finished"

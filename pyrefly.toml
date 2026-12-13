@@ -170,6 +170,9 @@ site-package-path = [
     ".pixi/envs/mv-api-dev/lib/python3.12/site-packages",
     ".pixi/envs/dataforge-dev/lib/python3.12/site-packages",
     ".pixi/envs/somafit-dev/lib/python3.12/site-packages",
+    # py-soma-x (`soma`), which dataforge's FORM-HOI body forward imports, is installed only in the GPU step's environments.
+    ".pixi/envs/dataforge-soma-x-dev/lib/python3.12/site-packages",
+    ".pixi/envs/dataforge-soma-x/lib/python3.12/site-packages",
     # The macOS lane (somafit-mac, a development environment): a path that does not exist is skipped.
     ".pixi/envs/somafit-mac/lib/python3.12/site-packages",
     ".pixi/envs/handtrack-dev/lib/python3.12/site-packages",

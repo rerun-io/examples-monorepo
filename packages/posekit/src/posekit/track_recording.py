@@ -74,7 +74,7 @@ def _blueprint() -> rrb.Blueprint:
         ),
         rrb.BlueprintPanel(state="hidden"),
         rrb.SelectionPanel(state="hidden"),
-        rrb.TimePanel(state="expanded", timeline=TIMELINE, play_state=rrb.components.PlayState.Paused),
+        rrb.TimePanel(state="expanded", timeline=TIMELINE),
     )
 
 

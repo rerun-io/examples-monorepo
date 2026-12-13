@@ -1,4 +1,4 @@
-"""A stalled reader of the live proxy does not block the logger (patches/rerun-0.44.0-proxy-slow-reader.patch).
+"""A stalled reader of the live proxy does not block the logger (patches/rerun-0.46.1-proxy-slow-reader.patch).
 
 A proxy with a 200 MB budget, one reader frozen with SIGSTOP once it has saved a first message, and a logger that sends
 about 600 MB: with the patch the logger flushes in seconds (1.4 s on the 5090 box); stock Rerun blocks it on the frozen

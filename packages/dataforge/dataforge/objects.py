@@ -76,6 +76,8 @@ def log_object_mesh(
             columns=rr.Asset3D.columns(albedo_factor=albedo),
             recording=recording,
         )
+    # The mesh repeats the confidence behind its alpha: one click away in the viewer, one column away in a query
+    # (SHOW3D tests assert it). Without a blueprint the auto layout therefore also offers a time series for it.
     rr.send_columns(
         path,
         indexes=[time_column(times_ns), frame_index_column(frame_indices)],

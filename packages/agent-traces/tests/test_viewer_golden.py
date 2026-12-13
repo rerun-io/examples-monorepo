@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import rerun as rr
 from PIL import Image
-from rerun.experimental import ViewerClient
+from rerun import Viewer
 
 from agent_traces.events import Prompt, Session, TimedRecord, ToolCall, ToolResult, Usage, UsageSample
 from agent_traces.rerun_log import write_session_rrd
@@ -19,7 +19,7 @@ from agent_traces.rerun_log import write_session_rrd
 
 def capture_recording(recording: Path, screenshot: Path, port: int, binary: Path) -> None:
     """Run the viewer in a bounded subprocess so a failed render cannot wedge pytest."""
-    with ViewerClient.spawn(headless=True, port=port, hide_welcome_screen=True, executable_path=str(binary)) as viewer:
+    with Viewer.spawn(headless=True, port=port, hide_welcome_screen=True, executable_path=str(binary)) as viewer:
         rr.init("child_pixel_check", default_enabled=True, strict=True)
         rr.connect_grpc(url=viewer.url)
         rr.log_file_from_path(recording)

@@ -115,8 +115,9 @@ def test_phone_layouts_show_only_the_3d_view_the_camera_and_the_depth(variant: V
 
 
 @pytest.mark.parametrize("variant", get_args(Variant))
-def test_the_time_panel_plays_the_video_timeline(variant: Variant) -> None:
-    """A streamed viewer would follow the newest data and sit at the end: the blueprint plays video_time from 0."""
+def test_the_time_panel_shows_the_video_timeline(variant: Variant) -> None:
+    """The time panel shows video_time; Rerun 0.45 dropped the play state from blueprints, so the viewer plays a file and
+    follows a stream."""
     time_panel = create_blueprint(EntityPaths(), variant=variant).time_panel
     assert time_panel is not None
-    assert time_panel.play_state == "playing" and time_panel.timeline == "video_time"
+    assert time_panel.timeline == "video_time"

@@ -94,7 +94,7 @@ pub(super) fn log_image(
 
 /// The image's pixels as a Rerun blob that borrows them: an Arrow buffer over the image's own memory, which holds a reference
 /// to the image until Rerun drops the buffer (kornia's `from_borrowed` keepalive, the other way round). No bytes are copied.
-pub(super) fn luma_blob(luma: &Luma) -> rerun::datatypes::Blob {
+pub(super) fn luma_blob(luma: &Luma) -> rerun::encodings::Blob {
     let pixels: &[u8] = luma.as_slice();
     // Arrow asks the owner to be unwind-safe; it only keeps the image alive and is never read, so asserting it is sound.
     let owner: Arc<dyn rerun::external::arrow::alloc::Allocation> =

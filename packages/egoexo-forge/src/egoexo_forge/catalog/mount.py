@@ -11,6 +11,9 @@ see ``egoexo_forge.catalog.hf_resolve.resolve_hf_rrds``.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from os import PathLike
+
 import rerun as rr
 from rerun.catalog import OnDuplicateSegmentLayer
 from tqdm import tqdm
@@ -54,7 +57,8 @@ def mount_catalog(
         flush=True,
     )
 
-    server: rr.server.Server = rr.server.Server(datasets={s: [] for s in sources}, port=port)
+    datasets: dict[str, str | PathLike[str] | Sequence[str | PathLike[str]]] = {s: [] for s in sources}
+    server: rr.server.Server = rr.server.Server(datasets=datasets, port=port)
     client = server.client()
 
     iterator = tqdm(sources, desc="register", unit="source", disable=not show_progress)

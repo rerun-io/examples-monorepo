@@ -962,7 +962,7 @@ def run_model_backed_pipeline(
                         recording=recording,
                     )
                 else:
-                    rr.log(f"{pinhole_log_path}/video/left_hand_bbox", rr.Clear(recursive=True), recording=recording)
+                    rr.log(f"{pinhole_log_path}/video/left_hand_bbox", rr.Clear(recursive=False), recording=recording)
 
                 right_bbox_log: Float32[ndarray, "4"] | None = compute_square_bbox(
                     uv[RIGHT_HAND_IDX, :],
@@ -976,7 +976,7 @@ def run_model_backed_pipeline(
                         recording=recording,
                     )
                 else:
-                    rr.log(f"{pinhole_log_path}/video/right_hand_bbox", rr.Clear(recursive=True), recording=recording)
+                    rr.log(f"{pinhole_log_path}/video/right_hand_bbox", rr.Clear(recursive=False), recording=recording)
 
                 masked_points = _mask_points_outside_intrinsics(
                     uv=uv,

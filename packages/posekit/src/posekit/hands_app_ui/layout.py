@@ -8,6 +8,7 @@ from typing import Any, get_args
 
 import gradio as gr
 from gradio_rerun import Rerun
+from gradio_rerun.commands import set_time
 
 from posekit.apis.video_hands import EXAMPLES, VideoHandsProgress, VideoHandsSettings
 from posekit.hands_app_ui.theme import APP_CSS, DARK_HEAD, RERUN_LOGOS
@@ -74,13 +75,22 @@ def run_hands(
         elapsed_s: float = time.perf_counter() - start
         log.appendleft(f"{elapsed_s:5.1f} s  {stack} ready ({elapsed_s:.0f} s)")
     settings: VideoHandsSettings = settings_from_inputs(video, stack, max_frames, fx, fy, cx, cy, mesh_detail)
+    play_sent: bool = False
     for recording, progress in stream_hands(settings, stack):
         elapsed_s = time.perf_counter() - start
         if progress.stage == "video" and progress.warning:
             log.appendleft(f"{elapsed_s:5.1f} s  {progress.warning}")
         log.appendleft(f"{elapsed_s:5.1f} s  {progress.step}")
         bar = gr.update(value=progress.frames_done, maximum=max(progress.num_frames, 1))
-        yield recording, str(progress), bar, summary(progress, elapsed_s, stack, mesh_detail), "\n".join(log)
+        status_text: str = str(progress)
+        summary_md: str = summary(progress, elapsed_s, stack, mesh_detail)
+        log_text: str = "\n".join(log)
+        yield recording, status_text, bar, summary_md, log_text
+        if progress.stage == "video" and not play_sent:
+            play_sent = True
+            # Rerun 0.45+ blueprints carry no play state; send one viewer command after the video chunk
+            # so playback starts from frame 0 while hands arrive, without overriding later user seeks.
+            yield set_time("video_time", duration=0, play=True), status_text, bar, summary_md, log_text
 
 
 def build(

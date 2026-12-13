@@ -854,7 +854,7 @@ fn serialized_blob_pointers(archetype: &dyn rerun::AsComponents) -> Vec<*const u
         .as_serialized_batches()
         .iter()
         .filter_map(|batch| {
-            rerun::datatypes::Blob::serialized_blob_as_slice(batch)
+            rerun::encodings::Blob::serialized_blob_as_slice(batch)
                 .filter(|bytes| bytes.len() > 16)
                 .map(<[u8]>::as_ptr)
         })

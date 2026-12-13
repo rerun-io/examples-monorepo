@@ -82,9 +82,10 @@ def test_live_surface_logs_changed_blocks_then_refuses(monkeypatch: pytest.Monke
     keyframes = [(0, wall, _sim3_data(1.0)), (1, wall, _sim3_data(1.0)), (2, far_wall, _sim3_data(1.0))]
     live.handle(SurfaceRequest(keyframes=keyframes, frame_idx=2, timestamp_ns=None))
     refused: list[tuple[str, str]] = _kinds(logged)
-    assert refused[0] == ("world/mesh/blocks", "Clear"), "a re-fuse clears the live blocks first"
-    assert {path for path, _ in refused[1:]} > {path for path, _ in first}, "then logs every block, the new wall included"
-    for _, entity in logged[1:]:
+    cleared: int = len(first)
+    assert refused[:cleared] == sorted((path, "Clear") for path, _ in first), "a re-fuse first clears each live block, flat"
+    assert {path for path, _ in refused[cleared:]} > {path for path, _ in first}, "then logs every block, the new wall included"
+    for _, entity in logged[cleared:]:
         assert isinstance(entity, rr.Mesh3D) and entity.face_rendering is not None
         assert entity.face_rendering.pa_array.to_pylist() == [rr.components.MeshFaceRendering.Front.value]
 
@@ -94,7 +95,7 @@ def test_final_request_logs_one_mesh(monkeypatch: pytest.MonkeyPatch) -> None:
     logged: list[tuple[str, object]] = _live_logs(monkeypatch)
     live: LiveSurface = LiveSurface("world/mesh", None, ("frame", "video_time"), refuse_every=100)
     live.handle(SurfaceRequest(keyframes=[(0, _plane_keyframe(1.0), _sim3_data(1.0))], frame_idx=0, timestamp_ns=None, final=True))
-    assert _kinds(logged) == [("world/mesh/blocks", "Clear"), ("world/mesh/full", "Mesh3D")]
+    assert _kinds(logged) == [("world/mesh/full", "Mesh3D")], "no live block yet, so nothing to clear"
 
 
 def test_latest_wins_worker_coalesces_pending_requests_and_runs_the_last_on_close() -> None:

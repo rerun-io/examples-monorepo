@@ -178,23 +178,27 @@ def test_log_camera_observations_keeps_overlays_in_full_resolution_pixels(monkey
         skeleton=COCO_17,
     )
 
-    _log_camera_observations("cam_00", boxes, keypoints, keypoint_conf_min=0.5)
+    drawn = _log_camera_observations("cam_00", boxes, keypoints, keypoint_conf_min=0.5, drawn={3, 7})
 
     root = "world/rig_00/cam_00/pinhole/detections"
+    assert drawn == {7}
     assert [entity_path for entity_path, _, _ in logged] == [
-        root,
+        f"{root}/person_3/bbox",
+        f"{root}/person_3/keypoints",
         f"{root}/person_7/bbox",
         f"{root}/person_7/keypoints",
     ], "no re-encoded image: the frame comes from the relayed VideoStream on the same pinhole"
 
-    assert isinstance(logged[0][1], rr.Clear)
-    assert logged[0][1].is_recursive.as_arrow_array().to_pylist() == [True]
+    # Track 3 left the frame: a flat clear on each of its entities (recursive clears are deprecated since Rerun 0.45).
+    for _, archetype, _ in logged[:2]:
+        assert isinstance(archetype, rr.Clear)
+        assert archetype.is_recursive.as_arrow_array().to_pylist() == [False]
 
-    box = _batches_by_component(logged[1][1])
+    box = _batches_by_component(logged[2][1])
     assert box["Boxes2D:centers"].as_arrow_array().to_pylist() == [[60.0, 120.0]]
     assert box["Boxes2D:half_sizes"].as_arrow_array().to_pylist() == [[50.0, 100.0]]
 
-    points = _batches_by_component(logged[2][1])
+    points = _batches_by_component(logged[3][1])
     positions: Float32[ndarray, "17 2"] = np.asarray(points["Points2D:positions"].as_arrow_array().to_pylist(), dtype=np.float32)
     np.testing.assert_allclose(positions, np.arange(34, dtype=np.float32).reshape(17, 2) * 2.0)
     assert points["Points2D:keypoint_ids"].as_arrow_array().to_pylist() == list(range(17))

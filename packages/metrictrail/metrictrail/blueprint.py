@@ -130,13 +130,14 @@ def tracking_views(background: rrb.Background) -> tuple[rrb.Spatial3DView, rrb.S
 
 
 def time_panel(*, has_video: bool, live: bool = False) -> rrb.TimePanel:
-    """Collapsed; with a video on ``video_time``: paused while a live run tracks (the app plays the video behind the
-    tracked frames, :class:`metrictrail.gradio_ui.metrictrail_ui.Playback`), else playing in a loop (a
-    streamed viewer would otherwise sit at the newest data); without a video on ``frame``."""
+    """Collapsed; with a video on ``video_time``: no loop while a live run tracks (the app plays and pauses the video behind
+    the tracked frames, :class:`metrictrail.gradio_ui.metrictrail_ui.Playback`), else looping; without a video on
+    ``frame``. Since Rerun 0.45 the play state is not part of a blueprint: the viewer plays a file and follows a stream,
+    and only the viewer's own commands (``set_time``) pause it."""
     if has_video and live:
-        return rrb.TimePanel(state="collapsed", timeline=entities.VIDEO_TIMELINE, play_state="paused")
+        return rrb.TimePanel(state="collapsed", timeline=entities.VIDEO_TIMELINE)
     if has_video:
-        return rrb.TimePanel(state="collapsed", timeline=entities.VIDEO_TIMELINE, play_state="playing", loop_mode="all")
+        return rrb.TimePanel(state="collapsed", timeline=entities.VIDEO_TIMELINE, loop_mode="all")
     return rrb.TimePanel(state="collapsed", timeline=entities.FRAME_TIMELINE)
 
 
@@ -176,7 +177,7 @@ def calibration_blueprint() -> rrb.Blueprint:
         ),
         rrb.BlueprintPanel(state="collapsed"),
         rrb.SelectionPanel(state="collapsed"),
-        rrb.TimePanel(state="collapsed", timeline=entities.CALIBRATION_TIMELINE, play_state="paused"),
+        rrb.TimePanel(state="collapsed", timeline=entities.CALIBRATION_TIMELINE),
         auto_views=False,
         auto_layout=False,
     )

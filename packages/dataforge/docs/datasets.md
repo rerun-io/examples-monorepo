@@ -18,6 +18,7 @@ prints the counts, and `tests/test_doc_inventory.py` checks this table against t
 | [Ego-Exo4D](egoexo4d.md#raw-inventory) | ✅ GoPros, Aria RGB, SLAM, eye | — | ❌ in the VRS | ✅ Aria trajectory | ✅ SMPL-H hands | ✅ SMPL-H | — | ❌ annotations | 14 of 20 |
 | [EPFL Smart Kitchen](epfl.md#raw-inventory) | ✅ 9 exo, HoloLens | ❌ | ❌ | ✅ HoloLens | ✅ MANO | ✅ SMPL | — | ✅ actions | 16 of 24 |
 | [EuRoC MAV](euroc.md#raw-inventory) | ⚠️ stereo pairs only | — | ✅ | ✅ ground truth | — | — | — | — | 6 of 16 |
+| [FORM-HOI](form-hoi.md#raw-inventory) | ✅ 4 static views | ✅ stereo depth (AV1 video) | — | — | ✅ SOMA (MHR params only) | ✅ SOMA (MHR params only) | ✅ 6-DoF pose, textured mesh, masks | ✅ task, quality flags | 13 of 23 |
 | [Gen-HumanEgo](gen-humanego.md#raw-inventory) | ✅ 6 fisheye | ✅ one camera | ✅ | ✅ VIO | ✅ 21 joints, MANO | — | — | ✅ annotations | 16 of 25 |
 | [Gen-HumanWholeBody](genrobot.md#raw-inventory) | ✅ 6 fisheye | — | ✅ | ✅ VIO | ✅ 21 joints, MANO | ⚠️ positions, no rotations | — | ✅ annotations | 14 of 18 |
 | [GSI RoboCap-10k](gsi-robocap.md#raw-inventory) | ✅ 6 views | — | — | ✅ SLAM | ✅ 21 joints, MANO, SOMA-X mesh | — | — | ✅ captions | 16 of 21 |
@@ -113,6 +114,13 @@ A micro aerial vehicle in a machine hall and a Vicon room.
 **Logged:** the stereo pairs, the IMU, calibration, and the ground truth.
 **Not logged yet:** the raw Leica and Vicon measurements, the laser scan, and the frames without a stereo partner.
 Inventory: [euroc.md](euroc.md#raw-inventory).
+
+## FORM-HOI
+
+![FORM-HOI](media/datasets/form-hoi.webp)
+
+Four static Hawk stereo cameras, one person handling one object (NVIDIA, 4,135 episodes, 61 objects, 22 persons).
+**Logged:** 4 colour views, calibration, 10-bit AV1 depth, human/object masks, object pose/mesh, floor quad, quality flags, SOMA body and MHR params. **Not logged:** symmetries, trim, shipped MHR mesh, QA metrics. Inventory: [form-hoi.md](form-hoi.md#raw-inventory).
 
 ## Gen-HumanEgo
 

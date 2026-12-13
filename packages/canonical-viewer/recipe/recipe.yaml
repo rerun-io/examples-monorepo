@@ -6,7 +6,7 @@
 # package directory holds target/ (tens of GB).
 context:
   # The Rerun tag of canonical_viewer/apis/prepare_rerun.py (ci/tests/test_rerun_pins.py checks it).
-  rerun_version: "0.44.0"
+  rerun_version: "0.46.1"
 
 package:
   name: rerun-canonical
@@ -31,7 +31,7 @@ source:
 
 build:
   # Raise for every change to the extensions or patches at the same Rerun tag.
-  number: 7
+  number: 0
   script:
     - mkdir -p gsplat-rust-renderer/target
     - ln -sfn "$BUILD_PREFIX/share/brush-src" gsplat-rust-renderer/target/brush-src

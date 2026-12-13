@@ -234,7 +234,9 @@ class CalibrationLive:
         with self.at(max(self.step, 0), self.source_frame):
             frames: list[int] = [int(frame) for frame in snapshot.steps]
             for dropped in sorted(self.logged - set(frames)):
-                self.rec.log(entities.calibration_keyframe(dropped), rr.Clear(recursive=True))
+                entity: str = entities.calibration_keyframe(dropped)
+                for path in (entity, f"{entity}/camera", f"{entity}/points"):
+                    self.rec.log(path, rr.Clear(recursive=False))
             self.logged = set(frames)
             if frames:
                 world_T_cam: Float32[ndarray, "n 4 4"] = dpvo_world_T_cam(snapshot.world_to_cam)

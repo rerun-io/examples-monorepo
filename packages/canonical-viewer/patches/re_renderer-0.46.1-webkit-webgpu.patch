@@ -1,7 +1,7 @@
 --- a/crates/ui_tools/re_renderer/src/device_caps.rs
 +++ b/crates/ui_tools/re_renderer/src/device_caps.rs
 @@ -538,13 +538,36 @@
-         // also we'd need to lint against this workaround being applies to all usages of `mat4x3`
+         // also we'd need to lint against this workaround being applied to all usages of `mat4x3`
          // At least [the bug in question above](https://bugs.webkit.org/show_bug.cgi?id=320443) has been fixed in the 626 WebKit line (starting with 626.1.1).
          // However, Safari 27.2 (which is recent as of writing) is on 625.2.8.11.9, a different release branch.
 -        wgpu::Backends::GL
