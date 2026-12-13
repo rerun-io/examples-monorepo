@@ -1,14 +1,14 @@
-//! How any `exoego:v2` segment is read: rig layout, frameset association, IMU pairing and the clock rules.
-//!
-//! Every rule here is derived from the segment itself (its schema, statics and timestamps), never from a
-//! dataset name. [`reader`] (the `catalog` feature) reads a catalog segment with these rules; Python calls the same
-//! functions through `_core`, so the two readers cannot disagree. No I/O happens in this module itself.
+//! Schema-driven reader rules for any `exoego:v2` segment (rig layout, framesets, IMU pairing, clocks).
+//! Python calls these same functions through `_core` so the two readers cannot disagree.
+use std::collections::{BTreeMap, BTreeSet};
+
+use nalgebra::{Matrix3, Matrix4, Quaternion, UnitQuaternion, Vector3};
+
 use crate::calib::catalog::CatalogError;
 
 #[cfg(feature = "catalog")]
 pub mod reader;
 
-/// One gyroscope sample with acceleration on the same timestamp.
 #[derive(Debug, PartialEq)]
 pub struct ImuRow {
     pub t_ns: i64,
@@ -16,7 +16,6 @@ pub struct ImuRow {
     pub accel: [f64; 3],
 }
 
-/// A median timestamp and the selected frame indices in camera order.
 pub type Frameset = (i64, Vec<usize>);
 
 /// Nearest unused image, ties to the later image; retain future images on failure.
@@ -179,34 +178,25 @@ pub fn pair_imu(
     Ok(rows)
 }
 
-/// One component column of a segment's schema.
 #[derive(Debug, Clone, Copy)]
 pub struct LayoutColumn<'a> {
-    /// Entity path with a leading slash.
     pub entity: &'a str,
-    /// Rerun's `Archetype:field` component identifier.
     pub component: &'a str,
 }
 
-/// The rig a replay reads: its video cameras in rig order and its IMU, all as entity paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RigLayout {
-    /// `/world/rig_NN`.
     pub rig: String,
-    /// `/world/rig_NN/cam_MM` of every camera with a `pinhole/video` stream, by camera index.
     pub cameras: Vec<String>,
-    /// `/world/rig_NN/imu_MM`, whose `gyro` and `accel` children both carry `Scalars:scalars`.
     pub imu: String,
 }
 
 impl RigLayout {
-    /// The `VideoStream` entity of one camera.
     pub fn video(camera: &str) -> String {
         format!("{camera}/pinhole/video")
     }
 }
 
-/// `rig_NN` or `cam_NN` style id: its number, or None.
 fn indexed(part: &str, prefix: &str) -> Option<u32> {
     let digits = part.strip_prefix(prefix)?;
     (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
@@ -214,17 +204,38 @@ fn indexed(part: &str, prefix: &str) -> Option<u32> {
         .flatten()
 }
 
-/// Find the rig, cameras and IMU from the schema alone, by `simplecv.catalog_rig_layout`'s rules: a camera is
-/// `/world/rig_NN/cam_MM` with `pinhole/video:VideoStream:sample` (a depth-only camera has none), sorted by index.
-/// Only `/world` counts, so `/preview/world/...` copies are ignored.
-///
-/// `rig` and `imu` (entity ids such as `rig_01`, `imu_00`) choose when the segment holds more than one candidate.
+fn parse_id(id: Option<&str>, prefix: &str, kind: &str) -> Result<Option<u32>, CatalogError> {
+    id.map(|s| {
+        indexed(s, prefix)
+            .ok_or_else(|| CatalogError(format!("{kind} {s:?} is not a {prefix}NN id")))
+    })
+    .transpose()
+}
+
+fn pick_one(
+    found: &[u32],
+    prefix: &str,
+    empty_msg: impl FnOnce() -> String,
+    many_msg: impl FnOnce(String) -> String,
+) -> Result<u32, CatalogError> {
+    match found {
+        [one] => Ok(*one),
+        [] => Err(CatalogError(empty_msg())),
+        many => Err(CatalogError(many_msg(
+            many.iter()
+                .map(|n| format!("{prefix}{n:02}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ))),
+    }
+}
+
+/// Find the rig, cameras and IMU from the schema alone; only `/world` counts so `/preview/world/...` copies are ignored.
 pub fn rig_layout(
     columns: &[LayoutColumn<'_>],
     rig: Option<&str>,
     imu: Option<&str>,
 ) -> Result<RigLayout, CatalogError> {
-    use std::collections::{BTreeMap, BTreeSet};
     let mut cameras: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     let mut channels: BTreeMap<(u32, u32), BTreeSet<&str>> = BTreeMap::new();
     for column in columns {
@@ -236,90 +247,61 @@ pub fn rig_layout(
             continue;
         }
         match parts.as_slice() {
-            [_, _, _, camera, "pinhole", "video"] if column.component == "VideoStream:sample" => {
-                if let Some(index) = indexed(camera, "cam_") {
-                    cameras.entry(rig_index).or_default().insert(index);
+            [_, _, _, cam, "pinhole", "video"] if column.component == "VideoStream:sample" => {
+                if let Some(i) = indexed(cam, "cam_") {
+                    cameras.entry(rig_index).or_default().insert(i);
                 }
             }
-            [_, _, _, sensor, channel @ ("gyro" | "accel")]
-                if column.component == "Scalars:scalars" =>
-            {
-                if let Some(index) = indexed(sensor, "imu_") {
-                    channels
-                        .entry((rig_index, index))
-                        .or_default()
-                        .insert(channel);
+            [_, _, _, sensor, ch @ ("gyro" | "accel")] if column.component == "Scalars:scalars" => {
+                if let Some(i) = indexed(sensor, "imu_") {
+                    channels.entry((rig_index, i)).or_default().insert(ch);
                 }
             }
             _ => {}
         }
     }
-    let imus = |rig_index: u32| -> Vec<u32> {
+    let imus = |r: u32| -> Vec<u32> {
         channels
             .iter()
-            .filter(|((r, _), found)| *r == rig_index && found.len() == 2)
+            .filter(|((cr, _), found)| *cr == r && found.len() == 2)
             .map(|((_, i), _)| *i)
             .collect()
     };
-    let wanted_rig = rig
-        .map(|id| {
-            indexed(id, "rig_")
-                .ok_or_else(|| CatalogError(format!("rig {id:?} is not a rig_NN id")))
-        })
-        .transpose()?;
+    let wanted_rig = parse_id(rig, "rig_", "rig")?;
     let candidates: Vec<u32> = cameras
         .keys()
         .copied()
         .filter(|&r| wanted_rig.is_none_or(|w| w == r) && !imus(r).is_empty())
         .collect();
-    let rig_index = match candidates.as_slice() {
-        [one] => *one,
-        [] => {
-            return Err(CatalogError(match rig {
-                Some(id) => format!(
-                    "rig {id} has no video camera together with an IMU (imu_NN/gyro and imu_NN/accel)"
-                ),
-                None => "no rig has both a video camera (cam_NN/pinhole/video) and an IMU (imu_NN/gyro and imu_NN/accel)".into(),
-            }));
+    let rig_index = pick_one(
+        &candidates,
+        "rig_",
+        || {
+            match rig {
+            Some(id) => format!(
+                "rig {id} has no video camera together with an IMU (imu_NN/gyro and imu_NN/accel)"
+            ),
+            None => "no rig has both a video camera (cam_NN/pinhole/video) and an IMU (imu_NN/gyro and imu_NN/accel)".into(),
         }
-        many => {
-            return Err(CatalogError(format!(
-                "rigs {} each have video cameras and an IMU; choose one with --rig",
-                many.iter()
-                    .map(|r| format!("rig_{r:02}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
-    };
-    let wanted_imu = imu
-        .map(|id| {
-            indexed(id, "imu_")
-                .ok_or_else(|| CatalogError(format!("IMU {id:?} is not an imu_NN id")))
-        })
-        .transpose()?;
+        },
+        |list| format!("rigs {list} each have video cameras and an IMU; choose one with --rig"),
+    )?;
+    let wanted_imu = parse_id(imu, "imu_", "IMU")?;
     let found: Vec<u32> = imus(rig_index)
         .into_iter()
         .filter(|&i| wanted_imu.is_none_or(|w| w == i))
         .collect();
-    let imu_index = match found.as_slice() {
-        [one] => *one,
-        [] => {
-            return Err(CatalogError(format!(
+    let imu_index = pick_one(
+        &found,
+        "imu_",
+        || {
+            format!(
                 "rig_{rig_index:02} has no {} with both gyro and accel",
                 imu.unwrap_or("IMU")
-            )));
-        }
-        many => {
-            return Err(CatalogError(format!(
-                "rig_{rig_index:02} has IMUs {}; choose one with --imu",
-                many.iter()
-                    .map(|i| format!("imu_{i:02}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
-    };
+            )
+        },
+        |list| format!("rig_{rig_index:02} has IMUs {list}; choose one with --imu"),
+    )?;
     let rig = format!("/world/rig_{rig_index:02}");
     Ok(RigLayout {
         cameras: cameras[&rig_index]
@@ -506,71 +488,47 @@ impl VideoCodec {
     }
 }
 
-/// A node's static `Transform3D` as stored: rotation (`mat3x3`, column-major, or `quaternion`, xyzw), translation and
-/// relation.
+/// Static `Transform3D` as stored: `mat3x3` (column-major) or `quaternion_xyzw`, `translation`, and `relation` (1 ParentFromChild, 2 ChildFromParent).
 #[derive(Debug, Clone, Copy)]
 pub struct StoredTransform {
     pub mat3x3: Option<[f64; 9]>,
     pub quaternion_xyzw: Option<[f64; 4]>,
     pub translation: [f64; 3],
-    /// `TransformRelation`: 1 ParentFromChild (Rerun's default when absent), 2 ChildFromParent.
     pub relation: Option<i64>,
 }
 
-fn row_major(rotation: &[[f64; 3]; 3], translation: [f64; 3]) -> [f64; 16] {
+pub(crate) const IDENTITY: [f64; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
+fn se3_row_major(r: Matrix3<f64>, t: Vector3<f64>) -> [f64; 16] {
     let mut m = [0.0; 16];
     for row in 0..3 {
-        m[row * 4..row * 4 + 3].copy_from_slice(&rotation[row]);
-        m[row * 4 + 3] = translation[row];
+        for col in 0..3 {
+            m[row * 4 + col] = r[(row, col)];
+        }
+        m[row * 4 + 3] = t[row];
     }
     m[15] = 1.0;
     m
 }
 
-fn invert(m: &[f64; 16]) -> [f64; 16] {
-    let r: [[f64; 3]; 3] = std::array::from_fn(|row| std::array::from_fn(|col| m[col * 4 + row]));
-    let t: [f64; 3] =
-        std::array::from_fn(|row| -(0..3).map(|k| r[row][k] * m[k * 4 + 3]).sum::<f64>());
-    row_major(&r, t)
-}
-
-fn multiply(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
-    std::array::from_fn(|i| (0..4).map(|k| a[(i / 4) * 4 + k] * b[k * 4 + i % 4]).sum())
-}
-
-const IDENTITY: [f64; 16] = [
-    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-];
-
 impl StoredTransform {
     /// `sensor_T_rig` (row-major) for a sensor node under the rig.
     pub fn sensor_t_rig(&self) -> Result<[f64; 16], CatalogError> {
-        let rotation: [[f64; 3]; 3] = match (self.mat3x3, self.quaternion_xyzw) {
-            (Some(m), _) => std::array::from_fn(|row| std::array::from_fn(|col| m[col * 3 + row])),
+        let r = match (self.mat3x3, self.quaternion_xyzw) {
+            (Some(m), _) => Matrix3::from_column_slice(&m),
             (None, Some([x, y, z, w])) => {
-                let n = (x * x + y * y + z * z + w * w).sqrt();
+                let q = Quaternion::new(w, x, y, z);
+                let n = q.norm();
                 if !(n.is_finite() && (n - 1.0).abs() < 1e-6) {
                     return Err(CatalogError(format!(
                         "quaternion {x} {y} {z} {w} is not a unit rotation"
                     )));
                 }
-                [
-                    [
-                        1.0 - 2.0 * (y * y + z * z),
-                        2.0 * (x * y - z * w),
-                        2.0 * (x * z + y * w),
-                    ],
-                    [
-                        2.0 * (x * y + z * w),
-                        1.0 - 2.0 * (x * x + z * z),
-                        2.0 * (y * z - x * w),
-                    ],
-                    [
-                        2.0 * (x * z - y * w),
-                        2.0 * (y * z + x * w),
-                        1.0 - 2.0 * (x * x + y * y),
-                    ],
-                ]
+                *UnitQuaternion::new_unchecked(q)
+                    .to_rotation_matrix()
+                    .matrix()
             }
             (None, None) => {
                 return Err(CatalogError(
@@ -578,21 +536,20 @@ impl StoredTransform {
                 ));
             }
         };
-        let stored = row_major(&rotation, self.translation);
+        let t = Vector3::from(self.translation);
         match self.relation.unwrap_or(1) {
-            1 => Ok(invert(&stored)),
-            2 => Ok(stored),
+            1 => {
+                let rt = r.transpose();
+                Ok(se3_row_major(rt, -(rt * t)))
+            }
+            2 => Ok(se3_row_major(r, t)),
             other => Err(CatalogError(format!(
                 "unknown Transform3D relation {other}"
             ))),
         }
     }
-}
 
-impl StoredTransform {
-    /// `child_T_parent` as a column-major `mat3x3` and a translation, the form a ChildFromParent node stores.
-    ///
-    /// A node stored that way is passed through untouched; inverting twice would round it.
+    /// `child_T_parent` as column-major `mat3x3` + translation; passes ChildFromParent mat3x3 through untouched to avoid double-inversion rounding.
     pub fn child_from_parent(&self) -> Result<([f64; 9], [f64; 3]), CatalogError> {
         if let (Some(2), Some(mat3x3)) = (self.relation, self.mat3x3) {
             return Ok((mat3x3, self.translation));
@@ -605,15 +562,13 @@ impl StoredTransform {
     }
 }
 
-/// `imu_T_cam` from the IMU node's `imu_T_rig` and a camera's `rig_T_cam`.
-///
-/// A rig referenced to its IMU stores the identity there, and its cameras' poses pass through untouched: the
-/// composition would round them.
+/// `imu_T_cam` from `imu_T_rig` and `rig_T_cam`; identity passes through untouched to avoid rounding.
 pub fn imu_t_cam(imu_t_rig: &[f64; 16], rig_t_cam: &[f64; 16]) -> [f64; 16] {
     if *imu_t_rig == IDENTITY {
         *rig_t_cam
     } else {
-        multiply(imu_t_rig, rig_t_cam)
+        let m = Matrix4::from_row_slice(imu_t_rig) * Matrix4::from_row_slice(rig_t_cam);
+        std::array::from_fn(|i| m[(i / 4, i % 4)])
     }
 }
 

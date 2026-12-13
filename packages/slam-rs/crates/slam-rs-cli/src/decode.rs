@@ -56,30 +56,24 @@ const STUDIO_RANGE: [u8; 256] = {
     values
 };
 
-/// Validated output geometry.
 struct LumaConverter {
     output: ImageSize,
     input: ImageSize,
     downscale: usize,
 }
 impl LumaConverter {
-    /// Set output size and integer downscale before decoding.
-    /// # Arguments
-    /// * `output` - destination dimensions.
-    /// * `downscale` - positive integer reduction factor.
-    /// # Errors
-    /// Rejects zero or overflowing geometry.
     fn new(output: ImageSize, downscale: usize) -> Result<Self> {
-        let input = output
+        let Some((width, height)) = output
             .width
             .checked_mul(downscale)
-            .zip(output.height.checked_mul(downscale));
-        let Some((width, height)) = input else {
+            .zip(output.height.checked_mul(downscale))
+        else {
             bail!("geometry overflow");
         };
-        if width == 0 || height == 0 || output.width.checked_mul(output.height).is_none() {
-            bail!("zero or overflowing geometry");
-        }
+        ensure!(
+            width > 0 && height > 0 && output.width.checked_mul(output.height).is_some(),
+            "zero or overflowing geometry"
+        );
         Ok(Self {
             output,
             input: ImageSize { width, height },
@@ -89,9 +83,7 @@ impl LumaConverter {
 
     fn validate_plane(&self, y: &[u8], size: ImageSize, stride: usize) -> Result<()> {
         kornia_staging_io::video::validate_y_plane(y, size, stride)?;
-        if size != self.input {
-            bail!("decoded geometry disagrees with output");
-        }
+        ensure!(size == self.input, "decoded geometry disagrees with output");
         Ok(())
     }
 
@@ -102,31 +94,32 @@ impl LumaConverter {
         full_range: bool,
         out: Option<&mut [u8]>,
     ) -> Result<()> {
-        let size = self.input;
-        if let Some(gray) = out {
-            if gray.len() != self.output.width * self.output.height {
-                bail!("output buffer size mismatch");
-            }
-            if self.downscale > 1 {
-                kornia_staging_imgproc::resize::resize_area_u8_into::<1>(
-                    y,
-                    (size.width, size.height),
-                    stride,
-                    gray,
-                    (self.output.width, self.output.height),
-                )?;
-            } else {
-                for (source, row) in y
-                    .chunks(stride)
-                    .take(size.height)
-                    .zip(gray.chunks_exact_mut(self.output.width))
-                {
-                    if full_range {
-                        row.copy_from_slice(&source[..size.width]);
-                    } else {
-                        for (target, &pixel) in row.iter_mut().zip(source) {
-                            *target = STUDIO_RANGE[usize::from(pixel)];
-                        }
+        let Some(gray) = out else {
+            return Ok(());
+        };
+        ensure!(
+            gray.len() == self.output.width * self.output.height,
+            "output buffer size mismatch"
+        );
+        if self.downscale > 1 {
+            kornia_staging_imgproc::resize::resize_area_u8_into::<1>(
+                y,
+                (self.input.width, self.input.height),
+                stride,
+                gray,
+                (self.output.width, self.output.height),
+            )?;
+        } else {
+            for (source, row) in y
+                .chunks(stride)
+                .take(self.input.height)
+                .zip(gray.chunks_exact_mut(self.output.width))
+            {
+                if full_range {
+                    row.copy_from_slice(&source[..self.input.width]);
+                } else {
+                    for (target, &pixel) in row.iter_mut().zip(source) {
+                        *target = STUDIO_RANGE[usize::from(pixel)];
                     }
                 }
             }

@@ -1,13 +1,9 @@
-//! Read any `exoego:v2` segment from a Rerun catalog into memory, with the rules of `slam_rs::catalog`: calibration,
-//! paired IMU, framesets and each fed camera's compressed samples. Decoding is the caller's (CLI: dav1d/OpenH264).
-//!
-//! The 0.46 client path of the viewer: one `GetRrdManifest` gives the segment's blob-free chunk index (entities,
-//! components, time ranges), and `FetchChunks` fetches only the chunks the replay reads, by id.
+//! Read any `exoego:v2` segment from a Rerun catalog via `GetRrdManifest` + `FetchChunks`.
 use std::collections::BTreeMap;
 use std::str::FromStr as _;
 
 use super::{
-    Frameset, LayoutColumn, RigLayout, StoredTransform, VideoCodec, frameset_tolerance_ns,
+    Frameset, ImuRow, LayoutColumn, RigLayout, StoredTransform, VideoCodec, frameset_tolerance_ns,
     imu_t_cam, match_framesets, median_rows, pair_imu, rig_layout, select_cameras,
 };
 use crate::calib::{
@@ -21,63 +17,47 @@ use arrow::array::{
 };
 use arrow::compute::{cast, take_record_batch};
 use arrow::datatypes::DataType;
-use re_chunk::{Chunk, ChunkId};
+use re_chunk::{Chunk, ChunkId, ComponentIdentifier, EntityPath, TimelineName};
 use re_chunk_index::RrdManifest;
 use re_redap_client::{ConnectionClient, ConnectionRegistry, FetchedPayloads, RedapClient};
 use tokio_stream::StreamExt as _;
 
-use super::ImuRow;
-
 const WORLD: &str = "/world";
 const TIMELINE: &str = "video_time";
 type Statics = BTreeMap<String, ArrayRef>;
-/// One chunk of the segment index on `video_time`: first and last time, rows, id.
 type IndexedChunk = (i64, i64, u64, ChunkId);
 
-/// What a replay reads from one catalog segment. Everything but the address is a replay choice, not data.
 #[derive(Debug, Clone)]
 pub struct CatalogRequest {
     pub url: String,
     pub dataset: String,
     pub segment: String,
-    /// Cameras by `name` static or `cam_NN` id, in feed order; None feeds every video camera in rig order.
     pub cameras: Option<Vec<String>>,
-    /// Integer area downscale of frames and intrinsics.
     pub downscale: u32,
     pub rig: Option<String>,
     pub imu: Option<String>,
-    /// Noise model the caller states for an IMU whose segment has none: gyro and accel noise densities, then gyro
-    /// and accel bias random walks.
+    /// Noise model override: gyro/accel noise densities, then gyro/accel bias random walks.
     pub imu_noise: Option<[f64; 4]>,
-    /// The ingestion shift the caller states for an IMU whose segment states none.
     pub imu_time_shift_ns: Option<i64>,
     pub limit: Option<usize>,
 }
 
-/// One compressed video sample and its `video_time`.
 pub struct Packet {
     pub t: i64,
     pub data: arrow::buffer::ScalarBuffer<u8>,
 }
 
-/// One segment, read: everything a replay needs except the decoded pixels.
 pub struct SegmentRead {
-    /// The fed cameras' entity paths, in feed order.
     pub cameras: Vec<String>,
-    /// Video cameras the rig has, of which `cameras` are fed.
     pub rig_cameras: usize,
     pub calibration: Calibration<f64>,
     pub imu: Vec<ImuRow>,
-    /// Frameset times on `video_time` and the sample each camera contributes.
     pub framesets: Vec<Frameset>,
-    /// Frameset times on the estimator's inertial clock.
     pub frame_t_ns: Vec<i64>,
-    /// Per fed camera, its samples from the first through the last one a frameset uses, by time.
     pub videos: Vec<Vec<Packet>>,
     pub codecs: Vec<VideoCodec>,
 }
 
-/// Read one segment on a private runtime.
 pub fn read(request: &CatalogRequest) -> Result<SegmentRead> {
     ensure!(request.limit != Some(0), "--max-framesets must be positive");
     ensure!(request.downscale >= 1, "--downscale must be at least 1");
@@ -88,14 +68,21 @@ pub fn read(request: &CatalogRequest) -> Result<SegmentRead> {
         .block_on(read_async(request))
 }
 
-/// The catalog client: the registry's (stored credentials, TLS) for `rerun+https`, a plain channel for `rerun+http`.
 enum Client {
     Registry(ConnectionClient),
     // 0.46's registry channel always loads the system's TLS roots, even for plain HTTP, and iOS exposes none.
     Plain(RedapClient<tonic::transport::Channel>),
 }
 
-/// One connection plus the segment's chunk index.
+macro_rules! on_client {
+    ($client:expr, |$c:ident| $body:expr) => {
+        match $client {
+            Client::Registry($c) => $body,
+            Client::Plain($c) => $body,
+        }
+    };
+}
+
 struct Segment {
     client: Client,
     manifest: RrdManifest,
@@ -105,31 +92,7 @@ impl Segment {
     async fn open(request: &CatalogRequest) -> Result<Self> {
         let origin = re_uri::Origin::from_str(&request.url)
             .with_context(|| format!("{}: expected rerun+http(s)://host:port", request.url))?;
-        // The dataset by name, then the segment's index; the same two calls on either client.
-        macro_rules! segment_index {
-            ($client:expr) => {{
-                let entries = $client
-                    .find_entries(re_protos::cloud::v1alpha1::EntryFilter {
-                        name: Some(request.dataset.clone()),
-                        ..Default::default()
-                    })
-                    .await?;
-                let [entry] = entries.as_slice() else {
-                    bail!(
-                        "{}: {} catalog entries have this name",
-                        request.dataset,
-                        entries.len()
-                    );
-                };
-                $client
-                    .get_rrd_manifest(entry.id, request.segment.as_str().into())
-                    .await
-                    .with_context(|| {
-                        format!("{}/{}: segment index", request.dataset, request.segment)
-                    })?
-            }};
-        }
-        let (client, raw) = if origin.scheme == re_uri::Scheme::RerunHttp {
+        let mut client = if origin.scheme == re_uri::Scheme::RerunHttp {
             let channel = tonic::transport::Endpoint::new(origin.as_url())?
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .connect()
@@ -139,17 +102,35 @@ impl Segment {
                     channel,
                 )
                 .max_decoding_message_size(re_redap_client::MAX_DECODING_MESSAGE_SIZE);
-            let mut client = RedapClient::new(origin, service, None);
-            let raw = segment_index!(client);
-            (Client::Plain(client), raw)
+            Client::Plain(RedapClient::new(origin, service, None))
         } else {
-            let mut client = ConnectionRegistry::new_without_stored_credentials()
-                .connection_handle(origin)
-                .client()
-                .await?;
-            let raw = segment_index!(client);
-            (Client::Registry(client), raw)
+            Client::Registry(
+                ConnectionRegistry::new_without_stored_credentials()
+                    .connection_handle(origin)
+                    .client()
+                    .await?,
+            )
         };
+        let raw = on_client!(&mut client, |c| {
+            let entries = c
+                .find_entries(re_protos::cloud::v1alpha1::EntryFilter {
+                    name: Some(request.dataset.clone()),
+                    ..Default::default()
+                })
+                .await?;
+            let [entry] = entries.as_slice() else {
+                bail!(
+                    "{}: {} catalog entries have this name",
+                    request.dataset,
+                    entries.len()
+                );
+            };
+            c.get_rrd_manifest(entry.id, request.segment.as_str().into())
+                .await
+                .with_context(|| {
+                    format!("{}/{}: segment index", request.dataset, request.segment)
+                })?
+        });
         Ok(Self {
             client,
             manifest: RrdManifest::try_new(&raw)?,
@@ -157,59 +138,53 @@ impl Segment {
     }
 
     fn columns(&self) -> Vec<(String, String)> {
-        let mut columns = Vec::new();
-        for (entity, components) in self.manifest.static_map() {
-            columns.extend(
-                components
-                    .keys()
-                    .map(|c| (entity.to_string(), c.to_string())),
-            );
-        }
-        for (entity, timelines) in self.manifest.temporal_map() {
-            for components in timelines.values() {
-                columns.extend(
-                    components
-                        .keys()
-                        .map(|c| (entity.to_string(), c.to_string())),
-                );
-            }
-        }
+        let mut columns: Vec<(String, String)> = self
+            .manifest
+            .static_map()
+            .iter()
+            .flat_map(|(e, cs)| cs.keys().map(move |c| (e.to_string(), c.to_string())))
+            .chain(self.manifest.temporal_map().iter().flat_map(|(e, ts)| {
+                ts.values()
+                    .flat_map(move |cs| cs.keys().map(move |c| (e.to_string(), c.to_string())))
+            }))
+            .collect();
         columns.sort();
         columns.dedup();
         columns
     }
 
-    /// Static chunk ids of these entities (every component).
     fn static_chunks(&self, entities: &[String]) -> Vec<ChunkId> {
-        let mut ids: Vec<ChunkId> = self
-            .manifest
-            .static_map()
+        let mut ids: Vec<ChunkId> = entities
             .iter()
-            .filter(|(entity, _)| entities.contains(&entity.to_string()))
-            .flat_map(|(_, components)| components.values().copied())
+            .filter_map(|e| {
+                self.manifest
+                    .static_map()
+                    .get(&EntityPath::from(e.as_str()))
+            })
+            .flat_map(|components| components.values().copied())
             .collect();
         ids.sort();
         ids.dedup();
         ids
     }
 
-    /// `video_time` chunks of one component of one entity, by start.
-    fn temporal_chunks(&self, entity: &str, component: &str) -> Vec<IndexedChunk> {
-        let mut chunks: Vec<IndexedChunk> = self
+    fn temporal_chunks(&self, entity: &str, component: &'static str) -> Vec<IndexedChunk> {
+        let Some(entries) = self
             .manifest
             .temporal_map()
+            .get(&EntityPath::from(entity))
+            .and_then(|ts| ts.iter().find(|(t, _)| t.name().as_str() == TIMELINE))
+            .and_then(|(_, cs)| cs.get(&ComponentIdentifier::from(component)))
+        else {
+            return Vec::new();
+        };
+        let mut chunks: Vec<IndexedChunk> = entries
             .iter()
-            .filter(|(path, _)| path.to_string() == entity)
-            .flat_map(|(_, timelines)| timelines.iter())
-            .filter(|(timeline, _)| timeline.name().as_str() == TIMELINE)
-            .flat_map(|(_, components)| components.iter())
-            .filter(|(name, _)| **name == component)
-            .flat_map(|(_, entries)| entries.iter())
-            .map(|(id, entry)| {
+            .map(|(id, e)| {
                 (
-                    entry.time_range.min.as_i64(),
-                    entry.time_range.max.as_i64(),
-                    entry.num_rows,
+                    e.time_range.min.as_i64(),
+                    e.time_range.max.as_i64(),
+                    e.num_rows,
                     *id,
                 )
             })
@@ -237,10 +212,9 @@ impl Segment {
             .collect::<Result<_>>()?;
         let batch: RecordBatch =
             take_record_batch(self.manifest.chunk_fetcher_rb(), &UInt32Array::from(rows))?;
-        let response = match &mut self.client {
-            Client::Registry(client) => client.fetch_segment_chunks_by_id(&batch).await?,
-            Client::Plain(client) => client.fetch_segment_chunks_by_id(&batch).await?,
-        };
+        let response = on_client!(&mut self.client, |c| {
+            c.fetch_segment_chunks_by_id(&batch).await?
+        });
         let mut chunks = re_redap_client::fetch_chunks_response_to_chunks(
             response,
             FetchedPayloads::Shared,
@@ -361,9 +335,12 @@ async fn load_videos(
         index.extend(chunks.into_iter().map(|(start, _, _, id)| (start, id)));
     }
     index.sort();
-    // Fetch chunks in start order and stop once the prefix is final. No sample precedes its chunk's start, and the
-    // last requested frameset depends only on samples within two tolerances of its time, so a chunk starting later
-    // cannot change the prefix even when chunks overlap. A short prefix of a long session is never fetched whole.
+    // Fetch chunks in start order and stop once the prefix is final (no sample precedes its chunk's start,
+    // and the last requested frameset only depends on samples within two tolerances of its time).
+    let video_entities: Vec<EntityPath> = video_paths
+        .iter()
+        .map(|p| EntityPath::from(p.as_str()))
+        .collect();
     let mut videos: Vec<Vec<Packet>> = video_paths.iter().map(|_| Vec::new()).collect();
     let mut sets = Vec::new();
     for start in (0..index.len()).step_by(64) {
@@ -371,10 +348,9 @@ async fn load_videos(
         let ids: Vec<ChunkId> = index[start..end].iter().map(|(_, id)| *id).collect();
         segment
             .fetch(&ids, |chunk| {
-                let path = chunk.entity_path().to_string();
-                let camera = video_paths
+                let camera = video_entities
                     .iter()
-                    .position(|p| *p == path)
+                    .position(|p| p == chunk.entity_path())
                     .context("unexpected video entity")?;
                 for (t, samples) in rows(&chunk, "VideoStream:sample")? {
                     let samples = samples
@@ -399,17 +375,15 @@ async fn load_videos(
             let tolerance;
             (sets, tolerance) = sorted_framesets(&mut videos)?;
             let horizon = sets.get(n - 1).map(|set| set.0 + 2 * tolerance);
-            let last = end == index.len();
-            if horizon.is_some_and(|horizon| last || index[end].0 > horizon) {
+            if horizon.is_some_and(|h| end == index.len() || index[end].0 > h) {
                 break;
             }
         }
     }
-    if limit.is_none() {
-        (sets, _) = sorted_framesets(&mut videos)?;
-    }
     if let Some(n) = limit {
         sets.truncate(n);
+    } else {
+        (sets, _) = sorted_framesets(&mut videos)?;
     }
     ensure!(!sets.is_empty(), "no complete framesets");
     Ok((videos, sets))
@@ -499,29 +473,25 @@ async fn load_intrinsics(
     Ok(result)
 }
 
-/// `ImuCalibration:rate_hz`, or the gyro's mean rate over the segment index when the segment states none.
+fn chunk_span(chunks: &[IndexedChunk]) -> Option<(i64, u64)> {
+    let rows: u64 = chunks.iter().map(|c| c.2).sum();
+    let first = chunks.iter().map(|c| c.0).min()?;
+    let last = chunks.iter().map(|c| c.1).max()?;
+    Some((last - first, rows))
+}
+
 fn imu_rate_hz(segment: &Segment, statics: &Statics, imu: &str) -> Result<f64> {
     if let Some(rate) = optional_number(statics, &format!("{imu}:simplecv.ImuCalibration:rate_hz"))?
     {
         return Ok(rate);
     }
     let chunks = segment.temporal_chunks(&format!("{imu}/gyro"), "Scalars:scalars");
-    let rows: u64 = chunks.iter().map(|c| c.2).sum();
-    let first = chunks
-        .iter()
-        .map(|c| c.0)
-        .min()
-        .context("IMU has no gyro samples")?;
-    let last = chunks
-        .iter()
-        .map(|c| c.1)
-        .max()
-        .context("IMU has no gyro samples")?;
+    let (span, rows) = chunk_span(&chunks).context("IMU has no gyro samples")?;
     ensure!(
-        rows > 1 && last > first,
+        rows > 1 && span > 0,
         "{imu}: too few gyro samples to tell their rate"
     );
-    Ok((rows - 1) as f64 * 1e9 / (last - first) as f64)
+    Ok((rows - 1) as f64 * 1e9 / span as f64)
 }
 
 async fn load_imu(
@@ -531,17 +501,14 @@ async fn load_imu(
     calibration: &Calibration<f64>,
     video_paths: &[String],
 ) -> Result<Vec<ImuRow>> {
-    let first = sets[0].0;
-    let last = sets[sets.len() - 1].0;
+    let (first, last) = (sets[0].0, sets[sets.len() - 1].0);
     // The Python feed reads two frame periods and two IMU periods either side.
     let period_ns = if sets.len() > 1 {
         let fps = (((sets.len() - 1) as f64 * 1e9 / (last - first) as f64).round() as i64).max(1);
         1_000_000_000 / fps
     } else {
         let chunks = segment.temporal_chunks(&video_paths[0], "VideoStream:sample");
-        let rows: u64 = chunks.iter().map(|c| c.2).sum();
-        let span = chunks.iter().map(|c| c.1).max().unwrap_or(0)
-            - chunks.iter().map(|c| c.0).min().unwrap_or(0);
+        let (span, rows) = chunk_span(&chunks).unwrap_or((0, 0));
         ensure!(
             rows > 1 && span > 0,
             "one frame gives no frame period for the IMU window"
@@ -551,6 +518,7 @@ async fn load_imu(
     let margin = (2 * period_ns + 2 * (1e9 / calibration.imu_update_rate) as i64).max(2_000_000);
     let (low, high) = (first - margin, last + margin);
     let gyro_path = format!("{imu}/gyro");
+    let gyro_entity = EntityPath::from(gyro_path.as_str());
     let mut ids = Vec::new();
     for path in [&gyro_path, &format!("{imu}/accel")] {
         ids.extend(
@@ -565,13 +533,13 @@ async fn load_imu(
     let mut accel = Vec::new();
     segment
         .fetch(&ids, |chunk| {
-            let target = if chunk.entity_path().to_string() == gyro_path {
+            let target = if chunk.entity_path() == &gyro_entity {
                 &mut gyro
             } else {
                 &mut accel
             };
             for (t, values) in rows(&chunk, "Scalars:scalars")? {
-                if t < low || t > high {
+                if !(low..=high).contains(&t) {
                     continue;
                 }
                 let values = values
@@ -587,13 +555,12 @@ async fn load_imu(
             Ok(())
         })
         .await?;
-    let offset = calibration.cam_time_offset_ns;
     let mut imu = pair_imu(gyro, accel)?;
     ensure!(!imu.is_empty(), "no IMU samples");
     for row in &mut imu {
         row.t_ns = row
             .t_ns
-            .checked_add(offset)
+            .checked_add(calibration.cam_time_offset_ns)
             .context("IMU timestamp overflow")?;
     }
     Ok(imu)
@@ -601,19 +568,18 @@ async fn load_imu(
 
 fn rows<'a>(
     chunk: &'a Chunk,
-    component: &'a str,
+    component: &'static str,
 ) -> Result<impl Iterator<Item = (i64, ArrayRef)> + 'a> {
     let times = chunk
         .timelines()
-        .iter()
-        .find(|(name, _)| name.as_str() == TIMELINE)
+        .get(&TimelineName::from_static_str(TIMELINE))
         .with_context(|| format!("chunk missing {TIMELINE}"))?
-        .1
         .times_raw();
+    let comp = ComponentIdentifier::from(component);
     Ok(chunk
         .components()
-        .values()
-        .filter(move |column| column.descriptor.component.as_str() == component)
+        .get(comp)
+        .into_iter()
         .flat_map(move |column| {
             times
                 .iter()
@@ -681,32 +647,36 @@ fn flat_values(value: &ArrayRef) -> Result<Vec<f64>> {
     Ok(values.values().to_vec())
 }
 fn numbers<const N: usize>(statics: &Statics, key: &str) -> Result<[f64; N]> {
-    let array = cast(&flat(statics, key)?, &DataType::Float64)?;
-    let values = array
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .context("expected numeric static")?;
-    ensure!(
-        values.len() == N && values.values().iter().all(|v| v.is_finite()),
-        "{key}: expected {N} finite values"
-    );
-    Ok(std::array::from_fn(|i| values.value(i)))
+    let value = statics
+        .get(key)
+        .with_context(|| format!("missing static {key}"))?;
+    let values = flat_values(value)?;
+    values
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{key}: expected {N} finite values"))
 }
-/// An optional scalar static: absent -> `None`, present but malformed -> error.
 fn optional_number(statics: &Statics, key: &str) -> Result<Option<f64>> {
     statics
         .contains_key(key)
         .then(|| numbers::<1>(statics, key).map(|v| v[0]))
         .transpose()
 }
-fn string(statics: &Statics, key: &str) -> Result<String> {
+fn typed_scalar<A: Array + 'static, T>(
+    statics: &Statics,
+    key: &str,
+    expected: &str,
+    extract: impl FnOnce(&A) -> Result<T>,
+) -> Result<T> {
     let array = flat(statics, key)?;
-    let values = array
+    let typed = array
         .as_any()
-        .downcast_ref::<StringArray>()
-        .with_context(|| format!("{key}: expected string"))?;
-    ensure!(values.len() == 1, "{key}: expected one string");
-    Ok(values.value(0).into())
+        .downcast_ref::<A>()
+        .with_context(|| format!("{key}: expected {expected}"))?;
+    ensure!(typed.len() == 1, "{key}: expected one {expected}");
+    extract(typed)
+}
+fn string(statics: &Statics, key: &str) -> Result<String> {
+    typed_scalar::<StringArray, _>(statics, key, "string", |a| Ok(a.value(0).into()))
 }
 fn optional_string(statics: &Statics, key: &str) -> Result<Option<String>> {
     statics
@@ -714,7 +684,6 @@ fn optional_string(statics: &Statics, key: &str) -> Result<Option<String>> {
         .then(|| string(statics, key))
         .transpose()
 }
-/// Fails on the untyped columns an unmigrated layer carries in place of a typed record; readers never read them.
 fn refuse_untyped(statics: &Statics, typed: &str, untyped: &[String]) -> Result<()> {
     if statics.contains_key(typed) {
         return Ok(());
@@ -729,7 +698,6 @@ fn refuse_untyped(statics: &Statics, typed: &str, untyped: &[String]) -> Result<
     }
     Ok(())
 }
-/// The world's gravity magnitude, `simplecv.Gravity` on `/world` (finite and positive); `None` when the recording states none.
 fn gravity_ms2(statics: &Statics, imu: &str) -> Result<Option<f64>> {
     let key = format!("{WORLD}:simplecv.Gravity:magnitude_ms2");
     refuse_untyped(statics, &key, &[format!("{imu}:gravity_ms2")])?;
@@ -737,19 +705,15 @@ fn gravity_ms2(statics: &Statics, imu: &str) -> Result<Option<f64>> {
         return Ok(None);
     }
     // float64 m/s², as Python reads it; a cast would accept an integer column.
-    let magnitude = flat(statics, &key)?;
-    let magnitude = magnitude
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .with_context(|| format!("{key}: expected float64 m/s²"))?;
-    ensure!(
-        magnitude.len() == 1 && magnitude.value(0).is_finite() && magnitude.value(0) > 0.0,
-        "{key}: expected one finite, positive gravity magnitude"
-    );
-    Ok(Some(magnitude.value(0)))
+    typed_scalar::<Float64Array, _>(statics, &key, "float64 m/s²", |a| {
+        let v = a.value(0);
+        ensure!(
+            v.is_finite() && v > 0.0,
+            "{key}: expected one finite, positive gravity magnitude"
+        );
+        Ok(Some(v))
+    })
 }
-/// The shift conversion already added to the IMU stamps, `simplecv.ImuTimeShift:applied_ns`; None when the segment
-/// states none.
 fn applied_imu_shift_ns(statics: &Statics, imu: &str) -> Result<Option<i64>> {
     let key = format!("{imu}:simplecv.ImuTimeShift:applied_ns");
     refuse_untyped(
@@ -760,22 +724,13 @@ fn applied_imu_shift_ns(statics: &Statics, imu: &str) -> Result<Option<i64>> {
             "time_shift_source",
             "time_shift_spread_ns",
         ]
-        .map(|column| format!("{imu}:{column}")),
+        .map(|c| format!("{imu}:{c}")),
     )?;
     if !statics.contains_key(&key) {
         return Ok(None);
     }
     // int64 nanoseconds; a cast would round a float or turn a bad value into null.
-    let shift = flat(statics, &key)?;
-    let shift = shift
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .with_context(|| format!("{key}: expected int64 nanoseconds"))?;
-    ensure!(
-        shift.len() == 1 && shift.is_valid(0),
-        "{key}: expected one IMU time shift"
-    );
-    Ok(Some(shift.value(0)))
+    typed_scalar::<Int64Array, _>(statics, &key, "int64 nanoseconds", |a| Ok(Some(a.value(0))))
 }
 /// A node's static `Transform3D` as stored, or None when it states none.
 fn stored_transform(statics: &Statics, entity: &str) -> Result<Option<StoredTransform>> {
@@ -807,7 +762,6 @@ fn stored_transform(statics: &Statics, entity: &str) -> Result<Option<StoredTran
         relation: field("relation", 1)?.map(|r| r[0] as i64),
     }))
 }
-/// The IMU node's `imu_T_rig`; an IMU node without a transform must be the rig's reference sensor.
 fn imu_t_rig(statics: &Statics, layout: &RigLayout) -> Result<[f64; 16]> {
     let imu = &layout.imu;
     let Some(stored) = stored_transform(statics, imu)? else {
@@ -817,13 +771,7 @@ fn imu_t_rig(statics: &Statics, layout: &RigLayout) -> Result<[f64; 16]> {
             reference.as_deref() == Some(id),
             "{imu} has no Transform3D and the rig's reference is {reference:?}, so the IMU cannot be placed"
         );
-        return Ok(StoredTransform {
-            mat3x3: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
-            quaternion_xyzw: None,
-            translation: [0.0; 3],
-            relation: Some(2),
-        }
-        .sensor_t_rig()?);
+        return Ok(super::IDENTITY);
     };
     Ok(stored.sensor_t_rig()?)
 }

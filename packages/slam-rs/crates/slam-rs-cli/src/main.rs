@@ -240,6 +240,25 @@ mod tests {
     use clap::Parser;
     use std::path::PathBuf;
 
+    const BASE_REPLAY: &[&str] = &[
+        "slam-rs",
+        "replay",
+        "--clip",
+        "fixture",
+        "--config",
+        "config.json",
+        "--out",
+        "slam_rs.csv",
+        "--summary",
+        "summary.json",
+    ];
+
+    fn parse_replay(extra: &[&str]) -> Command {
+        Cli::try_parse_from(BASE_REPLAY.iter().copied().chain(extra.iter().copied()))
+            .unwrap()
+            .command
+    }
+
     #[test]
     fn catalog_replay_accepts_a_segment_without_fixture_files() {
         let parsed = Cli::try_parse_from([
@@ -271,52 +290,25 @@ mod tests {
 
     #[test]
     fn replay_writes_the_raw_vio_csv_only_when_asked() {
-        let base = [
-            "slam-rs",
-            "replay",
-            "--clip",
-            "fixture",
-            "--config",
-            "config.json",
-            "--out",
-            "slam_rs.csv",
-            "--summary",
-            "summary.json",
-        ];
-        let out_vio = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
-            Ok(Command::Replay { outputs, .. }) => outputs.out_vio,
+        let out_vio = |extra: &[&str]| match parse_replay(extra) {
+            Command::Replay { outputs, .. } => outputs.out_vio,
             other => panic!("{other:?}"),
         };
-        assert_eq!(out_vio(&base), None);
-        let with_vio: Vec<&str> = base
-            .iter()
-            .copied()
-            .chain(["--out-vio", "slam_rs_vio.csv"])
-            .collect();
-        assert_eq!(out_vio(&with_vio), Some(PathBuf::from("slam_rs_vio.csv")));
+        assert_eq!(out_vio(&[]), None);
+        assert_eq!(
+            out_vio(&["--out-vio", "slam_rs_vio.csv"]),
+            Some(PathBuf::from("slam_rs_vio.csv"))
+        );
     }
 
     #[test]
     fn replay_runs_the_global_ba_unless_told_not_to() {
-        let base = [
-            "slam-rs",
-            "replay",
-            "--clip",
-            "fixture",
-            "--config",
-            "config.json",
-            "--out",
-            "slam_rs.csv",
-            "--summary",
-            "summary.json",
-        ];
-        let no_gba = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
-            Ok(Command::Replay { no_gba, .. }) => no_gba,
+        let no_gba = |extra: &[&str]| match parse_replay(extra) {
+            Command::Replay { no_gba, .. } => no_gba,
             other => panic!("{other:?}"),
         };
-        assert!(!no_gba(&base));
-        let skipped: Vec<&str> = base.iter().copied().chain(["--no-gba"]).collect();
-        assert!(no_gba(&skipped));
+        assert!(!no_gba(&[]));
+        assert!(no_gba(&["--no-gba"]));
     }
 
     #[test]
