@@ -1,0 +1,31 @@
+# Local ABI overlay for colmap-caspar 4.3.0. Do not publish.
+package:
+  name: pyceres
+  version: "2.7"
+
+source:
+  - git: https://github.com/cvg/pyceres.git
+    rev: 2eeeca7715d04086a611360227be850df7c460ae
+    target_directory: pyceres
+  - git: https://github.com/pybind/pybind11.git
+    rev: 97bf890db679505a14dfe547a5e77bb2bd05dc90
+    target_directory: pybind11
+
+build:
+  number: 0
+  script: bash "$RECIPE_DIR/build.sh"
+
+requirements:
+  build:
+    - ${{ compiler('cxx') }}
+    - ${{ stdlib('c') }}
+  host:
+    - python 3.12.*
+    - eigen 5.*
+    - ceres-solver 2.2.*
+    - glog 0.7.*
+  run:
+    - python 3.12.*
+    - ceres-solver 2.2.*
+    - glog 0.7.*
+    - numpy
