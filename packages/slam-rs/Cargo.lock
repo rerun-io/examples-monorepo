@@ -6770,6 +6770,7 @@ dependencies = [
  "slam-rs",
  "tokio",
  "tokio-stream",
+ "tonic",
 ]
 
 [[package]]

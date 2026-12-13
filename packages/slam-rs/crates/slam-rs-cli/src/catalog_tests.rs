@@ -135,9 +135,9 @@ fn catalog_inputs_match_python_fixture() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A dataset is named, never guessed from the segment id, and the name is checked before any data is read.
+/// The catalog address is checked before anything connects; the dataset is named, never guessed from the segment id.
 #[test]
-fn an_unknown_dataset_is_refused_by_name() {
+fn a_malformed_catalog_url_is_refused_before_connecting() {
     let Err(error) = catalog::load(&catalog::CatalogRequest {
         url: "not-a-url".into(),
         dataset: "dataforge-euroc-small".into(),
@@ -153,7 +153,7 @@ fn an_unknown_dataset_is_refused_by_name() {
         panic!("a malformed catalog URL was accepted");
     };
     assert!(
-        error.to_string().contains("rerun+http://host:port"),
+        error.to_string().contains("rerun+http(s)://host:port"),
         "{error}"
     );
 }
