@@ -17,7 +17,14 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplayRequest {
-    pub clip_dir: PathBuf,
+    /// A clip directory on the device, or ...
+    #[serde(default)]
+    pub clip_dir: Option<PathBuf>,
+    /// ... the transport proxy (`http://host:port`) that serves `segment` from the catalog.
+    #[serde(default)]
+    pub stream_url: Option<String>,
+    #[serde(default)]
+    pub segment: Option<String>,
     pub config: PathBuf,
     /// `auto`, `cpu` or `gpu`, as `slam-rs replay --backend`.
     #[serde(default = "default_backend")]
@@ -86,17 +93,18 @@ pub struct ReplayInput<R> {
 }
 
 pub fn load_dir(
+    dir: &std::path::Path,
     request: &ReplayRequest,
 ) -> Result<ReplayInput<std::io::BufReader<std::fs::File>>, String> {
-    let clip = read_clip(&request.clip_dir)?;
-    let frames_path = request.clip_dir.join("frames.u8");
+    let clip = read_clip(dir)?;
+    let frames_path = dir.join("frames.u8");
     let file = std::fs::File::open(&frames_path)
         .map_err(|error| format!("{}: {error}", frames_path.display()))?;
     let bytes = clip.frameset_bytes();
     Ok(ReplayInput {
-        calibration_json: read_text(&request.clip_dir.join("calib.json"))?,
+        calibration_json: read_text(&dir.join("calib.json"))?,
         config_json: read_text(&request.config)?,
-        imu: parse_imu(&read_text(&request.clip_dir.join("imu.csv"))?)?,
+        imu: parse_imu(&read_text(&dir.join("imu.csv"))?)?,
         frames: FrameReader::new(std::io::BufReader::with_capacity(4 << 20, file), bytes),
         clip,
     })
@@ -332,6 +340,7 @@ pub fn replay<R: std::io::Read>(
         "frontend_ms_mean": {"pyramid": per_frame(pyramid_ns), "detect": per_frame(detect_ns), "track": per_frame(track_ns),
                              "imu": per_frame(imu_ns)},
         "pace_fps": request.pace_fps,
+        "source": request.stream_url.as_ref().map_or("file", |_| "stream"),
     }))
 }
 
@@ -344,6 +353,11 @@ mod tests {
     fn a_request_needs_only_the_clip_and_config() {
         let request: ReplayRequest =
             serde_json::from_str(r#"{"clip_dir": "/c", "config": "/k.json"}"#).unwrap();
+        assert_eq!(
+            request.clip_dir.as_deref(),
+            Some(std::path::Path::new("/c"))
+        );
+        assert!(request.stream_url.is_none());
         assert_eq!(request.backend, "cpu");
         assert_eq!(request.threads, 1);
         assert!(request.pace_fps.is_none() && request.max_frames.is_none());
