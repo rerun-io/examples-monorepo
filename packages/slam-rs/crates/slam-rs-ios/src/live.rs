@@ -4,6 +4,8 @@
 use nalgebra::{Matrix3, Vector3};
 use slam_rs::catalog::ImuRow;
 use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// CoreMotion reports acceleration in g with the opposite sign of the specific force the estimator wants (the
 /// ARKitScenes fix, #1031: at rest, face up, CoreMotion's z is -1 g).
@@ -64,6 +66,66 @@ impl ImuPairer {
             out.push(ImuRow { t_ns: t, gyro, accel });
         }
         out
+    }
+}
+
+/// IMU samples from the sensor thread for the tracking thread. `slam_rs::live::ImuQueue` asks the estimator whether
+/// the IMU covers a frame, but during the one-camera inertial start the samples go to the bootstrap, not the
+/// estimator, so it never does; this feeder applies the replay's rule (`feed_imu_through`) itself.
+pub struct ImuFeed {
+    buf: Mutex<VecDeque<ImuRow>>,
+    ready: Condvar,
+    newest_fed: Mutex<Option<i64>>,
+}
+
+/// Drops the oldest sample beyond this (40 s at 100 Hz), so a stalled tracker cannot grow memory.
+const IMU_FEED_CAPACITY: usize = 4096;
+
+impl Default for ImuFeed {
+    fn default() -> Self {
+        Self {
+            buf: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            newest_fed: Mutex::new(None),
+        }
+    }
+}
+
+impl ImuFeed {
+    pub fn push(&self, row: ImuRow) {
+        let mut buf = self.buf.lock().unwrap_or_else(|p| p.into_inner());
+        if buf.len() >= IMU_FEED_CAPACITY {
+            buf.pop_front();
+        }
+        buf.push_back(row);
+        self.ready.notify_one();
+    }
+
+    /// Feed samples up to and including the first one after `t_ns`, waiting up to `timeout` for it.
+    ///
+    /// # Returns
+    /// Whether the IMU now reaches past the frame; on `false` the caller drops the frame.
+    pub fn feed_through(&self, t_ns: i64, timeout: Duration, mut feed: impl FnMut(ImuRow)) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut newest = *self.newest_fed.lock().unwrap_or_else(|p| p.into_inner());
+        let mut buf = self.buf.lock().unwrap_or_else(|p| p.into_inner());
+        let covered = loop {
+            while newest.is_none_or(|n| n <= t_ns) {
+                let Some(row) = buf.pop_front() else { break };
+                newest = Some(row.t_ns);
+                feed(row);
+            }
+            if newest.is_some_and(|n| n > t_ns) {
+                break true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break false;
+            }
+            buf = self.ready.wait_timeout(buf, left).unwrap_or_else(|p| p.into_inner()).0;
+        };
+        *self.newest_fed.lock().unwrap_or_else(|p| p.into_inner()) = newest;
+        covered
     }
 }
 
@@ -287,6 +349,38 @@ mod tests {
         pairer.push_accel(10, [1.0; 3]);
         pairer.push_accel(5, [9.0; 3]);
         assert_eq!(pairer.push_gyro(10, [0.0; 3])[0].accel, [1.0; 3]);
+    }
+
+    fn row(t_ns: i64) -> ImuRow {
+        ImuRow { t_ns, gyro: [0.0; 3], accel: [0.0; 3] }
+    }
+
+    #[test]
+    fn the_feed_stops_after_the_first_sample_past_the_frame() {
+        let feed = ImuFeed::default();
+        for t in [10, 20, 30, 40] {
+            feed.push(row(t));
+        }
+        let mut fed = Vec::new();
+        assert!(feed.feed_through(25, Duration::ZERO, |r| fed.push(r.t_ns)));
+        assert_eq!(fed, vec![10, 20, 30]);
+        fed.clear();
+        assert!(feed.feed_through(28, Duration::ZERO, |r| fed.push(r.t_ns)), "30 already covers 28");
+        assert!(fed.is_empty());
+        assert!(!feed.feed_through(45, Duration::from_millis(5), |r| fed.push(r.t_ns)), "nothing past 45 yet");
+        assert_eq!(fed, vec![40]);
+    }
+
+    #[test]
+    fn the_feed_waits_for_a_sample_from_another_thread() {
+        let feed = std::sync::Arc::new(ImuFeed::default());
+        let sender = feed.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            sender.push(row(100));
+        });
+        assert!(feed.feed_through(50, Duration::from_secs(2), |_| {}));
+        thread.join().unwrap();
     }
 
     #[test]

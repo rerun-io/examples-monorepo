@@ -1,15 +1,14 @@
 //! One live run on the device's sensors: IMU and frames come in from the sensor threads, a worker thread tracks and
 //! logs to the in-app viewer, and the UI polls [`LiveRun::status`].
 
-use crate::live::{Drift, DriftReport, ImuPairer, Intrinsics, arkit_position, calibration_json, specific_force_from_coremotion};
+use crate::live::{Drift, DriftReport, ImuFeed, ImuPairer, Intrinsics, arkit_position, calibration_json, specific_force_from_coremotion};
 use crate::replay::FrameEvent;
 use crate::viz::{CameraModel, Viz};
 use nalgebra::{UnitQuaternion, Vector3};
 use slam_rs::calib::Calibration;
-use slam_rs::catalog::ImuRow;
 use slam_rs::config::VioConfig;
 use slam_rs::frontend::flow::FrontendOptions;
-use slam_rs::live::{ImuQueue, SampleWindow};
+use slam_rs::live::SampleWindow;
 use slam_rs::{BackendRequest, ImageView, Vio, VioStatus, select_backend};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +20,8 @@ use std::time::{Duration, Instant};
 const IMU_WAIT: Duration = Duration::from_millis(200);
 /// Drift and the readout are recomputed every this many frames (the alignment is O(frames so far)).
 const READOUT_EVERY: u64 = 15;
+/// Frames waiting for the worker.
+const FRAME_QUEUE: usize = 3;
 /// CoreMotion's raw sensors run at the 100 Hz the app asks for.
 const IMU_RATE_HZ: f64 = 100.0;
 
@@ -71,7 +72,7 @@ struct Frame {
 
 /// Shared by the sensor threads (push_*), the UI (status) and the stop call, so every method takes `&self`.
 pub struct LiveRun {
-    imu: Arc<ImuQueue<ImuRow>>,
+    imu: Arc<ImuFeed>,
     pairer: Mutex<ImuPairer>,
     frames: Mutex<Option<SyncSender<Frame>>>,
     status: Arc<Mutex<LiveStatus>>,
@@ -87,15 +88,16 @@ impl LiveRun {
         std::fs::create_dir_all(&request.run_dir).map_err(|e| e.to_string())?;
         let name = request.run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("live").to_owned();
         let viz = Viz::for_run(&request.proxy_url, &name, &request.run_dir.join("run.rrd"))?;
-        let imu = Arc::new(ImuQueue::new(4096));
+        let imu = Arc::new(ImuFeed::default());
         let status = Arc::new(Mutex::new(LiveStatus {
             mode: if request.arkit { "slam-rs + ARKit" } else { "slam-rs only" },
             state: "waiting for frames".to_owned(),
             ..LiveStatus::default()
         }));
         let dropped_busy = Arc::new(AtomicU64::new(0));
-        // Capacity 1: a frame that arrives while the worker is busy is dropped, never queued behind it.
-        let (frames, rx) = sync_channel(1);
+        // A short queue absorbs the tracker's occasional slow frame (bootstrap, keyframes); a frame that finds it full is
+        // dropped, so latency stays under three frame periods.
+        let (frames, rx) = sync_channel(FRAME_QUEUE);
         let worker = {
             let (imu, status, dropped_busy) = (imu.clone(), status.clone(), dropped_busy.clone());
             std::thread::Builder::new()
@@ -193,7 +195,7 @@ struct Worker {
     config: VioConfig,
     request: LiveRequest,
     viz: Viz,
-    imu: Arc<ImuQueue<ImuRow>>,
+    imu: Arc<ImuFeed>,
     status: Arc<Mutex<LiveStatus>>,
     dropped_busy: Arc<AtomicU64>,
     vio: Option<(Vio<f32>, Option<slam_rs::MonoRecovery>)>,
@@ -210,7 +212,7 @@ impl Worker {
         config: VioConfig,
         request: LiveRequest,
         viz: Viz,
-        imu: Arc<ImuQueue<ImuRow>>,
+        imu: Arc<ImuFeed>,
         status: Arc<Mutex<LiveStatus>>,
         dropped_busy: Arc<AtomicU64>,
     ) -> Self {
@@ -264,9 +266,10 @@ impl Worker {
                 self.build(&frame)?;
                 self.started = Some(Instant::now());
             }
+            let worker_started = Instant::now();
             let Some((vio, recovery)) = self.vio.as_mut() else { break };
             let viz = &mut self.viz;
-            let covered = self.imu.feed_until_covers(vio, frame.t_ns, IMU_WAIT, |vio, row| {
+            let covered = self.imu.feed_through(frame.t_ns, IMU_WAIT, |row| {
                 if let Some(r) = recovery.as_mut() {
                     r.push_imu(row.t_ns, row.gyro, row.accel);
                 }
@@ -330,6 +333,8 @@ impl Worker {
             self.viz.frame(&event)?;
             self.counters[3] += 1;
             self.viz.scalar("plots/tracking", if result.status == VioStatus::Tracking { 1.0 } else { 0.0 });
+            // IMU wait + track + logging: above the frame period, frames start to drop.
+            self.viz.scalar("plots/worker_ms", worker_started.elapsed().as_secs_f64() * 1e3);
             index += 1;
             if index.is_multiple_of(READOUT_EVERY) {
                 self.publish(Some(status_name(result.status)));

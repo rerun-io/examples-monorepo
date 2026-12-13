@@ -27,3 +27,7 @@ nalgebra.workspace = true
 rerun = { workspace = true, optional = true, features = ["sdk", "server"] }
 # Only to name the adapter in the summary; the same wgpu that CubeCL runs on (unified with kornia-staging-gpu).
 wgpu = { version = "30", optional = true, default-features = false }
+
+[[example]]
+name = "live_from_clip"
+required-features = ["viewer"]
