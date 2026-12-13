@@ -878,6 +878,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37bfe73dc8ec21f54d181e5a60554327ec3f1c600c455a75ccbfc65d2106a6c4"
 
 [[package]]
+name = "glam"
+version = "0.34.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
+
+[[package]]
 name = "h2"
 version = "0.4.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1252,10 +1258,9 @@ dependencies = [
 [[package]]
 name = "kornia-algebra"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38badefbffb6b402e956af3908ea1658438e692502db5d7f01d9798f63e1a3af"
+source = "git+https://github.com/kornia/kornia-rs?rev=4414701b88d37b5b86cf2a37b94ae87e75225579#4414701b88d37b5b86cf2a37b94ae87e75225579"
 dependencies = [
- "glam 0.33.12",
+ "glam 0.34.3",
  "nalgebra",
  "rand 0.10.4",
  "thiserror",
@@ -1264,8 +1269,7 @@ dependencies = [
 [[package]]
 name = "kornia-bow"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f56365c5b88412594d0164be70c4ab639d9e674bdea0756d48c3515394713d2c"
+source = "git+https://github.com/kornia/kornia-rs?rev=4414701b88d37b5b86cf2a37b94ae87e75225579#4414701b88d37b5b86cf2a37b94ae87e75225579"
 dependencies = [
  "bincode",
  "rand 0.10.4",
@@ -1278,26 +1282,22 @@ dependencies = [
 [[package]]
 name = "kornia-image"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7baeb89055e61de6ca0580e9dd04893052ff4da619836f993dd7ec998b4a128b"
+source = "git+https://github.com/kornia/kornia-rs?rev=4414701b88d37b5b86cf2a37b94ae87e75225579#4414701b88d37b5b86cf2a37b94ae87e75225579"
 dependencies = [
  "kornia-tensor",
  "num-traits",
- "rayon",
  "thiserror",
 ]
 
 [[package]]
 name = "kornia-imgproc"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eeca083d17c225e16b40dde8153d00e846a655c9d250e8690ce6a9ee22070cb"
+source = "git+https://github.com/kornia/kornia-rs?rev=4414701b88d37b5b86cf2a37b94ae87e75225579#4414701b88d37b5b86cf2a37b94ae87e75225579"
 dependencies = [
  "kornia-algebra",
  "kornia-image",
  "kornia-tensor",
  "num-traits",
- "rayon",
  "thiserror",
  "wide",
 ]
@@ -1318,6 +1318,7 @@ version = "0.1.0"
 dependencies = [
  "kornia-algebra",
  "nalgebra",
+ "rayon",
  "thiserror",
 ]
 
@@ -1361,11 +1362,9 @@ dependencies = [
 [[package]]
 name = "kornia-tensor"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e7dc445092435019b0fe1599c95ab4c23aa17f1a8a092403c08765cf059d06a"
+source = "git+https://github.com/kornia/kornia-rs?rev=4414701b88d37b5b86cf2a37b94ae87e75225579#4414701b88d37b5b86cf2a37b94ae87e75225579"
 dependencies = [
  "num-traits",
- "rayon",
  "thiserror",
 ]
 

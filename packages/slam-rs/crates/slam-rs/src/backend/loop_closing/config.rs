@@ -16,7 +16,9 @@ pub enum LoopQueryCameras {
     Cam0,
 }
 
-/// How the BRIEF tests read the image (B16).
+/// How the BRIEF tests read the image (B16). Kept for config compatibility;
+/// loop closing describes keypoints through upstream `kornia_imgproc::features::OrbDetector::describe_u8_into`
+/// (7x7 Gaussian pre-blur).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BriefTests {

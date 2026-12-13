@@ -1006,7 +1006,7 @@ fn two_runs_of_a_large_drift_loop_give_the_same_pose_graph_and_map() {
 fn the_parity_knobs_close_the_same_revisit() {
     let parity = LoopClosingConfig {
         query_cameras: LoopQueryCameras::Cam0,
-        brief_tests: BriefTests::Raw,
+        brief_tests: crate::config::BriefTests::Raw,
         pnp_ransac_fixed_iterations: Some(35),
         pnp_inliers_ratio: 0.0,
         ..LoopClosingConfig::default()
@@ -1148,10 +1148,16 @@ fn an_island_landmark_its_keyframe_never_described_matches_nothing() {
     let keypoints = s.backend.map().keyframe(C).unwrap().keypoints.clone();
     let loops = s.backend.loops.as_mut().unwrap();
     let images = loops.images.remove(&C).unwrap();
-    let (_, box_sums) = loops.index(C, &keypoints, &images);
-    let validate = |backend: &mut MapBackend| {
+    let (_, mut orb_scratch) = loops.index(C, &keypoints, &images);
+    let mut validate = |backend: &mut MapBackend| {
         let loops = backend.loops.as_ref().unwrap();
-        let mut query = LoopQuery::new(C, &loops.descriptors[&C], &keypoints, &images, &box_sums);
+        let mut query = LoopQuery::new(
+            C,
+            &loops.descriptors[&C],
+            &keypoints,
+            &images,
+            &mut orb_scratch,
+        );
         let initial = loops.initial_matches(&query, A).unwrap();
         backend.validate(&mut query, A, initial).unwrap()
     };

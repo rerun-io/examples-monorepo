@@ -26,6 +26,38 @@ class PatchedCrate:
     """Patch paths relative to the staging package, applied in order."""
 
 
+@dataclass(frozen=True, slots=True)
+class PatchedGitRepo:
+    """Pinned git repository subset and its repo-relative patches."""
+
+    name: str
+    """Repository stem prefix (also matches Cargo's git/db/<name>-* clone)."""
+    url: str
+    """Upstream git URL used when Cargo's git cache lacks the commit."""
+    commit: str
+    """Exact 40-hex commit SHA."""
+    paths: tuple[str, ...]
+    """Top-level paths archived from the commit."""
+    patches: tuple[str, ...]
+    """Patch paths relative to the staging package, applied in order at repo root."""
+
+    @property
+    def stem(self) -> str:
+        """Prepared directory name under target/patch."""
+        return f'{self.name}-{self.commit[:7]}'
+
+
+PATCHED_GIT_REPOS: tuple[PatchedGitRepo, ...] = (
+    PatchedGitRepo(
+        'kornia-rs',
+        'https://github.com/kornia/kornia-rs',
+        '4414701b88d37b5b86cf2a37b94ae87e75225579',
+        ('Cargo.toml', 'Cargo.lock', 'LICENSE', 'README.md', 'crates', 'examples', 'kornia-cpp', 'kornia-py'),
+        ('patches/kornia-imgproc-4414701-orb-describe-u8.patch',),
+    ),
+)
+
+
 PATCHED_CRATES: tuple[PatchedCrate, ...] = (
     PatchedCrate(
         'cubecl-common',
@@ -131,6 +163,72 @@ def prepare(crate: PatchedCrate, package_dir: Path, cargo_home: Path) -> None:
         print(f'{stem}: prepared ({"cache" if cached is not None else "download"})')
 
 
+def prepare_git_repo(repo: PatchedGitRepo, package_dir: Path, cargo_home: Path) -> None:
+    """Archive, verify and patch one pinned git repository; retain a matching prepared tree."""
+    package_dir = package_dir.resolve()
+    stem: str = repo.stem
+    destination: Path = package_dir / 'target/patch' / stem
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with (destination.parent / f'.{stem}.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        patches: tuple[Path, ...] = tuple(package_dir / patch for patch in repo.patches)
+        fingerprint: str = repo.commit + '\n' + ''.join(f'{hashlib.sha256(patch.read_bytes()).hexdigest()}\n' for patch in patches)
+        marker: Path = destination / '.prepared-sha256'
+        if marker.is_file():
+            if marker.read_text() == fingerprint + content_fingerprint(destination, patches):
+                print(f'{stem}: unchanged')
+                return
+            print(f'{stem}: inputs or prepared content mismatch; re-preparing')
+        cached: Path | None = next(
+            (
+                db
+                for db in sorted((cargo_home / 'git/db').glob(f'{repo.name}-*'))
+                if subprocess.run(['git', f'--git-dir={db}', 'cat-file', '-e', f'{repo.commit}^{{commit}}'], capture_output=True).returncode == 0
+            ),
+            None,
+        )
+        with tempfile.TemporaryDirectory(prefix=f'.{stem}-', dir=destination.parent) as temporary:
+            staging: Path = Path(temporary)
+            git_env: dict[str, str] = dict(os.environ, GIT_CEILING_DIRECTORIES=str(staging.parent), GIT_LFS_SKIP_SMUDGE='1')
+            repository: Path
+            if cached is not None:
+                repository = cached
+            else:
+                repository = staging / 'repository.git'
+                subprocess.run(['git', 'init', '-q', '--bare', str(repository)], env=git_env, check=True)
+                subprocess.run(['git', f'--git-dir={repository}', 'fetch', '-q', '--depth', '1', repo.url, repo.commit], env=git_env, check=True)
+                fetched: str = subprocess.run(
+                    ['git', f'--git-dir={repository}', 'rev-parse', 'FETCH_HEAD^{commit}'],
+                    env=git_env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                if fetched != repo.commit:
+                    raise ValueError(f'{stem}: fetched {fetched}, expected {repo.commit}')
+            archive: bytes = subprocess.run(
+                ['git', f'--git-dir={repository}', 'archive', '--format=tar', f'--prefix={stem}/', repo.commit, '--', *repo.paths],
+                env=git_env,
+                check=True,
+                capture_output=True,
+            ).stdout
+            with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+                tar.extractall(staging, filter='data')
+            extracted: Path = staging / stem
+            for patch in patches:
+                subprocess.run(
+                    ['git', 'apply', '-p1', f'--directory={stem}', str(patch)],
+                    cwd=staging,
+                    env=git_env,
+                    check=True,
+                )
+            (extracted / '.prepared-sha256').write_text(fingerprint + content_fingerprint(extracted, patches))
+            if destination.exists():
+                destination.rename(staging / 'previous')
+            extracted.rename(destination)
+        print(f'{stem}: prepared ({"cache" if cached is not None else "fetch"})')
+
+
 @dataclass(frozen=True, slots=True)
 class Config:
     """Locations used to prepare the pinned Cargo dependencies."""
@@ -145,6 +243,8 @@ def main(config: Config) -> None:
     """Prepare every pinned patch using the configured package and Cargo cache."""
     for crate in PATCHED_CRATES:
         prepare(crate, config.package_dir, config.cargo_home)
+    for repo in PATCHED_GIT_REPOS:
+        prepare_git_repo(repo, config.package_dir, config.cargo_home)
 
 
 if __name__ == "__main__":

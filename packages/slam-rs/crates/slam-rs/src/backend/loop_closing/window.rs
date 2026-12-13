@@ -8,10 +8,6 @@
 
 use crate::estimator::KeyframeImageRef;
 use kornia_image::Image;
-use kornia_staging_imgproc::features::{
-    BriefConfig, Descriptor256, MatchConfig, describe_keypoints_u8,
-    describe_keypoints_u8_with_box_sum, match_mutual,
-};
 use nalgebra::Vector2;
 
 /// Contiguous ring pixels a FAST-9 corner needs.
@@ -62,35 +58,17 @@ pub(crate) fn fast_corners(patch: &[u8], side: usize, threshold: u8) -> Vec<[usi
     candidates
 }
 
-/// What the window search needs.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct WindowSearch {
-    /// Side of the window in pixels.
-    pub side: u32,
-    /// FAST threshold on 8-bit intensities.
-    pub fast_threshold: u8,
-    /// The descriptor test reading.
-    pub brief: BriefConfig,
-    /// Acceptance of the descriptor match.
-    pub matching: MatchConfig,
-}
-
-/// The pixel near `center` whose descriptor matches `target`, if any.
+/// Full-image `[x, y]` FAST-9 corners inside the `side` x `side` window centered at `center`.
 ///
-/// The `side` x `side` window starts at `center - side / 2` (truncated to whole
-/// pixels; RootSLAM adds the fractional part to every corner, a sub-pixel shift
-/// this does not copy). FAST runs on the window's 8-bit intensities (`u16 >>
-/// 8`, as Basalt's `detectKeypointsFAST`); corners closer than the BRIEF border
-/// to the image edge get no descriptor. The best corner must pass `matching`
-/// both ways.
-pub(crate) fn search_window_with_box_sum(
+/// The window starts at `center - side / 2` (truncated to whole pixels). Returns an empty
+/// vector when the window does not fit inside the image.
+pub(crate) fn window_corners(
     image: KeyframeImageRef<'_>,
-    box_sums: Option<&[u16]>,
     center: Vector2<f64>,
-    target: &Descriptor256,
-    search: &WindowSearch,
-) -> Option<Vector2<f32>> {
-    let half = f64::from(search.side) / 2.0;
+    side: u32,
+    fast_threshold: u8,
+) -> Vec<[f32; 2]> {
+    let half = f64::from(side) / 2.0;
     let (width, height) = (image.width, image.height);
     let (cx, cy, half_f) = (center.x as f32, center.y as f32, half as f32);
     if !(half_f <= cx
@@ -98,37 +76,18 @@ pub(crate) fn search_window_with_box_sum(
         && half_f <= cy
         && cy < (height as f32 - half_f - 1.0))
     {
-        return None;
+        return Vec::new();
     }
     let (x0, y0) = ((center.x - half) as usize, (center.y - half) as usize);
-    let side = search.side as usize;
+    let side = side as usize;
     let mut patch: Vec<u8> = Vec::with_capacity(side * side);
     for y in y0..y0 + side {
         patch.extend_from_slice(&image.pixels[y * width + x0..y * width + x0 + side]);
     }
-    let corners: Vec<[f32; 2]> = fast_corners(&patch, side, search.fast_threshold)
+    fast_corners(&patch, side, fast_threshold)
         .into_iter()
         .map(|[x, y]| [(x0 + x) as f32, (y0 + y) as f32])
-        .collect();
-    if corners.is_empty() {
-        return None;
-    }
-    let oriented = match box_sums {
-        Some(sums) => describe_keypoints_u8_with_box_sum(
-            image.pixels, width, height, sums, &corners, search.brief.border(),
-        ),
-        None => describe_keypoints_u8(image.pixels, width, height, &corners, search.brief),
-    };
-    let described: Vec<([f32; 2], Descriptor256)> = corners
-        .iter()
-        .zip(oriented)
-        .filter_map(|(&corner, described)| Some((corner, described?.descriptor)))
-        .collect();
-    let descriptors: Vec<Descriptor256> = described.iter().map(|(_, d)| *d).collect();
-    let (_, index) =
-        *match_mutual(std::slice::from_ref(target), &descriptors, search.matching).first()?;
-    let [x, y] = described[index].0;
-    Some(Vector2::new(x, y))
+        .collect()
 }
 
 #[cfg(test)]

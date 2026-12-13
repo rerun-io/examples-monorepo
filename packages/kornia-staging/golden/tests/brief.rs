@@ -1,103 +1,23 @@
-//! BRIEF and matcher parity with Basalt's own `computeAngles`, `computeDescriptors` and `matchDescriptors`.
-//!
-//! The reference is the output of `fixtures/basalt_brief/basalt_brief_dump.cpp`, built against RootSLAM's
-//! `keypoints.cpp` (branch pixi @ 839629d) and run on `fixtures/frames/*.pgm` plus a synthetic u16 image, stored as
-//! an `.rrd` on the NAS. Run with the `kornia-staging-golden` Pixi task (release, `--ignored`).
+//! Mutual-matcher parity with Basalt's `matchDescriptors` on the descriptors stored in the
+//! golden `.rrd` (`fixtures/basalt_brief/basalt_brief_dump.cpp`). Run with `kornia-staging-golden`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::Path;
-
 use kornia_staging_golden::BasaltBrief;
-use kornia_staging_imgproc::features::{
-    describe_keypoints_u8, match_mutual, BriefConfig, Descriptor256, MatchConfig,
-};
-use kornia_staging_imgproc::test_fixtures::read_pgm;
-
-/// One image's angle and descriptor per keypoint, `None` outside the border.
-type Described = Vec<Option<(f64, Descriptor256)>>;
-
-/// The dump's real 8-bit frame fixtures.
-fn images() -> Vec<(usize, usize, Vec<u8>)> {
-    let frames = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/frames");
-    [
-        "000_cam0", "000_cam1", "001_cam0", "001_cam1", "002_cam0", "002_cam1",
-    ]
-    .iter()
-    .map(|name| {
-        let pgm = read_pgm(&frames.join(format!("frame_{name}.pgm")));
-        (pgm.width, pgm.height, pgm.pixels)
-    })
-    .collect()
-}
-
-/// Our descriptors of every 8-bit fixture image, in keypoint order, with the Basalt configuration.
-fn described(golden: &BasaltBrief, images: &[(usize, usize, Vec<u8>)]) -> Vec<Described> {
-    golden
-        .images
-        .iter()
-        .zip(images)
-        .map(|(g, (w, h, pixels))| {
-            assert_eq!((g.width, g.height), (*w, *h));
-            let positions: Vec<[f32; 2]> = g.keypoints.iter().map(|k| k.position).collect();
-            describe_keypoints_u8(pixels, *w, *h, &positions, BriefConfig::basalt())
-                .into_iter()
-                .map(|d| d.map(|d| (d.angle, d.descriptor)))
-                .collect()
-        })
-        .collect()
-}
-
-#[test]
-#[ignore = "needs the Basalt BRIEF golden .rrd on the NAS (kornia-staging-golden task)"]
-fn angles_and_descriptors_are_bit_identical_to_basalt() {
-    let golden = BasaltBrief::load_default();
-    let images = images();
-    assert!(golden.images.len() >= images.len());
-    let ours = described(&golden, &images);
-    let (mut inside, mut textured) = (0usize, 0usize);
-    for (g, o) in golden.images.iter().zip(&ours) {
-        for (k, d) in g.keypoints.iter().zip(o) {
-            // B7: Basalt skips these keypoints too; we return None instead of a placeholder descriptor.
-            assert_eq!(
-                k.described.is_some(),
-                d.is_some(),
-                "border test at {:?}",
-                k.position
-            );
-            if let (Some((angle, descriptor)), Some((our_angle, our_descriptor))) = (k.described, d)
-            {
-                assert_eq!(
-                    angle.to_bits(),
-                    our_angle.to_bits(),
-                    "angle at {:?}",
-                    k.position
-                );
-                assert_eq!(
-                    Descriptor256(descriptor),
-                    *our_descriptor,
-                    "descriptor at {:?}",
-                    k.position
-                );
-                inside += 1;
-                textured += usize::from(descriptor != [0; 4]);
-            }
-        }
-    }
-    eprintln!("{inside} described keypoints, {textured} with a non-zero descriptor");
-    assert!(
-        inside > 30_000 && textured > 20_000,
-        "{inside} described, {textured} non-zero"
-    );
-}
+use kornia_staging_imgproc::features::{match_mutual, Descriptor256, MatchConfig};
 
 #[test]
 #[ignore = "needs the Basalt BRIEF golden .rrd on the NAS (kornia-staging-golden task)"]
 fn matches_are_basalts_minus_ties_and_unverified_mutual_checks() {
     let golden = BasaltBrief::load_default();
-    let images = images();
-    let descriptors: Vec<Vec<Descriptor256>> = described(&golden, &images)
-        .into_iter()
-        .map(|o| o.into_iter().flatten().map(|(_, d)| d).collect())
+    let descriptors: Vec<Vec<Descriptor256>> = golden
+        .images
+        .iter()
+        .map(|g| {
+            g.keypoints
+                .iter()
+                .filter_map(|k| k.described.map(|(_, d)| Descriptor256(d)))
+                .collect()
+        })
         .collect();
     let config = MatchConfig::default();
     let (mut total, mut basalt_only) = (0, 0);

@@ -3233,7 +3233,6 @@ checksum = "a4933f3f57a8e9d9da04db23fb153356ecaf00cbd14aee46279c33dc80925c37"
 [[package]]
 name = "kornia-algebra"
 version = "0.2.0"
-source = "git+https://github.com/kornia/kornia-rs?rev=4414701b88d37b5b86cf2a37b94ae87e75225579#4414701b88d37b5b86cf2a37b94ae87e75225579"
 dependencies = [
  "glam 0.34.3",
  "nalgebra",
@@ -3244,7 +3243,6 @@ dependencies = [
 [[package]]
 name = "kornia-bow"
 version = "0.2.0"
-source = "git+https://github.com/kornia/kornia-rs?rev=4414701b88d37b5b86cf2a37b94ae87e75225579#4414701b88d37b5b86cf2a37b94ae87e75225579"
 dependencies = [
  "bincode",
  "rand 0.10.2",
@@ -3257,7 +3255,6 @@ dependencies = [
 [[package]]
 name = "kornia-image"
 version = "0.2.0"
-source = "git+https://github.com/kornia/kornia-rs?rev=4414701b88d37b5b86cf2a37b94ae87e75225579#4414701b88d37b5b86cf2a37b94ae87e75225579"
 dependencies = [
  "kornia-tensor",
  "num-traits",
@@ -3267,7 +3264,6 @@ dependencies = [
 [[package]]
 name = "kornia-imgproc"
 version = "0.2.0"
-source = "git+https://github.com/kornia/kornia-rs?rev=4414701b88d37b5b86cf2a37b94ae87e75225579#4414701b88d37b5b86cf2a37b94ae87e75225579"
 dependencies = [
  "kornia-algebra",
  "kornia-image",
@@ -3386,7 +3382,6 @@ dependencies = [
 [[package]]
 name = "kornia-tensor"
 version = "0.2.0"
-source = "git+https://github.com/kornia/kornia-rs?rev=4414701b88d37b5b86cf2a37b94ae87e75225579#4414701b88d37b5b86cf2a37b94ae87e75225579"
 dependencies = [
  "num-traits",
  "thiserror",

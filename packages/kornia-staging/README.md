@@ -101,7 +101,7 @@ nalgebra types directly. Conversions at camera boundaries change storage only.
 | 4x4 pooling | robocap-live `kornia_ext/pool.rs` | kornia-rs / kornia-imgproc / resize | staged | - |
 | Scaled zero-border bilinear remap | robocap-live `kornia_ext/remap.rs` | kornia-rs / kornia-imgproc / interpolation::remap | staged | - |
 | Heatmap peaks | robocap-live `kornia_ext/heatmap.rs` | kornia-rs / kornia-imgproc / features | staged | - |
-| Basalt oriented BRIEF at given u16 keypoints (intensity-centroid angle, `pattern_31` as `i8`, optional box smoothing), bit-identical to Basalt; 256-bit Hamming and mutual matcher with strict ties | RootSLAM `keypoints.cpp` (`computeAngles`, `computeDescriptors`, `matchDescriptors`) | kornia-rs / kornia-imgproc / features | staged | - |
+| 256-bit Hamming (`kornia_imgproc::features::hamming_distance`) and mutual matcher with strict ties; oriented rBRIEF at caller keypoints moved to upstream patch `patches/kornia-imgproc-4414701-orb-describe-u8.patch` (`OrbDetector::describe_u8_into`) | RootSLAM `keypoints.cpp` (`matchDescriptors`) | kornia-rs / kornia-imgproc / features | staged / upstream patch | - |
 | Minimum enclosing circle | robocap-live `hands/circles.rs` | kornia-rs / kornia-imgproc / contours::min_enclosing_circle | staged | - |
 | Strided u8-shift8 ingestion and sparse u16 bilinear values/gradients (dense conversion uses upstream cast_and_scale) | slam-rs `image.rs` | kornia-rs / kornia-imgproc / color, interpolation | staged | - |
 | Floor-halved integer u16 Gaussian downsampling and reusable PyramidPlanU16 | slam-rs `pyramid.rs` | kornia-rs / kornia-imgproc / `pyramid` | staged | - |

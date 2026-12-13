@@ -13,7 +13,15 @@ from pathlib import Path
 
 import pytest
 
-from scripts.prepare_patched_deps import CHANNEL_SHA256, PATCHED_CRATES, PatchedCrate, prepare
+from scripts.prepare_patched_deps import (
+    CHANNEL_SHA256,
+    PATCHED_CRATES,
+    PATCHED_GIT_REPOS,
+    PatchedCrate,
+    PatchedGitRepo,
+    prepare,
+    prepare_git_repo,
+)
 
 
 @pytest.fixture
@@ -149,3 +157,71 @@ def test_repairs_prepared_files(tmp_path: Path, crate: PatchedCrate, filename: s
     prepare(crate, tmp_path, tmp_path / 'cargo')
     assert hashlib.sha256(output.read_bytes()).hexdigest() == digest
     assert 'prepared content mismatch' in capsys.readouterr().out
+
+
+@pytest.fixture
+def git_repo(tmp_path: Path) -> PatchedGitRepo:
+    src: Path = tmp_path / 'src-repo'
+    src.mkdir()
+    (src / 'Cargo.toml').write_text('[workspace]\n')
+    (src / 'crates/demo').mkdir(parents=True)
+    (src / 'crates/demo/lib.rs').write_text('pub fn v() -> u8 { 1 }\n')
+    (src / 'tests').mkdir()
+    (src / 'tests/big.bin').write_text('excluded\n')
+    git_env: dict[str, str] = {
+        **os.environ,
+        'GIT_AUTHOR_NAME': 'test',
+        'GIT_AUTHOR_EMAIL': 'test@example.com',
+        'GIT_COMMITTER_NAME': 'test',
+        'GIT_COMMITTER_EMAIL': 'test@example.com',
+        'GIT_CEILING_DIRECTORIES': str(tmp_path),
+    }
+    subprocess.run(['git', 'init', '-q', str(src)], env=git_env, check=True)
+    subprocess.run(['git', '-C', str(src), 'add', '.'], env=git_env, check=True)
+    subprocess.run(['git', '-C', str(src), 'commit', '-q', '-m', 'init'], env=git_env, check=True)
+    commit: str = subprocess.run(['git', '-C', str(src), 'rev-parse', 'HEAD'], env=git_env, check=True, capture_output=True, text=True).stdout.strip()
+    db: Path = tmp_path / 'cargo/git/db/demo-0000'
+    db.parent.mkdir(parents=True)
+    subprocess.run(['git', 'clone', '-q', '--bare', str(src), str(db)], env=git_env, check=True)
+    patch: Path = tmp_path / 'demo.patch'
+    patch.write_text(
+        'diff --git a/crates/demo/lib.rs b/crates/demo/lib.rs\n'
+        '--- a/crates/demo/lib.rs\n'
+        '+++ b/crates/demo/lib.rs\n'
+        '@@ -1 +1 @@\n'
+        '-pub fn v() -> u8 { 1 }\n'
+        '+pub fn v() -> u8 { 2 }\n'
+    )
+    return PatchedGitRepo('demo', str(src), commit, ('Cargo.toml', 'crates'), ('demo.patch',))
+
+
+def test_git_repo_prepares_caches_and_repairs(tmp_path: Path, git_repo: PatchedGitRepo, capsys: pytest.CaptureFixture[str]) -> None:
+    prepare_git_repo(git_repo, tmp_path, tmp_path / 'cargo')
+    dest: Path = tmp_path / 'target/patch' / git_repo.stem
+    target_file: Path = dest / 'crates/demo/lib.rs'
+    assert target_file.read_text() == 'pub fn v() -> u8 { 2 }\n'
+    assert not (dest / 'tests').exists()
+    mtime: int = target_file.stat().st_mtime_ns
+    prepare_git_repo(git_repo, tmp_path, tmp_path / 'cargo')
+    assert target_file.stat().st_mtime_ns == mtime
+    target_file.write_text('tampered\n')
+    capsys.readouterr()
+    prepare_git_repo(git_repo, tmp_path, tmp_path / 'cargo')
+    assert target_file.read_text() == 'pub fn v() -> u8 { 2 }\n'
+    assert 'prepared content mismatch' in capsys.readouterr().out
+
+
+@pytest.mark.skipif(shutil.which('cargo') is None, reason='real patch smoke test requires cargo on PATH')
+@pytest.mark.integration
+@pytest.mark.parametrize('repo', PATCHED_GIT_REPOS, ids=lambda repo: repo.name)
+def test_real_git_repo_patch(tmp_path: Path, repo: PatchedGitRepo) -> None:
+    """The shipped kornia-rs patch applies cleanly to the pinned commit."""
+    package_dir: Path = Path(__file__).resolve().parents[1]
+    cargo_home: Path = Path(os.environ.get('CARGO_HOME', str(Path.home() / '.cargo')))
+    for name in repo.patches:
+        patch: Path = tmp_path / name
+        patch.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(package_dir / name, patch)
+    prepare_git_repo(repo, tmp_path, cargo_home)
+    extractor: Path = tmp_path / 'target/patch' / repo.stem / 'crates/kornia-imgproc/src/features/orb/extractor.rs'
+    assert 'pub fn describe_u8_into(' in extractor.read_text()

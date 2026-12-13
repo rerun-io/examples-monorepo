@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/kornia-staging-sensors", "crates/kornia-staging-io", "crates/kornia-staging-sensor-iio", "crates/kornia-staging-3d", "crates/kornia-staging-imgproc", "crates/kornia-staging-algebra", "crates/kornia-staging-slam", "crates/kornia-staging-gpu", "crates/kornia-staging-bow"]
 default-members = ["crates/kornia-staging-sensors", "crates/kornia-staging-3d", "crates/kornia-staging-imgproc", "crates/kornia-staging-algebra", "crates/kornia-staging-slam", "crates/kornia-staging-bow"]
 
-exclude = ["golden", "target/patch/cubecl-wgpu-0.11.0-pre.3", "target/patch/cubecl-common-0.11.0-pre.3", "target/patch/cubecl-spirv-0.11.0-pre.3"]
+exclude = ["golden", "target/patch/cubecl-wgpu-0.11.0-pre.3", "target/patch/cubecl-common-0.11.0-pre.3", "target/patch/cubecl-spirv-0.11.0-pre.3", "target/patch/kornia-rs-4414701"]
 
 [workspace.package]
 version = "0.1.0"
@@ -53,3 +53,12 @@ unsafe_code = "warn"
 cubecl-wgpu = { path = "target/patch/cubecl-wgpu-0.11.0-pre.3" }
 cubecl-common = { path = "target/patch/cubecl-common-0.11.0-pre.3" }
 cubecl-spirv = { path = "target/patch/cubecl-spirv-0.11.0-pre.3" }
+
+[patch."https://github.com/kornia/kornia-rs"]
+kornia-3d = { path = "target/patch/kornia-rs-4414701/crates/kornia-3d" }
+kornia-algebra = { path = "target/patch/kornia-rs-4414701/crates/kornia-algebra" }
+kornia-bow = { path = "target/patch/kornia-rs-4414701/crates/kornia-bow" }
+kornia-image = { path = "target/patch/kornia-rs-4414701/crates/kornia-image" }
+kornia-imgproc = { path = "target/patch/kornia-rs-4414701/crates/kornia-imgproc" }
+kornia-oxide-kernels = { path = "target/patch/kornia-rs-4414701/crates/kornia-oxide-kernels" }
+kornia-tensor = { path = "target/patch/kornia-rs-4414701/crates/kornia-tensor" }

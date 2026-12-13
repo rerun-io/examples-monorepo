@@ -4,14 +4,6 @@
 mod heatmap;
 pub use heatmap::{argmax_first, decode_peak_2d, refine_peak_log_quadratic};
 
-/// Basalt's oriented BRIEF at given keypoints.
-mod brief;
-pub use brief::{
-    box_sum_u8, box_sum_u8_into, describe_keypoints_u8, describe_keypoints_u8_with_box_sum,
-    intensity_centroid_angle_u8, BriefConfig, BriefSmoothing, OrientedDescriptor,
-    BRIEF_BASALT_BORDER, BRIEF_HALF_PATCH,
-};
-
 /// 256-bit descriptors, Hamming distance and mutual matching.
 mod hamming;
 pub use hamming::{match_mutual, Descriptor256, MatchConfig};

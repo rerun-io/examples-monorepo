@@ -92,11 +92,46 @@ impl Nearest {
     }
 }
 
-// Upstream `kornia_imgproc::features::hamming_distance::<32>` dispatches x86_64 POPCNT and aarch64 NEON.
+// Hoist x86_64 SIMD dispatch outside the O(N) candidate loop: calling
+// `kornia_imgproc::features::hamming_distance` per pair re-checks CPU features
+// and blocks inlining across its `#[target_feature]` boundary.
+#[allow(unsafe_code)]
 fn fill_distances(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
-    let q = query.to_bytes();
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx512f,avx512vpopcntdq")]
+        unsafe fn avx512(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
+            fill_distances_body(query, candidates, row);
+        }
+        #[target_feature(enable = "popcnt")]
+        unsafe fn popcnt(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
+            fill_distances_body(query, candidates, row);
+        }
+        if std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512vpopcntdq")
+        {
+            // SAFETY: AVX-512F and VPOPCNTDQ were checked above.
+            unsafe { avx512(query, candidates, row) };
+            return;
+        }
+        if std::is_x86_feature_detected!("popcnt") {
+            // SAFETY: POPCNT was checked above.
+            unsafe { popcnt(query, candidates, row) };
+            return;
+        }
+    }
+    fill_distances_body(query, candidates, row);
+}
+
+#[inline(always)]
+fn fill_distances_body(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
+    let [q0, q1, q2, q3] = query.0;
     for (out, candidate) in row.iter_mut().zip(candidates) {
-        *out = kornia_imgproc::features::hamming_distance(&q, &candidate.to_bytes());
+        let [c0, c1, c2, c3] = candidate.0;
+        *out = (q0 ^ c0).count_ones()
+            + (q1 ^ c1).count_ones()
+            + (q2 ^ c2).count_ones()
+            + (q3 ^ c3).count_ones();
     }
 }
 

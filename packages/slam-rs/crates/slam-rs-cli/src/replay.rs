@@ -25,15 +25,25 @@ fn backend_json(
     let Some(c) = counters else {
         return serde_json::Value::Null;
     };
+    let query_total_ms = c.query.total_ns as f64 / 1e6;
+    let query_mean_ms = if c.query.steps > 0 {
+        query_total_ms / c.query.steps as f64
+    } else {
+        0.0
+    };
     let mut obj = serde_json::json!({
         "stamps": c.stamps,
         "queries_run": c.queries_run,
         "queries_dropped": c.queries_dropped,
         "max_pending_stamps": c.max_pending_stamps,
+        "pgo_steps": c.pgo.steps,
+        "query_mean_ms": query_mean_ms,
+        "query_total_ms": query_total_ms,
     });
     if let Some(loops) = loop_counts {
         obj["without_images"] = loops.without_images.into();
         obj["images_stripped"] = loops.images_stripped.into();
+        obj["loops_verified"] = loops.verified.into();
     }
     obj
 }
@@ -124,8 +134,10 @@ pub(super) fn replay(
     let mut track_ms: Vec<f64> = Vec::with_capacity(framesets);
     let (mut call_latency_ms, mut pose_latency_ms): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
     let mut arrival_by_t_ns: HashMap<i64, Instant> = HashMap::new();
-    let (mut dropped_frames, mut late_frames, mut processed_frames, mut tracked) = (0usize, 0, 0, 0);
-    let (mut pyramid_ns, mut detect_ns, mut track_ns, mut stereo_ns, mut imu_ns) = (0u64, 0, 0, 0, 0);
+    let (mut dropped_frames, mut late_frames, mut processed_frames, mut tracked) =
+        (0usize, 0, 0, 0);
+    let (mut pyramid_ns, mut detect_ns, mut track_ns, mut stereo_ns, mut imu_ns) =
+        (0u64, 0, 0, 0, 0);
     let pace_period_s: Option<f64> = pacing.fps.filter(|&fps| fps > 0.0).map(|fps| 1.0 / fps);
     let mut cursor: usize = 0;
     let started: Instant = Instant::now();
@@ -138,9 +150,9 @@ pub(super) fn replay(
             if now < arrival {
                 std::thread::sleep(arrival - now);
             } else if pacing.drop_late {
-                let latest =
-                    ((now.duration_since(started).as_secs_f64() / period_s).floor() as usize)
-                        .min(framesets - 1);
+                let latest = ((now.duration_since(started).as_secs_f64() / period_s).floor()
+                    as usize)
+                    .min(framesets - 1);
                 if latest > frame {
                     dropped_frames += latest - frame;
                     frame = latest;
