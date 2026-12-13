@@ -19,7 +19,7 @@ from scipy.spatial.transform import Rotation
 
 from slam_rs import BackendRequest, _core
 from slam_rs.catalog_calibration import ImuCalib
-from slam_rs.catalog_feed import DEFAULT_WINDOW_S, ROBOCAP_RIG, CameraCalib, CatalogSegment, Frameset, SegmentFeed, dataset_rig, open_segment
+from slam_rs.catalog_feed import DEFAULT_WINDOW_S, CameraCalib, CatalogSegment, FeedOptions, Frameset, SegmentFeed, open_segment
 from slam_rs.config import SlamConfig, config_text_sha256
 from slam_rs.gba_log import gba_keyframes
 from slam_rs.reference import ReferenceSegment, RobocapSession, resolved_flow_config
@@ -416,7 +416,7 @@ def run_segment(
     """
     source = source or CatalogSegment(catalog or settings.catalog_url, segment.dataset_name, segment.segment_id)
     feed: SegmentFeed
-    with open_segment(source, profile=dataset_rig(settings.dataset(segment.dataset_name)), decode_device="cpu") as feed:
+    with open_segment(source, decode_device="cpu") as feed:
         flow: _core.VioConfig
         config_text: str
         flow, config_text = resolved_flow_config(settings, segment, profile=profile)
@@ -513,11 +513,11 @@ def run_robocap(
     feed: SegmentFeed
     with open_segment(
         CatalogSegment(catalog or settings.catalog_url, "robocap", session.segment_id),
-        profile=ROBOCAP_RIG,
+        options=FeedOptions(camera_names=settings.robocap.cameras, downscale=settings.robocap.downscale),
         window_s=window_s,
         decode_device="cpu",
     ) as feed:
-        check_calibration_matches_recording(calibration, feed.cameras, feed.imu, ROBOCAP_RIG.downscale)
+        check_calibration_matches_recording(calibration, feed.cameras, feed.imu, settings.robocap.downscale)
         stop_ns: int | None = None if seconds <= 0.0 else int(feed.frame_t_ns[0]) + int(seconds * 1e9)
         # A fleet row scores the raw VIO only, and RoboCap runs on Mali, where no back end runs until a probe-backed run
         # exists (DESIGN Q7): the back end stays off here, as robocap-live builds without it.

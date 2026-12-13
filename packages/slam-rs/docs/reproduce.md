@@ -20,7 +20,7 @@ to a tier.
 
 EuRoC MAV (RootSLAM's EMH/EV1/EV2 groups, 11 sequences) is the catalog dataset
 `dataforge-euroc`, written by dataforge's `euroc` converter from the raw ASL tree. Its
-`video_time` is the dataset's own nanosecond clock (`video_time_is_absolute`).
+`video_time` is the dataset's own nanosecond clock (the replay tells this from the stamps).
 Only frames that both cameras took at the same stamp are kept, so framesets
 match exactly: MH_04_difficult feeds 2032, V1_02_medium 1710 and
 V2_03_difficult 1921 (VSLAM-LAB's conversion, which paired the cameras by row,
@@ -88,7 +88,7 @@ yet; score them with RootSLAM's `evaluate.py` against
 TUM-VI's 512x512 16-bit release (RootSLAM's TC/TM/TR/TS groups: corridor 1-5,
 magistrale 1-6, room 1-6, slides 1-3) is the catalog dataset `dataforge-tum-vi`, written
 by dataforge's `tum-vi` converter from the raw ASL tree. Its `video_time` is the
-dataset's own nanosecond clock (`video_time_is_absolute`). Only frames that both
+dataset's own nanosecond clock (the replay tells this from the stamps). Only frames that both
 cameras took at the same stamp are kept, so framesets match exactly (magistrale4
 drops one cam0 frame).
 

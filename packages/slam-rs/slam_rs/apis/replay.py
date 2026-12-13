@@ -20,12 +20,11 @@ from simplecv.rerun_log_utils import RerunTyroConfig
 from slam_rs import BackendRequest, _core
 from slam_rs.catalog_feed import (
     DEFAULT_WINDOW_S,
-    ROBOCAP_RIG,
     CatalogSegment,
+    FeedOptions,
     LocalSegment,
     SegmentFeed,
     SegmentSource,
-    dataset_rig,
     open_segment,
 )
 from slam_rs.catalog_layer import LayerDetail, LayerRun, track_layer
@@ -153,7 +152,11 @@ def main(config: Config) -> None:
     feed: SegmentFeed
     with open_segment(
         source,
-        profile=dataclasses.replace(ROBOCAP_RIG if is_robocap else dataset_rig(settings.dataset(dataset_name)), decode_threads=config.decode_threads),
+        options=FeedOptions(
+            camera_names=settings.robocap.cameras if is_robocap else None,
+            downscale=settings.robocap.downscale if is_robocap else 1,
+            decode_threads=config.decode_threads,
+        ),
         frame_stride=config.frame_stride,
         window_s=config.window_s,
         decode_device=select_decode_device(config.decode_device),

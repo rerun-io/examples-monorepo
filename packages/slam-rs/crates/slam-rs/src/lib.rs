@@ -22,7 +22,7 @@ pub mod ba_base;
 pub mod backend;
 pub mod calib;
 pub mod camera;
-pub mod catalog_timing;
+pub mod catalog;
 pub mod config;
 pub mod estimator;
 pub mod frontend;

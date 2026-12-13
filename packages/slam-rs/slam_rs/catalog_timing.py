@@ -108,4 +108,4 @@ def pair_accel_onto_gyro(
         ValueError: If a channel is too short to interpolate with, or the two
             spans do not overlap, so the paired stream would be empty.
     """
-    return _core.catalog_pair_imu(gyro_t_ns, gyro_rad_s, accel_t_ns, accel_m_s2, True)
+    return _core.catalog_pair_imu(gyro_t_ns, gyro_rad_s, accel_t_ns, accel_m_s2)

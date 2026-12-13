@@ -13,11 +13,9 @@ from simplecv.run_record import RunStart, start_run, write_run_record
 
 from slam_rs import BackendRequest, _core
 from slam_rs.catalog_feed import (
-    ROBOCAP_RIG,
     CatalogSegment,
-    RigProfile,
+    FeedOptions,
     SegmentFeed,
-    dataset_rig,
     open_segment,
     resolve_catalog_segments,
 )
@@ -58,7 +56,9 @@ def main(config: Config) -> None:
     settings: SlamConfig = load_slam_config()
     dataset_name: str = segment_dataset(config.segment)
     is_robocap: bool = dataset_name == "robocap"
-    rig_profile: RigProfile = ROBOCAP_RIG if is_robocap else dataset_rig(settings.dataset(dataset_name))
+    options: FeedOptions = (
+        FeedOptions(camera_names=settings.robocap.cameras, downscale=settings.robocap.downscale) if is_robocap else FeedOptions()
+    )
     catalog_url: str = config.catalog or settings.catalog_url
     run_start: RunStart = start_run(dataclasses.replace(config, catalog=catalog_url), source=Path(__file__), environment=(CATALOG_URL_ENV,))
     # One manifest query resolves the dataset handle that open_segment and the final register share.
@@ -71,7 +71,7 @@ def main(config: Config) -> None:
     print(f"Loading {config.segment}: video index, then chunked reads, decode={decode_device}", flush=True)
     started: float = perf_counter()
     feed: SegmentFeed
-    with open_segment(segment, profile=rig_profile, decode_device=decode_device, include_ground_truth=False, mask_entity=config.mask_entity) as feed:
+    with open_segment(segment, options=options, decode_device=decode_device, include_ground_truth=False, mask_entity=config.mask_entity) as feed:
         load_s: float = perf_counter() - started
         config_text: str = settings.robocap_config_text(config.profile) if is_robocap else settings.vio_config_text(dataset_name, config.profile)
         calibration: _core.Calibration = _core.Calibration.from_catalog(feed.cameras, feed.imu)

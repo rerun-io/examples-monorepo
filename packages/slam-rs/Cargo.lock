@@ -6761,13 +6761,15 @@ dependencies = [
  "kornia-staging-imgproc",
  "kornia-staging-io",
  "re_chunk",
- "re_log_encoding",
+ "re_chunk_index",
  "re_protos",
+ "re_redap_client",
+ "re_uri",
  "serde",
  "serde_json",
  "slam-rs",
  "tokio",
- "tonic",
+ "tokio-stream",
 ]
 
 [[package]]

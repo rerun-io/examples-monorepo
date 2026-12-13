@@ -1,5 +1,6 @@
 """Convert catalog camera and IMU geometry into estimator calibration."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from jaxtyping import Float64
@@ -57,7 +58,7 @@ def scale_principal_point(value: float, downscale: int) -> float:
     return (value + 0.5) / downscale - 0.5
 
 
-def camera_calib(index: int, statics: CameraStatics, downscale: int = 1) -> CameraCalib:
+def camera_calib(index: int, statics: CameraStatics, downscale: int = 1, imu_T_rig: Sequence[float] | None = None) -> CameraCalib:
     """Apply the catalog-to-estimator mapping rules to one camera's statics.
 
     The rules, each of which has cost someone a wrong trajectory: reshape
@@ -83,7 +84,7 @@ def camera_calib(index: int, statics: CameraStatics, downscale: int = 1) -> Came
             non-zero, the transform relation is not ``ChildFromParent``, or
             ``downscale`` is below one.
     """
-    return _core.catalog_camera_calib(index, statics, downscale)
+    return _core.catalog_camera_calib(index, statics, downscale, imu_T_rig)
 
 
 def imu_calib(calibration: ImuCalibration, imu_T_body: Float64[ndarray, "4 4"], applied_time_shift_ns: int, gravity_ms2: float | None) -> ImuCalib:
