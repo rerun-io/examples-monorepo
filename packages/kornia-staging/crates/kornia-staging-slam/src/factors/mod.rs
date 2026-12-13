@@ -37,10 +37,12 @@ pub fn compute_rel_pose<S: Scalar>(
     let tmp: RigidTransform<S> = tmp2 * t_t_i_h_i;
     let res: RigidTransform<S> = tmp * *t_i_c_h;
 
-    // Ad(T) * blkdiag(R, R) = [[R_t * R, [t_t]_x * (R_t * R)], [0, R_t * R]].
+    // Ad(T) * blkdiag(R, R) = [[R_t * R, ([t_t]_x * R_t) * R], [0, R_t * R]].
+    // Keep the `([t_t]_x * R_t) * R` grouping so rounding matches `Ad(T) * blkdiag(R, R)` bit-for-bit.
     let fill_adj_blkdiag = |tf: &RigidTransform<S>, r_inv: &Matrix3<S>, sign: S, out: &mut Matrix6<S>| {
-        let m00 = tf.rotation.matrix() * r_inv;
-        let m01 = Rotation3::hat(&tf.translation) * m00;
+        let r_tf = tf.rotation.matrix();
+        let m00 = r_tf * r_inv;
+        let m01 = (Rotation3::hat(&tf.translation) * r_tf) * r_inv;
         let m00_s = if sign == S::one() { m00 } else { -m00 };
         let m01_s = if sign == S::one() { m01 } else { -m01 };
         *out = Matrix6::zeros();

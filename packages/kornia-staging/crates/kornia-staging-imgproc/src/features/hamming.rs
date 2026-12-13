@@ -147,6 +147,101 @@ fn scan_row(
 
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
+unsafe fn scan_two_rows_neon(
+    i: usize,
+    q_a: &Descriptor256,
+    q_b: &Descriptor256,
+    candidates: &[Descriptor256],
+    limit: u32,
+    b_nearest: &mut [Nearest],
+) -> (Nearest, Nearest) {
+    use std::arch::aarch64::{
+        vaddq_u8, vaddvq_u16, vcleq_u32, vcntq_u8, vdupq_n_u32, veorq_u8, vget_lane_u64,
+        vld1q_u8, vmovn_u32, vorrq_u32, vpaddlq_u16, vpaddlq_u8, vpaddq_u8, vreinterpret_u64_u16,
+        vst1q_u32,
+    };
+    let qa_ptr = q_a.0.as_ptr().cast::<u8>();
+    let qb_ptr = q_b.0.as_ptr().cast::<u8>();
+    let qa0 = vld1q_u8(qa_ptr);
+    let qa1 = vld1q_u8(qa_ptr.add(16));
+    let qb0 = vld1q_u8(qb_ptr);
+    let qb1 = vld1q_u8(qb_ptr.add(16));
+    let vlimit = vdupq_n_u32(limit);
+    let mut na = Nearest::EMPTY;
+    let mut nb = Nearest::EMPTY;
+    let n = candidates.len();
+    let mut j = 0usize;
+    while j + 4 <= n {
+        let c0 = candidates.get_unchecked(j).0.as_ptr().cast::<u8>();
+        let c1 = candidates.get_unchecked(j + 1).0.as_ptr().cast::<u8>();
+        let c2 = candidates.get_unchecked(j + 2).0.as_ptr().cast::<u8>();
+        let c3 = candidates.get_unchecked(j + 3).0.as_ptr().cast::<u8>();
+        let b00 = vld1q_u8(c0);
+        let b01 = vld1q_u8(c0.add(16));
+        let b10 = vld1q_u8(c1);
+        let b11 = vld1q_u8(c1.add(16));
+        let b20 = vld1q_u8(c2);
+        let b21 = vld1q_u8(c2.add(16));
+        let b30 = vld1q_u8(c3);
+        let b31 = vld1q_u8(c3.add(16));
+        // Reuse the 4 loaded candidate descriptors across both queries (halves `b` loads, doubles ILP).
+        let sa0 = vaddq_u8(vcntq_u8(veorq_u8(qa0, b00)), vcntq_u8(veorq_u8(qa1, b01)));
+        let sb0 = vaddq_u8(vcntq_u8(veorq_u8(qb0, b00)), vcntq_u8(veorq_u8(qb1, b01)));
+        let sa1 = vaddq_u8(vcntq_u8(veorq_u8(qa0, b10)), vcntq_u8(veorq_u8(qa1, b11)));
+        let sb1 = vaddq_u8(vcntq_u8(veorq_u8(qb0, b10)), vcntq_u8(veorq_u8(qb1, b11)));
+        let sa2 = vaddq_u8(vcntq_u8(veorq_u8(qa0, b20)), vcntq_u8(veorq_u8(qa1, b21)));
+        let sb2 = vaddq_u8(vcntq_u8(veorq_u8(qb0, b20)), vcntq_u8(veorq_u8(qb1, b21)));
+        let sa3 = vaddq_u8(vcntq_u8(veorq_u8(qa0, b30)), vcntq_u8(veorq_u8(qa1, b31)));
+        let sb3 = vaddq_u8(vcntq_u8(veorq_u8(qb0, b30)), vcntq_u8(veorq_u8(qb1, b31)));
+        let da4 = vpaddlq_u16(vpaddlq_u8(vpaddq_u8(vpaddq_u8(sa0, sa1), vpaddq_u8(sa2, sa3))));
+        let db4 = vpaddlq_u16(vpaddlq_u8(vpaddq_u8(vpaddq_u8(sb0, sb1), vpaddq_u8(sb2, sb3))));
+        let ma = vcleq_u32(da4, vlimit);
+        let mb = vcleq_u32(db4, vlimit);
+        if vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(vorrq_u32(ma, mb))), 0) != 0 {
+            let mut da = [0u32; 4];
+            let mut db = [0u32; 4];
+            vst1q_u32(da.as_mut_ptr(), da4);
+            vst1q_u32(db.as_mut_ptr(), db4);
+            for k in 0..4 {
+                if da[k] <= limit {
+                    na.insert(j + k, da[k]);
+                    b_nearest.get_unchecked_mut(j + k).insert(i, da[k]);
+                }
+                if db[k] <= limit {
+                    nb.insert(j + k, db[k]);
+                    b_nearest.get_unchecked_mut(j + k).insert(i + 1, db[k]);
+                }
+            }
+        }
+        j += 4;
+    }
+    while j < n {
+        let c = candidates.get_unchecked(j).0.as_ptr().cast::<u8>();
+        let b0 = vld1q_u8(c);
+        let b1 = vld1q_u8(c.add(16));
+        let da = u32::from(vaddvq_u16(vpaddlq_u8(vaddq_u8(
+            vcntq_u8(veorq_u8(qa0, b0)),
+            vcntq_u8(veorq_u8(qa1, b1)),
+        ))));
+        if da <= limit {
+            na.insert(j, da);
+            b_nearest.get_unchecked_mut(j).insert(i, da);
+        }
+        let db = u32::from(vaddvq_u16(vpaddlq_u8(vaddq_u8(
+            vcntq_u8(veorq_u8(qb0, b0)),
+            vcntq_u8(veorq_u8(qb1, b1)),
+        ))));
+        if db <= limit {
+            nb.insert(j, db);
+            b_nearest.get_unchecked_mut(j).insert(i + 1, db);
+        }
+        j += 1;
+    }
+    (na, nb)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
 unsafe fn scan_row_neon(
     i: usize,
     query: &Descriptor256,
@@ -274,6 +369,22 @@ pub fn match_mutual(
     let limit = best_limit.max(ratio_limit as u32).min(NO_DISTANCE - 1);
     let mut a_nearest = Vec::with_capacity(a.len());
     let mut b_nearest = vec![Nearest::EMPTY; b.len()];
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    {
+        let mut i = 0usize;
+        while i + 2 <= a.len() {
+            // SAFETY: NEON is mandatory on aarch64 and `i + 1 < a.len()`.
+            let (na, nb) = unsafe { scan_two_rows_neon(i, &a[i], &a[i + 1], b, limit, &mut b_nearest) };
+            a_nearest.push(na);
+            a_nearest.push(nb);
+            i += 2;
+        }
+        if i < a.len() {
+            a_nearest.push(scan_row(i, &a[i], b, limit, &mut b_nearest));
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for (i, query) in a.iter().enumerate() {
         a_nearest.push(scan_row(i, query, b, limit, &mut b_nearest));
     }

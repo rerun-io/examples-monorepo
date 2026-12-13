@@ -286,13 +286,20 @@ fn poly(coefficients: &[f64]) -> Poly {
     p
 }
 
+#[inline]
 fn mul(a: &Poly, b: &Poly) -> Poly {
+    let mut da = 8usize;
+    while da > 0 && a[da] == 0.0 {
+        da -= 1;
+    }
+    let mut db = 8usize;
+    while db > 0 && b[db] == 0.0 {
+        db -= 1;
+    }
     let mut out = [0.0; 9];
-    for (i, &ai) in a.iter().enumerate() {
-        if ai == 0.0 {
-            continue;
-        }
-        for (j, &bj) in b.iter().enumerate().take(9 - i) {
+    for (i, &ai) in a[..=da].iter().enumerate() {
+        let j_end = (db + 1).min(9 - i);
+        for (j, &bj) in b[..j_end].iter().enumerate() {
             out[i + j] += ai * bj;
         }
     }
@@ -428,6 +435,23 @@ impl Sturm {
         }
         count
     }
+
+    /// Sign changes of the sequence at `x = 0` (reads constant terms directly).
+    #[inline]
+    fn changes_at_zero(&self) -> u32 {
+        let mut count = 0;
+        let mut last = 0.0f64;
+        for i in 0..self.len {
+            let v = self.seq[i][0];
+            if v != 0.0 {
+                if last != 0.0 && (v > 0.0) != (last > 0.0) {
+                    count += 1;
+                }
+                last = v;
+            }
+        }
+        count
+    }
 }
 
 /// The distinct real roots of `p` in `(0, ∞)`: Sturm isolation, then safeguarded
@@ -449,7 +473,7 @@ fn positive_roots(p: &Poly, out: &mut [f64; 16]) -> usize {
     let mut stack: [(f64, f64, u32, u32, u32); 64] = [(0.0, 0.0, 0, 0, 0); 64];
     let mut top = 0;
     let (lo, hi) = (0.0, bound);
-    let v_lo = sturm.changes(lo);
+    let v_lo = sturm.changes_at_zero();
     let v_hi = sturm.changes(hi);
     if v_lo <= v_hi {
         return 0;
@@ -470,7 +494,14 @@ fn positive_roots(p: &Poly, out: &mut [f64; 16]) -> usize {
             }
             continue;
         }
-        let m = 0.5 * (a + b);
+        // Geometric split collapses large Cauchy bounds (up to 1e6) in ~4 steps instead of ~20.
+        let m = if a == 0.0 && b > 16.0 {
+            4.0
+        } else if a > 0.0 && b > 16.0 * a {
+            (a * b).sqrt()
+        } else {
+            0.5 * (a + b)
+        };
         let vm = sturm.changes(m);
         if top + 2 <= stack.len() {
             stack[top] = (m, b, vm, vb, depth + 1);

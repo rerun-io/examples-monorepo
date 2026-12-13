@@ -72,6 +72,7 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
     }
     /// Copy active columns + residual into row-major `rows`, returning `None` if any active or
     /// residual entry is non-finite (or inactive columns are non-zero when `used_full_width()`).
+    #[allow(unsafe_code)]
     fn fill_rows_checked(&self, columns: &[usize], rows: &mut Vec<S>) -> Option<usize> {
         if !self.compact && self.qr.used_full_width() {
             if !self.active_writeback_is_exact() {
@@ -83,8 +84,28 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
         let nrows = self.rows();
         let stride = (live + 1).div_ceil(LANES) * LANES;
         let col_stride = self.qr.rows();
-        rows.clear();
-        rows.resize(nrows * stride, S::zero());
+        let total = nrows * stride;
+        if rows.len() < total {
+            rows.resize(total, S::zero());
+        } else {
+            rows.truncate(total);
+        }
+        if self.compact && std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
+            // SAFETY: TypeId guarantees `S == f32`; `rows.len() == nrows * stride`,
+            // `self.storage.len() == col_stride * self.qr.compact_columns()`, and
+            // `live < self.qr.compact_columns()` with `res_col = self.qr.compact_residual_column()`.
+            let ok = unsafe {
+                let src_base = self.storage.as_ptr().cast::<f32>().add(3);
+                let dst_base = rows.as_mut_ptr().cast::<f32>();
+                let res_col = self.qr.compact_residual_column();
+                fill_compact_f32_transpose(src_base, dst_base, nrows, live, col_stride, stride, res_col)
+            };
+            return ok.then_some(stride);
+        }
+        // Only padding lanes `(live + 1)..stride` need zeroing; live + residual are overwritten below.
+        for r in 0..nrows {
+            rows[r * stride + live + 1..(r + 1) * stride].fill(S::zero());
+        }
         // `v * 0.0` is `NaN` iff `v` is NaN or ±Inf, fusing finiteness detection into the transpose pass.
         let mut finite_acc = S::zero();
         if self.compact {
@@ -383,6 +404,175 @@ fn accumulate_chunk_body<S: Scalar>(
         }
     }
     true
+}
+
+/// Transpose compact column-major `[active_cols(live) | ... | r]` (`nrows` rows, column stride
+/// `col_stride`) into row-major `dst` (`nrows x stride`), zeroing padding lanes `(live+1)..stride`
+/// and returning `false` iff any active or residual float is NaN/Inf.
+#[allow(unsafe_code)]
+unsafe fn fill_compact_f32_transpose(
+    src_base: *const f32,
+    dst_base: *mut f32,
+    nrows: usize,
+    live: usize,
+    col_stride: usize,
+    stride: usize,
+    res_col: usize,
+) -> bool {
+    const EXP_MASK: u32 = 0x7f80_0000;
+    let mut nonfinite = false;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vceqq_u32, vdupq_n_u32, vget_lane_u64, vld1q_f32, vmovn_u32, vorrq_u32,
+            vreinterpret_u64_u16, vreinterpretq_u32_f32, vst1q_f32, vtrn1q_f32, vtrn2q_f32,
+            vandq_u32, vzip1q_f64, vzip2q_f64, vreinterpretq_f64_f32, vreinterpretq_f32_f64,
+        };
+        let exp = vdupq_n_u32(EXP_MASK);
+        let mut nf_acc = vdupq_n_u32(0);
+        let mut slot = 0usize;
+        while slot + 4 <= live {
+            let c0 = src_base.add(slot * col_stride);
+            let c1 = src_base.add((slot + 1) * col_stride);
+            let c2 = src_base.add((slot + 2) * col_stride);
+            let c3 = src_base.add((slot + 3) * col_stride);
+            let mut r = 0usize;
+            while r + 4 <= nrows {
+                let v0 = vld1q_f32(c0.add(r));
+                let v1 = vld1q_f32(c1.add(r));
+                let v2 = vld1q_f32(c2.add(r));
+                let v3 = vld1q_f32(c3.add(r));
+                nf_acc = vorrq_u32(nf_acc, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), exp), exp));
+                nf_acc = vorrq_u32(nf_acc, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v1), exp), exp));
+                nf_acc = vorrq_u32(nf_acc, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v2), exp), exp));
+                nf_acc = vorrq_u32(nf_acc, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v3), exp), exp));
+                let t0 = vreinterpretq_f64_f32(vtrn1q_f32(v0, v1));
+                let t1 = vreinterpretq_f64_f32(vtrn2q_f32(v0, v1));
+                let t2 = vreinterpretq_f64_f32(vtrn1q_f32(v2, v3));
+                let t3 = vreinterpretq_f64_f32(vtrn2q_f32(v2, v3));
+                let dp = dst_base.add(r * stride + slot);
+                vst1q_f32(dp, vreinterpretq_f32_f64(vzip1q_f64(t0, t2)));
+                vst1q_f32(dp.add(stride), vreinterpretq_f32_f64(vzip1q_f64(t1, t3)));
+                vst1q_f32(dp.add(2 * stride), vreinterpretq_f32_f64(vzip2q_f64(t0, t2)));
+                vst1q_f32(dp.add(3 * stride), vreinterpretq_f32_f64(vzip2q_f64(t1, t3)));
+                r += 4;
+            }
+            while r < nrows {
+                let (x0, x1, x2, x3) = (*c0.add(r), *c1.add(r), *c2.add(r), *c3.add(r));
+                nonfinite |= ((x0.to_bits() & EXP_MASK) == EXP_MASK)
+                    | ((x1.to_bits() & EXP_MASK) == EXP_MASK)
+                    | ((x2.to_bits() & EXP_MASK) == EXP_MASK)
+                    | ((x3.to_bits() & EXP_MASK) == EXP_MASK);
+                let dp = dst_base.add(r * stride + slot);
+                *dp = x0;
+                *dp.add(1) = x1;
+                *dp.add(2) = x2;
+                *dp.add(3) = x3;
+                r += 1;
+            }
+            slot += 4;
+        }
+        while slot < live {
+            let c = src_base.add(slot * col_stride);
+            for r in 0..nrows {
+                let v = *c.add(r);
+                nonfinite |= (v.to_bits() & EXP_MASK) == EXP_MASK;
+                *dst_base.add(r * stride + slot) = v;
+            }
+            slot += 1;
+        }
+        nonfinite |= vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(nf_acc)), 0) != 0;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{
+            _mm_and_si128, _mm_castps_si128, _mm_cmpeq_epi32, _mm_loadu_ps, _mm_movehl_ps,
+            _mm_movelh_ps, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi32, _mm_setzero_si128,
+            _mm_storeu_ps, _mm_unpackhi_ps, _mm_unpacklo_ps,
+        };
+        let exp = _mm_set1_epi32(EXP_MASK as i32);
+        let mut nf_acc = _mm_setzero_si128();
+        let mut slot = 0usize;
+        while slot + 4 <= live {
+            let c0 = src_base.add(slot * col_stride);
+            let c1 = src_base.add((slot + 1) * col_stride);
+            let c2 = src_base.add((slot + 2) * col_stride);
+            let c3 = src_base.add((slot + 3) * col_stride);
+            let mut r = 0usize;
+            while r + 4 <= nrows {
+                let v0 = _mm_loadu_ps(c0.add(r));
+                let v1 = _mm_loadu_ps(c1.add(r));
+                let v2 = _mm_loadu_ps(c2.add(r));
+                let v3 = _mm_loadu_ps(c3.add(r));
+                nf_acc = _mm_or_si128(nf_acc, _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v0), exp), exp));
+                nf_acc = _mm_or_si128(nf_acc, _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v1), exp), exp));
+                nf_acc = _mm_or_si128(nf_acc, _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v2), exp), exp));
+                nf_acc = _mm_or_si128(nf_acc, _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v3), exp), exp));
+                let t0 = _mm_unpacklo_ps(v0, v1);
+                let t1 = _mm_unpackhi_ps(v0, v1);
+                let t2 = _mm_unpacklo_ps(v2, v3);
+                let t3 = _mm_unpackhi_ps(v2, v3);
+                let dp = dst_base.add(r * stride + slot);
+                _mm_storeu_ps(dp, _mm_movelh_ps(t0, t2));
+                _mm_storeu_ps(dp.add(stride), _mm_movehl_ps(t2, t0));
+                _mm_storeu_ps(dp.add(2 * stride), _mm_movelh_ps(t1, t3));
+                _mm_storeu_ps(dp.add(3 * stride), _mm_movehl_ps(t3, t1));
+                r += 4;
+            }
+            while r < nrows {
+                let (x0, x1, x2, x3) = (*c0.add(r), *c1.add(r), *c2.add(r), *c3.add(r));
+                nonfinite |= ((x0.to_bits() & EXP_MASK) == EXP_MASK)
+                    | ((x1.to_bits() & EXP_MASK) == EXP_MASK)
+                    | ((x2.to_bits() & EXP_MASK) == EXP_MASK)
+                    | ((x3.to_bits() & EXP_MASK) == EXP_MASK);
+                let dp = dst_base.add(r * stride + slot);
+                *dp = x0;
+                *dp.add(1) = x1;
+                *dp.add(2) = x2;
+                *dp.add(3) = x3;
+                r += 1;
+            }
+            slot += 4;
+        }
+        while slot < live {
+            let c = src_base.add(slot * col_stride);
+            for r in 0..nrows {
+                let v = *c.add(r);
+                nonfinite |= (v.to_bits() & EXP_MASK) == EXP_MASK;
+                *dst_base.add(r * stride + slot) = v;
+            }
+            slot += 1;
+        }
+        nonfinite |= _mm_movemask_epi8(nf_acc) != 0;
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        for slot in 0..live {
+            let c = src_base.add(slot * col_stride);
+            for r in 0..nrows {
+                let v = *c.add(r);
+                nonfinite |= (v.to_bits() & EXP_MASK) == EXP_MASK;
+                *dst_base.add(r * stride + slot) = v;
+            }
+        }
+    }
+
+    // Write residual column and zero padding lanes `(live + 1)..stride` per row.
+    let res_ptr = src_base.add(res_col * col_stride);
+    let pad = stride - (live + 1);
+    for r in 0..nrows {
+        let v = *res_ptr.add(r);
+        nonfinite |= (v.to_bits() & EXP_MASK) == EXP_MASK;
+        let dp = dst_base.add(r * stride + live);
+        *dp = v;
+        for p in 1..=pad {
+            *dp.add(p) = 0.0;
+        }
+    }
+    !nonfinite
 }
 
 /// True when `columns` is a sequence of contiguous 6-column pose blocks (all VIO landmarks).
