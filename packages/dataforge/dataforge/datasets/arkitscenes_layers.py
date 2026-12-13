@@ -4,9 +4,11 @@
 Moved from the layer half of ``arkitscenes_download.ingest.cli.ingest_sequence``; entity paths follow exoego:v2.
 """
 
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
+from itertools import batched
 from pathlib import Path
 
 import numpy as np
@@ -430,8 +432,17 @@ def write_depth(recording: rr.RecordingStream, capture: Capture) -> None:
     conf_paths, conf_times_s = kept_after_epoch(capture.confidence_paths, epoch)
     conf_ns: Int64[ndarray, "c"] = times_ns(conf_times_s, epoch)
     ctx = rr.AnnotationContext([rr.AnnotationInfo(id=ArkitDepthConfidence.LOW, label="low", color=(255, 0, 0)), rr.AnnotationInfo(id=ArkitDepthConfidence.MEDIUM, label="medium", color=(255, 255, 0)), rr.AnnotationInfo(id=ArkitDepthConfidence.HIGH, label="high", color=(0, 255, 0))])
+    decode_batch: int = 1000  # bound decoded confidence arrays held while PNG encoding catches up
+
+    def _decoded_confidence(pool: ThreadPoolExecutor) -> Iterator[tuple[int, UInt8[ndarray, "h w"]]]:
+        offset: int = 0
+        for batch in batched(conf_paths, decode_batch):
+            for labels in pool.map(read_confidence, [(p, capture.quarter_turns) for p in batch]):
+                yield offset, labels
+                offset += 1
+
     with ThreadPoolExecutor(max_workers=DECODE_THREADS) as pool, ThreadPoolExecutor(max_workers=DECODE_THREADS) as enc:
-        write_class_id_masks(recording, CONFIDENCE, ctx, enumerate(pool.map(read_confidence, [(p, capture.quarter_turns) for p in conf_paths])), times_ns=conf_ns, frame_indices=nearest_framesets(wide_ns, conf_ns), pool=enc)
+        write_class_id_masks(recording, CONFIDENCE, ctx, _decoded_confidence(pool), times_ns=conf_ns, frame_indices=nearest_framesets(wide_ns, conf_ns), pool=enc)
 
 
 def write_gt(recording: rr.RecordingStream, capture: Capture) -> None:

@@ -34,14 +34,19 @@ def write_class_id_masks(
     recording: rr.RecordingStream, entity: str, context: rr.AnnotationContext, frames: Iterable[tuple[int, UInt8[ndarray, "h w"]]],
     *, times_ns: Int64[ndarray, "n"], frame_indices: Int64[ndarray, "n"], pool: Executor,
 ) -> int:
-    """Log static ``context`` and lossless indexed-PNG ``EncodedSegmentationImage`` batches; insert ``Clear`` on gaps."""
+    """Log static ``context`` and lossless indexed-PNG ``EncodedSegmentationImage`` batches; insert ``Clear`` on gaps.
+
+    ``frames`` must yield ``(row, labels)`` pairs with strictly increasing zero-based row offsets in ``0..len(times_ns) - 1``.
+    """
     recording.log(entity, context, static=True)
     count, written, gaps, previous = len(times_ns), 0, [], None
     for batch in batched(frames, CLASS_ID_BATCH_FRAMES):
         rows: Int64[ndarray, "b"] = np.fromiter((row for row, _ in batch), dtype=np.int64, count=len(batch))
-        if rows[-1] >= count:
-            raise ValueError(f"{entity}: mask row {int(rows[-1])} is past the {count} frames")
         for row in rows.tolist():
+            if row < 0 or row >= count:
+                raise ValueError(f"{entity}: mask row {row} is outside 0..{count - 1}")
+            if previous is not None and row <= previous:
+                raise ValueError(f"{entity}: mask row {row} is not strictly after previous row {previous}")
             if previous is not None and row > previous + 1:
                 gaps.append(previous + 1)
             previous = row

@@ -491,8 +491,46 @@ def test_segmentation_tab_draws_the_mask_entity_and_no_other_view_does() -> None
         rules: list[str] = list(view.contents)  # pyrefly: ignore[bad-argument-type]
         if str(view.name).startswith("Segmentation ") or "+ /world/**" not in rules:
             continue
-        hiding = [{f"- {schema.segmentation_path(rig, 0)}/**", f"- {schema.pinhole_path(rig, 0)}/**"} & set(rules) for rig in EXO_RIGS]
+        hiding = [
+            {
+                f"- {schema.segmentation_path(rig, 0)}",
+                f"- {schema.segmentation_path(rig, 0)}/**",
+                f"- {schema.pinhole_path(rig, 0)}/**",
+            }
+            & set(rules)
+            for rig in EXO_RIGS
+        ]
         assert all(hiding), view.name
+
+
+@pytest.mark.parametrize(
+    ("rows", "match"),
+    [
+        ([-1], "outside"),
+        ([0, 0], "not strictly after"),
+        ([2, 1], "not strictly after"),
+        ([*range(64), 63], "not strictly after"),
+        ([*range(64), 62], "not strictly after"),
+        ([65], "outside"),
+    ],
+)
+def test_write_class_id_masks_rejects_invalid_row_offsets(tmp_path: Path, rows: list[int], match: str) -> None:
+    """Reject negative, duplicate, descending (including across 64-frame batches), and out-of-range row offsets."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import rerun as rr
+
+    from dataforge.masks import write_class_id_masks
+
+    n: int = 65
+    mask = np.zeros((2, 2), dtype=np.uint8)
+    times = np.arange(n, dtype=np.int64) * 1_000_000
+    indices = np.arange(n, dtype=np.int64)
+    ctx = rr.AnnotationContext([rr.AnnotationInfo(id=0, label="bg", color=(0, 0, 0, 0))])
+    with rr.RecordingStream("masks-contract") as rec, ThreadPoolExecutor(max_workers=2) as pool:
+        rec.save(tmp_path / "bad.rrd")
+        with pytest.raises(ValueError, match=match):
+            write_class_id_masks(rec, "/mask", ctx, ((r, mask) for r in rows), times_ns=times, frame_indices=indices, pool=pool)
 
 
 def test_a_resume_opens_only_the_archives_its_pending_layers_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
