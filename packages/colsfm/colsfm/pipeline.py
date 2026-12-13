@@ -370,7 +370,9 @@ def _run_stages(
     config: CusfmConfig = selection.config
 
     # ── 2. feature extraction ────────────────────────────────────────────────────────
-    feature_cache = ResidentFeatureCache() if resolved.features.backend == "raco" and resolved.matching_backend in ("guided_mnn", "hybrid", "raco_batched") else None
+    feature_cache: ResidentFeatureCache | None = None
+    if resolved.features.backend == "raco" and resolved.matching_backend in ("guided_mnn", "hybrid", "raco_batched"):
+        feature_cache = ResidentFeatureCache(retain_for_loops=options.loop_closure)
     with timed_stage(ledger, "feature_extraction"), watcher.stage_scope("feature_extraction"):
         extraction: ExtractionReport = run_feature_extraction_stage(staged, selection.selected, resolved.features, frames, feature_cache)
     watcher.on_feature_extraction(extraction)

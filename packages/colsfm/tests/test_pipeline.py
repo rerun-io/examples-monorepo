@@ -467,8 +467,12 @@ def test_the_default_run_is_the_fast_full_pipeline() -> None:
     assert default.features_backend == "raco"
     assert default.matching_backend == "hybrid"
     assert default.raco_precision == "fp16"
-    assert default.raco_pinhole_max_side == 416
+    assert default.raco_pinhole_max_side == 512
     assert default.guided.high_roll_top_k == 512
+    assert default.guided.high_roll_flexglue_rig_stride == 6
+    assert default.guided.high_roll_flexglue_min_per_camera_pair == 12
+    assert (default.guided.tolerance_deg, default.guided.ratio, default.guided.min_cosine) == (5.0, 0.92, 0.60)
+    assert default.export_format == "text"
     assert default.ba_rounds == 3
     assert default.triangulation_min_gain_ratio == 1e-4
     assert default.use_imu is False

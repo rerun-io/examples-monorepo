@@ -209,7 +209,7 @@ score COLMAP's bindings hide and therefore runs the blob's real SSC spatial NMS 
 `guided_mnn` and `hybrid` gate RaCo descriptors with prior camera poses. Hybrid routes high-roll pairs to
 `raco_batched` (batched LightGlue+) or FlexGlue. All three resident modes use the post-verification spatial cap.
 
-A run asks for `flexglue` by default (`colsfm.run_config.PipelineOptions`); `raco` is the matcher trained against the
+A run asks for `hybrid` by default (`colsfm.run_config.PipelineOptions`); `raco` is the matcher trained against the
 default extractor and keeps per-match scores for SSC. `pycolmap` is the ablation, and the default of `MatchingOptions`
 below, which is the *stage's* API rather than the run's."""
 
@@ -337,18 +337,26 @@ class GuidedOptions:
 
     roll_threshold_deg: float = 30.0
     """Hybrid uses the learned matcher above this absolute in-plane rotation."""
-    high_roll_backend: Literal["raco_batched","flexglue"] = "raco_batched"
+    high_roll_backend: Literal["raco_batched", "flexglue", "flexglue_anchors"] = "flexglue_anchors"
     """Learned matcher for high-roll pairs in hybrid mode."""
+    high_roll_flexglue_rig_stride: int = serde_field(default=6, skip_if_default=True)
+    """Rig timestamps per cell along each time axis for FlexGlue anchors."""
+    high_roll_flexglue_min_per_camera_pair: int = serde_field(default=12, skip_if_default=True)
+    """Minimum anchors per unordered camera pair, subject to availability."""
     high_roll_top_k: int = serde_field(default=512, skip_if_default=True)
     """Strongest RaCo features per image for hybrid LightGlue+."""
-    tolerance_deg: float = 3.0
+    tolerance_deg: float = 5.0
     """Angular distance from the epipolar plane or rotation prediction."""
-    ratio: float = 0.85
+    ratio: float = 0.92
     """Lowe ratio of the two smallest Euclidean descriptor distances."""
-    min_cosine: float = 0.75
+    min_cosine: float = 0.60
     """Reject weak matches even when the mask leaves only one candidate."""
 
     def __post_init__(self) -> None:
+        if self.high_roll_flexglue_rig_stride < 1:
+            raise ValueError("high_roll_flexglue_rig_stride must be at least 1")
+        if self.high_roll_flexglue_min_per_camera_pair < 0:
+            raise ValueError("high_roll_flexglue_min_per_camera_pair must be nonnegative")
         if not 1 <= self.high_roll_top_k <= 2048:
             raise ValueError("high_roll_top_k must be in [1,2048]")
         if not 0 <= self.roll_threshold_deg <= 180 or not 0 < self.tolerance_deg <= 90:
@@ -364,7 +372,7 @@ class MatchingOptions:
     backend: MatchingBackend = "pycolmap"
     """Which matcher runs; see `MatchingBackend`.
 
-    `pycolmap` here even though a *run* defaults to `flexglue`, for the reason
+    `pycolmap` here even though a *run* defaults to `hybrid`, for the reason
     `colsfm.features.FeatureOptions.backend` gives: this is the stage's API, and it
     must work where no engine does. `colsfm.run_config` always passes the run's
     choice explicitly.

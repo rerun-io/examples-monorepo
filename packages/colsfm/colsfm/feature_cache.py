@@ -19,3 +19,5 @@ class ImageFeatures:
 @dataclass(slots=True)
 class ResidentFeatureCache:
     images: dict[int, ImageFeatures] = field(default_factory=dict)
+    retain_for_loops: bool = True
+    """Keep descriptors for loop retrieval and matching after the initial pass."""

@@ -29,7 +29,7 @@ from colsfm.matching import (
     verifier_inputs,
     write_and_count,
 )
-from colsfm.matching_guided import epipolar_mask, mutual_matches, split_pairs
+from colsfm.matching_guided import epipolar_mask, mutual_matches, select_revisit_anchors, split_pairs
 from colsfm.matching_trt import normalize_keypoints_raco
 from colsfm.tensorrt_runtime import ShapeProfile, resolve_engine
 from colsfm.verification import ChunkedVerifier, PairToVerify
@@ -233,20 +233,24 @@ def match_resident(
     else:
         if options.image_dir is None:
             raise ValueError("Pose guidance requires image_dir with frames_meta.json")
-        poses = {frame.keyframe_id: frame.world_T_cam for frame in read_frames_meta(options.image_dir / FRAMES_META_NAME).keyframes}
+        keyframes = read_frames_meta(options.image_dir / FRAMES_META_NAME).keyframe_by_id()
+        poses = {k: frame.world_T_cam for k, frame in keyframes.items()}
         guided = pairs
         if options.backend == "hybrid":
             guided, high = split_pairs(pairs, poses, options.guided.roll_threshold_deg)
             if options.guided.high_roll_backend == "flexglue":
                 flex = high
+            elif options.guided.high_roll_backend == "flexglue_anchors":
+                flex, learned = select_revisit_anchors(
+                    high,
+                    keyframes,
+                    rig_stride=options.guided.high_roll_flexglue_rig_stride,
+                    min_per_camera_pair=options.guided.high_roll_flexglue_min_per_camera_pair,
+                )
             else:
                 learned = high
     print(f"colsfm.matching: {len(guided)} guided, {len(learned)} LightGlue+, {len(flex)} FlexGlue")
     stats: dict[ImagePair, PairMatchStats] = {}
-    if flex:
-        from colsfm.flexglue_trt import match_pairs_flexglue
-
-        stats.update(match_pairs_flexglue(path, flex, options, frames).pair_stats)
     if guided or learned:
         ids: list[int] = sorted({image for pair in guided + learned for image in pair})
         with pycolmap.Database.open(path) as database:
@@ -260,6 +264,13 @@ def match_resident(
                     with batched_runtime(k) if use_engine else nullcontext() as runtime:
                         for finished in verifier.verified(match_chunks(group, features, options, poses, runtime, feature_cache)):
                             write_and_count(database, finished, stats, write_matches=True)
+        del features
+    if feature_cache is not None and not feature_cache.retain_for_loops:
+        feature_cache.images.clear()
+    if flex:
+        from colsfm.flexglue_trt import match_pairs_flexglue
+
+        stats.update(match_pairs_flexglue(path, flex, options, frames).pair_stats)
     report: MatchReport = MatchReport(pair_stats=stats, device="cuda", elapsed_seconds=time.perf_counter() - started)
     print(f"colsfm.matching[{options.backend}]: {report.summary()}")
     return report

@@ -81,3 +81,46 @@ def test_hybrid_rejects_out_of_range_top_k(k: int) -> None:
 
     with pytest.raises(ValueError, match="high_roll_top_k"):
         GuidedOptions(high_roll_top_k=k)
+
+
+def test_anchor_options() -> None:
+    from colsfm.matching import GuidedOptions
+
+    assert GuidedOptions().high_roll_backend == "flexglue_anchors"
+    with pytest.raises(ValueError, match="rig_stride"):
+        GuidedOptions(high_roll_flexglue_rig_stride=0)
+    with pytest.raises(ValueError, match="min_per_camera_pair"):
+        GuidedOptions(high_roll_flexglue_min_per_camera_pair=-1)
+
+
+def test_hybrid_anchor_dispatch(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock, patch
+
+    import numpy as np
+    import pycolmap
+
+    from colsfm import matching_raco_batched as resident
+    from colsfm.frames_meta import KeyframeMeta
+    from colsfm.matching import GuidedOptions, MatchingOptions, MatchReport
+
+    path = tmp_path / "features.db"
+    with pycolmap.Database.open(path):
+        pass
+    turn = pycolmap.Rigid3d(pycolmap.Rotation3d(np.array([0.0, 0.0, np.pi / 2])), np.zeros(3))
+    frames = {i: KeyframeMeta(i, i, i, str(i), turn if i == 3 else pycolmap.Rigid3d(), i, 0) for i in (1, 2, 3)}
+    options = MatchingOptions(backend="hybrid", image_dir=tmp_path, guided=GuidedOptions(high_roll_flexglue_min_per_camera_pair=0))
+    calls = MagicMock()
+    calls.chunks.return_value = []
+    calls.flex.return_value = MatchReport()
+    with (
+        patch.object(resident, "read_frames_meta") as meta,
+        patch.object(resident, "load_features", return_value=MagicMock(spec=resident.ResidentFeatures)),
+        patch.object(resident, "batched_runtime"),
+        patch.object(resident, "match_chunks", calls.chunks),
+        patch("colsfm.flexglue_trt.match_pairs_flexglue", calls.flex),
+    ):
+        meta.return_value.keyframe_by_id.return_value = frames
+        resident.match_resident(path, [(1, 2), (1, 3), (2, 3)], options, None)
+    assert [(name, args[1] if name == "flex" else args[0]) for name, args, _ in calls.method_calls] == [
+        ("chunks", [(1, 2)]), ("chunks", [(2, 3)]), ("flex", [(1, 3)])
+    ]

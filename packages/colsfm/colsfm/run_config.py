@@ -272,7 +272,7 @@ class PipelineOptions:
     """Convolution precision for RaCo on TensorRT."""
     skip_descriptor_db_write: bool = False
     """Store only keypoints when FlexGlue runs without loop closure."""
-    raco_pinhole_max_side: int | None = field(default=416, skip_if_none=True)
+    raco_pinhole_max_side: int | None = field(default=512, skip_if_none=True)
     """Limit the long edge of non-fisheye RaCo inputs in pixels. Keep the original keypoint coordinate system."""
     raco_batch_pixels: int | None = None
     """On `raco` only: pixels (batch x height x width) one shape-dynamic RaCo execution may hold, which sets each size
@@ -292,13 +292,9 @@ class PipelineOptions:
     guided: GuidedOptions = GuidedOptions()
     """Geometry gates and hybrid fallback for GPU matching."""
     matching_backend: MatchingBackend = "hybrid"
-    """Which matcher runs: GPU-resident pose-guided MNN with batched LightGlue+ on high-roll pairs (`hybrid`),
-    COLMAP's FlexGlue, LightGlue+ on TensorRT (`colsfm.matching_trt`), or COLMAP's own ONNX LightGlue.
-    See `colsfm.matching.MatchingBackend`.
-
-    `hybrid` by default: beats FlexGlue on TartanAir V2 dual-fisheye GT (-33%/-34% ATE) and EuRoC MH_01 (-2.5% ATE),
-    passes the Mission office 30k Spirula splat litmus (cap SSIM 0.878 vs e2e-final 0.883; headphones beats e2e-final on
-    all five ROI metrics), and runs 39x faster matching (12x end-to-end) on GB10."""
+    """The default hybrid matcher uses pose-guided mutual nearest neighbors for low roll.
+    At high roll, FlexGlue matches selected revisit anchors and batched LightGlue+ handles the
+    remaining pairs. See `GuidedOptions` for routing controls and `MatchingBackend` for alternatives."""
     use_imu: bool = field(default=False, skip_if_false=True)
     """Add a closing Ceres visual-inertial solve when both IMU streams are available."""
     vi_ba: ViBaOptions = field(default=ViBaOptions(), skip_if_default=True)
@@ -462,7 +458,9 @@ def resolve_run(options: PipelineOptions) -> ResolvedRun:
         options.inference_runtime != "tensorrt" or options.features_backend != "raco"
     ):
         raise ValueError("GPU-resident matching requires TensorRT and RaCo features")
-    backend: MatchingBackend = options.guided.high_roll_backend if options.matching_backend == "hybrid" else options.matching_backend
+    backend: MatchingBackend = options.matching_backend
+    if backend == "hybrid":
+        backend = "raco_batched" if options.guided.high_roll_backend == "raco_batched" else "flexglue"
     check_raco_graphs(options.features_backend, backend, options.inference_runtime)
     if is_catalog_input(options.input_dir):
         # COLMAP's own extractor and its ONNX Runtime FlexGlue read image files; a catalog input has none.

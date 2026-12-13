@@ -3,12 +3,14 @@
 import math
 from collections.abc import Mapping, Sequence
 
+import numpy as np
 import pycolmap
 import torch
 from jaxtyping import Bool, Float, Float32, Int64
 from torch import Tensor
 
 from colsfm.database import ImagePair
+from colsfm.frames_meta import KeyframeMeta
 
 
 def roll_deg(relative: pycolmap.Rigid3d) -> float:
@@ -57,3 +59,42 @@ def mutual_matches(similarity: Float[Tensor, "b n m"], ratio: float, min_cosine:
     # Squared Euclidean distances on L2-normalized descriptors equal 2*(1-cosine).
     distinct: Bool[Tensor, "b n"] = (1.0 - best.float()) <= ratio**2 * (1.0 - runner_up)
     return torch.where(mutual & distinct & (runner_up < best) & (best >= min_cosine), target, -1)
+
+
+def select_revisit_anchors(
+    pairs: Sequence[ImagePair], keyframes: Mapping[int, KeyframeMeta], *, rig_stride: int, min_per_camera_pair: int
+) -> tuple[list[ImagePair], list[ImagePair]]:
+    """Pick one overlapping view per rig-time cell, then cover underrepresented camera pairs."""
+    if not pairs or rig_stride <= 1:
+        return list(pairs), []
+
+    timestamps = sorted({frame.timestamp_microseconds for frame in keyframes.values()})
+    indices: dict[int, int] = {timestamp: index for index, timestamp in enumerate(timestamps)}
+    best: dict[tuple[int, int], tuple[float, ImagePair]] = {}
+    groups: dict[tuple[int, int], list[tuple[int, int, float, ImagePair]]] = {}
+    for pair in pairs:
+        left, right = keyframes[pair[0]], keyframes[pair[1]]
+        start, end = sorted((indices[left.timestamp_microseconds], indices[right.timestamp_microseconds]))
+        cell = (start // rig_stride, end // rig_stride)
+        a, b = left.world_T_cam, right.world_T_cam
+        score: float = -float(np.dot(a.rotation.matrix()[:, 2], b.rotation.matrix()[:, 2])) + 0.1 * float(np.linalg.norm(a.translation - b.translation))
+        if cell not in best or score < best[cell][0]:
+            best[cell] = (score, pair)
+        if min_per_camera_pair:
+            first, second = sorted((left.camera_params_id, right.camera_params_id))
+            groups.setdefault((first, second), []).append((start, end, score, pair))
+
+    chosen: set[ImagePair] = {pair for _, pair in best.values()}
+    for group in groups.values():
+        count: int = sum(pair in chosen for *_, pair in group)
+        if count >= min_per_camera_pair:
+            continue
+        step: int = max(1, len(group) // min_per_camera_pair)
+        for *_, pair in sorted(group)[::step][:min_per_camera_pair]:
+            if pair not in chosen:
+                chosen.add(pair)
+                count += 1
+                if count == min_per_camera_pair:
+                    break
+
+    return [pair for pair in pairs if pair in chosen], [pair for pair in pairs if pair not in chosen]
