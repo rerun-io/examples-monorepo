@@ -8,10 +8,35 @@ use cubecl::prelude::*;
 const UNITS: usize = 128;
 const BORDER: usize = kornia_staging_imgproc::features::FAST_BORDER;
 const EDGE: f32 = kornia_staging_imgproc::features::EDGE_THRESHOLD;
+const FILTER_LANES: usize = kornia_staging_imgproc::features::backend::FAST_FILTER_LANES;
+const FILTER_LAST: usize = FILTER_LANES - 1;
 
 #[cube]
 fn tile_pixel(tile: &Shared<[u32]>, slot: usize) -> u32 {
     (tile[slot / 4usize] >> u32::cast_from(8usize * (slot % 4usize))) & 255u32
+}
+
+/// Apply kornia's width>=800 16-lane horizontal local-maximum filter on-the-fly from `scores`.
+/// When `use_block_filter` is false (all widths < 800), compiles to a single `tile_pixel` read.
+#[cube]
+fn kept_score(
+    scores: &Shared<[u32]>,
+    row_off: usize,
+    cx: usize,
+    img_x: usize,
+    filtered_end: usize,
+    #[comptime] use_block_filter: bool,
+) -> u32 {
+    let mut v = tile_pixel(scores, row_off + cx);
+    if comptime!(use_block_filter) && v > 0u32 && img_x < filtered_end {
+        let lane = (img_x - BORDER) % FILTER_LANES;
+        if (lane != 0usize && v <= tile_pixel(scores, row_off + cx - 1usize))
+            || (lane != FILTER_LAST && v <= tile_pixel(scores, row_off + cx + 1usize))
+        {
+            v = 0u32;
+        }
+    }
+    v
 }
 
 #[cube]
@@ -41,14 +66,14 @@ fn score_tile(
     x: usize,
     y: usize,
     threshold: u32,
-    #[comptime] cell: usize,
+    #[comptime] tile_w: usize,
 ) -> u32 {
-    let center = i32::cast_from(tile_pixel(tile, y * cell + x));
+    let center = i32::cast_from(tile_pixel(tile, y * tile_w + x));
     let t = i32::cast_from(threshold);
-    let right = i32::cast_from(tile_pixel(tile, y * cell + x + 3usize)) - center;
-    let down = i32::cast_from(tile_pixel(tile, (y + 3usize) * cell + x)) - center;
-    let left = i32::cast_from(tile_pixel(tile, y * cell + x - 3usize)) - center;
-    let up = i32::cast_from(tile_pixel(tile, (y - 3usize) * cell + x)) - center;
+    let right = i32::cast_from(tile_pixel(tile, y * tile_w + x + 3usize)) - center;
+    let down = i32::cast_from(tile_pixel(tile, (y + 3usize) * tile_w + x)) - center;
+    let left = i32::cast_from(tile_pixel(tile, y * tile_w + x - 3usize)) - center;
+    let up = i32::cast_from(tile_pixel(tile, (y - 3usize) * tile_w + x)) - center;
     let bright = max(right, left) > t && max(down, up) > t;
     let dark = min(right, left) < -t && min(down, up) < -t;
     let mut score = 0u32;
@@ -71,7 +96,7 @@ fn score_tile(
                     comptime!(kornia_staging_imgproc::features::backend::FAST_RING_COLUMN[k] + 3)
                         as usize;
                 diff[k] =
-                    i32::cast_from(tile_pixel(tile, (y + dy - 3usize) * cell + x + dx - 3usize))
+                    i32::cast_from(tile_pixel(tile, (y + dy - 3usize) * tile_w + x + dx - 3usize))
                         - center;
             }
         }
@@ -111,8 +136,10 @@ fn fast_cell_kernel(
     frame_base: usize,
     frame_stride: usize,
     key_stride: usize,
+    filtered_end: usize,
     #[comptime] cell: usize,
     #[comptime] packed_u8: bool,
+    #[comptime] use_block_filter: bool,
 ) {
     let unit = usize::cast_from(UNIT_POS_X);
     let camera = usize::cast_from(CUBE_POS_Z);
@@ -122,21 +149,29 @@ fn fast_cell_kernel(
     let origin_x = x_start + column * cell;
     let origin_y = y_start + row * cell;
     let side = cell - 2usize * BORDER;
+    let halo = comptime!(if use_block_filter { 1usize } else { 0usize });
+    let tile_w = comptime!(cell + 2 * halo);
+    let score_w = comptime!(cell - 2 * BORDER + 2 * halo);
     // Split score tile into two strips for cell > 48 to stay <= 4 KiB on Mali-G610.
     let side_ct = comptime!(cell - 2 * BORDER);
     let strip_rows = comptime!(if cell <= 48 { side_ct } else { side_ct.div_ceil(2) });
     let num_strips = comptime!(side_ct.div_ceil(strip_rows));
     let score_buf_rows = comptime!(if num_strips == 1 { side_ct } else { strip_rows + 1 });
-    let mut tile = Shared::<[u32]>::new_slice((cell * cell).div_ceil(4).max(UNITS));
-    let mut scores = Shared::<[u32]>::new_slice((score_buf_rows * side_ct).div_ceil(4).max(UNITS));
-    for word in range_stepped(unit, (cell * cell).div_ceil(4), UNITS) {
+    let mut tile = Shared::<[u32]>::new_slice((tile_w * cell).div_ceil(4).max(UNITS));
+    let mut scores = Shared::<[u32]>::new_slice((score_buf_rows * score_w).div_ceil(4).max(UNITS));
+    for word in range_stepped(unit, (tile_w * cell).div_ceil(4), UNITS) {
         let i0 = word * 4usize;
-        let col0 = i0 % cell;
-        let x0 = origin_x + col0;
-        let y0 = origin_y + i0 / cell;
+        let col0 = i0 % tile_w;
+        let y0 = origin_y + i0 / tile_w;
         let mut packed = 0u32;
         // Fast path: 4 horizontal in-bounds gray8 pixels load 2 (even) or 3 (odd) u16 pairs.
-        if comptime!(packed_u8) && col0 + 3usize < cell && x0 + 3usize < width && y0 < height {
+        if comptime!(packed_u8)
+            && col0 + 3usize < tile_w
+            && origin_x + col0 >= halo
+            && origin_x + col0 - halo + 3usize < width
+            && y0 < height
+        {
+            let x0 = origin_x + col0 - halo;
             let idx = y0 * width + x0;
             let base_w = frame_base + idx / 2usize;
             let w0 = u32::cast_from(frame[base_w]);
@@ -151,9 +186,14 @@ fn fast_cell_kernel(
             #[unroll]
             for byte in 0..4usize {
                 let i = i0 + byte;
-                let x = origin_x + i % cell;
-                let y = origin_y + i / cell;
-                if i < cell * cell && x < width && y < height {
+                let col = i % tile_w;
+                let y = origin_y + i / tile_w;
+                if i < tile_w * cell
+                    && origin_x + col >= halo
+                    && origin_x + col - halo < width
+                    && y < height
+                {
+                    let x = origin_x + col - halo;
                     let value = if comptime!(packed_u8) {
                         let idx = y * width + x;
                         let pair = u32::cast_from(frame[frame_base + idx / 2usize]);
@@ -185,17 +225,21 @@ fn fast_cell_kernel(
                 let y1 = min(y0 + strip_rows, side);
                 let sy0 = select(y0 > 0usize, y0 - 1usize, 0usize);
                 let sy1 = min(y1 + 1usize, side);
-                let buf_pixels = (sy1 - sy0) * side;
+                let buf_pixels = (sy1 - sy0) * score_w;
                 let buf_words = (buf_pixels + 3usize) / 4usize;
                 for word in range_stepped(unit, buf_words, UNITS) {
                     let mut packed = 0u32;
                     for byte in 0..4usize {
                         let i = word * 4usize + byte;
                         if i < buf_pixels {
-                            let x = i % side + BORDER;
-                            let y = sy0 + i / side + BORDER;
-                            if origin_x + x + BORDER < width && origin_y + y + BORDER < height {
-                                let value = score_tile(&tile, x, y, t_run, cell);
+                            let cx = i % score_w;
+                            let x = cx + BORDER;
+                            let y = sy0 + i / score_w + BORDER;
+                            if origin_x + x >= halo + BORDER
+                                && origin_x + x - halo + BORDER < width
+                                && origin_y + y + BORDER < height
+                            {
+                                let value = score_tile(&tile, x, y, t_run, tile_w);
                                 packed |= (value & 255u32) << u32::cast_from(8usize * byte);
                             }
                         }
@@ -203,9 +247,9 @@ fn fast_cell_kernel(
                     scores[word] = packed;
                 }
                 sync_cube();
-                let strip_pixels = (y1 - y0) * side;
+                let strip_pixels = (y1 - y0) * score_w;
                 let row_pad = y0 - sy0;
-                let start_pix = row_pad * side;
+                let start_pix = row_pad * score_w;
                 let end_pix = start_pix + strip_pixels;
                 let w_start = start_pix / 4usize;
                 let w_end = (end_pix + 3usize) / 4usize;
@@ -216,55 +260,76 @@ fn fast_cell_kernel(
                         for byte in 0..4usize {
                             let idx = w * 4usize + byte;
                             if idx >= start_pix && idx < end_pix {
-                                let value = (packed >> u32::cast_from(8usize * byte)) & 255u32;
+                                let raw = (packed >> u32::cast_from(8usize * byte)) & 255u32;
                                 // Any corner strictly below this thread's already-accepted winner cannot win
                                 // the workgroup minimum (`cell_key` orders highest score first).
-                                if value > 0u32 && value >= best_score {
+                                if raw > 0u32 && raw >= best_score {
                                     let j = idx - start_pix;
-                                    let x = j % side;
-                                    let local_y = j / side + row_pad;
-                                    let y = y0 + j / side;
-                                    let mut rival = 0u32;
-                                    #[unroll]
-                                    for dy in 0..3usize {
-                                        #[unroll]
-                                        for dx in 0..3usize {
-                                            if comptime!(dx != 1 || dy != 1) {
-                                                let nx = x + dx;
-                                                let ny = y + dy;
-                                                if nx > 0usize
-                                                    && nx <= side
-                                                    && ny > 0usize
-                                                    && ny <= side
-                                                {
-                                                    rival = max(
-                                                        rival,
-                                                        tile_pixel(
-                                                            &scores,
-                                                            (local_y + dy - 1usize) * side + nx
-                                                                - 1usize,
-                                                        ),
-                                                    );
+                                    let cx = j % score_w;
+                                    if cx >= halo && cx < halo + side {
+                                        let x = cx - halo;
+                                        let local_y = j / score_w + row_pad;
+                                        let y = y0 + j / score_w;
+                                        let px = origin_x + x + BORDER;
+                                        let value = kept_score(
+                                            &scores,
+                                            local_y * score_w,
+                                            cx,
+                                            px,
+                                            filtered_end,
+                                            use_block_filter,
+                                        );
+                                        if value > 0u32 && value >= best_score {
+                                            let mut rival = 0u32;
+                                            #[unroll]
+                                            for dy in 0..3usize {
+                                                #[unroll]
+                                                for dx in 0..3usize {
+                                                    if comptime!(dx != 1 || dy != 1) {
+                                                        let nx = x + dx;
+                                                        let ny = y + dy;
+                                                        if nx > 0usize
+                                                            && nx <= side
+                                                            && ny > 0usize
+                                                            && ny <= side
+                                                        {
+                                                            let n_row = (local_y + dy - 1usize)
+                                                                * score_w;
+                                                            let n_cx = nx - 1usize + halo;
+                                                            let n_px = origin_x + nx + BORDER
+                                                                - 1usize;
+                                                            rival = max(
+                                                                rival,
+                                                                kept_score(
+                                                                    &scores,
+                                                                    n_row,
+                                                                    n_cx,
+                                                                    n_px,
+                                                                    filtered_end,
+                                                                    use_block_filter,
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
                                                 }
                                             }
-                                        }
-                                    }
-                                    if value > rival {
-                                        let px = origin_x + x + BORDER;
-                                        let py = origin_y + y + BORDER;
-                                        let cand = cell_key(
-                                            px,
-                                            py,
-                                            value,
-                                            f32::cast_from(width) - EDGE - 1.0f32,
-                                            f32::cast_from(height) - EDGE - 1.0f32,
-                                            safe_radius,
-                                            centre_x,
-                                            centre_y,
-                                        );
-                                        if cand != NO_WINNER {
-                                            key = min(key, cand);
-                                            best_score = max(best_score, value);
+                                            if value > rival {
+                                                let py = origin_y + y + BORDER;
+                                                let cand = cell_key(
+                                                    px,
+                                                    py,
+                                                    value,
+                                                    f32::cast_from(width) - EDGE - 1.0f32,
+                                                    f32::cast_from(height) - EDGE - 1.0f32,
+                                                    safe_radius,
+                                                    centre_x,
+                                                    centre_y,
+                                                );
+                                                if cand != NO_WINNER {
+                                                    key = min(key, cand);
+                                                    best_score = max(best_score, value);
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -285,7 +350,8 @@ fn fast_cell_kernel(
     }
 }
 
-/// Shared storage required by the fused detector (matching the stripped score tile for cell > 48).
+/// Shared storage required by the fused detector (including the optional 1-pixel horizontal
+/// block-filter halo and stripped score tile for cell > 48).
 pub(crate) fn cell_shared_bytes(cell: usize) -> usize {
     let side = cell - 2 * BORDER;
     let strip_rows = if cell <= 48 { side } else { side.div_ceil(2) };
@@ -294,8 +360,8 @@ pub(crate) fn cell_shared_bytes(cell: usize) -> usize {
     } else {
         strip_rows + 1
     };
-    ((cell * cell).div_ceil(4).max(UNITS)
-        + (score_buf_rows * side).div_ceil(4).max(UNITS))
+    (((cell + 2) * cell).div_ceil(4).max(UNITS)
+        + (score_buf_rows * (side + 2)).div_ceil(4).max(UNITS))
         * size_of::<u32>()
 }
 
@@ -324,6 +390,8 @@ pub(crate) fn launch_fast_cell_batch<R: Runtime>(
     cameras: usize,
     packed_u8: bool,
 ) {
+    let (filtered_end, use_block_filter) =
+        kornia_staging_imgproc::features::backend::block_filter_end(g.width);
     // SAFETY: The scanner allocates one key per grid cell and camera, with these camera
     // strides. Each group owns one cell; pixel reads are clipped to the supplied image
     // geometry.
@@ -346,8 +414,10 @@ pub(crate) fn launch_fast_cell_batch<R: Runtime>(
             frame_base,
             frame_stride,
             key_stride,
+            filtered_end,
             g.cell,
             packed_u8,
+            use_block_filter,
         );
     }
 }
