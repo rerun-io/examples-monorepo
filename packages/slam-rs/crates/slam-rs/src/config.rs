@@ -240,6 +240,28 @@ pub struct VioConfig {
     /// Supported by the CPU tracker and fused GPU kernels; must be finite and positive.
     #[serde(rename = "port.klt_exit_step_px")]
     pub port_klt_exit_step_px: Option<f32>,
+    /// Give every IMU preintegration step the variance of its own length
+    /// (`density² · dt`) instead of Basalt's per-sample variance
+    /// (`density² · rate`, scaled by `dt²`), which is right only for steps one
+    /// sample period long. At 1-2 IMU samples per frame interval (a phone's
+    /// 60 Hz `devicemotion` at 30-60 fps) Basalt's model undercounts an
+    /// interval's covariance by 17-33% and depends on the declared
+    /// `imu_update_rate`; this one does not. Off keeps Basalt bit for bit.
+    /// Adapted from visloc-rs `vio_imu_noise_per_step` (MIT OR Apache-2.0).
+    #[serde(rename = "port.imu_noise_per_step")]
+    pub port_imu_noise_per_step: bool,
+    /// Estimate the camera-IMU time offset online (monocular phone path) by
+    /// matching frame-to-frame visual rotations with the gyroscope, and shift
+    /// later frame timestamps by it. Read by the `slam-rs-web` session, not by
+    /// the core. Adapted from visloc-rs `bindings/wasm/src/sync.rs`.
+    #[serde(rename = "port.online_time_sync")]
+    pub port_online_time_sync: bool,
+    /// Centre Basalt's zero-order hold on each IMU sample by stamping samples
+    /// half a declared period (`imu_update_rate`) later. Basalt holds a
+    /// sample's value over the interval ending at it, a half-period lag that
+    /// is negligible at 200-1000 Hz and biases a 60 Hz phone IMU by 8 ms.
+    #[serde(rename = "port.imu_centered_hold")]
+    pub port_imu_centered_hold: bool,
 
     // ── estimator ───────────────────────────────────────────────────────
     /// Which linearization runs.
@@ -453,6 +475,9 @@ impl Default for VioConfig {
             port_keyframe_solve_deferred: false,
             port_frontend_lag: false,
             port_klt_exit_step_px: None,
+            port_imu_noise_per_step: false,
+            port_online_time_sync: false,
+            port_imu_centered_hold: false,
 
             vio_linearization_type: LinearizationType::AbsQr,
             vio_sqrt_marg: true,

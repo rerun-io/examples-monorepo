@@ -411,7 +411,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     /// world frame, projected onto the horizontal plane.
     ///
     /// Camera 0 exists: [`SqrtKeypointVio::new`] refuses a rig of fewer than
-    /// two cameras.
+    /// one camera.
     fn forward_vector_2d(&self, frame_id: FrameId) -> Result<(S, S), EstimatorError> {
         let t_w_i: Se3<S> = self.keyframe_pose(frame_id)?;
         let t_w_c0: Se3<S> = t_w_i * self.ba.calib.t_i_c[0];

@@ -10,6 +10,55 @@ use kornia_staging_sensors::SensorError;
 use kornia_staging_sensors::imu::ImuNoise;
 use kornia_staging_sensors::imu::IntegratedImuMeasurement;
 use nalgebra::Vector3;
+/// Continuous-time noise densities squared (`σ²` in `(m/s²)²·s` and
+/// `(rad/s)²·s`) for [`accumulate_to_with`]'s per-step noise.
+#[derive(Debug, Clone, Copy)]
+pub struct NoiseDensities<S: Scalar> {
+    /// Accelerometer white-noise density squared, per axis.
+    pub accel: Vector3<S>,
+    /// Gyroscope white-noise density squared, per axis.
+    pub gyro: Vector3<S>,
+}
+
+/// The discrete covariance a step of `dt_ns` gets so that `J·Σ·Jᵀ`, with `J`
+/// proportional to `dt`, adds `density² · dt`: `Σ = density² / dt`.
+/// Adapted from visloc-rs (`ImuPreintegrator::with_per_step_noise`, MIT OR Apache-2.0).
+fn per_step_noise<S: Scalar>(
+    densities: &NoiseDensities<S>,
+    dt_ns: i64,
+    fallback: &ImuNoise<S>,
+) -> Result<ImuNoise<S>, SensorError> {
+    if dt_ns <= 0 {
+        return Ok(*fallback);
+    }
+    let inv_dt: S = S::from_literal(1e9 / dt_ns as f64);
+    ImuNoise::new(densities.accel * inv_dt, densities.gyro * inv_dt)
+}
+
+/// [`accumulate_to`] with optional per-step noise (`port.imu_noise_per_step`).
+/// `None` is exactly [`accumulate_to`].
+///
+/// # Errors
+/// As [`accumulate_to`].
+pub fn accumulate_to_with<S: Scalar>(
+    measurement: &mut IntegratedImuMeasurement<S>,
+    pending: Option<Popped<S>>,
+    pop: impl FnMut() -> Option<Popped<S>>,
+    skip_past_ns: i64,
+    until_ns: i64,
+    noise: &ImuNoise<S>,
+    densities: Option<&NoiseDensities<S>>,
+) -> Result<Option<Popped<S>>, AccumulateError> {
+    accumulate_inner(
+        measurement,
+        pending,
+        pop,
+        skip_past_ns,
+        until_ns,
+        Some(noise),
+        densities,
+    )
+}
 
 pub(crate) fn noise_from_calibration<S: Scalar>(
     calib: &Calibration<S>,
@@ -81,7 +130,15 @@ pub fn accumulate_to<S: Scalar>(
     until_ns: i64,
     noise: &ImuNoise<S>,
 ) -> Result<Option<Popped<S>>, AccumulateError> {
-    accumulate_inner(measurement, pending, pop, skip_past_ns, until_ns, Some(noise))
+    accumulate_inner(
+        measurement,
+        pending,
+        pop,
+        skip_past_ns,
+        until_ns,
+        Some(noise),
+        None,
+    )
 }
 
 /// Kinematic-only counterpart to [`accumulate_to`] for frontend pose prediction,
@@ -93,7 +150,15 @@ pub fn accumulate_state_to<S: Scalar>(
     skip_past_ns: i64,
     until_ns: i64,
 ) -> Result<Option<Popped<S>>, AccumulateError> {
-    accumulate_inner(measurement, pending, pop, skip_past_ns, until_ns, None)
+    accumulate_inner(
+        measurement,
+        pending,
+        pop,
+        skip_past_ns,
+        until_ns,
+        None,
+        None,
+    )
 }
 
 fn accumulate_inner<S: Scalar>(
@@ -103,9 +168,13 @@ fn accumulate_inner<S: Scalar>(
     skip_past_ns: i64,
     until_ns: i64,
     noise: Option<&ImuNoise<S>>,
+    densities: Option<&NoiseDensities<S>>,
 ) -> Result<Option<Popped<S>>, AccumulateError> {
     if until_ns <= skip_past_ns {
-        return Err(AccumulateError::NonMonotonicFrames { t0_ns: skip_past_ns, t1_ns: until_ns });
+        return Err(AccumulateError::NonMonotonicFrames {
+            t0_ns: skip_past_ns,
+            t1_ns: until_ns,
+        });
     }
     if skip_past_ns != measurement.start_timestamp_ns() {
         return Err(AccumulateError::StartTimeMismatch {
@@ -113,19 +182,28 @@ fn accumulate_inner<S: Scalar>(
             t0_ns: skip_past_ns,
         });
     }
-    let step = |m: &mut IntegratedImuMeasurement<S>, t: i64, a: &Vector3<S>, g: &Vector3<S>| {
-        match noise {
-            Some(n) => m.integrate_calibrated(t, a, g, n),
-            None => m.integrate_calibrated_state_only(t, a, g),
+    let step = |m: &mut IntegratedImuMeasurement<S>, t: i64, a: &Vector3<S>, g: &Vector3<S>| match (
+        noise, densities,
+    ) {
+        (Some(n), Some(d)) => {
+            let dt = t - m.start_timestamp_ns() - m.dt_ns();
+            let step = per_step_noise(d, dt, n)?;
+            m.integrate_calibrated(t, a, g, &step)
         }
+        (Some(n), None) => m.integrate_calibrated(t, a, g, n),
+        (None, _) => m.integrate_calibrated_state_only(t, a, g),
     };
     let mut pending: Option<Popped<S>> = pending.or_else(&mut pop);
     while let Some((t_ns, _, _)) = pending {
-        if t_ns > skip_past_ns { break; }
+        if t_ns > skip_past_ns {
+            break;
+        }
         pending = pop();
     }
     while let Some((t_ns, gyro, accel)) = pending {
-        if t_ns > until_ns { break; }
+        if t_ns > until_ns {
+            break;
+        }
         step(measurement, t_ns, &accel, &gyro)?;
         pending = pop();
     }
@@ -139,7 +217,11 @@ fn accumulate_inner<S: Scalar>(
 }
 
 fn eigen_dummy_precision<S: Scalar>() -> S {
-    S::from_literal(if std::mem::size_of::<S>() == 4 { 1e-5 } else { 1e-12 })
+    S::from_literal(if std::mem::size_of::<S>() == 4 {
+        1e-5
+    } else {
+        1e-12
+    })
 }
 
 /// Fires the near-antiparallel warning in [`gravity_from_first_accel`] once per

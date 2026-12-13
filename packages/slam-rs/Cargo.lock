@@ -6787,6 +6787,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "slam-rs-web"
+version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "serde_json",
+ "slam-rs",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "slotmap"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
