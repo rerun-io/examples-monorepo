@@ -112,10 +112,8 @@ pub struct Vio<S: Scalar = f32> {
     lag_worker: Option<rayon::ThreadPool>,
     /// What [`Self::with_backend`] was given, for [`Self::reset`].
     inputs: Box<VioInputs>,
-    /// Added to every IMU timestamp (`port.imu_centered_hold`): half the
-    /// declared sample period, else 0.
     imu_hold_shift_ns: i64,
-    scale:scale::Window,
+    scale: scale::Window,
 }
 
 /// The construction inputs of a [`Vio`], kept so [`Vio::reset`] can build it again.
@@ -275,11 +273,6 @@ impl<S: Scalar> Vio<S> {
             estimator::SqrtKeypointVio::new(calibration.cast(), config)?;
         #[cfg(feature = "backend")]
         estimator.emit_map_stamps(map_runner.is_some());
-        // Basalt's preintegration holds each sample's value over the interval
-        // that ENDS at its timestamp, a lag of half a sample period: 0.5 ms
-        // at 1 kHz, harmless; 8.3 ms at a phone's 60 Hz, which biases every
-        // frame interval. Stamping samples half a period later centres the
-        // hold on the sample.
         let imu_hold_shift_ns: i64 = if inputs.config.port_imu_centered_hold {
             (0.5e9 / inputs.calibration.imu_update_rate).round() as i64
         } else {
@@ -1050,12 +1043,6 @@ impl<S: Scalar> Vio<S> {
                 VioStatus::NoVisualFeatures
             }
             estimator::FrameOutcome::Measured(stats) => {
-                // A monocular window starts from the IMU alone and has no
-                // landmarks until motion gives a triangulation baseline. Until
-                // the window is visually supported its pose is IMU dead
-                // reckoning, so it is not reported as Tracking (status 3, no
-                // pose). Stereo keeps its old mapping bit for bit.
-                let supported: bool = self.camera_count > 1 || matches!(self.bootstrap, bootstrap::BootstrapPhase::Done(_)) || stats.visually_supported;
                 self.last_stats = Some(stats);
                 // Return the newest state, then the depth feedback.
                 self.publish_state();
@@ -1065,11 +1052,7 @@ impl<S: Scalar> Vio<S> {
                     self.publish_state();
                 }
                 self.publish_depth_guess()?;
-                if supported {
-                    VioStatus::Tracking
-                } else {
-                    VioStatus::NoVisualFeatures
-                }
+                VioStatus::Tracking
             }
         };
 

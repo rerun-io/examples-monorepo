@@ -92,11 +92,6 @@ struct LmDamping<S: Scalar> {
 /// The compile-time Nielsen escalation constants, both 2.0.
 const VEE_FACTOR: f64 = 2.0;
 
-/// Specific-force averaging window for a monocular world start (0.5 s, as
-/// visloc-rs): long enough to average a 60 Hz IMU's white noise down by 5x,
-/// short enough that the user's "hold still" second covers it.
-const MONO_GRAVITY_WINDOW_NS: i64 = 500_000_000;
-
 /// Minimum landmark support for a world start or a deferred keyframe solve.
 pub(crate) const MIN_LANDMARK_SUPPORT: usize = 10;
 
@@ -302,7 +297,8 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     ///
     /// Sets the square-root gauge prior on the first state: `sqrt(init_pose_weight)`
     /// on indices 0 to 2 and on index 5 alone, and `sqrt(init_ba_weight)` /
-    /// `sqrt(init_bg_weight)` on 9 to 11 and 12 to 14 (D18). Roll and
+    /// `sqrt(init_bg_weight)` on 9 to 11 and 12 to 14 (D18). Handheld mono
+    /// instead matches the gyro-first bias order of the state. Roll and
     /// pitch (3 and 4) are left free because gravity observes them. The
     /// **square root** is what the sqrt branch stores; the Hessian branch
     ///  stores the weight itself and is unreachable here (D13).
@@ -333,10 +329,6 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 max_kfs: config.vio_max_kfs,
             });
         }
-        // One camera is the monocular-inertial mode: no first-frameset stereo
-        // landmarks, the world starts from the IMU alone and landmarks come
-        // from keyframe-to-keyframe triangulation on IMU-propagated poses
-        // (upstream Basalt's monocular path; see `process_frame`).
         if calibration.t_i_c.is_empty() {
             return Err(EstimatorError::CameraCountMismatch {
                 expected: 1,
@@ -584,31 +576,12 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             // want one either — the coverage test above found a sample
             // strictly past the frameset and `push_imu` keeps the queue
             // ordered, so the skip stops on a sample at or after it.
-            // A monocular rig (a hand-held phone at 60 Hz) also averages the
-            // specific force over the last `MONO_GRAVITY_WINDOW_NS` before the
-            // frameset: one noisy sample of a hand that is only roughly still
-            // tilts the world by a few degrees (visloc-rs "first attitude",
-            // simplified: no gyro de-rotation, the device is at rest).
-            let monocular_start: bool = self.ba.calib.t_i_c.len() == 1;
-            let mut accel_sum: Vector3<S> = Vector3::zeros();
-            let mut accel_count: usize = 0;
             let accel: Vector3<S> = loop {
                 match self.pending {
                     Some((t_ns, _, accel)) if t_ns >= frame.t_ns => break accel,
-                    Some((t_ns, _, accel)) => {
-                        if monocular_start && frame.t_ns - t_ns <= MONO_GRAVITY_WINDOW_NS {
-                            accel_sum += accel;
-                            accel_count += 1;
-                        }
-                        self.pending = self.pop_calibrated();
-                    }
+                    Some(_) => self.pending = self.pop_calibrated(),
                     None => return Err(EstimatorError::ImuQueueRanDry { t_ns: frame.t_ns }),
                 }
-            };
-            let accel: Vector3<S> = if monocular_start {
-                (accel_sum + accel) / S::from_literal((accel_count + 1) as f64)
-            } else {
-                accel
             };
 
             let (initial_pose, vel_w_i_init): (Se3<S>, Vector3<S>) = match self.initial_state {
@@ -628,9 +601,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                     // zero velocity, zero translation, and the rotation that
                     // takes the measured acceleration onto +Z.
                     let initial_pose = Se3::new(gravity_from_first_accel(&accel), Vector3::zeros());
-                    if self.ba.calib.t_i_c.len() > 1
-                        && self.count_initial_landmarks(&frame, initial_pose)? < MIN_LANDMARK_SUPPORT
-                    {
+                    if self.count_initial_landmarks(&frame, initial_pose)? < MIN_LANDMARK_SUPPORT {
                         self.frame_count += 1;
                         self.prev_frame = Some(frame);
                         return Ok(FrameOutcome::NoVisualFeatures);

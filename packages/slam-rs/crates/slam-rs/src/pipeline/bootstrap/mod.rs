@@ -628,7 +628,7 @@ impl BootstrapPhase {
         config: &VioConfig,
         calibration: &Calibration<f64>,
     ) -> Result<Self, VioError> {
-        if config.vio_bootstrap != VioBootstrap::Inertial {
+        if calibration.camera_count() != 1 && config.vio_bootstrap != VioBootstrap::Inertial {
             return Ok(Self::Off);
         }
         if config.port_frontend_lag {
