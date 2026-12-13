@@ -279,7 +279,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 std::mem::swap(b, b_trial);
                 error_total = error_after;
 
-                if lm_converged(f_diff, step_norminf, S::from_literal(STEP_TOLERANCE)) {
+                if lm_converged(f_diff, step_norminf) {
                     termination = Some(LmTermination::Converged);
                 }
                 continue;

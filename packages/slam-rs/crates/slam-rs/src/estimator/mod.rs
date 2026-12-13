@@ -121,9 +121,9 @@ impl<S: Scalar> LmDamping<S> {
 }
 
 /// Shared convergence predicate for the window and frame-update schedules.
-fn lm_converged<S: Scalar>(f_diff: S, step_norminf: S, step_tol: S) -> bool {
+fn lm_converged<S: Scalar>(f_diff: S, step_norminf: S) -> bool {
     (f_diff > S::zero() && f_diff < S::from_literal(optimize::FUNCTION_TOLERANCE))
-        || step_norminf < step_tol
+        || step_norminf < S::from_literal(optimize::STEP_TOLERANCE)
 }
 
 /// `SqrtKeypointVioEstimator<Scalar>`.

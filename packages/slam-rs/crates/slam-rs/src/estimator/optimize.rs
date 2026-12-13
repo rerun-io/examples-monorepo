@@ -68,26 +68,8 @@ impl<S: Scalar> Default for OptimizeScratch<S> {
 /// The two hard-coded convergence constants, which are **not**
 /// config fields.
 pub(super) const FUNCTION_TOLERANCE: f64 = 1e-6;
-/// Step infinity-norm convergence threshold for `f64` solves.
+/// Step infinity-norm convergence threshold for both `f32` and `f64` solves.
 pub(super) const STEP_TOLERANCE: f64 = 1e-4;
-/// Step infinity-norm convergence threshold for `f32` solves (~1 mm / 0.06 deg),
-/// sitting cleanly above `f32` QR/Cholesky noise while matching full accuracy.
-pub(super) const STEP_TOLERANCE_F32: f64 = 1e-3;
-
-/// Speed (m/s) and keyframe-span (m) thresholds below which the entire sliding
-/// window is stationary so LM keeps the tighter `1e-4` step tolerance without
-/// triggering on brief pauses during moving trajectories.
-const STATIONARY_SPEED_M_S: f64 = 0.02;
-const STATIONARY_SPAN_M: f64 = 0.02;
-
-#[inline]
-pub(super) fn step_tolerance<S: Scalar>(cameras: usize, stationary: bool) -> S {
-    if !stationary && cameras >= 2 && std::mem::size_of::<S>() == std::mem::size_of::<f32>() {
-        S::from_literal(STEP_TOLERANCE_F32)
-    } else {
-        S::from_literal(STEP_TOLERANCE)
-    }
-}
 
 /// `H.diagonal().segment<POSE_SIZE>(idx).array() = 1e20`, the value
 /// `vio_fix_long_term_keyframes` pins a long-term keyframe's rows with.
@@ -407,25 +389,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                     damping.accept(relative_decrease);
                     it += 1;
 
-                    let stationary_v2: S =
-                        S::from_literal(STATIONARY_SPEED_M_S * STATIONARY_SPEED_M_S);
-                    let stationary_d2: S = S::from_literal(STATIONARY_SPAN_M * STATIONARY_SPAN_M);
-                    let stationary: bool = ba.frame_poses.len() >= 2
-                        && ba.frame_states.values().next_back().is_some_and(|latest| {
-                            let anchor = latest.state().t_w_i.translation;
-                            ba.frame_states.values().all(|s| {
-                                s.state().vel_w_i.norm_squared() < stationary_v2
-                                    && (s.state().t_w_i.translation - anchor).norm_squared()
-                                        < stationary_d2
-                            }) && ba.frame_poses.values().all(|p| {
-                                (p.pose().translation - anchor).norm_squared() < stationary_d2
-                            })
-                        });
-                    if lm_converged(
-                        f_diff,
-                        step_norminf,
-                        step_tolerance::<S>(ba.cameras().len(), stationary),
-                    ) {
+                    if lm_converged(f_diff, step_norminf) {
                         termination = Some(LmTermination::Converged);
                     }
                     // leave the inner loop and re-linearize.
@@ -783,13 +747,5 @@ mod tests {
         assert!(inc[0].is_finite());
         assert_eq!(lm.lambda, 40.0);
         assert_eq!(lm.lambda_vee, 4.0);
-    }
-
-    #[test]
-    fn stationary_window_keeps_tight_lm_step_tolerance() {
-        assert_eq!(step_tolerance::<f32>(2, false), STEP_TOLERANCE_F32 as f32);
-        assert_eq!(step_tolerance::<f32>(2, true), STEP_TOLERANCE as f32);
-        assert_eq!(step_tolerance::<f32>(1, false), STEP_TOLERANCE as f32);
-        assert_eq!(step_tolerance::<f64>(2, false), STEP_TOLERANCE);
     }
 }
