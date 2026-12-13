@@ -25,7 +25,7 @@ pub const EXTENSION: Extension = Extension {
 fn register_depth_video(app: &mut re_viewer::App) -> anyhow::Result<()> {
     app.with_render_ctx_mut(|c| {
         c.renderers_mut()
-            .register::<color_cloud::ColorDepthCloudRenderer>()
+            .register::<color_cloud::ColorDepthCloudRenderer>();
     })
     .context("the DepthVideoStream visualizer needs a wgpu render context")?;
     let (name, refl) = archetype::reflection();

@@ -78,7 +78,9 @@ pub fn color_reference_ui(
     _: &ComponentDescriptor,
     value: &mut MaybeMutRef<'_, EntityPathComp>,
 ) -> egui::Response {
-    let label = |p: &str| if p.is_empty() { "Colormap" } else { p };
+    fn label(p: &str) -> &str {
+        if p.is_empty() { "Colormap" } else { p }
+    }
     let MaybeMutRef::MutRef(value) = value else {
         return ui.label(label(value.0.as_str()));
     };
@@ -496,7 +498,9 @@ fn execute(
         }
     }
     let (radius, mut draw_data) = (re_view::SIZE_BOOST_IN_POINTS_FOR_POINT_OUTLINES, Vec::new());
-    let draw_err = |e| ViewSystemExecutionError::DrawDataCreationError(Arc::new(e));
+    fn draw_err<E: std::error::Error + Send + Sync + 'static>(e: E) -> ViewSystemExecutionError {
+        ViewSystemExecutionError::DrawDataCreationError(Arc::new(e))
+    }
     if !clouds.is_empty() {
         let c = DepthClouds {
             clouds,
@@ -662,7 +666,7 @@ mod tests {
             Some(DepthMapping::new(0.1, 10.0, None, true).unwrap()),
         ] {
             let mut env = Env::new();
-            env.add(&chunk(&frame_rows(0..2, |f| f as i64)));
+            env.add(&chunk(&frame_rows(0..2, |f| i64::try_from(f).unwrap())));
             let draw = |e: &mut Env| {
                 let res = e.cache.depth(
                     &e.db,

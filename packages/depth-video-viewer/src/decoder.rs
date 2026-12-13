@@ -60,12 +60,13 @@ fn decode_av1_sample<D: AsRef<[u8]> + Send + Sync + 'static>(
         };
         loop {
             match dec.get_picture() {
-                Ok(pic) if shown.replace(pic).is_some() => {
-                    return Err(DecodeError::Mapping(
-                        "AV1 sample produced multiple pictures".into(),
-                    ));
+                Ok(pic) => {
+                    if shown.replace(pic).is_some() {
+                        return Err(DecodeError::Mapping(
+                            "AV1 sample produced multiple pictures".into(),
+                        ));
+                    }
                 }
-                Ok(_) => {}
                 Err(dav1d::Error::Again) => break,
                 Err(e) => return Err(e.into()),
             }
@@ -311,7 +312,9 @@ mod tests {
             .spawn()
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        frames.iter().for_each(|f| stdin.write_all(f).unwrap());
+        for f in frames {
+            stdin.write_all(f).unwrap();
+        }
         drop(stdin);
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success());

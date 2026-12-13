@@ -31,7 +31,7 @@ pub fn decode<K, D: AsRef<[u8]>>(
 pub fn y4m_luma(output: &[u8]) -> Result<LumaFrame, DecodeError> {
     let bad = || DecodeError::Ffmpeg("expected one complete Y4M frame".into());
     let i = output.iter().position(|&b| b == b'\n').ok_or_else(bad)?;
-    let header = std::str::from_utf8(&output[..i]).map_err(|_| bad())?;
+    let header = std::str::from_utf8(&output[..i]).ok().ok_or_else(bad)?;
     let data = output[i + 1..].strip_prefix(b"FRAME\n").ok_or_else(bad)?;
     let mut fields = header.split_whitespace();
     if fields.next() != Some("YUV4MPEG2") {
@@ -95,16 +95,16 @@ fn run(
                 .stderr(Stdio::piped())
                 .spawn()?,
         );
-        let mut stdin = child.0.stdin.take().unwrap();
-        let stdout = child.0.stdout.take().unwrap();
-        let mut stderr = child.0.stderr.take().unwrap();
+        let mut stdin = child.0.stdin.take().expect("piped stdin");
+        let stdout = child.0.stdout.take().expect("piped stdout");
+        let mut stderr = child.0.stderr.take().expect("piped stderr");
         let (tx, rx) = mpsc::sync_channel::<io::Result<()>>(3);
-        let (t1, t2) = (tx.clone(), tx.clone());
+        let (t1, t2, out_ref, diag_ref) = (tx.clone(), tx.clone(), &mut output, &mut diag);
         scope.spawn(move || drop(t1.send(input.into_iter().try_for_each(|u| stdin.write_all(u)))));
         scope.spawn(move || {
             let res = stdout
                 .take(limit as u64 + 1)
-                .read_to_end(&mut output)
+                .read_to_end(out_ref)
                 .and_then(|n| {
                     (n <= limit)
                         .then_some(())
@@ -116,13 +116,14 @@ fn run(
             let res = stderr
                 .by_ref()
                 .take(65536)
-                .read_to_end(&mut diag)
+                .read_to_end(diag_ref)
                 .and_then(|_| io::copy(&mut stderr, &mut io::sink()).map(|_| ()));
             drop(tx.send(res));
         });
         for _ in 0..3 {
             rx.recv_timeout(timeout.saturating_sub(start.elapsed()))
-                .map_err(|_| timed_out())??;
+                .ok()
+                .ok_or_else(timed_out)??;
         }
         while start.elapsed() < timeout {
             if let Some(status) = child.0.try_wait()? {

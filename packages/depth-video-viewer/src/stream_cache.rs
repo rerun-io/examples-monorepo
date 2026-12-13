@@ -4,6 +4,7 @@ use crate::codes::DepthMapping;
 use crate::decoder::{DecodeError, LumaFrame, Sample, StreamDecoder, is_keyframe};
 use anyhow::{Context as _, ensure};
 use re_viewer::external::{
+    arrow::buffer::ScalarBuffer,
     re_chunk_store::{ChunkStoreEvent, ChunkTrackingMode, LatestAtQuery, RangeQuery},
     re_entity_db::EntityDb,
     re_log_types::{
@@ -57,7 +58,7 @@ fn read_samples(
     tl: TimelineName,
     range: AbsoluteTimeRange,
     tracking: ChunkTrackingMode,
-) -> (Vec<Sample<SampleKey, Blob>>, bool) {
+) -> (Vec<Sample<SampleKey, ScalarBuffer<u8>>>, bool) {
     let comp = Field::Sample.component();
     let storage = db.storage_engine();
     let res = storage
