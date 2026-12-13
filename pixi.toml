@@ -1901,6 +1901,13 @@ CARGO_INCREMENTAL = "0"
 # Make pixi's pkg-config files (libudev.pc) visible to cargo builds.
 PKG_CONFIG_PATH = "${CONDA_PREFIX}/lib/pkgconfig"
 
+# C dependencies compile with the env's gcc: see [feature.canonical-viewer.target.linux-64.activation.env].
+[feature.gsplat-rust-renderer.target.linux-64.activation.env]
+CC_x86_64_unknown_linux_gnu = "x86_64-conda-linux-gnu-cc"
+
+[feature.gsplat-rust-renderer.target.linux-aarch64.activation.env]
+CC_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-cc"
+
 # ── Download tasks ───────────────────────────────────────────────────────
 # nerfbaselines HF data: datasets from nerfbaselines/nerfbaselines-data
 # (blender/<scene>.zip), pretrained from nerfbaselines/nerfbaselines
@@ -2029,6 +2036,13 @@ CARGO_PROFILE_DEV_DEBUG = "0"
 CARGO_PROFILE_TEST_DEBUG = "0"
 CARGO_INCREMENTAL = "0"
 PKG_CONFIG_PATH = "${CONDA_PREFIX}/lib/pkgconfig"
+
+# C dependencies compile with the env's gcc: see [feature.canonical-viewer.target.linux-64.activation.env].
+[feature.depth-video-viewer.target.linux-64.activation.env]
+CC_x86_64_unknown_linux_gnu = "x86_64-conda-linux-gnu-cc"
+
+[feature.depth-video-viewer.target.linux-aarch64.activation.env]
+CC_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-cc"
 
 # Call the env's cargo-fmt/cargo-clippy directly (see gsplat-rust-check for why). The crate builds against the canonical
 # viewer's patched Rerun checkout (its Cargo.toml `[patch]` sections), which canonical-viewer-prepare writes.
@@ -2741,6 +2755,13 @@ PYREFLY_EXTRA_ARGS = "--search-path tests"
 # than a second copy of the build task. Not a `lib_core.*` glob: that would also
 # match the `lib_core.d` dep-info file cargo writes beside it.
 CORE_CDYLIB = "lib_core.so"
+
+# C dependencies compile with the env's gcc: see [feature.canonical-viewer.target.linux-64.activation.env].
+[feature.slam-rs.target.linux-64.activation.env]
+CC_x86_64_unknown_linux_gnu = "x86_64-conda-linux-gnu-cc"
+
+[feature.slam-rs.target.linux-aarch64.activation.env]
+CC_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-cc"
 
 # macOS writes the cdylib as `lib_core.dylib`; the import name keeps the `.so`
 # suffix, which is what CPython looks for on macOS as well as on Linux. A

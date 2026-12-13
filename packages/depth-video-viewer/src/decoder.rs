@@ -372,6 +372,19 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn hevc_returns_native_luma_and_rejects_bad_y4m() {
+        // conda-forge's linux-aarch64 x265 is 8-bit only; test only supported pixel formats.
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-h", "encoder=libx265"])
+            .output()
+            .unwrap();
+        let help = String::from_utf8_lossy(&out.stdout);
+        let supported: Vec<_> = help
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("Supported pixel formats:"))
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        assert!(supported.contains(&"gray"), "{supported:?}");
         for (fmt, bits) in [
             ("gray", 8),
             ("gray10le", 10),
@@ -381,6 +394,9 @@ mod tests {
             ("yuv420p10le", 10),
             ("yuv420p12le", 12),
         ] {
+            if !supported.contains(&fmt) {
+                continue;
+            }
             let mut input: Vec<u8> = if bits == 8 {
                 (0..4096_u16).map(|i| i as u8).collect()
             } else {
