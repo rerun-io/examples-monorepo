@@ -20,11 +20,12 @@ for an output directory asked for a workspace nobody would fill.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal, TypeAlias
 
-from serde import serde
+from serde import field, serde
 
 from colsfm import RESOURCES_DIR
 from colsfm.ba_backend import BaBackend, BaExecutionPlan, resolve_ba_plan
@@ -101,6 +102,34 @@ class SelectionOptions:
             `<input_dir>/frames_meta.json`.
         """
         return self.input_dir / FRAMES_META_NAME
+
+
+@serde(deny_unknown_fields=True)
+@dataclass(frozen=True, slots=True)
+class ViBaOptions:
+    """Closing Ceres solve. Calibrated rigs already set metric scale."""
+
+    optimize_scale: bool = False
+    optimize_gravity: bool = True
+    optimize_imu_from_cam: bool = False
+    optimize_bias: bool = True
+    bias_prior_sigma_gyro: float = 0.05
+    bias_prior_sigma_accel: float = 0.5
+    integration_noise_density: float = 0.001
+    max_condition_number: float = 1e10
+    max_imu_gap_s: float = 5.0
+    max_num_iterations: int = 30
+
+    def __post_init__(self) -> None:
+        for sigma in (self.bias_prior_sigma_gyro, self.bias_prior_sigma_accel):
+            if not math.isfinite(sigma) or sigma <= 0:
+                raise ValueError("IMU bias prior sigma must be finite and positive")
+        if not math.isfinite(self.max_imu_gap_s) or self.max_imu_gap_s <= 0:
+            raise ValueError("max_imu_gap_s must be finite and positive")
+        if not math.isfinite(self.integration_noise_density) or self.integration_noise_density < 0:
+            raise ValueError("integration_noise_density must be finite and nonnegative")
+        if self.max_num_iterations < 1:
+            raise ValueError("max_num_iterations must be positive")
 
 
 @serde
@@ -268,6 +297,9 @@ class PipelineOptions:
     (MSD MGO07 SE(3) ATE 1.33 vs 2.08 cm with twice the points; Galileo 4.48 vs 5.17 mm, 226 vs 224 registered) at
     about 1.4x LightGlue+'s per-pair time (20.9 vs 14.6 ms on the 5090). `raco` (LightGlue+) remains the matcher
     trained on these descriptors and the one with per-match scores for SSC."""
+    use_imu: bool = field(default=False, skip_if_false=True)
+    """Add a closing Ceres visual-inertial solve when both IMU streams are available."""
+    vi_ba: ViBaOptions = field(default=ViBaOptions(), skip_if_default=True)
     inference_runtime: InferenceRuntime = "tensorrt"
     """What runs the `raco` and `flexglue` graphs: TensorRT engines on the GPU, or the same graphs on ONNX Runtime's CPU
     provider, with the frames decoded on the CPU: a run (or a test lane) with no GPU and no engine."""
