@@ -17,6 +17,10 @@ target/release/slam-rs replay --catalog "$SLAM_RS_CATALOG_URL" \
   --config configs/msdmg_config.json --out slam_rs.csv --out-vio slam_rs_vio.csv --summary summary.json
 ```
 
+To build without network later, fill the cargo registry once while online with
+`pixi run -e slam-rs bash -c 'cd packages/slam-rs && cargo fetch --locked'` (after the patch step); `--offline`
+then finds every crate, including aws-lc-rs, which a plain `--offline` build on a fresh registry cannot.
+
 `--dataset` is the catalog dataset that holds the segment, under whatever name the catalog
 gives it. `--config` is a VIO config JSON: the dataset's file in `configs/` (`slam.toml` maps
 each dataset to one) runs as is. For a profile overlay, write the resolved text, e.g.
