@@ -198,7 +198,7 @@ STAGE_CARDS: Final[dict[StageName, StageCard]] = {
     "matching": StageCard(
         title="4 · Matching",
         computes=(
-            "Runs the selected matcher (hybrid by default; FlexGlue on `--matching-backend flexglue`, LightGlue+ on `--matching-backend raco`) over every selected pair, verifies each match set with COLMAP's two-view geometry "
+            "Runs the selected matcher (hybrid by default; FlexGlue on `--matching-backend flexglue`) over every selected pair, verifies each match set with COLMAP's two-view geometry "
             "estimator, subsamples the inliers over an image-space grid, and writes both into the database."
         ),
         replaces="`feature_matcher_main`",

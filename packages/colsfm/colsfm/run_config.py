@@ -110,7 +110,7 @@ class PipelineOptions:
     """Everything one run needs, mirroring `CusfmRunner`'s constructor arguments.
 
     The defaults are the **fast full pipeline** (NOTES.md decision 17, 2026-09-06):
-    `--features-backend raco --matching-backend raco --ba-backend caspar
+    `--features-backend raco --matching-backend hybrid --ba-backend caspar
     --optimize-extrinsics --loop-closure`, CASPAR alone (no closing Ceres solve) and the
     regularised refinement. Every field below says what its own ablation costs, and
     this class is also the CLI's help text, so the two cannot drift.
