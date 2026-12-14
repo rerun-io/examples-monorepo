@@ -20,7 +20,7 @@ from numpy import ndarray
 from serde import SerdeError, from_dict, serde
 from serde.json import from_json
 
-from dataforge.gsi.source import SIDES, VIEWS, Episode, static_value
+from dataforge.gsi.source import SIDES, VIEWS, Episode, episode_start_ns, static_value
 
 EPISODE_ID_RE: re.Pattern[str] = re.compile(r"[A-Za-z0-9_-]+")
 """A GSI episode id (``ep_<24 hex>`` in the release): one file-name component that no glob or path can widen."""
@@ -283,7 +283,7 @@ def read_extras(store: rrc.ChunkStore, rrd: Path, track: Episode, manifest: Mani
 
 def check_yield_index(store: rrc.ChunkStore, track: Episode, rrd: Path) -> None:
     """The yield index repeats the frame clock and the usable flags; raise where it does not."""
-    start_ns: int = int(static_value(store, "/__properties/episode", "start_ns")[0])
+    start_ns: int = episode_start_ns(store)
     source_start: int = int(static_value(store, "/__properties/episode", "source_frame_start")[0])
     frames: Int64[ndarray, "f"] = np.asarray(static_value(store, "/meta/yield_index", "frame_idx"), dtype=np.int64)
     capture: Int64[ndarray, "f"] = np.asarray(static_value(store, "/meta/yield_index", "t_ns"), dtype=np.int64)

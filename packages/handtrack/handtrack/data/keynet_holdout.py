@@ -26,7 +26,7 @@ from handtrack.data.gsi_holdout_cuts import GSI_HOLDOUT_CUTS, GSI_HOLDOUT_SEGMEN
 from handtrack.data.hocap import HOCAP, HOCAP_HOLDOUT_CUTS, HOCAP_HOLDOUT_SEGMENTS
 from handtrack.data.keynet_holdout_cuts import HOLDOUT_CUTS, HOLDOUT_SEGMENTS, HoldoutCut
 from handtrack.data.keynet_rerun import NVDEC_SLICE, KeyNetCutter, SegmentTruth, coco3d_truth, hand_model_truth, keynet_finish, palm_coefficients
-from handtrack.data.rerun_source import DATASET_SPECS
+from handtrack.data.rerun_source import DATASET_SPECS, frame_clock
 from handtrack.data.stream import KeyNetAugment, KeyNetSamples, evaluation_augment, sample_count, select_samples
 from handtrack.train.source import KeyNetValidation
 
@@ -92,10 +92,11 @@ def load_holdout(catalog_url: str, device: torch.device, datasets: tuple[str, ..
             wanted.setdefault((segments[cut.segment], cut.camera), []).extend(cut.frames)
         images: dict[tuple[str, int, int], Tensor] = {}
         entities: list[str] = [f"{camera}/pinhole/video" for camera in DATASET_SPECS[name][0]]
-        indexes = read_video_indexes(dataset, sorted({segment for segment, _ in wanted}), entities, "frame_index")
+        clock: str = frame_clock(dataset)
+        indexes = read_video_indexes(dataset, sorted({segment for segment, _ in wanted}), entities, clock)
         for (segment, camera), frames in wanted.items():  # as SegmentNvdecDecoder.decode: frame_index -> sample, NVDEC_SLICE frames a call
             stream = indexes[segment][camera]
-            decoder = open_decoders(dataset, segment, [stream.entity], "frame_index", device, streams=[stream])[0]
+            decoder = open_decoders(dataset, segment, [stream.entity], clock, device, streams=[stream])[0]
             values: list[int] = sorted(set(frames))
             positions: list[int] = (np.searchsorted(decoder.index.times, values, side="right") - 1).tolist()
             for first in range(0, len(values), NVDEC_SLICE):

@@ -1,12 +1,12 @@
-"""GSI RoboCap-10k, reading side: an episode rrd as exoego:v2 base chunks, and one episode's hands, poses and calibration.
+"""GSI RoboCap-10k, reading side: an episode rrd's rig as exoego:v2 base chunks, and one episode's hands, poses and calibration.
 
 GSI's cameras are FLU and its rig frame is left_front's FLU body frame; exoego:v2 wants RDF cameras and an identity
-reference camera, so ``base_stream``'s lenses turn every pinhole, ``rig_T_cam`` and the rig to left_front's RDF frame
-without decoding a sample. ``read_episode`` reads the hands, the SLAM poses and the calibration column-wise for the
-derived layers (``dataforge.gsi.layers``). See docs/gsi-robocap.md.
+reference camera, so ``rig_stream``'s lenses turn every pinhole, ``rig_T_cam`` and the rig to left_front's RDF frame.
+The videos stay in GSI's file: the base layer points at them (``dataforge.gsi.layers``). ``read_episode`` reads the
+hands, the SLAM poses and the calibration column-wise for the derived layers. See docs/gsi-robocap.md.
 
 Reads go through the rrd's footer (``episode_streams``): a filtered stream then loads only the chunks it keeps, so the
-small columns every reader needs (``shipped_store``) cost a few chunks and the videos are read once, by ``base_stream``.
+small columns every reader needs (``shipped_store``) cost a few chunks and no video sample is read.
 """
 
 from collections.abc import Callable
@@ -15,17 +15,14 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
+import rerun as rr
 import rerun.chunk as rrc
 from jaxtyping import Bool, Float32, Float64, Int64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
 
 from dataforge import hands, schema
-from dataforge.logging_toolkit import (
-    FRAME_INDEX_FIELD,
-    VIDEO_KEYFRAME_COMPONENT,
-    VIDEO_TIME_FIELD,
-)
+from dataforge.logging_toolkit import CAPTURE_TIME_FIELD, FRAME_INDEX_FIELD, VIDEO_TIME_FIELD, index_field
 
 VIEWS: tuple[str, ...] = ("left_front", "right_front", "left_eye", "right_eye", "left_side", "right_side")
 """GSI's views in its calibration order, which fixes ``cam_00`` to ``cam_05``; ``cam_00`` (left_front) is the rig frame."""
@@ -53,25 +50,48 @@ SOURCE_SIZE: tuple[int, int] = (1920, 1080)
 
 
 
-def keyframe_markers(flags: pa.ListArray) -> pa.ListArray:
-    """GSI's ``is_keyframe`` as markers: a ``true`` cell stays, a ``false`` cell becomes null (the row logs no flag).
+FRAME: str = "frame"
+"""GSI's frame clock: ``frame_index`` under GSI's own name, which its video samples carry."""
+FRAME_FIELD: pa.Field = index_field(rr.TimeColumn(FRAME, sequence=np.array([0], dtype=np.int64)), FRAME)
+"""Rerun-derived index field of GSI's ``frame`` sequence timeline."""
 
-    GSI flags every sample, but Rerun reads the flag sparsely (a ``false`` is rejected, and the video is then left
-    un-batched). A lens cannot do this: its selector sees the flags inside the cells, so it could only make ``[null]``.
+
+def gsi_video_path(cam: int) -> str:
+    """GSI's own entity of a view's video and pinhole, in GSI's file."""
+    return f"/camera/{VIEWS[cam]}/image"
+
+
+@dataclass(frozen=True, slots=True)
+class GsiClocks:
+    """Adds GSI's clocks to a chunk on ours: ``capture_time`` = ``video_time`` + ``start_ns`` and ``frame`` = ``frame_index``.
+
+    GSI's videos are indexed on those two only, and a reader takes one index for video and labels together (the
+    video pointer names them, ``write_video_pointers``).
     """
-    offsets: Int64[ndarray, "o"] = flags.offsets.to_numpy().astype(np.int64)  # into flags.values, which a slice keeps whole
-    values: pa.Array = flags.values.slice(int(offsets[0]), int(offsets[-1] - offsets[0]))
-    offsets = offsets - offsets[0]
-    present: Bool[ndarray, "v"] = values.fill_null(False).to_numpy(zero_copy_only=False).astype(bool)
-    first: Bool[ndarray, "r"] = present[np.minimum(offsets[:-1], len(present) - 1)] if len(present) else np.zeros(len(flags), dtype=bool)
-    keyframe: Bool[ndarray, "r"] = (np.diff(offsets) > 0) & first & flags.is_valid().to_numpy(zero_copy_only=False)
-    return pa.ListArray.from_arrays(pa.array(offsets, type=flags.offsets.type), values, type=flags.type, mask=pa.array(~keyframe))
+
+    start_ns: int
+    """``capture_time`` of the episode's first frame (``video_time`` 0)."""
+
+    def __call__(self, chunk: rrc.Chunk) -> list[rrc.Chunk]:
+        names: list[str] = chunk.timeline_names
+        add_capture: bool = schema.TIMELINE in names and schema.CAPTURE_TIMELINE not in names
+        add_frame: bool = schema.FRAME_INDEX in names and FRAME not in names
+        if not (add_capture or add_frame):
+            return [chunk]
+        batch: pa.RecordBatch = chunk.to_record_batch()
+        if add_capture:
+            at: int = batch.schema.get_field_index(schema.TIMELINE)
+            capture: Int64[ndarray, "n"] = np.asarray(batch.column(at).cast(pa.int64())) + self.start_ns
+            batch = batch.add_column(at + 1, CAPTURE_TIME_FIELD, pa.array(capture, type=pa.duration("ns")))
+        if add_frame:
+            at = batch.schema.get_field_index(schema.FRAME_INDEX)
+            batch = batch.add_column(at + 1, FRAME_FIELD, batch.column(at))
+        return rrc.Chunk.from_record_batch(batch)
 
 
 @dataclass(frozen=True, slots=True)
 class Retimer:
-    """Moves a GSI chunk onto the exoego clocks: ``video_time`` from the first frame, ``frame`` renamed ``frame_index``; and
-    keeps ``is_keyframe`` only on the keyframes (``keyframe_markers``).
+    """Moves a GSI chunk onto the exoego clocks: ``video_time`` from the first frame, ``frame`` renamed ``frame_index``.
 
     ``capture_time`` stays. ``source_frame`` goes: it is ``frame`` plus the episode's ``source_frame_start``; so does an SDK ``log_time``. Rows
     without a ``frame`` go too: ``slam.rrd`` logs two such poses besides its one pose per frame.
@@ -84,20 +104,17 @@ class Retimer:
         batch: pa.RecordBatch = chunk.to_record_batch()
         if schema.CAPTURE_TIMELINE not in batch.schema.names:
             return [chunk]
-        if "frame" not in batch.schema.names:
+        if FRAME not in batch.schema.names:
             return []
-        if batch.column("frame").null_count:  # filter copies every column, video samples included: only when a row has to go
-            batch = batch.filter(batch.column("frame").is_valid())
+        if batch.column(FRAME).null_count:  # filter copies every column, video samples included: only when a row has to go
+            batch = batch.filter(batch.column(FRAME).is_valid())
         if batch.num_rows == 0:
             return []
-        index: int = batch.schema.get_field_index("frame")
-        batch = batch.set_column(index, FRAME_INDEX_FIELD, batch.column("frame").cast(pa.int64()))
+        index: int = batch.schema.get_field_index(FRAME)
+        batch = batch.set_column(index, FRAME_INDEX_FIELD, batch.column(FRAME).cast(pa.int64()))
         for dropped in ("source_frame", "log_time", "log_tick"):
             if dropped in batch.schema.names:
                 batch = batch.remove_column(batch.schema.get_field_index(dropped))
-        if VIDEO_KEYFRAME_COMPONENT in batch.schema.names:
-            at: int = batch.schema.get_field_index(VIDEO_KEYFRAME_COMPONENT)
-            batch = batch.set_column(at, batch.schema.field(at), keyframe_markers(batch.column(at)))
         capture: Int64[ndarray, "n"] = np.asarray(batch.column(schema.CAPTURE_TIMELINE).cast(pa.int64()))
         video_time: pa.Array = pa.array(capture - self.t0_ns, type=pa.duration("ns"))
         return rrc.Chunk.from_record_batch(batch.add_column(1, VIDEO_TIME_FIELD, video_time))  # after the row ids
@@ -152,48 +169,35 @@ def shipped_store(streams: Streams) -> rrc.ChunkStore:
 
     Each static chunk (pinholes, ``rig_T_cam``, calibration, properties, the JSON records) and the temporal hands, SLAM rig
     and captions. The temporal ``/camera`` subtree (video samples and keyframe flags) and GSI's own rig pose and trail stay
-    on disk: ``base_stream`` streams the cameras once.
+    on disk.
     """
     static: rrc.LazyChunkStream = streams().filter(is_static=True)
     temporal: rrc.LazyChunkStream = streams().filter(content=["/hand/**", "/slam/rig", "/captions"], is_static=False)
     return rrc.LazyChunkStream.merge(static, temporal).collect()
 
 
-def base_stream(streams: Streams, t0_ns: int) -> rrc.LazyChunkStream:
-    """GSI's cameras, pinholes, videos and SLAM index and meta at their exoego paths, retimed and turned to RDF; no sample is decoded.
+def rig_stream(streams: Streams, t0_ns: int) -> rrc.LazyChunkStream:
+    """GSI's pinholes, ``rig_T_cam`` and SLAM index and meta at their exoego paths, retimed and turned to RDF; no video.
 
-    One streaming pass in GSI's own chunk layout, which is already GOP-sized (66-132 samples per chunk): nothing is
-    materialized or re-chunked, so each video byte is read once and written once. The retime stays a chunk map
-    (``Retimer``): lenses read and write components only, and Rerun 0.44 has no lens or chunk call that reads, renames or
-    drops a timeline. The rig pose, the whole path and the trail are not here: ``write_base_layer`` writes them from the
-    pose track, the pose dense so that a SLAM dropout gets its NaN row (exoego:v2).
+    The rig pose, the whole path and the trail are not here: ``write_base_layer`` writes them from the pose track, the
+    pose dense so that a SLAM dropout gets its NaN row (exoego:v2).
     """
-    retimer: Retimer = Retimer(t0_ns)
-    # Each view's subtree, not ``/camera/**``: RoboCap-10k's one file also carries the rig pose on ``/camera`` itself.
-    cameras: rrc.LazyChunkStream = streams().filter(content=[f"/camera/{view}/**" for view in VIEWS]).flat_map(retimer)
-    pinholes, cameras = cameras.split(components=PINHOLE_COMPONENTS)
-    pinholes = pinholes.map(renamed({f"/camera/{view}/image": schema.pinhole_path(RIG, cam) for cam, view in enumerate(VIEWS)}))
+    pinholes: rrc.LazyChunkStream = streams().filter(content=[gsi_video_path(cam) for cam in range(len(VIEWS))], components=PINHOLE_COMPONENTS, is_static=True)
+    pinholes = pinholes.map(renamed({gsi_video_path(cam): schema.pinhole_path(RIG, cam) for cam in range(len(VIEWS))}))
     pinholes = pinholes.lenses(rrc.MutateLens("Pinhole:camera_xyz", rrc.Selector(".").pipe(rdf_camera_xyz)), output_mode="forward_unmatched")
-    cameras = cameras.map(
-        renamed(
-            {
-                **{f"/camera/{view}": schema.cam_path(RIG, cam) for cam, view in enumerate(VIEWS)},
-                **{f"/camera/{view}/image": schema.video_path(RIG, cam) for cam, view in enumerate(VIEWS)},
-            }
-        )
-    )
+    # Each view's node, not ``/camera``: RoboCap-10k's one file also carries the rig pose on ``/camera`` itself.
+    cameras: rrc.LazyChunkStream = streams().filter(content=[f"/camera/{view}" for view in VIEWS], is_static=True)
+    cameras = cameras.map(renamed({f"/camera/{view}": schema.cam_path(RIG, cam) for cam, view in enumerate(VIEWS)}))
     cameras = cameras.lenses(
         [
             rrc.MutateLens("Transform3D:mat3x3", rrc.Selector(".").pipe(rdf_rig_T_cam_rotation)),
             rrc.MutateLens("Transform3D:translation", rrc.Selector(".").pipe(rdf_rig_T_cam_translation)),
         ],
-        content=[schema.cam_path(RIG, cam) for cam in range(len(VIEWS))],
         output_mode="forward_unmatched",
     )
-
     run: str = schema.run_path(RUN_SOURCE)
     # GSI's /slam/path is not copied: write_base_layer draws the whole path from the pose track, a point per camera frame.
-    slam: rrc.LazyChunkStream = streams().filter(content=["/slam/index", "/slam/meta"]).flat_map(retimer)
+    slam: rrc.LazyChunkStream = streams().filter(content=["/slam/index", "/slam/meta"]).flat_map(Retimer(t0_ns))
     slam = slam.map(renamed({"/slam/index": f"{run}/index", "/slam/meta": f"{run}/meta"}))
     return rrc.LazyChunkStream.merge(pinholes, cameras, slam)
 
@@ -231,11 +235,16 @@ def static_value(store: rrc.ChunkStore, entity: str, component: str) -> list:
     return table.column(next(name for name in table.column_names if name.endswith(component)))[0].as_py()
 
 
+def episode_start_ns(store: rrc.ChunkStore) -> int:
+    """``capture_time`` of the episode's first frame (``video_time`` 0), from GSI's episode properties."""
+    return int(static_value(store, "/__properties/episode", "start_ns")[0])
+
+
 def frame_rows(store: rrc.ChunkStore, entity: str) -> pa.Table:
     """One entity's rows in ``frame`` order; every frame from 0 must be present once."""
-    table: pa.Table = store.reader(index="frame", contents=entity).to_arrow_table()
-    table = table.filter(table.column("frame").is_valid()).sort_by("frame")
-    frames: Int64[ndarray, "f"] = np.asarray(table.column("frame").cast(pa.int64()))
+    table: pa.Table = store.reader(index=FRAME, contents=entity).to_arrow_table()
+    table = table.filter(table.column(FRAME).is_valid()).sort_by(FRAME)
+    frames: Int64[ndarray, "f"] = np.asarray(table.column(FRAME).cast(pa.int64()))
     if not np.array_equal(frames, np.arange(len(frames))):
         raise ValueError(f"{entity}: GSI rows do not cover every frame once")
     return table
@@ -247,9 +256,9 @@ def slam_poses(store: rrc.ChunkStore, entity: str, num_frames: int) -> Float64[n
     Raises:
         ValueError: A frame has two poses, or a pose sits outside the episode's frames.
     """
-    table: pa.Table = store.reader(index="frame", contents=entity).to_arrow_table()
-    table = table.filter(table.column("frame").is_valid())
-    frames: Int64[ndarray, "n"] = np.asarray(table.column("frame").cast(pa.int64()))
+    table: pa.Table = store.reader(index=FRAME, contents=entity).to_arrow_table()
+    table = table.filter(table.column(FRAME).is_valid())
+    frames: Int64[ndarray, "n"] = np.asarray(table.column(FRAME).cast(pa.int64()))
     if len(np.unique(frames)) != len(frames) or frames.min() < 0 or frames.max() >= num_frames:
         raise ValueError(f"{entity}: GSI poses repeat a frame or fall outside frames 0-{num_frames - 1}")
     poses: Float64[ndarray, "f 4 4"] = np.full((num_frames, 4, 4), np.nan)
@@ -292,8 +301,8 @@ def read_episode(store: rrc.ChunkStore, rrd: Path) -> Episode:
     for cam, view in enumerate(VIEWS):
         rig_T_cams[cam, :3, :3] = np.asarray(static_value(store, f"/camera/{view}", "Transform3D:mat3x3"), dtype=np.float64).reshape(3, 3).T
         rig_T_cams[cam, :3, 3] = np.asarray(static_value(store, f"/camera/{view}", "Transform3D:translation"), dtype=np.float64).reshape(3)
-        intrinsics[cam] = np.asarray(static_value(store, f"/camera/{view}/image", "Pinhole:image_from_camera"), dtype=np.float64).reshape(3, 3).T
-        if tuple(np.asarray(static_value(store, f"/camera/{view}/image", "Pinhole:resolution")).reshape(2).astype(int).tolist()) != SOURCE_SIZE:
+        intrinsics[cam] = np.asarray(static_value(store, gsi_video_path(cam), "Pinhole:image_from_camera"), dtype=np.float64).reshape(3, 3).T
+        if tuple(np.asarray(static_value(store, gsi_video_path(cam), "Pinhole:resolution")).reshape(2).astype(int).tolist()) != SOURCE_SIZE:
             raise ValueError(f"{rrd}: {view} is not {SOURCE_SIZE[0]}x{SOURCE_SIZE[1]}")
     keypoints: list[Float32[ndarray, "f 21 3"]] = []
     mano: dict[str, pa.Array] = {}
@@ -307,7 +316,7 @@ def read_episode(store: rrc.ChunkStore, rrd: Path) -> Episode:
                 raise ValueError(f"{rrd}: the {side} hand's {name} is not one flag per frame")
             mano[f"{name}_{side}"] = values.flatten() if name.startswith("is_") else values
         usable.append(np.asarray(mano[f"is_usable_{side}"], dtype=bool))
-    start_ns: int = int(static_value(store, "/__properties/episode", "start_ns")[0])
+    start_ns: int = episode_start_ns(store)
     capture: Int64[ndarray, "f"] = np.asarray(times.column(schema.CAPTURE_TIMELINE).cast(pa.int64()))
     return Episode(
         frames=np.arange(len(times), dtype=np.int64),

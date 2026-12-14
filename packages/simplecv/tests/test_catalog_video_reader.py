@@ -19,13 +19,16 @@ from simplecv.catalog_video_reader import (  # noqa: E402
     SharedChunks,
     StreamIndex,
     VideoChunk,
+    VideoSource,
     chunk_starts,
+    dataset_clock,
     iter_chunks,
     open_decoders,
     read_video_index,
     read_video_indexes,
     relay_video,
     select_decode_device,
+    video_source,
 )
 from simplecv.testing import encode_h264, whole_column  # noqa: E402
 
@@ -475,3 +478,82 @@ def test_random_access_into_undescribed_gops_matches_on_both_decoders(camera: st
             # Opens on GOP 0, then jumps into GOPs 1-5 (undescribed on some cameras) and 12-13.
             frames.append(torch.cat([decoder.get_frames_at([5]), decoder.get_frames_at([45, 50, 95, 140, 175]), decoder.get_frames_at([370, 400])]).cpu().int())
     assert (frames[0] - frames[1]).abs().max() <= 2
+
+
+POINTER: str = "/world/rig_00/cam_00/pinhole/video"
+TARGET: str = "/source/cam/image"
+START_NS: int = 5_000_000_000
+"""The source's ``capture_time`` of its first frame; our ``video_time`` counts from it."""
+
+
+def _write_pointed_source(path: Path, frames: int, recording_id: str = "segment", frame_clock: str = "frame") -> list[bytes]:
+    """A source video on its own clocks only (``capture_time``, ``frame``), our camera's pointer to it naming those clocks,
+    and a label on both clock pairs, as an in-place dataset registers them."""
+    samples: list[tuple[bytes, bool]] = encode_h264(frames, 10, 0)
+    frame: np.ndarray = np.arange(frames, dtype=np.int64)
+    video_time: np.ndarray = (FRAME_NS * frame).astype("timedelta64[ns]")
+    capture_time: np.ndarray = (START_NS + FRAME_NS * frame).astype("timedelta64[ns]")
+    with rr.RecordingStream("test", recording_id=recording_id) as rec:
+        rec.save(path)
+        rec.log(TARGET, rr.VideoStream(codec=rr.VideoCodec.H264), static=True)
+        rec.send_columns(
+            TARGET,
+            indexes=[rr.TimeColumn("capture_time", duration=capture_time), rr.TimeColumn(frame_clock, sequence=frame)],
+            columns=rr.VideoStream.columns(sample=[s for s, _ in samples], is_keyframe=[k for _, k in samples]),
+        )
+        rec.log(POINTER, rr.VideoFrameReference.from_fields(video_reference=TARGET), rr.AnyValues(video_time_clock="capture_time", frame_index_clock=frame_clock), static=True)
+        both: list[rr.TimeColumn] = [
+            rr.TimeColumn("video_time", duration=video_time), rr.TimeColumn("frame_index", sequence=frame),
+            rr.TimeColumn("capture_time", duration=capture_time), rr.TimeColumn(frame_clock, sequence=frame),
+        ]
+        rec.send_columns(POINTER, indexes=both, columns=rr.VideoFrameReference.columns_nanos(FRAME_NS * frame))
+        rec.send_columns("/world/label", indexes=both, columns=rr.Scalars.columns(scalars=frame.astype(np.float64)))
+    return [s for s, _ in samples]
+
+
+def test_a_video_pointer_is_read_at_its_target_on_the_clock_it_names(tmp_path: Path) -> None:
+    """The in-place contract: the camera's video path holds a pointer; readers index and decode the target on the clock the
+    pointer names (``dataset_clock``), and a read on our own clock fails loudly instead of finding no samples."""
+    samples: list[bytes] = _write_pointed_source(tmp_path / "pointed.rrd", 40)
+    with rr.server.Server(datasets={"test": [tmp_path / "pointed.rrd"]}) as running:
+        dataset = running.client().get_dataset("test")
+        assert video_source(dataset.filter_segments("segment"), POINTER) == VideoSource(TARGET, {"video_time": "capture_time", "frame_index": "frame"})
+        assert video_source(dataset.filter_segments("segment"), TARGET) == VideoSource(TARGET, {})
+        assert (dataset_clock(dataset, "video_time"), dataset_clock(dataset, "frame_index")) == ("capture_time", "frame")
+        with pytest.raises(ValueError, match="is on capture_time, not video_time"):
+            read_video_index(dataset, "segment", [POINTER], "video_time")
+        [stream] = read_video_index(dataset, "segment", [POINTER], "capture_time")
+        assert stream.entity == TARGET and np.array_equal(stream.t_ns, START_NS + FRAME_NS * np.arange(40))
+        reader = CatalogVideoReader(dataset, "segment", [stream], "capture_time")
+        frames: torch.Tensor = ChunkedVideoDecoder(reader, 0, torch.device("cpu")).get_frames_at([0, 17, 39])
+        from simplecv.packet_decode import decode_rgb
+
+        assert torch.equal(frames, decode_rgb("h264", torch.device("cpu"), samples, [0, 17, 39]))
+
+
+def test_a_dataset_without_pointers_keeps_its_clocks(server: rr.server.Server) -> None:
+    dataset = server.client().get_dataset("test")
+    assert (dataset_clock(dataset, "video_time"), dataset_clock(dataset, "frame_index")) == ("video_time", "frame_index")
+    assert video_source(dataset.filter_segments("segment"), "/rig/cam_a/video") == VideoSource("/rig/cam_a/video", {})
+
+
+def test_every_segment_reads_one_pointer_and_disagreeing_segments_are_named(tmp_path: Path) -> None:
+    """Pointers resolve once for a whole selection (``read_video_indexes``), and a dataset whose segments name different
+    clocks fails with those segments instead of trusting the first row."""
+    files: list[Path] = [tmp_path / f"{name}.rrd" for name in ("first", "second")]
+    _write_pointed_source(files[0], 30, recording_id="first")
+    _write_pointed_source(files[1], 20, recording_id="second")
+    with rr.server.Server(datasets={"test": files}) as running:
+        dataset = running.client().get_dataset("test")
+        many = read_video_indexes(dataset, ["first", "second"], [POINTER], "capture_time")
+        assert [(many[s][0].entity, len(many[s][0].times)) for s in ("first", "second")] == [(TARGET, 30), (TARGET, 20)]
+        with pytest.raises(ValueError, match="is on capture_time, not video_time"):
+            read_video_indexes(dataset, ["first", "second"], [POINTER], "video_time")
+    odd: Path = tmp_path / "odd.rrd"
+    _write_pointed_source(odd, 10, recording_id="odd", frame_clock="tick")
+    with rr.server.Server(datasets={"test": [files[0], odd]}) as running:
+        dataset = running.client().get_dataset("test")
+        with pytest.raises(ValueError, match="odd"):
+            dataset_clock(dataset, "frame_index")
+        with pytest.raises(ValueError, match="different videos or clocks"):
+            video_source(dataset, POINTER)

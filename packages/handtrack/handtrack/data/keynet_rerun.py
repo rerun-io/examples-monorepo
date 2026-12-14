@@ -77,6 +77,7 @@ from handtrack.data.rerun_source import (
     curated_frames,
     curated_segments,
     field_labels,
+    frame_clock,
     frame_rows,
     productive_pass,
     report_metrics,
@@ -465,7 +466,7 @@ def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, datas
     from simplecv.rerun_dataloader import KeyedBatchNvdecDecoder, KeyedFrame
 
     spec = source_spec(name, dataset_index)
-    fields: dict[str, Field] = {f"cam{c}": Field(_video_field(camera), decode=KeyedBatchNvdecDecoder(spec.codec, device, max_frames_per_call=NVDEC_SLICE,
+    fields: dict[str, Field] = {f"cam{c}": Field(_video_field(camera, dataset), decode=KeyedBatchNvdecDecoder(spec.codec, device, max_frames_per_call=NVDEC_SLICE,
                                                                                                      transform=grey_from_rgb))
                                 for c, camera in enumerate(spec.cameras)}
     if curation is None:
@@ -478,7 +479,7 @@ def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, datas
         rest: Float32[Tensor, "21 3"] = _generic_model().landmark_rest_positions.float()
         coefficients: Float32[Tensor, "3"] = palm_coefficients(rest)
         mesh_frames: dict[str, Int64[ndarray, "n"]] = curated_frames(curation) if columns.meshes is not None else {}
-    stream = RerunIterableDataset(DataSource(dataset, curation=curation), index="frame_index", fields=fields,
+    stream = RerunIterableDataset(DataSource(dataset, curation=curation), index=frame_clock(dataset), fields=fields,
                                   fetch_block_size=fetch_block_size or FETCH_BLOCK_SIZE.get(name, 1024), shuffle_strategy=BlockShuffle(), decode_threads=len(spec.cameras))
 
     def truth_of(group: list[dict]) -> SegmentTruth:

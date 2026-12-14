@@ -1,4 +1,4 @@
-"""GSI RoboCap-10k, derived layers: ``base``, ``pose`` and ``projections`` from one ``Episode``, and the trail overrides.
+"""GSI RoboCap-10k, our layers: ``base``, ``pose`` and ``projections`` from one ``Episode``, and the trail overrides.
 
 The hands live in GSI's rig frame; the world-frame layers move them by each frame's SLAM pose (NaN on a dropout), and
 the projections go through each view's shipped pinhole, which needs no SLAM. See docs/gsi-robocap.md.
@@ -12,12 +12,14 @@ import rerun.chunk as rrc
 from jaxtyping import Bool, Float32, Float64, Int64
 from numpy import ndarray
 from rerun.encodings import EntityPathLike
+from simplecv.catalog_rig_layout import clock_component
 from simplecv.rerun_walk_path import path_indices
 
 from dataforge import blueprints, hands, projections, schema, writing
 from dataforge.gsi.source import (
     CALIBRATION_IN_ENTITIES,
     FLU_R_RDF,
+    FRAME,
     RIG,
     RUN_SOURCE,
     SIDES,
@@ -25,7 +27,9 @@ from dataforge.gsi.source import (
     VIEWS,
     Episode,
     Streams,
-    base_stream,
+    episode_start_ns,
+    gsi_video_path,
+    rig_stream,
     static_value,
 )
 from dataforge.identity import SequenceIdentity
@@ -33,6 +37,7 @@ from dataforge.logging_toolkit import (
     TRAJECTORY_COLOR,
     TRAJECTORY_RADIUS_UI_POINTS,
     annotation_context,
+    frame_index_column,
     log_camera_source,
     log_dense_pose_track,
     log_rig_node,
@@ -63,7 +68,7 @@ def write_pose_layer(recording: rr.RecordingStream, episode: Episode) -> None:
     """The ``pose`` layer: COCO-133 hand keypoints and both wrists in the world, each hand's confidence and GSI's MANO record."""
     world_keypoints: Float32[ndarray, "f 2 21 3"] = to_world(episode.world_T_rig, episode.rig_keypoints.reshape(len(episode.frames), -1, 3)).reshape(-1, 2, 21, 3)
     hands.log_keypoints3d(recording, times_ns=episode.times_ns, frame_indices=episode.frames, positions=coco133(world_keypoints), confidence=None)
-    indexes: list[rr.TimeColumn] = [time_column(episode.times_ns), rr.TimeColumn(schema.FRAME_INDEX, sequence=episode.frames)]
+    indexes: list[rr.TimeColumn] = [time_column(episode.times_ns), frame_index_column(episode.frames)]
     for side_index, side in enumerate(SIDES):
         hands.log_hand_confidence(recording, side, times_ns=episode.times_ns, frame_indices=episode.frames, confidence=episode.usable[:, side_index].astype(np.float64))
         rig_R_wrist: Float64[ndarray, "f 3 3"] = np.asarray(episode.mano[f"global_orient_{side}"].flatten(), dtype=np.float64).reshape(-1, 3, 3)
@@ -125,6 +130,29 @@ def trail_overrides() -> dict[EntityPathLike, rrb.VisibleTimeRanges | rr.LineStr
     }
 
 
+def write_video_pointers(recording: rr.RecordingStream, track: Episode) -> None:
+    """Each camera's video as a pointer to GSI's stream, which holds a sample per frame from ``video_time`` 0; readers follow it.
+
+    The pointer's static ``clock_component`` values name GSI's clocks for ours (``simplecv.catalog_video_reader.video_source``),
+    and the link puts our projections in GSI's image frame (both pinholes are the same lens), so a view of GSI's video draws them.
+    """
+    for cam in range(len(VIEWS)):
+        rr.log(
+            schema.video_path(RIG, cam),
+            rr.VideoFrameReference.from_fields(video_reference=gsi_video_path(cam)),
+            rr.AnyValues(**{clock_component(schema.TIMELINE): schema.CAPTURE_TIMELINE, clock_component(schema.FRAME_INDEX): FRAME}),  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
+            static=True,
+            recording=recording,
+        )
+        rr.send_columns(
+            schema.video_path(RIG, cam),
+            indexes=[time_column(track.times_ns), frame_index_column(track.frames)],
+            columns=rr.VideoFrameReference.columns_nanos(track.times_ns - track.times_ns[0]),
+            recording=recording,
+        )
+        rr.log(schema.coco133_uv_projected_path(RIG, cam), rr.CoordinateFrame(f"tf#{gsi_video_path(cam)}"), static=True, recording=recording)
+
+
 def write_base_layer(
     recording: rr.RecordingStream,
     identity: SequenceIdentity,
@@ -135,19 +163,20 @@ def write_base_layer(
     rig_name: str,
     capture: dict[str, str | int | float],
 ) -> None:
-    """The ``base`` layer: the rig and its six cameras with GSI's pinholes and H.265 samples (``base_stream``), the dense rig
-    pose, the SLAM path and trail, GSI's episode properties and start time, its calibration extras and the capture properties.
+    """The ``base`` layer: the rig and its six cameras with GSI's pinholes (``rig_stream``), pointers to GSI's videos
+    (``write_video_pointers``), the dense rig pose, the SLAM path and trail, GSI's episode properties and start time, its
+    calibration extras and the capture properties.
 
     Args:
         recording: The base layer's recording.
         identity: The segment.
-        streams: The shipped episode rrd (``episode_streams``): its cameras and SLAM index, streamed once.
+        streams: The shipped episode rrd (``episode_streams``): its cameras and SLAM index.
         shipped: The episode's ``shipped_store``: calibration, episode properties and start time.
         track: The episode read column-wise (``read_episode``).
         rig_name: The rig node's name.
         capture: The release's own ``property:capture:*`` fields, beside the ones every GSI release states.
     """
-    start_ns: int = int(static_value(shipped, "/__properties/episode", "start_ns")[0])
+    start_ns: int = episode_start_ns(shipped)
     frames: int = int(static_value(shipped, "/__properties/episode", "n_frames")[0])
     calibration: pa.Table = shipped.reader(index=None, contents="/meta/calibration").to_arrow_table()
     extras: dict[str, pa.Array] = {
@@ -164,7 +193,8 @@ def write_base_layer(
         resolutions.append(
             log_camera_source(recording, RIG, cam, name=view, source_width=SOURCE_SIZE[0], source_height=SOURCE_SIZE[1], video_codec="h265", source_num_frames=frames)
         )
-    recording.send_chunks(base_stream(streams, start_ns))  # streamed: no copy of the six videos in memory
+    recording.send_chunks(rig_stream(streams, start_ns))
+    write_video_pointers(recording, track)
     # world_T_rig of the RDF rig frame (GSI's pose · FLU_R_RDF), dense: a SLAM dropout is a NaN row, which hides the rig.
     log_dense_pose_track(recording, schema.rig_path(RIG), times_ns=track.times_ns, frame_indices=track.frames, transforms=track.world_T_rig @ _RDF_TURN)
     # The rig origin is the same in both frames, so the path and trail read GSI's translations; a dropout frame has no point.

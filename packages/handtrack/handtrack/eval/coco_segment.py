@@ -20,6 +20,7 @@ import torch
 from jaxtyping import Bool, Float32, Int64
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
+from simplecv.catalog_video_reader import VideoSource, dataset_clock, video_sources
 from torch import Tensor
 
 from handtrack.data.catalog import HandTimeline, SegmentInfo
@@ -46,6 +47,8 @@ class CocoSegmentInfo(SegmentInfo):
     """A COCO-133 segment and its base ``.rrd`` on the local disk or NAS, both from one segment-table row."""
 
     base_path: str
+    layer_paths: tuple[str, ...] = ()
+    """Every local layer file of the segment: an in-place segment's video is in its source layer, not in base."""
 
 
 def coco_segment_infos(entry: DatasetEntry, name: str, segments: Sequence[str]) -> tuple[CocoSegmentInfo, ...]:
@@ -66,13 +69,15 @@ def coco_infos_from_table(table: pa.Table, name: str, segments: Sequence[str]) -
     infos: list[CocoSegmentInfo] = []
     for segment in segments:
         row: dict[str, str | list] = rows[segment]
-        paths: list[str] = [url.removeprefix("file://") for layer, url in zip(row["rerun_layer_names"], row["rerun_storage_urls"], strict=True)
-                            if layer == "base" and url.startswith("file://")]
+        local: list[tuple[str, str]] = [(layer, url.removeprefix("file://")) for layer, url in zip(row["rerun_layer_names"], row["rerun_storage_urls"], strict=True)
+                                        if url.startswith("file://")]
+        paths: list[str] = [path for layer, path in local if layer == "base"]
         if len(paths) != 1:
             raise ValueError(f"{segment}: not exactly one local base layer in {row['rerun_storage_urls']}")
         frames: int = int(row["property:capture:num_frames"][0])
         infos.append(CocoSegmentInfo(dataset=name, segment_id=segment, domain="real", interaction="", split="test", subject="", num_frames=frames,
-                                     fps=round(frames / float(row["property:episode:duration_s"][0])), base_path=paths[0]))
+                                     fps=round(frames / float(row["property:episode:duration_s"][0])), base_path=paths[0],
+                                     layer_paths=tuple(path for _, path in local)))
     return tuple(infos)
 
 
@@ -130,8 +135,13 @@ def _truth(entry: DatasetEntry, info: SegmentInfo) -> tuple[CameraRig, tuple[Let
 
 
 def read_coco_segment(entry: DatasetEntry, info: CocoSegmentInfo, device: torch.device) -> SegmentData:
-    """``pipeline.read_segment`` for a COCO-133 segment: the video from its base ``.rrd`` on the local disk or NAS."""
+    """``pipeline.read_segment`` for a COCO-133 segment: the video from its local layer files, at the entity and on the frame
+    clock its video pointer names (an in-place segment), else from its base ``.rrd``."""
     rig, letterboxes, timeline, labels = _truth(entry, info)
-    videos = tuple(RrdVideo(f"{camera}/pinhole/video", video, device) for camera, video in zip(rig.names, read_videos(info.base_path, rig.names), strict=True))
+    camera_videos: list[str] = [f"{camera}/pinhole/video" for camera in rig.names]
+    sources: dict[str, VideoSource] = video_sources(entry, camera_videos)
+    files: str | tuple[str, ...] = info.layer_paths or info.base_path
+    read = read_videos(files, rig.names, entities=[sources[f"/{v.lstrip('/')}"].entity for v in camera_videos], frame_clock=dataset_clock(entry, "frame_index"))
+    videos = tuple(RrdVideo(f"{camera}/pinhole/video", video, device) for camera, video in zip(rig.names, read, strict=True))
     # Crop roll 0, as keynet_rerun trains GSI and robocap-live cuts RoboCap's crops.
     return SegmentData(info=info, rig=rig, letterboxes=letterboxes, timeline=timeline, labels=labels, videos=videos, camera_angles=(0.0,) * len(videos))

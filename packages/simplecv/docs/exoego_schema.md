@@ -815,5 +815,24 @@ Oriented boxes in the world frame: the furniture and objects a source annotated 
 - Provenance (source file, annotation version) goes in static `AnyValues` on the entity. Boxes we estimate go under
   `/world/pred/<name>/boxes` (§3, Layers versus paths).
 
+## 18. Video pointer *(first writer: dataforge / GSI RoboCap-10k in place)*
+
+A segment whose videos stay in a source rrd we never modify (registered as its own layer) points at them instead of
+copying them.
+
+```
+/world/rig_NN/cam_MM/pinhole/video   VideoFrameReference (no VideoStream): video_reference = the source's stream entity
+                                     (static), a timestamp per frame (offset from the stream's first sample)
+                                     + AnyValues{video_time_clock, frame_index_clock} (static): the source's names
+                                       for our clocks
+```
+
+- The target stream has only the source's clocks, so every layer of the segment also carries them, and readers index
+  video and labels on them together: `simplecv.catalog_video_reader.dataset_clock` gives the timeline, `video_source`
+  the stream entity. Every pointer of a dataset names the same clocks.
+- A camera with a pointer is a video camera (`simplecv.catalog_rig_layout`, `VIDEO_POINTER`).
+- 2D labels under the pinhole may carry a `CoordinateFrame` into the source image's frame (`tf#<source entity>`), so a
+  view of the source video draws them; both pinholes must be the same lens.
+
 These additive sections retain `exoego:v2`. An incompatible change to existing
 paths or meanings must increment the schema version and update this document.

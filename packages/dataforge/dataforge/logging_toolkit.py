@@ -180,13 +180,14 @@ def frame_index_column(indices: Int64[ndarray, "n"]) -> rr.TimeColumn:
     return rr.TimeColumn(schema.FRAME_INDEX, sequence=indices)
 
 
-def _index_field(column: rr.TimeColumn, name: str) -> pa.Field:
+def index_field(column: rr.TimeColumn, name: str) -> pa.Field:
+    """The Arrow field Rerun gives the index ``name`` of ``column``: what a chunk map adding a timeline must use."""
     return rrc.Chunk.from_columns("/", indexes=[column], columns=rr.Scalars.columns(scalars=[0.0])).to_record_batch().schema.field(name)
 
 
-FRAME_INDEX_FIELD: pa.Field = _index_field(frame_index_column(np.array([0], dtype=np.int64)), schema.FRAME_INDEX)
-VIDEO_TIME_FIELD: pa.Field = _index_field(time_column(np.array([0], dtype=np.int64)), schema.TIMELINE)
-CAPTURE_TIME_FIELD: pa.Field = _index_field(capture_column(np.array([0], dtype=np.int64)), schema.CAPTURE_TIMELINE)
+FRAME_INDEX_FIELD: pa.Field = index_field(frame_index_column(np.array([0], dtype=np.int64)), schema.FRAME_INDEX)
+VIDEO_TIME_FIELD: pa.Field = index_field(time_column(np.array([0], dtype=np.int64)), schema.TIMELINE)
+CAPTURE_TIME_FIELD: pa.Field = index_field(capture_column(np.array([0], dtype=np.int64)), schema.CAPTURE_TIMELINE)
 
 
 def log_rig_node(

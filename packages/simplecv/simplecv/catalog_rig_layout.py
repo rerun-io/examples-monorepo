@@ -21,6 +21,17 @@ from rerun.catalog import DatasetEntry
 
 from simplecv.rrd_query_utils import first_valid_value
 
+VIDEO_POINTER: str = "VideoFrameReference:video_reference"
+"""A camera's video given as a pointer to another entity's ``VideoStream`` (a source file registered in place)."""
+POINTED_CLOCKS: tuple[str, ...] = ("video_time", "frame_index")
+"""Our clocks a pointer can rename for its target stream."""
+
+
+def clock_component(clock: str) -> str:
+    """The pointer's static component naming the target stream's ``clock`` (``video_time_clock``, ``frame_index_clock``)."""
+    return f"{clock}_clock"
+
+
 RigKind: TypeAlias = Literal["exo", "ego", "quest"]
 """The ``kind`` metadata the writer logs on a rig node (``docs/exoego_schema.md``): a static exocentric rig,
 a worn egocentric device, or a Quest headset."""
@@ -169,7 +180,7 @@ def parse_rig_layout(components: Iterable[CatalogComponent], rig_kinds: Mapping[
 
     Returns:
         The rig layout. Only cameras whose video entity carries ``VideoStream:sample``
-        are reported; a codec column alone is not a video.
+        are reported, or whose video entity is a pointer (``VIDEO_POINTER``) to such a stream; a codec column alone is not a video.
     """
     kinds: Mapping[str, RigKind] = rig_kinds if rig_kinds is not None else {}
     video_cameras: set[tuple[str, str]] = set()
@@ -180,7 +191,7 @@ def parse_rig_layout(components: Iterable[CatalogComponent], rig_kinds: Mapping[
     imu_channels: dict[tuple[str, str], set[str]] = {}
     for item in components:
         video_match: re.Match[str] | None = _CAMERA_VIDEO_PATH.fullmatch(item.entity_path)
-        if video_match is not None and item.archetype == "VideoStream" and item.field == "sample":
+        if video_match is not None and f"{item.archetype}:{item.field}" in ("VideoStream:sample", VIDEO_POINTER):
             video_cameras.add((video_match.group(1), video_match.group(2)))
             continue
         imu_match: re.Match[str] | None = _IMU_CHANNEL_PATH.fullmatch(item.entity_path)

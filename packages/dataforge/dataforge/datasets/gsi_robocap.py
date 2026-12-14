@@ -1,11 +1,13 @@
-"""GSI RoboCap-10k: one public rrd per episode, repacked into the exoego:v2 layout.
+"""GSI RoboCap-10k: one public rrd per episode, used in place under our exoego:v2 layers.
 
 RoboCap-10k (1,378,462 episodes, ~128 TB) is public: a manifest and one rrd per episode, plain GET, sha256 in the
 manifest. An episode holds the partner release's ``hands.rrd`` and ``slam.rrd`` content in one file, which the GSI
 reader and layer writers turn into layers (``dataforge.gsi.source``, ``dataforge.gsi.layers``); this module adds the download,
 the timed captions as an ``actions`` layer, the typed extras as properties, and the SOMA-X ``hand_mesh`` layer in the blueprint.
 GSI ships no hand vertices here: the ``dataforge-soma-x`` step poses GSI's MANO parameters and fits SOMA-X hands to them
-(``gsi_robocap_hands``). Download keeps the raw files as shipped; convert never deletes them. See docs/gsi-robocap.md.
+(``gsi_robocap_hands``). Download keeps the raw files as shipped; convert never deletes them. The videos stay in GSI's file,
+which registers as the ``gsi`` layer: our base points at them, and every layer we write also carries GSI's clocks
+(``GsiClocks``), the only ones its videos have. See docs/gsi-robocap.md.
 """
 
 import hashlib
@@ -36,7 +38,19 @@ from dataforge.gsi.layers import (
     write_pose_layer,
     write_projections_layer,
 )
-from dataforge.gsi.source import RIG, SIDES, VIEWS, Episode, Streams, episode_streams, read_episode, shipped_store
+from dataforge.gsi.source import (
+    RIG,
+    SIDES,
+    VIEWS,
+    Episode,
+    GsiClocks,
+    Streams,
+    episode_start_ns,
+    episode_streams,
+    gsi_video_path,
+    read_episode,
+    shipped_store,
+)
 from dataforge.identity import SequenceIdentity
 
 PUBLIC_URL: str = "https://public.rrd.store"
@@ -168,6 +182,26 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
     """``discover()`` keeps the downloaded episodes whose id is selected."""
     download_selects = True
     """``download()`` fetches only the selected episodes, and refuses to run without a selection."""
+    source_layer: ClassVar[str | None] = "gsi"
+    """GSI's episode rrd, untouched: the videos our base points at."""
+
+    def __init__(self, config: GsiRobocapConfig) -> None:
+        super().__init__(config)
+        self.start_ns: dict[str, int] = {}
+        """``capture_time`` of each converted episode's first frame, by recording id (``layer_chunks``)."""
+
+    def source_uri(self, recording_id: str) -> str:
+        """The downloaded episode, or its object in the public bucket (a catalog that reads the bucket needs no download)."""
+        episode: str = recording_id.removeprefix(f"{self.config.name}__")
+        local: Path = self.config.root / "episodes" / f"{episode}.rrd"
+        return local.resolve().as_uri() if local.is_file() else f"{self.config.url}/RoboCap-10k/episodes/{episode}.rrd"
+
+    def layer_chunks(self, identity: SequenceIdentity) -> GsiClocks:
+        """GSI's clocks on every chunk (``GsiClocks``); the first frame's time comes from the episode, else its published base."""
+        if identity.recording_id not in self.start_ns:
+            base: Streams = episode_streams(self.targets(identity)[paths.BASE_LAYER])
+            self.start_ns[identity.recording_id] = episode_start_ns(base().filter(content="/__properties/episode", is_static=True).collect())
+        return GsiClocks(self.start_ns[identity.recording_id])
 
     @property
     def manifest_path(self) -> Path:
@@ -279,8 +313,8 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
         """Write exactly the CPU layers ``targets`` names, each to its path, in its order: ``convert`` passes the pending ones,
         ``dataforge-ingest`` the staged paths of the layers its plan found missing on the output root.
 
-        One footer-indexed open of the rrd serves every read: the small columns once into memory (``shipped_store``), then
-        the videos streamed once into the base layer."""
+        One footer-indexed open of the rrd serves every read: the small columns once into memory (``shipped_store``); no
+        video sample is read."""
         row: ManifestRow = source.row
         self.timer.capture_s = row.duration_s
         if not targets:
@@ -290,6 +324,7 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
             shipped: rrc.ChunkStore = shipped_store(streams)
             track: Episode = read_episode(shipped, source.rrd)
             extras: Extras = read_extras(shipped, source.rrd, track, row)
+            self.start_ns[identity.recording_id] = episode_start_ns(shipped)
         if paths.BASE_LAYER in targets:
             with self.timer.stage(f"write:{paths.BASE_LAYER}"):
                 self.write_base(identity, streams, shipped, targets[paths.BASE_LAYER], track, row, extras)
@@ -306,7 +341,7 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
         """The base layer (``write_base_layer``) with RoboCap-10k's capture properties and typed extras; outside ``write_layers`` so it keeps
         GSI's ``RecordingInfo`` start time, the capture's own."""
         with writing.atomic_recording(
-            target, recording_id=identity.recording_id, default_blueprint=self.default_blueprint(), send_properties=False
+            target, recording_id=identity.recording_id, default_blueprint=self.default_blueprint(), send_properties=False, chunks=self.layer_chunks(identity)
         ) as recording:
             write_base_layer(
                 recording,
@@ -329,13 +364,18 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
         return ["+ /world/**", *(f"- {schema.coco133_uv_projected_path(RIG, cam)}" for cam in range(len(VIEWS)))]
 
     def pane_contents(self, cam: int) -> list[str]:
-        """A view's video, GSI's projected keypoints, and both SOMA-X hands (mesh, joints and links) drawn live through its pinhole.
+        """A view's video in GSI's file, GSI's projected keypoints (linked into its image frame), and both SOMA-X hands (mesh,
+        joints and links) drawn live through GSI's pinhole.
 
         The 3D hands are projected, not logged in 2D: every 3D hand entity of the world view is listed here. The joints'
         links come from the annotation context on ``soma_x.soma_x_path(side)``, which the projected joints still resolve.
         """
         hands: list[str] = [path for side in SIDES for path in (schema.hand_mesh_path(side), soma_x.joints_path(side))]
-        return [schema.video_path(RIG, cam), schema.coco133_uv_projected_path(RIG, cam), *hands]
+        return [gsi_video_path(cam), schema.coco133_uv_projected_path(RIG, cam), *hands]
+
+    def camera_view(self, cam: int, name: str, contents: list[str]) -> rrb.Spatial2DView:
+        """One view's pane in GSI's image frame, where its video is."""
+        return rrb.Spatial2DView(name=name, origin=gsi_video_path(cam), contents=contents)
 
     def default_blueprint(self) -> rrb.Blueprint:
         """The SOMA-X hands and the path in 3D, riding the rig, over the caption lanes, beside the six views in pairs."""
@@ -354,13 +394,13 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
                     row_shares=[5, 1],
                 ),
                 rrb.Grid(
-                    *(blueprints.camera_view(f"{VIEWS[cam]}: {HAND_LABEL}", RIG, cam, contents=self.pane_contents(cam)) for cam in PANE_ORDER),
+                    *(self.camera_view(cam, f"{VIEWS[cam]}: {HAND_LABEL}", self.pane_contents(cam)) for cam in PANE_ORDER),
                     grid_columns=2,
                     name=f"Cameras: eye, front, side; {HAND_LABEL}",
                 ),
                 column_shares=[2, 3],
             ),
-            blueprints.time_panel(),
+            blueprints.time_panel(schema.CAPTURE_TIMELINE),
             collapse_panels=True,
         )
 
@@ -390,7 +430,8 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
                 line_grid=False,
                 overrides=trail_overrides(),
             ),
-            blueprints.camera_view(f"{VIEWS[0]}: {HAND_LABEL}", RIG, 0, contents=[path for path in self.pane_contents(0) if path not in hidden]),
+            self.camera_view(0, f"{VIEWS[0]}: {HAND_LABEL}", [path for path in self.pane_contents(0) if path not in hidden]),
+            schema.CAPTURE_TIMELINE,
         )
 
     def table_fields(self) -> writing.TableFields:
@@ -402,11 +443,16 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
         return writing.TableFields(cards=shown, table=shown)
 
 
+CAPTIONS_GROUP: str = "captions"
+"""Our typed dense captions. Not ``dense_captions``: GSI's file registers in the same segment with its own group of that
+name (the JSON record and other column types), and two groups of one name refuse the segment."""
+
+
 def send_extras(recording: rr.RecordingStream, row: ManifestRow, extras: Extras) -> None:
-    """RoboCap-10k's extras as typed properties of the base layer: dense captions, provenance and the SLAM coverage."""
+    """RoboCap-10k's extras as typed properties of the base layer: dense captions (``CAPTIONS_GROUP``), provenance and the SLAM coverage."""
     captions = extras.captions
     recording.send_property(
-        "dense_captions",
+        CAPTIONS_GROUP,
         rr.AnyValues(
             schema=captions.schema,
             caption_mode=captions.caption_mode,

@@ -62,6 +62,22 @@ def test_an_exclusive_write_refuses_an_existing_target(tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
+def test_a_chunk_map_rewrites_every_chunk_and_keeps_their_boundaries(tmp_path: Path) -> None:
+    """``chunks=``: each published chunk is the map of a logged one; without ``optimize`` the chunks stay as logged."""
+
+    def renamed(chunk: rrc.Chunk) -> list[rrc.Chunk]:
+        return [chunk.with_entity_path(str(chunk.entity_path).replace("/logged", "/mapped"))]
+
+    target: Path = tmp_path / "segment.rrd"
+    with atomic_recording(target, application_id="simplecv-test", recording_id="segment", send_properties=False, chunks=renamed) as recording:
+        for step in range(3):
+            recording.set_time("frame", sequence=step)
+            recording.log("/logged/points", rr.Points3D([[float(step), 0.0, 0.0]]))
+            recording.flush()
+    paths: list[str] = [str(chunk.entity_path) for chunk in rrc.RrdReader(target).stream().to_chunks() if not str(chunk.entity_path).startswith("/__")]
+    assert paths and set(paths) == {"/mapped/points"}
+
+
 def test_layers_register_and_merge_their_property_groups(tmp_path: Path) -> None:
     """A derived layer written with ``send_properties=False`` keeps the base's ``RecordingInfo``; distinct groups merge;
     a column two layers share takes the value of the layer registered last."""

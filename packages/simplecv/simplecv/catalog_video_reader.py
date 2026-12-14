@@ -39,9 +39,10 @@ import torch
 from datafusion import DataFrame, Expr, col, lit
 from jaxtyping import Bool, Int64, Shaped, UInt8
 from numpy import ndarray
-from rerun.catalog import DatasetEntry
+from rerun.catalog import DatasetEntry, DatasetSelection
 from torch import Tensor
 
+from simplecv.catalog_rig_layout import POINTED_CLOCKS, VIDEO_POINTER, clock_component
 from simplecv.catalog_video import catalog_codec, catalog_keyframes, packet_views
 from simplecv.catalog_video_codec import CatalogCodecName, video_codec
 
@@ -179,6 +180,78 @@ def _check_stream_columns(schema: pa.Schema, path: str, timeline: str, where: st
         raise ValueError(f"{where} {path}: the video stream carries no codec, so its samples cannot be decoded")
 
 
+@dataclass(frozen=True, slots=True)
+class VideoSource:
+    """Where a camera's video samples are, and the names that entity gives our clocks."""
+
+    entity: str
+    """The entity with ``VideoStream:sample``: the camera's own video path, or the one its pointer names."""
+    clocks: dict[str, str]
+    """Our clock name -> the target's; empty when the samples are at the camera's own path."""
+
+    def clock(self, name: str) -> str:
+        """The target's name for our clock ``name`` (``name`` itself when the pointer renames none)."""
+        return self.clocks.get(name, name)
+
+
+def video_sources(selection: DatasetEntry | DatasetSelection, paths: Sequence[str]) -> dict[str, VideoSource]:
+    """Each camera video path's ``VideoSource``: its own samples, else the stream its static ``VideoFrameReference`` points
+    at, with the clock names the pointer states (``clock_component``). Resolved once for every segment of ``selection``.
+
+    Raises:
+        ValueError: A pointer is empty, or the segments' pointers of one path disagree (named with their segments).
+    """
+    out: dict[str, VideoSource] = {}
+    for path in map(_entity_path, paths):
+        reader: DataFrame = selection.filter_contents([path]).reader(index=None)
+        names: list[str] = reader.schema().names
+        if f"{path}:VideoStream:sample" in names or f"{path}:{VIDEO_POINTER}" not in names:
+            out[path] = VideoSource(path, {})
+            continue
+        columns: list[str] = [name for name in names if name.startswith(f"{path}:")]
+        found: dict[tuple[str, tuple[tuple[str, str], ...]], list[str]] = {}
+        for row in reader.select("rerun_segment_id", *columns).to_arrow_table().to_pylist():
+            cells: dict[str, str] = {name.removeprefix(f"{path}:"): cell[0] for name, cell in row.items() if name != "rerun_segment_id" and cell}
+            if VIDEO_POINTER not in cells:
+                raise ValueError(f"{row['rerun_segment_id']} {path}: an empty video pointer")
+            clocks: tuple[tuple[str, str], ...] = tuple((clock, cells[clock_component(clock)]) for clock in POINTED_CLOCKS if clock_component(clock) in cells)
+            found.setdefault((_entity_path(cells[VIDEO_POINTER]), clocks), []).append(row["rerun_segment_id"])
+        if len(found) != 1:
+            raise ValueError(f"{path}: the segments point at different videos or clocks: {[(key, segments[:3]) for key, segments in found.items()]}")
+        (entity, clocks), _ = found.popitem()
+        out[path] = VideoSource(entity, dict(clocks))
+    return out
+
+
+def video_source(selection: DatasetEntry | DatasetSelection, path: str) -> VideoSource:
+    """One camera video path's ``VideoSource`` (``video_sources``)."""
+    return video_sources(selection, [path])[_entity_path(path)]
+
+
+def dataset_clock(dataset: DatasetEntry, clock: str) -> str:
+    """The name the dataset's videos give ``clock``: what every video pointer of every segment states (``clock_component``),
+    else ``clock`` itself. Readers index video and labels together, so a dataset has one answer.
+
+    Raises:
+        ValueError: A pointer of some segment names no clock, or the pointers name different clocks (named with their segments).
+    """
+    component: str = clock_component(clock)
+    pointers: list[str] = sorted({c.entity_path for c in dataset.schema().component_columns() if c.component == component})
+    if not pointers:
+        return clock
+    table: pa.Table = dataset.filter_contents(pointers).reader(index=None).select("rerun_segment_id", *(f"{p}:{component}" for p in pointers)).to_arrow_table()
+    found: dict[str, list[str]] = {}
+    unnamed: list[str] = []
+    for row in table.to_pylist():
+        for name, cell in row.items():
+            if name != "rerun_segment_id":
+                where: str = f"{row['rerun_segment_id']} {name.removesuffix(f':{component}')}"
+                found.setdefault(cell[0], []).append(where) if cell else unnamed.append(where)
+    if unnamed or len(found) != 1:
+        raise ValueError(f"the dataset's video pointers do not name one {clock}: {[(name, where[:3]) for name, where in found.items()]}, none: {unnamed[:3]}")
+    return next(iter(found))
+
+
 def read_video_index(
     dataset: DatasetEntry,
     segment_id: str,
@@ -192,12 +265,13 @@ def read_video_index(
     Args:
         dataset: Dataset holding the segment.
         segment_id: Segment to read.
-        entities: ``VideoStream`` entity paths, with or without a leading slash.
-        timeline: A temporal or a sequence timeline.
+        entities: ``VideoStream`` entity paths, with or without a leading slash; a path holding a video pointer
+            (``video_source``) is read at the entity it names.
+        timeline: A temporal or a sequence timeline; on a dataset with video pointers, the one ``dataset_clock`` gives.
         window_s: Seconds per query; the server holds that window's blobs to answer it.
 
     Returns:
-        One index per entity, in order.
+        One index per entity, in order; ``entity`` is where the samples are, for ``CatalogVideoReader``.
 
     Raises:
         ValueError: If a stream has no samples, no codec, or timestamps that do not strictly increase.
@@ -207,10 +281,17 @@ def read_video_index(
     ranges: pa.Table = selection.get_index_ranges().to_arrow_table()
     if ranges.num_rows != 1:
         raise ValueError(f"{segment_id}: expected one segment in the index ranges, got {ranges.num_rows}")
-    start: int = int(ranges[f"{timeline}:start"].combine_chunks().cast(pa.int64())[0].as_py())
-    end: int = int(ranges[f"{timeline}:end"].combine_chunks().cast(pa.int64())[0].as_py())
 
-    def read_stream(path: str) -> StreamIndex:
+    def read_stream(camera_video: str) -> StreamIndex:
+        source: VideoSource = video_source(selection, camera_video)
+        if source.clock(timeline) != timeline:
+            raise ValueError(
+                f"{segment_id} {camera_video}: its video ({source.entity}) is on {source.clock(timeline)}, not {timeline}; "
+                f"read the dataset on dataset_clock(dataset, {timeline!r})"
+            )
+        path: str = source.entity
+        start: int = int(ranges[f"{timeline}:start"].combine_chunks().cast(pa.int64())[0].as_py())
+        end: int = int(ranges[f"{timeline}:end"].combine_chunks().cast(pa.int64())[0].as_py())
         reader: DataFrame = selection.filter_contents([path]).reader(index=timeline)
         schema: pa.Schema = reader.schema()
         _check_stream_columns(schema, path, timeline, segment_id)
@@ -241,9 +322,14 @@ def read_video_indexes(
         Per segment, one index per entity in order.
 
     Raises:
-        ValueError: If a segment lacks a stream, or a stream lacks keyframe flags or a codec.
+        ValueError: If a segment lacks a stream, or a stream lacks keyframe flags or a codec, or its pointer names another
+            clock than ``timeline``.
     """
-    paths: list[str] = [_entity_path(entity) for entity in entities]
+    sources: dict[str, VideoSource] = video_sources(dataset.filter_segments(list(segment_ids)), entities)
+    for camera_video, source in sources.items():
+        if source.clock(timeline) != timeline:
+            raise ValueError(f"{camera_video}: its video ({source.entity}) is on {source.clock(timeline)}, not {timeline}; read on dataset_clock(dataset, {timeline!r})")
+    paths: list[str] = [source.entity for source in sources.values()]
     schema: pa.Schema = dataset.filter_contents(paths).reader(index=timeline).schema()  # once: per-segment schemas cost a dataset scan each
     for path in paths:
         _check_stream_columns(schema, path, timeline, "the dataset")
