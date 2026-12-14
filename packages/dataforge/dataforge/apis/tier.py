@@ -254,7 +254,7 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
         on_batch_done: Callable[[], None],
     ) -> None:
         nonlocal shared
-        cleanup: RawCleanup = RawCleanup(narrowed.setup(), pairs, keep=config.keep_raw or dataset.gpu_reads_raw)  # the GPU step's raw goes after it ran
+        cleanup: RawCleanup = RawCleanup(narrowed.setup(), pairs, keep=config.keep_raw or dataset.keeps_raw)  # the GPU step's raw goes after it ran
         shared |= defer_shared(cleanup, own)
         left: list[int] = [len(pairs)]
         done: list[ConvertRecord] = []

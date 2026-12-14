@@ -338,6 +338,11 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         """A map every chunk of the sequence's layers passes through before publication; None (most datasets) writes them as logged."""
         return None
 
+    @property
+    def keeps_raw(self) -> bool:
+        """Whether converting leaves the raw files: the GPU step reads them later, or they are the dataset's ``source_layer``."""
+        return self.gpu_reads_raw or self.source_layer is not None
+
     source_layer: ClassVar[str | None] = None
     """A layer registered from the source's own file instead of a converted one (``source_uri``); None for most datasets."""
 

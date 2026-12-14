@@ -28,11 +28,20 @@ class CameraVideo:
     codec: CatalogCodecName
 
 
-def read_videos(path: str, cameras: Sequence[str]) -> list[CameraVideo]:
-    """Every camera's ``<camera>/pinhole/video`` samples, keyframe flags (logged on separate rows or not at all) and codec."""
-    entities: list[str] = [f"{camera}/pinhole/video" for camera in cameras]
+def read_videos(path: str | Sequence[str], cameras: Sequence[str], *, entities: Sequence[str] | None = None, frame_clock: str = "frame_index") -> list[CameraVideo]:
+    """Every camera's video samples, keyframe flags (logged on separate rows or not at all) and codec, by frame.
+
+    Args:
+        path: The ``.rrd`` holding the videos, or a segment's local layer files (an in-place segment's video is in its source layer).
+        cameras: The cameras, in order.
+        entities: Each camera's video entity; default ``<camera>/pinhole/video``.
+        frame_clock: The videos' frame clock (``simplecv.catalog_video_reader.dataset_clock``).
+    """
+    paths: list[str] = [path] if isinstance(path, str) else list(path)
+    entities = [f"{camera}/pinhole/video" for camera in cameras] if entities is None else list(entities)
     rows: dict[str, dict[str, list]] = {e: {"frames": [], "samples": [], "key_frames": [], "codec": []} for e in entities}
-    for chunk in RrdReader(path).stream().filter(content=entities).to_chunks():
+    chunks = (chunk for file in paths for chunk in RrdReader(file).stream().filter(content=entities).to_chunks())
+    for chunk in chunks:
         if chunk.entity_path not in rows:
             continue
         batch: pa.RecordBatch = chunk.to_record_batch()
@@ -40,9 +49,9 @@ def read_videos(path: str, cameras: Sequence[str]) -> list[CameraVideo]:
         names: list[str] = batch.schema.names
         if "VideoStream:codec" in names:
             entry["codec"].append(batch.column("VideoStream:codec"))
-        if "frame_index" not in names:
+        if frame_clock not in names:
             continue
-        frame: Int64[ndarray, "r"] = batch.column("frame_index").to_numpy(zero_copy_only=False).astype(np.int64)
+        frame: Int64[ndarray, "r"] = batch.column(frame_clock).to_numpy(zero_copy_only=False).astype(np.int64)
         if "VideoStream:sample" in names:
             column: pa.Array = batch.column("VideoStream:sample")
             valid: Bool[ndarray, "r"] = column.is_valid().to_numpy(zero_copy_only=False)
@@ -58,7 +67,7 @@ def read_videos(path: str, cameras: Sequence[str]) -> list[CameraVideo]:
         frames: Int64[ndarray, "n"] = np.asarray(entry["frames"], dtype=np.int64)
         order: Int64[ndarray, "n"] = np.argsort(frames, kind="stable")
         keyed: set[int] = set(entry["key_frames"])
-        codec: CatalogCodecName = catalog_codec(pa.chunked_array(entry["codec"]), f"{path} {entity}") if entry["codec"] else "h264"
+        codec: CatalogCodecName = catalog_codec(pa.chunked_array(entry["codec"]), f"{paths} {entity}") if entry["codec"] else "h264"
         out.append(CameraVideo(frames=frames[order], samples=[entry["samples"][i] for i in order],
                                keyframes=np.asarray([int(f) in keyed for f in frames[order]], dtype=bool), codec=codec))
     return out

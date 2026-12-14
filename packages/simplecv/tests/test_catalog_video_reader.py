@@ -486,25 +486,25 @@ START_NS: int = 5_000_000_000
 """The source's ``capture_time`` of its first frame; our ``video_time`` counts from it."""
 
 
-def _write_pointed_source(path: Path, frames: int) -> list[bytes]:
+def _write_pointed_source(path: Path, frames: int, recording_id: str = "segment", frame_clock: str = "frame") -> list[bytes]:
     """A source video on its own clocks only (``capture_time``, ``frame``), our camera's pointer to it naming those clocks,
     and a label on both clock pairs, as an in-place dataset registers them."""
     samples: list[tuple[bytes, bool]] = encode_h264(frames, 10, 0)
     frame: np.ndarray = np.arange(frames, dtype=np.int64)
     video_time: np.ndarray = (FRAME_NS * frame).astype("timedelta64[ns]")
     capture_time: np.ndarray = (START_NS + FRAME_NS * frame).astype("timedelta64[ns]")
-    with rr.RecordingStream("test", recording_id="segment") as rec:
+    with rr.RecordingStream("test", recording_id=recording_id) as rec:
         rec.save(path)
         rec.log(TARGET, rr.VideoStream(codec=rr.VideoCodec.H264), static=True)
         rec.send_columns(
             TARGET,
-            indexes=[rr.TimeColumn("capture_time", duration=capture_time), rr.TimeColumn("frame", sequence=frame)],
+            indexes=[rr.TimeColumn("capture_time", duration=capture_time), rr.TimeColumn(frame_clock, sequence=frame)],
             columns=rr.VideoStream.columns(sample=[s for s, _ in samples], is_keyframe=[k for _, k in samples]),
         )
-        rec.log(POINTER, rr.VideoFrameReference.from_fields(video_reference=TARGET), rr.AnyValues(video_time_clock="capture_time", frame_index_clock="frame"), static=True)
+        rec.log(POINTER, rr.VideoFrameReference.from_fields(video_reference=TARGET), rr.AnyValues(video_time_clock="capture_time", frame_index_clock=frame_clock), static=True)
         both: list[rr.TimeColumn] = [
             rr.TimeColumn("video_time", duration=video_time), rr.TimeColumn("frame_index", sequence=frame),
-            rr.TimeColumn("capture_time", duration=capture_time), rr.TimeColumn("frame", sequence=frame),
+            rr.TimeColumn("capture_time", duration=capture_time), rr.TimeColumn(frame_clock, sequence=frame),
         ]
         rec.send_columns(POINTER, indexes=both, columns=rr.VideoFrameReference.columns_nanos(FRAME_NS * frame))
         rec.send_columns("/world/label", indexes=both, columns=rr.Scalars.columns(scalars=frame.astype(np.float64)))
@@ -535,3 +535,25 @@ def test_a_dataset_without_pointers_keeps_its_clocks(server: rr.server.Server) -
     dataset = server.client().get_dataset("test")
     assert (dataset_clock(dataset, "video_time"), dataset_clock(dataset, "frame_index")) == ("video_time", "frame_index")
     assert video_source(dataset.filter_segments("segment"), "/rig/cam_a/video") == VideoSource("/rig/cam_a/video", {})
+
+
+def test_every_segment_reads_one_pointer_and_disagreeing_segments_are_named(tmp_path: Path) -> None:
+    """Pointers resolve once for a whole selection (``read_video_indexes``), and a dataset whose segments name different
+    clocks fails with those segments instead of trusting the first row."""
+    files: list[Path] = [tmp_path / f"{name}.rrd" for name in ("first", "second")]
+    _write_pointed_source(files[0], 30, recording_id="first")
+    _write_pointed_source(files[1], 20, recording_id="second")
+    with rr.server.Server(datasets={"test": files}) as running:
+        dataset = running.client().get_dataset("test")
+        many = read_video_indexes(dataset, ["first", "second"], [POINTER], "capture_time")
+        assert [(many[s][0].entity, len(many[s][0].times)) for s in ("first", "second")] == [(TARGET, 30), (TARGET, 20)]
+        with pytest.raises(ValueError, match="is on capture_time, not video_time"):
+            read_video_indexes(dataset, ["first", "second"], [POINTER], "video_time")
+    odd: Path = tmp_path / "odd.rrd"
+    _write_pointed_source(odd, 10, recording_id="odd", frame_clock="tick")
+    with rr.server.Server(datasets={"test": [files[0], odd]}) as running:
+        dataset = running.client().get_dataset("test")
+        with pytest.raises(ValueError, match="odd"):
+            dataset_clock(dataset, "frame_index")
+        with pytest.raises(ValueError, match="different videos or clocks"):
+            video_source(dataset, POINTER)

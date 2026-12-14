@@ -58,6 +58,7 @@ class RawCleanup:
     """Deletes each converted sequence's raw files, a file shared by several selected sequences after the last of them."""
 
     def __init__(self, dataset: DataforgeDataset, selected: list[tuple[SequenceIdentity, object]], *, keep: bool) -> None:
+        keep = keep or dataset.source_layer is not None  # a source layer's raw file is that layer: no caller deletes it
         self.files: dict[str, tuple[Path, ...]] = (
             {} if keep else {identity.recording_id: tuple(dict.fromkeys(dataset.raw_files(identity, source))) for identity, source in selected}
         )
@@ -132,8 +133,7 @@ def main(config: Config) -> None:
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
     dataset.run = run_start
     selected: list[tuple[SequenceIdentity, object]] = dataset.selected()[: config.max_sequences]
-    # A dataset with a source layer registers its raw file as that layer: it must stay.
-    cleanup: RawCleanup = RawCleanup(dataset, selected, keep=config.keep_raw or dataset.gpu_reads_raw or dataset.source_layer is not None)
+    cleanup: RawCleanup = RawCleanup(dataset, selected, keep=config.keep_raw or dataset.keeps_raw)
     if dataset.gpu_reads_raw and not config.keep_raw:
         print(f"keeping the raw: the GPU step ({dataset.gpu_step}) reads it; dataforge-tier deletes it after that step")
     print(f"converting {len(selected)} sequence(s), {max(config.jobs, config.processes)} at once")
