@@ -17,6 +17,7 @@ from viewnext_rerun.runtime.memory import HostSwap, empty_cache, point_slots, sl
 
 
 def load_ref2va_text_layers_only(ref2va_root: Path, *, num_layers: int = 50) -> tuple[Any, Any]:
+    from accelerate import init_empty_weights
     from diffsynth.models.minimax_h3_text_encoder import MiniMaxH3TextEncoder
     from transformers import AutoProcessor
 
@@ -27,7 +28,10 @@ def load_ref2va_text_layers_only(ref2va_root: Path, *, num_layers: int = 50) -> 
     for k, s in wm.items():
         if k.startswith(prefixes):
             shard_to_keys.setdefault(s, []).append(k)
-    encoder = MiniMaxH3TextEncoder(num_retained_layers=num_layers)
+    # Meta-device construction: a real one allocates and randomly initializes ~88 GiB of float32 that the
+    # checkpoint then replaces, which was most of the 5-minute cold load.
+    with init_empty_weights():
+        encoder = MiniMaxH3TextEncoder(num_retained_layers=num_layers)
     encoder.model.visual = nn.Identity()  # type: ignore[assignment]
     state: dict[str, torch.Tensor] = {}
     for s, keys in sorted(shard_to_keys.items()):
@@ -35,7 +39,14 @@ def load_ref2va_text_layers_only(ref2va_root: Path, *, num_layers: int = 50) -> 
             for k in keys:
                 state[k] = f.get_tensor(k).to(torch.bfloat16)
     encoder.load_state_dict(state, strict=False, assign=True)
+    if unloaded := unloaded_parameters(encoder.model.language_model):
+        raise RuntimeError(f"Ref2VA checkpoint leaves {len(unloaded)} text parameters without weights, e.g. {unloaded[:3]}")
     return encoder.eval(), AutoProcessor.from_pretrained(str(ref2va_root / "processor"))
+
+
+def unloaded_parameters(module: nn.Module) -> list[str]:
+    """Names of parameters still on the meta device, which have a shape but no data."""
+    return [name for name, p in module.named_parameters() if p.is_meta]
 
 
 class FastRef2VAEncoder:

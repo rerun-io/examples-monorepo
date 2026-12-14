@@ -41,3 +41,9 @@ def test_adapt_fast_caption_preloads_only_when_requested(monkeypatch: pytest.Mon
     app = _fake_app()
     adapt_fast_caption(app, tmp_path, MemoryManager(available_bytes=lambda: 200 * 2**30))
     assert calls == ["gemma", "ref2va"]
+
+
+def test_unloaded_parameters_names_only_meta_tensors() -> None:
+    module = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 2))
+    module[1].weight = torch.nn.Parameter(torch.empty(2, 2, device="meta"))
+    assert fast_caption.unloaded_parameters(module) == ["1.weight"]
