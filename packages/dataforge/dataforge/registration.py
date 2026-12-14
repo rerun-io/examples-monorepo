@@ -36,6 +36,16 @@ def register_batch(entry: DatasetEntry, files_by_layer: dict[str, list[Path]], o
             entry.register(uris, layer_name=[layer for layer, _ in files], on_duplicate=on_duplicate).wait()
 
 
+def register_sources(entry: DatasetEntry, dataset: DataforgeDataset, segments: list[str], on_duplicate: OnDuplicateSegmentLayer, timer: SequenceTimer) -> None:
+    """Register the dataset's ``source_layer`` of each segment from the source's own file, timed as ``register:<layer>``;
+    nothing for a dataset without one. The file keeps its own recording id, so the segment id is given."""
+    if dataset.source_layer is None or not segments:
+        return
+    with timer.stage(f"register:{dataset.source_layer}"):
+        uris: list[str] = [dataset.source_uri(segment) for segment in segments]
+        entry.register(uris, layer_name=dataset.source_layer, segment_id=segments, on_duplicate=on_duplicate).wait()
+
+
 def published_layouts(entry: DatasetEntry, dataset: DataforgeDataset) -> tuple[rrb.Blueprint, rrb.Blueprint | rrb.table.TableBlueprint]:
     """The segment layout and the table card a dataset publishes: its own, plus a worn dataset's head trails (from its trail
     layer, ``dataforge-trail``). No segment view shows the preview layer (``preview.without_preview``). ``dataforge-preview``

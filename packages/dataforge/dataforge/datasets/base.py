@@ -24,6 +24,7 @@ from typing import ClassVar, Generic, Self, TypeVar
 
 import rerun as rr
 import rerun.blueprint as rrb
+import rerun.chunk as rrc
 from rerun.catalog import DatasetEntry
 from serde import serde
 from simplecv.run_record import RunStart, start_run, write_run_record
@@ -328,9 +329,25 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
             send_properties=base,
             optimize=layer in self.optimized_layers,
             exclusive=exclusive,
+            chunks=self.layer_chunks(identity),
         ) as recording:
             yield recording
             write_run_record(recording, sequence.finish(layer, identity.recording_id))
+
+    def layer_chunks(self, identity: SequenceIdentity) -> Callable[[rrc.Chunk], Iterable[rrc.Chunk]] | None:
+        """A map every chunk of the sequence's layers passes through before publication; None (most datasets) writes them as logged."""
+        return None
+
+    source_layer: ClassVar[str | None] = None
+    """A layer registered from the source's own file instead of a converted one (``source_uri``); None for most datasets."""
+
+    def source_uri(self, recording_id: str) -> str:
+        """Where the catalog reads the ``source_layer`` of one segment.
+
+        Raises:
+            NotImplementedError: The dataset registers no source file.
+        """
+        raise NotImplementedError(f"{self.config.name} registers no {self.source_layer} layer")
 
     @abstractmethod
     def download(self) -> None:

@@ -133,7 +133,6 @@ class DenseCaptions:
     episode_id: str
     n_frames: int
     episode_start_ns: int
-    caption_mode: str
     caption: str
     scene: str
     tasks: list[DenseTask]

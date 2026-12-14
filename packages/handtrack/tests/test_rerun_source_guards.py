@@ -106,6 +106,8 @@ def test_an_endless_detnet_producer_whose_every_frame_loses_its_labels_raises(mo
     monkeypatch.setattr(rerun_source, "field_labels", lambda *args, **kwargs: setup)
     monkeypatch.setattr(rerun_source, "RerunIterableDataset", _Stream)
     monkeypatch.setattr(rerun_source, "DataSource", lambda *args, **kwargs: None)
+    monkeypatch.setattr(rerun_source, "video_source", lambda dataset, path: (path, {}))  # the fake dataset has no schema
+    monkeypatch.setattr(rerun_source, "dataset_clock", lambda dataset, clock: clock)
     producer = rerun_source.nvdec_producer(spec, ["s"], dataset=object.__new__(DatasetEntry), device=torch.device("cpu"), endless=True)
     with pytest.raises(ValueError, match=r"dataforge-hocap: .*no training sample.*\['s'\]"):
         next(producer(0))
@@ -149,6 +151,8 @@ def test_an_endless_keynet_producer_whose_every_crop_is_rejected_raises(monkeypa
     monkeypatch.setattr(keynet_rerun, "field_labels", lambda *args, **kwargs: setup)
     monkeypatch.setattr(keynet_rerun, "window_curation", lambda *args, **kwargs: None)
     monkeypatch.setattr(keynet_rerun, "perspective_keynet_samples", no_crops)
+    monkeypatch.setattr("handtrack.data.rerun_source.video_source", lambda dataset, path: (path, {}))  # the fake dataset has no schema
+    monkeypatch.setattr("handtrack.data.rerun_source.dataset_clock", lambda dataset, clock: clock)
     monkeypatch.setattr(dataloader, "RerunIterableDataset", _Stream)
     monkeypatch.setattr(dataloader, "DataSource", lambda *args, **kwargs: None)
     cuts = keynet_rerun.stream_cuts("dataforge-umetrack", 0, ["s"], dataset=object.__new__(DatasetEntry), device=torch.device("cpu"), augments=[KeyNetAugment()],

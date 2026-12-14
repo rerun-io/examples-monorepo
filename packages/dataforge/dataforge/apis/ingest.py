@@ -758,6 +758,7 @@ class CatalogRegistrar:
 
     def register(self, files_by_layer: dict[str, list[Path]]) -> None:
         registration.register_batch(self.entry, files_by_layer, self.on_duplicate, self.timer)
+        registration.register_sources(self.entry, self.dataset, [path.stem for path in next(iter(files_by_layer.values()))], self.on_duplicate, self.timer)
 
     def finish(self, segments: int) -> None:
         with self.timer.stage("blueprints_check"):

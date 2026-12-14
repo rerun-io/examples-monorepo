@@ -19,7 +19,7 @@ from dataforge import paths, preview, tiers
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_recordings
 from dataforge.datasets.registry import AnnotatedDatasetUnion
 from dataforge.datasets.robocap import RobocapConfig
-from dataforge.registration import republish_blueprints
+from dataforge.registration import register_sources, republish_blueprints
 from dataforge.timing import RegisterRecord, SequenceTimer, append_record
 from dataforge.trail import TRAIL_LAYER
 
@@ -82,6 +82,7 @@ def main(config: Config) -> None:
         with timer.stage(layer):
             entry.register([path.resolve().as_uri() for path in rrd_paths], layer_name=layer, on_duplicate=on_duplicate).wait()
 
+    register_sources(entry, dataset, [path.stem for path in paths_by_layer[paths.BASE_LAYER]], on_duplicate, timer)
     started: float = perf_counter()
     if config.blueprints:
         dataset.register_assets(entry, output_root)

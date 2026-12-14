@@ -132,7 +132,8 @@ def main(config: Config) -> None:
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
     dataset.run = run_start
     selected: list[tuple[SequenceIdentity, object]] = dataset.selected()[: config.max_sequences]
-    cleanup: RawCleanup = RawCleanup(dataset, selected, keep=config.keep_raw or dataset.gpu_reads_raw)
+    # A dataset with a source layer registers its raw file as that layer: it must stay.
+    cleanup: RawCleanup = RawCleanup(dataset, selected, keep=config.keep_raw or dataset.gpu_reads_raw or dataset.source_layer is not None)
     if dataset.gpu_reads_raw and not config.keep_raw:
         print(f"keeping the raw: the GPU step ({dataset.gpu_step}) reads it; dataforge-tier deletes it after that step")
     print(f"converting {len(selected)} sequence(s), {max(config.jobs, config.processes)} at once")

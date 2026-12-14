@@ -179,6 +179,42 @@ def _check_stream_columns(schema: pa.Schema, path: str, timeline: str, where: st
         raise ValueError(f"{where} {path}: the video stream carries no codec, so its samples cannot be decoded")
 
 
+def video_source(selection, path: str) -> tuple[str, dict[str, str]]:
+    """Where ``path``'s samples are, and that entity's name for each of our clocks.
+
+    A path without ``VideoStream:sample`` may hold a ``VideoFrameReference`` to another entity's stream; its static
+    ``video_time_clock`` / ``frame_index_clock`` values then name that stream's clocks. Without them the clocks keep their names.
+    """
+    table = selection.filter_contents([path]).reader(index=None).to_arrow_table()
+    if any(name.endswith("VideoStream:sample") for name in selection.filter_contents([path]).reader(index=None).schema().names):
+        return path, {}
+
+    def value(column: str) -> str | None:
+        return table[column].combine_chunks().flatten()[0].as_py() if column in table.column_names else None
+
+    target: str | None = value(f"{path}:VideoFrameReference:video_reference")
+    clocks: dict[str, str] = {clock: name for clock in ("video_time", "frame_index") if (name := value(f"{path}:{clock}_clock")) is not None}
+    return (target, clocks) if target is not None else (path, {})
+
+
+def dataset_clock(dataset: DatasetEntry, clock: str) -> str:
+    """The name the dataset's videos give ``clock`` (``video_time`` or ``frame_index``): a video pointer's ``<clock>_clock``
+    (``video_source``), else ``clock`` itself. One rule per dataset: its readers take one index for video and labels."""
+    pointers: list[str] = sorted({c.entity_path for c in dataset.schema().component_columns() if c.component == f"{clock}_clock"})
+    if not pointers:
+        return clock
+    table: pa.Table = dataset.filter_contents(pointers[:1]).reader(index=None).select(f"{pointers[0]}:{clock}_clock").limit(1).to_arrow_table()
+    return table.column(0).combine_chunks().flatten()[0].as_py()
+
+
+def _on_own_clock(selection, pointer: str, table: pa.Table, clock: str, own: str) -> pa.Table:
+    """``table``'s rows on our ``own`` timeline: the pointer's rows carry both clocks, so they map one to the other."""
+    pairs: pa.Table = selection.filter_contents([pointer]).reader(index=own).select(own, clock).to_arrow_table()
+    own_of: dict[int, object] = dict(zip(pairs[clock].cast(pa.int64()).to_pylist(), pairs[own].to_pylist(), strict=True))
+    values: pa.Array = pa.array([own_of[t] for t in table[clock].cast(pa.int64()).to_pylist()], type=pairs.schema.field(own).type)
+    return table.drop_columns([clock]).append_column(pa.field(own, values.type), values)
+
+
 def read_video_index(
     dataset: DatasetEntry,
     segment_id: str,
@@ -203,14 +239,17 @@ def read_video_index(
         ValueError: If a stream has no samples, no codec, or timestamps that do not strictly increase.
     """
     paths: list[str] = [_entity_path(entity) for entity in entities]
+    own_timeline: str = timeline
     selection = dataset.filter_segments(segment_id)
     ranges: pa.Table = selection.get_index_ranges().to_arrow_table()
     if ranges.num_rows != 1:
         raise ValueError(f"{segment_id}: expected one segment in the index ranges, got {ranges.num_rows}")
-    start: int = int(ranges[f"{timeline}:start"].combine_chunks().cast(pa.int64())[0].as_py())
-    end: int = int(ranges[f"{timeline}:end"].combine_chunks().cast(pa.int64())[0].as_py())
 
-    def read_stream(path: str) -> StreamIndex:
+    def read_stream(pointer: str) -> StreamIndex:
+        path, clocks = video_source(selection, pointer)
+        timeline: str = clocks.get(own_timeline, own_timeline)
+        start: int = int(ranges[f"{timeline}:start"].combine_chunks().cast(pa.int64())[0].as_py())
+        end: int = int(ranges[f"{timeline}:end"].combine_chunks().cast(pa.int64())[0].as_py())
         reader: DataFrame = selection.filter_contents([path]).reader(index=timeline)
         schema: pa.Schema = reader.schema()
         _check_stream_columns(schema, path, timeline, segment_id)
@@ -222,7 +261,10 @@ def read_video_index(
             window: Expr = time_window(timeline, timeline_type, first, min(first + window_units - 1, end))
             # The codec is a static on most recordings (then on every row) and a temporal on some; either way one uint32 a row.
             tables.append(reader.filter(window).select(timeline, *columns).to_arrow_table())
-        return _stream_index(pa.concat_tables(tables), path, timeline, segment_id)
+        table: pa.Table = pa.concat_tables(tables)
+        if timeline != own_timeline:
+            table = _on_own_clock(selection, pointer, table, timeline, own_timeline)
+        return _stream_index(table, path, own_timeline, segment_id)
 
     with ThreadPoolExecutor(max_workers=len(paths), thread_name_prefix="video-index") as pool:
         futures: list[Future[StreamIndex]] = [pool.submit(read_stream, path) for path in paths]

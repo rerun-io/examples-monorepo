@@ -29,6 +29,7 @@ from rerun.catalog import DatasetEntry
 from rerun.experimental.dataloader import BlockShuffle, DataSource, Field, RerunIterableDataset
 from rerun.experimental.spans import Curation
 from simplecv.catalog_video_codec import CatalogCodecName
+from simplecv.catalog_video_reader import dataset_clock, video_source
 from simplecv.rerun_dataloader import KeyedFrame
 from torch import Tensor
 
@@ -120,11 +121,18 @@ class FrameLabels:
     in_front: Bool[Tensor, "f c 2 21"]
 
 
-def _video_field(camera: str) -> str:
-    return f"{camera}/pinhole/video:VideoStream:sample"
+def _video_field(camera: str, dataset: DatasetEntry | None = None) -> str:
+    if dataset is None:
+        return f"{camera}/pinhole/video:VideoStream:sample"
+    return f"{video_source(dataset, f'{camera}/pinhole/video')[0]}:VideoStream:sample"
 
 
-def camera_field(spec: SourceSpec, camera: int, device: torch.device) -> Field:
+def frame_clock(dataset: DatasetEntry) -> str:
+    """The dataloader and curation index: the videos' own frame clock (``frame_index`` unless the data names another)."""
+    return dataset_clock(dataset, "frame_index")
+
+
+def camera_field(spec: SourceSpec, camera: int, device: torch.device, dataset: DatasetEntry | None = None) -> Field:
     """Camera ``camera``'s DetNet image ``Field``: the source stream converted to RGB, grey, and DetNet's pooled input (``detnet_pooled``)."""
     from simplecv.ops.gpu_image import grey_from_rgb
     from simplecv.rerun_dataloader import KeyedBatchNvdecDecoder
@@ -132,7 +140,7 @@ def camera_field(spec: SourceSpec, camera: int, device: torch.device) -> Field:
     def to_pooled(frames: UInt8[Tensor, "n 3 h w"]) -> UInt8[Tensor, "n 120 160"]:
         return detnet_pooled(grey_from_rgb(frames))
 
-    return Field(_video_field(spec.cameras[camera]), decode=KeyedBatchNvdecDecoder(spec.codec, device, max_frames_per_call=NVDEC_SLICE, transform=to_pooled))
+    return Field(_video_field(spec.cameras[camera], dataset), decode=KeyedBatchNvdecDecoder(spec.codec, device, max_frames_per_call=NVDEC_SLICE, transform=to_pooled))
 
 
 def hand_row_labels(spec: SourceSpec, columns: HandColumns, rows: LabelRows, statics: HandStatics) -> FrameLabels:
@@ -261,7 +269,7 @@ def sampled_curation(dataset: DatasetEntry, segments: Sequence[str], path: Path,
     dataloader skips a sample whose window has no row. A segment shorter than that keeps no frame."""
     if path.exists():
         return path
-    full: pa.Table = Curation.from_source(dataset.filter_segments(list(segments)), index="frame_index").to_arrow()
+    full: pa.Table = Curation.from_source(dataset.filter_segments(list(segments)), index=frame_clock(dataset)).to_arrow()
     table: pa.Table = curation_spans(full, segments, np.random.default_rng(seed), reach)
     path.parent.mkdir(parents=True, exist_ok=True)
     partial: Path = path.with_suffix(f".{os.getpid()}.partial.parquet")  # two runs may freeze the same file at once
@@ -340,18 +348,20 @@ def retrying_passes[T](passes: Callable[[int], Iterator[T]], seeds: Iterable[int
             failures += 1
 
 
-def load_curation(dataset: DatasetEntry, path: Path, index: str = "frame_index") -> Curation:
+def load_curation(dataset: DatasetEntry, path: Path, index: str | None = None) -> Curation:
     """A frozen curation file (``sampled_curation``) as a ``Curation`` of ``dataset``.
 
     The file names the dataset id it was written for. An OSS catalog that registers the same recordings again (a restored or
     rebuilt catalog, the gate catalog) gives the dataset a new id, and ``Curation.from_parquet`` then refuses the file. If every
-    segment it selects is in ``dataset`` and it is on ``index``, it is bound to ``dataset`` instead.
+    segment it selects is in ``dataset`` and it is on ``index`` (default: the videos' frame clock, ``frame_clock``), it is bound to
+    ``dataset`` instead.
 
     Raises:
         ValueError: If the file is on another timeline, or selects segments ``dataset`` does not hold (named).
     """
     import pyarrow.parquet as pq
 
+    index = frame_clock(dataset) if index is None else index
     table: pa.Table = pq.read_table(path)
     metadata: dict[bytes, bytes] = table.schema.metadata or {}
     if metadata.get(b"dataset_id") == str(dataset.id).encode():
@@ -454,7 +464,7 @@ def field_labels(spec: SourceSpec, dataset: DatasetEntry, segments: list[str], k
 def window_curation(dataset: DatasetEntry, segments: Sequence[str], reach: int) -> Curation:
     """Every frame of ``segments`` from ``reach`` on: a KeyNet stream without a sampled curation (the dataloader would decode the frames
     whose window reaches before the segment's start, then drop them)."""
-    full: pa.Table = Curation.from_source(dataset.filter_segments(list(segments)), index="frame_index").to_arrow()
+    full: pa.Table = Curation.from_source(dataset.filter_segments(list(segments)), index=frame_clock(dataset)).to_arrow()
     return Curation.from_arrow(dataset, curation_spans(full, segments, None, reach))
 
 
@@ -474,7 +484,7 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
     (``data.label_fields``) in the same block; ``KeyedBatchNvdecDecoder`` decodes the fetched windows and turns them into DetNet's pooled
     input on the device (``detnet_pooled``). ``curation`` given: its segments, ``segments`` ignored.
     """
-    fields: dict[str, Field] = {f"cam{c}": camera_field(spec, c, device) for c in range(len(spec.cameras))}
+    fields: dict[str, Field] = {f"cam{c}": camera_field(spec, c, device, dataset) for c in range(len(spec.cameras))}
     setup: FieldLabels = field_labels(spec, dataset, curated_segments(spec.dataset, curation, segments), keynet=False)
     fields |= setup.fields
     names: list[str] = setup.columns.all()
@@ -486,7 +496,7 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
             return hand_row_labels(spec, columns, rows, setup.hands[segment])
         return coco133_row_labels(spec, columns, rows, setup.statics[segment], setup.faces)
 
-    stream = RerunIterableDataset(DataSource(dataset, None if curation is not None else list(segments), curation=curation), index="frame_index", fields=fields,
+    stream = RerunIterableDataset(DataSource(dataset, None if curation is not None else list(segments), curation=curation), index=frame_clock(dataset), fields=fields,
                                   fetch_block_size=fetch_block_size, shuffle_strategy=BlockShuffle(), decode_threads=len(spec.cameras))
 
     def produce(epoch: int) -> Iterator[DetNetSamples]:

@@ -111,14 +111,15 @@ def trail_style(window_s: float, color: tuple[int, int, int] | None = None) -> l
     return [cursor_window(window_s), rr.LineStrips3D.from_fields(radii=rr.Radius.ui_points(TRAIL_RADIUS_UI_POINTS), colors=color)]
 
 
-def time_panel() -> rrb.TimePanel:
-    """The time panel of every dataforge blueprint: on ``video_time``, collapsed to the timeline bar (no streams tree).
+def time_panel(timeline: str = schema.TIMELINE) -> rrb.TimePanel:
+    """The time panel of every dataforge blueprint: on ``video_time`` (GSI: ``capture_time``, the clock of its videos),
+    collapsed to the timeline bar (no streams tree).
 
     Every ``rrb.Blueprint`` in dataforge passes this, so the rule holds for a dataset that does not exist yet
     (``test_blueprints`` checks it). An explicit TimePanel is not collapsed by ``collapse_panels``, so it states its own
     state; a blueprint without one gets the viewer's expanded default.
     """
-    return rrb.TimePanel(timeline=schema.TIMELINE, state="collapsed")
+    return rrb.TimePanel(timeline=timeline, state="collapsed")
 
 
 def camera_view(
@@ -222,7 +223,7 @@ def video_exclusions(slots: Iterable[tuple[int, int]]) -> list[str]:
     return [f"- {schema.video_path(rig, cam)}/**" for rig, cam in slots]
 
 
-def exoego_table_blueprint(scene: rrb.Spatial3DView, pane: rrb.Spatial2DView) -> rrb.Blueprint:
+def exoego_table_blueprint(scene: rrb.Spatial3DView, pane: rrb.Spatial2DView, timeline: str = schema.TIMELINE) -> rrb.Blueprint:
     """The segment-table preview card of an exo/ego dataset: the scene beside one camera pane.
 
     Every visible table row renders its card at once, so a card decodes exactly one stream:
@@ -232,11 +233,12 @@ def exoego_table_blueprint(scene: rrb.Spatial3DView, pane: rrb.Spatial2DView) ->
     Args:
         scene: The 3D view, with every video excluded.
         pane: The one camera pane the card decodes.
+        timeline: The time panel's timeline (``time_panel``).
 
     Returns:
         The blueprint registered with ``DatasetEntry.register_table_blueprint``.
     """
-    return rrb.Blueprint(rrb.Horizontal(scene, pane), time_panel(), collapse_panels=True)
+    return rrb.Blueprint(rrb.Horizontal(scene, pane), time_panel(timeline), collapse_panels=True)
 
 
 def now_view(

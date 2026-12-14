@@ -344,9 +344,7 @@ def test_captions_become_two_state_lanes_and_the_extras_typed_properties(
     assert recording_properties(actions, "actions")["unit_task_ids"] == ["task_1", "task_1"]
 
     base: rrc.ChunkStore = read_back(targets["base"])
-    dense: dict[str, object] = recording_properties(base, "dense_captions")
-    assert (dense["scene"], dense["n_units"], dense["task_ids"]) == ("A kitchen.", 2, ["task_1"])
-    assert "json" not in dense, "the blob is dropped once its units equal /captions"
+    assert recording_properties(base, "dense_captions") == {}, "GSI's own file carries them, with other column types"
     provenance: dict[str, object] = recording_properties(base, "gsi_provenance")
     assert (provenance["release"], provenance["hf_shard"], provenance["source_files"]) == ("oss-10k/v1", "shard-0000", ["hand/left_eye.mp4"])
     assert recording_properties(base, "gsi_slam")["frames_without_pose"] == 0
@@ -408,7 +406,7 @@ def test_convert_in_worker_processes_writes_the_layers_and_one_timing_record_per
     convert.main(convert.Config(dataset=GsiRobocapConfig(root=raw, sequences=(EPISODE,)), processes=2))
     targets: dict[str, Path] = dataset.targets(identity)
     assert all(targets[layer].is_file() for layer in ("base", "pose", "projections", "actions"))
-    assert list(raw.iterdir()) == [], "the converted episode and its manifest are deleted (raw_files)"
+    assert (raw / f"episodes/{EPISODE}.rrd").is_file(), "the converted episode stays: it is the gsi layer (source_layer)"
     [record] = load_records(tmp_path / "out/timing/convert.jsonl", ConvertRecord)
     assert record.error is None and record.recording_id == f"gsi-robocap__{EPISODE}" and record.stage_s["write:base"] > 0
 
@@ -428,20 +426,41 @@ def test_discover_reads_the_manifest_once_and_convert_never_reopens_it(tmp_path:
         GsiRobocapConfig(root=raw).setup().discover()
 
 
-def test_the_base_video_keeps_every_sample_and_flags_only_the_keyframes(
+def test_the_base_points_at_gsis_videos_on_gsis_clocks_and_links_the_projections_to_its_image_frames(
     bucket: PublicBucket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """GSI's ``is_keyframe=false`` is not a marker (Rerun reads the flag sparsely): the base keeps the true flags only, and every
-    sample byte for byte, in frame order, on the exoego clocks."""
+    """No video sample is copied: each camera's video is a pointer to GSI's stream, a timestamp per frame from the first
+    sample, naming GSI's clocks for ours; the projections sit in GSI's image frame (``tf#``, the same lens)."""
     targets: dict[str, Path] = converted(bucket, tmp_path / "raw", tmp_path / "out", monkeypatch)
-    store: rrc.ChunkStore = read_back(targets["base"])
-    for cam in range(len(VIEWS)):
-        table: pa.Table = store.reader(index=schema.FRAME_INDEX, contents=schema.video_path(0, cam)).to_arrow_table().sort_by(schema.FRAME_INDEX)
-        samples: list[bytes] = [bytes(cell[0]) for cell in table.column(f"{schema.video_path(0, cam)}:VideoStream:sample").to_pylist()]
-        assert samples == [b"\x00\x00\x00\x01" + bytes([frame]) for frame in range(FRAMES)]
-        flags: list[list[bool] | None] = table.column(f"{schema.video_path(0, cam)}:VideoStream:is_keyframe").to_pylist()
-        assert [frame for frame, flag in enumerate(flags) if flag] == [frame for frame in range(FRAMES) if frame % 4 == 0]
-        assert all(flag is None or flag == [True] for flag in flags), "no false marker"
+    base: rrc.ChunkStore = read_back(targets["base"])
+    assert not any(name.endswith("VideoStream:sample") for chunk in rrc.RrdReader(targets["base"]).stream().to_chunks() for name in chunk.to_record_batch().schema.names)
+    for cam, view in enumerate(VIEWS):
+        statics: dict[str, object] = static_values(base, schema.video_path(0, cam))
+        assert (statics["video_reference"], statics["video_time_clock"], statics["frame_index_clock"]) == (f"/camera/{view}/image", "capture_time", "frame")
+        table: pa.Table = base.reader(index="frame", contents=schema.video_path(0, cam)).to_arrow_table().sort_by("frame")
+        assert table.column("frame").to_pylist() == list(range(FRAMES))
+        assert [cell[0] for cell in table.column(f"{schema.video_path(0, cam)}:VideoFrameReference:timestamp").to_pylist()] == [frame * FRAME_NS for frame in range(FRAMES)]
+        assert static_values(base, schema.coco133_uv_projected_path(0, cam))["frame"] == f"tf#/camera/{view}/image"
+
+
+def test_every_layer_carries_gsis_capture_time_and_frame_beside_our_clocks(bucket: PublicBucket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    targets: dict[str, Path] = converted(bucket, tmp_path / "raw", tmp_path / "out", monkeypatch)
+    for layer in ("base", "pose", "projections", "actions"):
+        for chunk in rrc.RrdReader(targets[layer]).stream().to_chunks():
+            batch: pa.RecordBatch = chunk.to_record_batch()
+            if schema.TIMELINE not in batch.schema.names:
+                continue
+            video_time: list[int] = batch.column(schema.TIMELINE).cast(pa.int64()).to_pylist()
+            assert batch.column("capture_time").cast(pa.int64()).to_pylist() == [T0_NS + ns for ns in video_time], f"{layer} {chunk.entity_path}"
+            if schema.FRAME_INDEX in batch.schema.names:
+                assert batch.column("frame").to_pylist() == batch.column(schema.FRAME_INDEX).to_pylist(), f"{layer} {chunk.entity_path}"
+
+
+def test_the_gsi_layer_is_the_downloaded_episode_else_its_object_in_the_bucket(tmp_path: Path) -> None:
+    dataset = GsiRobocapConfig(root=local_raw(tmp_path / "raw", episode_rrd()), url="https://bucket.example").setup()
+    assert dataset.source_layer == "gsi"
+    assert dataset.source_uri(f"gsi-robocap__{EPISODE}") == (tmp_path / f"raw/episodes/{EPISODE}.rrd").resolve().as_uri()
+    assert dataset.source_uri("gsi-robocap__ep_elsewhere") == "https://bucket.example/RoboCap-10k/episodes/ep_elsewhere.rrd"
 
 
 # ── The shared GSI reader and writers (dataforge.gsi): frames, world hands, projections, a SLAM dropout ──
@@ -588,14 +607,6 @@ def test_the_retimer_keeps_every_framed_row_and_moves_it_onto_the_exoego_clocks(
     assert [value.value for value in table.column(schema.TIMELINE).to_pylist()] == kept, "video_time counts from the first frame"
     assert [values[0] for values in table.column("Scalars:scalars").to_pylist()] == [float(row) for row in kept]
     assert not {"frame", "source_frame"} & set(table.column_names)
-
-
-def test_keyframe_markers_keep_true_cells_and_null_the_rest_on_sliced_empty_and_null_cells() -> None:
-    from dataforge.gsi.source import keyframe_markers
-
-    flags: pa.ListArray = pa.array([[True], [False], None, [], [True], [False]], type=pa.list_(pa.bool_()))
-    assert keyframe_markers(flags).to_pylist() == [[True], None, None, None, [True], None]
-    assert keyframe_markers(flags.slice(3)).to_pylist() == [None, [True], None], "a slice keeps its offset into the values"
 
 
 def test_the_table_card_draws_the_soma_x_joints_only(tmp_path: Path) -> None:
