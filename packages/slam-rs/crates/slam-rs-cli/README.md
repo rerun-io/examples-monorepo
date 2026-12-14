@@ -40,8 +40,9 @@ the host has a usable adapter, otherwise the CPU with one warning (the choice is
 fixture. `--config -` reads the resolved config from stdin.
 
 The catalog build uses the Rerun 0.46.1 protocol/chunk crates without
-DataFusion and static OpenH264. AV1 uses dav1d 1.2 (`libdav1d.so.6`, `libdav1d.6.dylib` on macOS),
-found through the env's library path that the conda toolchain writes into the binary. The build reads
+DataFusion and static OpenH264. AV1 uses dav1d 1.2: `libdav1d.so.6` on Linux, found through the env's library
+path that the conda toolchain writes into the binary, and `$CONDA_PREFIX/lib/libdav1d.6.dylib` on macOS (run the
+binary under `pixi run -e slam-rs-osx` there). The build reads
 its headers from `$CONDA_PREFIX/include` or `DAV1D_INCLUDE_DIR`; `SLAM_RS_DAV1D_LIB` names another library
 at runtime. `pixi run -e robocap-cross slam-rs-cli-catalog-build` builds the ARM binary with
 those headers, the aarch64 C++ compiler, and static libstdc++.
