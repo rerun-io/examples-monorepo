@@ -169,7 +169,7 @@ class Tailnet:
         if _is_active(unit):
             return print(f"{unit} is already running")
         if not _healthy(settings.port):
-            raise RuntimeError(f"the app does not answer on 127.0.0.1:{settings.port} (start it with `pixi run start --wait`)")
+            raise RuntimeError(f"the app does not answer on 127.0.0.1:{settings.port} (start it with `pixi run -e viewnext-rerun viewnext-start --wait`)")
         ts = _tailscale()
         if tailnet_port_taken(_output([ts, "serve", "status"]), _listeners(tp), tp):
             raise RuntimeError(f"tailscale serve already uses port {tp}; pick another --port")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 from PIL import Image
-from safetensors.torch import load_file
+from safetensors import safe_open
 
 from viewnext_rerun.runtime.memory import HostSwap, empty_cache, point_slots, slot_tensor, tensor_slots
 
@@ -30,9 +31,9 @@ def load_ref2va_text_layers_only(ref2va_root: Path, *, num_layers: int = 50) -> 
     encoder.model.visual = nn.Identity()  # type: ignore[assignment]
     state: dict[str, torch.Tensor] = {}
     for s, keys in sorted(shard_to_keys.items()):
-        loaded = load_file(str(text_dir / s), device="cpu")
-        for k in keys:
-            state[k] = loaded[k].to(torch.bfloat16)
+        with safe_open(str(text_dir / s), framework="pt", device="cpu") as f:
+            for k in keys:
+                state[k] = f.get_tensor(k).to(torch.bfloat16)
     encoder.load_state_dict(state, strict=False, assign=True)
     return encoder.eval(), AutoProcessor.from_pretrained(str(ref2va_root / "processor"))
 
@@ -42,6 +43,7 @@ class FastRef2VAEncoder:
 
     def __init__(self, ref2va_root: Path, *, device: str = "cuda") -> None:
         self.ref2va_root, self.device = ref2va_root, torch.device(device)
+        self._lock: threading.Lock = threading.Lock()
         self._encoder: Any = None
         self._processor: Any = None
         self._layout: list[list[tuple[nn.Module, str, bool]]] = []
@@ -50,20 +52,24 @@ class FastRef2VAEncoder:
     def ensure_loaded(self) -> None:
         if self._encoder is not None:
             return
-        t0: float = time.perf_counter()
-        encoder, processor = load_ref2va_text_layers_only(self.ref2va_root, num_layers=50)
-        layers: nn.ModuleList = encoder.model.language_model.layers
-        encoder.model.language_model.rotary_emb.to(self.device)
-        empty_cache()
-        self._layout, self._host = [], []
-        for layer in layers:
-            slots = tensor_slots(layer)
-            pinned = [slot_tensor(o, n, p).detach().to("cpu").pin_memory() for o, n, p in slots]
-            point_slots(slots, pinned)
-            self._layout.append(slots)
-            self._host.append(pinned)
-        self._encoder, self._processor = encoder, processor
-        print(f"fast_caption: Ref2VA (bf16, pinned-ephemeral, 50 layers) ready in {time.perf_counter() - t0:.1f} s", flush=True)
+        with self._lock:
+            if self._encoder is not None:
+                return
+            t0: float = time.perf_counter()
+            print("fast_caption: loading Ref2VA (bf16, 50 layers) on first uncached caption...", flush=True)
+            encoder, processor = load_ref2va_text_layers_only(self.ref2va_root, num_layers=50)
+            layers: nn.ModuleList = encoder.model.language_model.layers
+            encoder.model.language_model.rotary_emb.to(self.device)
+            empty_cache()
+            self._layout, self._host = [], []
+            for layer in layers:
+                slots = tensor_slots(layer)
+                pinned = [slot_tensor(o, n, p).detach().to("cpu").pin_memory() for o, n, p in slots]
+                point_slots(slots, pinned)
+                self._layout.append(slots)
+                self._host.append(pinned)
+            self._encoder, self._processor = encoder, processor
+            print(f"fast_caption: Ref2VA (bf16, pinned-ephemeral, 50 layers) ready in {time.perf_counter() - t0:.1f} s", flush=True)
 
     @torch.inference_mode()
     def __call__(self, text: str) -> torch.Tensor:
@@ -126,6 +132,7 @@ class FastGemmaCaptioner:
 
     def __init__(self, model_dir: Path, *, device: str = "cuda", keep_resident: bool = False) -> None:
         self.model_dir, self.device, self.keep_resident = model_dir, torch.device(device), keep_resident
+        self._lock: threading.Lock = threading.Lock()
         self._processor: Any = None
         self._model: Any = None
         self._swap: HostSwap | None = None
@@ -133,25 +140,28 @@ class FastGemmaCaptioner:
     def ensure_loaded(self) -> None:
         if self._model is not None:
             return
-        from transformers import AutoModelForImageTextToText, AutoProcessor
+        with self._lock:
+            if self._model is not None:
+                return
+            from transformers import AutoModelForImageTextToText, AutoProcessor
 
-        t0: float = time.perf_counter()
-        self._processor = AutoProcessor.from_pretrained(str(self.model_dir))
-        model = AutoModelForImageTextToText.from_pretrained(str(self.model_dir), dtype=torch.bfloat16).eval()
-        if (inner := getattr(model, "model", None)) is not None:
-            for attr in ("audio_tower", "embed_audio", "audio_projector"):
-                if hasattr(inner, attr):
-                    setattr(inner, attr, None)
-        if self.keep_resident:
-            free_bytes, _ = torch.cuda.mem_get_info(self.device)
-            need = sum(t.numel() * t.element_size() for t in [*model.parameters(), *model.buffers()])
-            model.to(self.device) if need + 3 * (2**30) <= free_bytes else setattr(self, "keep_resident", False)
-        self._model = model
-        if not self.keep_resident:
-            self._swap = HostSwap(model, on_device=lambda _t: True, to_host=lambda t: t.detach().to("cpu"), to_device=lambda t: t.to(self.device, non_blocking=True), keep_host_copy=True)
-            self._swap.release()
-            empty_cache()
-        print(f"fast_caption: Gemma 4 E4B (bf16, resident={self.keep_resident}) ready in {time.perf_counter() - t0:.1f} s", flush=True)
+            t0: float = time.perf_counter()
+            self._processor = AutoProcessor.from_pretrained(str(self.model_dir))
+            model = AutoModelForImageTextToText.from_pretrained(str(self.model_dir), dtype=torch.bfloat16).eval()
+            if (inner := getattr(model, "model", None)) is not None:
+                for attr in ("audio_tower", "embed_audio", "audio_projector"):
+                    if hasattr(inner, attr):
+                        setattr(inner, attr, None)
+            if self.keep_resident:
+                free_bytes, _ = torch.cuda.mem_get_info(self.device)
+                need = sum(t.numel() * t.element_size() for t in [*model.parameters(), *model.buffers()])
+                model.to(self.device) if need + 3 * (2**30) <= free_bytes else setattr(self, "keep_resident", False)
+            self._model = model
+            if not self.keep_resident:
+                self._swap = HostSwap(model, on_device=lambda _t: True, to_host=lambda t: t.detach().to("cpu"), to_device=lambda t: t.to(self.device, non_blocking=True), keep_host_copy=True)
+                self._swap.release()
+                empty_cache()
+            print(f"fast_caption: Gemma 4 E4B (bf16, resident={self.keep_resident}) ready in {time.perf_counter() - t0:.1f} s", flush=True)
 
     @torch.inference_mode()
     def __call__(self, images: list[Image.Image], *, attempts: int = 3, max_new_tokens: int = 768) -> str:

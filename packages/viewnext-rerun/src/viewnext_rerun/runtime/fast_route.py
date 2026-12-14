@@ -173,6 +173,7 @@ def adapt_fast_caption(app: Any, models: Path, memory: Any) -> None:
 
     cap = FastGemmaCaptioner(models / "gemma-4-E4B-it", keep_resident=False)
     enc = FastRef2VAEncoder(models / "MiniMax-H3" / "Ref2VA")
-    cap.ensure_loaded()
-    enc.ensure_loaded()
+    if os.environ.get("VIEWNEXT_PRELOAD_CAPTION", "0") == "1":
+        cap.ensure_loaded()
+        enc.ensure_loaded()
     app._embedding = LocalTextEncoder(memory=memory, caption=lambda imgs: cap(imgs), encode=lambda txt: enc(txt), cache_get=app._cache_get, cache_put=app._cache_put, fallback=(app.EMBEDDINGS["scene"], app.DEFAULT_PROMPT), caption_view=app._caption_view, encode_beside_dit=True)

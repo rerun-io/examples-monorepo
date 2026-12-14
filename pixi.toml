@@ -4503,8 +4503,6 @@ platforms = ["linux-64", "linux-aarch64"]
 
 [feature.viewnext-rerun.dependencies]
 python = "3.12.*"
-gradio-rerun-canonical = { version = "==0.44.0", build = "canonical_56876ac_7", channel = "https://prefix.dev/ai-demos" }  # pin-bump: hold
-gradio = "==6.32.0"  # pin-bump: hold
 viewnext-src = { path = "recipes/viewnext-src" }
 viewnext-space-src = { path = "recipes/viewnext-space-src" }
 map-anything-src = { path = "recipes/map-anything-src" }
@@ -4532,6 +4530,7 @@ imageio-ffmpeg = "*"
 ffmpeg = "*"
 timm = "*"
 fastapi = "*"
+httpx = "*"
 uvicorn = "*"
 python-multipart = "*"
 pydantic = ">=2"
@@ -4580,9 +4579,10 @@ VIEWNEXT_MEMORY_MAX = "${VIEWNEXT_MEMORY_MAX:-130G}"
 _viewnext-download = { cmd = "python tools/download.py", cwd = "packages/viewnext-rerun" }
 viewnext-serve = { cmd = "python tools/apps/serve.py", cwd = "packages/viewnext-rerun", depends-on = ["_viewnext-download"] }
 viewnext-start = { cmd = "python tools/apps/launch.py start", cwd = "packages/viewnext-rerun", depends-on = ["_viewnext-download"] }
+viewnext-tailnet = { cmd = "python tools/apps/launch.py tailnet", cwd = "packages/viewnext-rerun" }
+viewnext-status = { cmd = "python tools/apps/launch.py status", cwd = "packages/viewnext-rerun" }
 viewnext-stop = { cmd = "python tools/apps/launch.py stop", cwd = "packages/viewnext-rerun" }
 viewnext-run = { cmd = "python tools/demos/run.py", cwd = "packages/viewnext-rerun" }
-viewnext-app = { cmd = "python tools/apps/app.py", cwd = "packages/viewnext-rerun" }
 viewnext-compare = { cmd = "python tools/demos/compare.py", cwd = "packages/viewnext-rerun" }
 
 # ═══════════════════════════════════════════════════════════════════════════
