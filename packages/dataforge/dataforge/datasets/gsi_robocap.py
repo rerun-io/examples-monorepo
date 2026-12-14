@@ -432,9 +432,26 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
         return writing.TableFields(cards=shown, table=shown)
 
 
+CAPTIONS_GROUP: str = "captions"
+"""Our typed dense captions. Not ``dense_captions``: GSI's file registers in the same segment with its own group of that
+name (the JSON record and other column types), and two groups of one name refuse the segment."""
+
+
 def send_extras(recording: rr.RecordingStream, row: ManifestRow, extras: Extras) -> None:
-    """RoboCap-10k's extras as typed properties of the base layer: provenance and the SLAM coverage. Not the dense captions:
-    GSI's file registers in the same segment with its own ``dense_captions`` group, whose columns have other types."""
+    """RoboCap-10k's extras as typed properties of the base layer: dense captions (``CAPTIONS_GROUP``), provenance and the SLAM coverage."""
+    captions = extras.captions
+    recording.send_property(
+        CAPTIONS_GROUP,
+        rr.AnyValues(
+            schema=captions.schema,
+            caption_mode=captions.caption_mode,
+            caption=captions.caption,
+            scene=captions.scene,
+            task_ids=pa.array([[task.task_id for task in captions.tasks]], type=pa.list_(pa.string())),
+            high_level_tasks=pa.array([[task.high_level_task for task in captions.tasks]], type=pa.list_(pa.string())),
+            n_units=len(captions.units),
+        ),
+    )
     files = extras.provenance.files
     recording.send_property(
         "gsi_provenance",

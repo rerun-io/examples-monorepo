@@ -50,7 +50,7 @@ What breaks when a step is missed:
 
 - no pointer or no GSI clocks on a layer: every video reader finds no samples (colsfm: 0 cameras; DetNet: no rows);
 - a property group the source also writes with other column types (GSI's `dense_captions`): the catalog refuses the
-  segment, so `send_extras` leaves it out;
+  segment. Rename ours (`CAPTIONS_GROUP` = `captions`) and keep every field: source data is never dropped to pass an error;
 - raw files deleted after convert: the `gsi` layer has nothing to register. `dataforge-convert` keeps them when
   `source_layer` is set. `dataforge-ingest` holds raw episodes in RAM only and registers the bucket URL, which Rerun DB
   Local cannot read: there, register GSI with `dataforge-register` from a kept raw tree.

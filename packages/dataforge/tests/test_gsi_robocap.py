@@ -344,7 +344,10 @@ def test_captions_become_two_state_lanes_and_the_extras_typed_properties(
     assert recording_properties(actions, "actions")["unit_task_ids"] == ["task_1", "task_1"]
 
     base: rrc.ChunkStore = read_back(targets["base"])
-    assert recording_properties(base, "dense_captions") == {}, "GSI's own file carries them, with other column types"
+    captions: dict[str, object] = recording_properties(base, "captions")
+    assert (captions["scene"], captions["n_units"], captions["task_ids"], captions["caption_mode"]) == ("A kitchen.", 2, ["task_1"], "full")
+    assert "json" not in captions, "the blob is dropped once its units equal /captions"
+    assert recording_properties(base, "dense_captions") == {}, "GSI's own group keeps its name: ours must not clash with it"
     provenance: dict[str, object] = recording_properties(base, "gsi_provenance")
     assert (provenance["release"], provenance["hf_shard"], provenance["source_files"]) == ("oss-10k/v1", "shard-0000", ["hand/left_eye.mp4"])
     assert recording_properties(base, "gsi_slam")["frames_without_pose"] == 0
