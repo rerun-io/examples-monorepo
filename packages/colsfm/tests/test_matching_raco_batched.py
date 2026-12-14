@@ -34,8 +34,9 @@ def test_batched_matches_independent_lightglue_pairs() -> None:
 def test_tensorrt_parity_on_raco_features() -> None:
     import os
 
+    from colsfm.features import ImageFeatures, ResidentFeatureCache
     from colsfm.matching import MatchingOptions, verifier_inputs
-    from colsfm.matching_raco_batched import batched_runtime, match_chunks, open_feature_cache
+    from colsfm.matching_raco_batched import GpuFeatureCache, batched_runtime, match_chunks
 
     path = Path(os.environ.get("COLSFM_RACO_DATABASE", ""))
     if not path.is_file() or not torch.cuda.is_available():
@@ -43,7 +44,11 @@ def test_tensorrt_parity_on_raco_features() -> None:
     with pycolmap.Database.open(path) as database:
         cameras, _ = verifier_inputs(database)
         ids = sorted(cameras)[:4]
-        cache = open_feature_cache("lightglue", path, ids, cameras, database=database)
+        store = ResidentFeatureCache()
+        for i in ids:
+            descriptors = torch.nn.functional.normalize(torch.from_numpy(database.read_descriptors(i).to_float().data), dim=-1).half()
+            store.images[i] = ImageFeatures(database.read_keypoints(i)[:, :2], descriptors, np.zeros(len(descriptors), np.float32))
+        cache = GpuFeatureCache("lightglue", ids, cameras, store)
         pairs = [(ids[0], ids[1]), (ids[2], ids[3])]
         options = MatchingOptions(backend="hybrid")
         with batched_runtime() as runtime:
@@ -66,27 +71,19 @@ def test_dense_assignment_separates_pairs_and_removes_nonmutual_matches() -> Non
 
 def test_gpu_feature_cache_budget_bounds_large_captures() -> None:
     """GPU LRU slot count stays bounded by a fixed VRAM ceiling even on 18.6k- and 55k-image captures."""
-    from colsfm.matching_raco_batched import (
-        HIGH_ROLL_TOP_K,
-        MAX_GPU_FEATURE_CACHE_BYTES,
-        MIN_GPU_FEATURE_SLOTS,
-        gpu_feature_cache_budget_bytes,
-        gpu_feature_cache_slots,
-    )
+    from colsfm.matching_raco_batched import HIGH_ROLL_TOP_K, MAX_GPU_FEATURE_CACHE_BYTES, MIN_GPU_FEATURE_SLOTS, gpu_feature_cache_slots
 
-    assert gpu_feature_cache_budget_bytes(28 << 30) == MAX_GPU_FEATURE_CACHE_BYTES
-    assert gpu_feature_cache_budget_bytes(120 << 30) == MAX_GPU_FEATURE_CACHE_BYTES
-    assert gpu_feature_cache_budget_bytes(8 << 30) == 2 << 30
-
-    slots_18k = gpu_feature_cache_slots(18_582, 2048, "guided", budget_bytes=MAX_GPU_FEATURE_CACHE_BYTES)
-    slots_55k = gpu_feature_cache_slots(55_000, 2048, "guided", budget_bytes=MAX_GPU_FEATURE_CACHE_BYTES)
+    slot_bytes = 2048 * (128 * 2 + 3 * 4) + 8
+    for free in (28 << 30, 120 << 30):
+        assert gpu_feature_cache_slots(55_000, 2048, 3, free) == MAX_GPU_FEATURE_CACHE_BYTES // slot_bytes
+    assert gpu_feature_cache_slots(55_000, 2048, 3, 8 << 30) == (2 << 30) // slot_bytes
+    slots_18k = gpu_feature_cache_slots(18_582, 2048, 3, 120 << 30)
+    slots_55k = gpu_feature_cache_slots(55_000, 2048, 3, 120 << 30)
     assert slots_18k == slots_55k < 8_000
-    assert slots_18k * (2048 * (128 * 2 + 3 * 4) + 8) <= MAX_GPU_FEATURE_CACHE_BYTES
     # Tiny budget still keeps at least one mini-batch of slots.
-    assert gpu_feature_cache_slots(1_000, 2048, "guided", budget_bytes=1 << 20) == MIN_GPU_FEATURE_SLOTS
+    assert gpu_feature_cache_slots(1_000, 2048, 3, 4 << 20) == MIN_GPU_FEATURE_SLOTS
     # LightGlue+ top-K=512 slots are ~4x smaller than full 2048-point guided slots.
-    slots_lg = gpu_feature_cache_slots(55_000, HIGH_ROLL_TOP_K, "lightglue", budget_bytes=MAX_GPU_FEATURE_CACHE_BYTES)
-    assert slots_lg > 3 * slots_55k
+    assert gpu_feature_cache_slots(55_000, HIGH_ROLL_TOP_K, 2, 120 << 30) > 3 * slots_55k
 
 
 def test_gpu_feature_cache_lru_eviction_preserves_exact_matches(tmp_path: Path) -> None:
@@ -120,8 +117,8 @@ def test_gpu_feature_cache_lru_eviction_preserves_exact_matches(tmp_path: Path) 
     options = MatchingOptions(backend="hybrid")
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    full_cache = GpuFeatureCache(mode="guided", ids=ids, cameras=cameras, feature_cache=store, max_slots=len(ids), device=device)
-    tiny_cache = GpuFeatureCache(mode="guided", ids=ids, cameras=cameras, feature_cache=store, max_slots=4, device=device)
+    full_cache = GpuFeatureCache("guided", ids, cameras, store, capacity=len(ids), device=device)
+    tiny_cache = GpuFeatureCache("guided", ids, cameras, store, capacity=4, device=device)
 
     full_matches = {item.pair: item.matches for chunk in match_chunks(pairs, full_cache, options, poses, None) for item in chunk}
     tiny_matches = {item.pair: item.matches for chunk in match_chunks(pairs, tiny_cache, options, poses, None) for item in chunk}
@@ -138,6 +135,7 @@ def test_hybrid_anchor_dispatch(tmp_path: Path) -> None:
     from unittest.mock import MagicMock, patch
 
     from colsfm import matching_raco_batched as resident
+    from colsfm.features import ResidentFeatureCache
     from colsfm.frames_meta import KeyframeMeta
     from colsfm.matching import MatchingOptions, MatchReport
 
@@ -153,13 +151,13 @@ def test_hybrid_anchor_dispatch(tmp_path: Path) -> None:
     with (
         patch.object(resident, "read_frames_meta") as meta,
         patch.object(resident, "select_revisit_anchors", return_value=([(1, 3)], [(2, 3)])),
-        patch.object(resident, "open_feature_cache", return_value=MagicMock(spec=resident.GpuFeatureCache)),
+        patch.object(resident, "GpuFeatureCache"),
         patch.object(resident, "batched_runtime"),
         patch.object(resident, "match_chunks", calls.chunks),
         patch("colsfm.flexglue_trt.match_pairs_flexglue", calls.flex),
     ):
         meta.return_value.keyframe_by_id.return_value = frames
-        resident.match_resident(path, [(1, 2), (1, 3), (2, 3)], options, None)
+        resident.match_resident(path, [(1, 2), (1, 3), (2, 3)], options, None, ResidentFeatureCache())
     assert [(name, args[1] if name == "flex" else args[0]) for name, args, _ in calls.method_calls] == [
         ("chunks", [(1, 2)]),
         ("chunks", [(2, 3)]),

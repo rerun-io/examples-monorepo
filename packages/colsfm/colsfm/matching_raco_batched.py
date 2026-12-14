@@ -10,6 +10,7 @@ import math
 import time
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from itertools import islice
 from pathlib import Path
 from typing import Final, Literal
@@ -21,8 +22,8 @@ from jaxtyping import Bool, Float, Float16, Float32, Int32, Int64
 from torch import Tensor
 from trtkit.tensorrt_runtime import TensorRtDynamicRuntime
 
-from colsfm.database import Descriptors, ImagePair, Keypoints, MatchIndices, read_keypoints_batch
-from colsfm.features import BLOB_MAX_KEYPOINTS, ResidentFeatureCache
+from colsfm.database import ImagePair, Keypoints, MatchIndices
+from colsfm.features import BLOB_MAX_KEYPOINTS, ImageFeatures, ResidentFeatureCache
 from colsfm.frame_manifest import FrameSource
 from colsfm.frames_meta import FRAMES_META_NAME, KeyframeMeta, read_frames_meta
 from colsfm.inference import available_cuda_memory_bytes, release_cuda_cache
@@ -144,66 +145,38 @@ def batched_runtime() -> TensorRtDynamicRuntime:
     return TensorRtDynamicRuntime(resolve_engine(RACO_BATCHED_LIGHTGLUE_ONNX_PATH, profiles), direct_binding=True)
 
 
-def gpu_feature_cache_budget_bytes(available_bytes: int | None = None) -> int:
-    """Budget at most 25 % of free GPU memory, capped at `MAX_GPU_FEATURE_CACHE_BYTES` (4 GiB)."""
-    if available_bytes is None:
-        available_bytes, _ = available_cuda_memory_bytes()
-    return min(MAX_GPU_FEATURE_CACHE_BYTES, max(MIN_GPU_FEATURE_CACHE_BYTES, available_bytes // 4))
-
-
-def gpu_feature_cache_slots(
-    num_images: int,
-    width: int,
-    mode: CacheMode,
-    *,
-    budget_bytes: int | None = None,
-    min_slots: int = MIN_GPU_FEATURE_SLOTS,
-) -> int:
-    """Compute bounded GPU LRU slot count for `num_images`, never exceeding `budget_bytes` (except `min_slots`)."""
-    if num_images <= 0:
-        return 0
-    aux_dim: int = 3 if mode == "guided" else 2
-    bytes_per_slot: int = width * (ALIKED_DESCRIPTOR_DIM * 2 + aux_dim * 4) + 8
-    budget: int = gpu_feature_cache_budget_bytes() if budget_bytes is None else budget_bytes
-    return min(num_images, max(min_slots, budget // bytes_per_slot))
+def gpu_feature_cache_slots(num_images: int, width: int, aux_dim: int, available_bytes: int) -> int:
+    """LRU slots in a quarter of free GPU memory, between 64 MiB and 4 GiB, and never fewer than `MIN_GPU_FEATURE_SLOTS`."""
+    budget: int = min(MAX_GPU_FEATURE_CACHE_BYTES, max(MIN_GPU_FEATURE_CACHE_BYTES, available_bytes // 4))
+    return min(num_images, max(MIN_GPU_FEATURE_SLOTS, budget // (width * (ALIKED_DESCRIPTOR_DIM * 2 + aux_dim * 4) + 8)))
 
 
 class GpuFeatureCache:
-    """Bounded fixed-capacity GPU LRU cache backed by the single host `ResidentFeatureCache` (or SQLite fallback)."""
+    """Fixed-capacity GPU LRU over the host `ResidentFeatureCache`, so VRAM stays bounded whatever the capture length."""
 
     def __init__(
         self,
-        *,
         mode: CacheMode,
         ids: Sequence[int],
         cameras: Mapping[int, pycolmap.Camera],
-        feature_cache: ResidentFeatureCache | None = None,
-        database: pycolmap.Database | None = None,
-        database_path: Path | None = None,
-        budget_bytes: int | None = None,
-        max_slots: int | None = None,
+        store: ResidentFeatureCache,
+        *,
+        capacity: int | None = None,
         device: str | torch.device = "cuda",
     ) -> None:
         self.mode: CacheMode = mode
         self.cameras: Mapping[int, pycolmap.Camera] = cameras
-        self.feature_cache: ResidentFeatureCache | None = feature_cache
-        self.database: pycolmap.Database | None = database
+        self.store: ResidentFeatureCache = store
         self.device: torch.device = torch.device(device)
-        if feature_cache is not None:
-            self.pixels: dict[int, Keypoints] = {image: feature_cache.images[image].keypoints_xy for image in ids}
-        elif database_path is not None:
-            self.pixels = read_keypoints_batch(database_path, ids)
-        else:
-            raise ValueError("GpuFeatureCache requires either feature_cache or database_path")
+        self.pixels: dict[int, Keypoints] = {image: store.images[image].keypoints_xy for image in ids}
         max_n: int = max((len(self.pixels[image]) for image in ids), default=0)
         if max_n > BLOB_MAX_KEYPOINTS:
             raise ValueError(f"Expected up to {BLOB_MAX_KEYPOINTS} RaCo features per image, got {max_n}")
         self.width: int = HIGH_ROLL_TOP_K if mode == "lightglue" else max(max_n, 1)
         self.aux_dim: int = 3 if mode == "guided" else 2
-        if max_slots is not None:
-            self.capacity: int = min(len(ids), max_slots)
-        else:
-            self.capacity = gpu_feature_cache_slots(len(ids), self.width, mode, budget_bytes=budget_bytes)
+        if capacity is None:
+            capacity = gpu_feature_cache_slots(len(ids), self.width, self.aux_dim, available_cuda_memory_bytes()[0])
+        self.capacity: int = min(len(ids), capacity)
         self.descriptors: Float16[Tensor, "slots width 128"] = torch.zeros(
             (self.capacity, self.width, ALIKED_DESCRIPTOR_DIM), device=self.device, dtype=torch.float16
         )
@@ -213,20 +186,7 @@ class GpuFeatureCache:
         self.counts: Int64[Tensor, "slots"] = torch.zeros(self.capacity, device=self.device, dtype=torch.int64)
         self.slots: OrderedDict[int, int] = OrderedDict()
         self.order: dict[int, Int64[np.ndarray, "kept"]] = {}
-        self.hits: int = 0
-        self.misses: int = 0
         self.evictions: int = 0
-
-    def _host_descriptors_fp16(self, image_id: int) -> Float16[Tensor, "k 128"]:
-        if self.feature_cache is not None:
-            return self.feature_cache.images[image_id].descriptors_fp16
-        if self.database is None:
-            raise ValueError("Database handle required when feature_cache is None")
-        raw: Descriptors = np.asarray(self.database.read_descriptors(image_id), dtype=np.float32)
-        n: int = len(self.pixels[image_id])
-        if raw.shape != (n, ALIKED_DESCRIPTOR_DIM):
-            raise ValueError(f"Expected ({n}, {ALIKED_DESCRIPTOR_DIM}) RaCo descriptors for image {image_id}")
-        return torch.nn.functional.normalize(torch.from_numpy(raw), dim=-1).half()
 
     def ensure_batch(self, image_ids: Sequence[int]) -> dict[int, int]:
         """Ensure every image in `image_ids` is resident in the GPU LRU and return `image_id -> slot`."""
@@ -237,7 +197,6 @@ class GpuFeatureCache:
         for image_id in unique:
             if image_id in self.slots:
                 self.slots.move_to_end(image_id)
-                self.hits += 1
             else:
                 missing.append(image_id)
         if missing:
@@ -256,59 +215,26 @@ class GpuFeatureCache:
                 assigned.append(slot)
                 xy: Keypoints = self.pixels[image_id]
                 camera: pycolmap.Camera = self.cameras[image_id]
-                desc_fp16: Float16[Tensor, "n 128"] = self._host_descriptors_fp16(image_id)
+                features: ImageFeatures = self.store.images[image_id]
                 if self.mode == "guided":
                     n: int = len(xy)
                     if n:
-                        stage_desc[k, :n] = desc_fp16
+                        stage_desc[k, :n] = features.descriptors_fp16
                         stage_aux[k, :n] = bearings_of(camera, xy.astype(np.float64))
-                    stage_counts[k] = n
                 else:
-                    selected: Int64[np.ndarray, "kept"] | None = self.order.get(image_id)
-                    if selected is None:
-                        selected = (
-                            np.argsort(-self.feature_cache.images[image_id].scores, kind="stable")[:HIGH_ROLL_TOP_K].astype(np.int64, copy=False)
-                            if self.feature_cache is not None
-                            else np.arange(min(HIGH_ROLL_TOP_K, len(xy)), dtype=np.int64)
-                        )
-                        self.order[image_id] = selected
+                    if image_id not in self.order:
+                        self.order[image_id] = np.argsort(-features.scores, kind="stable")[:HIGH_ROLL_TOP_K].astype(np.int64, copy=False)
+                    selected: Int64[np.ndarray, "kept"] = self.order[image_id]
                     n = len(selected)
                     if n:
-                        stage_desc[k, :n] = desc_fp16[selected]
+                        stage_desc[k, :n] = features.descriptors_fp16[selected]
                         stage_aux[k, :n] = normalize_keypoints_raco(xy[selected], camera.width, camera.height)[0]
-                    stage_counts[k] = n
+                stage_counts[k] = n
             slot_idx: Int64[Tensor, "m"] = torch.tensor(assigned, device=self.device, dtype=torch.int64)
             self.descriptors.index_copy_(0, slot_idx, stage_desc.to(self.device))
             self.aux.index_copy_(0, slot_idx, torch.from_numpy(stage_aux).to(self.device))
             self.counts.index_copy_(0, slot_idx, torch.from_numpy(stage_counts).to(self.device))
-            self.misses += m
         return {image_id: self.slots[image_id] for image_id in unique}
-
-
-def open_feature_cache(
-    mode: CacheMode,
-    path: Path,
-    ids: list[int],
-    cameras: dict[int, pycolmap.Camera],
-    feature_cache: ResidentFeatureCache | None = None,
-    *,
-    database: pycolmap.Database | None = None,
-    budget_bytes: int | None = None,
-    max_slots: int | None = None,
-    device: str | torch.device = "cuda",
-) -> GpuFeatureCache:
-    """Create a bounded GPU LRU cache for one matching pass (`guided` or `lightglue`)."""
-    return GpuFeatureCache(
-        mode=mode,
-        ids=ids,
-        cameras=cameras,
-        feature_cache=feature_cache,
-        database=database,
-        database_path=path,
-        budget_bytes=budget_bytes,
-        max_slots=max_slots,
-        device=device,
-    )
 
 
 def match_chunks(
@@ -392,13 +318,7 @@ def match_chunks(
 
 @torch.inference_mode()
 def match_resident(
-    path: Path,
-    pairs: list[ImagePair],
-    options: MatchingOptions,
-    frames: FrameSource | None,
-    feature_cache: ResidentFeatureCache | None = None,
-    *,
-    gpu_budget_bytes: int | None = None,
+    path: Path, pairs: list[ImagePair], options: MatchingOptions, frames: FrameSource | None, store: ResidentFeatureCache | None
 ) -> MatchReport:
     """Match once per pair and stream guided and LightGlue+ results through bounded GPU LRU caches."""
     started: float = time.perf_counter()
@@ -406,6 +326,8 @@ def match_resident(
         raise FileNotFoundError(path)
     if not pairs:
         return MatchReport(device="cuda")
+    if store is None:
+        raise ValueError("The hybrid matcher reads the resident features that RaCo extraction keeps in host memory")
     require_no_geometries(path, pairs)
     if options.image_dir is None:
         raise ValueError("Pose guidance requires image_dir with frames_meta.json")
@@ -423,29 +345,19 @@ def match_resident(
         with pycolmap.Database.open(path) as database:
             cameras, sizes = verifier_inputs(database)
             with ChunkedVerifier(cameras, verification_options(options), spatial_cap(options, sizes), options.verify) as verifier:
-                if guided:
-                    guided_ids: list[int] = sorted({image for pair in guided for image in pair})
-                    release_cuda_cache()
-                    guided_cache: GpuFeatureCache = open_feature_cache(
-                        "guided", path, guided_ids, cameras, feature_cache, database=database, budget_bytes=gpu_budget_bytes
-                    )
-                    for finished in verifier.verified(match_chunks(guided, guided_cache, options, poses, None)):
-                        write_and_count(database, finished, stats, write_matches=True)
-                    del guided_cache
-                    release_cuda_cache()
-                if learned:
-                    learned_ids: list[int] = sorted({image for pair in learned for image in pair})
-                    with batched_runtime() as runtime:
+                for mode, group in (("guided", guided), ("lightglue", learned)):
+                    if not group:
+                        continue
+                    # Hand PyTorch's cached blocks back before TensorRT and the next cache allocate outside it.
+                    with batched_runtime() if mode == "lightglue" else nullcontext() as runtime:
                         release_cuda_cache()
-                        learned_cache: GpuFeatureCache = open_feature_cache(
-                            "lightglue", path, learned_ids, cameras, feature_cache, database=database, budget_bytes=gpu_budget_bytes
-                        )
-                        for finished in verifier.verified(match_chunks(learned, learned_cache, options, poses, runtime)):
+                        cache = GpuFeatureCache(mode, sorted({image for pair in group for image in pair}), cameras, store)
+                        for finished in verifier.verified(match_chunks(group, cache, options, poses, runtime)):
                             write_and_count(database, finished, stats, write_matches=True)
-                        del learned_cache
+                        del cache
                     release_cuda_cache()
-    if feature_cache is not None and not feature_cache.retain_for_loops:
-        feature_cache.images.clear()
+    if not store.retain_for_loops:
+        store.images.clear()
     release_cuda_cache()
     if flex:
         from colsfm.flexglue_trt import match_pairs_flexglue

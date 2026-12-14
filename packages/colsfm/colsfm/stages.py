@@ -71,7 +71,7 @@ from colsfm.pairs import pair_mix, select_pairs
 from colsfm.pose_graph import PoseGraphEdge, PoseGraphResult, RigNode, sequential_edges, solve_pose_graph
 from colsfm.prior_alignment import align_reconstruction, transform_frames_meta
 from colsfm.reconstruction import PosedModel, build_reconstruction, gauge_camera_params_id
-from colsfm.retrieval import ALIKED_DESCRIPTOR_DIM, RetrievalIndex, build_retrieval_index
+from colsfm.retrieval import RetrievalIndex, build_retrieval_index
 from colsfm.rig_geometry import RigFrameIndex, rig_frame_index, rig_geometry
 from colsfm.run_config import LoopPairsInMapper, PipelineOptions, SelectionOptions
 from colsfm.run_lifecycle import (
@@ -380,17 +380,6 @@ def _warn_about_closed_loop_gates(pose_graph_config: PoseGraphConfig) -> None:
     )
 
 
-def _resident_descriptors_fp32(feature_cache: ResidentFeatureCache) -> dict[int, Descriptors]:
-    """Convert host-resident FP16 descriptors to FP32 arrays for retrieval indexing with zero GPU transfers."""
-    result: dict[int, Descriptors] = {}
-    for image_id, item in feature_cache.images.items():
-        if item.descriptors_fp16.shape[0] == 0:
-            result[image_id] = np.empty((0, ALIKED_DESCRIPTOR_DIM), dtype=np.float32)
-        else:
-            result[image_id] = item.descriptors_fp16.detach().cpu().numpy().astype(np.float32)
-    return result
-
-
 def run_loop_closure_stage(
     frames_meta: FramesMeta,
     database_path: Path,
@@ -429,7 +418,9 @@ def run_loop_closure_stage(
     _warn_about_closed_loop_gates(pose_graph_config)
 
     descriptors: dict[int, Descriptors] = (
-        read_descriptors_from_database(database_path) if feature_cache is None else _resident_descriptors_fp32(feature_cache)
+        read_descriptors_from_database(database_path)
+        if feature_cache is None
+        else {image_id: item.descriptors_fp16.numpy().astype(np.float32) for image_id, item in feature_cache.images.items()}
     )
     if not descriptors:
         print("[colsfm] loop closure: the database holds no descriptors; no loop edges")
@@ -482,8 +473,6 @@ def run_loop_closure_stage(
         feature_cache.retain_for_loops = False
     if missing_pairs:
         match_pairs(database_path, missing_pairs, matching_options, frames, feature_cache)
-    elif feature_cache is not None:
-        feature_cache.images.clear()
 
     # One handle for the whole verification pass: a plan of tens of thousands of pairs
     # would otherwise pay a SQLite open and close per `match_fn` call.
