@@ -117,7 +117,6 @@ class Placement:
     route: Route
     adaln_rank: int = 0
     adaln_error: float = 0.0
-    fp8_modules: int = 0
     resident_blocks: int = 0
     streamed_blocks: int = 0
     gpu_weight_bytes: int = 0
@@ -126,7 +125,7 @@ class Placement:
     streamer: BlockStreamer | None = field(default=None, repr=False)
 
     def summary(self) -> dict[str, float | int | str]:
-        return {"route": self.route, "adaln_rank": self.adaln_rank, "adaln_error": self.adaln_error, "fp8_modules": self.fp8_modules, "resident_blocks": self.resident_blocks, "streamed_blocks": self.streamed_blocks, "gpu_weight_gib": round(self.gpu_weight_bytes / GIB, 2), "place_s": round(self.seconds, 1)}
+        return {"route": self.route, "adaln_rank": self.adaln_rank, "adaln_error": self.adaln_error, "resident_blocks": self.resident_blocks, "streamed_blocks": self.streamed_blocks, "gpu_weight_gib": round(self.gpu_weight_bytes / GIB, 2), "place_s": round(self.seconds, 1)}
 
 
 def _move_non_block(dit: torch.nn.Module, device: torch.device) -> None:
@@ -146,7 +145,7 @@ def place(nvs: Any, route: Route, device: torch.device, offload_budget_bytes: in
     if route in FAST_ROUTES:
         fi = place_fast(nvs, FastConfig.from_env(route), device, log=log, offload_budget_bytes=offload_budget_bytes)  # type: ignore[arg-type]
         s = fi["summary"]
-        return Placement(route=route, adaln_rank=int(s["adaln_rank"]), fp8_modules=int(s["dit_quant_linears"]), resident_blocks=int(s["resident_blocks"]), streamed_blocks=int(s["streamed_blocks"]), gpu_weight_bytes=int(s["dit_weight_gib"] * GIB), seconds=float(s["place_s"]), vae=fi["vae_host"], streamer=fi["streamer"])
+        return Placement(route=route, adaln_rank=int(s["adaln_rank"]), resident_blocks=int(s["resident_blocks"]), streamed_blocks=int(s["streamed_blocks"]), gpu_weight_bytes=int(s["dit_weight_gib"] * GIB), seconds=float(s["place_s"]), vae=fi["vae_host"], streamer=fi["streamer"])
     pipe, dit, placement = nvs.pipe, nvs.pipe.dit, Placement(route=route)
     adaln = reduce_adaln(dit)
     placement.adaln_rank, placement.adaln_error = adaln.rank, adaln.error

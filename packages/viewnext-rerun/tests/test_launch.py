@@ -23,12 +23,12 @@ from viewnext_rerun.apis.launch import (
     watchdog_argv,
 )
 
-PROJECT: Path = Path("/home/pablo/viewnext-local")
+PROJECT: Path = Path("/srv/viewnext")
 
 
 def test_settings_forward_the_weights_data_and_route_variables_when_set() -> None:
-    env: dict[str, str] = {"VIEWNEXT_MODELS": "/data/models", "VIEWNEXT_DIT_ROUTE": "fp8", "HOME": "/home/pablo"}
-    assert Settings.from_env(env, PROJECT).forwarded == (("VIEWNEXT_DIT_ROUTE", "fp8"), ("VIEWNEXT_MODELS", "/data/models"))
+    env: dict[str, str] = {"VIEWNEXT_MODELS": "/data/models", "VIEWNEXT_DIT_ROUTE": "bf16-offload", "HOME": "/home/user"}
+    assert Settings.from_env(env, PROJECT).forwarded == (("VIEWNEXT_DIT_ROUTE", "bf16-offload"), ("VIEWNEXT_MODELS", "/data/models"))
 
 
 def test_settings_forward_the_offload_budget_and_attention_switches() -> None:
@@ -43,7 +43,7 @@ def test_settings_forward_every_viewnext_variable_and_nothing_else() -> None:
 
 def test_the_app_unit_gets_the_forwarded_variables_with_e() -> None:
     settings: Settings = Settings.from_env({"VIEWNEXT_MODELS": "/data/models", "VIEWNEXT_DATA": "/data/outputs"}, PROJECT)
-    argv: list[str] = app_argv("/home/pablo/.pixi/bin/pixi", settings)
+    argv: list[str] = app_argv("/opt/pixi/bin/pixi", settings)
     assert argv[argv.index("VIEWNEXT_PORT=7871") + 1 :][:4] == ["-E", "VIEWNEXT_DATA=/data/outputs", "-E", "VIEWNEXT_MODELS=/data/models"]
 
 
@@ -62,20 +62,20 @@ SETTINGS: Settings = Settings(project=PROJECT, port=7871, memory_max="96G", floo
 def test_the_watchdog_runs_in_its_own_256m_unit_with_the_floor_and_the_project_log() -> None:
     assert watchdog_argv("/env/bin/python", SETTINGS) == [
         "systemd-run", "--user", "--unit=viewnext-rerun-watchdog", "-p", "MemoryMax=256M", "--collect",
-        "/env/bin/python", "-m", "viewnext_rerun.watchdog", "--floor-mib", "3072", "--log", "/home/pablo/viewnext-local/logs/watchdog.log",
+        "/env/bin/python", "-m", "viewnext_rerun.watchdog", "--floor-mib", "3072", "--log", "/srv/viewnext/logs/watchdog.log",
     ]  # fmt: skip
 
 
 def test_the_app_runs_pixi_serve_in_a_capped_unit_in_the_project_with_its_log() -> None:
-    assert app_argv("/home/pablo/.pixi/bin/pixi", SETTINGS) == [
+    assert app_argv("/opt/pixi/bin/pixi", SETTINGS) == [
         "systemd-run", "--user", "--unit=viewnext-rerun-app", "-p", "MemoryMax=96G", "-p", "MemorySwapMax=1G", "--collect",
-        "--working-directory=/home/pablo/viewnext-local", "-E", "VIEWNEXT_PORT=7871", "-E", "PATH=/home/pablo/.pixi/bin:/usr/bin:/bin",
-        "/usr/bin/bash", "-c", "exec /home/pablo/.pixi/bin/pixi run -e viewnext-rerun --frozen viewnext-serve > /home/pablo/viewnext-local/logs/app.log 2>&1",
+        "--working-directory=/srv/viewnext", "-E", "VIEWNEXT_PORT=7871", "-E", "PATH=/opt/pixi/bin:/usr/bin:/bin",
+        "/usr/bin/bash", "-c", "exec /opt/pixi/bin/pixi run -e viewnext-rerun --frozen viewnext-serve > /srv/viewnext/logs/app.log 2>&1",
     ]  # fmt: skip
 
 
 def test_a_pixi_path_with_a_space_is_quoted_for_bash() -> None:
-    assert app_argv("/opt/my pixi/pixi", SETTINGS)[-1] == "exec '/opt/my pixi/pixi' run -e viewnext-rerun --frozen viewnext-serve > /home/pablo/viewnext-local/logs/app.log 2>&1"
+    assert app_argv("/opt/my pixi/pixi", SETTINGS)[-1] == "exec '/opt/my pixi/pixi' run -e viewnext-rerun --frozen viewnext-serve > /srv/viewnext/logs/app.log 2>&1"
 
 
 def test_pixi_is_the_one_pixi_names_in_pixi_exe() -> None:
@@ -103,7 +103,7 @@ def test_the_tailnet_serve_is_a_foreground_tailscale_serve_in_a_256m_unit() -> N
     ]  # fmt: skip
 
 
-SERVE_STATUS: str = """https://dgx-spark.ilish-ruler.ts.net:8443 (tailnet only)
+SERVE_STATUS: str = """https://gpu-box.example.ts.net:8443 (tailnet only)
 |-- / proxy http://127.0.0.1:9000
 """
 
@@ -121,12 +121,12 @@ def test_a_foreground_serve_shows_only_as_a_tailscale0_listener() -> None:
 
 
 def test_the_dns_name_comes_from_tailscale_status_without_the_trailing_dot() -> None:
-    status: str = json.dumps({"Self": {"DNSName": "dgx-spark.ilish-ruler.ts.net.", "HostName": "dgx-spark"}})
-    assert dns_name(status) == "dgx-spark.ilish-ruler.ts.net"
+    status: str = json.dumps({"Self": {"DNSName": "gpu-box.example.ts.net.", "HostName": "gpu-box"}})
+    assert dns_name(status) == "gpu-box.example.ts.net"
 
 
 def test_the_studio_url() -> None:
-    assert studio_url("dgx-spark.ilish-ruler.ts.net", 7860) == "https://dgx-spark.ilish-ruler.ts.net:7860/studio/"
+    assert studio_url("gpu-box.example.ts.net", 7860) == "https://gpu-box.example.ts.net:7860/studio/"
 
 
 LIST_UNITS: str = """viewnext-rerun-app.service           loaded active running /usr/bin/bash -c exec pixi run -e viewnext-rerun --frozen viewnext-serve

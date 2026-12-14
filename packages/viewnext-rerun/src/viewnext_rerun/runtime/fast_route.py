@@ -136,7 +136,7 @@ def place_fast(nvs: Any, cfg: FastConfig, device: torch.device, log: Callable[[s
         vae_host, orig_load = HostCopy(vae, device), pipe.load_models_to_device
         pipe.load_models_to_device = lambda names: (vae_host.onload() if "video_vae" in names else (vae_host.offload(), torch.cuda.empty_cache()), orig_load(names))[-1]
     torch.cuda.empty_cache()
-    summary = {"route": cfg.route, "adaln_rank": adaln.rank, "dit_quant_linears": 0, "resident_blocks": len(plan.resident), "streamed_blocks": len(plan.streamed), "dit_weight_gib": round(plan.gpu_bytes / GIB, 2), "vae_quant": cfg.vae_quant, "vae_quant_linears": vae_q_count, "vae_resident": cfg.vae_resident, "vae_attention": cfg.vae_attention, "gpu_allocated_gib": round(torch.cuda.memory_allocated(device) / GIB, 2), "place_s": round(time.perf_counter() - started, 1)}
+    summary = {"route": cfg.route, "adaln_rank": adaln.rank, "resident_blocks": len(plan.resident), "streamed_blocks": len(plan.streamed), "dit_weight_gib": round(plan.gpu_bytes / GIB, 2), "vae_quant": cfg.vae_quant, "vae_quant_linears": vae_q_count, "vae_resident": cfg.vae_resident, "vae_attention": cfg.vae_attention, "gpu_allocated_gib": round(torch.cuda.memory_allocated(device) / GIB, 2), "place_s": round(time.perf_counter() - started, 1)}
     log(f"fast_route[{cfg.route}]: {summary}")
     return {"summary": summary, "vae_host": vae_host, "streamer": streamer, "config": cfg}
 
