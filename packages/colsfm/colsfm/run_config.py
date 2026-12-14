@@ -24,16 +24,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal, TypeAlias
 
+from rerun.catalog import CatalogClient, DatasetEntry
 from serde import serde
 
 from colsfm import RESOURCES_DIR
 from colsfm.ba_backend import BaBackend, BaExecutionPlan, resolve_ba_plan
-from colsfm.catalog import probe_catalog_input_imu
 from colsfm.config import CusfmConfig
 from colsfm.features import DeviceChoice, FeatureBackend, FeatureOptions
-from colsfm.frame_manifest import is_catalog_input
+from colsfm.frame_manifest import FRAME_SOURCE_FILE, FrameSourceManifest, is_catalog_input, read_manifest
 from colsfm.frames_meta import FRAMES_META_NAME
-from colsfm.imu import ImuTrack, ImuUnavailable
+from colsfm.imu import ImuTrack, read_catalog_imu
 from colsfm.inference import InferenceRuntime
 from colsfm.mapping import MappingOptions
 from colsfm.matching import (
@@ -387,16 +387,15 @@ def resolve_imu(options: PipelineOptions) -> ImuTrack | None:
     if options.imu == "off":
         print("[colsfm] IMU off: disabled (--options.imu off)")
         return None
-    if not is_catalog_input(options.input_dir):
+    outcome: ImuTrack | str = "not a catalog input"
+    if is_catalog_input(options.input_dir):
+        source: FrameSourceManifest = read_manifest(options.input_dir / FRAME_SOURCE_FILE)
+        dataset: DatasetEntry = CatalogClient(source.catalog_url).get_dataset(name=source.dataset)
+        outcome = read_catalog_imu(dataset, source.segment, source.timeline, require_full_metadata=options.imu == "auto")
+    if isinstance(outcome, str):
         if options.imu == "on":
-            raise ValueError("IMU requested (--options.imu on) but unavailable: not a catalog input")
-        print("[colsfm] IMU off (auto): not a catalog input")
-        return None
-    outcome: ImuTrack | ImuUnavailable = probe_catalog_input_imu(options.input_dir, require_full_metadata=options.imu == "auto")
-    if isinstance(outcome, ImuUnavailable):
-        if options.imu == "on":
-            raise ValueError(f"IMU requested (--options.imu on) but unavailable: {outcome.reason}")
-        print(f"[colsfm] IMU off (auto): {outcome.reason}")
+            raise ValueError(f"IMU requested (--options.imu on) but unavailable: {outcome}")
+        print(f"[colsfm] IMU off (auto): {outcome}")
         return None
     print(f"[colsfm] IMU on ({options.imu}): {outcome.description}")
     return outcome

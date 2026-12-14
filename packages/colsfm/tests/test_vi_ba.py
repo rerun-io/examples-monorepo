@@ -174,10 +174,11 @@ def test_visual_only_model_is_byte_identical(capsys: pytest.CaptureFixture[str],
         ("legacy", ""),
     ],
 )
-def test_imu_from_tables_decision(missing: str, reason: str) -> None:
+def test_imu_track_decision(missing: str, reason: str) -> None:
+    """`auto` needs every static record; `on` falls back to the default noise model; statics are read before samples."""
     import pyarrow as pa
 
-    from colsfm.imu import IMU, ImuTrack, ImuUnavailable, imu_from_tables
+    from colsfm.imu import DEFAULT_NOISE, IMU, ImuTrack, imu_track
 
     vectors = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
     samples = pa.table({"video_time": [0, 1], f"{IMU}/gyro:Scalars:scalars": vectors, f"{IMU}/accel:Scalars:scalars": vectors})
@@ -194,21 +195,27 @@ def test_imu_from_tables_decision(missing: str, reason: str) -> None:
     elif missing != "shift":
         columns[f"{IMU}:simplecv.ImuTimeShift:applied_ns"] = pa.array([[0]])
     statics = pa.table(columns)
+    reads: list[int] = []
 
-    auto_outcome = imu_from_tables(samples, statics, require_full_metadata=True)
-    if reason:
-        assert auto_outcome == ImuUnavailable(reason)
-        forced_outcome = imu_from_tables(samples, statics, require_full_metadata=False)
-        if missing in ("samples", "transform"):
-            assert forced_outcome == ImuUnavailable(reason)
-        else:
-            assert isinstance(forced_outcome, ImuTrack)
-            if missing == "noise":
-                assert forced_outcome.description == "2 samples, rig_T_imu, default noise model, applied_ns=0"
+    def read_samples() -> pa.Table:
+        reads.append(1)
+        return samples
+
+    auto = imu_track(statics, read_samples)
+    if not reason:
+        assert isinstance(auto, ImuTrack)
+        assert auto.description == f"2 samples, rig_T_imu, ImuCalibration, applied_ns={-12 if missing == 'legacy' else 0}"
+        return
+    assert auto == reason
+    assert reads == ([1] if missing == "samples" else [])
+    forced = imu_track(statics, read_samples, require_full_metadata=False)
+    if missing in ("samples", "transform"):
+        assert forced == reason
     else:
-        shift = -12 if missing == "legacy" else 0
-        assert isinstance(auto_outcome, ImuTrack)
-        assert auto_outcome.description == f"2 samples, rig_T_imu, ImuCalibration, applied_ns={shift}"
+        assert isinstance(forced, ImuTrack)
+        if missing == "noise":
+            assert forced.noise == DEFAULT_NOISE
+            assert forced.description == "2 samples, rig_T_imu, default noise model, applied_ns=0"
 
 
 def test_resolve_run_rejects_imu_on_before_creating_workspace(tmp_path: Path) -> None:
@@ -226,25 +233,3 @@ def test_resolve_run_rejects_imu_on_before_creating_workspace(tmp_path: Path) ->
     with pytest.raises(ValueError, match="unavailable: not a catalog input"):
         resolve_run(options)
     assert not output_dir.exists()
-
-
-def test_probe_catalog_imu_skips_sample_query_when_static_metadata_missing() -> None:
-    """Static metadata is checked before querying high-rate gyro/accel streams."""
-    from unittest.mock import Mock
-
-    import pyarrow as pa
-    from rerun.catalog import DatasetEntry
-
-    from colsfm.catalog import probe_catalog_imu
-    from colsfm.imu import ImuUnavailable
-
-    dataset = Mock(spec=DatasetEntry)
-    queried_indexes: list[str | None] = []
-
-    def fake_reader(*, index: str | None) -> Mock:
-        queried_indexes.append(index)
-        return Mock(to_arrow_table=lambda: pa.table({}))
-
-    dataset.filter_segments.return_value.filter_contents.return_value.reader.side_effect = fake_reader
-    assert probe_catalog_imu(dataset, "seg") == ImuUnavailable("no rig_T_imu")
-    assert queried_indexes == [None]

@@ -111,8 +111,7 @@ def test_unsynchronised_imu_on_logged_clock(tmp_path: Path) -> None:
     import rerun as rr
     from rerun.catalog import CatalogClient
 
-    from colsfm.catalog import probe_catalog_imu, read_imu_tables
-    from colsfm.imu import IMU, ImuTrack, imu_from_tables
+    from colsfm.imu import IMU, ImuTrack, read_catalog_imu
 
     base = tmp_path / "base.rrd"
     recording = rr.RecordingStream("colsfm-test", recording_id="seg")
@@ -125,13 +124,9 @@ def test_unsynchronised_imu_on_logged_clock(tmp_path: Path) -> None:
     recording.disconnect()
     with serve_catalog_input(CatalogInputConfig(dataset="test", rrd=base)) as src:
         dataset = CatalogClient(src.catalog_url).get_dataset(name=src.dataset)
-        track = probe_catalog_imu(dataset, src.segment, require_full_metadata=False)
-        samples, statics = read_imu_tables(dataset, src.segment)
-        from_tables = imu_from_tables(samples, statics, require_full_metadata=False)
+        track = read_catalog_imu(dataset, src.segment, require_full_metadata=False)
         assert isinstance(track, ImuTrack)
-        assert isinstance(from_tables, ImuTrack)
         assert "applied_ns=1000" in track.description
         np.testing.assert_array_equal(track.t_ns, [1000000, 3000000, 5000000])
         np.testing.assert_allclose(track.accel[:, 0], [1.0, 3.0, 5.0])
         np.testing.assert_array_equal(track.rig_T_imu.matrix(), np.eye(3, 4))
-        np.testing.assert_array_equal(from_tables.t_ns, track.t_ns)

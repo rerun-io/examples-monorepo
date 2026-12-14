@@ -48,11 +48,10 @@ from simplecv.rrd_query_utils import first_valid_value
 from colsfm import DATA_DIR
 from colsfm.alignment import GROUND_TRUTH_FILE_NAME, match_timestamps
 from colsfm.export import write_tum_file
-from colsfm.frame_manifest import FRAME_SOURCE_FILE, FrameSourceManifest, StreamKeyframes, read_manifest, write_manifest
+from colsfm.frame_manifest import FRAME_SOURCE_FILE, FrameSourceManifest, StreamKeyframes, write_manifest
 from colsfm.frame_poses import ViewRigSource
 from colsfm.frames_meta import FRAMES_META_NAME
 from colsfm.geometry import TumPose, interpolate_poses, rigid3d_from_matrix
-from colsfm.imu import IMU, ImuTrack, ImuUnavailable, paired_samples, static_imu_metadata
 from colsfm.run_lifecycle import STAGING_SUFFIX, publish_directory
 
 DEFAULT_CATALOG_URL: Final[str] = "rerun+http://127.0.0.1:51235"
@@ -762,53 +761,3 @@ def view_rig_source(
     view_t_ns: Int64[ndarray, " m"] = read_video_index(dataset, config.segment, [next(iter(views.values()))], config.timeline)[0].t_ns
     return ViewRigSource(prior_t_ns=prior.t_ns, world_T_prior=prior.world_T_rig(), view_t_ns=view_t_ns, view_entities=views)
 
-
-def read_imu_static_table(dataset: DatasetEntry, segment: str) -> pa.Table:
-    """Read the static IMU mount, calibration, time shift, and world gravity table for one segment."""
-    return dataset.filter_segments(segment).filter_contents([IMU, "/world"]).reader(index=None).to_arrow_table()
-
-
-def read_imu_sample_table(dataset: DatasetEntry, segment: str, timeline: str = DEFAULT_TIMELINE) -> pa.Table:
-    """Read the temporal gyroscope and accelerometer scalar streams for one segment."""
-    return dataset.filter_segments(segment).filter_contents([f"{IMU}/gyro", f"{IMU}/accel"]).reader(index=timeline).to_arrow_table()
-
-
-def read_imu_tables(dataset: DatasetEntry, segment: str, timeline: str = DEFAULT_TIMELINE) -> tuple[pa.Table, pa.Table]:
-    """Read both the temporal IMU sample table and static IMU metadata table for one segment."""
-    return read_imu_sample_table(dataset, segment, timeline), read_imu_static_table(dataset, segment)
-
-
-def probe_catalog_imu(
-    dataset: DatasetEntry,
-    segment: str,
-    timeline: str = DEFAULT_TIMELINE,
-    *,
-    require_full_metadata: bool = True,
-) -> ImuTrack | ImuUnavailable:
-    """Validate tiny static IMU metadata before downloading high-rate gyro/accel streams."""
-    statics: pa.Table = read_imu_static_table(dataset, segment)
-    meta = static_imu_metadata(statics, require_full_metadata=require_full_metadata)
-    if isinstance(meta, ImuUnavailable):
-        return meta
-    samples: pa.Table = read_imu_sample_table(dataset, segment, timeline)
-    paired = paired_samples(samples, timeline)
-    if paired is None:
-        return ImuUnavailable("no IMU samples")
-    t_ns, gyro, accel = paired
-    description: str = f"{len(t_ns)} samples, rig_T_imu, {meta.noise_source}, applied_ns={meta.applied_ns}"
-    return ImuTrack(
-        t_ns=t_ns,
-        gyro=gyro,
-        accel=accel,
-        noise=meta.noise,
-        gravity=meta.gravity,
-        rig_T_imu=meta.rig_T_imu,
-        description=description,
-    )
-
-
-def probe_catalog_input_imu(input_dir: Path, *, require_full_metadata: bool = True) -> ImuTrack | ImuUnavailable:
-    """Probe the catalog segment referenced by `input_dir`'s `frame_source.json`."""
-    source: FrameSourceManifest = read_manifest(input_dir / FRAME_SOURCE_FILE)
-    dataset: DatasetEntry = CatalogClient(source.catalog_url).get_dataset(name=source.dataset)
-    return probe_catalog_imu(dataset, source.segment, source.timeline, require_full_metadata=require_full_metadata)
