@@ -5,6 +5,14 @@ use kornia_image::ImageSize;
 use kornia_staging_io::video::{ColorRange, PacketCodec, decode_packets};
 use slam_rs::catalog::VideoCodec;
 
+// The conda toolchain writes the env's lib directory into the binary's rpath; macOS dlopen searches it only for
+// `@rpath/` names, Linux for bare sonames.
+const DAV1D_LIBRARY: &str = if cfg!(target_os = "macos") {
+    "@rpath/libdav1d.6.dylib"
+} else {
+    "libdav1d.so.6"
+};
+
 pub(super) fn decode<'a>(
     packets: &[Packet],
     codec: VideoCodec,
@@ -14,7 +22,7 @@ pub(super) fn decode<'a>(
     mut output: impl FnMut(usize) -> Option<&'a mut [u8]>,
 ) -> Result<()> {
     let geometry = LumaConverter::new(ImageSize { width, height }, downscale as usize)?;
-    let library = std::env::var("SLAM_RS_DAV1D_LIB").unwrap_or_else(|_| "libdav1d.so.6".into());
+    let library = std::env::var("SLAM_RS_DAV1D_LIB").unwrap_or_else(|_| DAV1D_LIBRARY.into());
     let codec = match codec {
         VideoCodec::H264 => PacketCodec::H264,
         VideoCodec::Av1 => PacketCodec::Av1 { library: &library },

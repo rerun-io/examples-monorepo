@@ -2606,15 +2606,11 @@ python = "3.12.*"
 # pure-Rust crate needs nothing else. Same pin as gsplat-rust-renderer.
 rust = "1.98.*"
 tyro = ">=0.9.1,<0.10"
+# AV1 decoding in the catalog CLI: headers at build time, libdav1d at runtime (macOS too).
+dav1d = "1.2.*"
 
 [feature.slam-rs.pypi-dependencies]
 slam-rs = { path = "packages/slam-rs", editable = true }
-
-[feature.slam-rs.target.linux-64.dependencies]
-dav1d = "1.2.*"
-
-[feature.slam-rs.target.linux-aarch64.dependencies]
-dav1d = "1.2.*"
 
 # Catalog result-layer publishing imports dataforge; dataforge is a linux-only
 # member, so the osx lane leaves it out.
