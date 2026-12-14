@@ -628,6 +628,7 @@ fn the_panorama_keys_at_their_defaults_change_no_observation() {
         VioConfig::from_json_str(r#"{"value0": {"config.optical_flow_stereo_matching": true}}"#)
             .unwrap();
     explicit.optical_flow_matching_guess_type = config().optical_flow_matching_guess_type;
+    explicit.port_redetect_survivor_ratio = config().port_redetect_survivor_ratio;
     assert_eq!(explicit, config());
     let mut plain: FrameToFrameOpticalFlow<Pattern51> =
         FrameToFrameOpticalFlow::new(config(), &rig(3), FrontendOptions::default()).unwrap();

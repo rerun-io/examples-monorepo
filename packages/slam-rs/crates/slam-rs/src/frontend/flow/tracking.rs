@@ -34,20 +34,21 @@ impl<
             depth_guess,
             host_pool,
             matched,
+            stages,
             ..
         } = self;
         let predict = |camera: usize,
                        source_camera: usize,
                        position: Vector2<f32>,
                        transform: AffineCompact2f,
-                       pose: Se3<f32>,
+                       pose_inv: &Se3<f32>,
                        use_depth: bool| {
             let translation = if use_depth {
-                let (valid, pixel) = project_between_cams(
+                let (valid, pixel) = project_between_cams_inv(
                     cameras,
                     &position,
                     *depth_guess,
-                    &pose,
+                    pose_inv,
                     source_camera,
                     camera,
                 );
@@ -68,7 +69,7 @@ impl<
             let prepare = |(camera, pass): (usize, &mut TrackInput)| {
                 let previous = prediction.t_w_i_previous * calib.t_i_c[camera];
                 let current = prediction.t_w_i_current * calib.t_i_c[camera];
-                let pose = previous.inverse() * current;
+                let pose_inv = (previous.inverse() * current).inverse();
                 pass.ids.clear();
                 pass.positions.clear();
                 pass.guesses.clear();
@@ -80,8 +81,9 @@ impl<
                     }
                     pass.ids.push(id.0);
                     pass.positions.push(position);
-                    pass.guesses
-                        .push(&predict(camera, camera, position, transform, pose, true));
+                    pass.guesses.push(&predict(
+                        camera, camera, position, transform, &pose_inv, true,
+                    ));
                 }
             };
             if host_pool
@@ -115,13 +117,21 @@ impl<
                 source.positions.push(position);
                 source.guesses.push(&transform);
             }
+            if stages.stereo_ready() {
+                // One-wait device stereo already computed and downloaded the matches;
+                // `take_stereo` only validates guess vector lengths, never their coordinates.
+                for guesses in matching_guesses.iter_mut() {
+                    guesses.clone_from(&source.guesses);
+                }
+                return;
+            }
             let use_depth = config.optical_flow_matching_guess_type != MatchingGuessType::SamePixel;
             let prepare = |(lane, guesses): (
                 usize,
                 &mut kornia_staging_imgproc::optical_flow::patch_tracker::FlowTransforms,
             )| {
                 let camera = lane + 1;
-                let pose = calib.t_i_c[0].inverse() * calib.t_i_c[camera];
+                let pose_inv = (calib.t_i_c[0].inverse() * calib.t_i_c[camera]).inverse();
                 guesses.clear();
                 // A camera that is not matched (a shared centre) gets the
                 // untrackable guess for every keypoint.
@@ -140,7 +150,7 @@ impl<
                         0,
                         Vector2::from(source.positions.get(index)),
                         source.guesses.get(index),
-                        pose,
+                        &pose_inv,
                         use_depth,
                     ));
                 }
@@ -243,6 +253,19 @@ pub fn project_between_cams(
     i: usize,
     j: usize,
 ) -> (bool, Vector2<f32>) {
+    let inverse: Se3<f32> = t_ci_cj.inverse();
+    project_between_cams_inv(cameras, ci_uv, ci_depth, &inverse, i, j)
+}
+
+#[inline]
+fn project_between_cams_inv(
+    cameras: &[RigCamera<f32>],
+    ci_uv: &Vector2<f32>,
+    ci_depth: f32,
+    t_cj_ci: &Se3<f32>,
+    i: usize,
+    j: usize,
+) -> (bool, Vector2<f32>) {
     let mut ci_xyzw: Vector4<f32> = Vector4::zeros();
     let mut valid: bool = cameras[i].model.unproject(ci_uv, &mut ci_xyzw);
     ci_xyzw *= ci_depth;
@@ -250,8 +273,7 @@ pub fn project_between_cams(
 
     // `T_ci_cj.inverse() * ci_xyzw`: Sophus rotates and translates the first
     // three components and carries the fourth through unchanged.
-    let inverse: Se3<f32> = t_ci_cj.inverse();
-    let point: Vector3<f32> = inverse * Vector3::new(ci_xyzw.x, ci_xyzw.y, ci_xyzw.z);
+    let point: Vector3<f32> = *t_cj_ci * Vector3::new(ci_xyzw.x, ci_xyzw.y, ci_xyzw.z);
     let cj_xyzw: Vector4<f32> = Vector4::new(point.x, point.y, point.z, ci_xyzw.w);
 
     let mut cj_uv: Vector2<f32> = Vector2::zeros();

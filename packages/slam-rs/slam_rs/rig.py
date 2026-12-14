@@ -32,7 +32,7 @@ class CameraCalib:
     """Camera number the estimator knows this camera by, matching the order of a frameset's images.
 
     On a rig fed whole that is also the rig index. Where
-    :attr:`RigProfile.camera_names` feeds a subset it is the position in that
+    :attr:`FeedOptions.camera_names` feeds a subset it is the position in that
     list, and :attr:`SegmentFeed.camera_positions` maps it back to the rig — so
     the keypoints, the images and the blueprint views all speak the estimator's
     numbering and only the catalog reads speak the rig's.

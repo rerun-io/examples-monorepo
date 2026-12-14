@@ -319,6 +319,10 @@ pub enum InertialInitError {
 /// Why a window was rejected.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RejectReason {
+    /// A short window can trade a gravity error for an implausible sensor bias.
+    BiasInconsistent,
+    /// A stationary window gives no metric baseline.
+    AtRest,
     /// Too little acceleration beyond gravity: scale is not observable.
     LowExcitation {
         /// Measured excitation, m/s^2.
@@ -407,7 +411,7 @@ pub struct InertialInit {
 }
 
 /// Quality numbers; `None` where the solve stopped before computing them.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct InitQuality {
     /// Excitation, m/s^2.
     pub excitation_mps2: f64,

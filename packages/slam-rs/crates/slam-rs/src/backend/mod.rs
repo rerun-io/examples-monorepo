@@ -169,8 +169,6 @@ pub struct MapBackend {
     /// The rig's camera models for the global BA ([`Self::finish`]); `None`
     /// when the rig has a model the GBA cannot project.
     gba_rig: Option<gba::GbaRig>,
-    /// Where the global BA's PCG runs (`select_backend`'s GBA lane).
-    gba_lane: crate::Backend,
 }
 
 /// Wall time of back-end calls, as [`BackendRunner`] measured them.
@@ -203,11 +201,11 @@ pub struct CullCounts {
 }
 
 impl MapBackend {
-    /// An empty map for `rig` with the map knobs of `config`, loop closing as
-    /// `config` says and the global BA's PCG on `gba_lane`. A camera model loop
+    /// An empty map for `rig` with the map knobs of `config` and loop closing as
+    /// `config` says. A camera model loop
     /// closing or the global BA cannot use leaves that part off, with one
     /// warning: the map still runs.
-    pub fn new(config: &VioConfig, rig: BackendRig, gba_lane: crate::Backend) -> Self {
+    pub fn new(config: &VioConfig, rig: BackendRig) -> Self {
         let loops: Option<LoopClosing> =
             LoopClosing::new(&config.backend_loop_closing, &rig.intrinsics).unwrap_or_else(
                 |error| {
@@ -226,7 +224,6 @@ impl MapBackend {
             culled_over_budget: 0,
             loops,
             gba_rig,
-            gba_lane,
         }
     }
 

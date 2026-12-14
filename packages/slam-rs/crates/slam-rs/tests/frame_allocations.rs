@@ -322,10 +322,8 @@ fn a_steady_state_frame_reports_its_allocation_count() {
 
 /// The same frame over a flat image, which yields no keypoints at all.
 ///
-/// No cell fills, so the detector visits every cell. On aarch64 with kornia
-/// NEON enabled, reusable cell-selection scratch keeps allocations near zero.
-/// Elsewhere the band walk allocates more than 1,000 row buffers but remains
-/// within [`band_scan_bound`]. Disabling NEON on aarch64 also takes that band path.
+/// No cell fills, so the detector visits every cell. Reusable cell-selection
+/// scratch keeps steady-state allocations near zero across all architectures.
 #[test]
 fn a_flat_frame_has_the_expected_detector_allocation_cost() {
     let mut flow: FrameToFrameOpticalFlow<Pattern51> =
@@ -357,19 +355,10 @@ fn a_flat_frame_has_the_expected_detector_allocation_cost() {
             .unwrap();
     });
     println!("flat frame, zero keypoints: {counted:?}");
-    if cfg!(target_arch = "aarch64")
-        && std::env::var("KORNIA_FAST_NEON").map_or(true, |value| value != "0")
-    {
-        assert!(
-            counted.total() <= 16,
-            "cell selection allocated {counted:?}"
-        );
-    } else {
-        assert!(
-            counted.total() > 1000,
-            "expected kornia row-buffer allocations: {counted:?}"
-        );
-    }
+    assert!(
+        counted.total() <= 16,
+        "cell selection allocated {counted:?}"
+    );
     let bound: usize = band_scan_bound(&flow.occupancy_grid(), 2);
     assert!(
         counted.total() <= bound,
@@ -377,6 +366,46 @@ fn a_flat_frame_has_the_expected_detector_allocation_cost() {
          the structural bound of {bound}: the detector is scanning more than one \
          band per cell row and rung",
         counted.total()
+    );
+}
+
+/// Patched upstream `fast_detect_cells_u8_into` via `CpuCornerScan::with_cell_selection(true)`
+/// performs zero heap allocations once its scratch buffers are warm.
+#[test]
+fn cell_selection_allocates_nothing_once_warm() {
+    use kornia_staging_imgproc::features::{
+        CenteredCellConfig, CornerScan, FastCorner, SelectionStatus, cell_select,
+    };
+
+    let image = dotted_image(0);
+    let grid = CellGrid::new(common::FLOW_WIDTH, common::FLOW_HEIGHT, 50).unwrap();
+    let select = cell_select(
+        image.size(),
+        &grid,
+        &CenteredCellConfig {
+            num_points_cell: 1,
+            min_threshold: 5,
+            max_threshold: 40,
+            safe_radius: 0.0,
+        },
+    )
+    .unwrap();
+    let mut scanner = CpuCornerScan::with_cell_selection(true);
+    let mut out: Vec<Option<FastCorner>> = Vec::new();
+    assert_eq!(
+        scanner
+            .select_cells(0, &image, &select, None, &mut out)
+            .unwrap(),
+        SelectionStatus::Selected
+    );
+    assert!(out.iter().any(Option::is_some));
+
+    let (status, counted) = measure(|| scanner.select_cells(0, &image, &select, None, &mut out));
+    assert_eq!(status.unwrap(), SelectionStatus::Selected);
+    assert_eq!(
+        counted.total(),
+        0,
+        "warm cell selection must allocate 0 times, got {counted:?}"
     );
 }
 

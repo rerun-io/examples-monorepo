@@ -25,9 +25,9 @@ from slam_rs.catalog_feed import (
     CameraCalib,
     CameraStatics,
     CatalogSegment,
+    FeedOptions,
     Frameset,
     ImuStream,
-    RigProfile,
     SegmentFeed,
     _rig_trajectory,
     _static_int,
@@ -35,7 +35,7 @@ from slam_rs.catalog_feed import (
     _static_values,
     _window_bounds,
     camera_calib,
-    check_imu_is_rig_frame,
+    imu_t_rig,
     open_segment,
 )
 from slam_rs.catalog_layer import LayerRun, track_layer
@@ -130,9 +130,9 @@ def test_an_unknown_distortion_model_is_rejected() -> None:
 
 
 def test_decode_threads_must_be_positive() -> None:
-    assert RigProfile(decode_threads=4).decode_threads == 4
+    assert FeedOptions(decode_threads=4).decode_threads == 4
     with pytest.raises(ValueError, match="decode_threads"):
-        RigProfile(decode_threads=0)
+        FeedOptions(decode_threads=0)
 
 
 def test_the_extrinsic_is_inverted_only_for_child_from_parent() -> None:
@@ -221,21 +221,24 @@ def test_a_static_table_with_no_rows_names_the_entity() -> None:
         _static_int(pa.table({"property:capture:start_time_ns": pa.array([], type=pa.int64())}), "property:capture:start_time_ns")
 
 
-@pytest.mark.parametrize(
-    ("reference", "message"),
-    [
-        (None, "^insta360__VID_x: the rig names no reference sensor, so its IMU has no pose in the rig; the feed runs VIO in the IMU frame$"),
-        ([None], "names no reference sensor"),
-        (["cam_00"], "rig reference is 'cam_00'"),
-    ],
-)
-def test_a_rig_without_a_posed_imu_is_refused(reference: list[str | None] | None, message: str) -> None:
-    """A rig that names no reference sensor (an Insta360 clip converted without a device profile is one) is refused."""
-    column: str = f"{RIG_ENTITY}:reference"
-    statics: pa.Table = pa.table({f"{RIG_ENTITY}:num_cameras": [2.0]}) if reference is None else pa.table({column: pa.array(reference, type=pa.string())})
-    with pytest.raises(ValueError, match=message):
-        check_imu_is_rig_frame(statics, "insta360__VID_x")
-    check_imu_is_rig_frame(pa.table({column: ["imu_00"]}), "insta360__VID_x")
+IMU: str = f"{RIG_ENTITY}/imu_00"
+
+
+@pytest.mark.parametrize("reference", [None, "cam_00"])
+def test_an_imu_without_a_pose_that_is_not_the_rig_reference_is_refused(reference: str | None) -> None:
+    """A rig whose IMU has no ``Transform3D`` can place it only when the IMU is the rig's reference sensor."""
+    columns: dict[str, pa.Array] = {f"{RIG_ENTITY}:num_cameras": pa.array([2.0])}
+    if reference is not None:
+        columns[f"{RIG_ENTITY}:reference"] = pa.array([reference])
+    with pytest.raises(ValueError, match=f"no Transform3D and the rig's reference is {reference!r}"):
+        imu_t_rig(pa.table(columns), RIG_ENTITY, IMU)
+    assert imu_t_rig(pa.table({f"{RIG_ENTITY}:reference": ["imu_00"]}), RIG_ENTITY, IMU) == np.eye(4).ravel().tolist()
+
+
+def test_a_posed_imu_moves_the_rig_into_its_frame() -> None:
+    """EuRoC-style: the IMU sits off the rig origin, stored ParentFromChild (``rig_T_imu``) by default."""
+    statics: pa.Table = pa.table({f"{IMU}:Transform3D:translation": [[1.0, 2.0, 3.0]], f"{IMU}:Transform3D:mat3x3": [np.eye(3).ravel().tolist()]})
+    assert imu_t_rig(statics, RIG_ENTITY, IMU)[3::4][:3] == [-1.0, -2.0, -3.0]
 
 
 @pytest.mark.parametrize(
@@ -246,9 +249,8 @@ def test_a_rig_without_a_posed_imu_is_refused(reference: list[str | None] | None
     ],
 )
 def test_a_malformed_rig_reference_is_named_as_malformed_not_as_missing(statics: pa.Table, message: str) -> None:
-    with pytest.raises(ValueError, match=message) as error:
-        check_imu_is_rig_frame(statics, "seg")
-    assert str(error.value).startswith("seg: ") and "names no reference sensor" not in str(error.value)
+    with pytest.raises(ValueError, match=message):
+        imu_t_rig(statics, RIG_ENTITY, IMU)
 
 
 def _transform_rows(t_ns: list[int], translations: list[list[float] | None], quaternions: list[list[float] | None]) -> pa.Table:

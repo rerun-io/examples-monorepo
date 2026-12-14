@@ -69,6 +69,20 @@ impl FrontendLane {
         }
     }
 
+    /// Share the already-packed lookahead buffer when it matches `views` at `t_ns`.
+    pub(super) fn ready_lookahead_if_matches(
+        &self,
+        _t_ns: i64,
+        _views: &[crate::ImageView<'_>],
+        _half: bool,
+    ) -> Option<crate::frontend::input::PackedImages> {
+        #[cfg(feature = "gpu-wgpu")]
+        if let Self::Gpu(flow) = self {
+            return flow.ready_lookahead_if_matches(_t_ns, _views, _half);
+        }
+        None
+    }
+
     /// Share the CPU frontend's workers with the synchronous estimator.
     pub(super) fn cpu_pool(&self) -> Option<crate::frontend::parallel::WorkPool> {
         match self {

@@ -1,0 +1,22 @@
+{
+ "value0": {
+  "config.vio_min_triangulation_dist": 0.03,
+  "config.vio_init_ba_weight": 100.0,
+  "config.vio_init_bg_weight": 40000.0,
+  "config.vio_marg_lost_landmarks": true,
+  "port.redetect_survivor_ratio": 0.85,
+  "port.frame_update_max_iterations": 5,
+  "port.imu_centered_hold": true,
+  "port.imu_noise_per_step": true,
+  "port.klt_exit_step_px": 0.05,
+  "config.vio_bootstrap": "inertial",
+  "config.vio_handheld": true,
+  "config.vio_mono_camera_offset_m": [0.07, 0.05, 0.005],
+  "config.vio_bootstrap_window_s": 1.0,
+  "config.vio_bootstrap_grow_s": 1.5,
+  "config.vio_bootstrap_slide_s": 0.25,
+  "config.vio_scale_refine_s": [3.0, 10.0],
+  "config.vio_velocity_sigma_factor": 4.0,
+  "backend.enabled": false
+ }
+}

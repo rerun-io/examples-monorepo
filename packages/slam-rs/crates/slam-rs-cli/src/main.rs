@@ -4,16 +4,13 @@
 //! (PGM framesets, `imu.csv`, `calib.json`, `clip.json`) without Python. Every frame is read into memory before the clock starts; the timed loop is the IMU pushes and
 //! `Vio::track`. Accuracy is scored outside, against the catalog's ground truth (the trajectory is on the clip's clock).
 
-mod clip;
 mod replay;
-use clip::load_clip;
-#[cfg(all(test, feature = "catalog"))]
-use clip::read_imu;
-#[cfg(feature = "catalog")]
-use clip::{Clip, ReplayInput};
 use replay::replay;
+#[cfg(all(test, feature = "catalog"))]
+use slam_rs::replay::read_imu;
 #[cfg(feature = "catalog")]
-use slam_rs::catalog_timing::ImuRow;
+use slam_rs::replay::{Clip, PixelSource};
+use slam_rs::replay::{ReplayInput, load_clip, write_clip};
 
 #[cfg(feature = "catalog")]
 mod catalog;
@@ -59,27 +56,6 @@ impl From<BackendArg> for slam_rs::BackendRequest {
     }
 }
 
-/// Where the global BA's PCG runs; `slam_rs::select_backend` resolves it.
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum GbaArg {
-    /// The frontend's lane (the GPU when the frontend runs there and the back-end probe passes).
-    Follow,
-    /// The CPU.
-    Cpu,
-    /// The GPU, or an error naming why it cannot run.
-    Gpu,
-}
-
-impl From<GbaArg> for slam_rs::GbaRequest {
-    fn from(arg: GbaArg) -> Self {
-        match arg {
-            GbaArg::Follow => Self::Follow,
-            GbaArg::Cpu => Self::Cpu,
-            GbaArg::Gpu => Self::Gpu,
-        }
-    }
-}
-
 // Parsed once per process: boxing the replay arguments would buy nothing.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
@@ -91,21 +67,21 @@ enum Command {
         /// The clip directory (`clip.json`, `calib.json`, `imu.csv`, `frame_NNN_camK.pgm`).
         #[arg(long, required_unless_present = "catalog", conflicts_with = "catalog")]
         clip: Option<PathBuf>,
-        /// Read a RoboCap or MSD G2 segment from this Rerun catalog (requires the catalog build feature).
-        #[arg(long, requires = "segment")]
+        /// Read an `exoego:v2` segment from this Rerun catalog, `rerun+http://host:port` (requires the catalog build
+        /// feature).
+        #[arg(long, requires_all = ["segment", "dataset"])]
         catalog: Option<String>,
-        /// Catalog segment ID, including its robocap__ or msd-g2__ prefix.
+        /// Catalog segment ID.
         #[arg(long, requires = "catalog")]
         segment: Option<String>,
+        #[command(flatten)]
+        read: CatalogArgs,
         /// Resolved VIO config JSON; `-` reads stdin (catalog mode can stream config without copying a file).
         #[arg(long)]
         config: PathBuf,
         /// The frontend backend (`--lane` is the old name).
         #[arg(long, alias = "lane", value_enum, default_value = "auto")]
         backend: BackendArg,
-        /// Where the global BA's PCG runs (benches and tests; the default follows the frontend).
-        #[arg(long, value_enum, default_value = "follow")]
-        ba_backend: GbaArg,
         /// Skip the global BA at the end: `--out` then holds the raw VIO re-anchored on the map after loops and PGO
         /// only. By default the GBA runs on that map and `--out` is re-anchored on its keyframes.
         #[arg(long)]
@@ -120,9 +96,63 @@ enum Command {
         /// width x height gray8 raster (`-` reads stdin, e.g. `xz -dc frames.u8.xz | slam-rs replay --frames - ...`).
         #[arg(long, requires = "clip", conflicts_with = "catalog")]
         frames: Option<PathBuf>,
+        /// Stream `--frames` through a two-frameset ring buffer instead of loading every frameset into RAM.
+        #[arg(long, requires = "frames")]
+        stream_frames: bool,
+        /// Pace frameset arrivals at this rate (e.g. `30` for online 30 fps); off by default.
+        #[arg(long)]
+        pace_fps: Option<f64>,
+        /// When `--pace-fps` is set, drop framesets superseded by a newer arrived frameset (like robocap-live).
+        #[arg(long, requires = "pace_fps")]
+        drop_late: bool,
         #[command(flatten)]
         outputs: ReplayOutputs,
     },
+    /// Write a catalog segment as a clip directory (`clip.json`, `calib.json`, `imu.csv`, `frames.u8`) with the
+    /// replay's reader and options, for a device that replays the clip instead of reading the catalog.
+    Clip {
+        /// The Rerun catalog, `rerun+http://host:port` (requires the catalog build feature).
+        #[arg(long)]
+        catalog: String,
+        /// Catalog segment ID.
+        #[arg(long)]
+        segment: String,
+        #[command(flatten)]
+        read: CatalogArgs,
+        /// Stop after this many framesets.
+        #[arg(long)]
+        max_framesets: Option<usize>,
+        /// The clip directory; created if missing.
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+/// How a catalog segment is read. None of these is data: the segment states its own rig, calibration and clocks.
+#[derive(Debug, clap::Args)]
+pub(crate) struct CatalogArgs {
+    /// Catalog dataset that holds the segment.
+    #[arg(long, requires = "catalog")]
+    pub(crate) dataset: Option<String>,
+    /// Cameras to feed, by `name` static or `cam_NN` id, in this order (default: every video camera, rig order).
+    #[arg(long, value_delimiter = ',', requires = "catalog")]
+    pub(crate) cameras: Option<Vec<String>>,
+    /// Integer area downscale of the frames and intrinsics.
+    #[arg(long, default_value_t = 1, requires = "catalog")]
+    pub(crate) downscale: u32,
+    /// The rig (`rig_NN`) when the segment has more than one with video cameras and an IMU.
+    #[arg(long, requires = "catalog")]
+    pub(crate) rig: Option<String>,
+    /// The IMU (`imu_NN`) when the rig has more than one.
+    #[arg(long, requires = "catalog")]
+    pub(crate) imu: Option<String>,
+    /// IMU noise model for a segment that states none: gyro and accel noise densities, gyro and accel bias random
+    /// walks. The segment's own values win.
+    #[arg(long, value_delimiter = ',', requires = "catalog")]
+    pub(crate) imu_noise: Option<Vec<f64>>,
+    /// The IMU time shift the conversion applied, for a segment that states none. The segment's own value wins.
+    #[arg(long, allow_hyphen_values = true, requires = "catalog")]
+    pub(crate) imu_time_shift_ns: Option<i64>,
 }
 
 /// The files one replay writes.
@@ -131,6 +161,9 @@ pub(crate) struct ReplayOutputs {
     /// Trajectory CSV: `t_ns,p_x,p_y,p_z,q_w,q_x,q_y,q_z` on the clip's frameset clock, tracked framesets only.
     #[arg(long)]
     pub(crate) out: PathBuf,
+    /// Express --out in this camera's frame (zero-based). --out-vio always uses the IMU.
+    #[arg(long)]
+    pub(crate) out_camera: Option<usize>,
     /// Raw VIO trajectory CSV, same format as `--out`. `--out` holds the final trajectory: the raw VIO re-anchored on
     /// the map's keyframes after loops, PGO and the global BA, or the raw VIO itself with the back end off.
     #[arg(long)]
@@ -150,40 +183,39 @@ fn main() -> ExitCode {
             clip,
             catalog,
             segment,
+            read,
             config,
             backend,
-            ba_backend,
             no_gba,
             threads,
             max_framesets,
             frames,
+            stream_frames,
+            pace_fps,
+            drop_late,
             outputs,
         } => {
             let started = Instant::now();
             let input = match (clip.as_deref(), catalog.as_deref(), segment.as_deref()) {
-                (Some(path), None, None) => load_clip(path, max_framesets, frames.as_deref()),
-                (None, Some(url), Some(segment)) => {
-                    #[cfg(feature = "catalog")]
-                    {
-                        catalog::load(url, segment, max_framesets)
-                            .map_err(|error| format!("catalog: {error:#}"))
-                    }
-                    #[cfg(not(feature = "catalog"))]
-                    {
-                        let _ = (url, segment);
-                        Err("rebuild slam-rs-cli with --features catalog".into())
-                    }
+                (Some(path), None, None) => {
+                    load_clip(path, max_framesets, frames.as_deref(), stream_frames)
                 }
+                (None, Some(url), Some(segment)) => load_catalog(url, segment, read, max_framesets),
                 _ => Err("choose either --clip or --catalog with --segment".into()),
+            };
+            let pacing = replay::Pacing {
+                fps: pace_fps,
+                drop_late,
             };
             match input.and_then(|input| {
                 replay(
                     input,
                     &config,
-                    (backend.into(), ba_backend.into()),
+                    backend.into(),
                     !no_gba,
                     threads,
                     started.elapsed().as_secs_f64(),
+                    pacing,
                     &outputs,
                 )
             }) {
@@ -194,6 +226,52 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Clip {
+            catalog,
+            segment,
+            read,
+            max_framesets,
+            out,
+        } => match load_catalog(&catalog, &segment, read, max_framesets)
+            .and_then(|input| write_clip(&input, &out))
+        {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+/// Read one catalog segment into memory with the caller's reading options.
+fn load_catalog(
+    url: &str,
+    segment: &str,
+    read: CatalogArgs,
+    limit: Option<usize>,
+) -> Result<ReplayInput, String> {
+    #[cfg(feature = "catalog")]
+    match read.imu_noise.as_deref().map(<[f64; 4]>::try_from) {
+        Some(Err(_)) => Err("--imu-noise takes four comma-separated numbers".into()),
+        imu_noise => catalog::load(&catalog::CatalogRequest {
+            url: url.into(),
+            dataset: read.dataset.unwrap_or_default(),
+            segment: segment.into(),
+            cameras: read.cameras,
+            downscale: read.downscale,
+            rig: read.rig,
+            imu: read.imu,
+            imu_noise: imu_noise.and_then(Result::ok),
+            imu_time_shift_ns: read.imu_time_shift_ns,
+            limit,
+        })
+        .map_err(|error| format!("catalog: {error:#}")),
+    }
+    #[cfg(not(feature = "catalog"))]
+    {
+        let _ = (url, segment, read, limit);
+        Err("rebuild slam-rs-cli with --features catalog".into())
     }
 }
 
@@ -203,6 +281,25 @@ mod tests {
     use clap::Parser;
     use std::path::PathBuf;
 
+    const BASE_REPLAY: &[&str] = &[
+        "slam-rs",
+        "replay",
+        "--clip",
+        "fixture",
+        "--config",
+        "config.json",
+        "--out",
+        "slam_rs.csv",
+        "--summary",
+        "summary.json",
+    ];
+
+    fn parse_replay(extra: &[&str]) -> Command {
+        Cli::try_parse_from(BASE_REPLAY.iter().copied().chain(extra.iter().copied()))
+            .unwrap()
+            .command
+    }
+
     #[test]
     fn catalog_replay_accepts_a_segment_without_fixture_files() {
         let parsed = Cli::try_parse_from([
@@ -210,8 +307,16 @@ mod tests {
             "replay",
             "--catalog",
             "rerun+http://localhost:51235",
+            "--dataset",
+            "dataforge-msd-g2-small",
             "--segment",
             "msd-g2__MGO_others__MGO07_mapping_easy",
+            "--cameras",
+            "cam0,cam1",
+            "--imu-noise",
+            "1e-3,2e-3,3e-5,4e-5",
+            "--imu-time-shift-ns",
+            "-14902432",
             "--max-framesets",
             "2",
             "--config",
@@ -226,52 +331,25 @@ mod tests {
 
     #[test]
     fn replay_writes_the_raw_vio_csv_only_when_asked() {
-        let base = [
-            "slam-rs",
-            "replay",
-            "--clip",
-            "fixture",
-            "--config",
-            "config.json",
-            "--out",
-            "slam_rs.csv",
-            "--summary",
-            "summary.json",
-        ];
-        let out_vio = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
-            Ok(Command::Replay { outputs, .. }) => outputs.out_vio,
+        let out_vio = |extra: &[&str]| match parse_replay(extra) {
+            Command::Replay { outputs, .. } => outputs.out_vio,
             other => panic!("{other:?}"),
         };
-        assert_eq!(out_vio(&base), None);
-        let with_vio: Vec<&str> = base
-            .iter()
-            .copied()
-            .chain(["--out-vio", "slam_rs_vio.csv"])
-            .collect();
-        assert_eq!(out_vio(&with_vio), Some(PathBuf::from("slam_rs_vio.csv")));
+        assert_eq!(out_vio(&[]), None);
+        assert_eq!(
+            out_vio(&["--out-vio", "slam_rs_vio.csv"]),
+            Some(PathBuf::from("slam_rs_vio.csv"))
+        );
     }
 
     #[test]
     fn replay_runs_the_global_ba_unless_told_not_to() {
-        let base = [
-            "slam-rs",
-            "replay",
-            "--clip",
-            "fixture",
-            "--config",
-            "config.json",
-            "--out",
-            "slam_rs.csv",
-            "--summary",
-            "summary.json",
-        ];
-        let no_gba = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
-            Ok(Command::Replay { no_gba, .. }) => no_gba,
+        let no_gba = |extra: &[&str]| match parse_replay(extra) {
+            Command::Replay { no_gba, .. } => no_gba,
             other => panic!("{other:?}"),
         };
-        assert!(!no_gba(&base));
-        let skipped: Vec<&str> = base.iter().copied().chain(["--no-gba"]).collect();
-        assert!(no_gba(&skipped));
+        assert!(!no_gba(&[]));
+        assert!(no_gba(&["--no-gba"]));
     }
 
     #[test]
@@ -280,6 +358,13 @@ mod tests {
             vec![],
             vec!["--catalog", "rerun+http://localhost:51235"],
             vec!["--segment", "msd-g2__clip"],
+            vec![
+                "--catalog",
+                "rerun+http://localhost:51235",
+                "--segment",
+                "msd-g2__clip",
+            ],
+            vec!["--clip", "fixture", "--cameras", "cam0"],
             vec![
                 "--clip",
                 "fixture",

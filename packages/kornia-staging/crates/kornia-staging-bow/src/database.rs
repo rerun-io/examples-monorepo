@@ -131,19 +131,33 @@ impl Database {
         max_results: usize,
         keep: impl Fn(EntryId) -> bool,
     ) -> Vec<QueryResult> {
-        // Keyed by the scored entries only: with keyframe culling, ids ever issued far outnumber live entries.
-        let mut sums: HashMap<EntryId, f64> = HashMap::new();
+        let cap = self.next as usize;
+        if cap == 0 {
+            return Vec::new();
+        }
+        // Flat direct-indexed accumulators avoid per-posting SipHash overhead while keeping
+        // the exact score accumulation order over `bow.0` and posting lists.
+        let mut sums: Vec<f64> = vec![0.0; cap];
+        let mut seen: Vec<bool> = vec![false; cap];
+        let mut touched: Vec<EntryId> = Vec::with_capacity(self.direct.len().min(256));
         for &(word, q) in bow.0.iter().filter(|&&(_, w)| w != 0.0) {
-            for &(entry, d) in self.inverted.get(&word).into_iter().flatten() {
-                *sums.entry(entry).or_default() += l1_term(q, d);
+            if let Some(postings) = self.inverted.get(&word) {
+                for &(entry, d) in postings {
+                    let idx = entry as usize;
+                    if !seen[idx] {
+                        seen[idx] = true;
+                        touched.push(entry);
+                    }
+                    sums[idx] += l1_term(q, d);
+                }
             }
         }
-        let mut results: Vec<QueryResult> = sums
+        let mut results: Vec<QueryResult> = touched
             .into_iter()
-            .filter(|&(entry, _)| keep(entry))
-            .map(|(entry, sum)| QueryResult {
+            .filter(|&entry| keep(entry))
+            .map(|entry| QueryResult {
                 entry,
-                score: (-sum / 2.0) as f32,
+                score: (-sums[entry as usize] / 2.0) as f32,
             })
             .collect();
         results.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.entry.cmp(&b.entry)));

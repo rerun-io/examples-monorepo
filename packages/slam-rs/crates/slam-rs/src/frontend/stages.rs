@@ -63,6 +63,10 @@ pub trait FrameStages {
         timings: &mut FlowTimings,
     ) -> Result<(), FrontendError>;
 
+    fn stereo_ready(&self) -> bool {
+        false
+    }
+
     fn stereo(
         &mut self,
         phase: TrackPhase<'_>,
@@ -79,7 +83,10 @@ pub trait FrameStages {
 
 /// CPU frame storage. The previous pyramid changes only when a frame commits.
 #[derive(Debug)]
-pub struct CpuStages<T: PatchTracker<Pyramid = PyramidPlanU16>, S: FrameCornerScan = kornia_staging_imgproc::features::CpuCornerScan> {
+pub struct CpuStages<
+    T: PatchTracker<Pyramid = PyramidPlanU16>,
+    S: FrameCornerScan = kornia_staging_imgproc::features::CpuCornerScan,
+> {
     builder: CpuPyramidBuilder,
     previous: Vec<PyramidPlanU16>,
     current: Vec<PyramidPlanU16>,

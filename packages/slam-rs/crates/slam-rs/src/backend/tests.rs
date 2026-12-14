@@ -66,7 +66,7 @@ fn backend_with(config: MapConfig, t_i_c: Vec<Se3<f64>>) -> MapBackend {
         t_i_c,
         resolutions: vec![[640, 480]; 2],
     };
-    let mut backend = MapBackend::new(&VioConfig::default(), rig, crate::Backend::Cpu);
+    let mut backend = MapBackend::new(&VioConfig::default(), rig);
     backend.config = config;
     backend.loops = None;
     backend.gba_rig = None;

@@ -1,36 +1,61 @@
+diff --git a/src/compute/poll.rs b/src/compute/poll.rs
+index 96c06fe..2a47313 100644
 --- a/src/compute/poll.rs
 +++ b/src/compute/poll.rs
-@@ -1,70 +1,91 @@
+@@ -1,70 +1,188 @@
  #[cfg(not(target_family = "wasm"))]
  mod _impl {
 -    use std::thread::JoinHandle;
-+    use std::sync::mpsc::{self, SyncSender, TrySendError};
++    use std::collections::VecDeque;
++    use std::sync::{Arc, Condvar, Mutex};
  
      #[derive(Debug)]
-     pub struct WgpuPoll {
+-    pub struct WgpuPoll {
 -        active_handle: std::sync::Arc<()>,
 -        cancel_sender: std::sync::mpsc::Sender<()>,
 -        poll_thread: JoinHandle<()>,
-+        requests: SyncSender<()>,
++    struct PollQueue<T> {
++        targets: VecDeque<T>,
++        poll_all: bool,
++        closed: bool,
++    }
++
++    #[derive(Debug)]
++    pub struct WgpuPoll<T = wgpu::SubmissionIndex> {
++        state: Arc<(Mutex<PollQueue<T>>, Condvar)>,
      }
  
      impl WgpuPoll {
          pub fn new(device: wgpu::Device) -> Self {
 -            let active_handle = std::sync::Arc::new(());
 -            let thread_check = active_handle.clone();
-+            Self::with_poll(move || {
++            Self::with_poll(move |submission_index| {
 +                if let Err(e) = device.poll(wgpu::PollType::Wait {
-+                    submission_index: None,
++                    submission_index,
 +                    timeout: None,
 +                }) {
 +                    log::warn!("wgpu: failed to wait for submitted work. ({e})");
 +                }
 +            })
 +        }
++    }
  
 -            let (cancel_sender, cancel_receiver) = std::sync::mpsc::channel();
 -            let poll_thread = std::thread::spawn(move || {
--                loop {
++    impl<T: Send + 'static> WgpuPoll<T> {
++        fn with_poll(mut poll: impl FnMut(Option<T>) + Send + 'static) -> Self {
++            let state = Arc::new((
++                Mutex::new(PollQueue {
++                    targets: VecDeque::new(),
++                    poll_all: false,
++                    closed: false,
++                }),
++                Condvar::new(),
++            ));
++            let worker_state = state.clone();
++            std::thread::spawn(move || {
++                let (lock, cv) = &*worker_state;
+                 loop {
 -                    // Check whether the WgpuPoll, this thread, and something else is holding
 -                    // a handle.
 -                    if std::sync::Arc::strong_count(&thread_check) > 2 {
@@ -41,46 +66,92 @@
 -                            log::warn!(
 -                                "wgpu: requested wait timed out before the submission was completed during sync. ({e})"
 -                            )
--                        }
++                    let next = {
++                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
++                        loop {
++                            if let Some(idx) = q.targets.pop_front() {
++                                break Some(Some(idx));
++                            }
++                            if q.poll_all {
++                                q.poll_all = false;
++                                break Some(None);
++                            }
++                            if q.closed {
++                                break None;
++                            }
++                            q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                         }
 -                    } else {
 -                        // Do not cancel thread while someone still needs to poll.
 -                        if cancel_receiver.try_recv().is_ok() {
 -                            break;
--                        }
++                    };
++                    match next {
++                        Some(target) => {
++                            // Never let an unexpected device/callback panic kill the poll
++                            // worker silently and deadlock all subsequent waiters.
++                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                                poll(target)
++                            }))
++                            .is_err()
++                            {
++                                log::error!("wgpu: poll callback panicked; keeping poll worker alive");
++                            }
+                         }
 -
 -                        std::thread::park();
--                    }
++                        None => break,
+                     }
 -                    std::thread::yield_now();
-+        fn with_poll(mut poll: impl FnMut() + Send + 'static) -> Self {
-+            // One queued request suffices: Wait drains all work registered before
-+            // that request. A request arriving during the wait triggers another poll.
-+            let (requests, receiver) = mpsc::sync_channel(1);
-+            std::thread::spawn(move || {
-+                while receiver.recv().is_ok() {
-+                    poll();
                  }
              });
-+            Self { requests }
++            Self { state }
 +        }
  
 -            Self {
 -                active_handle,
 -                cancel_sender,
 -                poll_thread,
+-            }
 +        /// Wake the worker AFTER submitting work and registering its callbacks.
 +        /// Futures consuming those callbacks never keep an idle worker spinning.
 +        pub fn start_polling(&self) {
-+            match self.requests.try_send(()) {
-+                Ok(()) | Err(TrySendError::Full(())) => {}
-+                Err(TrySendError::Disconnected(())) => panic!("wgpu polling thread stopped"),
-             }
++            self.start_polling_for(None);
          }
 -        /// Get a handle, as long as it's alive the polling will be active.
 -        pub fn start_polling(&self) -> std::sync::Arc<()> {
 -            let handle = self.active_handle.clone();
 -            self.poll_thread.thread().unpark();
 -            handle
++
++        /// Wake the worker to wait specifically for `submission_index` (when `Some`),
++        /// so a readback from submission `N` does not block behind lookahead work
++        /// submitted in `N + 1`.
++        pub fn start_polling_for(&self, submission_index: Option<T>) {
++            let (lock, cv) = &*self.state;
++            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
++            match submission_index {
++                Some(idx) => q.targets.push_back(idx),
++                None => q.poll_all = true,
++            }
++            cv.notify_one();
+         }
+     }
+ 
+-    impl Drop for WgpuPoll {
++    impl<T> Drop for WgpuPoll<T> {
+         fn drop(&mut self) {
+-            self.cancel_sender
+-                .send(())
+-                .expect("Failed to shutdown polling thread.");
+-            self.poll_thread.thread().unpark();
++            let (lock, cv) = &*self.state;
++            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
++            q.closed = true;
++            cv.notify_one();
++        }
 +    }
++
 +    #[cfg(test)]
 +    mod tests {
 +        use super::*;
@@ -90,7 +161,7 @@
 +        #[test]
 +        fn completed_poll_does_not_repeat_while_consumer_is_delayed() {
 +            let (completed, events) = mpsc::channel();
-+            let poll = WgpuPoll::with_poll(move || {
++            let poll = WgpuPoll::<u64>::with_poll(move |_| {
 +                let _ = completed.send(());
 +            });
 +            poll.start_polling();
@@ -101,20 +172,13 @@
 +            );
 +            poll.start_polling();
 +            events.recv_timeout(Duration::from_secs(2)).unwrap();
-         }
--    }
- 
--    impl Drop for WgpuPoll {
--        fn drop(&mut self) {
--            self.cancel_sender
--                .send(())
--                .expect("Failed to shutdown polling thread.");
--            self.poll_thread.thread().unpark();
++        }
++
 +        #[test]
 +        fn request_during_poll_is_retained_and_shutdown_drains_it() {
 +            let (entered, events) = mpsc::channel();
 +            let (release, blocked) = mpsc::channel();
-+            let poll = WgpuPoll::with_poll(move || {
++            let poll = WgpuPoll::<u64>::with_poll(move |_| {
 +                entered.send(()).unwrap();
 +                blocked.recv().unwrap();
 +            });
@@ -129,6 +193,37 @@
 +                events.recv_timeout(Duration::from_secs(2)),
 +                Err(RecvTimeoutError::Disconnected)
 +            );
++        }
++
++        #[test]
++        fn targeted_polls_drain_in_fifo_order_before_poll_all() {
++            let (seen_tx, seen_rx) = mpsc::channel();
++            let (release_tx, release_rx) = mpsc::channel();
++            let poll = WgpuPoll::<u64>::with_poll(move |target| {
++                seen_tx.send(target).unwrap();
++                release_rx.recv().unwrap();
++            });
++
++            poll.start_polling_for(Some(1));
++            assert_eq!(seen_rx.recv_timeout(Duration::from_secs(2)).unwrap(), Some(1));
++
++            poll.start_polling();
++            poll.start_polling_for(Some(2));
++            poll.start_polling_for(Some(3));
++            drop(poll);
++
++            for expected in [Some(2), Some(3), None] {
++                release_tx.send(()).unwrap();
++                assert_eq!(
++                    seen_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
++                    expected
++                );
++            }
++            release_tx.send(()).unwrap();
++            assert_eq!(
++                seen_rx.recv_timeout(Duration::from_secs(2)),
++                Err(RecvTimeoutError::Disconnected)
++            );
          }
      }
  }
@@ -138,7 +233,7 @@
  #[cfg(target_family = "wasm")]
  mod _impl {
      #[derive(Debug)]
-@@ -73,9 +94,7 @@
+@@ -73,9 +191,8 @@ mod _impl {
          pub fn new(_device: wgpu::Device) -> Self {
              Self {}
          }
@@ -146,12 +241,15 @@
 -            alloc::sync::Arc::new(())
 -        }
 +        pub fn start_polling(&self) {}
++        pub fn start_polling_for(&self, _submission_index: Option<wgpu::SubmissionIndex>) {}
      }
  }
  
+diff --git a/src/compute/stream.rs b/src/compute/stream.rs
+index 221addc..36b78aa 100644
 --- a/src/compute/stream.rs
 +++ b/src/compute/stream.rs
-@@ -323,7 +323,7 @@
+@@ -323,7 +323,7 @@ impl WgpuStream {
              }
          }
  
@@ -160,17 +258,17 @@
  
          Box::pin(async move {
              for receiver in callbacks.iter().flatten() {
-@@ -333,9 +333,6 @@
-                     .expect("Unable to receive buffer slice result.")
+@@ -334,9 +334,6 @@ impl WgpuStream {
                      .expect("Failed to map buffer");
              }
--
+ 
 -            // Can stop polling now.
 -            core::mem::drop(poll);
- 
+-
              let result = {
                  staging_info
-@@ -412,7 +409,6 @@
+                     .into_iter()
+@@ -412,7 +409,6 @@ impl WgpuStream {
                  profiler.stop(token)
              }
              Timings::Device(..) => {
@@ -178,7 +276,7 @@
                  self.compute_pass = None;
  
                  // Submit commands needed for profiling.
-@@ -442,10 +438,10 @@
+@@ -442,10 +438,10 @@ impl WgpuStream {
                  };
  
                  match result {
@@ -191,7 +289,7 @@
                          Err(ProfileError::Server(Box::new(err)))
                      }
                  }
-@@ -467,15 +463,13 @@
+@@ -467,15 +463,13 @@ impl WgpuStream {
  
          let queue = self.queue.clone();
          let error_future = error_scope.pop();
@@ -212,9 +310,11 @@
              let _ = receiver.recv().await;
  
              if let Some(error) = error_future.await {
+diff --git a/src/compute/timings.rs b/src/compute/timings.rs
+index 6e8ecbd..7dfe99c 100644
 --- a/src/compute/timings.rs
 +++ b/src/compute/timings.rs
-@@ -379,28 +379,28 @@
+@@ -379,28 +379,28 @@ impl QueryProfiler {
      pub fn stop_profile(
          &self,
          map_buffer: Option<wgpu::Buffer>,

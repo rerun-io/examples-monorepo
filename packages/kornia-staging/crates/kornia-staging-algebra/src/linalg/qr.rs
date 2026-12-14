@@ -3,25 +3,7 @@
 use crate::Scalar;
 use nalgebra::{DVectorView, DVectorViewMut};
 
-/// Build a unit Householder axis with the original two normalization passes.
-///
-/// # Arguments
-/// `column` is a nonempty contiguous column segment; `axis` is caller scratch
-/// with at least that many elements. Returns `(active, signed_diagonal)`.
-///
-/// ```
-/// use kornia_staging_algebra::linalg::qr::{make_householder_unchecked, apply_householder_unchecked};
-/// let mut column = [3.0f64, 4.0];
-/// let mut axis = [0.0; 2];
-/// let (active, beta) = make_householder_unchecked(&column, &mut axis);
-/// apply_householder_unchecked(&mut column, 2, 1, 2, &axis, active);
-/// assert!((column[0] - beta).abs() < 1e-12);
-/// assert!(column[1].abs() < 1e-12);
-/// ```
-///
-/// # Panics
-/// Panics if `column` is empty or scratch is too short. The caller validates
-/// dimensions once at its matrix boundary; this kernel does not repeat validation.
+/// Build a unit Householder axis using two normalization passes; returns `(active, signed_diagonal)`.
 #[inline]
 pub fn make_householder_unchecked<S: Scalar>(column: &[S], axis: &mut [S]) -> (bool, S) {
     let len = column.len();
@@ -42,16 +24,144 @@ pub fn make_householder_unchecked<S: Scalar>(column: &[S], axis: &mut [S]) -> (b
     }
 }
 
-/// Reflect a strided column-major submatrix on the left, without allocating.
-///
-/// # Arguments
-/// `matrix` starts at the submatrix's top left; `rows` and `cols` select its
-/// shape and `stride` is the parent row count. `axis[..rows]` is a unit axis
-/// from [`make_householder_unchecked`]. An inactive reflection does no work.
-///
-/// # Panics
-/// Panics on insufficient matrix/axis storage. The caller must establish
-/// `stride >= rows` and sufficient storage at its matrix boundary.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+#[inline]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+pub(crate) unsafe fn dot8_simd_f32(a: *const f32, b: *const f32, n: usize) -> f32 {
+    use super::simd::F32x8;
+    let (mut acc, mut i) = (F32x8::zero(), 0usize);
+    while i + 8 <= n {
+        acc = F32x8::load(a.add(i)).mul_add(F32x8::load(b.add(i)), acc);
+        i += 8;
+    }
+    let mut dot = acc.fold_dot8();
+    while i < n {
+        dot += *a.add(i) * *b.add(i);
+        i += 1;
+    }
+    dot
+}
+
+// Non-FMA SIMD axpy so rounding matches scalar bit-for-bit.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+#[inline]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+pub(crate) unsafe fn axpy_simd_f32(dst: *mut f32, a: *const f32, factor: f32, n: usize) {
+    use super::simd::{F32x4, F32x8};
+    let vf8 = F32x8::splat(factor);
+    let mut j = 0usize;
+    while j + 8 <= n {
+        let p = dst.add(j);
+        vf8.mul_add(F32x8::load(a.add(j)), F32x8::load(p)).store(p);
+        j += 8;
+    }
+    if j + 4 <= n {
+        let p = dst.add(j);
+        F32x4::splat(factor)
+            .mul_add(F32x4::load(a.add(j)), F32x4::load(p))
+            .store(p);
+        j += 4;
+    }
+    while j < n {
+        *dst.add(j) += factor * *a.add(j);
+        j += 1;
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+pub(crate) unsafe fn apply_householder_simd_f32(
+    mat: *mut f32,
+    ax: *const f32,
+    rows: usize,
+    cols: usize,
+    stride: usize,
+) {
+    use super::simd::{F32x4, F32x8};
+    let mut col = 0usize;
+    while col + 4 <= cols {
+        let cs = [
+            mat.add(col * stride),
+            mat.add((col + 1) * stride),
+            mat.add((col + 2) * stride),
+            mat.add((col + 3) * stride),
+        ];
+        let (mut d, mut i) = ([0.0f32; 4], 0usize);
+        if rows >= 8 {
+            let mut acc = [F32x8::zero(); 4];
+            while i + 8 <= rows {
+                let xv = F32x8::load(ax.add(i));
+                for k in 0..4 {
+                    acc[k] = xv.mul_add(F32x8::load(cs[k].add(i)), acc[k]);
+                }
+                i += 8;
+            }
+            for k in 0..4 {
+                d[k] = acc[k].fold_dot8();
+            }
+        }
+        while i < rows {
+            let xv = *ax.add(i);
+            for k in 0..4 {
+                d[k] += xv * *cs[k].add(i);
+            }
+            i += 1;
+        }
+        let f = d.map(|v| v * -2.0f32);
+        if f.iter().all(|&v| v != 0.0) {
+            let vf8 = [
+                F32x8::splat(f[0]),
+                F32x8::splat(f[1]),
+                F32x8::splat(f[2]),
+                F32x8::splat(f[3]),
+            ];
+            let mut j = 0usize;
+            while j + 8 <= rows {
+                let xv = F32x8::load(ax.add(j));
+                for k in 0..4 {
+                    let p = cs[k].add(j);
+                    vf8[k].mul_add(xv, F32x8::load(p)).store(p);
+                }
+                j += 8;
+            }
+            if j + 4 <= rows {
+                let xv = F32x4::load(ax.add(j));
+                for k in 0..4 {
+                    let p = cs[k].add(j);
+                    F32x4::splat(f[k]).mul_add(xv, F32x4::load(p)).store(p);
+                }
+                j += 4;
+            }
+            while j < rows {
+                let xv = *ax.add(j);
+                for k in 0..4 {
+                    *cs[k].add(j) += f[k] * xv;
+                }
+                j += 1;
+            }
+        } else if f.iter().any(|&v| v != 0.0) {
+            for k in 0..4 {
+                if f[k] != 0.0 {
+                    axpy_simd_f32(cs[k], ax, f[k], rows);
+                }
+            }
+        }
+        col += 4;
+    }
+    while col < cols {
+        let cptr = mat.add(col * stride);
+        let dot = dot8_simd_f32(ax, cptr, rows);
+        if dot != 0.0f32 {
+            axpy_simd_f32(cptr, ax, dot * -2.0f32, rows);
+        }
+        col += 1;
+    }
+}
+
+/// Reflect a strided column-major submatrix on the left without allocating.
 #[inline]
 pub fn apply_householder_unchecked<S: Scalar>(
     matrix: &mut [S],
@@ -61,14 +171,42 @@ pub fn apply_householder_unchecked<S: Scalar>(
     axis: &[S],
     active: bool,
 ) {
-    if active {
-        let axis = DVectorView::from_slice(&axis[..rows], rows);
-        for col in 0..cols {
-            let start = col * stride;
-            let mut column = DVectorViewMut::from_slice(&mut matrix[start..start + rows], rows);
-            let factor = axis.dotc(&column) * S::from_literal(-2.0);
-            column.axpy(factor, &axis, S::one());
+    if !active {
+        return;
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[allow(unsafe_code)]
+    if super::simd::has_f32_simd::<S>() && rows >= 4 {
+        assert!(
+            axis.len() >= rows
+                && (cols == 0
+                    || (cols - 1)
+                        .checked_mul(stride)
+                        .and_then(|off| off.checked_add(rows))
+                        .is_some_and(|end| end <= matrix.len())),
+            "insufficient matrix/axis storage"
+        );
+        // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support; bounds asserted above.
+        unsafe {
+            apply_householder_simd_f32(
+                matrix.as_mut_ptr().cast::<f32>(),
+                axis.as_ptr().cast::<f32>(),
+                rows,
+                cols,
+                stride,
+            );
         }
+        return;
+    }
+    let axis = DVectorView::from_slice(&axis[..rows], rows);
+    for col in 0..cols {
+        let start = col * stride;
+        let mut column = DVectorViewMut::from_slice(&mut matrix[start..start + rows], rows);
+        let factor = axis.dotc(&column) * S::from_literal(-2.0);
+        if factor == S::zero() {
+            continue;
+        }
+        column.axpy(factor, &axis, S::one());
     }
 }
 
@@ -108,13 +246,6 @@ impl<S: Scalar> Givens<S> {
     }
 
     /// Rotate two adjacent rows of a column-major submatrix in place.
-    ///
-    /// # Arguments
-    /// `matrix` starts at the first row, `cols` is its column count, and `stride`
-    /// is the parent row count (at least two).
-    ///
-    /// # Panics
-    /// Panics if the buffer cannot hold the selected rows and columns.
     #[inline]
     pub fn apply_unchecked(&self, matrix: &mut [S], cols: usize, stride: usize) {
         for col in 0..cols {

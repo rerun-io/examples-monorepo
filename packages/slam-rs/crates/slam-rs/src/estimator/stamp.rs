@@ -78,21 +78,84 @@ impl StampLandmark {
     }
 }
 
-/// One keyframe's images, one per camera (level 0, `u16`), shared without a
-/// copy. Two values are equal when they share the same buffers.
+/// Borrowed single-camera 8-bit grayscale view inside [`KeyframeImages`].
+#[derive(Clone, Copy)]
+pub struct KeyframeImageRef<'a> {
+    /// Tight row-major pixels (`width * height`).
+    pub pixels: &'a [u8],
+    /// Image width in pixels.
+    pub width: usize,
+    /// Image height in pixels.
+    pub height: usize,
+}
+
+/// One keyframe's 8-bit grayscale images, one per camera (level 0), shared without a copy.
 #[derive(Clone)]
-pub struct KeyframeImages(pub std::sync::Arc<Vec<kornia_image::Image<u16, 1>>>);
+pub struct KeyframeImages {
+    bytes: bytes::Bytes,
+    frames: std::sync::Arc<Vec<(kornia_image::ImageSize, usize)>>,
+}
+
+impl KeyframeImages {
+    /// Share packed 8-bit images with zero copy or widening.
+    #[must_use]
+    pub fn packed(bytes: bytes::Bytes, frames: Vec<(kornia_image::ImageSize, usize)>) -> Self {
+        Self {
+            bytes,
+            frames: std::sync::Arc::new(frames),
+        }
+    }
+
+    /// Pack dense 16-bit (`u8 << 8`) images into 8-bit grayscale bytes for loop closing.
+    #[must_use]
+    pub fn from_u16_images(images: &[kornia_image::Image<u16, 1>]) -> Self {
+        let total: usize = images.iter().map(|i| i.width() * i.height()).sum();
+        let mut buf = Vec::with_capacity(total);
+        let mut frames = Vec::with_capacity(images.len());
+        for img in images {
+            frames.push((img.size(), buf.len()));
+            buf.extend(img.as_slice().iter().map(|&p| (p >> 8) as u8));
+        }
+        Self::packed(bytes::Bytes::from(buf), frames)
+    }
+
+    /// Number of camera images held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// True when no camera images are held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// Borrow one camera's 8-bit image.
+    #[must_use]
+    pub fn get(&self, cam: usize) -> Option<KeyframeImageRef<'_>> {
+        let &(size, offset) = self.frames.get(cam)?;
+        let pixels = self.bytes.get(offset..offset + size.width * size.height)?;
+        Some(KeyframeImageRef {
+            pixels,
+            width: size.width,
+            height: size.height,
+        })
+    }
+}
 
 impl PartialEq for KeyframeImages {
     fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
+        std::sync::Arc::ptr_eq(&self.frames, &other.frames)
+            && self.bytes.as_ptr() == other.bytes.as_ptr()
+            && self.bytes.len() == other.bytes.len()
     }
 }
 
 impl std::fmt::Debug for KeyframeImages {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list()
-            .entries(self.0.iter().map(|image| [image.width(), image.height()]))
+            .entries(self.frames.iter().map(|(s, _)| [s.width, s.height]))
             .finish()
     }
 }

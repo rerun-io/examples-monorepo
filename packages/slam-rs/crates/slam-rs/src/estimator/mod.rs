@@ -41,8 +41,8 @@ mod triangulation;
 
 pub use snapshot::{SnapshotLandmark, VelBias, WindowSnapshot, WindowState};
 pub use stamp::{
-    ImageSlot, ImageSlots, KeyframeImages, KeyframeStamp, Keypoints, MapStamp, MargStamp,
-    StampLandmark,
+    ImageSlot, ImageSlots, KeyframeImageRef, KeyframeImages, KeyframeStamp, Keypoints, MapStamp,
+    MargStamp, StampLandmark,
 };
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -55,13 +55,13 @@ use crate::calib::Calibration;
 use crate::config::{LinearizationType, VioConfig};
 use crate::duration_ns;
 use crate::frontend::parallel::WorkPool;
+use crate::imu::NoiseModel;
 use crate::imu::{ImuLinData, Popped, gravity, gravity_from_first_accel};
 use crate::lie::{Se3, eigen_maxi};
 use crate::types::{
     AbsOrderMap, FrameId, KeypointId, LandmarkId, MargLinData, POSE_VEL_BIAS_SIZE,
     PoseVelBiasState, PoseVelBiasStateWithLin, TimeCamId,
 };
-use kornia_staging_sensors::imu::ImuNoise;
 
 pub use error::{EstimatorError, WindowRole};
 pub use initial::InitialState;
@@ -121,7 +121,6 @@ impl<S: Scalar> LmDamping<S> {
 }
 
 /// Shared convergence predicate for the window and frame-update schedules.
-/// Both use the same fixed cost and infinity-norm tolerances.
 fn lm_converged<S: Scalar>(f_diff: S, step_norminf: S) -> bool {
     (f_diff > S::zero() && f_diff < S::from_literal(optimize::FUNCTION_TOLERANCE))
         || step_norminf < S::from_literal(optimize::STEP_TOLERANCE)
@@ -187,7 +186,7 @@ pub struct SqrtKeypointVio<S: Scalar> {
     /// The estimator's own preintegration noise ( of the constructor
     /// body). The frontend runs a second, independent preintegrator (D24) and
     /// the two are deliberately not shared.
-    noise: ImuNoise<S>,
+    noise: NoiseModel<S>,
     /// The gyro and accel bias the caller initialised with, re-used for every
     /// new `IntegratedImuMeasurement` before the first state exists.
     initial_bias_gyro: Vector3<S>,
@@ -298,7 +297,8 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     ///
     /// Sets the square-root gauge prior on the first state: `sqrt(init_pose_weight)`
     /// on indices 0 to 2 and on index 5 alone, and `sqrt(init_ba_weight)` /
-    /// `sqrt(init_bg_weight)` on 9 to 11 and 12 to 14 (D18). Roll and
+    /// `sqrt(init_bg_weight)` on 9 to 11 and 12 to 14 (D18). Handheld mono
+    /// instead matches the gyro-first bias order of the state. Roll and
     /// pitch (3 and 4) are left free because gravity observes them. The
     /// **square root** is what the sqrt branch stores; the Hessian branch
     ///  stores the weight itself and is unreachable here (D13).
@@ -307,7 +307,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     ///
     /// [`EstimatorError`] when the config asks for a path this port does not
     /// have, when it enables realtime frame dropping, when the window sizes are
-    /// not positive, when the rig has fewer than two cameras, when a camera
+    /// not positive, when the rig has no cameras, when a camera
     /// model has no projection, or when any scalar its own arithmetic divides
     /// by, takes the square root of or compares against is outside its domain:
     /// `NonPositiveScalar`, `NegativeScalar` and `DampingRangeReversed` name
@@ -329,11 +329,9 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 max_kfs: config.vio_max_kfs,
             });
         }
-        //  and : a hard precondition,
-        // because the epipolar filter needs a second camera.
-        if calibration.t_i_c.len() < 2 {
+        if calibration.t_i_c.is_empty() {
             return Err(EstimatorError::CameraCountMismatch {
-                expected: 2,
+                expected: 1,
                 actual: calibration.t_i_c.len(),
             });
         }
@@ -348,7 +346,12 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
         validate_scalars(&calibration, &config)?;
 
-        let noise: ImuNoise<S> = crate::imu::noise_from_calibration(&calibration)?;
+        let fixed = crate::imu::noise_from_calibration(&calibration)?;
+        let noise = if config.port_imu_noise_per_step {
+            NoiseModel::per_step(&calibration)
+        } else {
+            NoiseModel::Fixed(fixed)
+        };
         let gyro_bias_sqrt_weight: Vector3<S> = calibration.gyro_bias_std.map(|v| S::one() / v);
         let accel_bias_sqrt_weight: Vector3<S> = calibration.accel_bias_std.map(|v| S::one() / v);
 
@@ -366,10 +369,17 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         let pose_weight_sqrt: S = S::from_literal(config.vio_init_pose_weight).sqrt();
         let ba_weight_sqrt: S = S::from_literal(config.vio_init_ba_weight).sqrt();
         let bg_weight_sqrt: S = S::from_literal(config.vio_init_bg_weight).sqrt();
+        // The state stores gyro first. Preserve the historical reverse
+        // weighting outside the handheld profile for stereo replay parity.
+        let (gyro, accel) = if config.vio_handheld && ba.calib.t_i_c.len() == 1 {
+            (bg_weight_sqrt, ba_weight_sqrt)
+        } else {
+            (ba_weight_sqrt, bg_weight_sqrt)
+        };
         for i in 0..3 {
             marg_data.h[(i, i)] = pose_weight_sqrt;
-            marg_data.h[(9 + i, 9 + i)] = ba_weight_sqrt;
-            marg_data.h[(12 + i, 12 + i)] = bg_weight_sqrt;
+            marg_data.h[(9 + i, 9 + i)] = gyro;
+            marg_data.h[(12 + i, 12 + i)] = accel;
         }
         marg_data.h[(5, 5)] = pose_weight_sqrt;
 
@@ -648,16 +658,16 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
             // the loop `IntegratedImuMeasurement::accumulate_to`
             // owns for both preintegrators.
-            let noise: ImuNoise<S> = self.noise;
+            let noise: NoiseModel<S> = self.noise;
             let pending: Option<Popped<S>> = self.pending.take();
             let (skip_past_ns, until_ns): (i64, i64) = (prev.t_ns, frame.t_ns);
-            self.pending = crate::imu::accumulate_to(
+            self.pending = crate::imu::accumulate(
                 &mut pim,
                 pending,
                 || self.pop_calibrated(),
                 skip_past_ns,
                 until_ns,
-                &noise,
+                Some(noise),
             )?;
             meas = Some(pim);
         }
@@ -694,9 +704,9 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     /// `measure(opt_flow_meas, meas)`.
     ///
     /// **Contract: `frame.cameras.len() == self.ba.calib.t_i_c.len()`, which is
-    /// at least two.** [`Self::process_frame`] checks the frameset width
+    /// at least one.** [`Self::process_frame`] checks the frameset width
     /// against the rig and [`Self::new`] refuses a rig of fewer than
-    /// two cameras, so camera 0 exists and the per-camera vectors below are
+    /// one camera, so camera 0 exists and the per-camera vectors below are
     /// indexed directly rather than re-validated here.
     ///
     /// # Errors
@@ -866,16 +876,27 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             None => {
                 // plus D76's gate: above zero, `port.frame_update_max_iterations`
                 // moves the joint solve to the framesets that took a keyframe and gives
-                // the others the newest state alone. The frame update declines a
-                // frameset it cannot serve, and the joint solve owns the warmup.
+                // all non-keyframes the newest-state update. At zero (default), alternate
+                // the newest-state update on odd non-keyframes (`frames_after_kf % 2 == 1`)
+                // with full joint BA on keyframes and even non-keyframes, so every state in
+                // the 3-state window receives a converged joint BA before marginalization.
                 let optimize_started: std::time::Instant = std::time::Instant::now();
-                let attempt_frame_update: bool = self.config.port_frame_update_max_iterations > 0
-                    && !took_keyframe
-                    && self.opt_started;
-                let updated: Option<FrameUpdateResult<S>> = if attempt_frame_update {
-                    Some(self.frame_update(frame.t_ns)?)
+                let frame_update_iters: Option<i32> = if !took_keyframe && self.opt_started {
+                    if self.config.port_frame_update_max_iterations > 0 {
+                        Some(self.config.port_frame_update_max_iterations)
+                    } else if self.frames_after_kf % 2 == 1 {
+                        Some(5)
+                    } else {
+                        None
+                    }
                 } else {
                     None
+                };
+                let updated: Option<FrameUpdateResult<S>> = match frame_update_iters {
+                    Some(max_iters) => {
+                        Some(self.frame_update_with_max_iterations(frame.t_ns, max_iters)?)
+                    }
+                    None => None,
                 };
                 let frame_update: FrameUpdateOutcome = match &updated {
                     None => FrameUpdateOutcome::NotAttempted,
@@ -890,7 +911,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 timings.predict_ns = predict_ns;
                 timings.keyframe_ns = keyframe_ns;
                 let marg: MarginalizationOutcome =
-                    self.marginalize(&num_points_connected, &lost_landmarks)?;
+                    self.marginalize(&num_points_connected, &lost_landmarks, pool)?;
                 timings.marginalize_ns = marg.elapsed_ns;
                 if took_keyframe {
                     self.stamp_keyframe(frame.t_ns);
@@ -987,3 +1008,22 @@ fn cast_pixel<S: Scalar>(pixel: &Vector2<f32>) -> Vector2<S> {
 
 #[cfg(test)]
 mod tests;
+
+impl<S: Scalar> SqrtKeypointVio<S> {
+    pub(crate) fn rescale(&mut self, scale: S) {
+        let Some(anchor) = self.state().map(|s| s.t_w_i.translation) else {
+            return;
+        };
+        for state in self.ba.frame_states.values_mut() {
+            state.rescale(anchor, scale);
+        }
+        for pose in self.ba.frame_poses.values_mut() {
+            pose.rescale(anchor, scale);
+        }
+        for landmark in self.ba.lmdb.landmarks_mut() {
+            landmark.inv_dist /= scale;
+            landmark.backup();
+        }
+        self.marg_data.rescale(scale);
+    }
+}

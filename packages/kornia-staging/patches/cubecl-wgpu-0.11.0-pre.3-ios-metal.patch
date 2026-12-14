@@ -1,0 +1,210 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index e5ec7ac..27aa912 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -230,18 +230,18 @@ version = "0.17"
+ features = ["std"]
+ default-features = false
+ 
+-[target.'cfg(not(target_os = "macos"))'.dependencies.renderdoc]
++[target.'cfg(not(target_vendor = "apple"))'.dependencies.renderdoc]
+ version = "0.12"
+ optional = true
+ 
+-[target.'cfg(not(target_os = "macos"))'.dependencies.wgpu]
++[target.'cfg(not(target_vendor = "apple"))'.dependencies.wgpu]
+ version = "^30.0.0"
+ features = ["fragile-send-sync-non-atomic-wasm"]
+ 
+ [target.'cfg(target_family = "wasm")'.dependencies.wasm-bindgen-futures]
+ version = "0.4.45"
+ 
+-[target.'cfg(target_os = "macos")'.dependencies.wgpu]
++[target.'cfg(target_vendor = "apple")'.dependencies.wgpu]
+ version = "^30.0.0"
+ features = [
+     "vulkan-portability",
+diff --git a/build.rs b/build.rs
+index d89bde1..00e6438 100644
+--- a/build.rs
++++ b/build.rs
+@@ -5,7 +5,8 @@ fn main() {
+     // Setup cfg aliases
+     cfg_aliases! {
+         exclusive_memory_only: { any(feature = "exclusive-memory-only", target_family = "wasm") },
+-        apple_silicon: { all(target_os = "macos", target_arch = "aarch64") },
++        // iOS/iPadOS devices are Apple silicon too: fixed 32-lane SIMD groups.
++        apple_silicon: { all(target_vendor = "apple", target_arch = "aarch64") },
+         // Renderdoc adds a compile time error on MacOS and iOS
+         renderdoc: { all(feature = "renderdoc", not(any(target_os = "macos", target_os = "ios"))) }
+     }
+diff --git a/src/backend/base.rs b/src/backend/base.rs
+index 4b6e7bb..e68a404 100644
+--- a/src/backend/base.rs
++++ b/src/backend/base.rs
+@@ -18,7 +18,7 @@ use wgpu::{
+ #[cfg(feature = "spirv")]
+ use super::vulkan;
+ 
+-#[cfg(all(feature = "msl", target_os = "macos"))]
++#[cfg(all(feature = "msl", target_vendor = "apple"))]
+ use super::metal;
+ 
+ impl<C: WgpuCompiler> WgpuServer<C> {
+@@ -107,7 +107,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
+                     },
+                 ))
+             },
+-            #[cfg(all(feature = "msl", target_os = "macos"))]
++            #[cfg(all(feature = "msl", target_vendor = "apple"))]
+             Some(AutoRepresentationRef::Msl(_)) => unsafe {
+                 Ok(self.device.create_shader_module_passthrough(
+                     wgpu::ShaderModuleDescriptorPassthrough {
+@@ -198,7 +198,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
+     ) -> Arc<ComputePipeline> {
+         let bindings_info = match repr {
+             Some(AutoRepresentationRef::Wgsl(repr)) => Some(wgsl::bindings(repr, bindings)),
+-            #[cfg(all(feature = "msl", target_os = "macos"))]
++            #[cfg(all(feature = "msl", target_vendor = "apple"))]
+             Some(AutoRepresentationRef::Msl(repr)) => Some(metal::bindings(repr, bindings)),
+             #[cfg(feature = "spirv")]
+             Some(AutoRepresentationRef::SpirV(repr)) => Some(vulkan::bindings(repr, bindings)),
+@@ -294,7 +294,7 @@ async fn request_vulkan_device(_adapter: &Adapter) -> Option<(Device, Queue)> {
+     None
+ }
+ 
+-#[cfg(all(feature = "msl", target_os = "macos"))]
++#[cfg(all(feature = "msl", target_vendor = "apple"))]
+ async fn request_metal_device(adapter: &Adapter) -> Option<(Device, Queue)> {
+     if is_metal(adapter) {
+         Some(metal::request_metal_device(adapter).await)
+@@ -303,7 +303,7 @@ async fn request_metal_device(adapter: &Adapter) -> Option<(Device, Queue)> {
+     }
+ }
+ 
+-#[cfg(not(all(feature = "msl", target_os = "macos")))]
++#[cfg(not(all(feature = "msl", target_vendor = "apple")))]
+ async fn request_metal_device(_adapter: &Adapter) -> Option<(Device, Queue)> {
+     None
+ }
+@@ -347,7 +347,7 @@ pub fn register_vulkan_features(
+     false
+ }
+ 
+-#[cfg(all(feature = "msl", target_os = "macos"))]
++#[cfg(all(feature = "msl", target_vendor = "apple"))]
+ pub fn register_metal_features(
+     adapter: &Adapter,
+     props: &mut DeviceProperties,
+@@ -361,7 +361,7 @@ pub fn register_metal_features(
+     }
+ }
+ 
+-#[cfg(not(all(feature = "msl", target_os = "macos")))]
++#[cfg(not(all(feature = "msl", target_vendor = "apple")))]
+ pub fn register_metal_features(
+     _adapter: &Adapter,
+     _props: &mut DeviceProperties,
+@@ -376,7 +376,7 @@ fn is_vulkan(adapter: &Adapter) -> bool {
+     unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>().is_some() }
+ }
+ 
+-#[cfg(all(feature = "msl", target_os = "macos"))]
++#[cfg(all(feature = "msl", target_vendor = "apple"))]
+ fn is_metal(adapter: &Adapter) -> bool {
+     unsafe { adapter.as_hal::<wgpu::hal::api::Metal>().is_some() }
+ }
+diff --git a/src/backend/mod.rs b/src/backend/mod.rs
+index 2137858..99bac60 100644
+--- a/src/backend/mod.rs
++++ b/src/backend/mod.rs
+@@ -4,7 +4,7 @@ mod wgsl;
+ #[cfg(feature = "spirv")]
+ pub mod vulkan;
+ 
+-#[cfg(all(feature = "msl", target_os = "macos"))]
++#[cfg(all(feature = "msl", target_vendor = "apple"))]
+ pub mod metal;
+ 
+ pub use base::*;
+diff --git a/src/compiler/wgsl/ops/math.rs b/src/compiler/wgsl/ops/math.rs
+index 35a5413..fcf333f 100644
+--- a/src/compiler/wgsl/ops/math.rs
++++ b/src/compiler/wgsl/ops/math.rs
+@@ -152,7 +152,7 @@ lower_binop!(RhypotOp, rhypot);
+ lower_binop!(SModFloorOp, s_mod_floor);
+ lower_binop!(FModFloorOp, f_mod_floor);
+ 
+-lower_unop!(TanhOp, safe_tanh, |_, _| cfg!(target_os = "macos"));
++lower_unop!(TanhOp, safe_tanh, |_, _| cfg!(target_vendor = "apple"));
+ 
+ /// use the simple version because otherwise we'd get an infinite lowering loop
+ #[cube]
+diff --git a/src/compute/pipeline_cache.rs b/src/compute/pipeline_cache.rs
+index ea1fa4e..f35d272 100644
+--- a/src/compute/pipeline_cache.rs
++++ b/src/compute/pipeline_cache.rs
+@@ -31,7 +31,7 @@ impl PersistentPipelineCache {
+         let dir = std::env::var_os("CUBECL_WGPU_PIPELINE_CACHE_DIR")
+             .filter(|d| !d.is_empty())
+             .map(PathBuf::from)
+-            .unwrap_or_else(cubecl_environment::environment::root);
++            .unwrap_or_else(default_cache_dir);
+         let path = dir.join(format!("{filename}.bin"));
+         let initial = std::fs::read(&path).ok().filter(|b| !b.is_empty());
+         let (cache, saved_len) = match initial.as_deref() {
+@@ -140,3 +140,15 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&dir);
+     }
+ }
++
++/// cubecl-environment compiles its cache root only on desktop OSes and Android; an iOS app may write only inside
++/// its sandbox, where the temporary directory is the one writable default.
++#[cfg(not(target_os = "ios"))]
++fn default_cache_dir() -> PathBuf {
++    cubecl_environment::environment::root()
++}
++
++#[cfg(target_os = "ios")]
++fn default_cache_dir() -> PathBuf {
++    std::env::temp_dir().join("cubecl")
++}
+diff --git a/src/graphics.rs b/src/graphics.rs
+index 32604cb..555aac7 100644
+--- a/src/graphics.rs
++++ b/src/graphics.rs
+@@ -92,7 +92,7 @@ impl GraphicsApi for AutoGraphicsApi {
+         cfg_if::cfg_if! {
+             if #[cfg(target_family = "wasm")] {
+                 Backend::BrowserWebGpu
+-            } else if #[cfg(target_os = "macos")] {
++            } else if #[cfg(target_vendor = "apple")] {
+                  Backend::Metal
+             } else {
+                 Backend::Vulkan
+diff --git a/src/lib.rs b/src/lib.rs
+index d34b7bd..0591bfe 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -19,7 +19,7 @@ pub use runtime::*;
+ #[cfg(feature = "spirv")]
+ pub use backend::vulkan;
+ 
+-#[cfg(all(feature = "msl", target_os = "macos"))]
++#[cfg(all(feature = "msl", target_vendor = "apple"))]
+ pub use backend::metal;
+ 
+ #[cfg(all(test, not(feature = "spirv"), not(feature = "msl")))]
+diff --git a/src/runtime.rs b/src/runtime.rs
+index bfddb2e..4fefba8 100644
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -371,7 +371,7 @@ pub(crate) fn create_server<C: WgpuCompiler>(
+         },
+     );
+ 
+-    #[cfg(not(all(target_os = "macos", feature = "msl")))]
++    #[cfg(not(all(target_vendor = "apple", feature = "msl")))]
+     {
+         if features.contains(wgpu::Features::SUBGROUP)
+             && setup.adapter.get_info().device_type != wgpu::DeviceType::Cpu

@@ -1,0 +1,259 @@
+diff --git a/src/backend/base.rs b/src/backend/base.rs
+index b4a02f5..4b6e7bb 100644
+--- a/src/backend/base.rs
++++ b/src/backend/base.rs
+@@ -66,6 +66,10 @@ impl<C: WgpuCompiler> WgpuServer<C> {
+                 )?;
+                 let pipeline =
+                     self.create_pipeline(&entry.entrypoint_name, Some(repr), module, bindings);
++                #[cfg(not(target_family = "wasm"))]
++                if let Some(vk_cache) = self.pipeline_cache.as_ref() {
++                    vk_cache.save_if_grown(true);
++                }
+                 Ok(Some(Ok((
+                     pipeline,
+                     CompilerInfo::Vulkan { params_transfer },
+@@ -244,6 +248,11 @@ impl<C: WgpuCompiler> WgpuServer<C> {
+             }
+         });
+ 
++        #[cfg(not(target_family = "wasm"))]
++        let cache = self.pipeline_cache.as_ref().map(|c| c.raw());
++        #[cfg(target_family = "wasm")]
++        let cache = None;
++
+         let pipeline = self
+             .device
+             .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+@@ -255,7 +264,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
+                     zero_initialize_workgroup_memory: false,
+                     ..Default::default()
+                 },
+-                cache: None,
++                cache,
+             });
+         Arc::new(pipeline)
+     }
+diff --git a/src/compute/mod.rs b/src/compute/mod.rs
+index 32d4904..77c66cf 100644
+--- a/src/compute/mod.rs
++++ b/src/compute/mod.rs
+@@ -4,6 +4,8 @@ mod graph;
+ mod storage;
+ 
+ pub(super) mod mem_manager;
++#[cfg(not(target_family = "wasm"))]
++pub(crate) mod pipeline_cache;
+ pub(super) mod poll;
+ pub(super) mod schedule;
+ mod server;
+diff --git a/src/compute/pipeline_cache.rs b/src/compute/pipeline_cache.rs
+new file mode 100644
+index 0000000..ea1fa4e
+--- /dev/null
++++ b/src/compute/pipeline_cache.rs
+@@ -0,0 +1,142 @@
++//! Persistent Vulkan [`wgpu::PipelineCache`] backed by an atomic file in CubeCL's cache root.
++
++use std::path::{Path, PathBuf};
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
++
++#[derive(Debug)]
++pub(crate) struct PersistentPipelineCache {
++    cache: wgpu::PipelineCache,
++    path: PathBuf,
++    loaded_from_disk: bool,
++    saved_len: Mutex<usize>,
++}
++
++impl PersistentPipelineCache {
++    pub(crate) fn open(
++        device: &wgpu::Device,
++        backend: wgpu::Backend,
++        adapter_info: &wgpu::AdapterInfo,
++    ) -> Option<Self> {
++        if backend != wgpu::Backend::Vulkan
++            || !device.features().contains(wgpu::Features::PIPELINE_CACHE)
++            || std::env::var("CUBECL_WGPU_PIPELINE_CACHE")
++                .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "False"))
++        {
++            return None;
++        }
++        let filename = wgpu::util::pipeline_cache_key(adapter_info)?;
++        let dir = std::env::var_os("CUBECL_WGPU_PIPELINE_CACHE_DIR")
++            .filter(|d| !d.is_empty())
++            .map(PathBuf::from)
++            .unwrap_or_else(cubecl_environment::environment::root);
++        let path = dir.join(format!("{filename}.bin"));
++        let initial = std::fs::read(&path).ok().filter(|b| !b.is_empty());
++        let (cache, saved_len) = match initial.as_deref() {
++            Some(bytes) => match create_cache_guarded(device, Some(bytes)) {
++                Ok(cache) => {
++                    // Require header agreement (48 B magic+UUID) & non-shrinking size so corrupt blobs get overwritten.
++                    let len = match cache.get_data() {
++                        Some(d) if bytes.len() >= 48 && d.len() >= bytes.len() && d[..48] == bytes[..48] => bytes.len(),
++                        _ => 0,
++                    };
++                    (cache, len)
++                }
++                Err(err) => {
++                    log::warn!("wgpu: ignoring incompatible pipeline cache at {} ({err}); starting fresh", path.display());
++                    (create_cache_guarded(device, None).ok()?, 0)
++                }
++            },
++            None => (create_cache_guarded(device, None).ok()?, 0),
++        };
++        Some(Self { cache, path, loaded_from_disk: saved_len > 0, saved_len: Mutex::new(saved_len) })
++    }
++
++    pub(crate) fn raw(&self) -> &wgpu::PipelineCache { &self.cache }
++
++    pub(crate) fn save_if_grown(&self, spirv_cache_hit: bool) {
++        if spirv_cache_hit && self.loaded_from_disk { return; }
++        let mut saved_len = self.saved_len.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(data) = self.cache.get_data() else { return };
++        if data.len() <= *saved_len { return; }
++        match atomic_write(&self.path, &data) {
++            Ok(()) => *saved_len = data.len(),
++            Err(err) => log::warn!("wgpu: failed to save pipeline cache to {} ({err})", self.path.display()),
++        }
++    }
++}
++
++#[cfg(feature = "spirv")]
++pub(crate) fn open_spirv_fallback(
++    spirv_cache: Option<
++        cubecl_environment::persistence::Store<
++            (u64, cubecl_runtime::compiler::KernelCacheKey),
++            cubecl_spirv::SpirvCacheEntry,
++        >,
++    >,
++    pipeline_cache_active: bool,
++    adapter_info: &wgpu::AdapterInfo,
++) -> Option<
++    cubecl_environment::persistence::Store<
++        (u64, cubecl_runtime::compiler::KernelCacheKey),
++        cubecl_spirv::SpirvCacheEntry,
++    >,
++> {
++    if spirv_cache.is_some() || !pipeline_cache_active { return spirv_cache; }
++    use cubecl_environment::persistence::{CacheOption, Namespace, Store, StoreOptions};
++    Some(Store::new(
++        StoreOptions::new()
++            .storage(Namespace::scoped("vulkan", format!("spirv_{}_{}", adapter_info.vendor, adapter_info.device)))
++            .cache(CacheOption::Lazy),
++    ))
++}
++
++fn create_cache_guarded(device: &wgpu::Device, data: Option<&[u8]>) -> Result<wgpu::PipelineCache, wgpu::Error> {
++    let val = device.push_error_scope(wgpu::ErrorFilter::Validation);
++    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
++    let int = device.push_error_scope(wgpu::ErrorFilter::Internal);
++    // SAFETY: `fallback: true` discards corrupt blobs; validation/OOM/internal errors are caught by scopes.
++    let cache = unsafe {
++        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
++            label: Some("cubecl-vk-pipeline-cache"),
++            data,
++            fallback: true,
++        })
++    };
++    let (e_int, e_oom, e_val) = (
++        cubecl_environment::future::block_on(int.pop()),
++        cubecl_environment::future::block_on(oom.pop()),
++        cubecl_environment::future::block_on(val.pop()),
++    );
++    if let Some(err) = e_val.or(e_oom).or(e_int) { Err(err) } else { Ok(cache) }
++}
++
++fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
++    if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
++        std::fs::create_dir_all(parent)?;
++    }
++    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
++    let tmp = path.with_file_name(format!("{name}.{}.{}.tmp", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
++    std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn atomic_write_creates_parent_preserves_dots_and_replaces_existing_file() {
++        let dir = std::env::temp_dir().join(format!("cubecl_wgpu_plcache_test_{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        let target = dir.join("nested").join("driver.v1.2.cache");
++        atomic_write(&target, b"first-blob").unwrap();
++        assert_eq!(std::fs::read(&target).unwrap(), b"first-blob");
++        atomic_write(&target, b"second-larger-blob").unwrap();
++        assert_eq!(std::fs::read(&target).unwrap(), b"second-larger-blob");
++        let entries: Vec<_> = std::fs::read_dir(target.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
++        assert_eq!(entries, vec![std::ffi::OsString::from("driver.v1.2.cache")]);
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/src/compute/server.rs b/src/compute/server.rs
+index 6574509..50853d7 100644
+--- a/src/compute/server.rs
++++ b/src/compute/server.rs
+@@ -80,6 +80,8 @@ pub struct WgpuServer<C: WgpuCompiler> {
+     pub(crate) spirv_cache: Option<Store<(u64, KernelCacheKey), cubecl_spirv::SpirvCacheEntry>>,
+     #[cfg(feature = "spirv")]
+     pub(crate) build_id: cubecl_common::hash::StableHash,
++    #[cfg(not(target_family = "wasm"))]
++    pub(crate) pipeline_cache: Option<super::pipeline_cache::PersistentPipelineCache>,
+     pub compilation_options: WgpuCompilationOptions,
+     pub(crate) backend: wgpu::Backend,
+     pub(crate) utilities: Arc<ServerUtilities<Self>>,
+@@ -110,7 +112,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
+         timing_method: TimingMethod,
+         utilities: ServerUtilities<Self>,
+     ) -> Self {
+-        #[cfg(feature = "spirv")]
++        #[cfg(any(feature = "spirv", not(target_family = "wasm")))]
+         let adapter_info = device.adapter_info();
+         let backend_scheduler = ScheduledWgpuBackend::new(
+             device.clone(),
+@@ -133,6 +135,19 @@ impl<C: WgpuCompiler> WgpuServer<C> {
+             format!("spirv_{}_{}", adapter_info.vendor, adapter_info.device),
+         );
+ 
++        #[cfg(not(target_family = "wasm"))]
++        let pipeline_cache = super::pipeline_cache::PersistentPipelineCache::open(
++            &device,
++            backend,
++            &adapter_info,
++        );
++        #[cfg(all(feature = "spirv", not(target_family = "wasm")))]
++        let spirv_cache = super::pipeline_cache::open_spirv_fallback(
++            spirv_cache,
++            pipeline_cache.is_some(),
++            &adapter_info,
++        );
++
+         // WGSL is compiled by the driver on every run, so without the SPIR-V
+         // store there is nothing persisted for a switch to invalidate.
+         #[cfg(feature = "spirv")]
+@@ -158,6 +173,8 @@ impl<C: WgpuCompiler> WgpuServer<C> {
+             spirv_cache,
+             #[cfg(feature = "spirv")]
+             build_id: cubecl_runtime::compiler::build_id_hash(),
++            #[cfg(not(target_family = "wasm"))]
++            pipeline_cache,
+             backend,
+             utilities: Arc::new(utilities),
+             shared_bindings_pool: LeasePool::with_capacity(tasks_max * max_streams as usize),
+@@ -266,6 +283,10 @@ impl<C: WgpuCompiler> WgpuServer<C> {
+             mode,
+         )?;
+         let pipeline = self.create_pipeline(&compiled.entrypoint_name, repr, module, bindings);
++        #[cfg(not(target_family = "wasm"))]
++        if let Some(vk_cache) = self.pipeline_cache.as_ref() {
++            vk_cache.save_if_grown(false);
++        }
+         self.pipelines
+             .insert(kernel_id.clone(), (pipeline.clone(), compiler_info));
+ 

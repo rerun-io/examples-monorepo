@@ -2606,24 +2606,11 @@ python = "3.12.*"
 # pure-Rust crate needs nothing else. Same pin as gsplat-rust-renderer.
 rust = "1.98.*"
 tyro = ">=0.9.1,<0.10"
+# AV1 decoding in the catalog CLI: headers at build time, libdav1d at runtime (macOS too).
+dav1d = "1.2.*"
 
 [feature.slam-rs.pypi-dependencies]
 slam-rs = { path = "packages/slam-rs", editable = true }
-
-[feature.slam-rs.target.linux-64.dependencies]
-dav1d = "1.2.*"
-# dataforge (below) imports these at module load (transports, gen_humanego_depth, insta360), and slam-rs-register runs its register tool.
-requests = "*"
-httpx = "*"
-depth-png = { path = "packages/depth-png" }
-insta360-io = { path = "packages/insta360-io" }
-
-[feature.slam-rs.target.linux-aarch64.dependencies]
-dav1d = "1.2.*"
-requests = "*"
-httpx = "*"
-depth-png = { path = "packages/depth-png" }
-insta360-io = { path = "packages/insta360-io" }
 
 # Catalog result-layer publishing imports dataforge; dataforge is a linux-only
 # member, so the osx lane leaves it out.
@@ -2650,13 +2637,8 @@ cwd = "packages/slam-rs"
 description = "Start the local in-memory Rerun catalog on :51235 (own shell; keep it running)"
 
 [feature.slam-rs.tasks.slam-rs-register]
-# dataforge owns registration; the download mirrors its layer-major layout, so its
-# register tool works on the tree unchanged (Linux: dataforge is a linux-only dep).
-# A headset with no downloaded files is skipped; dataforge refuses an empty device.
-cmd = "bash -c 'for d in index g2 odyssey; do compgen -G \"data/msd-rrd/base/msd-${d}__*.rrd\" > /dev/null || continue; python ../dataforge/tools/apps/register.py msd --device $d || exit 1; done'"
-cwd = "packages/slam-rs"
-depends-on = ["slam-rs-catalog-up"]
-env = { DATAFORGE_OUTPUT_ROOT = "data/msd-rrd", RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
+# Delegate registration to dataforge's own env so slam-rs does not pull dataforge's dataset deps.
+depends-on = ["slam-rs-catalog-up", { task = "_dataforge-register-msd", environment = "dataforge" }]
 description = "Register downloaded MSD recordings in the catalog (dataforge-register per headset)"
 
 [feature.slam-rs.tasks.slam-rs-gate]
@@ -2669,8 +2651,9 @@ description = "Build the core, then score catalog segments against ground truth 
 [feature.slam-rs.tasks.slam-rs-replay]
 cmd = "python tools/apps/replay.py"
 cwd = "packages/slam-rs"
-depends-on = [{ task = "slam-rs-build", environment = "slam-rs-cuda" }]
-# NVDEC decode by default: `pixi run slam-rs-replay` takes slam-rs-cuda; `-e slam-rs` keeps the CPU decoder.
+depends-on = ["slam-rs-build"]
+# NVDEC decode by default: `pixi run slam-rs-replay` takes slam-rs-cuda; `-e slam-rs` keeps the CPU decoder
+# and builds the core there, so it never installs the CUDA env.
 default-environment = "slam-rs-cuda"
 description = "Build the core, then replay a segment in the viewer (GPU frontend when available)"
 
@@ -2678,8 +2661,9 @@ description = "Build the core, then replay a segment in the viewer (GPU frontend
 [feature.slam-rs.tasks.slam-rs-insv-calibrate]
 cmd = "python tools/apps/insv_calibrate.py"
 cwd = "packages/slam-rs"
-depends-on = [{ task = "slam-rs-build", environment = "slam-rs-cuda" }]
-# NVDEC decode by default: `pixi run slam-rs-insv-calibrate` takes slam-rs-cuda; `-e slam-rs` keeps the CPU decoder.
+depends-on = ["slam-rs-build"]
+# NVDEC decode by default: `pixi run slam-rs-insv-calibrate` takes slam-rs-cuda; `-e slam-rs` keeps the CPU decoder
+# and builds the core there, so it never installs the CUDA env.
 default-environment = "slam-rs-cuda"
 description = "Build the core, then measure a converted Insta360 recording's R_P_imu, frame time offset and rolling-shutter readout from its own pixels (prints the converter flags)"
 
@@ -2871,7 +2855,7 @@ description = "Build the core, then run the package golden reference tests"
 # does not compile these optional modules.
 [feature.slam-rs.tasks.slam-rs-wgpu-clippy]
 depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
-cmd = "cargo-clippy clippy -p slam-rs --features gpu-wgpu,gpu-test-support --all-targets -- -D warnings"
+cmd = "cargo-clippy clippy -p slam-rs --features gpu-wgpu --all-targets -- -D warnings"
 cwd = "packages/slam-rs"
 description = "Lint the portable wgpu lane, tests included, with warnings denied"
 
@@ -2887,9 +2871,9 @@ description = "Lint the portable wgpu lane, tests included, with warnings denied
 # runs separately because each binary shares one CubeCL client.
 [feature.slam-rs.tasks.slam-rs-wgpu-test]
 depends-on = ["slam-rs-build"]
-cmd = "cargo test --locked --offline -p slam-rs --features gpu-wgpu --test gpu_kernels -- --list | grep -c ': test' && cargo test --locked --offline -p slam-rs --features gpu-wgpu --test frame_allocations -- --list | grep -c ': test' && cargo test --locked --offline -p slam-rs --features gpu-wgpu --test gpu_pool -- --list | grep -c ': test' && cargo test --locked --offline -p slam-rs --features gpu-wgpu --test gpu_capabilities -- --list | grep -c ': test' && cargo test --locked --offline -p slam-rs --features gpu-wgpu,gpu-test-support --test gba_probe_fallback -- --list | grep -c ': test' && cargo test --locked --offline --workspace --features slam-rs/gpu-wgpu,slam-rs/gpu-test-support -- --nocapture && python -m pytest -q -ra -m integration tests/test_metal_python_host.py"
+cmd = "cargo test --locked --offline -p slam-rs --features gpu-wgpu --test gpu_kernels -- --list | grep -c ': test' && cargo test --locked --offline -p slam-rs --features gpu-wgpu --test frame_allocations -- --list | grep -c ': test' && cargo test --locked --offline -p slam-rs --features gpu-wgpu --test gpu_pool -- --list | grep -c ': test' && cargo test --locked --offline -p slam-rs --features gpu-wgpu --test gpu_capabilities -- --list | grep -c ': test' && cargo test --locked --offline --workspace --features slam-rs/gpu-wgpu -- --nocapture && python -m pytest -q -ra -m integration tests/test_metal_python_host.py"
 cwd = "packages/slam-rs"
-description = "Run workspace tests with wgpu, checking that all five GPU integration binaries contain tests"
+description = "Run workspace tests with wgpu, checking that all four GPU integration binaries contain tests"
 
 [feature.slam-rs.tasks.slam-rs-wgpu-doc]
 depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
@@ -2969,6 +2953,16 @@ cmd = "bash crates/robocap-recorder/scripts/build-arm.sh"
 cwd = "packages/slam-rs"
 depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
 description = "Build the release ARM recorder; pass the cap runtime sysroot directory"
+
+[feature.robocap-cross.tasks.qualcomm-adreno-shim-build]
+cmd = "bash platforms/qualcomm/adreno-headless/build.sh"
+cwd = "packages/kornia-staging"
+description = "Build the Adreno headless Vulkan shim, the API version probe and the launcher for aarch64 Qualcomm boards"
+
+[feature.robocap-cross.tasks.qualcomm-adreno-shim-test]
+cmd = "bash platforms/qualcomm/adreno-headless/test.sh"
+cwd = "packages/kornia-staging"
+description = "Check the Adreno shim, probe and launcher on the host's lavapipe"
 
 # ── the macOS lane ───────────────────────────────────────────────────────
 # The linux environments get their runtime stack from `catalog-common` and
@@ -3578,6 +3572,13 @@ cwd = "packages/dataforge"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
 description = "Register every layer's rrds into a local Rerun catalog (<dataset> --sequences <key> ... for a subset)"
 
+[feature.dataforge.tasks._dataforge-register-msd]
+# A headset with no downloaded files is skipped; dataforge refuses an empty device.
+cmd = "bash -c 'for d in index g2 odyssey; do compgen -G \"data/msd-rrd/base/msd-${d}__*.rrd\" > /dev/null || continue; python ../dataforge/tools/apps/register.py msd --device $d || exit 1; done'"
+cwd = "packages/slam-rs"
+env = { DATAFORGE_OUTPUT_ROOT = "data/msd-rrd", RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
+description = "Register downloaded MSD recordings in packages/slam-rs/data/msd-rrd (invoked by slam-rs-register)"
+
 [feature.dataforge.tasks.dataforge-tier]
 cmd = "python tools/apps/tier.py"
 cwd = "packages/dataforge"
@@ -4017,9 +4018,9 @@ description = "Test the patched CubeCL channel wakeup protocol"
 
 [feature.kornia-staging.tasks.kornia-staging-wgpu-poll-test]
 depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
-cmd = "cargo test --locked --offline --manifest-path target/patch/cubecl-wgpu-0.11.0-pre.3/Cargo.toml --lib compute::poll::_impl::tests --no-default-features --features std,spirv"
+cmd = "cargo test --locked --offline --manifest-path target/patch/cubecl-wgpu-0.11.0-pre.3/Cargo.toml --lib compute:: --no-default-features --features std,spirv"
 cwd = "packages/kornia-staging"
-description = "Test idle blocking, retained wakeups and poll worker shutdown"
+description = "Test patched WgpuPoll targeted wakeups and persistent VkPipelineCache helpers"
 
 # Call the env's cargo-fmt/cargo-clippy directly (see gsplat-rust-check for why).
 [feature.kornia-staging.tasks.kornia-staging-gpu-test]

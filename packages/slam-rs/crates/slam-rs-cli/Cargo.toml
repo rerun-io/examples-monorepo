@@ -11,7 +11,7 @@ name = "slam-rs"
 path = "src/main.rs"
 
 [features]
-catalog = ["dep:anyhow", "dep:arrow", "dep:re_protos", "dep:re_log_encoding", "dep:re_chunk", "dep:tonic", "dep:tokio", "kornia-staging-io/decoder", "dep:kornia-image", "dep:kornia-staging-imgproc"]
+catalog = ["slam-rs/catalog", "dep:anyhow", "kornia-staging-io/decoder", "dep:kornia-image", "dep:kornia-staging-imgproc"]
 # The CubeCL frontend through wgpu, which `replay --backend auto` (the default) selects when the host can run it.
 gpu-wgpu = ["slam-rs/gpu-wgpu"]
 
@@ -24,12 +24,4 @@ slam-rs = { workspace = true, features = ["backend"] }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-
-# Same narrow protocol/decoder dependency set as the catalog spike; no DataFusion.
 anyhow = { workspace = true, optional = true }
-arrow = { version = "=58.4.1", default-features = false, optional = true }
-re_protos = { workspace = true, optional = true }
-re_log_encoding = { workspace = true, optional = true }
-re_chunk = { workspace = true, optional = true }
-tonic = { version = "=0.14.6", default-features = false, features = ["transport"], optional = true }
-tokio = { version = "1", features = ["rt"], optional = true }

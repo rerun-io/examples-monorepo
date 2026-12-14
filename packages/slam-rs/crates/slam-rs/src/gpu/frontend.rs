@@ -91,6 +91,16 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         tracker: GpuPatchTracker<P, R>,
         launches: submission::LaunchList,
     ) -> Result<Self, FrontendError> {
+        // CubeCL's server thread hosts `execute_exclusive` frame dispatches; tune it once
+        // on the same big-core/uclamp policy as other SLAM workers.
+        let _ = kornia_staging_gpu::transfer::execute_exclusive::<_, _, FrontendError>(
+            &client,
+            "worker thread tuning",
+            || {
+                crate::sched::tune_worker_thread();
+                Ok(())
+            },
+        );
         let patches = tracker.make_patches()?;
         Ok(Self {
             current: GpuFrame::new(client.clone(), &launches)?,
@@ -111,19 +121,18 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         images: &mut PackedImages,
         selects: &[Option<CellSelect>],
     ) -> Result<(), VioError> {
-        if self.next.is_none() {
-            self.next = Some(kornia_staging_gpu::transfer::execute_exclusive(
+        let next = match &mut self.next {
+            Some(next) => next,
+            slot => slot.insert(kornia_staging_gpu::transfer::execute_exclusive(
                 &self.client,
                 "lookahead construction",
                 || GpuFrame::new(self.client.clone(), &self.launches),
-            )?);
-        }
-        if let Some(next) = &mut self.next {
-            std::mem::swap(&mut next.images, images);
-            next.selects.clear();
-            next.selects.extend_from_slice(selects);
-            next.input = Some(FrameInput::Queued(t_ns));
-        }
+            )?),
+        };
+        std::mem::swap(&mut next.images, images);
+        next.selects.clear();
+        next.selects.extend_from_slice(selects);
+        next.input = Some(FrameInput::Queued(t_ns));
         Ok(())
     }
 
@@ -134,7 +143,28 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         }
     }
 
-    fn submit_lookahead(next: &mut Option<GpuFrame<R>>, levels: usize, client: &ComputeClient<R>, launches: &submission::LaunchList) -> Result<(), FrontendError> {
+    /// Reuse the already-packed lookahead buffer in O(1) when incoming views match it.
+    pub(crate) fn ready_lookahead_if_matches(
+        &self,
+        t_ns: i64,
+        views: &[crate::ImageView<'_>],
+        half: bool,
+    ) -> Option<PackedImages> {
+        if self.current.input == Some(FrameInput::Ready(t_ns))
+            && self.current.images.matches_views(views, half)
+        {
+            Some(self.current.images.clone_packed())
+        } else {
+            None
+        }
+    }
+
+    fn submit_lookahead(
+        next: &mut Option<GpuFrame<R>>,
+        levels: usize,
+        client: &ComputeClient<R>,
+        launches: &submission::LaunchList,
+    ) -> Result<(), FrontendError> {
         let Some(next) = next else {
             return Ok(());
         };
@@ -156,11 +186,9 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
                 what: "lookahead submission",
             },
             || {
-                client.flush().map_err(|error| {
-                    FrontendError::from(submission::read_failed("lookahead submission", &error))
-                })?;
-
-                Ok::<(), FrontendError>(())
+                client.flush().map_err(|e| {
+                    FrontendError::from(submission::read_failed("lookahead submission", &e))
+                })
             },
         )?;
         next.input = Some(FrameInput::Ready(t_ns));
@@ -172,28 +200,49 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         timings: &mut FlowTimings,
         overlap_lookahead: bool,
     ) -> Result<(), FrontendError> {
-        let stereo_read = self.one_wait.as_ref().is_some_and(|state| matches!(state.phase, onewait::Phase::Submitted));
         let mut reads = Vec::new();
-        if let Some(state) = self.one_wait.as_ref().filter(|_| stereo_read) { reads.push(state.io.clone()); }
+        let stereo_read = if let Some(state) = self
+            .one_wait
+            .as_ref()
+            .filter(|s| matches!(s.phase, onewait::Phase::Submitted))
+        {
+            reads.push(state.io.clone());
+            true
+        } else {
+            false
+        };
         let mut staged = self.current.detector.scanner_mut().inner.take_staged();
-        if let Some(selection) = &mut staged { reads.extend(selection.take_handles()); }
+        if let Some(selection) = &mut staged {
+            reads.extend(selection.take_handles());
+        }
         let levels = self.tracker.num_levels() - 1;
         let mut bytes = self.tracker.collect_with(reads, || {
             if stereo_read || overlap_lookahead {
-                Self::submit_lookahead(&mut self.next, levels, &self.client, &self.launches).map_err(|error| {
-                    log::warn!("lookahead preparation failed: {error}");
-                    GpuError::DeviceLost { what: "lookahead preparation" }
-                })?;
+                Self::submit_lookahead(&mut self.next, levels, &self.client, &self.launches)
+                    .map_err(|error| {
+                        log::warn!("lookahead preparation failed: {error}");
+                        GpuError::DeviceLost {
+                            what: "lookahead preparation",
+                        }
+                    })?;
             }
             Ok(())
         })?;
         let outputs = usize::from(stereo_read);
         if let Some(selection) = staged.filter(|_| bytes.len() >= outputs) {
-            self.current.detector.scanner_mut().inner.deliver(selection, bytes.split_off(outputs))?;
+            self.current
+                .detector
+                .scanner_mut()
+                .inner
+                .deliver(selection, bytes.split_off(outputs))?;
         }
         if stereo_read && bytes.len() == outputs {
             timings.gpu_one_wait = true;
-            if let Some(state) = &mut self.one_wait && let Some(bytes) = bytes.pop() { state.phase = onewait::Phase::Ready(bytes); }
+            if let Some(state) = &mut self.one_wait
+                && let Some(bytes) = bytes.pop()
+            {
+                state.phase = onewait::Phase::Ready(bytes);
+            }
         }
         Ok(())
     }
@@ -288,6 +337,11 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         self.submit_stereo()?;
         self.collect(timings, false)
     }
+    fn stereo_ready(&self) -> bool {
+        self.one_wait
+            .as_ref()
+            .is_some_and(|state| matches!(state.phase, onewait::Phase::Ready(_)))
+    }
     fn stereo(
         &mut self,
         phase: TrackPhase<'_>,
@@ -338,7 +392,12 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         if let Some(guard) = self.guard.take() {
             guard.finish(&self.client)?;
         }
-        Self::submit_lookahead(&mut self.next, self.tracker.num_levels() - 1, &self.client, &self.launches)?;
+        Self::submit_lookahead(
+            &mut self.next,
+            self.tracker.num_levels() - 1,
+            &self.client,
+            &self.launches,
+        )?;
         std::mem::swap(&mut self.previous, &mut self.current.pyramids);
         // Keep the completed hint in current while the next call queues its successor.
         if let Some(next) = &mut self.next
@@ -376,7 +435,14 @@ fn rebuilding_a_frame_discards_unused_detector_results() {
     let client = kornia_staging_gpu::runtime::gpu_client().unwrap();
     let launches = submission::LaunchList::default();
     let mut frame = GpuFrame::new(client, &launches).unwrap();
-    let images = [Image::from_size_val(ImageSize { width: 64, height: 64 }, 0u16).unwrap()];
+    let images = [Image::from_size_val(
+        ImageSize {
+            width: 64,
+            height: 64,
+        },
+        0u16,
+    )
+    .unwrap()];
     let selects = [Some(CellSelect {
         grid: CellGrid::new(64, 64, 16).unwrap(),
         threshold: 5,
@@ -384,7 +450,11 @@ fn rebuilding_a_frame_discards_unused_detector_results() {
     })];
     for _ in 0..2 {
         frame.build(FrameImages::Dense(&images), 3).unwrap();
-        frame.detector.scanner_mut().submit_cells(FrameImages::Dense(&images), &selects).unwrap();
+        frame
+            .detector
+            .scanner_mut()
+            .submit_cells(FrameImages::Dense(&images), &selects)
+            .unwrap();
         frame.detector.scanner_mut().take_cells().unwrap();
         // A full occupancy grid can leave these results unused until this frame slot is rebuilt.
     }

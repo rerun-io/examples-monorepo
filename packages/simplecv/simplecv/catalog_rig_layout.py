@@ -32,6 +32,7 @@ _CAMERA_VIDEO_PATH: re.Pattern[str] = re.compile(r"^/world/(rig_\d+)/(cam_\d+)/p
 _CAMERA_PINHOLE_PATH: re.Pattern[str] = re.compile(r"^/world/(rig_\d+)/(cam_\d+)/pinhole$")
 _CAMERA_NODE_PATH: re.Pattern[str] = re.compile(r"^/world/(rig_\d+)/(cam_\d+)$")
 _RIG_NODE_PATH: re.Pattern[str] = re.compile(r"^/world/(rig_\d+)$")
+_IMU_CHANNEL_PATH: re.Pattern[str] = re.compile(r"^/world/(rig_\d+)/(imu_\d+)/(gyro|accel)$")
 
 
 @runtime_checkable
@@ -145,6 +146,8 @@ class CatalogRigLayout:
 
     cameras: tuple[CatalogCamera, ...]
     """Cameras sorted by numeric rig index, then camera index."""
+    imus: tuple[tuple[str, str], ...] = ()
+    """``(rig, imu)`` pairs carrying both ``gyro`` and ``accel`` scalar streams, in numeric rig / IMU order."""
 
     @property
     def rigs(self) -> tuple[str, ...]:
@@ -174,10 +177,15 @@ def parse_rig_layout(components: Iterable[CatalogComponent], rig_kinds: Mapping[
     static_transform_cameras: set[tuple[str, str]] = set()
     pinhole_cameras: set[tuple[str, str]] = set()
     camera_node_components: dict[tuple[str, str], set[str]] = {}
+    imu_channels: dict[tuple[str, str], set[str]] = {}
     for item in components:
         video_match: re.Match[str] | None = _CAMERA_VIDEO_PATH.fullmatch(item.entity_path)
         if video_match is not None and item.archetype == "VideoStream" and item.field == "sample":
             video_cameras.add((video_match.group(1), video_match.group(2)))
+            continue
+        imu_match: re.Match[str] | None = _IMU_CHANNEL_PATH.fullmatch(item.entity_path)
+        if imu_match is not None and item.archetype == "Scalars" and item.field == "scalars":
+            imu_channels.setdefault((imu_match.group(1), imu_match.group(2)), set()).add(imu_match.group(3))
             continue
         rig_match: re.Match[str] | None = _RIG_NODE_PATH.fullmatch(item.entity_path)
         if rig_match is not None and item.archetype == "Transform3D" and not item.is_static:
@@ -204,7 +212,10 @@ def parse_rig_layout(components: Iterable[CatalogComponent], rig_kinds: Mapping[
         )
         for rig, camera in video_cameras
     ]
-    return CatalogRigLayout(cameras=tuple(sorted(cameras, key=_camera_sort_key)))
+    imus: tuple[tuple[str, str], ...] = tuple(
+        sorted((key for key, ch in imu_channels.items() if len(ch) == 2), key=lambda k: (int(k[0][4:]), int(k[1][4:])))
+    )
+    return CatalogRigLayout(cameras=tuple(sorted(cameras, key=_camera_sort_key)), imus=imus)
 
 
 def read_rig_kinds(dataset: DatasetEntry, segment_id: str, rigs: Iterable[str]) -> dict[str, RigKind]:

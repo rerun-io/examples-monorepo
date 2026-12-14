@@ -74,6 +74,17 @@ impl TrackKillMask {
     }
 }
 
+#[derive(Debug)]
+struct OverlapCache {
+    rays: Vec<(
+        kornia_staging_imgproc::features::MaskRect,
+        nalgebra::Vector3<f32>,
+    )>,
+    t_c0_ci: Se3<f32>,
+    depth_bits: Option<u32>,
+    rects: Vec<kornia_staging_imgproc::features::MaskRect>,
+}
+
 /// Frame-to-frame optical flow in f32, generic over pyramid and tracker backends.
 /// [`FrameToFrameOpticalFlow::with_stages`] selects implementations without
 /// exposing a concrete pyramid in the driver's public signatures.
@@ -123,6 +134,8 @@ pub struct FrameToFrameOpticalFlow<
     detection_masks: Vec<CellMasks>,
     /// `masks` plus `detection_masks`, rebuilt before each detection.
     detect_masks: Vec<CellMasks>,
+    /// Precomputed cam-0 overlap rays and depth-keyed mask cache per camera (empty for cam 0).
+    overlap_cache: Vec<OverlapCache>,
     /// Per camera, the pixels where a tracked keypoint is dropped; `None`
     /// keeps every track.
     track_kill_masks: Vec<Option<std::sync::Arc<TrackKillMask>>>,
@@ -190,6 +203,15 @@ impl<P: crate::frontend::patterns::ConfiguredPattern>
         self.stages.discard_lookahead();
     }
 
+    pub(crate) fn ready_lookahead_if_matches(
+        &self,
+        t_ns: i64,
+        views: &[crate::ImageView<'_>],
+        half: bool,
+    ) -> Option<PackedImages> {
+        self.stages.ready_lookahead_if_matches(t_ns, views, half)
+    }
+
     pub(crate) fn queue_lookahead(
         &mut self,
         t_ns: i64,
@@ -233,13 +255,14 @@ impl<P: crate::frontend::patterns::ConfiguredPattern> FrameToFrameOpticalFlow<P>
             WorkPool::new(options.threads).map_err(|_| FrontendError::ThreadPool {
                 threads: options.threads,
             })?;
-        let tracker: CpuPatchTracker<P> = CpuPatchTracker::new(
+        let mut tracker: CpuPatchTracker<P> = CpuPatchTracker::new(
             options.max_keypoints,
             num_levels,
             config.optical_flow_max_iterations as usize,
             config.optical_flow_max_recovered_dist2,
             pool.rayon_pool(),
         )?;
+        tracker.set_precise_warp(config.vio_handheld && calibration.t_i_c.len() == 1);
         Self::with_stages(
             config,
             calibration,
@@ -405,6 +428,51 @@ impl<
         }
         let occupancy_grid: CellGrid = detection_grids[0];
 
+        // Precompute side-camera cell-center rays once to skip iterative Brown8 unprojection per frame.
+        let half = cell / 2;
+        let overlap_cache: Vec<OverlapCache> = (0..num_cams)
+            .map(|camera| {
+                if camera == 0 {
+                    return OverlapCache {
+                        rays: Vec::new(),
+                        t_c0_ci: Se3::identity(),
+                        depth_bits: None,
+                        rects: Vec::new(),
+                    };
+                }
+                let mut rays = Vec::with_capacity(occupancy_grid.rows * occupancy_grid.columns);
+                for y in
+                    (occupancy_grid.y_start + half..=occupancy_grid.y_stop + half).step_by(cell)
+                {
+                    for x in
+                        (occupancy_grid.x_start + half..=occupancy_grid.x_stop + half).step_by(cell)
+                    {
+                        let mut xyzw = nalgebra::Vector4::zeros();
+                        if cameras[camera]
+                            .model
+                            .unproject(&nalgebra::Vector2::new(x as f32, y as f32), &mut xyzw)
+                        {
+                            rays.push((
+                                kornia_staging_imgproc::features::MaskRect {
+                                    x: (x - half) as f32,
+                                    y: (y - half) as f32,
+                                    w: cell as f32,
+                                    h: cell as f32,
+                                },
+                                xyzw.xyz(),
+                            ));
+                        }
+                    }
+                }
+                OverlapCache {
+                    rects: Vec::with_capacity(rays.len()),
+                    rays,
+                    t_c0_ci: (calib.t_i_c[camera].inverse() * calib.t_i_c[0]).inverse(),
+                    depth_bits: None,
+                }
+            })
+            .collect();
+
         let side_detectors = stages.side_detectors(num_cams);
         Ok(Self {
             depth_guess: config.optical_flow_matching_default_depth,
@@ -413,6 +481,7 @@ impl<
             masks: vec![CellMasks::default(); num_cams],
             detection_masks: vec![CellMasks::default(); num_cams],
             detect_masks: vec![CellMasks::default(); num_cams],
+            overlap_cache,
             track_kill_masks: vec![None; num_cams],
             snapshot: FrameState::default(),
             timings: FlowTimings::default(),

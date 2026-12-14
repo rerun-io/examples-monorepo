@@ -21,7 +21,8 @@ use super::{EstimatorError, SqrtKeypointVio, WindowRole, duration_ns, fixed_keyf
 use crate::config::KeyframeMargCriteria;
 use crate::lie::Se3;
 use crate::marg::{
-    MarginalizeInputs, MarginalizeOptions, MarginalizeSchedule, marginalize as marginalize_window,
+    MarginalizeInputs, MarginalizeOptions, MarginalizeSchedule,
+    marginalize_with_pool as marginalize_window_with_pool,
 };
 use crate::types::{FrameId, LandmarkId};
 
@@ -114,6 +115,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         &mut self,
         num_points_connected: &BTreeMap<FrameId, usize>,
         lost_landmarks: &BTreeSet<LandmarkId>,
+        pool: Option<&crate::frontend::parallel::WorkPool>,
     ) -> Result<MarginalizationOutcome, EstimatorError> {
         if !self.opt_started {
             return Ok(MarginalizationOutcome::default());
@@ -196,11 +198,12 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 marg_lost_landmarks: self.config.vio_marg_lost_landmarks,
             },
         };
-        let output = marginalize_window(
+        let output = marginalize_window_with_pool(
             &mut self.ba,
             &mut self.marg_data,
             &mut self.imu_meas,
             &inputs,
+            pool,
         )?;
 
         //  and : the two estimator-side maps
@@ -408,7 +411,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     /// world frame, projected onto the horizontal plane.
     ///
     /// Camera 0 exists: [`SqrtKeypointVio::new`] refuses a rig of fewer than
-    /// two cameras.
+    /// one camera.
     fn forward_vector_2d(&self, frame_id: FrameId) -> Result<(S, S), EstimatorError> {
         let t_w_i: Se3<S> = self.keyframe_pose(frame_id)?;
         let t_w_c0: Se3<S> = t_w_i * self.ba.calib.t_i_c[0];

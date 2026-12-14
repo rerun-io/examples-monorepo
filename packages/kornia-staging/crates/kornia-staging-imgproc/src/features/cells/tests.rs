@@ -586,22 +586,22 @@ fn suppression_keeps_a_strict_peak_and_kills_a_plateau() {
     };
 
     let mut peak: Vec<FastCorner> = vec![corner(10, 10, 9.0), corner(11, 10, 5.0)];
-    suppress_non_maxima(&mut peak, &mut scores, &mut keep, 8, 8, 16);
+    suppress_non_maxima_cell(&mut peak, &mut scores, &mut keep, 8, 8, 16);
     assert_eq!(peak.len(), 1);
     assert_eq!(peak[0].xy, [10.0, 10.0]);
 
     let mut plateau: Vec<FastCorner> = vec![corner(10, 10, 9.0), corner(11, 10, 9.0)];
-    suppress_non_maxima(&mut plateau, &mut scores, &mut keep, 8, 8, 16);
+    suppress_non_maxima_cell(&mut plateau, &mut scores, &mut keep, 8, 8, 16);
     assert!(plateau.is_empty(), "OpenCV suppresses both sides of a tie");
 
     // Two peaks two pixels apart do not see each other.
     let mut apart: Vec<FastCorner> = vec![corner(10, 10, 9.0), corner(12, 10, 9.0)];
-    suppress_non_maxima(&mut apart, &mut scores, &mut keep, 8, 8, 16);
+    suppress_non_maxima_cell(&mut apart, &mut scores, &mut keep, 8, 8, 16);
     assert_eq!(apart.len(), 2);
 
     // A lone candidate survives: every neighbour scores zero.
     let mut lone: Vec<FastCorner> = vec![corner(10, 10, 1.0)];
-    suppress_non_maxima(&mut lone, &mut scores, &mut keep, 8, 8, 16);
+    suppress_non_maxima_cell(&mut lone, &mut scores, &mut keep, 8, 8, 16);
     assert_eq!(lone.len(), 1);
 }
 
@@ -617,7 +617,7 @@ fn suppression_thins_a_run_of_candidates() {
             response: [3.0, 7.0, 4.0, 2.0, 9.0, 1.0, 6.0, 2.0][k as usize],
         })
         .collect();
-    suppress_non_maxima(&mut run, &mut scores, &mut keep, 8, 8, 24);
+    suppress_non_maxima_cell(&mut run, &mut scores, &mut keep, 8, 8, 24);
     let kept: Vec<f32> = run.iter().map(|corner| corner.xy[0]).collect();
     assert_eq!(kept, vec![11.0, 14.0, 16.0]);
 }

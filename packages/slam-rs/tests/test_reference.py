@@ -11,7 +11,6 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from slam_rs import _core, reference
-from slam_rs.catalog_feed import ROBOCAP_RIG
 from slam_rs.config import SLAM_CONFIG_PATH, SlamConfig, load_slam_config
 from slam_rs.reference import (
     BENCHMARKS_PATH,
@@ -76,16 +75,9 @@ def test_robocap_carries_s15_and_no_ground_truth(benchmarks: Benchmarks) -> None
 
 def test_robocap_names_the_configuration_the_cpp_ran(benchmarks: Benchmarks, settings: SlamConfig) -> None:
     """The four cameras, the downscale, the two rig rules and the two configured JSON files, all present."""
-    assert ROBOCAP_RIG.camera_names == ("left_front", "right_front", "left", "right")
-    assert ROBOCAP_RIG.downscale == 3
+    assert settings.robocap.cameras == ("left_front", "right_front", "left", "right")
+    assert settings.robocap.downscale == 3
     assert benchmarks.robocap.decode_path == "cpu_gray8_swscale_area_downscale3"
-    # The core defines frameset tolerance and inertial pairing,
-    # because the two inertial channels are on their own clocks.
-    assert ROBOCAP_RIG.frameset_tolerance_ns == 1_000_000
-    assert ROBOCAP_RIG.interpolate_accel_onto_gyro is True
-    # The recorder stamps the device clock on the video timeline, so an export
-    # adds nothing; MSD's `video_time` is relative to its capture start.
-    assert ROBOCAP_RIG.video_time_is_absolute is True
     assert "config.vio_marg_lost_landmarks" in (settings.package_root / settings.robocap.vio_config).read_text()
     assert '"camera_type": "kb4"' in (settings.package_root / settings.robocap.calibration).read_text()
 
@@ -291,9 +283,14 @@ def test_euroc_has_its_own_tier_with_every_sequence_and_no_baseline_yet(benchmar
     assert all(segment.tier == "euroc" and not segment.hold_out and segment.baseline == () for segment in euroc)
 
 
-def test_euroc_and_tum_vi_record_the_device_clock_in_video_time(settings: SlamConfig) -> None:
-    """dataforge's euroc and tum-vi keep the dataset's own stamps on ``video_time``; MSD's are relative to the capture start."""
-    assert {dataset.name for dataset in settings.datasets if dataset.video_time_is_absolute} == {"dataforge-euroc", "dataforge-tum-vi"}
+def test_euroc_records_the_device_clock_in_video_time() -> None:
+    """dataforge's euroc keeps the dataset's own stamps on ``video_time``, which the segment's stamps show by themselves.
+
+    MH_01_easy: the first cam0 frame at 1403636579758555392 ns, the capture start at 1403636579763555584 ns.
+    """
+    from slam_rs.catalog_feed import _video_time_offset_ns
+
+    assert _video_time_offset_ns(1_403_636_579_758_555_392, 1_403_636_579_763_555_584) == 0
 
 
 def test_tum_vi_has_its_own_tier_with_rootslams_four_groups_and_no_baseline(benchmarks: Benchmarks) -> None:

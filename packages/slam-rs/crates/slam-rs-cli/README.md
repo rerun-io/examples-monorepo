@@ -1,14 +1,33 @@
 # Native replay
 
 Fixture inputs remain available through `replay --clip DIR --frames FILE`.
-Build with `--features catalog` to read RoboCap and MSD G2 segments directly:
+Build with `--features catalog` to read any `exoego:v2` segment of a Rerun catalog directly:
+the segment states its own rig, calibration, IMU and clocks.
+
+Build and run from the workspace root. `kornia-staging-patch-deps` writes the patched kornia
+sources the build reads, so run it once per clone (`pixi run slam-rs-build` runs it for you).
+Use `-e slam-rs` on Linux and `-e slam-rs-osx` on macOS; both declare dav1d.
 
 ```sh
-cargo build --offline --release -p slam-rs-cli --features catalog,gpu-wgpu
-slam-rs replay --catalog "$SLAM_RS_CATALOG_URL" \
-  --segment msd-g2__MGO_others__MGO07_mapping_easy --max-framesets 1596 \
-  --config resolved-config.json --out slam_rs.csv --out-vio slam_rs_vio.csv --summary summary.json
+pixi run -e kornia-staging kornia-staging-patch-deps
+pixi run -e slam-rs bash -c 'cd packages/slam-rs && cargo build --release -p slam-rs-cli --features catalog,gpu-wgpu'
+cd packages/slam-rs
+target/release/slam-rs replay --catalog "$SLAM_RS_CATALOG_URL" \
+  --dataset dataforge-msd-g2 --segment msd-g2__MGO_others__MGO07_mapping_easy --max-framesets 1596 \
+  --config configs/msdmg_config.json --out slam_rs.csv --out-vio slam_rs_vio.csv --summary summary.json
 ```
+
+To build without network later, fill the cargo registry once while online with
+`pixi run -e slam-rs bash -c 'cd packages/slam-rs && cargo fetch --locked'` (after the patch step); `--offline`
+then finds every crate, including aws-lc-rs, which a plain `--offline` build on a fresh registry cannot.
+
+`--dataset` is the catalog dataset that holds the segment, under whatever name the catalog
+gives it. `--config` is a VIO config JSON: the dataset's file in `configs/` (`slam.toml` maps
+each dataset to one) runs as is. For a profile overlay, write the resolved text, e.g.
+`pixi run -e slam-rs python -c "from slam_rs.config import load_slam_config as c; print(c().vio_config_text('dataforge-msd-g2', 'fast'))" > resolved-config.json`.
+A segment that states no IMU noise or IMU time shift needs `--imu-noise` and `--imu-time-shift-ns`;
+`--cameras` picks and orders cameras (default: every video camera), `--downscale` is an integer
+area reduction of frames and intrinsics.
 
 `--out` is the final trajectory and the optional `--out-vio` the raw VIO, both on the
 clip's frameset clock. The final trajectory is the raw VIO re-anchored on the map's keyframes
@@ -18,22 +37,20 @@ clip's frameset clock. The final trajectory is the raw VIO re-anchored on the ma
 the host has a usable adapter, otherwise the CPU with one warning (the choice is
 `slam_rs::select_backend`, shared with the Python tools). `--backend cpu` and
 `--backend gpu` force a lane; `gpu` fails if it cannot run. The catalog mode needs no Python or local
-fixture. `--config -` reads the resolved config from stdin. All four cameras,
-calibration and IMU come from the named segment. The dataset is its `robocap__`
-or `msd-g2__` prefix; other rigs are rejected.
+fixture. `--config -` reads the resolved config from stdin.
 
-The optional catalog build uses Rerun 0.38.1 protocol/chunk crates without
-DataFusion and static OpenH264. AV1 uses dav1d 1.2.1 (`libdav1d.so.6`). Provide
-its headers through `DAV1D_INCLUDE_DIR` when building. At runtime, put the
-library on the loader path or set `SLAM_RS_DAV1D_LIB` to its filename. The Linux slam-rs environments declare dav1d headers. From the workspace root,
-`pixi run -e robocap-cross slam-rs-cli-catalog-build` builds the ARM binary with
+The catalog build uses the Rerun 0.46.1 protocol/chunk crates without
+DataFusion and static OpenH264. AV1 uses dav1d 1.2: `libdav1d.so.6` on Linux, found through the env's library
+path that the conda toolchain writes into the binary, and `$CONDA_PREFIX/lib/libdav1d.6.dylib` on macOS (run the
+binary under `pixi run -e slam-rs-osx` there). The build reads
+its headers from `$CONDA_PREFIX/include` or `DAV1D_INCLUDE_DIR`; `SLAM_RS_DAV1D_LIB` names another library
+at runtime. `pixi run -e robocap-cross slam-rs-cli-catalog-build` builds the ARM binary with
 those headers, the aarch64 C++ compiler, and static libstdc++.
 
-RoboCap selects `left_front,right_front,left,right`, takes raw decoded Y, and
-uses the same integer area /3 reducer as robocap-live. This intentionally differs
-from the Python fixture's combined color conversion and resize. G2 expands
-limited-range Y to full-range gray8 as the Python feed does. The loader checks
-codec, resolution, camera matching and IMU timing. It undoes the catalog's
+H.264 luma is copied as decoded, without range expansion. Limited-range AV1 luma expands to
+full-range gray8 as the Python feed does. `--downscale` above 1 area-reduces raw luma with no range
+expansion, as robocap-live does (RoboCap replays use `--cameras left_front,right_front,left,right --downscale 3`).
+The loader checks codec, resolution, camera matching and IMU timing. It undoes the catalog's
 applied time shift for both streams, then uses `Calibration::from_catalog_parts`.
 
 Replay starts at the segment's beginning. `--max-framesets` limits complete

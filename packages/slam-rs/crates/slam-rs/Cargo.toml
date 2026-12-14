@@ -21,12 +21,12 @@ gpu-core = ["dep:kornia-staging-gpu", "dep:cubecl"]
 # `slam-rs-wgpu-test` checks the kernels on the device.
 # Compiler selection and storage alignment belong to kornia-staging-gpu.
 gpu-wgpu = ["gpu-core", "kornia-staging-gpu/wgpu"]
-# Test-only device hooks (a GBA round trip that returns zeros) for the
-# fallback test; `slam-rs-wgpu-test` turns it on, no product build does.
-gpu-test-support = ["gpu-core", "kornia-staging-gpu/test-support"]
 # The back end beside the window (the persistent keyframe map, DESIGN a1; loop
 # closing, b2), off by default so wasm, iOS and embedded builds stay as they are.
 backend = ["dep:kornia-staging-bow", "dep:kornia-bow", "kornia-staging-3d/ransac"]
+# `catalog::reader`: read any exoego:v2 segment from a Rerun catalog (the 0.46 client), for the CLI, the iPad and the
+# K1. Off by default: it is the only part of the core that does I/O. Decoding stays with each caller.
+catalog = ["dep:anyhow", "dep:arrow", "dep:re_protos", "dep:re_chunk", "dep:re_chunk_index", "dep:re_redap_client", "dep:re_uri", "dep:tonic", "dep:tokio", "dep:tokio-stream"]
 
 [dependencies]
 kornia-staging-gpu = { workspace = true, optional = true }
@@ -48,6 +48,22 @@ rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# The catalog reader (feature `catalog`); no DataFusion.
+anyhow = { workspace = true, optional = true }
+arrow = { version = "=58.4.1", default-features = false, optional = true }
+re_protos = { workspace = true, optional = true }
+re_chunk = { workspace = true, optional = true }
+# GetRrdManifest, then FetchChunks by chunk id: the 0.46 viewer's segment path.
+re_chunk_index = { version = "0.46", optional = true }
+re_redap_client = { version = "0.46", optional = true }
+re_uri = { version = "0.46", optional = true }
+# A plain channel for rerun+http origins (see catalog/reader.rs).
+tonic = { version = "=0.14.6", default-features = false, features = ["transport"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+tokio-stream = { version = "0.1", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
 
 [dev-dependencies]
 kornia-staging-imgproc = { workspace = true, features = ["test-fixtures"] }

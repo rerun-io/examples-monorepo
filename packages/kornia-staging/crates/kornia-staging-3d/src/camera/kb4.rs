@@ -46,27 +46,28 @@ impl<S: Scalar> KannalaBrandt4<S> {
         let t2 = theta * theta;
         // Preserve the SLAM Horner evaluation order on the projection hot path.
         let rt = ((((k4 * t2 + k3) * t2 + k2) * t2 + k1) * t2 + S::one()) * theta;
-        let mx = x * rt / r;
-        let my = y * rt / r;
+        let inv_r = S::one() / r;
+        let rt_over_r = rt * inv_r;
+        let mx = x * rt_over_r;
+        let my = y * rt_over_r;
         if let Some(j) = jp {
             let slope = (((c::<S>(9.0) * k4 * t2 + c::<S>(7.0) * k3) * t2 + c::<S>(5.0) * k2) * t2
                 + c::<S>(3.0) * k1)
                 * t2
                 + S::one();
-            let tmp = z * z + r2;
-            let tx = x / r * z / tmp;
-            let ty = y / r * z / tmp;
-            let tz = -r / tmp;
+            let slope_over_tmp = slope / (z * z + r2);
+            let coeff = (z * slope_over_tmp - rt_over_r) / r2;
+            let xyc = x * y * coeff;
             *j = [
                 [
-                    fx * (rt * r + x * r * slope * tx - x * x * rt / r) / r2,
-                    fx * x * (slope * ty * r - y * rt / r) / r2,
-                    fx * x * slope * tz / r,
+                    fx * (rt_over_r + x * x * coeff),
+                    fx * xyc,
+                    -fx * x * slope_over_tmp,
                 ],
                 [
-                    fy * y * (slope * tx * r - x * rt / r) / r2,
-                    fy * (rt * r + y * r * slope * ty - y * y * rt / r) / r2,
-                    fy * y * slope * tz / r,
+                    fy * xyc,
+                    fy * (rt_over_r + y * y * coeff),
+                    -fy * y * slope_over_tmp,
                 ],
             ];
         }
@@ -76,8 +77,9 @@ impl<S: Scalar> KannalaBrandt4<S> {
             j[0][2] = S::one();
             j[1][1] = my;
             j[1][3] = S::one();
-            j[0][4] = fx * x * theta * t2 / r;
-            j[1][4] = fy * y * theta * t2 / r;
+            let t3_over_r = theta * t2 * inv_r;
+            j[0][4] = fx * x * t3_over_r;
+            j[1][4] = fy * y * t3_over_r;
             for column in 5..8 {
                 j[0][column] = j[0][column - 1] * t2;
                 j[1][column] = j[1][column - 1] * t2;
@@ -161,8 +163,8 @@ impl<S: Scalar> CameraModel<S> for KannalaBrandt4<S> {
         }
         let [fx, fy, cx, cy, k1, k2, k3, k4] = self.param;
         let t2 = theta * theta;
-        let rt = ((((k4 * t2 + k3) * t2 + k2) * t2 + k1) * t2 + S::one()) * theta;
-        Ok([fx * (x * rt / r) + cx, fy * (y * rt / r) + cy])
+        let rt_over_r = ((((k4 * t2 + k3) * t2 + k2) * t2 + k1) * t2 + S::one()) * theta / r;
+        Ok([fx * (x * rt_over_r) + cx, fy * (y * rt_over_r) + cy])
     }
     #[inline]
     fn project_with_jacobians(
