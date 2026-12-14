@@ -138,4 +138,58 @@ impl F32x8 {
         d += l[3];
         d
     }
+
+    /// Fold 8 lanes to 4 with an optional `c * t` four-lane remainder fused in where each architecture's kernel did
+    /// before the unification (aarch64 into the low half before the fold, x86 after it), so both stay bit-identical.
+    #[inline]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+    pub unsafe fn fold_sum_4_fma(self, tail: Option<(F32x4, F32x4)>) -> F32x4 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let low = match tail {
+                Some((c, t)) => c.fmadd(t, self.0[0]),
+                None => self.0[0],
+            };
+            low.add(self.0[1])
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let folded = self.fold_sum_4();
+            match tail {
+                Some((c, t)) => c.fmadd(t, folded),
+                None => folded,
+            }
+        }
+    }
+}
+
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod tests {
+    use super::*;
+
+    /// At 1e8 an f32 ulp is 8, so the two fold orders differ: the remainder must land where each kernel put it.
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_remainder_fuses_where_each_architecture_did_before() {
+        if !has_fma_f32_simd::<f32>() {
+            return;
+        }
+        let (low, high) = ([1.0e8f32, 3.0, -2.5, 0.1], [-1.0e8f32, 0.7, 4.0, 1e-3]);
+        let (c, t) = ([0.3f32, -1.1, 2.2, 5.5], [7.0f32, 0.9, -0.4, 1.25]);
+        let lanes: Vec<f32> = low.iter().chain(&high).copied().collect();
+        // SAFETY: the CPU check above; every load reads 4 or 8 initialised f32.
+        let got = unsafe {
+            F32x8::load(lanes.as_ptr())
+                .fold_sum_4_fma(Some((F32x4::load(c.as_ptr()), F32x4::load(t.as_ptr()))))
+                .to_array()
+        };
+        let want: [f32; 4] = std::array::from_fn(|k| {
+            if cfg!(target_arch = "aarch64") {
+                c[k].mul_add(t[k], low[k]) + high[k]
+            } else {
+                c[k].mul_add(t[k], low[k] + high[k])
+            }
+        });
+        assert_eq!(got, want);
+    }
 }

@@ -707,10 +707,9 @@ unsafe fn eval_arena_chunk_simd_f32(
                 let has_4 = i + 4 <= m;
                 let tail_start = if has_4 { i + 4 } else { i };
                 for (j, &a) in acc.iter().enumerate() {
-                    let mut s4 = a.fold_sum_4();
-                    if has_4 {
-                        s4 = F32x4::load(c.add(j * m + i)).fmadd(F32x4::load(tp_ro.add(i)), s4);
-                    }
+                    let s4 = a.fold_sum_4_fma(
+                        has_4.then(|| (F32x4::load(c.add(j * m + i)), F32x4::load(tp_ro.add(i)))),
+                    );
                     let p = s4.to_array();
                     let mut sum = (p[0] + p[1]) + (p[2] + p[3]);
                     for tail in tail_start..m {
