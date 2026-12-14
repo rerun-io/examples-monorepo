@@ -67,11 +67,13 @@ impl PoseGraph {
                     .map(move |&i| edge(i, c, corrected))
             })
             .collect();
+        // Collected before `copy` moves into Self: the edge closure borrows it.
+        let edges: Vec<SolverEdge> = loop_edges.into_iter().chain(map_edges).collect();
         Self {
             ids,
             copy,
             fixed,
-            edges: loop_edges.into_iter().chain(map_edges).collect(),
+            edges,
         }
     }
 

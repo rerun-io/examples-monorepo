@@ -54,7 +54,7 @@ macro_rules! simd_wrap {
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 macro_rules! simd_f32_extra {
-    ($name:ident, $n:literal, $(#[$tf:meta])*, $zero:expr, |$a:ident, $b:ident, $acc:ident| $fmadd:expr $(, $extra_name:ident ($($p:ident : $pt:ty),*) -> $ret:ty $(#[$etf:meta])* { |$s:ident| $body:expr })*) => {
+    ($name:ident, $n:literal, $(#[$tf:meta])*, $zero:expr, |$a:ident, $b:ident, $acc:ident| $fmadd:expr $(, $(#[$etf:meta])* $extra_name:ident ($($p:ident : $pt:ty),*) -> $ret:ty { |$s:ident| $body:expr })*) => {
         impl $name {
             #[inline] $(#[$tf])* pub unsafe fn zero() -> Self { Self($zero) }
             #[inline] $(#[$tf])* pub unsafe fn to_array(self) -> [f32; $n] { let mut o = [0.0; $n]; self.store(o.as_mut_ptr()); o }
@@ -117,8 +117,8 @@ mod imp {
     simd_f32_extra!(F32x4, 4, , _mm_setzero_ps(), |a, b, acc| Self(_mm_fmadd_ps(a.0, b.0, acc.0)),
         mul(b: Self) -> Self { |s| Self(_mm_mul_ps(s.0, b.0)) });
     simd_f32_extra!(F32x8, 8, #[target_feature(enable = "avx2")], _mm256_setzero_ps(), |a, b, acc| Self(_mm256_fmadd_ps(a.0, b.0, acc.0)),
-        add(b: Self) -> Self #[target_feature(enable = "avx2")] { |s| Self(_mm256_add_ps(s.0, b.0)) },
-        fold_sum_4() -> F32x4 #[target_feature(enable = "avx2")] { |s| F32x4(_mm_add_ps(_mm256_castps256_ps128(s.0), _mm256_extractf128_ps(s.0, 1))) });
+        #[target_feature(enable = "avx2")] add(b: Self) -> Self { |s| Self(_mm256_add_ps(s.0, b.0)) },
+        #[target_feature(enable = "avx2")] fold_sum_4() -> F32x4 { |s| F32x4(_mm_add_ps(_mm256_castps256_ps128(s.0), _mm256_extractf128_ps(s.0, 1))) });
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]

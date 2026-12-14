@@ -537,7 +537,8 @@ unsafe fn add_f32x8_6(dst: *mut f32, v: kornia_staging_algebra::linalg::simd::F3
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[allow(unsafe_code, clippy::too_many_arguments)]
+// `k` indexes the pose row of `rp`, `acc` and `h_ptr` together; iterator chains over three of them read worse.
+#[allow(unsafe_code, clippy::too_many_arguments, clippy::needless_range_loop)]
 #[inline]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
 unsafe fn accum_offdiag_simd<const TILES: usize>(

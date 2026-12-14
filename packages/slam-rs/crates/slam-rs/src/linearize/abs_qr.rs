@@ -681,7 +681,7 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         let lmdb: &mut crate::landmark::LandmarkDatabase<S> = &mut estimator.lmdb;
         let mut l_diff = S::zero();
         let pose_inc_is_finite = pose_inc.iter().all(|value| value.is_finite());
-        let results: Vec<Result<Option<([S; 3], S)>, LinearizeError>> = if let Some(tp) = pool
+        let results: Vec<_> = if let Some(tp) = pool
             .and_then(WorkPool::thread_pool)
             .filter(|tp| tp.current_num_threads() > 1 && blocks.len() >= 64)
         {

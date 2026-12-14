@@ -84,7 +84,7 @@ pub(super) fn min_tree(shared: &mut Shared<[u32]>, unit: usize, #[comptime] slot
 /// One in-window candidate's score, or zero.
 ///
 /// The zero is load-bearing rather than a convenience: the host's
-/// `suppress_non_maxima` compares a candidate against a `side x side` scratch
+/// `suppress_non_maxima_cell` compares a candidate against a `side x side` scratch
 /// grid that is **zero wherever this cell wrote nothing**, so a neighbour
 /// outside the cell's own column and row window scores `0.0` there even where
 /// `kept` holds a real corner. Reproducing that means testing the window before

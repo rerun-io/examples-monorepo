@@ -6,7 +6,6 @@ use crate::frontend::detect::FrameCornerScan;
 use crate::frontend::input::FrameImages;
 use crate::frontend::parallel::WorkPool;
 use crate::frontend::stages::FrameStages;
-use crate::lie::Se3;
 use crate::types::KeypointId;
 use kornia_staging_imgproc::features::{
     CellGrid, CellMasks, CenteredCellConfig, CenteredCellKeypoints, DetectorScratch, Occupancy,
