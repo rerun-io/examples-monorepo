@@ -63,8 +63,7 @@ against the blob's 8 (2.4 %). The default here is COLMAP's own 0.1, measured at
 blob's 118. `BLOB_MATCH_THRESHOLD` is kept for parity runs.
 
 **FlexGlue.** `MatchingOptions.backend = "flexglue"` runs FlexGlue's graphs (cvg/FlexGlue, COLMAP main #4908) as TensorRT
-engines from `colsfm.flexglue_trt`; `"flexglue_ort"` runs COLMAP's own ONNX Runtime FlexGlue through the same
-`match_image_pairs` call as the `pycolmap` path (the parity reference: 20 MGO07 pairs agree to within 2 matches). It reads only keypoint *locations* (RaCo-ALIKED's work as well
+engines from `colsfm.flexglue_trt` (or on ONNX Runtime's CPU provider). It reads only keypoint *locations* (RaCo-ALIKED's work as well
 as any other extractor's), computes dense DINOv3-ConvNeXt features from the image pixels (so it needs `image_dir`), and
 predicts each pair's covisibility: a pair below `flexglue_min_covisibility` comes back empty, which is what rejects
 look-alike loop candidates. The ONNX graphs are local files from `colsfm-download-flexglue`, never fetched at run time.
@@ -184,13 +183,12 @@ def gpu_has_fp8() -> bool:
 MatcherVariant: TypeAlias = Literal["ALIKED_LIGHTGLUE", "ALIKED_BRUTEFORCE"]
 """The ALIKED matchers COLMAP 4.2 offers; the pipeline uses LightGlue."""
 
-MatchingBackend: TypeAlias = Literal["pycolmap", "flexglue", "flexglue_ort", "hybrid"]
+MatchingBackend: TypeAlias = Literal["pycolmap", "flexglue", "hybrid"]
 """Which matcher runs: COLMAP's own ONNX LightGlue, COLMAP's FlexGlue, or the hybrid.
 
 `flexglue` is COLMAP's FlexGlue graphs run from colsfm's own matching loop (`colsfm.flexglue_trt`): TensorRT engines, or
 with `MatchingOptions.inference_runtime="onnxruntime"` the shipped graphs on ONNX Runtime's CPU provider (Python, colsfm's
-pre/post code). `flexglue_ort` is COLMAP's C++ FlexGlue on COLMAP's own ONNX Runtime session (`pycolmap.match_image_pairs`),
-kept as its parity reference. All ignore the descriptors.
+pre/post code). It ignores the descriptors.
 
 `hybrid` gates RaCo descriptors with prior camera poses on low-roll pairs, matches high-roll revisit anchors with
 FlexGlue, and runs batched LightGlue+ on remaining high-roll pairs, all with the post-verification spatial cap.
@@ -471,17 +469,7 @@ def _matching_options(options: MatchingOptions, device: ResolvedDevice) -> pycol
         `FeatureMatchingOptions` with the ALIKED LightGlue sub-options filled in.
     """
     matching_options: pycolmap.FeatureMatchingOptions = pycolmap.FeatureMatchingOptions()
-    if options.backend == "flexglue_ort":
-        if options.image_dir is None:
-            raise ValueError("the flexglue matcher reads image pixels: MatchingOptions.image_dir is required")
-        matching_options.type = pycolmap.FeatureMatcherType.FLEXGLUE
-        flexglue = matching_options.flexglue
-        flexglue.image_path = str(options.image_dir)
-        flexglue.min_covisibility = options.flexglue_min_covisibility
-        for field_name, file_name in FLEXGLUE_MODEL_FILES.items():
-            setattr(flexglue, field_name, str(options.flexglue_model_dir / file_name))
-    else:
-        matching_options.type = getattr(pycolmap.FeatureMatcherType, options.variant)
+    matching_options.type = getattr(pycolmap.FeatureMatcherType, options.variant)
     matching_options.use_gpu = device == "cuda"
     matching_options.gpu_index = options.gpu_index
     matching_options.num_threads = options.num_threads

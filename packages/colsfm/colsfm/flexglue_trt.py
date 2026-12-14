@@ -1,7 +1,7 @@
 """FlexGlue on TensorRT: COLMAP's FlexGlue graphs (cvg/FlexGlue v0.1) run from colsfm's own matching loop.
 
-COLMAP runs FlexGlue through ONNX Runtime (`colsfm.matching`'s `flexglue_ort` backend, kept as the parity reference).
-This module builds the same two graphs as strongly typed TensorRT engines through trtkit and drives them pair by pair:
+COLMAP runs FlexGlue through ONNX Runtime (`tests/test_matching_flexglue.py` checks this module against it). This
+module builds the same two graphs as strongly typed TensorRT engines through trtkit and drives them pair by pair:
 
 * **Descriptor** (`flexglue_descriptor.onnx`): image `[1, 3, 512, 512]` in [0, 1] -> dense features `[1, 256, 64, 64]`.
   Each image runs once; its features stay in an LRU on the GPU (`FlexGlueRunner.features`), like COLMAP's cache.

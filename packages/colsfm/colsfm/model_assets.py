@@ -87,7 +87,7 @@ def required_raco_graphs(
     graphs: list[Path] = []
     if features_backend == "raco":
         graphs.extend((RACO_ONNX_PATH,) if inference_runtime == "tensorrt" else (RACO_ONNX_PATH, RACO_DYNAMIC_ONNX_PATH))
-    if matching_backend in ("flexglue", "flexglue_ort", "hybrid"):
+    if matching_backend in ("flexglue", "hybrid"):
         graphs.extend(FLEXGLUE_MODEL_DIR / name for name in FLEXGLUE_MODEL_FILES.values())
     if matching_backend == "hybrid":
         graphs.append(RACO_BATCHED_LIGHTGLUE_ONNX_PATH)

@@ -595,7 +595,7 @@ def test_flexglue_onnxruntime_run_reconstructs_galileo(galileo_input_dir: Path, 
     """The explicit `--matching-backend flexglue --inference-runtime onnxruntime` path remains end-to-end working."""
     if not (galileo_input_dir / FRAMES_META_NAME).is_file():
         pytest.skip(f"missing {galileo_input_dir / FRAMES_META_NAME}")
-    options: PipelineOptions = replace(engine_free_run(), input_dir=galileo_input_dir, output_dir=tmp_path / "flexglue_ort")
+    options: PipelineOptions = replace(engine_free_run(), input_dir=galileo_input_dir, output_dir=tmp_path / "flexglue_onnxruntime")
     summary: PipelineSummary = run_pipeline(options)
     assert summary.options.matching_backend == "flexglue"
     assert summary.mapping.num_registered_images >= MIN_REGISTERED_IMAGES

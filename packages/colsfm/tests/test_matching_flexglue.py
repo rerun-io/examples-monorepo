@@ -1,43 +1,73 @@
-"""The flexglue_ort backend's COLMAP options (FlexGlue type, local graphs, image root, covisibility gate) and the graph pre-flight."""
+"""FlexGlue: parity with COLMAP's own FlexGlue, and the graph pre-flight."""
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pycolmap
 import pytest
 
 from colsfm import model_assets
-from colsfm.matching import FLEXGLUE_MODEL_FILES, FlexGlueOptions, MatchingOptions, _matching_options, gpu_has_fp8
+from colsfm.database import ImagePair, create_database, raw_match_counts
+from colsfm.features import FeatureOptions, extract_features
+from colsfm.frames_meta import FramesMeta
+from colsfm.matching import FLEXGLUE_MODEL_FILES, FlexGlueOptions, MatchingOptions, gpu_has_fp8, match_pairs
 from colsfm.model_assets import required_raco_graphs
+from colsfm.pairs import select_pairs, write_pair_list
+
+COLMAP_PARITY_MATCH_DIFFERENCE: float = 0.03
+"""Largest summed per-pair |ours - COLMAP| raw-match difference, as a share of COLMAP's total (both on ONNX Runtime's CPU)."""
 
 
-def test_flexglue_options_point_colmap_at_local_graphs_and_the_image_root(tmp_path: Path) -> None:
-    """Every graph path is a local file under `flexglue_model_dir`, so COLMAP never downloads one."""
-    options = MatchingOptions(
-        backend="flexglue_ort", image_dir=tmp_path / "images", flexglue_model_dir=tmp_path / "models", flexglue_min_covisibility=0.6
-    )
-    built: pycolmap.FeatureMatchingOptions = _matching_options(options, "cuda")
-    assert built.type == pycolmap.FeatureMatcherType.FLEXGLUE
-    assert built.flexglue.image_path == str(tmp_path / "images")
-    assert built.flexglue.min_covisibility == pytest.approx(0.6)
+@pytest.mark.integration
+def test_flexglue_matches_what_colmaps_flexglue_matches(galileo_input: FramesMeta, galileo_input_dir: Path, tmp_path: Path) -> None:
+    """Our FlexGlue pre/post code against COLMAP's C++ FlexGlue (`pycolmap.match_image_pairs`) on one Galileo rig frame.
+
+    Both run the same fp32 graphs on ONNX Runtime's CPU provider, so what differs is only the code around them.
+    COLMAP's GPU provider is not used: it hangs on GB10.
+    """
+    graphs: list[Path] = [*required_raco_graphs("raco", "flexglue", "onnxruntime")]
+    if not all(path.is_file() for path in graphs):
+        pytest.skip("needs the RaCo and FlexGlue graphs")
+    subset: FramesMeta = galileo_input.filtered(list(galileo_input.rig_frames()[0].keyframe_ids))
+    pairs: list[ImagePair] = select_pairs(subset, connected_keyframe_num=1)
+    names: list[str] = [keyframe.image_name for keyframe in subset.keyframes]
+    ours, colmap = tmp_path / "ours.db", tmp_path / "colmap.db"
+    create_database(ours, subset)
+    extract_features(ours, galileo_input_dir, names, FeatureOptions(backend="raco", inference_runtime="onnxruntime"))
+    shutil.copyfile(ours, colmap)
+    match_pairs(ours, pairs, MatchingOptions(backend="flexglue", inference_runtime="onnxruntime", image_dir=galileo_input_dir))
+
+    reference = MatchingOptions()
+    options = pycolmap.FeatureMatchingOptions()
+    options.type = pycolmap.FeatureMatcherType.FLEXGLUE
+    options.use_gpu = False
+    options.flexglue.image_path = str(galileo_input_dir)
+    options.flexglue.min_covisibility = reference.flexglue_min_covisibility
     for field_name, file_name in FLEXGLUE_MODEL_FILES.items():
-        assert getattr(built.flexglue, field_name) == str(tmp_path / "models" / file_name)
+        setattr(options.flexglue, field_name, str(reference.flexglue_model_dir / file_name))
+    pairing = pycolmap.ImportedPairingOptions()
+    pairing.match_list_path = tmp_path / "pairs.txt"
+    write_pair_list(pairing.match_list_path, pairs, colmap)
+    options.skip_geometric_verification = True
+    pycolmap.match_image_pairs(colmap, matching_options=options, pairing_options=pairing, device=pycolmap.Device.cpu)
 
-
-def test_flexglue_without_an_image_root_is_refused() -> None:
-    """FlexGlue reads pixels; without `image_dir` it would fail inside a COLMAP worker thread instead."""
-    with pytest.raises(ValueError, match="image_dir"):
-        _matching_options(MatchingOptions(backend="flexglue_ort"), "cuda")
+    expected: dict[ImagePair, int] = raw_match_counts(colmap, pairs)
+    found: dict[ImagePair, int] = raw_match_counts(ours, pairs)
+    difference: int = sum(abs(found.get(pair, 0) - expected.get(pair, 0)) for pair in pairs)
+    print(f"[flexglue parity] raw matches: COLMAP {sum(expected.values())}, ours {sum(found.values())}, summed |difference| {difference}")
+    assert sum(expected.values()) > 0
+    assert difference <= COLMAP_PARITY_MATCH_DIFFERENCE * sum(expected.values())
 
 
 def test_a_flexglue_run_requires_its_three_graphs_and_the_fp8_matcher(monkeypatch: pytest.MonkeyPatch) -> None:
     """The pre-flight names the FlexGlue graphs and the calibrated FP8 matcher (TensorRT backend on an FP8 GPU only),
-    next to the RaCo extractor; COLMAP's own ONNX Runtime FlexGlue needs no FP8 graph."""
+    next to the RaCo extractor; ONNX Runtime runs the fp32 matcher and needs no FP8 graph."""
     monkeypatch.setattr(model_assets, "gpu_has_fp8", lambda: True)
     names = [path.name for path in required_raco_graphs("raco", "flexglue", "tensorrt")]
     assert names[1:] == [*FLEXGLUE_MODEL_FILES.values(), FlexGlueOptions().fp8_file()]
-    assert FlexGlueOptions().fp8_file() not in [path.name for path in required_raco_graphs("raco", "flexglue_ort", "tensorrt")]
+    assert FlexGlueOptions().fp8_file() not in [path.name for path in required_raco_graphs("raco", "flexglue", "onnxruntime")]
 
 
 def test_a_hybrid_run_requires_flexglue_batched_lightglue_and_fp8_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
