@@ -226,6 +226,13 @@ def test_bundle_adjustment_pulls_perturbed_rig_poses_back(
 
     model: PosedModel = build_reconstruction(perturbed_meta)
     reconstruction: pycolmap.Reconstruction = model.reconstruction
+    # COLMAP normalizes even fixed quaternions when preparing BA. Start the
+    # bitwise comparison from a unit quaternion on every architecture.
+    for camera_params_id in perturbed_meta.cameras:
+        sensor = camera_sensor_id(camera_params_id)
+        mount = rig_sensor_from_rig(reconstruction.rig(RIG_ID), sensor)
+        mount.rotation.normalize()
+        reconstruction.rig(RIG_ID).set_sensor_from_rig(sensor, mount)
     extrinsics_before: dict[int, Float64[ndarray, "3 4"]] = {
         camera_params_id: rig_sensor_from_rig(reconstruction.rig(RIG_ID), camera_sensor_id(camera_params_id)).matrix().copy()
         for camera_params_id in sorted(perturbed_meta.cameras)

@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from jaxtyping import Bool, Float32
+from mapping_helpers import SyntheticRig  # pyrefly: ignore[missing-import]
 from numpy import ndarray
 
 from colsfm.database import Descriptors, KeypointsXY, create_database, read_descriptors_from_database, read_keypoints
@@ -159,6 +160,7 @@ def test_a_flat_batch_one_output_and_a_batched_one_arrive_in_the_same_shape() ->
     )
 
     assert flat.keypoints_bn2.shape == (1, 4, 2)
+    assert flat.descriptors_bnd is not None
     assert flat.descriptors_bnd.shape == (1, 4, 8)
     assert flat.scores_bn.shape == (1, 4)
     np.testing.assert_array_equal(flat.keypoints_bn2, ranked.keypoints_bn2)
@@ -177,6 +179,7 @@ def test_a_multi_image_batch_keeps_each_image_in_its_own_row() -> None:
     )
 
     np.testing.assert_array_equal(features.keypoints_bn2[1], keypoints[1])
+    assert features.descriptors_bnd is not None
     np.testing.assert_array_equal(features.descriptors_bnd[2], descriptors[2])
     np.testing.assert_array_equal(features.scores_bn[0], scores[0])
 
@@ -311,3 +314,49 @@ def test_the_raco_model_takes_one_image_binding_and_stores_aliked_descriptors() 
     assert isinstance(RACO_MODEL, NativeModel)
     assert RACO_MODEL.image_binding == "image"
     assert RACO_MODEL.descriptor_type == DESCRIPTOR_TYPE
+
+
+def test_resident_features_match_sqlite_after_gating(synthetic_rig: SyntheticRig, tmp_path: Path) -> None:
+    import pycolmap
+    import torch
+
+    from colsfm.features import ResidentFeatureCache
+    from colsfm.matching_raco_batched import mutual_matches
+
+    subset = _two_keyframes(synthetic_rig.frames_meta)
+    db_path = tmp_path / "full.db"
+    resident_path = tmp_path / "resident.db"
+    for path in (db_path, resident_path):
+        create_database(path, subset)
+    tasks = image_tasks(db_path, [frame.image_name for frame in subset.keyframes])
+    vectors = torch.nn.functional.normalize(torch.randn(4, 128, generator=torch.Generator().manual_seed(10)))
+    descriptors = torch.stack((vectors, vectors.flip(0)))
+    scores = np.array([[0.2, 0, 0.8, 0.6], [0.9, 0.4, 0, 0.5]], np.float32)
+    points = np.linspace(-1, 1, 16, dtype=np.float32).reshape(2, 4, 2)
+    with pycolmap.Database.open(db_path) as db:
+        store_feature_batch(db, tasks, FeatureBatch(points, descriptors.numpy(), scores), min_score=0.1, max_num_features=3)
+    cache = ResidentFeatureCache()
+    with pycolmap.Database.open(resident_path) as db:
+        store_feature_batch(db, tasks, FeatureBatch(points, None, scores), min_score=0.1, max_num_features=3,
+                            feature_cache=cache, device_descriptors=descriptors.half())
+        assert db.num_descriptors() == 0
+    stored = read_descriptors_from_database(db_path)
+    for i, task in enumerate(tasks):
+        item = cache.images[task.image_id]
+        np.testing.assert_array_equal(item.keypoints_xy, read_keypoints(db_path, task.image_id))
+        np.testing.assert_array_equal(item.scores, scores[i][scores[i] > 0])
+        assert torch.all(torch.cosine_similarity(item.descriptors_fp16.float(), torch.tensor(stored[task.image_id])) > 0.9999)
+    a, b = (task.image_id for task in tasks)
+    reference = torch.from_numpy(stored[a] @ stored[b].T)
+    actual = cache.images[a].descriptors_fp16.float() @ cache.images[b].descriptors_fp16.float().T
+    torch.testing.assert_close(mutual_matches(actual[None], 0.85, 0.75), mutual_matches(reference[None], 0.85, 0.75))
+
+
+def test_pinhole_limit_keeps_original_camera_pixels_and_fisheye_resolution() -> None:
+    from colsfm.features_native import ImageTask
+    from colsfm.features_raco import extraction_groups
+
+    tasks = [ImageTask(1, "p", 800, 600), ImageTask(2, "f", 800, 800, is_fisheye=True)]
+    groups = extraction_groups(tasks, native_resolution=True, choice="auto", inference_runtime="onnxruntime")
+    assert [(group.network_width, group.network_height) for group in groups] == [(512, 384), (800, 800)]
+    assert groups[0].tasks[0].image_width == 800

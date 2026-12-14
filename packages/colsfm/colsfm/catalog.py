@@ -760,3 +760,4 @@ def view_rig_source(
         return None
     view_t_ns: Int64[ndarray, " m"] = read_video_index(dataset, config.segment, [next(iter(views.values()))], config.timeline)[0].t_ns
     return ViewRigSource(prior_t_ns=prior.t_ns, world_T_prior=prior.world_T_rig(), view_t_ns=view_t_ns, view_entities=views)
+

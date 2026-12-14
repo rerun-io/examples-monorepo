@@ -6,7 +6,12 @@ from pathlib import Path
 
 from colsfm import MODEL_DIR, MODEL_DIR_ENV, resolve_model_dir
 from colsfm.matching import FLEXGLUE_MODEL_DIR
-from colsfm.model_assets import RACO_DYNAMIC_ONNX_PATH, RACO_LIGHTGLUE_ONNX_PATH, RACO_ONNX_PATH, missing_raco_graphs_message
+from colsfm.model_assets import (
+    RACO_BATCHED_LIGHTGLUE_ONNX_PATH,
+    RACO_DYNAMIC_ONNX_PATH,
+    RACO_ONNX_PATH,
+    missing_raco_graphs_message,
+)
 
 
 def test_the_environment_variable_wins_over_a_worktree_that_holds_graphs(tmp_path: Path) -> None:
@@ -38,7 +43,7 @@ def test_a_fresh_worktree_falls_back_to_the_host_cache(tmp_path: Path) -> None:
 
 def test_every_graph_path_derives_from_the_one_model_dir() -> None:
     """RaCo, LightGlue+ and FlexGlue all live under `MODEL_DIR`, so moving it moves all of them."""
-    for path in (RACO_ONNX_PATH, RACO_DYNAMIC_ONNX_PATH, RACO_LIGHTGLUE_ONNX_PATH, FLEXGLUE_MODEL_DIR):
+    for path in (RACO_ONNX_PATH, RACO_DYNAMIC_ONNX_PATH, RACO_BATCHED_LIGHTGLUE_ONNX_PATH, FLEXGLUE_MODEL_DIR):
         assert path.is_relative_to(MODEL_DIR)
 
 

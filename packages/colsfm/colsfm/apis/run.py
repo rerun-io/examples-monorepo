@@ -1,8 +1,8 @@
 """The colsfm CLI: `run` (a cuSFM input folder), `catalog` (a Rerun catalog segment), `calibrate` (an uncalibrated rig on a
 catalog segment) and `stage` (one cheap stage).
 
-`run` and `catalog` with no other flag run the fast full pipeline: RaCo-ALIKED features, FlexGlue matching (both on
-TensorRT), loop closure, CASPAR bundle adjustment (no closing Ceres solve; `--caspar-ceres-polish` adds one), and the regularised rig-extrinsic refinement. Every one
+`run` and `catalog` with no other flag run the fast full pipeline: RaCo-ALIKED features, hybrid matching (guided MNN,
+FlexGlue revisit anchors and batched LightGlue+, all on TensorRT), loop closure, CASPAR bundle adjustment (no closing Ceres solve; `--caspar-ceres-polish` adds one), and the regularised rig-extrinsic refinement. Every one
 of those is a flag with a `--no-` or a `pycolmap`/`ceres` spelling (`colsfm.run_config.PipelineOptions`). The RaCo graphs
 come from `pixi run -e colsfm colsfm-raco-export` and FlexGlue's from `colsfm-download-flexglue`; a missing graph stops the
 run and names those tasks.
@@ -29,14 +29,19 @@ from simplecv.catalog_layers import register_layer
 from simplecv.run_record import RunStart, start_run
 
 from colsfm import DATA_DIR, MODEL_DIR_ENV
+from colsfm.benchmark import RunArtifacts
 from colsfm.calibrate import CalibrateOptions, calibrate
 from colsfm.catalog import CatalogInputConfig, PreparedInput, prepare_catalog_input, serve_catalog_input
+from colsfm.export import RuntimeRecord
 from colsfm.frame_manifest import FRAME_SOURCE_FILE, read_manifest
-from colsfm.pipeline import StageResult, run_pipeline, run_stage
+from colsfm.mapping import MappingResult
+from colsfm.pipeline import PipelineObserver, StageResult, run_pipeline, run_stage
 from colsfm.rerun_layer import DEFAULT_SOURCE, LayerSummary, write_run_layer
 from colsfm.run_config import PipelineOptions, SelectionOptions
 from colsfm.run_lifecycle import SUMMARY_NAME, CheapStageName
 from colsfm.run_report import PipelineSummary
+from colsfm.runtime import stage_runtime_seconds
+from colsfm.stages import ExportStageResult
 
 UNSET_DIR: Path = Path("<from-catalog>")
 """Placeholder for the two directories `catalog` fills in itself."""
@@ -53,6 +58,31 @@ class RunCommand:
         """Run the pipeline and print where the summary landed."""
         summary: PipelineSummary = run_pipeline(self.options)
         print(f"[colsfm] summary written to {summary.options.output_dir / SUMMARY_NAME}")
+
+
+class LayerObserver(PipelineObserver):
+    """Retain the final aligned model only for runs that immediately write a layer."""
+
+    def __init__(self) -> None:
+        self.export: ExportStageResult | None = None
+        self.mapping: MappingResult | None = None
+
+    def on_export(self, result: ExportStageResult, mapping: MappingResult) -> None:
+        self.export = result
+        self.mapping = mapping
+
+    def artifacts(self, summary: PipelineSummary) -> RunArtifacts:
+        """Build `RunArtifacts` via the shared `RunArtifacts.from_run` convention."""
+        if self.export is None or self.mapping is None:
+            raise RuntimeError("LayerObserver.artifacts() called before export stage completed")
+        return RunArtifacts.from_run(
+            name=DEFAULT_SOURCE,
+            run_dir=summary.options.output_dir,
+            reconstruction=self.mapping.reconstruction,
+            frames_meta=self.export.optimised,
+            every_frame=self.export.every_frame,
+            runtime_seconds_by_stage=stage_runtime_seconds([RuntimeRecord(stage, seconds) for stage, seconds in summary.stage_seconds.items()]),
+        )
 
 
 @dataclass(frozen=True)
@@ -81,12 +111,14 @@ class CatalogCommand:
             DATA_DIR / "runs" / prepared.input_dir.name if self.options.output_dir == UNSET_DIR else self.options.output_dir
         )
         options: PipelineOptions = dataclasses.replace(self.options, input_dir=prepared.input_dir, output_dir=output_dir)
-        summary: PipelineSummary = run_pipeline(options)
+        observer: LayerObserver = LayerObserver()
+        summary: PipelineSummary = run_pipeline(options, observer)
         print(f"[colsfm] summary written to {summary.options.output_dir / SUMMARY_NAME}")
         layer_path: Path = self.layer_path or DATA_DIR / "rrd" / f"{prepared.input_dir.name}.colsfm.rrd"
         layer: LayerSummary = write_run_layer(
             output_dir,
             layer_path,
+            artifacts=observer.artifacts(summary),
             segment=source.segment,
             timeline=source.timeline,
             frames=read_manifest(prepared.input_dir / FRAME_SOURCE_FILE),

@@ -76,3 +76,18 @@ def test_revisit_pairs_encode_each_image_at_most_twice_with_a_small_cache() -> N
     matcher = _run(pairs, 64)
     assert matcher.encoded <= 2 * unique
     assert matcher.calls <= matcher.encoded // 4, f"{matcher.calls} descriptor calls for {matcher.encoded} images: batches too small"
+
+
+def test_cache_size_scales_with_free_and_unified_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    import torch
+
+    from colsfm.flexglue_trt import gpu_cache_capacity
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (6 << 30, 8 << 30))
+    assert gpu_cache_capacity() == 512
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (16 << 30, 32 << 30))
+    assert gpu_cache_capacity() == 2048

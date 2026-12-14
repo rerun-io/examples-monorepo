@@ -1,0 +1,40 @@
+# Compiled C++ bulk COLMAP accessors (_colsfm_bulk) for colsfm: scans Reconstruction::Points3D and
+# Image::Points2D without per-element pybind11 wrapper allocations (~4.5 s saved per Mission Office run).
+package:
+  name: colsfm-bulk
+  version: "0.1.0"
+
+source:
+  - path: bulk.cpp
+
+build:
+  number: 0
+  script:
+    file: build.sh
+
+requirements:
+  build:
+    # No stdlib('c'): it would pin a sysroot to the workspace's glibc 2.35, which conda-forge lacks.
+    - ${{ compiler('cxx') }}
+  host:
+    - python 3.12.*
+    - colmap-caspar ==4.3.0.dev0
+    - eigen 5.*
+    - glog 0.7.*
+    - libboost-headers 1.90.*
+    - pybind11-global >=2.13
+  run:
+    - python 3.12.*
+    - colmap-caspar ==4.3.0.dev0
+    - glog 0.7.*
+    - numpy
+
+tests:
+  - python:
+      imports:
+        - _colsfm_bulk
+      pip_check: false
+
+about:
+  license: MIT
+  summary: Compiled C++ bulk COLMAP accessors for colsfm.

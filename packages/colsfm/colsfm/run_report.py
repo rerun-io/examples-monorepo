@@ -20,7 +20,7 @@ import numpy as np
 import pycolmap
 from jaxtyping import Float, Float64
 from numpy import ndarray
-from serde import serde
+from serde import field, serde
 from serde.json import to_json
 
 from colsfm.ba_backend import BaBackend
@@ -142,6 +142,27 @@ class FocalChange:
     """The larger of the two relative changes, in percent."""
 
 
+@serde(deny_unknown_fields=True)
+@dataclass(frozen=True, slots=True)
+class ViBaReport:
+    """Summary of the joint visual-inertial bundle-adjustment solve (`colsfm.vi_ba`)."""
+
+    num_edges: int
+    """Number of preintegrated IMU edges connecting consecutive registered rig frames."""
+    solve_seconds: float
+    """Wall-clock duration of the Ceres solve, seconds."""
+    termination: str
+    """Ceres termination status name (e.g. `CONVERGENCE`, `NO_CONVERGENCE`)."""
+    iterations: int
+    """Number of solver iterations taken."""
+    gravity: list[float]
+    """Estimated unit gravity direction in the world frame (`[gx, gy, gz]`)."""
+    gyro_bias: list[float]
+    """Mean estimated gyroscope bias across inertial states, rad/s (`[bx, by, bz]`)."""
+    accel_bias: list[float]
+    """Mean estimated accelerometer bias across inertial states, m/s^2 (`[bx, by, bz]`)."""
+
+
 @serde
 @dataclass(frozen=True, slots=True)
 class PipelineSummary:
@@ -182,6 +203,7 @@ class PipelineSummary:
     """Rounds the regularised refinement actually took before it converged."""
     focal_changes: tuple[FocalChange, ...] = ()
     """Per-camera focal movement the mapper produced under `--refine-camera-model`; empty when the flag is off."""
+    vi_ba: ViBaReport | None = field(default=None, skip_if_none=True)
     prior_alignment: PriorAlignment | None = None
     """The similarity `align_to_prior` applied to every exported product; None when it did not run."""
 

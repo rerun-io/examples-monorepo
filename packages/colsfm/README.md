@@ -37,17 +37,24 @@ framesets are every `cube_stride`-th video frame, every second frameset): half t
 
 | Knob | Default | Ablation |
 |---|---|---|
-| `--features-backend` | `raco` (RaCo-ALIKED, TensorRT) | `pycolmap` (COLMAP's ALIKED through ONNX Runtime; no engine) |
-| `--matching-backend` | `flexglue` (FlexGlue on TensorRT, covisibility gate) | `raco` (LightGlue+, TensorRT, real SSC); `pycolmap` (COLMAP's LightGlue); `flexglue_ort` (COLMAP's ONNX Runtime FlexGlue, parity reference, image folders only) |
+| `--features-backend` | `raco` (RaCo-ALIKED, TensorRT FP16 conv, 512 px pinhole cap) | `pycolmap` (COLMAP's ALIKED through ONNX Runtime; no engine) |
+| `--matching-backend` | `hybrid` (pose-guided MNN + FlexGlue anchors + batched LightGlue+) | `flexglue` (FlexGlue on TensorRT, covisibility gate); `pycolmap` (COLMAP's LightGlue) |
 | `--ba-backend` | `caspar` (COLMAP's GPU bundle adjuster; reduced camera system, no closing Ceres solve) | `ceres`; `--caspar-ceres-polish` adds one Ceres global bundle adjustment after CASPAR; `--caspar-option reduced_camera_system=false` runs CASPAR's full-system PCG |
+| `--imu` | `auto` (joint Ceres VI-BA when catalog IMU + calibration + time shift are present) | `on` (force VI-BA, allowing default noise / unknown shift), `off` (visual only) |
 | `--optimize-extrinsics` | on (regularised, cuSFM's priors) | `--no-optimize-extrinsics`, `--no-regularised-extrinsics` |
 | `--loop-closure` | on | `--no-loop-closure` |
-| `--inference-runtime` | `tensorrt` (engines for RaCo, LightGlue+ and FlexGlue, on the GPU) | `onnxruntime`: the same graphs (FlexGlue: COLMAP's own fp32 ones) on ONNX Runtime's CPU provider, frames decoded on the CPU; no GPU and no engine, much slower |
+| `--inference-runtime` | `tensorrt` (engines for RaCo, batched LightGlue+ and FlexGlue, on the GPU) | `onnxruntime`: the same graphs (FlexGlue: COLMAP's own fp32 ones) on ONNX Runtime's CPU provider, frames decoded on the CPU; no GPU and no engine, much slower |
 
 The RaCo graphs are exported, not shipped: a run that cannot find them **stops** and names `colsfm-raco-export` (a silent
-change of extractor would be a different experiment under the same name). TensorRT 11 builds strongly typed engines; both
-graphs run in fp32/TF32 (the `fp16-trunk` rewrite fails to parse on RaCo's mixed Float/Half Add, a follow-up). Engines are
-cached per machine by trtkit.
+change of extractor would be a different experiment under the same name). TensorRT 11 builds strongly typed engines:
+RaCo runs convolutions in FP16 while keeping pixel coordinates in FP32, and keeps score/ranking heads in FP32 for
+`OPENCV_FISHEYE` groups. Non-fisheye inputs are capped to a 512 px long edge while decoding keypoints into original
+image coordinates. trtkit caches the graphs and engines per machine.
+
+The `hybrid` matcher keeps FP16 RaCo descriptors in host memory through loop closure (not in SQLite) and pages them
+to the GPU. Pairs with `|roll| <= 30°` use epipolar-guided mutual nearest neighbours; high-roll revisit anchors go to
+FlexGlue and the rest to batched LightGlue+ over the top 512 keypoints. VI-BA (`--imu`) holds scale and `rig_T_imu`
+fixed and records its result under `vi_ba` in `summary.json`.
 
 ## What it is built on
 
@@ -57,7 +64,8 @@ cached per machine by trtkit.
 | RaCo-ALIKED / LightGlue+ torch modules (export only) | `recipes/lightglue-onnx-src` (fabio-sim/LightGlue-ONNX @ d12b4ba) |
 | TensorRT engine builds | `packages/trtkit` |
 | Catalog rig, calibration and video readers, Umeyama | `packages/simplecv` |
-| Pose graph and extrinsic refinement | pyceres 2.6 |
+| Pose graph, extrinsic refinement, and VI-BA | `recipes/pyceres-src` (cvg/pyceres @ 2eeeca77, pybind11 ABI 12) |
+| Bulk COLMAP point & observation accessors (`_colsfm_bulk`) | `packages/colsfm-bulk` (locked Pixi source package, built at install) |
 
 ## Two modes
 

@@ -6,27 +6,29 @@ bindings, `select_keypoints` is the score gate plus the top-k, and `store_featur
 columns. `run_native_extraction` sequences them over a list of `ExtractionGroup`s (one per engine and network size),
 reusing one trtkit `TensorRtDynamicRuntime` (direct binding) per engine.
 
-**Subsampling order**: gate first, then rank the survivors and keep the strongest `max_num_features`; the SSC thinning
-that selects points for LightGlue+ happens later, on its scores (`colsfm.matching_trt`).
+**Subsampling order**: gate first, then rank the survivors and keep the strongest `max_num_features`.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import batched
 from pathlib import Path
 from typing import Final, Literal, Protocol, Self, TypeAlias, runtime_checkable
 
 import numpy as np
 import pycolmap
 import torch
-from jaxtyping import Bool, Float32, Int64
+from jaxtyping import Bool, Float16, Float32, Int64
 from numpy import ndarray
 from torch import Tensor
 from trtkit.tensorrt_runtime import TensorRtDynamicRuntime
 
 from colsfm.database import Descriptors, KeypointsXY, database_transaction
+from colsfm.features import ImageFeatures, ResidentFeatureCache
 from colsfm.frames import FrameSource
 from colsfm.keypoint_masks import KeypointMask, MaskSource, keypoints_outside_mask
 
@@ -106,6 +108,8 @@ class ImageTask:
     """Original width in pixels, from the image's camera."""
     image_height: int
     """Original height in pixels, from the image's camera."""
+    is_fisheye: bool = False
+    """Whether the camera uses COLMAP's OPENCV_FISHEYE projection."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,7 +124,7 @@ class FeatureBatch:
 
     keypoints_bn2: Float32[ndarray, "batch num_keypoints 2"]
     """Normalised xy coordinates in [-1, 1] over the network input."""
-    descriptors_bnd: Float32[ndarray, "batch num_keypoints descriptor_dim"]
+    descriptors_bnd: Float32[ndarray, "batch num_keypoints descriptor_dim"] | None
     """L2-normalised float32 descriptors, 128 columns for both ALIKED graphs."""
     scores_bn: Float32[ndarray, "batch num_keypoints"]
     """Per-keypoint scores; see `NativeModel.score_meaning`."""
@@ -138,9 +142,10 @@ class FeatureBatch:
             The same numbers, as `[batch, ...]`.
         """
         scores_bn: Float32[ndarray, "batch num_keypoints"] = np.asarray(outputs["scores"], dtype=np.float32).reshape(batch_size, -1)
+        raw_descriptors: ndarray | None = outputs.get("descriptors")
         return cls(
             keypoints_bn2=np.asarray(outputs["keypoints"], dtype=np.float32).reshape(batch_size, -1, 2),
-            descriptors_bnd=np.asarray(outputs["descriptors"], dtype=np.float32).reshape(batch_size, scores_bn.shape[1], -1),
+            descriptors_bnd=None if raw_descriptors is None else np.asarray(raw_descriptors, dtype=np.float32).reshape(batch_size, scores_bn.shape[1], -1),
             scores_bn=scores_bn,
         )
 
@@ -220,6 +225,8 @@ def store_feature_batch(
     max_num_features: int,
     descriptor_type: pycolmap.FeatureExtractorType = DESCRIPTOR_TYPE,
     masks: MaskSource | None = None,
+    feature_cache: ResidentFeatureCache | None = None,
+    device_descriptors: Float16[Tensor, "batch n 128"] | None = None,
 ) -> None:
     """Write one executed batch's keypoints and descriptors into the database.
 
@@ -249,12 +256,22 @@ def store_feature_batch(
             scores: KeypointScores = features.scores_bn[index].reshape(-1)
             kept: Bool[ndarray, " num_keypoints"] = select_keypoints(scores, min_score=min_score, max_num_features=max_num_features)
             keypoints_xy: KeypointsXY = normalized_to_pixels(features.keypoints_bn2[index].reshape(-1, 2)[kept], task.image_width, task.image_height)
-            descriptors: Descriptors = np.ascontiguousarray(features.descriptors_bnd[index].reshape(len(scores), -1)[kept])
             mask: KeypointMask | None = None if masks is None else masks.mask(task.name, task.image_width, task.image_height)
             if mask is not None:
                 outside: Bool[ndarray, " num_kept"] = keypoints_outside_mask(keypoints_xy, mask)
-                keypoints_xy, descriptors = np.ascontiguousarray(keypoints_xy[outside]), np.ascontiguousarray(descriptors[outside])
+                keypoints_xy = np.ascontiguousarray(keypoints_xy[outside])
+                kept[kept] = outside
             database.write_keypoints(task.image_id, keypoints_xy)
+            if feature_cache is not None:
+                if device_descriptors is None:
+                    raise ValueError("Resident extraction needs descriptors")
+                # Mask indexing copies out of the pinned batch staging tensor into regular host RAM.
+                selected: Float16[Tensor, "kept 128"] = device_descriptors[index][kept]
+                feature_cache.images[task.image_id] = ImageFeatures(keypoints_xy, selected, scores[kept])
+                continue
+            if features.descriptors_bnd is None:
+                raise ValueError("Non-resident extraction requires host descriptors")
+            descriptors: Descriptors = np.ascontiguousarray(features.descriptors_bnd[index][kept])
             database.write_descriptors(
                 task.image_id,
                 pycolmap.FeatureDescriptorsFloat(data=descriptors, type=descriptor_type).to_bytes(),
@@ -296,6 +313,7 @@ def image_tasks(database_path: Path, image_names: Sequence[str]) -> list[ImageTa
                 name=name,
                 image_width=int(camera.width),
                 image_height=int(camera.height),
+                is_fisheye=camera.model == pycolmap.CameraModelId.OPENCV_FISHEYE,
             )
         )
     return tasks
@@ -311,6 +329,7 @@ def run_native_extraction(
     max_num_features: int,
     batch_size: int,
     masks: MaskSource | None = None,
+    feature_cache: ResidentFeatureCache | None = None,
     open_runtime: Callable[[Path], EngineRuntime] | None = None,
 ) -> None:
     """Execute every group on the frames' device and store what came back, one runtime at a time.
@@ -334,36 +353,83 @@ def run_native_extraction(
     Raises:
         RuntimeError: When an engine cannot be deserialised or fails to execute.
     """
-    with ExitStack() as stack:
-        database: pycolmap.Database = stack.enter_context(pycolmap.Database.open(database_path))
+
+    def write_batch(tasks: Sequence[ImageTask], host: dict[str, Tensor], descriptors: Tensor | None, ready: torch.cuda.Event | None) -> None:
+        if ready is not None:
+            ready.synchronize()
+        features: FeatureBatch = FeatureBatch.from_bindings({name: tensor.numpy() for name, tensor in host.items()}, len(tasks))
+        store_feature_batch(
+            database, tasks, features, min_score=min_score, max_num_features=max_num_features, descriptor_type=model.descriptor_type, masks=masks,
+            feature_cache=feature_cache, device_descriptors=descriptors,
+        )
+
+    # Leave the default stream free for NVDEC while TensorRT waits on preprocessing and copies its outputs.
+    inference_stream = torch.cuda.Stream() if open_runtime is None and torch.cuda.is_available() else None
+    with (
+        pycolmap.Database.open(database_path) as database,
+        ThreadPoolExecutor(1) as decoder,
+        ThreadPoolExecutor(1) as writer,
+        torch.cuda.stream(inference_stream),
+    ):
         for group in groups:
             if not group.tasks:
                 continue
-            # One group's context, engine and buffers at a time: the block closes them before the next group opens its own.
-            with open_runtime(group.engine_path) if open_runtime is not None else TensorRtDynamicRuntime(group.engine_path, direct_binding=True) as runtime:
+            with (
+                open_runtime(group.engine_path)
+                if open_runtime is not None
+                else TensorRtDynamicRuntime(group.engine_path, direct_binding=True) as runtime
+            ):
                 group_batch: int = min(batch_size, group.maximum_batch_size or batch_size)
                 declared_shape: tuple[int, ...] = runtime.max_input_shapes[model.image_binding]
-                network_height: int = group.network_height if group.network_height is not None else int(declared_shape[2])
-                network_width: int = group.network_width if group.network_width is not None else int(declared_shape[3])
+                network_height: int = group.network_height or declared_shape[2]
+                network_width: int = group.network_width or declared_shape[3]
+                # One iterator lets the video source decode whole packet windows even at batch one.
+                batches = batched(frames.frames([task.name for task in group.tasks]), group_batch)
+                pending = deque(decoder.submit(next, batches, ()) for _ in range(2))
+                writes: deque[Future[None]] = deque()
                 for first in range(0, len(group.tasks), group_batch):
-                    tasks: list[ImageTask] = list(group.tasks[first : first + group_batch])
-                    network_tensor: Tensor = _device_batch(frames, tasks, network_height, network_width)
-                    # The engine's views are valid until the next call: the database write is the one place they become host.
-                    outputs: dict[str, ndarray] = {name: value.cpu().numpy() for name, value in runtime({model.image_binding: network_tensor}).items()}
-                    store_feature_batch(
-                        database,
-                        tasks,
-                        FeatureBatch.from_bindings(outputs, len(tasks)),
-                        min_score=min_score,
-                        max_num_features=max_num_features,
-                        descriptor_type=model.descriptor_type,
-                        masks=masks,
+                    tasks: Sequence[ImageTask] = group.tasks[first : first + group_batch]
+                    decoded = pending.popleft().result()
+                    pending.append(decoder.submit(next, batches, ()))
+                    # The worker decodes on the default stream even when the caller has selected a private one.
+                    if decoded and decoded[0][1].is_cuda:
+                        device: torch.device = decoded[0][1].device
+                        stream: torch.cuda.Stream = torch.cuda.current_stream(device)
+                        if stream != torch.cuda.default_stream(device):
+                            stream.wait_stream(torch.cuda.default_stream(device))
+                            for _, rgb in decoded:
+                                rgb.record_stream(stream)
+                    network_tensor: Tensor = _device_batch(decoded, tasks, network_height, network_width)
+                    outputs: dict[str, Tensor] = runtime({model.image_binding: network_tensor})
+                    # TensorRT reuses its bindings. Queue independent copies before the next execution.
+                    host: dict[str, Tensor] = {
+                        name: _host_copy(tensor) for name, tensor in outputs.items() if feature_cache is None or name != "descriptors"
+                    }
+                    descriptors: Tensor | None = (
+                        None if feature_cache is None else _host_copy(outputs["descriptors"].to(torch.float16).reshape(len(tasks), -1, 128))
                     )
+                    ready: torch.cuda.Event | None = torch.cuda.Event() if network_tensor.is_cuda else None
+                    if ready is not None:
+                        ready.record(torch.cuda.current_stream(network_tensor.device))
+                    writes.append(writer.submit(write_batch, tasks, host, descriptors, ready))
+                    if len(writes) == 2:
+                        writes.popleft().result()
+                for write in writes:
+                    write.result()
+                for future in pending:
+                    if future.result():
+                        raise ValueError("Frame source yielded more frames than requested")
             if torch.cuda.is_initialized():
                 torch.cuda.empty_cache()
 
 
-def _device_batch(frames: FrameSource, tasks: Sequence[ImageTask], network_height: int, network_width: int) -> Tensor:
+def _host_copy(tensor: Tensor) -> Tensor:
+    """Queue a copy into pinned host memory; the caller's CUDA event marks when it has landed."""
+    host: Tensor = torch.empty_like(tensor, device="cpu", pin_memory=tensor.is_cuda)
+    return host.copy_(tensor, non_blocking=tensor.is_cuda)
+
+
+def _device_batch(decoded: Sequence[tuple[str, Tensor]], tasks: Sequence[ImageTask], network_height: int, network_width: int) -> Tensor:
     """One runtime input built on the frames' device from frame-source pixels (on the GPU, on torch's current stream: the
     runtime waits on it).
 
@@ -371,7 +437,7 @@ def _device_batch(frames: FrameSource, tasks: Sequence[ImageTask], network_heigh
     to [0, 1], float32 `[batch, 3, h, w]` — what the RaCo graph was exported against.
 
     Args:
-        frames: The run's frame source.
+        decoded: Decoded frames in task order.
         tasks: The batch's images.
         network_height: The engine's input height.
         network_width: The engine's input width.
@@ -382,10 +448,16 @@ def _device_batch(frames: FrameSource, tasks: Sequence[ImageTask], network_heigh
     Raises:
         ValueError: When a frame's size disagrees with its database camera (which would misplace every keypoint).
     """
-    resized: list[Tensor] = []
-    for task, (name, rgb) in zip(tasks, frames.frames([task.name for task in tasks]), strict=True):
+    for task, (name, rgb) in zip(tasks, decoded, strict=True):
         if (int(rgb.shape[1]), int(rgb.shape[2])) != (task.image_height, task.image_width):
             raise ValueError(f"The database camera says {task.image_width}x{task.image_height}, but frame {name} is {rgb.shape[2]}x{rgb.shape[1]}")
+    if len({(task.image_height, task.image_width) for task in tasks}) == 1:
+        images = torch.stack([rgb for _, rgb in decoded]).float()
+        if images.shape[2:] != (network_height, network_width):
+            images = torch.nn.functional.interpolate(images, size=(network_height, network_width), mode="bilinear", align_corners=False)
+        return images.div_(255.0)
+    resized: list[Tensor] = []
+    for task, (_, rgb) in zip(tasks, decoded, strict=True):
         image: Tensor = rgb[None].float()
         if (task.image_height, task.image_width) != (network_height, network_width):
             image = torch.nn.functional.interpolate(

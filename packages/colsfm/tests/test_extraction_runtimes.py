@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Self
 
 import numpy as np
 import pytest
@@ -40,7 +41,7 @@ class _CountingRuntime:
     def close(self) -> None:
         type(self).alive -= 1
 
-    def __enter__(self) -> "_CountingRuntime":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_: object) -> None:
@@ -110,3 +111,52 @@ def test_a_lower_pixel_budget_lowers_each_cube_face_engine_batch_and_the_default
     engine = select_raco_engine((800, 800), "dynamic", 1_920_000)
     assert raco_dynamic_profile((800, 800), engine.maximum_batch_size)[ALIKED_IMAGE_BINDING][2] == (3, 3, 800, 800)
     assert raco_dynamic_profile((800, 800)) == raco_dynamic_profile((800, 800), 7)
+
+
+@pytest.mark.parametrize("resident", [False, True])
+def test_prefetched_batches_preserve_order_and_copy_reused_bindings(tmp_path: Path, resident: bool) -> None:
+    import pycolmap
+
+    from colsfm.database import read_descriptors_from_database
+    from colsfm.features import ResidentFeatureCache
+
+    class ReusingRuntime(_CountingRuntime):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path, 32, 32)
+            self.outputs = super().__call__({"image": torch.zeros((1, 3, 32, 32))})
+            self.calls: int = 0
+
+        def __call__(self, inputs: dict[str, Tensor]) -> dict[str, Tensor]:
+            self.calls += 1
+            self.outputs["keypoints"].fill_(self.calls / 16)
+            self.outputs["descriptors"].fill_(self.calls)
+            return self.outputs
+
+    tasks = [ImageTask(i, str(i), 32, 32) for i in range(1, 9)]
+    database_path: Path = tmp_path / "ordered.db"
+    with pycolmap.Database.open(database_path) as database:
+        camera = pycolmap.Camera.create_from_model_name(1, "PINHOLE", 20.0, 32, 32)
+        database.write_camera(camera, use_camera_id=True)
+        for task in tasks:
+            database.write_image(pycolmap.Image(name=task.name, camera_id=1, image_id=task.image_id), use_image_id=True)
+    cache = ResidentFeatureCache() if resident else None
+    run_native_extraction(
+        database_path,
+        [ExtractionGroup(tmp_path / "fake", tasks)],
+        RACO_MODEL,
+        FixedFrames({task.name: (32, 32) for task in tasks}, random=False),
+        min_score=0.0,
+        max_num_features=2,
+        batch_size=1,
+        open_runtime=ReusingRuntime,
+        feature_cache=cache,
+    )
+    with pycolmap.Database.open(database_path) as database:
+        for task in tasks:
+            np.testing.assert_array_equal(database.read_keypoints(task.image_id), np.full((2, 2), 15.5 + task.image_id))
+            assert database.exists_descriptors(task.image_id) == (not resident)
+            if cache is not None:
+                item = cache.images[task.image_id]
+                torch.testing.assert_close(item.descriptors_fp16, torch.full((2, 128), task.image_id, dtype=torch.float16))
+    if not resident:
+        assert read_descriptors_from_database(database_path, [1])[1][0, 0] == 1

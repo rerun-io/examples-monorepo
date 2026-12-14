@@ -4227,12 +4227,14 @@ platforms = ["linux-64", "linux-aarch64"]
 [feature.colsfm.dependencies]
 python = "3.12.*"
 colmap-caspar = { version = "==4.3.0.dev0", build = "c137f216_cu130_sm*_py312_1", channel = "https://prefix.dev/ai-demos" }
+# Compiled C++ bulk COLMAP accessors (_colsfm_bulk): scans Reconstruction::Points3D and Image::Points2D without per-item Python wrappers.
+colsfm-bulk = { path = "packages/colsfm-bulk" }
 # COLMAP's ONNX Runtime: the same feedstock build as [feature.cuda]'s Python bindings (ci/tests/test_one_onnxruntime.py).
 onnxruntime-cpp = { version = "==1.30.0", build = "*_201_cuda130" }
 # The RaCo-ALIKED and LightGlue+ torch modules the ONNX export (colsfm-raco-export) reads.
 lightglue-onnx-src = { path = "recipes/lightglue-onnx-src" }
-# Pose-graph optimisation and the regularised extrinsic refinement: pycolmap ships cost functions but no PGO driver.
-pyceres = "2.6.*"
+# Pose-graph optimisation, extrinsic refinement, and VI-BA: built with pybind11 v3.1 (ABI 12) to share ceres::Problem with colmap-caspar.
+pyceres-src = { path = "recipes/pyceres-src" }
 # cuSFM's protobuf-text configs and the vendored descriptor set (colsfm.schema).
 protobuf = "*"
 pyarrow = "*"

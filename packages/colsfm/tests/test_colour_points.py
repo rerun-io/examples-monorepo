@@ -137,3 +137,14 @@ def test_colours_on_cuda_frames_match_the_cpu_ones_within_one_level(synthetic_ri
     assert abs(colour_points(cuda_model, frames) - expected) <= 1
     for point_id, point in cpu_model.points3D.items():
         assert np.abs(cuda_model.points3D[point_id].color.astype(int) - point.color.astype(int)).max() <= 1, point_id
+
+
+def test_bulk_observation_rows_preserve_duplicates_and_order(synthetic_rig: SyntheticRig) -> None:
+    from _colsfm_bulk import observation_arrays  # pyrefly: ignore[missing-import]
+
+    reconstruction = _scene_with_awkward_observations(synthetic_rig)
+    for image in reconstruction.images.values():
+        xy, ids = observation_arrays(image)
+        observed = image.get_observation_points2D()
+        np.testing.assert_array_equal(xy, np.asarray([point.xy for point in observed]).reshape(-1, 2))
+        np.testing.assert_array_equal(ids, [point.point3D_id for point in observed])

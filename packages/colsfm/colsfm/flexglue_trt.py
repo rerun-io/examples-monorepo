@@ -1,8 +1,7 @@
 """FlexGlue on TensorRT: COLMAP's FlexGlue graphs (cvg/FlexGlue v0.1) run from colsfm's own matching loop.
 
-COLMAP runs FlexGlue through ONNX Runtime (`colsfm.matching`'s `flexglue_ort` backend, kept as the parity reference).
-This module builds the same two graphs as strongly typed TensorRT engines through trtkit and drives them pair by pair,
-the way `colsfm.matching_trt` drives LightGlue+:
+COLMAP runs FlexGlue through ONNX Runtime (`tests/test_matching_flexglue.py` checks this module against it). This
+module builds the same two graphs as strongly typed TensorRT engines through trtkit and drives them pair by pair:
 
 * **Descriptor** (`flexglue_descriptor.onnx`): image `[1, 3, 512, 512]` in [0, 1] -> dense features `[1, 256, 64, 64]`.
   Each image runs once; its features stay in an LRU on the GPU (`FlexGlueRunner.features`), like COLMAP's cache.
@@ -49,7 +48,7 @@ from trtkit.trt_builder import onnx_content_hash
 from colsfm.database import ImagePair, KeypointsXY
 from colsfm.flexglue_fp8 import check_fp8_graph
 from colsfm.frames import FrameSource, open_frame_source
-from colsfm.inference import frames_device, runtime_device
+from colsfm.inference import available_cuda_memory_bytes, frames_device, runtime_device
 from colsfm.matching import (
     FLEXGLUE_MODEL_FILES,
     FlexGlueOptions,
@@ -74,6 +73,19 @@ MATCHER_MAX_KEYPOINTS: Final[int] = 4096
 
 FEATURE_CACHE_IMAGES: Final[int] = 512
 """Dense feature maps kept on the GPU (4 MB each, 2 GB): a few hundred rig frames of sequential pairs stay resident."""
+
+LARGE_FEATURE_CACHE_IMAGES: Final[int] = 2048
+"""Expanded dense feature-map cache (2048 images, ~8 GiB) used when at least `LARGE_CACHE_MIN_FREE_BYTES` is available."""
+
+LARGE_CACHE_MIN_FREE_BYTES: Final[int] = 16 << 30
+"""Available GPU memory threshold (16 GiB) above which FlexGlue expands its GPU dense-map cache."""
+
+
+def gpu_cache_capacity() -> int:
+    """Use `LARGE_FEATURE_CACHE_IMAGES` (2048 images, ~8 GiB) when >= 16 GiB is available, else `FEATURE_CACHE_IMAGES`."""
+    available, _ = available_cuda_memory_bytes()
+    return LARGE_FEATURE_CACHE_IMAGES if available >= LARGE_CACHE_MIN_FREE_BYTES else FEATURE_CACHE_IMAGES
+
 
 DESCRIPTOR_BATCH: Final[int] = 8
 """Images per descriptor call: the next uncached images in the order the pair loop needs them."""
@@ -420,7 +432,7 @@ class FlexGlueRunner:
         self.descriptor_images: int = 0
 
     @classmethod
-    def engines(cls, descriptor: Path, matcher: Path, *, cache_images: int = FEATURE_CACHE_IMAGES) -> FlexGlueRunner:
+    def engines(cls, descriptor: Path, matcher: Path, *, cache_images: int | None = None) -> FlexGlueRunner:
         """TensorRT on the GPU: the batch-dynamic descriptor engine, and one matcher runtime per stream.
 
         Args:
@@ -435,7 +447,7 @@ class FlexGlueRunner:
             TensorRtDynamicRuntime(descriptor),
             tuple(TensorRtDynamicRuntime(matcher) for _ in range(MATCHER_STREAMS)),
             device=torch.device("cuda"),
-            cache_images=cache_images,
+            cache_images=gpu_cache_capacity() if cache_images is None else cache_images,
         )
 
     @classmethod
@@ -617,7 +629,7 @@ def pair_schedule(pairs: Sequence[ImagePair], images: OrderedDict[int, Any], enc
 def match_pairs_flexglue(database_path: Path, pairs: Sequence[ImagePair], options: MatchingOptions, frames: FrameSource | None = None) -> MatchReport:
     """Match and verify a pair list with FlexGlue on TensorRT, writing both tables into the database.
 
-    The same contract as `colsfm.matching_trt.match_pairs_tensorrt` (both tables filled), but streamed: each downloaded
+    Both tables filled, streamed: each downloaded
     chunk is verified on `colsfm.verification`'s worker threads while the GPU matches the next one, and the chunk's raw
     matches and geometries are written together.
 
@@ -702,7 +714,7 @@ def _match_pairs_flexglue(
     )
     print(
         f"colsfm.matching[flexglue-{options.inference_runtime}]: {report.summary()} | matching and verification {report.elapsed_seconds:.1f} s for {len(pairs)} pairs, "
-        f"{flexglue.descriptor_images} images in {flexglue.descriptor_runs} descriptor batches, spatial cap dropped "
+        f"{flexglue.descriptor_images} images in {flexglue.descriptor_runs} descriptor batches (cache {flexglue.cache_images}), spatial cap dropped "
         f"{num_capped} inlier matches, {flexglue.nonfinite_pairs} pairs with a non-finite covisibility"
     )
     return report

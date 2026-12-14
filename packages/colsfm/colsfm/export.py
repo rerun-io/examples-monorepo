@@ -48,7 +48,7 @@ from typing import Final
 import pycolmap
 
 from colsfm.frames_meta import FramesMeta, InitialPoseType, KeyframeMeta, write_frames_meta
-from colsfm.geometry import TumPose, format_tum_line
+from colsfm.geometry import TumPose, format_tum_line, transform_pose
 
 SPARSE_DIR_NAME: Final[str] = "sparse"
 """Subdirectory of the workspace holding the COLMAP model."""
@@ -102,7 +102,7 @@ def write_colmap_model(output_dir: Path, reconstruction: pycolmap.Reconstruction
     return sparse_dir
 
 
-def _tum_poses(frames_meta: FramesMeta, keyframes: Sequence[KeyframeMeta], in_vehicle_frame: bool) -> list[TumPose]:
+def _tum_poses(frames_meta: FramesMeta, keyframes: Sequence[KeyframeMeta], in_vehicle_frame: bool, alignment: pycolmap.Sim3d | None) -> list[TumPose]:
     """Collect poses into cuSFM's timestamp-keyed map and flatten it.
 
     cuSFM stores them in a `std::map<uint64 microseconds, SE3>`, so the output is
@@ -120,7 +120,7 @@ def _tum_poses(frames_meta: FramesMeta, keyframes: Sequence[KeyframeMeta], in_ve
     by_timestamp: dict[int, pycolmap.Rigid3d] = {}
     for keyframe in keyframes:
         pose: pycolmap.Rigid3d = frames_meta.world_T_vehicle(keyframe) if in_vehicle_frame else keyframe.world_T_cam
-        by_timestamp[keyframe.timestamp_microseconds] = pose
+        by_timestamp[keyframe.timestamp_microseconds] = pose if alignment is None else transform_pose(alignment, pose)
     return [
         TumPose(timestamp_microseconds=timestamp, world_T_body=by_timestamp[timestamp]) for timestamp in sorted(by_timestamp)
     ]
@@ -158,6 +158,7 @@ def write_pose_files(
     frames_meta: FramesMeta,
     *,
     export_pose_in_vehicle_frame: bool = True,
+    alignment: pycolmap.Sim3d | None = None,
 ) -> list[Path]:
     """Write the per-camera and merged TUM trajectories.
 
@@ -186,13 +187,13 @@ def write_pose_files(
     for camera_params_id in sorted(by_camera):
         sensor_name: str = frames_meta.cameras[camera_params_id].sensor_name
         path: Path = poses_dir / session_name(frames_meta, camera_params_id) / f"camera_name-{sensor_name}_pose_file.tum"
-        write_tum_file(path, _tum_poses(frames_meta, by_camera[camera_params_id], export_pose_in_vehicle_frame))
+        write_tum_file(path, _tum_poses(frames_meta, by_camera[camera_params_id], export_pose_in_vehicle_frame, alignment))
         written.append(path)
 
     # `CusfmRunner` always passes `--also_merge_poses`, so the merged file is not a knob.
     if export_pose_in_vehicle_frame:
         merged_path: Path = poses_dir / MERGED_POSE_FILE_NAME
-        write_tum_file(merged_path, _tum_poses(frames_meta, frames_meta.keyframes, True))
+        write_tum_file(merged_path, _tum_poses(frames_meta, frames_meta.keyframes, True, alignment))
         written.append(merged_path)
     return written
 

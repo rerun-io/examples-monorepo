@@ -32,8 +32,8 @@ from colsfm.frames_meta import FRAMES_META_NAME, FramesMeta, read_frames_meta
 from colsfm.geometry import MILLIMETRES_PER_METRE
 from colsfm.matching import MatchingOptions, MatchLimitPolicy
 from colsfm.model_assets import (
+    RACO_BATCHED_LIGHTGLUE_ONNX_PATH,
     RACO_DYNAMIC_ONNX_PATH,
-    RACO_LIGHTGLUE_ONNX_PATH,
     RACO_ONNX_PATH,
     missing_raco_graphs_message,
     required_raco_graphs,
@@ -77,24 +77,28 @@ Deliberately below the registered count: 0.5 m spacing leaves five rig samples
 across Galileo's 0.66 m sweep, and the cameras facing away from the overlap
 legitimately see nothing. Measured 26 of 34."""
 
-ENGINE_FREE_RUN: Final[PipelineOptions] = PipelineOptions(
+DEFAULT_SMOKE_RUN: Final[PipelineOptions] = PipelineOptions(
     input_dir=Path(),
     output_dir=Path(),
     min_inter_frame_distance=SMOKE_MIN_INTER_FRAME_DISTANCE_M,
     min_inter_frame_rotation_degrees=SMOKE_MIN_INTER_FRAME_ROTATION_DEGREES,
     features_backend="raco",
-    matching_backend="flexglue",
-    inference_runtime="onnxruntime",
+    matching_backend="hybrid",
+    inference_runtime="tensorrt",
     ba_backend="ceres",
     optimize_extrinsics=False,
 )
-"""The run every case in this module takes, minus its two paths: the default RaCo-ALIKED and FlexGlue graphs on ONNX
-Runtime's CPU provider, Ceres bundle adjustment. No GPU and no engine.
+"""The default pipeline smoke run: RaCo-ALIKED and the hybrid matcher on TensorRT, Ceres bundle adjustment.
 
-This module is the *pipeline* suite, not a backend suite: what it asserts — the artifacts, the publication boundary, the
-summary — is the same on every backend, so it runs the product's own models where no engine has to exist, and leaves the
-engines to `test_raco_backend.py`, `test_onnxruntime_runners.py` and `test_mapping_ba_backend.py`. The graphs are not
-committed: `colsfm-raco-export` and `colsfm-download-flexglue` provide them, and every case skips without them."""
+Runs the product's actual default matcher end to end; skipped when CUDA or the required RaCo/FlexGlue/batched
+LightGlue+ graphs are not present (`colsfm-raco-export`, `colsfm-download-flexglue`, `colsfm-flexglue-fp8`)."""
+
+ENGINE_FREE_RUN: Final[PipelineOptions] = replace(
+    DEFAULT_SMOKE_RUN,
+    matching_backend="flexglue",
+    inference_runtime="onnxruntime",
+)
+"""The CPU/ONNX Runtime FlexGlue smoke run: no GPU and no TensorRT engine."""
 
 
 PLAN_ONLY: Final[PipelineOptions] = replace(ENGINE_FREE_RUN, features_backend="pycolmap", matching_backend="pycolmap")
@@ -102,8 +106,20 @@ PLAN_ONLY: Final[PipelineOptions] = replace(ENGINE_FREE_RUN, features_backend="p
 these run on a bare checkout. Nothing here extracts or matches."""
 
 
+def default_smoke_run() -> PipelineOptions:
+    """`DEFAULT_SMOKE_RUN`, skipping the calling test when CUDA or the hybrid graphs are unavailable."""
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("the default hybrid matcher requires CUDA and TensorRT")
+    missing: list[Path] = [path for path in required_raco_graphs("raco", "hybrid", "tensorrt") if not path.is_file()]
+    if missing:
+        pytest.skip(missing_raco_graphs_message(missing))
+    return DEFAULT_SMOKE_RUN
+
+
 def engine_free_run() -> PipelineOptions:
-    """`ENGINE_FREE_RUN`, skipping the calling test when the graphs it runs are not in this checkout."""
+    """`ENGINE_FREE_RUN`, skipping the calling test when the ONNX Runtime FlexGlue graphs are not in this checkout."""
     missing: list[Path] = [path for path in required_raco_graphs("raco", "flexglue", "onnxruntime") if not path.is_file()]
     if missing:
         pytest.skip(missing_raco_graphs_message(missing))
@@ -124,7 +140,7 @@ def galileo_run(galileo_input_dir: Path, tmp_path_factory: pytest.TempPathFactor
     input_dir: Path = galileo_input_dir
     if not (input_dir / FRAMES_META_NAME).is_file():
         pytest.skip(f"missing {input_dir / FRAMES_META_NAME}")
-    options: PipelineOptions = replace(engine_free_run(), input_dir=input_dir, output_dir=tmp_path_factory.mktemp("galileo_colsfm"))
+    options: PipelineOptions = replace(default_smoke_run(), input_dir=input_dir, output_dir=tmp_path_factory.mktemp("galileo_colsfm"))
     return run_pipeline(options)
 
 
@@ -217,7 +233,7 @@ def galileo_caspar_run(
     if not (input_dir / FRAMES_META_NAME).is_file():
         pytest.skip(f"missing {input_dir / FRAMES_META_NAME}")
     options: PipelineOptions = replace(
-        engine_free_run(), input_dir=input_dir, output_dir=tmp_path_factory.mktemp("galileo_colsfm_caspar"), ba_backend="caspar"
+        default_smoke_run(), input_dir=input_dir, output_dir=tmp_path_factory.mktemp("galileo_colsfm_caspar"), ba_backend="caspar"
     )
     return run_pipeline(options)
 
@@ -278,7 +294,7 @@ def galileo_refined_run(galileo_input_dir: Path, tmp_path_factory: pytest.TempPa
     if not (input_dir / FRAMES_META_NAME).is_file():
         pytest.skip(f"missing {input_dir / FRAMES_META_NAME}")
     options: PipelineOptions = replace(
-        engine_free_run(), input_dir=input_dir, output_dir=tmp_path_factory.mktemp("galileo_colsfm_ext"), optimize_extrinsics=True
+        default_smoke_run(), input_dir=input_dir, output_dir=tmp_path_factory.mktemp("galileo_colsfm_ext"), optimize_extrinsics=True
     )
     return run_pipeline(options)
 
@@ -286,7 +302,8 @@ def galileo_refined_run(galileo_input_dir: Path, tmp_path_factory: pytest.TempPa
 def test_the_refined_run_records_a_second_mapping_pass(galileo_refined_run: PipelineSummary) -> None:
     """`runtime.csv` gains one row, `extrinsic_refinement`, between mapping and export."""
     expected: list[str] = list(stage_names(optimize_extrinsics=True))
-    assert expected == list(ALL_STAGE_NAMES) == [*STAGE_NAMES[:-1], "extrinsic_refinement", "export"]
+    assert expected == [*STAGE_NAMES[:-1], "extrinsic_refinement", "export"]
+    assert stage_names(optimize_extrinsics=True, vi_ba=True) == ALL_STAGE_NAMES
     records: list[RuntimeRecord] = read_runtime_records(galileo_refined_run.options.output_dir / RUNTIME_CSV_NAME)
     assert [record.command for record in records] == expected
     assert list(galileo_refined_run.stage_seconds) == expected
@@ -464,7 +481,8 @@ def test_the_default_run_is_the_fast_full_pipeline() -> None:
     """
     default: PipelineOptions = PipelineOptions(input_dir=Path("in"), output_dir=Path("out"))
     assert default.features_backend == "raco"
-    assert default.matching_backend == "flexglue"
+    assert default.matching_backend == "hybrid"
+    assert default.imu == "auto"
     assert default.ba_backend == "caspar"
     assert default.caspar_ceres_polish is False
     assert default.optimize_extrinsics is True
@@ -557,11 +575,11 @@ def test_refining_the_camera_model_frees_focals_and_the_rig_in_the_mapper(galile
 
 
 @pytest.mark.skipif(
-    any(not path.is_file() for path in required_raco_graphs("raco", "flexglue", "tensorrt")),
-    reason="the RaCo or FlexGlue graphs are missing; `colsfm-raco-export` and `colsfm-download-flexglue` provide them",
+    any(not path.is_file() for path in required_raco_graphs("raco", "hybrid", "tensorrt")),
+    reason="the RaCo, FlexGlue, or batched LightGlue+ graphs are missing; `colsfm-raco-export` and `colsfm-download-flexglue` provide them",
 )
-def test_the_default_resolves_to_raco_features_and_flexglue_matching(galileo_input_dir: Path, tmp_path: Path) -> None:
-    """RaCo extraction and FlexGlue matching when nothing on the command line says otherwise.
+def test_the_default_resolves_to_raco_features_and_hybrid_matching(galileo_input_dir: Path, tmp_path: Path) -> None:
+    """RaCo extraction and hybrid matching when nothing on the command line says otherwise.
 
     Separate from the plan assertion above, and skipped rather than failed where the
     graphs are absent, because `resolve_run` refuses a `raco` run it cannot perform —
@@ -570,15 +588,25 @@ def test_the_default_resolves_to_raco_features_and_flexglue_matching(galileo_inp
     """
     resolved: ResolvedRun = resolve_run(PipelineOptions(input_dir=galileo_input_dir, output_dir=tmp_path / "cusfm"))
     assert resolved.features.backend == "raco"
-    assert resolved.matching_backend == "flexglue"
+    assert resolved.matching_backend == "hybrid"
+
+
+def test_flexglue_onnxruntime_run_reconstructs_galileo(galileo_input_dir: Path, tmp_path: Path) -> None:
+    """The explicit `--matching-backend flexglue --inference-runtime onnxruntime` path remains end-to-end working."""
+    if not (galileo_input_dir / FRAMES_META_NAME).is_file():
+        pytest.skip(f"missing {galileo_input_dir / FRAMES_META_NAME}")
+    options: PipelineOptions = replace(engine_free_run(), input_dir=galileo_input_dir, output_dir=tmp_path / "flexglue_onnxruntime")
+    summary: PipelineSummary = run_pipeline(options)
+    assert summary.options.matching_backend == "flexglue"
+    assert summary.mapping.num_registered_images >= MIN_REGISTERED_IMAGES
+    assert summary.mapping.num_points3D > 0
 
 
 def test_the_raco_default_needs_two_graphs_and_the_ablation_needs_none() -> None:
     """Which model files each backend choice requires, before a run creates anything."""
     assert required_raco_graphs("pycolmap", "pycolmap", "tensorrt") == ()
     assert required_raco_graphs("raco", "pycolmap", "tensorrt") == (RACO_ONNX_PATH,)
-    assert required_raco_graphs("pycolmap", "raco", "tensorrt") == (RACO_LIGHTGLUE_ONNX_PATH,)
-    assert required_raco_graphs("raco", "raco", "tensorrt") == (RACO_ONNX_PATH, RACO_LIGHTGLUE_ONNX_PATH)
+    assert RACO_BATCHED_LIGHTGLUE_ONNX_PATH in required_raco_graphs("raco", "hybrid", "tensorrt")
     # ONNX Runtime builds no engine that would name the shape-dynamic graph, so it is asked for up front.
     assert required_raco_graphs("raco", "pycolmap", "onnxruntime") == (RACO_ONNX_PATH, RACO_DYNAMIC_ONNX_PATH)
 
@@ -702,7 +730,7 @@ def test_a_failed_rerun_leaves_the_previous_run_whole(galileo_input_dir: Path, t
     if not (galileo_input_dir / FRAMES_META_NAME).is_file():
         pytest.skip(f"missing {galileo_input_dir / FRAMES_META_NAME}")
     output_dir: Path = tmp_path / "cusfm"
-    good: PipelineOptions = replace(engine_free_run(), input_dir=galileo_input_dir, output_dir=output_dir, loop_closure=False)
+    good: PipelineOptions = replace(default_smoke_run(), input_dir=galileo_input_dir, output_dir=output_dir, loop_closure=False)
     run_pipeline(good)
     before: dict[str, int] = {
         str(path.relative_to(output_dir)): path.stat().st_size for path in sorted(output_dir.rglob("*")) if path.is_file()
@@ -750,7 +778,7 @@ def test_a_library_run_aligns_to_its_prior_before_it_publishes(galileo_input_dir
 
     if not (galileo_input_dir / FRAMES_META_NAME).is_file():
         pytest.skip(f"missing {galileo_input_dir / FRAMES_META_NAME}")
-    options: PipelineOptions = replace(engine_free_run(), input_dir=galileo_input_dir, output_dir=tmp_path / "run", align_to_prior=True)
+    options: PipelineOptions = replace(default_smoke_run(), input_dir=galileo_input_dir, output_dir=tmp_path / "run", align_to_prior=True)
 
     summary: PipelineSummary = run_pipeline(options)
 
@@ -770,7 +798,7 @@ def test_a_failed_prior_alignment_publishes_nothing(galileo_input_dir: Path, tmp
         raise ValueError("no prior")
 
     monkeypatch.setattr(prior_alignment, "fit_prior_alignment", refuse)
-    options: PipelineOptions = replace(engine_free_run(), input_dir=galileo_input_dir, output_dir=tmp_path / "run", align_to_prior=True)
+    options: PipelineOptions = replace(default_smoke_run(), input_dir=galileo_input_dir, output_dir=tmp_path / "run", align_to_prior=True)
 
     with pytest.raises(ValueError, match="no prior"):
         run_pipeline(options)
