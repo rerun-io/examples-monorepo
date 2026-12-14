@@ -12,6 +12,7 @@ import rerun.chunk as rrc
 from jaxtyping import Bool, Float32, Float64, Int64
 from numpy import ndarray
 from rerun.encodings import EntityPathLike
+from simplecv.catalog_rig_layout import clock_component
 from simplecv.rerun_walk_path import path_indices
 
 from dataforge import blueprints, hands, projections, schema, writing
@@ -132,14 +133,14 @@ def trail_overrides() -> dict[EntityPathLike, rrb.VisibleTimeRanges | rr.LineStr
 def write_video_pointers(recording: rr.RecordingStream, track: Episode) -> None:
     """Each camera's video as a pointer to GSI's stream, which holds a sample per frame from ``video_time`` 0; readers follow it.
 
-    The pointer's static ``video_time_clock`` / ``frame_index_clock`` name GSI's clocks for ours (``simplecv.catalog_video_reader.video_source``),
+    The pointer's static ``clock_component`` values name GSI's clocks for ours (``simplecv.catalog_video_reader.video_source``),
     and the link puts our projections in GSI's image frame (both pinholes are the same lens), so a view of GSI's video draws them.
     """
     for cam in range(len(VIEWS)):
         rr.log(
             schema.video_path(RIG, cam),
             rr.VideoFrameReference.from_fields(video_reference=gsi_video_path(cam)),
-            rr.AnyValues(video_time_clock=schema.CAPTURE_TIMELINE, frame_index_clock=FRAME),
+            rr.AnyValues(**{clock_component(schema.TIMELINE): schema.CAPTURE_TIMELINE, clock_component(schema.FRAME_INDEX): FRAME}),  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
             static=True,
             recording=recording,
         )

@@ -123,7 +123,7 @@ class FrameLabels:
 
 def _video_field(camera: str, dataset: DatasetEntry | None = None) -> str:
     path: str = f"{camera}/pinhole/video"
-    source: str = path if dataset is None else video_source(dataset, path)[0]
+    source: str = path if dataset is None else video_source(dataset, path).entity
     return f"{source}:VideoStream:sample"
 
 

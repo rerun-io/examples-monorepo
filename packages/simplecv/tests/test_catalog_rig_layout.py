@@ -170,3 +170,15 @@ def test_read_static_transform_and_rig_poses_from_table() -> None:
     np.testing.assert_allclose(mats[0, :3, 3], [1.0, 0.0, 0.0])
     np.testing.assert_allclose(mats[0, :3, :3], np.diag([-1.0, -1.0, 1.0]))
     np.testing.assert_allclose(mats[1, :3, :3], np.eye(3))
+
+
+def test_a_video_pointer_makes_a_video_camera() -> None:
+    """An in-place source: the camera's video path holds a ``VideoFrameReference`` to the source's stream, no samples."""
+    rows: list[tuple[str, str, bool]] = [
+        ("/world/rig_00/cam_00", "Transform3D:translation", True),
+        ("/world/rig_00/cam_00/pinhole", "Pinhole:image_from_camera", True),
+        ("/world/rig_00/cam_00/pinhole/video", "VideoFrameReference:video_reference", True),
+        ("/world/rig_00/cam_00/pinhole/video", "VideoFrameReference:timestamp", False),
+    ]
+    layout: CatalogRigLayout = parse_rig_layout(_components(rows))
+    assert [camera.name for camera in layout.cameras] == ["rig_00/cam_00"]
