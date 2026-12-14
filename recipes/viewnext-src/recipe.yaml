@@ -1,0 +1,40 @@
+# ViewNeXt (phai-lab/ViewNext) at 0305932: the `diffsynth` fork with the MiniMax-H3 NVS pipelines and the `inference`
+# package (captions.py: Gemma 4 E4B caption + H3 Ref2VA text encoder). Installed as files, without pip: upstream's
+# pyproject only lists runtime deps, which the consuming feature supplies (pixi.toml [feature.app]).
+# The Space's vendor/diffsynth is byte-identical to this diffsynth (73/73 files); viewnext-space-src drops its copy.
+# Patches (build fix only):
+#   0001 import torchaudio lazily in diffsynth.utils.data.audio: conda-forge has no torchaudio for torch 2.12, and the
+#        image/video NVS path never resamples audio (the H3 pipeline imports the module at load).
+package:
+  name: viewnext-src
+  version: "2.1.7.0305932"
+
+source:
+  url: https://github.com/phai-lab/ViewNext/archive/0305932a90358c0e5b61cb857be5c4b734db2d71.tar.gz
+  sha256: d94e7b889c0cd373a2aeb255d65d5e0d120329da741c4f434b68caf012bcd4ac
+  patches:
+    - patches/0001-lazy-torchaudio.patch
+
+build:
+  number: 0
+  noarch: python
+  script:
+    # pixi-build reuses the host prefix between rebuilds: clear the target or cp nests a second copy.
+    - rm -rf "$SP_DIR/diffsynth" "$SP_DIR/inference"
+    - mkdir -p "$SP_DIR"
+    - cp -r diffsynth "$SP_DIR/diffsynth"
+    - cp -r inference "$SP_DIR/inference"
+
+requirements:
+  host:
+    - python 3.12.*
+  # Run deps follow the examples-monorepo convention: python only; the consuming feature supplies torch, transformers,
+  # peft, accelerate, safetensors, einops, modelscope, imageio, pillow, numpy.
+  run:
+    - python >=3.11
+
+about:
+  homepage: https://github.com/phai-lab/ViewNext
+  license: Apache-2.0
+  license_file: LICENSE
+  summary: ViewNeXt diffsynth fork + inference package (0305932), import names `diffsynth`, `inference`

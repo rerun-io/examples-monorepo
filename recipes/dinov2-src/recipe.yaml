@@ -1,0 +1,35 @@
+# DINOv2 torch.hub code at a pinned commit (the main of 2026-06-03, identical to the tree torch.hub had cached on the
+# Spark), installed unmodified at $PREFIX/share/dinov2 (hubconf.py + the `dinov2` package + licences). UniCeption's
+# DINOv2 encoder calls torch.hub.load("facebookresearch/dinov2", "dinov2_vitg14"), which would fetch branch main from
+# GitHub at app start; viewnext_local.serve sends that call here with source="local" (pinned_torch_hub_load).
+# Only the model code is used (pretrained=False): MapAnything's weights come from models/map-anything-apache.
+package:
+  name: dinov2-src
+  version: "0.0.1.7764ea0"
+
+source:
+  url: https://github.com/facebookresearch/dinov2/archive/7764ea0f912e53c92e82eb78a2a1631e92725fc8.tar.gz
+  sha256: c27dcdaf50e9fb5bbdf2bb529da357716372e19c6afab17d5350f3f0094aed4b
+
+build:
+  number: 0
+  noarch: generic
+  script:
+    # pixi-build reuses the host prefix between rebuilds: clear the target or cp nests a second copy.
+    - rm -rf "$PREFIX/share/dinov2"
+    - mkdir -p "$PREFIX/share/dinov2"
+    - cp -r hubconf.py dinov2 LICENSE LICENSE_CELL_DINO_CODE "$PREFIX/share/dinov2/"
+    - find "$PREFIX/share/dinov2" -name __pycache__ -type d -prune -exec rm -rf {} +
+
+requirements:
+  # Imports torch, torchvision and numpy when loaded; the consuming feature supplies them.
+  run: []
+
+about:
+  homepage: https://github.com/facebookresearch/dinov2
+  # Apache-2.0 for DINOv2; the Cell-DINO hub code that ships in the same tree is CC-BY-4.0 (not used here).
+  license: Apache-2.0 AND CC-BY-4.0
+  license_file:
+    - LICENSE
+    - LICENSE_CELL_DINO_CODE
+  summary: DINOv2 torch.hub code (7764ea0) at share/dinov2, loaded with torch.hub source="local"

@@ -1,0 +1,32 @@
+# MapAnything (facebookresearch/map-anything) at 3d10cf7, the commit the Space pins, installed as the `mapanything`
+# package without pip: upstream's exact pins (rerun-sdk~=0.24.1, opencv-python-headless==4.10.0.84, uniception==0.1.7)
+# are not needed by inference, so no patch relaxes them; the consuming feature supplies hydra-core, omegaconf, natsort,
+# orjson, pillow-heif, plyfile, python-box, trimesh, opencv, huggingface_hub, safetensors, and uniception-src.
+package:
+  name: map-anything-src
+  version: "1.1.4.3d10cf7"
+
+source:
+  url: https://github.com/facebookresearch/map-anything/archive/3d10cf7a3016fc0f9bb13a071ee66c47b10be0d9.tar.gz
+  sha256: 22ad290bbbc8b48e5eb0612c0851f7b681a867f498a5dcf0f2fd3d4bf5713d3b
+
+build:
+  number: 0
+  noarch: python
+  script:
+    - rm -rf "$SP_DIR/mapanything"
+    - mkdir -p "$SP_DIR"
+    - cp -r mapanything "$SP_DIR/mapanything"
+
+requirements:
+  host:
+    - python 3.12.*
+  run:
+    - python >=3.11
+    - uniception-src
+
+about:
+  homepage: https://github.com/facebookresearch/map-anything
+  license: Apache-2.0
+  license_file: LICENSE
+  summary: MapAnything feed-forward metric 3D reconstruction (3d10cf7), import name `mapanything`

@@ -1,0 +1,6 @@
+[package]
+name = "viewnext-space-src"
+version = "0.0.1.dda30d4"
+
+[package.build]
+backend = { name = "pixi-build-rattler-build", version = "*" }

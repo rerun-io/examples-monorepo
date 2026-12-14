@@ -1,0 +1,6 @@
+[package]
+name = "dinov2-src"
+version = "0.0.1.7764ea0"
+
+[package.build]
+backend = { name = "pixi-build-rattler-build", version = "*" }

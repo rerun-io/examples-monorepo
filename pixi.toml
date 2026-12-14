@@ -4496,6 +4496,97 @@ cwd = "packages/open4dgs"
 description = "What Animated SOG costs a trained run (--run <run dir>, --settings): the held-out cameras rendered from the checkpoint as trained and from the decoded ASOG (and at the .asog cut 0.05), scored and compared; needs the GPU and the catalog; writes nothing but --png-dir"
 
 # ═══════════════════════════════════════════════════════════════════════════
+# viewnext-rerun: ViewNeXt novel-view synthesis streamed into Rerun
+# ═══════════════════════════════════════════════════════════════════════════
+[feature.viewnext-rerun]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.viewnext-rerun.dependencies]
+python = "3.12.*"
+gradio-rerun-canonical = { version = "==0.44.0", build = "canonical_56876ac_7", channel = "https://prefix.dev/ai-demos" }  # pin-bump: hold
+gradio = "==6.32.0"  # pin-bump: hold
+viewnext-src = { path = "recipes/viewnext-src" }
+viewnext-space-src = { path = "recipes/viewnext-space-src" }
+map-anything-src = { path = "recipes/map-anything-src" }
+uniception-src = { path = "recipes/uniception-src" }
+dinov2-src = { path = "recipes/dinov2-src" }
+tyro = ">=0.9.1,<0.10"
+rich = "*"
+pyserde = ">=0.31.2"
+tomli-w = ">=1.2,<2"
+orjson = ">=3.11,<4"
+hf-transfer = "*"
+jaxtyping = "*"
+py-opencv = "*"
+numpy = "<2.5"
+scipy = "*"
+tqdm = "*"
+huggingface_hub = ">=2.4,<3"
+accelerate = "*"
+safetensors = ">=0.8"
+einops = ">=0.8,<1"
+ftfy = "*"
+modelscope = "*"
+imageio = ">=2.34,<3"
+imageio-ffmpeg = "*"
+ffmpeg = "*"
+timm = "*"
+fastapi = "*"
+uvicorn = "*"
+python-multipart = "*"
+pydantic = ">=2"
+hydra-core = ">=1.3,<1.4"
+omegaconf = "*"
+natsort = "*"
+pillow-heif = "*"
+plyfile = "*"
+python-box = "*"
+trimesh = "*"
+requests = "*"
+tokenizers = ">=0.23.1,<0.24"
+regex = ">=2025.10.22"
+tomlkit = ">=0.13.3"
+matplotlib-base = "*"
+torchmetrics = "*"
+scikit-image = "*"
+
+[feature.viewnext-rerun.target.linux-64.dependencies]
+sageattention = { version = "==2.2.0.d1a57a5", build = "py312_torch212_cuda130_*", channel = "https://prefix.dev/ai-demos" }
+
+[feature.viewnext-rerun.target.linux-aarch64.dependencies]
+xorg-libx11 = "*"
+xorg-xorgproto = "*"
+
+[feature.viewnext-rerun.pypi-dependencies]
+transformers = "==5.26.0"
+peft = "==0.22.0"
+onnx = "*"
+simplecv = { path = "packages/simplecv", editable = true }
+trtkit = { path = "packages/trtkit", editable = true }
+viewnext-rerun = { path = "packages/viewnext-rerun", editable = true }
+
+[feature.viewnext-rerun.activation.env]
+PACKAGE_DIR = "packages/viewnext-rerun"
+VIEWNEXT_MODELS = "${VIEWNEXT_MODELS:-$PIXI_PROJECT_ROOT/packages/viewnext-rerun/data/models}"
+VIEWNEXT_DATA = "${VIEWNEXT_DATA:-$PIXI_PROJECT_ROOT/packages/viewnext-rerun/data/outputs}"
+DIFFSYNTH_SKIP_DOWNLOAD = "True"
+DIFFSYNTH_ATTENTION_IMPLEMENTATION = "torch"
+HF_HUB_DISABLE_TELEMETRY = "1"
+USE_HUB_KERNELS = "NO"
+
+[feature.viewnext-rerun.target.linux-64.activation.env]
+VIEWNEXT_MEMORY_MAX = "${VIEWNEXT_MEMORY_MAX:-130G}"
+
+[feature.viewnext-rerun.tasks]
+_viewnext-download = { cmd = "python tools/download.py", cwd = "packages/viewnext-rerun" }
+viewnext-serve = { cmd = "python tools/apps/serve.py", cwd = "packages/viewnext-rerun", depends-on = ["_viewnext-download"] }
+viewnext-start = { cmd = "python tools/apps/launch.py start", cwd = "packages/viewnext-rerun", depends-on = ["_viewnext-download"] }
+viewnext-stop = { cmd = "python tools/apps/launch.py stop", cwd = "packages/viewnext-rerun" }
+viewnext-run = { cmd = "python tools/demos/run.py", cwd = "packages/viewnext-rerun" }
+viewnext-app = { cmd = "python tools/apps/app.py", cwd = "packages/viewnext-rerun" }
+viewnext-compare = { cmd = "python tools/demos/compare.py", cwd = "packages/viewnext-rerun" }
+
+# ═══════════════════════════════════════════════════════════════════════════
 # Environments
 # ═══════════════════════════════════════════════════════════════════════════
 [environments]
@@ -4983,6 +5074,8 @@ fdanyone-rerun-dev = { features = [
     "dev",
     "ffmpeg",
 ], solve-group = "fdanyone-rerun", no-default-feature = true }
+viewnext-rerun = { features = ["rerun-prerelease", "cuda", "viewnext-rerun", "torchcodec", "ffmpeg"], solve-group = "viewnext-rerun", no-default-feature = true }
+viewnext-rerun-dev = { features = ["rerun-prerelease", "cuda", "viewnext-rerun", "torchcodec", "dev", "ffmpeg"], solve-group = "viewnext-rerun", no-default-feature = true }
 # The one dataforge env (and its dev twin) is the CUDA one; there is no CPU-only dataforge env.
 dataforge = { features = [
     "common",
