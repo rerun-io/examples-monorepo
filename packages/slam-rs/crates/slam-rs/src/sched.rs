@@ -51,7 +51,7 @@ fn allowed_subset(target: &[usize]) -> Vec<usize> {
 fn parse_cpu_list(text: &str) -> Vec<usize> {
     let mut cpus: Vec<usize> = Vec::new();
     for item in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let range = match item.split_once('-') {
+        let range: Option<(usize, usize)> = match item.split_once('-') {
             Some((a, b)) => a.trim().parse().ok().zip(b.trim().parse().ok()),
             None => item.parse().ok().map(|c| (c, c)),
         };
