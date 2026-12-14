@@ -12,21 +12,19 @@ impl Descriptor256 {
         self.0[index / 64] >> (index % 64) & 1 == 1
     }
 
+    #[inline]
+    fn to_bytes(self) -> [u8; 32] {
+        let mut bytes = [0u8; 32];
+        for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.0) {
+            *chunk = word.to_ne_bytes();
+        }
+        bytes
+    }
+
     /// Number of differing bits.
-    ///
-    /// ```
-    /// use kornia_staging_imgproc::features::Descriptor256;
-    /// let a = Descriptor256([0b1011, 0, 0, u64::MAX]);
-    /// let b = Descriptor256([0b0001, 0, 0, 0]);
-    /// assert_eq!(a.hamming(&b), 2 + 64);
-    /// ```
     #[inline]
     pub fn hamming(&self, other: &Self) -> u32 {
-        self.0
-            .iter()
-            .zip(other.0.iter())
-            .map(|(a, b)| (a ^ b).count_ones())
-            .sum()
+        kornia_imgproc::features::hamming_distance(&self.to_bytes(), &other.to_bytes())
     }
 }
 
@@ -87,57 +85,167 @@ impl Nearest {
     }
 }
 
-// Write contiguous distances so LLVM can vectorize popcount independently
-// of the best/second-best updates.
-#[inline(always)]
-fn distance_row(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
-    for (out, candidate) in row.iter_mut().zip(candidates) {
-        *out = query.hamming(candidate);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
+// Hoist SIMD dispatch and threshold filtering outside the O(N) candidate loop:
+// avoids per-pair CPU feature checks and skips `b_nearest` updates for >95% of pairs.
 #[allow(unsafe_code)]
-fn fill_distances(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
-    #[target_feature(enable = "avx512f,avx512vpopcntdq")]
-    unsafe fn avx512(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
-        distance_row(query, candidates, row);
-    }
-
-    #[target_feature(enable = "popcnt")]
-    unsafe fn popcnt(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
-        distance_row(query, candidates, row);
-    }
-
-    if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512vpopcntdq")
+fn scan_row(
+    i: usize,
+    query: &Descriptor256,
+    candidates: &[Descriptor256],
+    limit: u32,
+    b_nearest: &mut [Nearest],
+) -> Nearest {
+    #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: Both CPU features and OS support were checked above.
-        unsafe { avx512(query, candidates, row) }
-    } else if std::is_x86_feature_detected!("popcnt") {
-        // SAFETY: The CPU supports POPCNT.
-        unsafe { popcnt(query, candidates, row) }
-    } else {
-        distance_row(query, candidates, row);
+        macro_rules! dispatch {
+            ($name:ident, $feat:literal) => {
+                #[target_feature(enable = $feat)]
+                unsafe fn $name(
+                    i: usize,
+                    q: &Descriptor256,
+                    c: &[Descriptor256],
+                    l: u32,
+                    b: &mut [Nearest],
+                ) -> Nearest {
+                    scan_row_body(i, q, c, l, b)
+                }
+            };
+        }
+        dispatch!(avx512, "avx512f,avx512vpopcntdq");
+        dispatch!(popcnt, "popcnt");
+        if std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512vpopcntdq")
+        {
+            // SAFETY: AVX-512F and VPOPCNTDQ were checked above.
+            return unsafe { avx512(i, query, candidates, limit, b_nearest) };
+        }
+        if std::is_x86_feature_detected!("popcnt") {
+            // SAFETY: POPCNT was checked above.
+            return unsafe { popcnt(i, query, candidates, limit, b_nearest) };
+        }
     }
+    scan_row_body(i, query, candidates, limit, b_nearest)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-use distance_row as fill_distances;
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn hamming4_neon(
+    q: [std::arch::aarch64::uint8x16_t; 2],
+    b: [[std::arch::aarch64::uint8x16_t; 2]; 4],
+) -> std::arch::aarch64::uint32x4_t {
+    use std::arch::aarch64::{vaddq_u8, vcntq_u8, veorq_u8, vpaddlq_u16, vpaddlq_u8, vpaddq_u8};
+    let s = b.map(|bi| {
+        vaddq_u8(
+            vcntq_u8(veorq_u8(q[0], bi[0])),
+            vcntq_u8(veorq_u8(q[1], bi[1])),
+        )
+    });
+    vpaddlq_u16(vpaddlq_u8(vpaddq_u8(
+        vpaddq_u8(s[0], s[1]),
+        vpaddq_u8(s[2], s[3]),
+    )))
+}
 
-/// Mutual nearest-neighbour matches between two descriptor sets, as Basalt's `matchDescriptors`, ordered by `a`
-/// index.
-///
-/// A pair `(i, j)` is kept when `a[i]` matches `b[j]` and `b[j]` matches `a[i]` under [`MatchConfig`]. Unlike
-/// Basalt, a descriptor whose reverse search finds no match never passes the mutual check (Basalt reads the
-/// missing reverse entry as index 0), and ties for the best distance never match (B17): Basalt's `matchFastHelper`
-/// accepts them when the ratio is 1.0 or the distance is 0 and keeps the last tied index.
-///
-/// ```
-/// use kornia_staging_imgproc::features::{match_mutual, Descriptor256, MatchConfig};
-/// let a = [Descriptor256([0, 0, 0, 0]), Descriptor256([u64::MAX; 4])];
-/// let b = [Descriptor256([u64::MAX, u64::MAX, u64::MAX, 1]), Descriptor256([1, 0, 0, 0])];
-/// assert_eq!(match_mutual(&a, &b, MatchConfig::default()), vec![(0, 1), (1, 0)]);
-/// ```
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn hamming1_neon(
+    q: [std::arch::aarch64::uint8x16_t; 2],
+    b: [std::arch::aarch64::uint8x16_t; 2],
+) -> u32 {
+    use std::arch::aarch64::{vaddq_u8, vaddvq_u16, vcntq_u8, veorq_u8, vpaddlq_u8};
+    u32::from(vaddvq_u16(vpaddlq_u8(vaddq_u8(
+        vcntq_u8(veorq_u8(q[0], b[0])),
+        vcntq_u8(veorq_u8(q[1], b[1])),
+    ))))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+unsafe fn scan_two_rows_neon(
+    i: usize,
+    q_a: &Descriptor256,
+    q_b: &Descriptor256,
+    candidates: &[Descriptor256],
+    limit: u32,
+    b_nearest: &mut [Nearest],
+) -> (Nearest, Nearest) {
+    use std::arch::aarch64::{
+        vcleq_u32, vdupq_n_u32, vget_lane_u64, vld1q_u8, vmovn_u32, vorrq_u32,
+        vreinterpret_u64_u16, vst1q_u32,
+    };
+    let load32 = |d: &Descriptor256| {
+        let p = d.0.as_ptr().cast::<u8>();
+        [vld1q_u8(p), vld1q_u8(p.add(16))]
+    };
+    let (qa, qb) = (load32(q_a), load32(q_b));
+    let vlimit = vdupq_n_u32(limit);
+    let (mut na, mut nb) = (Nearest::EMPTY, Nearest::EMPTY);
+    let n = candidates.len();
+    let mut j = 0usize;
+    while j + 4 <= n {
+        // Reuse 4 loaded candidate descriptors across both queries (halves `b` loads, doubles ILP).
+        let b4 = std::array::from_fn(|k| load32(candidates.get_unchecked(j + k)));
+        let (da4, db4) = (hamming4_neon(qa, b4), hamming4_neon(qb, b4));
+        let mask = vorrq_u32(vcleq_u32(da4, vlimit), vcleq_u32(db4, vlimit));
+        if vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(mask)), 0) != 0 {
+            let (mut da, mut db) = ([0u32; 4], [0u32; 4]);
+            vst1q_u32(da.as_mut_ptr(), da4);
+            vst1q_u32(db.as_mut_ptr(), db4);
+            for k in 0..4 {
+                if da[k] <= limit {
+                    na.insert(j + k, da[k]);
+                    b_nearest.get_unchecked_mut(j + k).insert(i, da[k]);
+                }
+                if db[k] <= limit {
+                    nb.insert(j + k, db[k]);
+                    b_nearest.get_unchecked_mut(j + k).insert(i + 1, db[k]);
+                }
+            }
+        }
+        j += 4;
+    }
+    while j < n {
+        let bj = load32(candidates.get_unchecked(j));
+        for ((q, nq), row) in [((qa, &mut na), i), ((qb, &mut nb), i + 1)] {
+            let d = hamming1_neon(q, bj);
+            if d <= limit {
+                nq.insert(j, d);
+                b_nearest.get_unchecked_mut(j).insert(row, d);
+            }
+        }
+        j += 1;
+    }
+    (na, nb)
+}
+
+#[inline(always)]
+fn scan_row_body(
+    i: usize,
+    query: &Descriptor256,
+    candidates: &[Descriptor256],
+    limit: u32,
+    b_nearest: &mut [Nearest],
+) -> Nearest {
+    let [q0, q1, q2, q3] = query.0;
+    let mut nearest = Nearest::EMPTY;
+    for (j, (candidate, reverse)) in candidates.iter().zip(b_nearest).enumerate() {
+        let [c0, c1, c2, c3] = candidate.0;
+        let distance = (q0 ^ c0).count_ones()
+            + (q1 ^ c1).count_ones()
+            + (q2 ^ c2).count_ones()
+            + (q3 ^ c3).count_ones();
+        if distance <= limit {
+            nearest.insert(j, distance);
+            reverse.insert(i, distance);
+        }
+    }
+    nearest
+}
+
+/// Mutual nearest-neighbour matches between two descriptor sets, ordered by `a` index.
+// Unlike Basalt, missing reverse matches and best-distance ties never match (B6, B17).
 pub fn match_mutual(
     a: &[Descriptor256],
     b: &[Descriptor256],
@@ -155,17 +263,25 @@ pub fn match_mutual(
     let limit = best_limit.max(ratio_limit as u32).min(NO_DISTANCE - 1);
     let mut a_nearest = Vec::with_capacity(a.len());
     let mut b_nearest = vec![Nearest::EMPTY; b.len()];
-    let mut row = vec![0; b.len()];
-    for (i, query) in a.iter().enumerate() {
-        fill_distances(query, b, &mut row);
-        let mut nearest = Nearest::EMPTY;
-        for (j, (&distance, reverse)) in row.iter().zip(&mut b_nearest).enumerate() {
-            if distance <= limit {
-                nearest.insert(j, distance);
-                reverse.insert(i, distance);
-            }
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    {
+        let mut i = 0usize;
+        while i + 2 <= a.len() {
+            // SAFETY: NEON is mandatory on aarch64 and `i + 1 < a.len()`.
+            let (na, nb) =
+                unsafe { scan_two_rows_neon(i, &a[i], &a[i + 1], b, limit, &mut b_nearest) };
+            a_nearest.push(na);
+            a_nearest.push(nb);
+            i += 2;
         }
-        a_nearest.push(nearest);
+        if i < a.len() {
+            a_nearest.push(scan_row(i, &a[i], b, limit, &mut b_nearest));
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for (i, query) in a.iter().enumerate() {
+        a_nearest.push(scan_row(i, query, b, limit, &mut b_nearest));
     }
 
     a_nearest

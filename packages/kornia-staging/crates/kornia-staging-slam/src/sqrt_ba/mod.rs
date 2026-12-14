@@ -5,7 +5,6 @@ mod damping;
 mod dense;
 mod global;
 mod landmark_qr;
-mod lane;
 mod pcg;
 mod prior;
 mod rel_pose;
@@ -13,17 +12,26 @@ pub use assembly::{eliminate_blocks, linearize_blocks};
 pub use damping::LandmarkDamping;
 pub use dense::{DenseBlock, DenseHbWorkspace};
 pub use global::{
-    solve_global, solve_global_with, GbaCamera, GbaCost, GbaError, GbaIteration, GbaLandmark,
-    GbaObservation, GbaOptions, GbaProblem, GbaReport, GbaRigCamera, GbaStageSeconds,
-    GbaTermination, SparseDrop,
+    solve_global, GbaCamera, GbaCost, GbaError, GbaIteration, GbaLandmark, GbaObservation,
+    GbaOptions, GbaProblem, GbaReport, GbaRigCamera, GbaStageSeconds, GbaTermination, SparseDrop,
 };
 pub use landmark_qr::{BackSubstitution, LandmarkQr};
-pub use lane::{LaneSolve, PcgLane, PcgLaneError, ReducedBlock, ReducedSystem};
-pub use pcg::{
-    pcg, pcg_with_dot, BlockJacobi, PcgOptions, PcgSummary, PcgTermination, GBA_CG_CHECK_EVERY,
-};
+pub use pcg::{pcg, BlockJacobi, PcgOptions, PcgSummary, PcgTermination};
 pub use prior::PriorLinearization;
 pub use rel_pose::{apply_left_increment, relative_pose_error, RelPoseConstraint};
+
+#[inline]
+pub(super) fn with_zero_buf<T: Copy, R>(len: usize, zero: T, f: impl FnOnce(&mut [T]) -> R) -> R {
+    let mut stack = [zero; 128];
+    let mut heap;
+    let buf: &mut [T] = if len <= 128 {
+        &mut stack[..len]
+    } else {
+        heap = vec![zero; len];
+        &mut heap
+    };
+    f(buf)
+}
 
 /// An invalid packed buffer or landmark layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

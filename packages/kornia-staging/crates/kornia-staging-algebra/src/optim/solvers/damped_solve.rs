@@ -1,6 +1,18 @@
 //! One scaled dense damped normal-equation solve.
 use crate::Scalar;
 use nalgebra::{DMatrix, DVector};
+use std::cell::RefCell;
+
+#[derive(Default)]
+struct DampedSolveScratch {
+    lower: Vec<f64>,
+    scales: Vec<f64>,
+    rhs: Vec<f64>,
+}
+
+thread_local! {
+    static DAMPED_SCRATCH: RefCell<DampedSolveScratch> = RefCell::new(DampedSolveScratch::default());
+}
 
 /// A damped solve refused its inputs or could not produce a finite increment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -13,24 +25,224 @@ pub enum DampedSolveError {
     NonFinite,
 }
 
-/// Attempt `(H + diag(max(lambda * diag(H), min_lambda))) x = b` in f64.
-/// Full-pivot LU permits rounded indefinite normal matrices. The caller owns retries.
-/// # Arguments
-/// * `h` - Nonempty square normal matrix.
-/// * `b` - Right-hand side, with one element per matrix row.
-/// * `lambda` - Nonnegative damping multiplier.
-/// * `min_lambda` - Nonnegative floor on each damping term.
-/// * `increment` - Output with the same length as `b`; apply the desired step sign at the caller.
-/// # Errors
-/// Returns [`DampedSolveError::ShapeMismatch`] before writing the output when dimensions disagree.
-/// A numerical failure returns [`DampedSolveError::NonFinite`]; its output must not be applied.
-/// ```
-/// use kornia_staging_algebra::optim::solvers::solve_scaled_damped;
-/// use nalgebra::{DMatrix, DVector};
-/// let mut step = DVector::zeros(1);
-/// assert!(solve_scaled_damped(&DMatrix::identity(1,1), &DVector::repeat(1,1.0_f64), 1.0, 0.0, &mut step).is_ok());
-/// assert_eq!(step[0], 0.5);
-/// ```
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+#[inline]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+unsafe fn sub_rank4_simd(dst: *mut f64, s4: [*const f64; 4], l4: [f64; 4], rem: usize) -> usize {
+    use crate::linalg::simd::{F64x2, F64x4};
+    let vl4 = [
+        F64x4::splat(l4[0]),
+        F64x4::splat(l4[1]),
+        F64x4::splat(l4[2]),
+        F64x4::splat(l4[3]),
+    ];
+    let mut i = 0usize;
+    while i + 8 <= rem {
+        let (mut d0, mut d1) = (F64x4::load(dst.add(i)), F64x4::load(dst.add(i + 4)));
+        for t in 0..4 {
+            d0 = F64x4::load(s4[t].add(i)).mul_sub(vl4[t], d0);
+            d1 = F64x4::load(s4[t].add(i + 4)).mul_sub(vl4[t], d1);
+        }
+        d0.store(dst.add(i));
+        d1.store(dst.add(i + 4));
+        i += 8;
+    }
+    if i + 4 <= rem {
+        let mut d = F64x4::load(dst.add(i));
+        for t in 0..4 {
+            d = F64x4::load(s4[t].add(i)).mul_sub(vl4[t], d);
+        }
+        d.store(dst.add(i));
+        i += 4;
+    }
+    if i + 2 <= rem {
+        let mut d = F64x2::load(dst.add(i));
+        for t in 0..4 {
+            d = F64x2::load(s4[t].add(i)).mul_sub(F64x2::splat(l4[t]), d);
+        }
+        d.store(dst.add(i));
+        i += 2;
+    }
+    i
+}
+
+#[allow(unsafe_code)]
+#[inline(always)]
+fn cholesky_solve_body<const USE_SIMD: bool>(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
+    assert!(a.len() >= n * n && rhs.len() >= n);
+    let (ap, rp) = (a.as_mut_ptr(), rhs.as_mut_ptr());
+    // SAFETY: bounds `n * n` and `n` are asserted above; all offsets stay in `0..n*n` / `0..n`.
+    unsafe {
+        for j in 0..n {
+            let col_j = j * n;
+            let mut diag = *ap.add(col_j + j);
+            for k in 0..j {
+                let l_jk = *ap.add(k * n + j);
+                diag -= l_jk * l_jk;
+            }
+            if !diag.is_finite() || diag <= 1e-10 {
+                return false;
+            }
+            let l_jj = diag.sqrt();
+            *ap.add(col_j + j) = l_jj;
+            let inv_l_jj = 1.0 / l_jj;
+            let (rem, dst) = (n - (j + 1), ap.add(col_j + j + 1));
+            let mut k = 0usize;
+            while k + 4 <= j {
+                let l4 = std::array::from_fn::<_, 4, _>(|t| *ap.add((k + t) * n + j));
+                let s4 =
+                    std::array::from_fn::<_, 4, _>(|t| ap.add((k + t) * n + j + 1).cast_const());
+                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                let mut i = if USE_SIMD {
+                    sub_rank4_simd(dst, s4, l4, rem)
+                } else {
+                    0
+                };
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                let mut i = 0usize;
+                while i < rem {
+                    let mut d = *dst.add(i);
+                    for t in 0..4 {
+                        d -= *s4[t].add(i) * l4[t];
+                    }
+                    *dst.add(i) = d;
+                    i += 1;
+                }
+                k += 4;
+            }
+            while k < j {
+                let (l_jk, sk) = (*ap.add(k * n + j), ap.add(k * n + j + 1));
+                for i in 0..rem {
+                    *dst.add(i) -= *sk.add(i) * l_jk;
+                }
+                k += 1;
+            }
+            for i in 0..rem {
+                *dst.add(i) *= inv_l_jj;
+            }
+        }
+        for j in 0..n {
+            let yj = *rp.add(j) / *ap.add(j * n + j);
+            *rp.add(j) = yj;
+            let (col, r_dst) = (ap.add(j * n + j + 1), rp.add(j + 1));
+            for i in 0..n - (j + 1) {
+                *r_dst.add(i) -= *col.add(i) * yj;
+            }
+        }
+        for j in (0..n).rev() {
+            let mut sum = *rp.add(j);
+            let (col, r_src) = (ap.add(j * n + j + 1), rp.add(j + 1));
+            for i in 0..n - (j + 1) {
+                sum -= *col.add(i) * *r_src.add(i);
+            }
+            *rp.add(j) = sum / *ap.add(j * n + j);
+        }
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn cholesky_solve_avx2(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
+    cholesky_solve_body::<true>(a, rhs, n)
+}
+
+#[inline]
+fn cholesky_solve_in_place(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    if n > 16 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 confirmed by runtime feature detection above.
+        return unsafe { cholesky_solve_avx2(a, rhs, n) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        cholesky_solve_body::<true>(a, rhs, n)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    cholesky_solve_body::<false>(a, rhs, n)
+}
+
+#[inline]
+fn damped_diag<S: Scalar>(h_ii: S, lambda: S, min_lambda: S) -> f64 {
+    let d = h_ii * lambda;
+    // Comparison rather than max() retains a NaN on the left.
+    h_ii.to_f64() + (if d < min_lambda { min_lambda } else { d }).to_f64()
+}
+
+#[inline]
+fn inv_scale(diag: f64) -> f64 {
+    let s = diag.abs().sqrt();
+    if s > 0.0 {
+        s
+    } else {
+        1.0
+    }
+}
+
+fn with_cholesky_scratch(
+    size: usize,
+    f: impl FnOnce(&mut [f64], &mut [f64], &mut [f64]) -> bool,
+) -> bool {
+    let nn = size * size;
+    if size <= 16 {
+        let (mut lower, mut scales, mut rhs) = ([0.0f64; 256], [1.0f64; 16], [0.0f64; 16]);
+        f(&mut lower[..nn], &mut scales[..size], &mut rhs[..size])
+    } else {
+        DAMPED_SCRATCH.with(|cell| {
+            let sc = &mut *cell.borrow_mut();
+            sc.lower.resize(sc.lower.len().max(nn), 0.0);
+            sc.scales.resize(sc.scales.len().max(size), 1.0);
+            sc.rhs.resize(sc.rhs.len().max(size), 0.0);
+            f(
+                &mut sc.lower[..nn],
+                &mut sc.scales[..size],
+                &mut sc.rhs[..size],
+            )
+        })
+    }
+}
+
+fn scaled_cholesky<S: Scalar>(
+    h_slice: &[S],
+    b_slice: &[S],
+    (lambda, min_lambda): (S, S),
+    lower: &mut [f64],
+    inv_scales: &mut [f64],
+    rhs: &mut [f64],
+    increment: &mut DVector<S>,
+) -> bool {
+    let size = b_slice.len();
+    for i in 0..size {
+        let diag_val = damped_diag(h_slice[i * size + i], lambda, min_lambda);
+        let s = inv_scale(diag_val);
+        inv_scales[i] = s;
+        lower[i * size + i] = diag_val / (s * s);
+        rhs[i] = b_slice[i].to_f64() / s;
+    }
+    for col in 0..size {
+        let (inv_sc, col_off) = (1.0 / inv_scales[col], col * size);
+        for row in (col + 1)..size {
+            let sym = 0.5 * (h_slice[col_off + row].to_f64() + h_slice[row * size + col].to_f64());
+            lower[col_off + row] = sym * inv_sc / inv_scales[row];
+        }
+    }
+    if !cholesky_solve_in_place(lower, rhs, size) {
+        return false;
+    }
+    let mut ok = true;
+    for i in 0..size {
+        let v = S::from_literal(rhs[i] / inv_scales[i]);
+        increment[i] = v;
+        ok &= v.is_finite();
+    }
+    ok
+}
+
+/// Solve `(H + diag(max(lambda * diag(H), min_lambda))) x = b` in f64 via scaled Cholesky with
+/// FullPivLU fallback for rounded indefinite or rank-deficient systems.
 pub fn solve_scaled_damped<S: Scalar>(
     h: &DMatrix<S>,
     b: &DVector<S>,
@@ -42,28 +254,34 @@ pub fn solve_scaled_damped<S: Scalar>(
     if size == 0 || h.shape() != (size, size) || increment.len() != size {
         return Err(DampedSolveError::ShapeMismatch);
     }
+    let (h_slice, b_slice) = (h.as_slice(), b.as_slice());
+    if size == 1 {
+        let v = S::from_literal(b_slice[0].to_f64() / damped_diag(h_slice[0], lambda, min_lambda));
+        return if v.is_finite() {
+            increment[0] = v;
+            Ok(())
+        } else {
+            Err(DampedSolveError::NonFinite)
+        };
+    }
+    if with_cholesky_scratch(size, |lower, scales, rhs| {
+        scaled_cholesky(
+            h_slice,
+            b_slice,
+            (lambda, min_lambda),
+            lower,
+            scales,
+            rhs,
+            increment,
+        )
+    }) {
+        return Ok(());
+    }
     let mut working = h.map(|value| value.to_f64());
     for i in 0..size {
-        let diagonal = h[(i, i)] * lambda;
-        // A comparison rather than f32/f64::max retains a NaN on the left.
-        let damped = if diagonal < min_lambda {
-            min_lambda
-        } else {
-            diagonal
-        };
-        working[(i, i)] += damped.to_f64();
+        working[(i, i)] = damped_diag(h[(i, i)], lambda, min_lambda);
     }
-    let scales = DVector::from_iterator(
-        size,
-        (0..size).map(|i| {
-            let scale = working[(i, i)].abs().sqrt();
-            if scale > 0.0 {
-                scale
-            } else {
-                1.0
-            }
-        }),
-    );
+    let scales = DVector::from_iterator(size, (0..size).map(|i| inv_scale(working[(i, i)])));
     for col in 0..size {
         for row in 0..size {
             working[(row, col)] /= scales[row] * scales[col];

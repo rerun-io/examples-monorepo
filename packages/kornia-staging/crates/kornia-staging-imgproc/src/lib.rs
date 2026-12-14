@@ -8,6 +8,7 @@ pub mod resize;
 pub mod interpolation;
 
 /// Feature extraction and decoding.
+#[cfg(feature = "features")]
 pub mod features;
 
 /// Contour geometry.
@@ -25,5 +26,5 @@ pub mod panorama;
 /// Sparse optical flow.
 pub mod optical_flow;
 
-#[cfg(any(test, feature = "test-fixtures"))]
+#[cfg(all(any(test, feature = "test-fixtures"), feature = "features"))]
 pub mod test_fixtures;

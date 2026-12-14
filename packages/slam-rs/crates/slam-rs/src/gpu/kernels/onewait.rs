@@ -34,11 +34,18 @@ pub(crate) const fn camera_params_start(model: u32) -> usize {
 use cubecl::prelude::*;
 use kornia_staging_gpu::kernels::finite::is_finite;
 
+// 1024 cells = 4 KiB shared mem (<= 16 KiB WebGPU minimum), covering up to 1920x1080/50 and 1920x1920/64.
+pub(crate) const FUSED_SELECT_MAX_CELLS: usize = 1024;
+
+/// Fused 64-thread workgroup occupancy + selection for grids up to 512 cells (2 KiB shared mem).
+/// Replaces O(cells * count) global reads + 1-thread select + inter-dispatch barrier with one dispatch.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn occupancy(
+pub(crate) fn occupancy_and_select(
     temporal: &[f32],
-    occupied: &mut [u32],
+    keys: &[u32],
+    params: &[f32],
+    selected: &mut [f32],
     count: usize,
     columns: usize,
     rows: usize,
@@ -46,74 +53,77 @@ pub(crate) fn occupancy(
     y_start: usize,
     cell: usize,
 ) {
-    let index = usize::cast_from(ABSOLUTE_POS);
-    if index >= columns * rows {
-        terminate!();
+    let unit = usize::cast_from(UNIT_POS_X);
+    let cells = columns * rows;
+    let mut occ = Shared::<[u32]>::new_slice(FUSED_SELECT_MAX_CELLS);
+    let mut surv = Shared::<[u32]>::new_slice(64usize);
+
+    for i in range_stepped(unit, cells, 64usize) {
+        occ[i] = 0u32;
     }
-    let column = index % columns;
-    let row = index / columns;
-    let mut survivors = 0u32;
-    let mut present = 0u32;
-    for point in 0..count {
+    sync_cube();
+
+    let mut local_survivors = 0u32;
+    let x_lo = f32::cast_from(x_start);
+    let y_lo = f32::cast_from(y_start);
+    let x_hi = f32::cast_from(x_start + columns * cell);
+    let y_hi = f32::cast_from(y_start + rows * cell);
+    for point in range_stepped(unit, count, 64usize) {
         let base = point * FUSED_RUNS;
         if temporal[base + RUN_VALID] != 0.0f32 {
-            survivors += 1u32;
+            local_survivors += 1u32;
             let x = temporal[base + RUN_TARGET_X];
             let y = temporal[base + RUN_TARGET_Y];
-            if x >= f32::cast_from(x_start)
-                && y >= f32::cast_from(y_start)
-                && x < f32::cast_from(x_start + columns * cell)
-                && y < f32::cast_from(y_start + rows * cell)
-            {
-                let px = usize::cast_from((x - f32::cast_from(x_start)) / f32::cast_from(cell));
-                let py = usize::cast_from((y - f32::cast_from(y_start)) / f32::cast_from(cell));
-                if px == column && py == row {
-                    present = 1u32;
+            if x >= x_lo && y >= y_lo && x < x_hi && y < y_hi {
+                // Integer floor division matches IEEE-754 host `cell_of` without GPU `fdiv` 1-ULP drift on non-power-of-2 cells.
+                let px = usize::cast_from(x - x_lo) / cell;
+                let py = usize::cast_from(y - y_lo) / cell;
+                if px < columns && py < rows {
+                    occ[py * columns + px] = 1u32;
                 }
             }
         }
     }
-    occupied[index + 1usize] = present;
-    if index == 0usize {
-        occupied[0usize] = survivors;
-    }
-}
+    surv[unit] = local_survivors;
+    sync_cube();
 
-#[cube(launch_unchecked)]
-pub(crate) fn select(
-    occupied: &[u32],
-    keys: &[u32],
-    params: &[f32],
-    selected: &mut [f32],
-    columns: usize,
-    rows: usize,
-) {
-    let survivors = occupied[0usize];
-    selected[0usize] = 0.0f32;
-    let ratio = params[1usize];
-    if is_finite(ratio)
-        && ratio > 0.0f32
-        && params[2usize] != 0.0f32
-        && f32::cast_from(survivors) >= ratio * params[2usize]
-    {
-        terminate!();
+    // Fixed tree order keeps the survivor count deterministic across workgroup layouts.
+    #[unroll]
+    for shift in 0..5u32 {
+        let step = 32usize >> shift;
+        if unit < step {
+            surv[unit] += surv[unit + step];
+        }
+        sync_cube();
     }
-    let budget = usize::cast_from(params[3usize]) - usize::cast_from(survivors);
-    let mut added = 0usize;
-    for column in 0..columns {
-        for row in 0..rows {
-            if added < budget && occupied[1usize + row * columns + column] == 0u32 {
-                let key = keys[row * columns + column];
-                if key != NO_CELL_WINNER {
-                    selected[1usize + added * 2usize] = f32::cast_from(key & KEY_FIELD_MASK);
-                    selected[2usize + added * 2usize] =
-                        f32::cast_from((key >> KEY_ROW_SHIFT) & KEY_FIELD_MASK);
-                    added += 1usize;
+    if unit == 0usize {
+        let survivors = surv[0usize] + surv[1usize];
+        selected[0usize] = 0.0f32;
+        let ratio = params[1usize];
+        if !(is_finite(ratio)
+            && ratio > 0.0f32
+            && params[2usize] != 0.0f32
+            && f32::cast_from(survivors) >= ratio * params[2usize])
+        {
+            let budget = usize::cast_from(params[3usize]) - usize::cast_from(survivors);
+            let mut added = 0usize;
+            for column in 0..columns {
+                for row in 0..rows {
+                    if added < budget && occ[row * columns + column] == 0u32 {
+                        let key = keys[row * columns + column];
+                        if key != NO_CELL_WINNER {
+                            selected[1usize + added * 2usize] =
+                                f32::cast_from(key & KEY_FIELD_MASK);
+                            selected[2usize + added * 2usize] =
+                                f32::cast_from((key >> KEY_ROW_SHIFT) & KEY_FIELD_MASK);
+                            added += 1usize;
+                        }
+                    }
                 }
             }
+            selected[0usize] = f32::cast_from(added);
         }
     }
-    selected[0usize] = f32::cast_from(added);
 }
 
 #[cube(launch_unchecked)]

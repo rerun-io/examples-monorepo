@@ -3,16 +3,15 @@
 //! `slam-rs-py`. The CLI currently provides only `version`.
 //! [`Vio`] buffers IMU samples and processes frames synchronously, returning final
 //! values with deterministic replay (D17). GPU frontend support is feature-gated;
-//! [`select_backend`] is the one place a tool chooses between the two frontends,
-//! and where the global BA's PCG lane follows that choice.
+//! [`select_backend`] is the one place a tool chooses between the two frontends.
 
 mod pipeline;
 pub use pipeline::bootstrap;
 pub use pipeline::{
-    Backend, BackendRequest, Backends, Divergence, DivergenceLimits, FrontendLane, FrontendTimings, GbaRequest, ImageView,
-    OverlapTimings, PreparedTrack, RollingShutter, Vio, VioError, VioPose, VioResult, VioStatus, check_imu_sample,
-    device_probes_run, follow_frontend, gba_probes_run, gpu_probe, pose_from_xyzw, pose_to_xyzw,
-    probe_back_end, select_backend,
+    Backend, BackendRequest, Divergence, DivergenceLimits, FrontendLane, FrontendTimings,
+    ImageView, MonoRecovery, OverlapTimings, PreparedTrack, RollingShutter, Vio, VioError, VioPose,
+    VioResult, VioStatus, check_imu_sample, device_probes_run, gpu_adapter_name, gpu_probe,
+    pose_from_xyzw, pose_to_xyzw, select_backend,
 };
 
 pub mod ba_base;
@@ -23,7 +22,7 @@ pub mod ba_base;
 pub mod backend;
 pub mod calib;
 pub mod camera;
-pub mod catalog_timing;
+pub mod catalog;
 pub mod config;
 pub mod estimator;
 pub mod frontend;
@@ -41,9 +40,11 @@ pub mod imu;
 pub mod landmark;
 pub mod lie;
 pub mod linearize;
+pub mod live;
 pub mod marg;
 pub mod pyramid;
 pub mod replay;
+pub(crate) mod sched;
 pub mod types;
 
 /// Version of the core, as declared in `crates/slam-rs/Cargo.toml`.

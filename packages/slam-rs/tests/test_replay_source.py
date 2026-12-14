@@ -92,8 +92,17 @@ def test_explicit_local_recording_pair_is_preserved(monkeypatch: pytest.MonkeyPa
     base: Path = tmp_path / "base.rrd"
     truth: Path | None = tmp_path / "truth.rrd" if with_gt else None
     with pytest.raises(_Opened):
-        main(Config(rr_config=RerunTyroConfig(headless=True), rrd=base, gt_rrd=truth))
+        main(Config(rr_config=RerunTyroConfig(headless=True), segment=SMOKE_SEGMENTS[1], rrd=base, gt_rrd=truth))
     assert seen == [LocalSegment(base, truth)]
+
+
+def test_a_local_recording_needs_its_segment_id(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """``--rrd`` without ``--segment`` would replay the file with the smoke segment's dataset config (a G2 file got the
+    Index config); the run stops with a sentence instead."""
+    seen: list[SegmentSource] = _capture_source(monkeypatch)
+    with pytest.raises(ValueError, match="--rrd needs --segment"):
+        main(Config(rr_config=RerunTyroConfig(headless=True), rrd=tmp_path / "base.rrd"))
+    assert seen == []
 
 
 def test_unlisted_odyssey_opens_without_a_segment_row(settings: SlamConfig, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -105,18 +114,72 @@ def test_unlisted_odyssey_opens_without_a_segment_row(settings: SlamConfig, monk
 
 
 def test_a_robocap_segment_replays_with_the_robocap_rig(monkeypatch: pytest.MonkeyPatch) -> None:
-    """RoboCap is slam.toml's ``[robocap]`` section, not a ``[[dataset]]``: its segments open with the RoboCap rig (four of
-    six cameras), as the catalog layer opens them, instead of being refused as an unknown dataset."""
-    from slam_rs.catalog_feed import ROBOCAP_RIG
+    """RoboCap is slam.toml's ``[robocap]`` section, not a ``[[dataset]]``: its segments open with the four of six
+    cameras and the downscale it states, as the catalog layer opens them, instead of being refused as an unknown dataset."""
+    from slam_rs.catalog_feed import FeedOptions
 
     profiles: list[object] = []
 
-    def opened(source: SegmentSource, *_args: object, profile: object, **_kwargs: object) -> None:
-        profiles.append(profile)
+    def opened(source: SegmentSource, *_args: object, options: object, **_kwargs: object) -> None:
+        profiles.append(options)
         raise _Opened
 
     monkeypatch.setattr(replay, "open_segment", opened)
     segment: str = "robocap__fe6fede545c972fa__s00000028"
     with pytest.raises(_Opened):
         main(Config(rr_config=RerunTyroConfig(headless=True), segment=segment, catalog=CATALOG, config_overlay='{"config.vio_max_iterations": 5}'))
-    assert profiles == [ROBOCAP_RIG]
+    assert profiles == [FeedOptions(camera_names=("left_front", "right_front", "left", "right"), downscale=3)]
+
+
+def test_a_named_dataset_opens_a_catalog_with_other_dataset_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--dataset`` names the catalog dataset that holds the segment (e.g. a ``-small`` copy); the VIO config still
+    follows the segment's own dataset in slam.toml."""
+    seen: list[SegmentSource] = _capture_source(monkeypatch)
+    with pytest.raises(_Opened):
+        main(Config(rr_config=RerunTyroConfig(headless=True), segment=UNLISTED, catalog=CATALOG, dataset="dataforge-msd-g2-small"))
+    assert seen == [CatalogSegment(url=CATALOG, dataset_name="dataforge-msd-g2-small", segment_id=UNLISTED)]
+
+
+def test_a_named_dataset_needs_a_catalog_source(tmp_path: Path) -> None:
+    """A local recording has no catalog dataset; naming one would be ignored, so the run stops instead."""
+    with pytest.raises(ValueError, match="--dataset"):
+        main(Config(rr_config=RerunTyroConfig(headless=True), segment=UNLISTED, rrd=tmp_path / "base.rrd", dataset="dataforge-msd-g2-small"))
+
+
+def _capture_options(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    seen: list[object] = []
+
+    def opened(_source: SegmentSource, *_args: object, options: object, **_kwargs: object) -> None:
+        seen.append(options)
+        raise _Opened
+
+    monkeypatch.setattr(replay, "open_segment", opened)
+    return seen
+
+
+def test_an_arkitscenes_segment_replays_with_its_section(settings: SlamConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ARKitScenes is a slam.toml ``[[dataset]]`` whose segments leave the camera and the IMU model open: replay takes
+    them from ``[arkitscenes]``, so the mono-inertial run needs no flags."""
+    from slam_rs.catalog_feed import FeedOptions
+
+    seen: list[object] = _capture_options(monkeypatch)
+    with pytest.raises(_Opened):
+        main(Config(rr_config=RerunTyroConfig(headless=True), segment="arkitscenes__40777079", catalog=CATALOG, dataset="dataforge-arkitscenes-small"))
+    arkit = settings.arkitscenes
+    assert seen == [
+        FeedOptions(
+            camera_names=arkit.cameras,
+            downscale=arkit.downscale,
+            imu_noise=arkit.imu_noise,
+            imu_time_shift_ns=arkit.imu_time_shift_ns,
+            capture_start_time_ns=arkit.capture_start_time_ns,
+        )
+    ]
+
+
+def test_cameras_picks_the_fed_cameras(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--cameras`` feeds one camera of a stereo rig (mono with its IMU), by ``cam_NN`` id or ``name`` static."""
+    seen: list[object] = _capture_options(monkeypatch)
+    with pytest.raises(_Opened):
+        main(Config(rr_config=RerunTyroConfig(headless=True), segment=UNLISTED, catalog=CATALOG, cameras=("cam_00",)))
+    assert [options.camera_names for options in seen] == [("cam_00",)]  # type: ignore[attr-defined]

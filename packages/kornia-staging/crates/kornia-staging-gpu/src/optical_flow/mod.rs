@@ -145,6 +145,7 @@ impl<P: Pattern, R: Runtime> FusedKltPlan<P, R> {
                         iterations,
                         max_dist2,
                         exit_step_px: None,
+                        packed_level0: false,
                     },
                     capacity,
                     cameras,
@@ -277,10 +278,10 @@ impl<P: Pattern, R: Runtime> FusedKltPlan<P, R> {
             },
             || {
                 if count != 0 {
-                    self.client.write(
-                        self.buffers.io(),
-                        cubecl::bytes::Bytes::from_elems(self.points.clone()),
-                    );
+                    // Copy directly into one CubeCL aligned buffer without cloning `self.points`.
+                    let mut payload = cubecl::bytes::Bytes::from_elems(Vec::<u8>::new());
+                    payload.extend_from_byte_slice(f32::as_bytes(&self.points));
+                    self.client.write(self.buffers.io(), payload);
                 }
                 Ok::<_, TrackingError>(launch)
             },
@@ -319,6 +320,14 @@ impl<P: Pattern, R: Runtime> FusedKltPlan<P, R> {
         {
             return Err(TrackerError::InvalidParameter("KLT dispatch shape").into());
         }
+        let prev_arena = arena
+            .map(|pair| pair.0)
+            .or_else(|| pairs[0].0.arena().map(std::sync::Arc::as_ref));
+        let next_arena = arena
+            .map(|pair| pair.1)
+            .or_else(|| pairs[0].1.arena().map(std::sync::Arc::as_ref));
+        let packed_level0 = prev_arena.is_some_and(|a| a.packed_level0)
+            || next_arena.is_some_and(|a| a.packed_level0);
         self.geometry.clear();
         for &(prev, next) in pairs {
             if prev.num_levels() < self.params.levels || next.num_levels() < self.params.levels {
@@ -335,23 +344,15 @@ impl<P: Pattern, R: Runtime> FusedKltPlan<P, R> {
                     return Err(TrackerError::InvalidParameter("KLT pyramid arena").into());
                 }
             }
-            prev.append_geometry_levels(
-                &mut self.geometry,
-                arena.map(|pair| pair.0),
-                self.params.levels,
-            );
-            next.append_geometry_levels(
-                &mut self.geometry,
-                arena.map(|pair| pair.1),
-                self.params.levels,
-            );
+            prev.append_geometry_levels(&mut self.geometry, prev_arena, self.params.levels);
+            next.append_geometry_levels(&mut self.geometry, next_arena, self.params.levels);
         }
         self.geometry
             .extend(P::OFFSETS.iter().flat_map(|tap| tap.map(f32::to_bits)));
-        let (a, b) = arena.map_or_else(
-            || (pairs[0].0.buffers(), pairs[0].1.buffers()),
-            |(a, b)| (a.bindings(), b.bindings()),
-        );
+        let a = prev_arena.map_or_else(|| pairs[0].0.buffers(), FrameArena::bindings);
+        let b = next_arena.map_or_else(|| pairs[0].1.buffers(), FrameArena::bindings);
+        let mut params = self.params;
+        params.packed_level0 = packed_level0;
         guarded(
             GpuError::DeviceLost {
                 what: "tracker preparation",
@@ -363,7 +364,7 @@ impl<P: Pattern, R: Runtime> FusedKltPlan<P, R> {
                     &self.geometry,
                     count,
                     pairs.len(),
-                    self.params,
+                    params,
                 ))
             },
         )

@@ -53,8 +53,7 @@ pub enum KeyframeMargCriteria {
 /// How the estimator gets its first state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum VioBootstrap {
-    /// First-frameset stereo landmarks, gravity from one accelerometer
-    /// sample, zero velocity. Today's behaviour, bit for bit.
+    /// A single camera has no stereo baseline, so it always uses inertial initialization.
     #[default]
     #[serde(rename = "stereo")]
     Stereo,
@@ -139,12 +138,9 @@ pub struct VioConfig {
     #[serde(rename = "config.optical_flow_stereo_matching")]
     pub optical_flow_stereo_matching: bool,
     /// Let the GPU frontend's one-wait stereo stage (device stereo guesses,
-    /// one read per frameset) run for a rig whose cameras share one other
-    /// device model (KB4, double sphere, EUCM, equirectangular), not only for
-    /// Brown8 rigs. The device guesses of those models differ from the host's
-    /// by up to 1e-2 px, so this changes their GPU-lane results. `false` (the
-    /// default) keeps existing rigs' GPU results as they were: only Brown8 rigs
-    /// take the one-wait stage.
+    /// one read per frameset) run for any rig whose cameras share one device
+    /// model (Brown8, KB4, double sphere, EUCM, MEI, equirectangular). Defaults
+    /// to `true`; set `false` to keep host stereo guesses on non-Brown8 rigs.
     #[serde(rename = "config.optical_flow_gpu_one_wait_any_model")]
     pub optical_flow_gpu_one_wait_any_model: bool,
     /// Forward-backward consistency gate, in squared pixels.
@@ -199,16 +195,18 @@ pub struct VioConfig {
     // ── the port's own knobs ────────────────────────────────────────────
     /// Survivor fraction below which a frameset detects; `0` detects always (D75).
     ///
-    /// Zero detects on every frameset. Above zero, detect when camera 0 retains
-    /// fewer than this fraction of the keypoints from the last detection.
+    /// Zero detects on every frameset. Above zero (default `0.9`), detect when camera 0
+    /// retains fewer than this fraction of the keypoints from the last detection.
     /// Non-finite or non-positive values use zero.
     #[serde(rename = "port.redetect_survivor_ratio")]
     pub port_redetect_survivor_ratio: f32,
-    /// LM steps for a non-keyframe update; zero solves the whole window each frameset (D76).
-    /// Above zero, non-keyframes solve only the newest state's 15 unknowns against
-    /// fixed landmarks and its IMU factor. Keyframes still run the joint solve.
-    /// The iteration cap is inclusive and shared with backtracking: five permits six
-    /// trials. `configs/profiles/fast.json` selects this schedule through the `port.` key.
+    /// LM steps for a non-keyframe update (D76).
+    /// Above zero, every non-keyframe solves only the newest state's 15 unknowns against
+    /// fixed landmarks and its IMU factor; keyframes still run the joint solve.
+    /// At zero (default), odd non-keyframes (`frames_after_kf % 2 == 1`) use the 15-DOF
+    /// newest-state update (up to 5 steps) while keyframes and even non-keyframes run the
+    /// full joint solve, ensuring every state in the window is jointly optimized before
+    /// marginalization. `configs/profiles/fast.json` sets this to 5 for every non-keyframe.
     #[serde(rename = "port.frame_update_max_iterations")]
     pub port_frame_update_max_iterations: i32,
     /// Defer a keyframe's joint solve beside the next frameset's frontend (D84).
@@ -241,6 +239,13 @@ pub struct VioConfig {
     /// Supported by the CPU tracker and fused GPU kernels; must be finite and positive.
     #[serde(rename = "port.klt_exit_step_px")]
     pub port_klt_exit_step_px: Option<f32>,
+    /// Phone frames split IMU sample periods. Fixed per-sample noise underestimates
+    /// covariance on the resulting partial steps.
+    #[serde(rename = "port.imu_noise_per_step")]
+    pub port_imu_noise_per_step: bool,
+    /// The end-of-step hold alone introduces an 8 ms lag at 60 Hz.
+    #[serde(rename = "port.imu_centered_hold")]
+    pub port_imu_centered_hold: bool,
 
     // ── estimator ───────────────────────────────────────────────────────
     /// Which linearization runs.
@@ -324,6 +329,21 @@ pub struct VioConfig {
     /// How the first state is found; see [`VioBootstrap`].
     #[serde(rename = "config.vio_bootstrap")]
     pub vio_bootstrap: VioBootstrap,
+    #[serde(rename = "config.vio_handheld")]
+    pub vio_handheld: bool,
+    /// Camera centre in IMU axes for mono calibrations that omit the lever arm.
+    #[serde(rename = "config.vio_mono_camera_offset_m")]
+    pub vio_mono_camera_offset_m: Option<[f64; 3]>,
+    #[serde(rename = "config.vio_scale_refine_s")]
+    pub vio_scale_refine_s: Vec<f64>,
+    #[serde(rename = "config.vio_velocity_sigma_factor")]
+    pub vio_velocity_sigma_factor: f64,
+    #[serde(rename = "config.vio_bootstrap_slide_s")]
+    pub vio_bootstrap_slide_s: f64,
+    #[serde(rename = "config.vio_bootstrap_grow_s")]
+    pub vio_bootstrap_grow_s: f64,
+    #[serde(rename = "config.vio_bootstrap_window_s")]
+    pub vio_bootstrap_window_s: f64,
 
     // ── the persistent map (back end, cargo feature `backend`) ──────────
     // One default set for every dataset (DESIGN §8). Keys RootSLAM also has
@@ -423,6 +443,7 @@ pub struct VioConfig {
 impl Default for VioConfig {
     /// `VioConfig::VioConfig()`.
     fn default() -> Self {
+        let bootstrap = crate::bootstrap::BootstrapOptions::default();
         Self {
             optical_flow_type: "frame_to_frame".to_owned(),
             optical_flow_detection_grid_size: 50,
@@ -431,7 +452,7 @@ impl Default for VioConfig {
             optical_flow_detection_max_threshold: 40,
             optical_flow_detection_nonoverlap: true,
             optical_flow_stereo_matching: true,
-            optical_flow_gpu_one_wait_any_model: false,
+            optical_flow_gpu_one_wait_any_model: true,
             optical_flow_max_recovered_dist2: 0.04,
             optical_flow_pattern: 51,
             optical_flow_max_iterations: 5,
@@ -449,11 +470,13 @@ impl Default for VioConfig {
             optical_flow_recall_max_patch_dist: 3.0,
             optical_flow_recall_max_patch_norms: vec![1.74, 0.96, 0.99, 0.44],
 
-            port_redetect_survivor_ratio: 0.0,
+            port_redetect_survivor_ratio: 0.9,
             port_frame_update_max_iterations: 0,
             port_keyframe_solve_deferred: false,
             port_frontend_lag: false,
             port_klt_exit_step_px: None,
+            port_imu_noise_per_step: false,
+            port_imu_centered_hold: false,
 
             vio_linearization_type: LinearizationType::AbsQr,
             vio_sqrt_marg: true,
@@ -481,6 +504,13 @@ impl Default for VioConfig {
             vio_kf_marg_feature_ratio: 0.1,
             vio_kf_marg_criteria: KeyframeMargCriteria::Default,
             vio_bootstrap: VioBootstrap::Stereo,
+            vio_scale_refine_s: Vec::new(),
+            vio_handheld: false,
+            vio_mono_camera_offset_m: None,
+            vio_velocity_sigma_factor: 1.,
+            vio_bootstrap_slide_s: bootstrap.slide_s,
+            vio_bootstrap_grow_s: bootstrap.grow_s,
+            vio_bootstrap_window_s: bootstrap.window_s,
 
             backend_enabled: true,
             backend_mode: BackendMode::Offline,
@@ -731,7 +761,10 @@ mod tests {
             let config = VioConfig::from_json_str(text).unwrap();
             let written: serde_json::Value =
                 serde_json::from_str(&config.to_json_string().unwrap()).unwrap();
-            assert_eq!(written["value0"]["port.redetect_survivor_ratio"], 0.0);
+            assert_eq!(
+                written["value0"]["port.redetect_survivor_ratio"].as_f64(),
+                Some(0.9)
+            );
             assert_eq!(written["value0"]["port.frame_update_max_iterations"], 0);
             assert_eq!(written["value0"]["port.keyframe_solve_deferred"], false);
             assert_eq!(written["value0"]["port.frontend_lag"], false);
@@ -752,7 +785,7 @@ mod tests {
         assert_eq!(config.port_frame_update_max_iterations, 2);
 
         let mut normalised: VioConfig = config.clone();
-        normalised.port_redetect_survivor_ratio = 0.0;
+        normalised.port_redetect_survivor_ratio = VioConfig::default().port_redetect_survivor_ratio;
         normalised.port_frame_update_max_iterations = 0;
         assert_eq!(normalised, base, "the overlay moved something else");
 

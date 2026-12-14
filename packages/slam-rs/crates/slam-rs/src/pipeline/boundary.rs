@@ -112,6 +112,20 @@ impl Default for DivergenceLimits {
     }
 }
 
+impl DivergenceLimits {
+    pub(super) fn handheld() -> Self {
+        // A short moving start can hide a real bias. Allow three bootstrap
+        // standard deviations before attributing the offset to divergence.
+        let prior = kornia_staging_slam::init::inertial::InertialInitOptions::default();
+        Self {
+            max_speed_mps: 2.5,
+            max_accel_bias: 3. * prior.accel_bias_sigma,
+            max_gyro_bias: 3. * prior.gyro_bias_sigma,
+            ..Self::default()
+        }
+    }
+}
+
 /// Why [`VioPose::divergence`] rejected a pose; each value is the measured one.
 #[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
 pub enum Divergence {
@@ -333,6 +347,19 @@ mod tests {
             gyro_bias: [gyro_bias, 0.0, 0.0],
             accel_bias: [accel_bias, 0.0, 0.0],
         }
+    }
+
+    #[test]
+    fn handheld_accepts_a_stable_gyro_offset_inside_the_bootstrap_prior() {
+        let limits = DivergenceLimits::handheld();
+        assert_eq!(
+            pose([0.; 3], 0.1, 0.06, 0.08).divergence(None, &limits),
+            None
+        );
+        assert_eq!(
+            pose([0.; 3], 0.1, 0.06, 0.16).divergence(None, &limits),
+            Some(Divergence::GyroBias(0.16))
+        );
     }
 
     #[test]

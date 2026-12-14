@@ -1,12 +1,12 @@
 //! Initialize landmarks from unconnected observations in the window.
 
-use kornia_staging_algebra::Scalar;
 use super::{EstimatorError, FlowObservations, SqrtKeypointVio, cast_pixel};
 use crate::camera::SlamCamera;
-use kornia_staging_3d::pose::triangulate_bearing as triangulate;
 use crate::landmark::{Landmark, StereographicParam};
-use crate::lie::{Se3};
+use crate::lie::Se3;
 use crate::types::{KeypointId, LandmarkId, TimeCamId};
+use kornia_staging_3d::pose::triangulate_bearing as triangulate;
+use kornia_staging_algebra::Scalar;
 use nalgebra::{Vector2, Vector3, Vector4};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,12 +66,49 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             None => *self.ba.get_pose_state_with_lin(frame.t_ns)?.pose(),
         };
         let t_i0_inv = host_pose.inverse();
+        let num_cams = self.ba.calib.t_i_c.len();
+
+        // Collect the live flow frames once (already in ascending `FrameId` order) along with
+        // their body-to-host relative pose `t_i0_i1` so per-observation triangulation avoids
+        // repeated `BTreeMap` lookups and `Se3` multiplies.
+        let flow_frames: Vec<(&FlowObservations, Option<Se3<S>>)> = self
+            .prev_opt_flow_res
+            .values()
+            .map(|other| &**other)
+            .chain(initial_pose.map(|_| frame))
+            .map(|other| {
+                let rel = match initial_pose {
+                    Some(pose) => Some(t_i0_inv * pose),
+                    None => self
+                        .ba
+                        .get_pose_state_with_lin(other.t_ns)
+                        .ok()
+                        .map(|s| t_i0_inv * *s.pose()),
+                };
+                (other, rel)
+            })
+            .collect();
+        let mut kp_obs: Vec<(TimeCamId, usize, Vector2<S>)> =
+            Vec::with_capacity(flow_frames.len() * num_cams);
+        let mut t_0_1_cache: Vec<Option<(Se3<S>, bool)>> =
+            Vec::with_capacity(flow_frames.len() * num_cams);
 
         for (cam_id, ids) in unconnected_obs.iter().enumerate() {
             let tcidl: TimeCamId = TimeCamId::new(frame.t_ns, cam_id);
             let host_keypoints: &BTreeMap<KeypointId, Vector2<f32>> = &frame.cameras[cam_id];
             let cam0: SlamCamera<S> = self.ba.cameras()[cam_id];
             let t_i_c0_inv: Se3<S> = self.ba.calib.t_i_c[cam_id].inverse();
+            t_0_1_cache.clear();
+            for &(_, rel_body) in &flow_frames {
+                for c1 in 0..num_cams {
+                    t_0_1_cache.push(rel_body.map(|t_i0_i1| {
+                        let t_0_1: Se3<S> = t_i_c0_inv * t_i0_i1 * self.ba.calib.t_i_c[c1];
+                        let t: Vector3<S> = t_0_1.translation;
+                        let baseline2: S = t[0] * t[0] + t[1] * t[1] + t[2] * t[2];
+                        (t_0_1, baseline2 >= min_triang_distance2)
+                    }));
+                }
+            }
             for kpt_id in ids {
                 let lm_id: LandmarkId = LandmarkId::from(*kpt_id);
                 // another camera of this frameset may have hosted it
@@ -89,55 +126,47 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                     });
                 };
                 let p0: Vector2<S> = cast_pixel::<S>(p0_pixel);
+                let mut p0_3d: Vector4<S> = Vector4::zeros();
+                if !cam0.unproject(&p0, &mut p0_3d) {
+                    continue;
+                }
+                let p0_bearing = Vector3::new(p0_3d[0], p0_3d[1], p0_3d[2]);
 
-                // Visit every image of this id in the live window in `TimeCamId` order.
-                let mut kp_obs: BTreeMap<TimeCamId, Vector2<S>> = BTreeMap::new();
-                for other in self
-                    .prev_opt_flow_res
-                    .values()
-                    .map(|other| &**other)
-                    .chain(initial_pose.map(|_| frame))
-                {
+                // Visit every image of this id in the live window in exact `TimeCamId` order.
+                kp_obs.clear();
+                for (f_idx, &(other, _)) in flow_frames.iter().enumerate() {
                     for (other_cam, keypoints) in other.cameras.iter().enumerate() {
                         if let Some(pixel) = keypoints.get(kpt_id) {
-                            kp_obs.insert(
+                            kp_obs.push((
                                 TimeCamId::new(other.t_ns, other_cam),
+                                f_idx * num_cams + other_cam,
                                 cast_pixel::<S>(pixel),
-                            );
+                            ));
                         }
                     }
                 }
 
                 let mut accepted: Option<Landmark<S>> = None;
-                for (tcido, p1) in &kp_obs {
-                    // an unprojection the camera rejects skips this
-                    // pair, not the landmark.
-                    let mut p0_3d: Vector4<S> = Vector4::zeros();
-                    let mut p1_3d: Vector4<S> = Vector4::zeros();
-                    let cam1: SlamCamera<S> = self.ba.cameras()[tcido.cam_id];
-                    let valid0: bool = cam0.unproject(&p0, &mut p0_3d);
-                    let valid1: bool = cam1.unproject(p1, &mut p1_3d);
-                    if !valid0 || !valid1 {
+                for &(tcido, cache_idx, ref p1) in &kp_obs {
+                    let Some((t_0_1, ok)) = t_0_1_cache[cache_idx] else {
+                        let mut p1_3d: Vector4<S> = Vector4::zeros();
+                        if !self.ba.cameras()[tcido.cam_id].unproject(p1, &mut p1_3d) {
+                            continue;
+                        }
+                        self.ba.get_pose_state_with_lin(tcido.frame_id)?;
+                        unreachable!("pose missing during precompute now present");
+                    };
+                    if !ok {
                         continue;
                     }
-
-                    let other_pose = match initial_pose {
-                        Some(pose) => pose,
-                        None => *self.ba.get_pose_state_with_lin(tcido.frame_id)?.pose(),
-                    };
-                    let t_i0_i1: Se3<S> = t_i0_inv * other_pose;
-                    let t_0_1: Se3<S> = t_i_c0_inv * t_i0_i1 * self.ba.calib.t_i_c[tcido.cam_id];
-
-                    // Require enough squared translation baseline to triangulate.
-                    let t: Vector3<S> = t_0_1.translation;
-                    let baseline2: S = t[0] * t[0] + t[1] * t[1] + t[2] * t[2];
-                    if baseline2 < min_triang_distance2 {
+                    let mut p1_3d: Vector4<S> = Vector4::zeros();
+                    if !self.ba.cameras()[tcido.cam_id].unproject(p1, &mut p1_3d) {
                         continue;
                     }
 
                     // A refused DLT skips this observation pair.
                     let Some(triangulated): Option<Vector4<S>> = triangulate(
-                        &Vector3::new(p0_3d[0], p0_3d[1], p0_3d[2]),
+                        &p0_bearing,
                         &Vector3::new(p1_3d[0], p1_3d[1], p1_3d[2]),
                         &t_0_1,
                     ) else {
@@ -170,8 +199,8 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                         continue;
                     }
                     self.ba.lmdb.add_landmark(lm_id, &landmark);
-                    for (tcido, pixel) in &kp_obs {
-                        self.ba.lmdb.add_observation(*tcido, lm_id, *pixel)?;
+                    for &(tcido, _, pixel) in &kp_obs {
+                        self.ba.lmdb.add_observation(tcido, lm_id, pixel)?;
                     }
                 }
             }

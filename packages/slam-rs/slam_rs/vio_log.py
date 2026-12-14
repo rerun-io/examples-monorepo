@@ -210,7 +210,7 @@ class VioLogger:
     """The rig position of each fed camera, in :attr:`cameras` order (:attr:`SegmentFeed.camera_positions`): the keypoints
     go on that base camera. Empty: each camera's own index, which is its position on a rig fed whole."""
     base_downscale: int = 1
-    """How much smaller the decoded frames are than the base's (:attr:`RigProfile.downscale`): the keypoints are drawn in
+    """How much smaller the decoded frames are than the base's (:attr:`FeedOptions.downscale`): the keypoints are drawn in
     the base camera's own pixels."""
     columns: ColumnLog = field(default_factory=ColumnLog)
     """The rows not sent yet, and the recording they go to."""

@@ -79,7 +79,7 @@ impl<R: Runtime> GpuCornerScan<R> {
         let geometry = kernels::CellSelectGeometry::new(width, height, &select)?;
         let count = end - first;
         if count > kernels::MAX_CUBES_PER_DIM as usize
-            || !kernels::uses_cell_kernel(select.grid.cell, width, &self.client)
+            || !kernels::uses_cell_kernel(select.grid.cell, &self.client)
         {
             return None;
         }
@@ -191,10 +191,11 @@ impl CornerLaunch {
             arena.bindings()[0],
             (&keys, key_len),
             geometry,
-            first * arena.strides[0],
-            arena.strides[0],
+            first * arena.level0_stride_u16,
+            arena.level0_stride_u16,
             key_stride,
             count,
+            arena.packed_level0,
         );
     }
 }

@@ -76,11 +76,12 @@ def test_a_download_is_skipped_only_when_every_layer_of_its_recordings_is_there(
 
 
 def test_registration_is_dataforges_job() -> None:
-    """The download mirrors dataforge's layer-major layout, so its register tool is the one that runs; slam-rs keeps no copy."""
+    """The download mirrors dataforge's layer-major layout, so its register tool runs in the dataforge env; slam-rs keeps no copy."""
     with (REPO / "pixi.toml").open("rb") as handle:
-        task: dict[str, str | dict[str, str]] = tomllib.load(handle)["feature"]["slam-rs"]["tasks"]["slam-rs-register"]
-    cmd: str | dict[str, str] = task["cmd"]
-    env: str | dict[str, str] = task["env"]
+        features: dict[str, dict[str, dict[str, dict[str, object]]]] = tomllib.load(handle)["feature"]
+    reg_dep: dict[str, object] = features["dataforge"]["tasks"]["_dataforge-register-msd"]
+    cmd: object = reg_dep["cmd"]
+    env: object = reg_dep["env"]
     assert isinstance(cmd, str) and isinstance(env, dict)
     assert "dataforge/tools/apps/register.py msd --device $d" in cmd and "index g2 odyssey" in cmd
     assert env["DATAFORGE_OUTPUT_ROOT"] == "data/msd-rrd"
@@ -110,7 +111,10 @@ def test_one_command_runs_the_whole_demo_in_the_viewer() -> None:
     assert f"--segment {DEMO_CLIP}" in cmd, "the four-camera clip from the gif, not the two-camera smoke clip"
     assert demo["cwd"] == "packages/slam-rs"
     assert str(tasks["slam-rs-catalog-up"]["cmd"]) == "python tools/apps/catalog_up.py", "the lifecycle is Python, not a shell string"
-    assert list(tasks["slam-rs-register"]["depends-on"]) == ["slam-rs-catalog-up"]  # type: ignore[arg-type]
+    assert list(tasks["slam-rs-register"]["depends-on"]) == [  # type: ignore[arg-type]
+        "slam-rs-catalog-up",
+        {"task": "_dataforge-register-msd", "environment": "dataforge"},
+    ]
 
 
 def test_every_tool_task_builds_the_one_gpu_enabled_core_first() -> None:
@@ -128,14 +132,9 @@ def test_every_tool_task_builds_the_one_gpu_enabled_core_first() -> None:
     for name in ("slam-rs-gate", "slam-rs-replay", "slam-rs-demo", "slam-rs-wgpu-test", "slam-rs-robocap-probe", "slam-rs-robocap-fleet", "slam-rs-bench-track"):
         depends: list[str | dict[str, str]] = list(tasks[name]["depends-on"])  # type: ignore[arg-type]
         assert "slam-rs-build" in [dep if isinstance(dep, str) else dep["task"] for dep in depends], name
-    # The run tasks decode with NVDEC by default: they and the core they build live in slam-rs-cuda.
+    # The run tasks decode with NVDEC by default (slam-rs-cuda), but build the core in whichever env runs them,
+    # so `-e slam-rs` stays small and never installs the CUDA env.
     for name in ("slam-rs-replay", "slam-rs-insv-calibrate"):
         assert tasks[name]["default-environment"] == "slam-rs-cuda", name
-        assert list(tasks[name]["depends-on"]) == [{"task": "slam-rs-build", "environment": "slam-rs-cuda"}], name  # type: ignore[arg-type]
+        assert list(tasks[name]["depends-on"]) == ["slam-rs-build"], name  # type: ignore[arg-type]
     assert list(features["slam-rs-nvdec"]["tasks"]["slam-rs-catalog-layer"]["depends-on"]) == ["slam-rs-build"]  # type: ignore[arg-type]
-
-
-def test_the_register_tool_imports_in_this_environment() -> None:
-    """``slam-rs-register`` runs dataforge's register tool in the slam-rs env, so everything it imports must resolve here."""
-    pytest.importorskip("dataforge", reason="dataforge is a Linux-only member; the osx lane registers nothing")
-    importlib.import_module("dataforge.apis.register")

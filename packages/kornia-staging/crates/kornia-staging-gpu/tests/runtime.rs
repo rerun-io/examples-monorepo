@@ -172,4 +172,76 @@ mod absent_gpu {
             },
         );
     }
+
+    #[cfg(all(feature = "wgpu", not(target_os = "macos")))]
+    #[test]
+    fn pipeline_cache_persists_and_recovers_from_corrupt_file() {
+        const NAME: &str = "absent_gpu::pipeline_cache_persists_and_recovers_from_corrupt_file";
+        if case().is_some() {
+            let client = super::gpu_client().unwrap();
+            kornia_staging_gpu::runtime::probe_storage(&client).unwrap();
+            kornia_staging_gpu::runtime::probe_subgroups(&client).unwrap();
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("kornia_gpu_plcache_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_str = dir.to_str().unwrap();
+        // Run children outside the workspace with `XDG_CACHE_HOME` pointed at `dir` so
+        // CubeCL's SPIR-V store does not touch `target/environment` or `~/.cache`.
+        let run_in_dir = |label: &str| {
+            let exe: std::path::PathBuf = std::env::current_exe().unwrap();
+            let mut cmd = Command::new(exe);
+            cmd.current_dir(&dir);
+            run(
+                cmd,
+                NAME,
+                label,
+                &[
+                    ("CUBECL_WGPU_PIPELINE_CACHE_DIR", dir_str),
+                    ("XDG_CACHE_HOME", dir_str),
+                ],
+            )
+        };
+
+        let out_cold = run_in_dir("cold");
+        assert!(!panicked(&out_cold), "{out_cold}");
+        let bins: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "bin"))
+            .collect();
+        assert_eq!(
+            bins.len(),
+            1,
+            "expected 1 pipeline cache file, got {bins:?}"
+        );
+        let cache_file = &bins[0];
+        let valid_len = std::fs::metadata(cache_file).unwrap().len();
+        assert!(valid_len > 0, "cold run left an empty pipeline cache file");
+
+        let out_warm = run_in_dir("warm");
+        assert!(!panicked(&out_warm), "{out_warm}");
+
+        // Overwrite with a small corrupt file (`< empty header`) to verify header validation
+        // resets `saved_len` to 0 and overwrites the file on the next startup.
+        let garbage = vec![0xDEu8; 64];
+        std::fs::write(cache_file, &garbage).unwrap();
+        let out_corrupt = run_in_dir("corrupt");
+        assert!(!panicked(&out_corrupt), "{out_corrupt}");
+        let recovered = std::fs::read(cache_file).unwrap();
+        assert_ne!(
+            recovered, garbage,
+            "corrupt pipeline cache file should be overwritten after fallback"
+        );
+        assert!(
+            recovered.len() as u64 >= valid_len,
+            "recovered cache ({}) should match or exceed cold cache ({valid_len})",
+            recovered.len()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

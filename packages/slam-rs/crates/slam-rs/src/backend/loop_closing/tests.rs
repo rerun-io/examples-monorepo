@@ -4,8 +4,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Arc;
-
 use kornia_image::{Image, ImageSize};
 use nalgebra::{Vector2, Vector3, Vector4};
 
@@ -245,7 +243,7 @@ fn map_config(max_keyframes: usize) -> MapConfig {
 /// The back end on `calib` with these map knobs and `config`'s loop closing.
 fn backend_on(calib: &Calibration<f64>, config: &VioConfig, map: MapConfig) -> MapBackend {
     let rig = crate::backend::BackendRig::new(calib).unwrap();
-    let mut backend = MapBackend::new(config, rig, crate::Backend::Cpu);
+    let mut backend = MapBackend::new(config, rig);
     backend.config = map;
     backend
 }
@@ -290,7 +288,8 @@ fn scene_with(setup: Setup) -> Scene {
     let calib = calibration(cameras);
     let mut rng = Rng::new(7 + cameras as u64);
     let views: Vec<View> = (0..cameras).map(|_| view(&mut rng)).collect();
-    let images = KeyframeImages(Arc::new(views.iter().map(|v| v.image.clone()).collect()));
+    let images =
+        KeyframeImages::from_u16_images(&views.iter().map(|v| v.image.clone()).collect::<Vec<_>>());
     let config = VioConfig {
         backend_loop_closing: loops,
         ..VioConfig::default()
@@ -1005,7 +1004,7 @@ fn two_runs_of_a_large_drift_loop_give_the_same_pose_graph_and_map() {
 fn the_parity_knobs_close_the_same_revisit() {
     let parity = LoopClosingConfig {
         query_cameras: LoopQueryCameras::Cam0,
-        brief_tests: BriefTests::Raw,
+        brief_tests: crate::config::BriefTests::Raw,
         pnp_ransac_fixed_iterations: Some(35),
         pnp_inliers_ratio: 0.0,
         ..LoopClosingConfig::default()
@@ -1147,14 +1146,47 @@ fn an_island_landmark_its_keyframe_never_described_matches_nothing() {
     let keypoints = s.backend.map().keyframe(C).unwrap().keypoints.clone();
     let loops = s.backend.loops.as_mut().unwrap();
     let images = loops.images.remove(&C).unwrap();
-    loops.index(C, &keypoints, &images);
-    let validate = |backend: &mut MapBackend| {
+    let mut orb_scratch: Vec<CamOrbScratch> = (0..keypoints.len())
+        .map(|_| CamOrbScratch::default())
+        .collect();
+    let prepared: Vec<Option<PreparedOrbU8<'_>>> = orb_scratch
+        .iter_mut()
+        .enumerate()
+        .map(|(cam, sc)| images.get(cam).and_then(|img| sc.prepare(img)))
+        .collect();
+    loops.index(C, &keypoints, images.len(), &prepared);
+    let validate = |backend: &MapBackend| {
         let loops = backend.loops.as_ref().unwrap();
-        let mut query = LoopQuery::new(C, &loops.descriptors[&C], &keypoints, &images);
+        let mut query = LoopQuery::new(C, &loops.descriptors[&C], &keypoints, &images, &prepared);
         let initial = loops.initial_matches(&query, A).unwrap();
-        backend.validate(&mut query, A, initial).unwrap()
+        let island: Vec<FrameId> = std::iter::once(A)
+            .chain(backend.graph.top_covisible(A, loops.config.island_size))
+            .collect();
+        let ours = &loops.descriptors[&C];
+        let matching = loops.matching();
+        for &kf in &island {
+            if let Some(described) = loops.descriptors.get(&kf) {
+                let sets: Vec<DescriptorSet> = described
+                    .iter()
+                    .enumerate()
+                    .map(|(cam, by_id)| {
+                        let ids = backend.map.landmarks_in_image(TimeCamId::new(kf, cam));
+                        DescriptorSet::from_ordered(
+                            ids.filter_map(|lm| Some((lm.0, *by_id.get(lm.0)?))),
+                        )
+                    })
+                    .collect();
+                query
+                    .island_matches
+                    .insert(kf, match_cameras(ours, &sets, matching));
+            }
+        }
+        backend
+            .validate_readonly(&query, A, initial, &island)
+            .0
+            .unwrap()
     };
-    let before = validate(&mut s.backend);
+    let before = validate(&s.backend);
     let loops = s.backend.loops.as_mut().unwrap();
     let described = &mut loops.descriptors.get_mut(&C).unwrap()[0];
     let index = described.ids.binary_search(&9_999_999).unwrap_err();
@@ -1166,7 +1198,7 @@ fn an_island_landmark_its_keyframe_never_described_matches_nothing() {
             .map
             .add_observation(hosted, TimeCamId::new(A2, 0), Vector2::new(5.0, 5.0))
     );
-    let after = validate(&mut s.backend);
+    let after = validate(&s.backend);
     assert_eq!(after.stages, before.stages);
 }
 
@@ -1213,11 +1245,8 @@ fn a_candidate_that_failed_after_its_reprojection_pass_leaves_the_next_one_as_it
 #[test]
 fn queued_stamps_past_the_query_cap_lose_their_images_before_the_back_end_takes_them() {
     // Realtime, behind: only the newest `cap` stamps keep their images.
-    let image = || {
-        KeyframeImages(Arc::new(vec![
-            Image::from_size_val([4, 4].into(), 0u16).unwrap(),
-        ]))
-    };
+    let image =
+        || KeyframeImages::from_u16_images(&[Image::from_size_val([4, 4].into(), 0u16).unwrap()]);
     let mut slots = crate::estimator::ImageSlots::new(2);
     let queued: Vec<ImageSlot> = (0..4).map(|_| slots.hold(image())).collect();
     let taken: Vec<bool> = queued.iter().map(|slot| slot.take().is_some()).collect();
@@ -1228,4 +1257,33 @@ fn queued_stamps_past_the_query_cap_lose_their_images_before_the_back_end_takes_
     loops.hold_images(D, &queued[0]);
     assert_eq!(loops.counts().images_stripped, 1);
     assert_eq!(loops.held_images(), 1, "C's images only");
+}
+
+#[test]
+fn near_infinity_landmarks_are_excluded_from_loop_pnp() {
+    // Baseline synthetic revisit passes when landmarks have finite depth.
+    let mut normal = scene(1, 0.05, false, tight(LoopClosingConfig::default()), 100);
+    assert!(normal.backend.detect_loop(C).is_some());
+
+    // Push every map landmark out to 10 km (skybox/horizon): GP3P has no
+    // translation observability, so loop closing must exclude them.
+    let mut skybox = scene(1, 0.05, false, tight(LoopClosingConfig::default()), 100);
+    let far: Vec<StampLandmark> = skybox
+        .backend
+        .map
+        .landmarks()
+        .iter()
+        .map(|(&id, lm)| StampLandmark {
+            id,
+            host: lm.host,
+            direction: lm.direction,
+            inv_dist: 1e-4,
+            obs: lm.obs.clone(),
+        })
+        .collect();
+    skybox.backend.map.merge_landmarks(&far);
+    assert!(
+        skybox.backend.detect_loop(C).is_none(),
+        "skybox landmarks at 10 km must not pass loop PnP"
+    );
 }

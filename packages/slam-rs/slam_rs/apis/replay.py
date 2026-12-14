@@ -17,18 +17,16 @@ import rerun as rr
 from simplecv.catalog_video_reader import DecodeRequest, select_decode_device
 from simplecv.rerun_log_utils import RerunTyroConfig
 
-from slam_rs import BackendRequest, GbaRequest, _core
+from slam_rs import BackendRequest, _core
 from slam_rs.catalog_feed import (
     DEFAULT_WINDOW_S,
-    ROBOCAP_RIG,
     CatalogSegment,
     LocalSegment,
     SegmentFeed,
     SegmentSource,
-    dataset_rig,
     open_segment,
 )
-from slam_rs.catalog_layer import LayerDetail, LayerRun, track_layer
+from slam_rs.catalog_layer import LayerDetail, LayerRun, feed_options, track_layer
 from slam_rs.config import SlamConfig, load_slam_config, overlay_config_text, segment_dataset
 from slam_rs.reference import SMOKE_SEGMENTS, Benchmarks, ReferenceSegment, load_benchmarks, resolved_flow_config
 from slam_rs.tracking import SegmentRun
@@ -45,8 +43,9 @@ class Config:
 
     rr_config: RerunTyroConfig = field(default_factory=RerunTyroConfig)
     """Viewer, save and headless behaviour."""
-    segment: str = SMOKE_SEGMENT
-    """Segment id from ``benchmarks.toml``; also names the IMU parameters used for ``--rrd``."""
+    segment: str | None = None
+    """Segment id (any catalog segment; ``benchmarks.toml`` ones are scored). None replays the smoke panorama. With
+    ``--rrd`` it is required: its dataset prefix picks the VIO config and IMU model the recording runs with."""
     rrd: Path | None = None
     """Local base recording; retains the selected dataset configuration and IMU model."""
     gt_rrd: Path | None = None
@@ -60,6 +59,9 @@ class Config:
     catalog segment."""
     catalog: str | None = None
     """Catalog URL override; defaults to slam.toml. Exclusive with local recording files."""
+    dataset: str | None = None
+    """Catalog dataset that holds the segment, for a catalog that names it differently from slam.toml (e.g.
+    ``dataforge-euroc-small``); None takes ``dataforge-<segment prefix>``. The VIO config still follows the prefix."""
     max_framesets: int | None = None
     """Stop after this many framesets; None replays the whole segment."""
     frame_stride: int = 1
@@ -85,6 +87,9 @@ class Config:
     hash covers the merged text."""
     blank_cameras: tuple[int, ...] = ()
     """Cameras fed black images instead of their frames: a mono-inertial proxy on a stereo recording (:attr:`SegmentFeed.blank_cameras`)."""
+    cameras: tuple[str, ...] | None = None
+    """Cameras to feed, by ``name`` static or ``cam_NN`` id, in this order (e.g. ``cam_00`` for one camera of a rig, mono
+    with its IMU); None feeds slam.toml's choice for the dataset, else every video camera."""
     decode_threads: int = 1
     """PyAV decoder threads per camera stream (CPU decode); the Insta360 lenses decode at about 2.6x real time with 4."""
     map: Literal["off", "offline", "realtime"] | None = None
@@ -97,9 +102,6 @@ class Config:
     gba: bool = True
     """With the map on: run the global BA on the map after loops and PGO (``Vio.finish_map``) and re-anchor the final
     trajectory on its keyframes, drawn under ``/world/runs/slam_rs/gba``. ``--no-gba`` re-anchors on the map as loops and PGO left it. The raw VIO is unchanged."""
-    ba_backend: GbaRequest = "follow"
-    """Where the global BA's PCG runs: ``follow`` takes the frontend's lane (the GPU when the back-end probe passes);
-    ``cpu`` or ``gpu`` choose it outright, for benches and A/B runs."""
     animate_base_rig: bool = False
     """On a segment without ground truth: also move the dataset's rig ``/world/rig_00`` with the final run, as the catalog
     layer does there, so views rooted at the rig follow it when this recording is viewed beside the base alone."""
@@ -114,19 +116,20 @@ def main(config: Config) -> None:
     Args:
         config: Parsed CLI options.
     """
+    if config.segment is None and config.rrd is not None:
+        raise ValueError("--rrd needs --segment: its dataset prefix picks the VIO config and IMU model for the recording")
+    segment_id: str = config.segment or SMOKE_SEGMENT
     settings: SlamConfig = load_slam_config()
     benchmarks: Benchmarks = load_benchmarks(settings)
-    listed: ReferenceSegment | None = next((s for s in benchmarks.segments if s.segment_id == config.segment), None)
-    dataset_name: str = listed.dataset_name if listed is not None else segment_dataset(config.segment)
-    # RoboCap is slam.toml's [robocap] section, not a [[dataset]]: its own VIO config and rig, as the catalog layer reads them.
-    is_robocap: bool = dataset_name == "robocap" and listed is None
+    listed: ReferenceSegment | None = next((s for s in benchmarks.segments if s.segment_id == segment_id), None)
+    dataset_name: str = listed.dataset_name if listed is not None else segment_dataset(segment_id)
     vio_config: _core.VioConfig
     config_text: str
     if listed is not None:
         vio_config, config_text = resolved_flow_config(settings, listed, profile=config.profile)
     else:
-        # vio_config_text refuses an unknown dataset.
-        config_text = settings.robocap_config_text(config.profile) if is_robocap else settings.vio_config_text(dataset_name, profile=config.profile)
+        # RoboCap and ARKitScenes have their own slam.toml sections; any other unknown dataset is refused.
+        config_text = settings.dataset_config_text(dataset_name, profile=config.profile)
         vio_config = _core.VioConfig.from_json(config_text)
     if config.config_overlay is not None:
         config_text = overlay_config_text(config_text, config.config_overlay)
@@ -142,21 +145,23 @@ def main(config: Config) -> None:
     if config.rrd is not None:
         if config.catalog is not None:
             raise ValueError("--catalog and --rrd name two sources for one replay")
+        if config.dataset is not None:
+            raise ValueError("--dataset names a catalog dataset; --rrd reads a local recording")
         source = LocalSegment(config.rrd, config.gt_rrd, config.mask_rrd)
         origin = str(config.rrd)
     else:
         if config.gt_rrd is not None or config.mask_rrd is not None:
             raise ValueError("--gt-rrd and --mask-rrd require --rrd")
         origin = config.catalog or settings.catalog_url
-        source = CatalogSegment(origin, dataset_name, config.segment)
+        source = CatalogSegment(origin, config.dataset or dataset_name, segment_id)
     print(
-        f"replaying {config.segment} ({f'{listed.tier} tier' if listed is not None else 'not in the reference set: ground truth only'}) from {origin}"
+        f"replaying {segment_id} ({f'{listed.tier} tier' if listed is not None else 'not in the reference set: ground truth only'}) from {origin}"
     )
 
     feed: SegmentFeed
     with open_segment(
         source,
-        profile=dataclasses.replace(ROBOCAP_RIG if is_robocap else dataset_rig(settings.dataset(dataset_name)), decode_threads=config.decode_threads),
+        options=feed_options(settings, dataset_name, config.cameras, config.decode_threads),
         frame_stride=config.frame_stride,
         window_s=config.window_s,
         decode_device=select_decode_device(config.decode_device),
@@ -181,8 +186,8 @@ def main(config: Config) -> None:
         # host with no driver, no device or no adapter — and the shim
         # (:func:`slam_rs.apis.run`) is what turns it into one sentence and a
         # non-zero exit rather than a traceback through the feed.
-        vio: _core.Vio = _core.Vio(calibration, vio_config, backend=config.backend, ba_backend=config.ba_backend)
-        print(f"frontend backend: {vio.backend}" + (f" ({_core.gpu_backend})" if vio.gpu else "") + f", GBA lane: {vio.gba_lane}")
+        vio: _core.Vio = _core.Vio(calibration, vio_config, backend=config.backend)
+        print(f"frontend backend: {vio.backend}" + (f" ({_core.gpu_backend})" if vio.gpu else ""))
         rr.send_blueprint(vio_blueprint(feed.camera_positions))
         recording: rr.RecordingStream | None = rr.get_global_data_recording()
         assert recording is not None, "RerunTyroConfig sets up the global recording"

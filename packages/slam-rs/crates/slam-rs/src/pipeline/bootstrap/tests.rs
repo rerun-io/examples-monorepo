@@ -560,3 +560,69 @@ fn a_failed_replay_changes_nothing() {
     );
     assert!(vio.estimator.state().is_none());
 }
+
+#[test]
+fn handheld_start_does_not_accept_implausible_accelerometer_bias() {
+    let mut run = Run::new(-1., BootstrapOptions::default());
+    run.calibration.t_i_c.truncate(1);
+    run.calibration.intrinsics.truncate(1);
+    let config = VioConfig::from_json_str(include_str!(
+        "../../../../../configs/mono_phone_config.json"
+    ))
+    .unwrap();
+    let BootstrapPhase::Running(mut driver) =
+        BootstrapPhase::for_config(&config, &run.calibration).unwrap()
+    else {
+        panic!("expected inertial bootstrap");
+    };
+    for k in 0..=31 {
+        while run.next_imu * 1_000_000 <= k * FRAME_NS + 2_000_000 {
+            let mut sample = run.walk.imu(run.next_imu * 1_000_000);
+            let [x, y, z] = sample.accel.to_array();
+            sample.accel = [x + 0.6, y, z].into();
+            driver.push_imu(sample, super::super::calibrated(&run.calib_f32, &sample));
+            run.next_imu += 1;
+        }
+        if let BootstrapStep::Accepted(start) = driver.push_frame(run.frame(k)).unwrap() {
+            assert!(
+                start.initial.bias_accel.norm() <= 0.3,
+                "{:?}",
+                start.initial
+            );
+        }
+    }
+    assert_eq!(driver.report().attempts.len(), 1);
+}
+
+#[test]
+fn mono_waits_at_rest_and_retains_a_bias_prior() {
+    let mut run = Run::new(
+        5.,
+        BootstrapOptions {
+            window_s: 0.5,
+            ..Default::default()
+        },
+    );
+    run.driver.calibration.t_i_c.truncate(1);
+    for k in 0..=16 {
+        run.imu_through(k);
+        assert!(matches!(
+            run.driver.push_frame(run.frame(k)).unwrap(),
+            BootstrapStep::Buffering
+        ));
+    }
+    assert_eq!(
+        verdict_name(&run.driver.report().attempts[0].verdict),
+        "AtRest"
+    );
+    assert!(run.driver.gyro_bias_prior.is_some());
+}
+
+#[test]
+fn a_single_camera_cannot_start_from_stereo_triangulation() {
+    let mut rig = calibration();
+    rig.t_i_c.truncate(1);
+    rig.intrinsics.truncate(1);
+    let phase = BootstrapPhase::for_config(&VioConfig::default(), &rig).unwrap();
+    assert!(phase.is_running());
+}

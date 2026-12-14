@@ -122,3 +122,51 @@ def test_catalog_components_reduces_namespaced_archetypes() -> None:
     component: CatalogComponent = CatalogComponent.parse("/world/exo/C10095", "rerun.archetypes.Transform3D:mat3x3", True)
 
     assert (component.archetype, component.field, component.component) == ("Transform3D", "mat3x3", "Transform3D:mat3x3")
+
+
+def test_parse_rig_layout_discovers_complete_imus_only() -> None:
+    rows: list[tuple[str, str, bool]] = [
+        ("/world/rig_00/cam_00/pinhole/video", "VideoStream:sample", False),
+        ("/world/rig_00/imu_01/gyro", "Scalars:scalars", False),
+        ("/world/rig_00/imu_01/accel", "Scalars:scalars", False),
+        ("/world/rig_00/imu_00/gyro", "Scalars:scalars", False),
+        ("/preview/world/rig_00/imu_02/gyro", "Scalars:scalars", False),
+        ("/preview/world/rig_00/imu_02/accel", "Scalars:scalars", False),
+    ]
+    layout: CatalogRigLayout = parse_rig_layout(_components(rows))
+    assert layout.imus == (("rig_00", "imu_01"),)
+
+
+def test_read_static_transform_and_rig_poses_from_table() -> None:
+    import numpy as np
+    import pyarrow as pa
+
+    from simplecv.catalog_calibration import read_static_transform, rig_poses_from_table
+
+    # ParentFromChild (default relation=1) is inverted to child_T_parent.
+    table: pa.Table = pa.table(
+        {
+            "/e:Transform3D:quaternion": [[[0.0, 0.0, 0.0, 1.0]]],
+            "/e:Transform3D:translation": [[[1.0, 2.0, 3.0]]],
+        }
+    )
+    tf = read_static_transform(table, "/e")
+    assert tf is not None
+    np.testing.assert_allclose(tf[0], np.eye(3))
+    np.testing.assert_allclose(tf[1], [-1.0, -2.0, -3.0])
+
+    # Temporal rig poses: non-strict drops nulls/non-finite and sorts; strict rejects mismatched masks.
+    pose_table: pa.Table = pa.table(
+        {
+            "video_time": pa.array([30, 10, 20], type=pa.int64()),
+            "/world/rig_00:Transform3D:translation": pa.array([[[3.0, 0.0, 0.0]], [[1.0, 0.0, 0.0]], None], type=pa.list_(pa.list_(pa.float64(), 3))),
+            "/world/rig_00:Transform3D:quaternion": pa.array([[[0.0, 0.0, 0.0, 1.0]], [[0.0, 0.0, 1.0, 0.0]], None], type=pa.list_(pa.list_(pa.float64(), 4))),
+        }
+    )
+    poses = rig_poses_from_table(pose_table)
+    assert poses.t_ns.tolist() == [10, 30]
+    mats = poses.world_from_rig()
+    assert mats.shape == (2, 4, 4)
+    np.testing.assert_allclose(mats[0, :3, 3], [1.0, 0.0, 0.0])
+    np.testing.assert_allclose(mats[0, :3, :3], np.diag([-1.0, -1.0, 1.0]))
+    np.testing.assert_allclose(mats[1, :3, :3], np.eye(3))

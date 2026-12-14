@@ -1,23 +1,38 @@
 //! Catalog replay conversion over borrowed decoder planes.
-use crate::catalog::{Packet, RigProfile};
+use crate::catalog::Packet;
 use anyhow::{Result, bail, ensure};
 use kornia_image::ImageSize;
 use kornia_staging_io::video::{ColorRange, PacketCodec, decode_packets};
+use slam_rs::catalog::VideoCodec;
+
+fn dav1d_library() -> String {
+    std::env::var("SLAM_RS_DAV1D_LIB").unwrap_or_else(|_| {
+        if cfg!(target_os = "macos") {
+            // The conda toolchain gives macOS binaries no rpath, so name the active env's copy.
+            std::env::var("CONDA_PREFIX").map_or("libdav1d.6.dylib".into(), |prefix| {
+                format!("{prefix}/lib/libdav1d.6.dylib")
+            })
+        } else {
+            // The conda toolchain writes the env's lib directory into the binary's RUNPATH.
+            "libdav1d.so.6".into()
+        }
+    })
+}
 
 pub(super) fn decode<'a>(
     packets: &[Packet],
-    profile: &RigProfile,
+    codec: VideoCodec,
+    downscale: u32,
     width: usize,
     height: usize,
     mut output: impl FnMut(usize) -> Option<&'a mut [u8]>,
 ) -> Result<()> {
-    let geometry = LumaConverter::new(ImageSize { width, height }, profile.downscale as usize)?;
-    let library = std::env::var("SLAM_RS_DAV1D_LIB").unwrap_or_else(|_| "libdav1d.so.6".into());
-    // Preserve the catalog's avc1-or-AV1 selection and replay range behavior.
-    let codec = if profile.codec == *b"avc1" {
-        PacketCodec::H264
-    } else {
-        PacketCodec::Av1 { library: &library }
+    let geometry = LumaConverter::new(ImageSize { width, height }, downscale as usize)?;
+    let library = dav1d_library();
+    let codec = match codec {
+        VideoCodec::H264 => PacketCodec::H264,
+        VideoCodec::Av1 => PacketCodec::Av1 { library: &library },
+        VideoCodec::H265 => bail!("H.265 video has no CPU decoder in this build"),
     };
     let count = decode_packets(
         packets.iter().map(|p| p.data.as_ref()),
@@ -55,30 +70,24 @@ const STUDIO_RANGE: [u8; 256] = {
     values
 };
 
-/// Validated output geometry.
 struct LumaConverter {
     output: ImageSize,
     input: ImageSize,
     downscale: usize,
 }
 impl LumaConverter {
-    /// Set output size and integer downscale before decoding.
-    /// # Arguments
-    /// * `output` - destination dimensions.
-    /// * `downscale` - positive integer reduction factor.
-    /// # Errors
-    /// Rejects zero or overflowing geometry.
     fn new(output: ImageSize, downscale: usize) -> Result<Self> {
-        let input = output
+        let Some((width, height)) = output
             .width
             .checked_mul(downscale)
-            .zip(output.height.checked_mul(downscale));
-        let Some((width, height)) = input else {
+            .zip(output.height.checked_mul(downscale))
+        else {
             bail!("geometry overflow");
         };
-        if width == 0 || height == 0 || output.width.checked_mul(output.height).is_none() {
-            bail!("zero or overflowing geometry");
-        }
+        ensure!(
+            width > 0 && height > 0 && output.width.checked_mul(output.height).is_some(),
+            "zero or overflowing geometry"
+        );
         Ok(Self {
             output,
             input: ImageSize { width, height },
@@ -88,9 +97,7 @@ impl LumaConverter {
 
     fn validate_plane(&self, y: &[u8], size: ImageSize, stride: usize) -> Result<()> {
         kornia_staging_io::video::validate_y_plane(y, size, stride)?;
-        if size != self.input {
-            bail!("decoded geometry disagrees with output");
-        }
+        ensure!(size == self.input, "decoded geometry disagrees with output");
         Ok(())
     }
 
@@ -101,31 +108,32 @@ impl LumaConverter {
         full_range: bool,
         out: Option<&mut [u8]>,
     ) -> Result<()> {
-        let size = self.input;
-        if let Some(gray) = out {
-            if gray.len() != self.output.width * self.output.height {
-                bail!("output buffer size mismatch");
-            }
-            if self.downscale > 1 {
-                kornia_staging_imgproc::resize::resize_area_u8_into::<1>(
-                    y,
-                    (size.width, size.height),
-                    stride,
-                    gray,
-                    (self.output.width, self.output.height),
-                )?;
-            } else {
-                for (source, row) in y
-                    .chunks(stride)
-                    .take(size.height)
-                    .zip(gray.chunks_exact_mut(self.output.width))
-                {
-                    if full_range {
-                        row.copy_from_slice(&source[..size.width]);
-                    } else {
-                        for (target, &pixel) in row.iter_mut().zip(source) {
-                            *target = STUDIO_RANGE[usize::from(pixel)];
-                        }
+        let Some(gray) = out else {
+            return Ok(());
+        };
+        ensure!(
+            gray.len() == self.output.width * self.output.height,
+            "output buffer size mismatch"
+        );
+        if self.downscale > 1 {
+            kornia_staging_imgproc::resize::resize_area_u8_into::<1>(
+                y,
+                (self.input.width, self.input.height),
+                stride,
+                gray,
+                (self.output.width, self.output.height),
+            )?;
+        } else {
+            for (source, row) in y
+                .chunks(stride)
+                .take(self.input.height)
+                .zip(gray.chunks_exact_mut(self.output.width))
+            {
+                if full_range {
+                    row.copy_from_slice(&source[..self.input.width]);
+                } else {
+                    for (target, &pixel) in row.iter_mut().zip(source) {
+                        *target = STUDIO_RANGE[usize::from(pixel)];
                     }
                 }
             }
@@ -164,17 +172,20 @@ mod tests {
             .into(),
         }];
         for downscale in [1, 2] {
-            let profile = RigProfile {
-                downscale,
-                ..slam_rs::catalog_timing::ROBOCAP
-            };
             let width = 16 / downscale as usize;
             let mut pixels = vec![0; width * width];
             let mut destination = Some(pixels.as_mut_slice());
-            decode(&packets, &profile, width, width, |index| {
-                assert_eq!(index, 0);
-                destination.take()
-            })?;
+            decode(
+                &packets,
+                VideoCodec::H264,
+                downscale,
+                width,
+                width,
+                |index| {
+                    assert_eq!(index, 0);
+                    destination.take()
+                },
+            )?;
             assert!(destination.is_none());
             assert_eq!(pixels, vec![16; width * width]);
         }

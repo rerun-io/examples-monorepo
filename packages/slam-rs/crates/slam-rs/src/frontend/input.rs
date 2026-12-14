@@ -26,28 +26,80 @@ impl std::fmt::Debug for PackedImages {
 impl PackedImages {
     /// Copy validated visible rows directly into the reusable upload buffer. With `half`, the frontend sees each
     /// view reduced by two; the bytes stay full size and the device or the host reduces them.
+    #[cfg(test)]
     pub(crate) fn fill(&mut self, views: &[ImageView<'_>], half: bool) {
-        let mut bytes = std::mem::take(&mut self.bytes)
-            .try_into_mut()
-            .unwrap_or_else(|bytes| bytes::BytesMut::with_capacity(bytes.len()));
-        bytes.clear();
+        self.fill_with_pool(views, half, None);
+    }
+
+    /// Parallel variant of [`Self::fill`] that copies multi-camera views concurrently across `pool`.
+    pub(crate) fn fill_with_pool(
+        &mut self,
+        views: &[ImageView<'_>],
+        half: bool,
+        pool: Option<&crate::frontend::parallel::WorkPool>,
+    ) {
         self.frames.clear();
         self.host
             .resize_with(views.len(), || Mutex::new(image::empty()));
+        let mut total = 0usize;
         for view in views {
             self.frames.push((
                 ImageSize {
                     width: view.width,
                     height: view.height,
                 },
-                bytes.len(),
+                total,
             ));
-            for row in 0..view.height {
-                let start = row * view.stride;
-                bytes.extend_from_slice(&view.data[start..start + view.width]);
+            total += view.width * view.height;
+        }
+        let aligned = total.next_multiple_of(4);
+        let mut bytes = std::mem::take(&mut self.bytes)
+            .try_into_mut()
+            .unwrap_or_else(|_| bytes::BytesMut::with_capacity(aligned));
+        if bytes.len() < aligned {
+            bytes.resize(aligned, 0);
+        } else {
+            bytes.truncate(aligned);
+            if aligned > total {
+                bytes[total..aligned].fill(0);
             }
         }
-        bytes.resize(bytes.len().next_multiple_of(4), 0);
+        let copy_one = |dst: &mut [u8], view: &ImageView<'_>| {
+            if view.stride == view.width {
+                dst.copy_from_slice(&view.data[..view.width * view.height]);
+            } else {
+                for (row, dst_row) in dst.chunks_exact_mut(view.width).enumerate() {
+                    let start = row * view.stride;
+                    dst_row.copy_from_slice(&view.data[start..start + view.width]);
+                }
+            }
+        };
+        if views.len() >= 2
+            && total >= 65_536
+            && let Some(tp) = pool.and_then(crate::frontend::parallel::WorkPool::thread_pool)
+        {
+            use rayon::prelude::*;
+            let mut rest = &mut bytes[..total];
+            let mut slices: Vec<&mut [u8]> = Vec::with_capacity(views.len());
+            for view in views {
+                let (head, tail) = rest.split_at_mut(view.width * view.height);
+                slices.push(head);
+                rest = tail;
+            }
+            tp.install(|| {
+                slices
+                    .par_iter_mut()
+                    .zip(views.par_iter())
+                    .for_each(|(dst, view)| copy_one(dst, view));
+            });
+        } else {
+            let mut offset = 0usize;
+            for view in views {
+                let len = view.width * view.height;
+                copy_one(&mut bytes[offset..offset + len], view);
+                offset += len;
+            }
+        }
         self.bytes = bytes.freeze();
         self.half = half;
     }
@@ -63,7 +115,56 @@ impl PackedImages {
     }
     #[cfg(feature = "gpu-core")]
     pub(crate) fn same_pixels(&self, other: &Self) -> bool {
-        self.frames == other.frames && self.half == other.half && self.bytes == other.bytes
+        self.frames == other.frames
+            && self.half == other.half
+            && ((self.bytes.as_ptr() == other.bytes.as_ptr()
+                && self.bytes.len() == other.bytes.len())
+                || self.bytes == other.bytes)
+    }
+
+    /// True when `views` carry the exact pixels already packed into `self`, without copying.
+    #[cfg(feature = "gpu-core")]
+    pub(crate) fn matches_views(&self, views: &[ImageView<'_>], half: bool) -> bool {
+        self.half == half
+            && self.frames.len() == views.len()
+            && self
+                .frames
+                .iter()
+                .zip(views)
+                .all(|(&(size, offset), view)| {
+                    let len = size.width * size.height;
+                    size.width == view.width
+                        && size.height == view.height
+                        && self.bytes.get(offset..offset + len).is_some_and(|packed| {
+                            if view.stride == view.width {
+                                packed == &view.data[..len]
+                            } else {
+                                packed
+                                    .chunks_exact(size.width)
+                                    .zip(view.data.chunks_exact(view.stride))
+                                    .all(|(p, s)| p == &s[..size.width])
+                            }
+                        })
+                })
+    }
+
+    /// O(1) shallow clone sharing the underlying `bytes::Bytes` allocation.
+    #[cfg(feature = "gpu-core")]
+    pub(crate) fn clone_packed(&self) -> Self {
+        let mut host = Vec::with_capacity(self.frames.len());
+        host.resize_with(self.frames.len(), || Mutex::new(image::empty()));
+        Self {
+            bytes: self.bytes.clone(),
+            frames: self.frames.clone(),
+            host,
+            half: self.half,
+        }
+    }
+
+    /// Share the packed 8-bit frame bytes for zero-copy keyframe retention when full-resolution.
+    #[cfg(feature = "backend")]
+    pub(crate) fn packed_u8_frames(&self) -> Option<(bytes::Bytes, Vec<(ImageSize, usize)>)> {
+        (!self.half && !self.frames.is_empty()).then(|| (self.bytes.clone(), self.frames.clone()))
     }
 }
 
@@ -145,6 +246,18 @@ impl<'a> FrameImage<'a> {
     pub fn height(self) -> usize {
         self.size().height
     }
+    /// Direct packed 8-bit grayscale view when full-resolution packed bytes are retained.
+    pub fn as_u8_slice(self) -> Option<(&'a [u8], usize, usize)> {
+        match self.source {
+            FrameSource::Packed {
+                full,
+                half: false,
+                bytes,
+                ..
+            } => Some((bytes, full.width, full.height)),
+            _ => None,
+        }
+    }
     /// Materialize only for a host operation, retaining its allocation.
     pub fn with_dense<T>(
         self,
@@ -198,10 +311,21 @@ impl FrameStorage {
         }
     }
     /// Retain a frameset; with `half` the frontend sees every view reduced by two.
+    #[cfg(test)]
     pub(crate) fn fill(
         &mut self,
         views: &[ImageView<'_>],
         half: bool,
+    ) -> Result<(), image::IngestError> {
+        self.fill_with_pool(views, half, None)
+    }
+
+    /// Parallel variant of [`Self::fill`] for multi-camera rigs.
+    pub(crate) fn fill_with_pool(
+        &mut self,
+        views: &[ImageView<'_>],
+        half: bool,
+        pool: Option<&crate::frontend::parallel::WorkPool>,
     ) -> Result<(), image::IngestError> {
         match self {
             Self::Dense(images) => {
@@ -211,11 +335,26 @@ impl FrameStorage {
                 } else {
                     image::fill_from_u8_strided_unchecked
                 };
-                for (image, view) in images.iter_mut().zip(views) {
-                    fill(image, view.data, view.width, view.height, view.stride)?;
+                if views.len() >= 2
+                    && let Some(tp) =
+                        pool.and_then(crate::frontend::parallel::WorkPool::thread_pool)
+                {
+                    use rayon::prelude::*;
+                    tp.install(|| {
+                        images
+                            .par_iter_mut()
+                            .zip(views.par_iter())
+                            .try_for_each(|(image, view)| {
+                                fill(image, view.data, view.width, view.height, view.stride)
+                            })
+                    })?;
+                } else {
+                    for (image, view) in images.iter_mut().zip(views) {
+                        fill(image, view.data, view.width, view.height, view.stride)?;
+                    }
                 }
             }
-            Self::Packed(images) => images.fill(views, half),
+            Self::Packed(images) => images.fill_with_pool(views, half, pool),
         }
         Ok(())
     }

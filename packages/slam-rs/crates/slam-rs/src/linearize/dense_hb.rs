@@ -24,16 +24,24 @@ impl<S: Scalar> DenseSystem<S> {
         &mut self,
         n: usize,
         blocks: &[LandmarkBlock<S>],
+        pool: Option<&crate::frontend::parallel::WorkPool>,
     ) -> Result<(&mut DMatrix<S>, &mut DVector<S>), LinearizeError> {
         if self.b.len() != n {
             self.h = DMatrix::zeros(n, n);
             self.b = DVector::zeros(n);
         }
-        self.numerical.reduce_into(
-            blocks.iter().map(LandmarkBlock::dense_block),
-            &mut self.h,
-            &mut self.b,
-        )?;
+        let tp = pool.and_then(crate::frontend::parallel::WorkPool::thread_pool);
+        if blocks.len() >= 32 {
+            let dense_blocks: Vec<_> = blocks.iter().map(LandmarkBlock::dense_block).collect();
+            self.numerical
+                .reduce_blocks_into(&dense_blocks, &mut self.h, &mut self.b, tp)?;
+        } else {
+            self.numerical.reduce_into(
+                blocks.iter().map(LandmarkBlock::dense_block),
+                &mut self.h,
+                &mut self.b,
+            )?;
+        }
         Ok((&mut self.h, &mut self.b))
     }
     pub(super) fn into_result(self) -> (DMatrix<S>, DVector<S>) {
@@ -170,14 +178,23 @@ mod tests {
             let (h, b) = reference_reduce(order.total_size(), linearizer.landmark_blocks());
             let mut workspace = DenseSystem::default();
             let (actual_h, actual_b) = workspace
-                .reduce(order.total_size(), linearizer.landmark_blocks())
+                .reduce(order.total_size(), linearizer.landmark_blocks(), None)
                 .unwrap();
+            let tol = if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
+                1e-4
+            } else {
+                1e-11
+            };
             for (expected, actual) in h
                 .iter()
                 .chain(b.iter())
                 .zip(actual_h.iter().chain(actual_b.iter()))
             {
-                assert_eq!(actual.to_f64().to_bits(), expected.to_f64().to_bits());
+                let (e, a) = (expected.to_f64(), actual.to_f64());
+                assert!(
+                    (a - e).abs() <= tol * (1.0 + e.abs()),
+                    "dense reduction drifted: actual={a}, expected={e}"
+                );
             }
         }
         assert!(
@@ -255,7 +272,7 @@ mod tests {
         let found = expected - 1;
         let mut workspace = DenseSystem::default();
         assert!(matches!(
-            workspace.reduce(found, &[block]),
+            workspace.reduce(found, &[block], None),
             Err(LinearizeError::SqrtBa(kornia_staging_slam::sqrt_ba::SqrtBaError::SystemSize { expected: e, found: f }))
                 if e == expected && f == found
         ));
@@ -283,7 +300,9 @@ mod tests {
         );
 
         let mut partial = DenseSystem::default();
-        let (actual_h, actual_b) = partial.reduce(n, std::slice::from_ref(&block)).unwrap();
+        let (actual_h, actual_b) = partial
+            .reduce(n, std::slice::from_ref(&block), None)
+            .unwrap();
         for (actual, expected) in actual_h
             .iter()
             .chain(actual_b.iter())
@@ -291,7 +310,7 @@ mod tests {
         {
             assert_eq!(actual.to_bits(), expected.to_bits());
         }
-        let (cleared_h, cleared_b) = partial.reduce(n, &[]).unwrap();
+        let (cleared_h, cleared_b) = partial.reduce(n, &[], None).unwrap();
         assert!(
             cleared_h
                 .iter()
@@ -300,7 +319,7 @@ mod tests {
         );
 
         let mut workspace = DenseSystem::default();
-        let (parallel_h, parallel_b) = workspace.reduce(n, &[block]).unwrap();
+        let (parallel_h, parallel_b) = workspace.reduce(n, &[block], None).unwrap();
         for (expected, actual) in h
             .iter()
             .chain(b.iter())

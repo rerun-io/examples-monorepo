@@ -743,6 +743,8 @@ fn six_encoders_close_together_before_any_is_drained() -> Result<(), LogError> {
             program: "sh".into(),
             args: vec!["-c".into(), "cat >/dev/null; sleep 0.25".into()],
             size: SMALL_SIZE,
+            codec: kornia_staging_io::video::Codec::H264,
+            env: Vec::new(),
         },
         ..LoggerConfig::default()
     };

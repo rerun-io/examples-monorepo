@@ -18,7 +18,7 @@ use crate::frame::Luma;
 use crate::frame::NUM_CAMERAS;
 use crate::hands::HandFrameResult;
 use crate::sched::FrameTimings;
-use kornia_staging_io::video::H264Encoder;
+use kornia_staging_io::video::ProcessEncoder;
 
 /// A frameset as the worker holds it.
 pub(super) struct FrameItem {
@@ -112,7 +112,7 @@ pub(super) fn luma_blob(luma: &Luma) -> rerun::encodings::Blob {
 }
 
 pub(super) struct EncoderState {
-    pub(super) encoder: H264Encoder,
+    pub(super) encoder: ProcessEncoder,
     pub(super) cpu_seconds: f64,
 }
 
@@ -219,9 +219,9 @@ impl Worker {
                     } else {
                         if encoder.encoder.frames_in() % 30 == 0
                             && let Some(seconds) = process_cpu_seconds(encoder.encoder.process_id())
-                            {
-                                encoder.cpu_seconds = seconds;
-                            }
+                        {
+                            encoder.cpu_seconds = seconds;
+                        }
                     }
                 }
             }

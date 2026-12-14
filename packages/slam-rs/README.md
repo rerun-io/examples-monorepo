@@ -43,9 +43,12 @@ pixi run -e slam-rs slam-rs-gate --tier release    # three longer clips; --tier 
 pixi run -e slam-rs slam-rs-gate --backend cpu     # the same clips on the CPU lane
 pixi run -e slam-rs slam-rs-replay --segment <id>                                 # any segment's layer in the viewer
 pixi run -e slam-rs-cuda slam-rs-catalog-layer --segment <id> --output-dir <dir>   # the same layer, registered as slam_rs
-pixi run -e slam-rs slam-rs-replay --rrd base.rrd --gt-rrd gt.rrd                 # your own recording, no catalog
-pixi run -e slam-rs slam-rs-replay --rrd base.rrd --mask-entity people_mask --mask-rrd masks.rrd  # no features on masked pixels
+pixi run -e slam-rs slam-rs-replay --segment <id> --rrd base.rrd --gt-rrd gt.rrd  # your own recording, no catalog
+pixi run -e slam-rs slam-rs-replay --segment <id> --rrd base.rrd --mask-entity people_mask --mask-rrd masks.rrd  # no features on masked pixels
 ```
+
+With `--rrd`, `--segment` names the recording's dataset (its prefix, e.g. `msd-g2__...`), which picks the VIO
+config and IMU model; tasks run in `packages/slam-rs`, so give file paths relative to it or absolute.
 
 Segmentation masks (people, the operator, a selfie stick) keep the frontend off moving pixels. The mask layer has, per
 camera, a `SegmentationImage` at `<camera>/pinhole/<name>` (nonzero = masked) at the resolution it was computed at,
@@ -67,10 +70,12 @@ every machine.
 The gate prints the ATE beside the baseline and pass or fail; on a host that
 recorded no baseline the speed clause is reported, not gated. `slam-rs-serve`
 starts the catalog by hand in its own terminal; registrations live in memory,
-so register again after a restart. On macOS use `-e slam-rs-osx`: the core,
-the GPU frontend and the `--rrd` replay work there, the catalog step does not,
-because registration goes through dataforge, which is Linux only. More in
-[docs/reproduce.md](docs/reproduce.md).
+so register again after a restart. On macOS use `-e slam-rs-osx` for the Rust
+side: the core, its Metal GPU frontend and the catalog replay CLI
+([crates/slam-rs-cli](crates/slam-rs-cli/README.md)) against a catalog on another
+host. The Python tools (demo, replay, gate, catalog layer) and registration import
+dataforge, which is Linux only, and the env has no `hf` CLI for the downloads, so
+those run on Linux. More in [docs/reproduce.md](docs/reproduce.md).
 
 ```mermaid
 flowchart TB
@@ -166,7 +171,8 @@ The **GPU lane** runs the frontend as CubeCL kernels through wgpu, and it is
 the default: every tool asks `slam_rs::select_backend` (the Rust CLI directly,
 the Python tools through `slam_rs._core`) and gets the GPU when the host can run
 it. `--backend cpu` selects the **CPU lane**. The GPU lane's estimator runs on
-one CPU thread; the CPU lane can use its work pool. Both lanes are checked
+one CPU thread; the CPU lane can use its work pool. The global BA at the end
+of a sequence runs on the CPU on both lanes. Both lanes are checked
 against the same trajectory accuracy gates, each against its own baselines.
 The core crate keeps the `gpu-wgpu` cargo feature off by default, so wasm, iOS
 and embedded builds stay CPU-only; the pixi build task, the Python package and

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/kornia-staging-sensors", "crates/kornia-staging-io", "crates/kornia-staging-sensor-iio", "crates/kornia-staging-3d", "crates/kornia-staging-imgproc", "crates/kornia-staging-algebra", "crates/kornia-staging-slam", "crates/kornia-staging-gpu", "crates/kornia-staging-bow"]
 default-members = ["crates/kornia-staging-sensors", "crates/kornia-staging-3d", "crates/kornia-staging-imgproc", "crates/kornia-staging-algebra", "crates/kornia-staging-slam", "crates/kornia-staging-bow"]
 
-exclude = ["golden", "target/patch/cubecl-wgpu-0.11.0-pre.3", "target/patch/cubecl-common-0.11.0-pre.3", "target/patch/cubecl-spirv-0.11.0-pre.3"]
+exclude = ["golden", "target/patch/cubecl-wgpu-0.11.0-pre.3", "target/patch/cubecl-common-0.11.0-pre.3", "target/patch/cubecl-spirv-0.11.0-pre.3", "target/patch/kornia-rs-4414701"]
 
 [workspace.package]
 version = "0.1.0"
@@ -25,21 +25,20 @@ kornia-staging-io = { path = "crates/kornia-staging-io" }
 cc = "1"
 libc = "0.2"
 tempfile = "3"
-kornia-image = { version = "0.2", default-features = false }
-kornia-imgproc = { version = "0.2", default-features = false }
-kornia-3d = { version = "0.2", default-features = false }
+kornia-image = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579", default-features = false }
+kornia-imgproc = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579", default-features = false }
+kornia-3d = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579", default-features = false }
 # Must stay on kornia-3d's rand major: kornia_3d::ransac::UniformSampler<R: rand::Rng>.
 rand = { version = "0.10", default-features = false }
-kornia-algebra = { version = "0.2", default-features = false }
-kornia-tensor = { version = "0.2", default-features = false }
-kornia-bow = "0.2"
+kornia-algebra = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579", default-features = false }
+kornia-tensor = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579", default-features = false }
+kornia-bow = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579" }
 thiserror = "2"
 nalgebra = "0.35"
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 kornia-staging-algebra = { path = "crates/kornia-staging-algebra" }
-kornia-staging-slam = { path = "crates/kornia-staging-slam" }
 rayon = "1.12"
 # Inherit these only in member dev-dependencies.
 approx = "0.5"
@@ -54,3 +53,12 @@ unsafe_code = "warn"
 cubecl-wgpu = { path = "target/patch/cubecl-wgpu-0.11.0-pre.3" }
 cubecl-common = { path = "target/patch/cubecl-common-0.11.0-pre.3" }
 cubecl-spirv = { path = "target/patch/cubecl-spirv-0.11.0-pre.3" }
+
+[patch."https://github.com/kornia/kornia-rs"]
+kornia-3d = { path = "target/patch/kornia-rs-4414701/crates/kornia-3d" }
+kornia-algebra = { path = "target/patch/kornia-rs-4414701/crates/kornia-algebra" }
+kornia-bow = { path = "target/patch/kornia-rs-4414701/crates/kornia-bow" }
+kornia-image = { path = "target/patch/kornia-rs-4414701/crates/kornia-image" }
+kornia-imgproc = { path = "target/patch/kornia-rs-4414701/crates/kornia-imgproc" }
+kornia-oxide-kernels = { path = "target/patch/kornia-rs-4414701/crates/kornia-oxide-kernels" }
+kornia-tensor = { path = "target/patch/kornia-rs-4414701/crates/kornia-tensor" }

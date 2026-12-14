@@ -1,7 +1,6 @@
 //! RootSLAM's exported GBA problems (rootba `bal` input) and rootba's logs,
-//! read at test time; shared by the CPU golden (`gba_rootba_export.rs`) and the
-//! device lane's band and speed lanes (`kornia-staging-gpu/tests/gba_lanes.rs`)
-//! and a consumer's driver golden, each through `#[path]`.
+//! read at test time; shared by the CPU golden (`gba_rootba_export.rs`) and a
+//! consumer's driver golden, each through `#[path]`.
 //! Assets: `<runs>/<SEQ>/map/{map,pose_graph}.json` and
 //! `output.<SEQ>.{balpgf,balpgd}.log` (default runs root in `runs_root`,
 //! override `GBA_EXPORT_RUNS`), and the RootSLAM Basalt calibrations (default
@@ -12,11 +11,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use kornia_staging_3d::camera::{formats::BasaltCamera, CameraModelKind};
-use kornia_staging_algebra::{
-    lie::{RigidTransform, Rotation3},
-    Scalar,
-};
+use kornia_staging_3d::camera::CameraModelKind;
+use kornia_staging_algebra::Scalar;
+
+use kornia_staging_3d::camera::formats::BasaltCamera;
+use kornia_staging_algebra::lie::{RigidTransform, Rotation3};
 use kornia_staging_slam::sqrt_ba::{
     GbaCamera, GbaLandmark, GbaObservation, GbaProblem, GbaRigCamera, RelPoseConstraint,
 };
@@ -258,7 +257,6 @@ pub fn rootba_run(seq: &str, variant: &str) -> RootbaRun {
 pub struct Export {
     pub problem: GbaProblem<f64>,
     pub rig: Vec<GbaRigCamera<f32, ExportCamera<f32>>>,
-    pub rig64: Vec<GbaRigCamera<f64, ExportCamera<f64>>>,
 }
 
 fn export_rig<S: Scalar + for<'de> Deserialize<'de>>(
@@ -343,7 +341,7 @@ pub fn load(seq: &str) -> Export {
             (a != b).then(|| RelPoseConstraint::with_sigmas(a, b, pose7(&e.a_from_b), 0.05, 0.01))
         })
         .collect();
-    let (rig, rig64) = (export_rig(&calib), export_rig(&calib));
+    let rig = export_rig(&calib);
     let mut problem = GbaProblem {
         imu_from_world,
         landmarks,
@@ -364,9 +362,5 @@ pub fn load(seq: &str) -> Export {
         dropped.observations,
         landmarks - dropped.kept_landmarks.len()
     );
-    Export {
-        problem,
-        rig,
-        rig64,
-    }
+    Export { problem, rig }
 }

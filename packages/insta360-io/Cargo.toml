@@ -15,9 +15,9 @@ publish = false
 
 [workspace.dependencies]
 insta360-io-core = { path = "crates/insta360-io-core" }
-kornia-image = { version = "0.2", default-features = false }
+kornia-image = { git = "https://github.com/kornia/kornia-rs", rev = "4414701b88d37b5b86cf2a37b94ae87e75225579", default-features = false }
 kornia-staging-3d = { path = "../kornia-staging/crates/kornia-staging-3d" }
-kornia-staging-imgproc = { path = "../kornia-staging/crates/kornia-staging-imgproc" }
+kornia-staging-imgproc = { path = "../kornia-staging/crates/kornia-staging-imgproc", default-features = false }
 kornia-staging-io = { path = "../kornia-staging/crates/kornia-staging-io" }
 nalgebra = "0.35"
 numpy = "0.29"

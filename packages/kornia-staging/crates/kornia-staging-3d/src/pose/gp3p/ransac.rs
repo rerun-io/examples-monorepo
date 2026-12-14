@@ -219,11 +219,12 @@ fn draw_hypotheses(
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut drawn: Vec<GeneralizedCorrespondence> = Vec::with_capacity(sampling.size());
     let mut models: Vec<Gp3pPose> = Vec::with_capacity(super::MAX_SOLUTIONS);
-    let mut inliers: Vec<bool> = Vec::with_capacity(n);
     let mut best: Option<(Gp3pPose, Vec<bool>)> = None;
     let mut best_count: Option<usize> = None;
     let mut cap = max_iters;
     let mut iterations: u32 = 0;
+    let use_fast_cos = threshold > 0.0 && threshold < 1.0;
+    let cos_min_sq = (1.0 - threshold) * (1.0 - threshold);
     while iterations < cap {
         drawn.clear();
         drawn.extend(
@@ -234,18 +235,52 @@ fn draw_hypotheses(
         models.clear();
         sampling.hypotheses(&drawn, &mut models);
         for model in &models {
-            inliers.clear();
-            inliers.extend(
-                correspondences
+            let needed = best_count.map_or(0, |b| b + 1);
+            let mut count = 0usize;
+            if use_fast_cos {
+                // Precompute R^T and (-R^T * t) once per hypothesis instead of per correspondence.
+                let rt = model.rotation.transpose();
+                let neg_rt_t = -(rt * model.translation);
+                for (idx, c) in correspondences.iter().enumerate() {
+                    let v = rt * c.point + neg_rt_t - c.origin;
+                    let dot = v.dot(&c.bearing);
+                    let norm_sq = v.norm_squared();
+                    if dot > 0.0 && dot * dot > cos_min_sq * norm_sq {
+                        count += 1;
+                    }
+                    // Branch-and-bound: stop once remaining points cannot beat `best_count`.
+                    if count + (n - 1 - idx) < needed {
+                        break;
+                    }
+                }
+            } else {
+                for (idx, c) in correspondences.iter().enumerate() {
+                    if c.angular_residual(model) < threshold {
+                        count += 1;
+                    }
+                    if count + (n - 1 - idx) < needed {
+                        break;
+                    }
+                }
+            }
+            if best_count.is_none_or(|b| count > b) {
+                // Confirm exact inlier mask with `angular_residual` when a new best model lands.
+                let mask: Vec<bool> = correspondences
                     .iter()
-                    .map(|c| c.angular_residual(model) < threshold),
-            );
-            let count = inliers.iter().filter(|&&is_in| is_in).count();
-            if best_count.is_none_or(|best| count > best) {
-                best_count = Some(count);
-                best = Some((*model, inliers.clone()));
-                if count > 0 {
-                    cap = adaptive_cap(count as f64 / n as f64, sampling.size(), confidence, cap);
+                    .map(|c| c.angular_residual(model) < threshold)
+                    .collect();
+                let exact_count = mask.iter().filter(|&&is_in| is_in).count();
+                if best_count.is_none_or(|b| exact_count > b) {
+                    best_count = Some(exact_count);
+                    best = Some((*model, mask));
+                    if exact_count > 0 {
+                        cap = adaptive_cap(
+                            exact_count as f64 / n as f64,
+                            sampling.size(),
+                            confidence,
+                            cap,
+                        );
+                    }
                 }
             }
         }

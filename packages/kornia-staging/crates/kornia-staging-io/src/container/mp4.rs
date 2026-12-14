@@ -36,9 +36,10 @@ pub struct Sample {
 }
 
 /// The video codec of a track.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VideoCodec {
     /// H.264 / AVC (`avc1`, `avc3`).
+    #[default]
     H264,
     /// H.265 / HEVC (`hvc1`, `hev1`).
     H265,

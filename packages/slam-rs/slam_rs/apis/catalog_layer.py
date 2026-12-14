@@ -13,15 +13,13 @@ from simplecv.run_record import RunStart, start_run, write_run_record
 
 from slam_rs import BackendRequest, _core
 from slam_rs.catalog_feed import (
-    ROBOCAP_RIG,
     CatalogSegment,
-    RigProfile,
+    FeedOptions,
     SegmentFeed,
-    dataset_rig,
     open_segment,
     resolve_catalog_segments,
 )
-from slam_rs.catalog_layer import POSE_SOURCE, LayerDetail, LayerRun, track_layer
+from slam_rs.catalog_layer import POSE_SOURCE, LayerDetail, LayerRun, feed_options, track_layer
 from slam_rs.config import CATALOG_URL_ENV, SlamConfig, load_slam_config, segment_dataset
 from slam_rs.tracking import SegmentRun
 
@@ -36,6 +34,9 @@ class Config:
     """This dataset's results directory, visible at the same path to this host and the catalog server."""
     catalog: str | None = None
     """Catalog URL; defaults to slam.toml."""
+    dataset: str | None = None
+    """Catalog dataset that holds the segment, for a catalog that names it differently from slam.toml (e.g.
+    ``dataforge-euroc-small``); None takes ``dataforge-<segment prefix>``. The VIO config still follows the prefix."""
     profile: Literal["fast", "reference"] = "fast"
     """Estimator configuration profile."""
     backend: BackendRequest = "auto"
@@ -45,6 +46,9 @@ class Config:
     detail: LayerDetail = "full"
     """``full``: the layer also holds what the run saw frameset by frameset (keypoints, window, landmarks, map, counters),
     from the same single run; ``poses``: both runs' paths alone."""
+    cameras: tuple[str, ...] | None = None
+    """Cameras to feed, by ``name`` static or ``cam_NN`` id, in this order (e.g. ``cam_00`` for one camera of a rig, mono
+    with its IMU); None feeds slam.toml's choice for the dataset, else every video camera."""
     mask_entity: str | None = None
     """Segmentation masks, read from a layer of the segment: the name of each camera's mask entity under its ``pinhole``
     (e.g. ``people_mask`` reads ``<camera>/pinhole/people_mask``). The frontend neither detects nor keeps tracks where a
@@ -57,12 +61,11 @@ def main(config: Config) -> None:
         raise ValueError("segment ID must not contain path separators")
     settings: SlamConfig = load_slam_config()
     dataset_name: str = segment_dataset(config.segment)
-    is_robocap: bool = dataset_name == "robocap"
-    rig_profile: RigProfile = ROBOCAP_RIG if is_robocap else dataset_rig(settings.dataset(dataset_name))
+    options: FeedOptions = feed_options(settings, dataset_name, config.cameras)
     catalog_url: str = config.catalog or settings.catalog_url
     run_start: RunStart = start_run(dataclasses.replace(config, catalog=catalog_url), source=Path(__file__), environment=(CATALOG_URL_ENV,))
     # One manifest query resolves the dataset handle that open_segment and the final register share.
-    segment: CatalogSegment = resolve_catalog_segments((CatalogSegment(catalog_url, dataset_name, config.segment),))[0]
+    segment: CatalogSegment = resolve_catalog_segments((CatalogSegment(catalog_url, config.dataset or dataset_name, config.segment),))[0]
     dataset: DatasetEntry | None = segment.dataset
     if dataset is None:
         raise ValueError(f"{config.segment}: catalog resolution returned no dataset handle")
@@ -71,9 +74,9 @@ def main(config: Config) -> None:
     print(f"Loading {config.segment}: video index, then chunked reads, decode={decode_device}", flush=True)
     started: float = perf_counter()
     feed: SegmentFeed
-    with open_segment(segment, profile=rig_profile, decode_device=decode_device, include_ground_truth=False, mask_entity=config.mask_entity) as feed:
+    with open_segment(segment, options=options, decode_device=decode_device, include_ground_truth=False, mask_entity=config.mask_entity) as feed:
         load_s: float = perf_counter() - started
-        config_text: str = settings.robocap_config_text(config.profile) if is_robocap else settings.vio_config_text(dataset_name, config.profile)
+        config_text: str = settings.dataset_config_text(dataset_name, config.profile)
         calibration: _core.Calibration = _core.Calibration.from_catalog(feed.cameras, feed.imu)
         flow: _core.VioConfig = _core.VioConfig.from_json(config_text)
         # The shared selector decides; only a failed device probe lets auto fall back to the CPU.

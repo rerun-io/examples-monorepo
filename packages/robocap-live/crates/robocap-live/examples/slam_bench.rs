@@ -187,11 +187,11 @@ fn ate(est: &[Vec3F64], reference: &[Vec3F64]) -> Option<(f64, f64)> {
     if est.len() < 3 {
         return None;
     }
-    let (rotation, translation, _) = umeyama_f64(est, reference, false).ok()?;
+    let fit = umeyama_f64(est, reference, None, false).ok()?;
     let errors: Vec<f64> = est
         .iter()
         .zip(reference)
-        .map(|(e, r)| (rotation * *e + translation - *r).length())
+        .map(|(e, r)| (fit.r * *e + fit.t - *r).length())
         .collect();
     let rmse = (errors.iter().map(|e| e * e).sum::<f64>() / est.len() as f64).sqrt();
     Some((rmse, errors.iter().cloned().fold(0.0, f64::max)))

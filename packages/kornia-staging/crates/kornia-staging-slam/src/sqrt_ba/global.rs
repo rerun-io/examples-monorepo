@@ -1,27 +1,4 @@
 //! Global square-root bundle adjustment with pose-graph rows (rootba `bal`).
-//!
-//! Variables: one body pose `T_i_w` per keyframe (decoupled left increment,
-//! [`super::apply_left_increment`]) and one world point per landmark. Cameras are
-//! fixed: intrinsics and `T_i_c`. Each landmark is a [`LandmarkQr`] block over
-//! the poses that observe it: rows are Huber-weighted (`sqrt(w)`) reprojection
-//! residuals, landmark columns are Jacobi-scaled, then Householder QR eliminates
-//! the landmark. Relative-pose rows ([`super::RelPoseConstraint`]) join the reduced
-//! camera system unchanged. LM damping uses [`super::LandmarkDamping`] (bit-exact undo)
-//! and `lambda` on the scaled pose columns; the step comes from [`super::pcg`].
-//!
-//! Speed: the implicit matvec is landmark-parallel into per-block
-//! contributions and pose-major in the reduction (a fixed CSR order per pose),
-//! so one iteration costs O(nonzeros) and the result does not depend on the
-//! thread count. rootba's default reduction zeroes a full pose vector per split
-//! (O(landmarks x keyframes) per iteration; phase-1 profile).
-//!
-//! f32 safety. As in rootba: Jacobi scaling, and PCG residual
-//! replacement (rootba every 10 iterations, ours every 8). Ours: the
-//! block-Jacobi preconditioner factored in f64, a `lambda` floor, the PCG dots,
-//! every cost and the model decrease summed in f64 (the per-block matvec stays
-//! in `S`, with a fixed 8-lane order), non-finite rows dropped and counted, and
-//! the LM/PCG counts logged in [`GbaReport`]. [`GbaProblem::centred`] moves the
-//! world origin to the landmark centroid in f64 before the cast.
 use std::time::Instant;
 
 use kornia_staging_3d::camera::CameraModelKind;
@@ -29,13 +6,12 @@ use kornia_staging_algebra::{
     lie::{RigidTransform, Rotation3},
     Scalar,
 };
-use nalgebra::{Matrix2x3, Matrix2x6, Matrix6, Vector2, Vector3, Vector6};
+use nalgebra::{Matrix2x3, Matrix2x6, Matrix3, Matrix6, Vector2, Vector3, Vector6};
 use rayon::prelude::*;
 
 use super::{
-    apply_left_increment, pcg, relative_pose_error, BlockJacobi, LandmarkDamping, LandmarkQr,
-    PcgLane, PcgLaneError, PcgOptions, PcgSummary, PcgTermination, ReducedBlock, ReducedSystem,
-    RelPoseConstraint, SqrtBaError,
+    apply_left_increment, pcg, relative_pose_error, with_zero_buf, BlockJacobi, LandmarkDamping,
+    LandmarkQr, PcgOptions, PcgSummary, PcgTermination, RelPoseConstraint, SqrtBaError,
 };
 
 /// A fixed camera model that projects camera-frame points.
@@ -273,10 +249,8 @@ pub struct GbaStageSeconds {
     pub stage1: f64,
     /// Landmark damping, preconditioner, right-hand side.
     pub stage2: f64,
-    /// PCG, including [`Self::pcg_upload`].
+    /// PCG.
     pub pcg: f64,
-    /// Moving the reduced system to the PCG lane (0 on the host).
-    pub pcg_upload: f64,
     /// Landmark back-substitution and model cost change.
     pub back_substitution: f64,
     /// Cost of the candidate.
@@ -296,8 +270,6 @@ pub struct GbaIteration {
     pub accepted: bool,
     /// PCG count and termination.
     pub pcg: PcgSummary,
-    /// Host waits on the PCG lane (0 on the host).
-    pub pcg_syncs: usize,
     /// Stage timings.
     pub seconds: GbaStageSeconds,
 }
@@ -361,15 +333,13 @@ pub enum GbaError {
     /// The landmark block layout is invalid.
     #[error(transparent)]
     Layout(#[from] SqrtBaError),
-    /// The PCG lane failed; the problem is left at its last accepted state.
-    #[error(transparent)]
-    Lane(#[from] PcgLaneError),
 }
 
 struct Camera<'a, S: Scalar, C> {
     model: &'a C,
     cam_from_imu: RigidTransform<S>,
-    adjoint: Matrix6<S>,
+    rot_cam_imu: Matrix3<S>,
+    hat_t_rot: Matrix3<S>,
 }
 
 /// One landmark's square-root block and its scratch.
@@ -385,8 +355,6 @@ struct Block<S: Scalar> {
     jl_scale: [S; 3],
     damping: LandmarkDamping<S>,
     x_red: Vec<S>,
-    t: Vec<S>,
-    contrib: Vec<S>,
 }
 
 impl<S: Scalar> Block<S> {
@@ -414,8 +382,6 @@ impl<S: Scalar> Block<S> {
         Ok(Self {
             storage: vec![S::zero(); qr.rows() * qr.columns()],
             x_red: vec![S::zero(); pose_cols],
-            t: vec![S::zero(); qr.rows() - 3],
-            contrib: vec![S::zero(); pose_cols],
             order,
             keyframes,
             obs_slot,
@@ -444,7 +410,7 @@ impl<S: Scalar> Block<S> {
     fn linearize<C: GbaCamera<S>>(
         &mut self,
         landmark: &GbaLandmark<S>,
-        poses: &[RigidTransform<S>],
+        cam_poses: &[(RigidTransform<S>, Matrix3<S>)],
         cameras: &[Camera<'_, S, C>],
         huber: S,
         eps: S,
@@ -452,14 +418,17 @@ impl<S: Scalar> Block<S> {
         self.storage.fill(S::zero());
         self.damping.discard();
         let rows = self.rows();
+        let n_cams = cameras.len();
         let (lm, res_col) = (self.qr.landmark_column(), self.qr.residual_column());
         let mut dropped = 0;
         for (o, &i) in self.order.iter().enumerate() {
             let obs = &landmark.observations[i];
-            let Some((res, jp, jl)) = reprojection(
+            let (cam_from_world, rot_mat) = &cam_poses[obs.keyframe * n_cams + obs.camera];
+            let Some((res, jp, jl)) = reprojection_cached(
                 obs,
                 &landmark.position,
-                &poses[obs.keyframe],
+                cam_from_world,
+                rot_mat,
                 &cameras[obs.camera],
                 true,
             ) else {
@@ -508,10 +477,11 @@ impl<S: Scalar> Block<S> {
     /// Multiply the pose columns by the pose Jacobi scale.
     fn scale_poses(&mut self, scale: &[S]) {
         let rows = self.rows();
+        let active_rows = rows - 3;
         for (s, &kf) in self.keyframes.iter().enumerate() {
             for j in 0..6 {
                 let f = scale[6 * kf + j];
-                self.storage[(6 * s + j) * rows..(6 * s + j + 1) * rows]
+                self.storage[(6 * s + j) * rows..(6 * s + j) * rows + active_rows]
                     .iter_mut()
                     .for_each(|v| *v *= f);
             }
@@ -522,28 +492,6 @@ impl<S: Scalar> Block<S> {
     fn slot_columns(&self, s: usize) -> [&[S]; 6] {
         let rows = self.rows();
         std::array::from_fn(|j| &self.storage[(6 * s + j) * rows + 3..(6 * s + j + 1) * rows])
-    }
-
-    /// `contrib = (Q2^T J_p)^T (Q2^T J_p) x_red`, local to this block: column
-    /// axpys, then 8-lane dot products (a fixed order, independent of threads).
-    fn matvec(&mut self, x: &[S]) {
-        self.gather(x);
-        let rows = self.rows();
-        let m = rows - 3;
-        let mut t = std::mem::take(&mut self.t);
-        t.fill(S::zero());
-        for (c, &xc) in self.x_red.iter().enumerate() {
-            if xc != S::zero() {
-                let col = &self.storage[c * rows + 3..c * rows + 3 + m];
-                for (tr, v) in t.iter_mut().zip(col) {
-                    *tr += *v * xc;
-                }
-            }
-        }
-        for (c, out) in self.contrib.iter_mut().enumerate() {
-            *out = dot_lanes(&self.storage[c * rows + 3..c * rows + 3 + m], &t);
-        }
-        self.t = t;
     }
 
     /// Landmark step from the scaled pose step, model cost decrease (f64), and
@@ -571,17 +519,25 @@ impl<S: Scalar> Block<S> {
         inc = -inc;
         self.damping
             .undo(&mut self.storage, rows, self.qr.columns());
-        let mut l_diff = 0.0f64;
-        for r in 0..rows - 3 {
-            let mut qj = apply_jp(&self.storage, &self.x_red, r);
-            if r < 3 {
-                for k in r..3 {
-                    qj += self.storage[(lm + k) * rows + r] * inc[k];
-                }
+        let active_rows = rows - 3;
+        let l_diff = with_zero_buf(active_rows, S::zero(), |qj_buf| {
+            for s in 0..self.keyframes.len() {
+                let xk = &self.x_red[6 * s..6 * s + 6];
+                axpy6_strided(qj_buf, &self.storage[6 * s * rows..], rows, xk, active_rows);
             }
-            let qj = qj.to_f64();
-            l_diff -= qj * (0.5 * qj + self.storage[res_col * rows + r].to_f64());
-        }
+            let mut l_diff = 0.0f64;
+            for (r, &qj_pose) in qj_buf.iter().enumerate() {
+                let mut qj = qj_pose;
+                if r < 3 {
+                    for k in r..3 {
+                        qj += self.storage[(lm + k) * rows + r] * inc[k];
+                    }
+                }
+                let qj = qj.to_f64();
+                l_diff -= qj * (0.5 * qj + self.storage[res_col * rows + r].to_f64());
+            }
+            l_diff
+        });
         let step = Vector3::new(
             inc[0] * self.jl_scale[0],
             inc[1] * self.jl_scale[1],
@@ -592,38 +548,232 @@ impl<S: Scalar> Block<S> {
     }
 }
 
-/// Dot product over eight fixed lanes, then a fixed pairwise sum and the tail.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
 #[inline]
-fn dot_lanes<S: Scalar>(a: &[S], b: &[S]) -> S {
-    debug_assert_eq!(a.len(), b.len());
-    let (a8, a_tail) = a.as_chunks::<8>();
-    let (b8, b_tail) = b.as_chunks::<8>();
-    let mut acc = [S::zero(); 8];
-    for (ca, cb) in a8.iter().zip(b8) {
-        for i in 0..8 {
-            acc[i] += ca[i] * cb[i];
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+unsafe fn axpy6_simd_f32(
+    d: *mut f32,
+    c: *const f32,
+    col_stride: usize,
+    xk: *const f32,
+    len: usize,
+) {
+    use kornia_staging_algebra::linalg::simd::{F32x4, F32x8};
+    let xs: [f32; 6] = *(xk.cast::<[f32; 6]>());
+    if xs == [0.0; 6] {
+        return;
+    }
+    let mut i = 0usize;
+    if len >= 8 {
+        let vx8 = [
+            F32x8::splat(xs[0]),
+            F32x8::splat(xs[1]),
+            F32x8::splat(xs[2]),
+            F32x8::splat(xs[3]),
+            F32x8::splat(xs[4]),
+            F32x8::splat(xs[5]),
+        ];
+        while i + 8 <= len {
+            let mut vt = F32x8::load(d.add(i));
+            for (j, &vxj) in vx8.iter().enumerate() {
+                vt = F32x8::load(c.add(j * col_stride + i)).fmadd(vxj, vt);
+            }
+            vt.store(d.add(i));
+            i += 8;
         }
     }
-    let mut sum = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
-    for (x, y) in a_tail.iter().zip(b_tail) {
-        sum += *x * *y;
+    if i + 4 <= len {
+        let mut vt = F32x4::load(d.add(i));
+        for (j, &xj) in xs.iter().enumerate() {
+            vt = F32x4::load(c.add(j * col_stride + i)).fmadd(F32x4::splat(xj), vt);
+        }
+        vt.store(d.add(i));
+        i += 4;
     }
-    sum
+    while i < len {
+        let mut v = *d.add(i);
+        for (j, &xj) in xs.iter().enumerate() {
+            v += *c.add(j * col_stride + i) * xj;
+        }
+        *d.add(i) = v;
+        i += 1;
+    }
+}
+
+/// `dst[i] += sum_{j=0..6} cols[j * col_stride + i] * xk[j]` for `i in 0..len`.
+#[inline]
+fn axpy6_strided<S: Scalar>(dst: &mut [S], cols: &[S], col_stride: usize, xk: &[S], len: usize) {
+    debug_assert_eq!(dst.len(), len);
+    debug_assert_eq!(xk.len(), 6);
+    debug_assert!(cols.len() >= 5 * col_stride + len);
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[allow(unsafe_code)]
+    if kornia_staging_algebra::linalg::simd::has_fma_f32_simd::<S>() {
+        // SAFETY: `has_fma_f32_simd` guarantees `S == f32` and CPU support; bounds asserted above.
+        unsafe {
+            axpy6_simd_f32(
+                dst.as_mut_ptr().cast::<f32>(),
+                cols.as_ptr().cast::<f32>(),
+                col_stride,
+                xk.as_ptr().cast::<f32>(),
+                len,
+            );
+        }
+        return;
+    }
+    for (j, &xc) in xk.iter().enumerate() {
+        if xc != S::zero() {
+            for (tr, &v) in dst
+                .iter_mut()
+                .zip(&cols[j * col_stride..j * col_stride + len])
+            {
+                *tr += v * xc;
+            }
+        }
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+unsafe fn eval_arena_chunk_simd_f32(
+    meta: &[ArenaBlock],
+    kfs: &[usize],
+    q2_vals: &[f32],
+    x: &[f32],
+    c_base: usize,
+    out_chunk: &mut [f32],
+) {
+    use kornia_staging_algebra::linalg::simd::{F32x4, F32x8};
+    let mut t_stack = [0.0f32; 64];
+    let mut t_heap: Vec<f32> = Vec::new();
+    for &mb in meta {
+        let m = mb.m;
+        let t: &mut [f32] = if m <= 64 {
+            let s = &mut t_stack[..m];
+            s.fill(0.0);
+            s
+        } else {
+            t_heap.clear();
+            t_heap.resize(m, 0.0);
+            &mut t_heap
+        };
+        let b_kfs = &kfs[mb.kf_off..mb.kf_off + mb.n_kf];
+        let b_q2 = q2_vals.as_ptr().add(mb.q2_off);
+        for (s, &kf) in b_kfs.iter().enumerate() {
+            axpy6_simd_f32(
+                t.as_mut_ptr(),
+                b_q2.add(6 * s * m),
+                m,
+                x.as_ptr().add(6 * kf),
+                m,
+            );
+        }
+        let b_out = &mut out_chunk[mb.contrib_off - c_base..mb.contrib_off - c_base + 6 * mb.n_kf];
+        let tp_ro = t.as_ptr();
+        for s in 0..mb.n_kf {
+            let c = b_q2.add(6 * s * m);
+            if m < 4 {
+                for j in 0..6 {
+                    let cj = c.add(j * m);
+                    let mut sum = 0.0f32;
+                    for i in 0..m {
+                        sum += *cj.add(i) * *tp_ro.add(i);
+                    }
+                    b_out[6 * s + j] = sum;
+                }
+            } else if m < 8 {
+                let vt0 = F32x4::load(tp_ro);
+                for j in 0..6 {
+                    let cj = c.add(j * m);
+                    let p = F32x4::load(cj).mul(vt0).to_array();
+                    let mut sum = (p[0] + p[1]) + (p[2] + p[3]);
+                    for i in 4..m {
+                        sum += *cj.add(i) * *tp_ro.add(i);
+                    }
+                    b_out[6 * s + j] = sum;
+                }
+            } else {
+                let mut acc = [F32x8::zero(); 6];
+                let mut i = 0usize;
+                while i + 8 <= m {
+                    let vt = F32x8::load(tp_ro.add(i));
+                    for (j, a) in acc.iter_mut().enumerate() {
+                        *a = F32x8::load(c.add(j * m + i)).fmadd(vt, *a);
+                    }
+                    i += 8;
+                }
+                let has_4 = i + 4 <= m;
+                let tail_start = if has_4 { i + 4 } else { i };
+                for (j, &a) in acc.iter().enumerate() {
+                    let s4 = a.fold_sum_4_fma(
+                        has_4.then(|| (F32x4::load(c.add(j * m + i)), F32x4::load(tp_ro.add(i)))),
+                    );
+                    let p = s4.to_array();
+                    let mut sum = (p[0] + p[1]) + (p[2] + p[3]);
+                    for tail in tail_start..m {
+                        sum += *c.add(j * m + tail) * *tp_ro.add(tail);
+                    }
+                    b_out[6 * s + j] = sum;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn dot6_lanes<S: Scalar>(cols: &[S], t: &[S], out: &mut [S], m: usize) {
+    debug_assert_eq!(cols.len(), 6 * m);
+    debug_assert_eq!(t.len(), m);
+    debug_assert_eq!(out.len(), 6);
+    let (b8, b_tail) = t.as_chunks::<8>();
+    for (j, dst) in out.iter_mut().enumerate() {
+        let (a8, a_tail) = cols[j * m..(j + 1) * m].as_chunks::<8>();
+        let mut acc = [S::zero(); 8];
+        for (ca, cb) in a8.iter().zip(b8) {
+            for i in 0..8 {
+                acc[i] += ca[i] * cb[i];
+            }
+        }
+        let mut sum =
+            ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+        for (x, y) in a_tail.iter().zip(b_tail) {
+            sum += *x * *y;
+        }
+        *dst = sum;
+    }
 }
 
 type Reprojection<S> = (Vector2<S>, Option<Matrix2x6<S>>, Option<Matrix2x3<S>>);
 
+/// Precompute `(T_c_w, R_c_w)` for every `(keyframe, camera)` pair once per stage.
+fn precompute_cam_poses<S: Scalar, C: GbaCamera<S>>(
+    poses: &[RigidTransform<S>],
+    cameras: &[Camera<'_, S, C>],
+) -> Vec<(RigidTransform<S>, Matrix3<S>)> {
+    let mut out = Vec::with_capacity(poses.len() * cameras.len());
+    for pose in poses {
+        for cam in cameras {
+            let c_w = cam.cam_from_imu * *pose;
+            let rot = c_w.rotation.matrix();
+            out.push((c_w, rot));
+        }
+    }
+    out
+}
+
 /// Residual (projection minus observation) and, when asked, the Jacobians
 /// against the body pose increment and the world point; `None` if invalid.
-fn reprojection<S: Scalar, C: GbaCamera<S>>(
+fn reprojection_cached<S: Scalar, C: GbaCamera<S>>(
     obs: &GbaObservation<S>,
     point: &Vector3<S>,
-    imu_from_world: &RigidTransform<S>,
+    cam_from_world: &RigidTransform<S>,
+    rot_mat: &Matrix3<S>,
     camera: &Camera<'_, S, C>,
     jacobians: bool,
 ) -> Option<Reprojection<S>> {
-    let cam_from_world: RigidTransform<S> = camera.cam_from_imu * *imu_from_world;
-    let p_c: Vector3<S> = cam_from_world * *point;
+    let p_c: Vector3<S> = *cam_from_world * *point;
     let mut jp = [[S::zero(); 3]; 2];
     let (pixel, valid) = camera
         .model
@@ -636,15 +786,27 @@ fn reprojection<S: Scalar, C: GbaCamera<S>>(
         return Some((res, None, None));
     }
     let jp = Matrix2x3::from_row_slice(jp.as_flattened());
-    let mut d_cam = Matrix2x6::zeros();
-    d_cam.fixed_view_mut::<2, 3>(0, 0).copy_from(&jp);
-    d_cam
-        .fixed_view_mut::<2, 3>(0, 3)
-        .copy_from(&(-(jp * Rotation3::hat(&p_c))));
-    // T_c_w <- T_c_i expd(xi) T_i_w = expd(Ad(T_c_i) xi) T_c_w.
-    let d_pose = d_cam * camera.adjoint;
-    let d_point = jp * cam_from_world.rotation.matrix();
+    // T_c_w <- T_c_i expd(xi) T_i_w = expd(Ad(T_c_i) xi) T_c_w, Ad(T_c_i) = [[R, [t]_x R], [0, R]].
+    let d_pos = jp * camera.rot_cam_imu;
+    let d_rot = jp * camera.hat_t_rot - (jp * Rotation3::hat(&p_c)) * camera.rot_cam_imu;
+    let mut d_pose = Matrix2x6::zeros();
+    d_pose.fixed_view_mut::<2, 3>(0, 0).copy_from(&d_pos);
+    d_pose.fixed_view_mut::<2, 3>(0, 3).copy_from(&d_rot);
+    let d_point = jp * *rot_mat;
     Some((res, Some(d_pose), Some(d_point)))
+}
+
+#[cfg(test)]
+fn reprojection<S: Scalar, C: GbaCamera<S>>(
+    obs: &GbaObservation<S>,
+    point: &Vector3<S>,
+    imu_from_world: &RigidTransform<S>,
+    camera: &Camera<'_, S, C>,
+    jacobians: bool,
+) -> Option<Reprojection<S>> {
+    let cam_from_world = camera.cam_from_imu * *imu_from_world;
+    let rot_mat = cam_from_world.rotation.matrix();
+    reprojection_cached(obs, point, &cam_from_world, &rot_mat, camera, jacobians)
 }
 
 fn huber_cost(res_sq: f64, huber: f64) -> f64 {
@@ -667,6 +829,18 @@ fn par_map<T: Send, R: Send>(
     }
 }
 
+fn par_zip_mut<A: Sync, B: Send>(
+    pool: Option<&rayon::ThreadPool>,
+    a: &[A],
+    b: &mut [B],
+    f: impl Fn((&A, &mut B)) + Sync + Send,
+) {
+    match pool {
+        Some(pool) => pool.install(|| a.par_iter().zip(b.par_iter_mut()).for_each(f)),
+        None => a.iter().zip(b.iter_mut()).for_each(f),
+    }
+}
+
 /// Fill `out` (six values per keyframe) pose by pose, in a fixed entry order.
 fn par_poses<S: Scalar>(
     pool: Option<&rayon::ThreadPool>,
@@ -674,7 +848,12 @@ fn par_poses<S: Scalar>(
     f: impl Fn(usize, &mut [S]) + Sync + Send,
 ) {
     match pool {
-        Some(pool) => pool.install(|| out.par_chunks_mut(6).enumerate().for_each(|(k, o)| f(k, o))),
+        Some(pool) => pool.install(|| {
+            out.par_chunks_mut(6)
+                .with_min_len(16)
+                .enumerate()
+                .for_each(|(k, o)| f(k, o))
+        }),
         None => out.chunks_mut(6).enumerate().for_each(|(k, o)| f(k, o)),
     }
 }
@@ -700,10 +879,47 @@ fn rel_cost<S: Scalar>(c: &RelPoseConstraint<S>, poses: &[RigidTransform<S>]) ->
     0.5 * r.iter().map(|v| v.to_f64() * v.to_f64()).sum::<f64>()
 }
 
-/// The pose-graph rows as `6 x 12` blocks over ascending keyframes.
-struct RelBlocks<S: Scalar> {
-    keyframes: Vec<[usize; 2]>,
-    values: Vec<S>,
+/// Per-block offsets inside the contiguous host PCG arena (strips Q1 rows & Jl/r/pad cols).
+#[derive(Clone, Copy)]
+struct ArenaBlock {
+    q2_off: usize,
+    kf_off: usize,
+    contrib_off: usize,
+    m: usize,
+    n_kf: usize,
+}
+
+/// Partition of blocks into disjoint contiguous ranges for zero-unsafe parallel arena matvec.
+#[derive(Clone, Copy)]
+struct ArenaChunk {
+    block_start: usize,
+    block_end: usize,
+    contrib_start: usize,
+    contrib_end: usize,
+    q2_start: usize,
+    q2_end: usize,
+}
+
+/// Partition `buf` into consecutive mutable slices of the given lengths.
+fn split_ranges<S>(buf: &mut [S], lens: impl ExactSizeIterator<Item = usize>) -> Vec<&mut [S]> {
+    let mut rest = buf;
+    let mut out = Vec::with_capacity(lens.len());
+    for len in lens {
+        let (head, tail) = rest.split_at_mut(len);
+        out.push(head);
+        rest = tail;
+    }
+    out
+}
+
+/// Q2 pose columns of every block, packed contiguously so PCG matvec reads one stream.
+struct PcgArena<S: Scalar> {
+    meta: Vec<ArenaBlock>,
+    chunks: Vec<ArenaChunk>,
+    kfs: Vec<usize>,
+    q2_vals: Vec<S>,
+    contrib: Vec<S>,
+    pose_contrib_offs: Vec<usize>,
 }
 
 struct Solver<'a, S: Scalar, C> {
@@ -712,6 +928,7 @@ struct Solver<'a, S: Scalar, C> {
     /// Per keyframe: (block, slot) entries in landmark order.
     pose_ptr: Vec<usize>,
     pose_entries: Vec<(usize, usize)>,
+    pcg_arena: PcgArena<S>,
     rel_rows: Vec<RelRow<S>>,
     scale: Vec<S>,
     fixed: Vec<bool>,
@@ -776,12 +993,60 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
         }
         let mut cursor = pose_ptr.clone();
         let mut pose_entries = vec![(0, 0); pose_ptr[n_kf]];
+        let mut pose_contrib_offs = vec![0usize; pose_ptr[n_kf]];
+        let mut meta = Vec::with_capacity(blocks.len());
+        let mut kfs = Vec::with_capacity(pose_ptr[n_kf]);
+        let mut q2_off = 0usize;
+        let mut contrib_off = 0usize;
         for (b, block) in blocks.iter().enumerate() {
+            let m = block.rows() - 3;
+            let n_b_kf = block.keyframes.len();
+            let kf_off = kfs.len();
+            kfs.extend_from_slice(&block.keyframes);
+            meta.push(ArenaBlock {
+                q2_off,
+                kf_off,
+                contrib_off,
+                m,
+                n_kf: n_b_kf,
+            });
             for (s, &kf) in block.keyframes.iter().enumerate() {
                 pose_entries[cursor[kf]] = (b, s);
+                pose_contrib_offs[cursor[kf]] = contrib_off + 6 * s;
                 cursor[kf] += 1;
             }
+            q2_off += m * 6 * n_b_kf;
+            contrib_off += 6 * n_b_kf;
         }
+        let target_chunks = 64usize;
+        let chunk_blocks = blocks.len().div_ceil(target_chunks).max(32);
+        let mut chunks = Vec::new();
+        let mut b_start = 0usize;
+        while b_start < blocks.len() {
+            let b_end = (b_start + chunk_blocks).min(blocks.len());
+            let c_start = meta[b_start].contrib_off;
+            let last = meta[b_end - 1];
+            let c_end = last.contrib_off + 6 * last.n_kf;
+            let q_start = meta[b_start].q2_off;
+            let q_end = last.q2_off + last.m * 6 * last.n_kf;
+            chunks.push(ArenaChunk {
+                block_start: b_start,
+                block_end: b_end,
+                contrib_start: c_start,
+                contrib_end: c_end,
+                q2_start: q_start,
+                q2_end: q_end,
+            });
+            b_start = b_end;
+        }
+        let pcg_arena = PcgArena {
+            meta,
+            chunks,
+            kfs,
+            q2_vals: vec![S::zero(); q2_off],
+            contrib: vec![S::zero(); contrib_off],
+            pose_contrib_offs,
+        };
         let eps = options
             .jacobi_epsilon
             .map_or(S::default_epsilon(), S::from_literal);
@@ -790,71 +1055,26 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
                 .iter()
                 .map(|c| {
                     let cam_from_imu = c.imu_from_camera.inverse();
+                    let rot_cam_imu = cam_from_imu.rotation.matrix();
+                    let hat_t_rot = Rotation3::hat(&cam_from_imu.translation) * rot_cam_imu;
                     Camera {
                         model: &c.model,
-                        adjoint: cam_from_imu.adjoint(),
                         cam_from_imu,
+                        rot_cam_imu,
+                        hat_t_rot,
                     }
                 })
                 .collect(),
             blocks,
             pose_ptr,
             pose_entries,
+            pcg_arena,
             rel_rows: Vec::new(),
             scale: vec![S::one(); 6 * n_kf],
             fixed,
             huber: S::from_literal(options.huber_px),
             eps,
         })
-    }
-
-    /// The linearized pose-graph rows as blocks (they do not depend on `lambda`).
-    fn rel_blocks(&self) -> RelBlocks<S> {
-        let mut rel = RelBlocks {
-            keyframes: Vec::with_capacity(self.rel_rows.len()),
-            values: Vec::with_capacity(72 * self.rel_rows.len()),
-        };
-        for row in &self.rel_rows {
-            let (lo, hi) = if row.a < row.b {
-                ((row.a, &row.ja), (row.b, &row.jb))
-            } else {
-                ((row.b, &row.jb), (row.a, &row.ja))
-            };
-            rel.keyframes.push([lo.0, hi.0]);
-            rel.values.extend_from_slice(lo.1.as_slice());
-            rel.values.extend_from_slice(hi.1.as_slice());
-        }
-        rel
-    }
-
-    /// The damped blocks and `rel` as one reduced system.
-    fn reduced<'s>(&'s self, lambda: S, rel: &'s RelBlocks<S>) -> ReducedSystem<'s, S> {
-        let landmarks = self.blocks.iter().map(|block| {
-            let rows = block.rows();
-            ReducedBlock {
-                keyframes: &block.keyframes,
-                values: &block.storage[..6 * block.keyframes.len() * rows],
-                stride: rows,
-                offset: 3,
-                rows: rows - 3,
-            }
-        });
-        let rows = rel
-            .keyframes
-            .iter()
-            .zip(rel.values.as_chunks::<72>().0)
-            .map(|(keyframes, values)| ReducedBlock {
-                keyframes,
-                values: values.as_slice(),
-                stride: 6,
-                offset: 0,
-                rows: 6,
-            });
-        ReducedSystem {
-            keyframes: self.scale.len() / 6,
-            lambda,
-            blocks: landmarks.chain(rows).collect(),
-        }
     }
 
     fn evaluate(
@@ -866,14 +1086,18 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
         pool: Option<&rayon::ThreadPool>,
     ) -> GbaCost {
         let huber = self.huber.to_f64();
+        let cam_poses = precompute_cam_poses(poses, &self.cameras);
+        let n_cams = self.cameras.len();
         let per_landmark = |(i, landmark): (usize, &GbaLandmark<S>)| {
             let point = positions.map_or(landmark.position, |p| p[i]);
             let (mut error, mut valid, mut invalid) = (0.0f64, 0usize, 0usize);
             for obs in &landmark.observations {
-                match reprojection(
+                let (cam_from_world, rot_mat) = &cam_poses[obs.keyframe * n_cams + obs.camera];
+                match reprojection_cached(
                     obs,
                     &point,
-                    &poses[obs.keyframe],
+                    cam_from_world,
+                    rot_mat,
                     &self.cameras[obs.camera],
                     false,
                 ) {
@@ -919,10 +1143,11 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
     fn linearize(&mut self, problem: &GbaProblem<S>, pool: Option<&rayon::ThreadPool>) -> usize {
         let (cameras, huber, eps) = (&self.cameras, self.huber, self.eps);
         let poses = &problem.imu_from_world;
+        let cam_poses = precompute_cam_poses(poses, cameras);
         let mut indexed: Vec<(&mut Block<S>, &GbaLandmark<S>)> =
             self.blocks.iter_mut().zip(&problem.landmarks).collect();
         let dropped: usize = par_map(pool, &mut indexed, |(block, landmark)| {
-            block.linearize(landmark, poses, cameras, huber, eps)
+            block.linearize(landmark, &cam_poses, cameras, huber, eps)
         })
         .into_iter()
         .sum();
@@ -1006,16 +1231,20 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
                 let block = &blocks[bi];
                 let res = &block.column(block.qr.residual_column())[3..];
                 let cols = block.slot_columns(s);
-                for (r, &rr) in res.iter().enumerate() {
-                    let v: [f64; 6] = std::array::from_fn(|j| cols[j][r].to_f64());
-                    let rr = rr.to_f64();
-                    let mut n = 0;
-                    for i in 0..6 {
-                        bb[i] += v[i] * rr;
-                        for j in i..6 {
-                            hb[n] += v[i] * v[j];
-                            n += 1;
-                        }
+                let mut n = 0;
+                for i in 0..6 {
+                    let ci = cols[i];
+                    bb[i] += ci
+                        .iter()
+                        .zip(res)
+                        .fold(0.0f64, |acc, (&a, &r)| acc + a.to_f64() * r.to_f64());
+                    for cj in &cols[i..6] {
+                        let dot = ci
+                            .iter()
+                            .zip(*cj)
+                            .fold(S::zero(), |acc, (&a, &b)| acc + a * b);
+                        hb[n] += dot.to_f64();
+                        n += 1;
                     }
                 }
             }
@@ -1058,24 +1287,121 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
                 precond[k] += (j.transpose() * j).map(|v| v.to_f64());
             }
         }
+        self.fill_pcg_arena(pool);
         (BlockJacobi::from_blocks(&precond), b)
     }
 
-    /// `y = (J^T J + lambda I) x` over the reduced system.
-    fn matvec(&mut self, x: &[S], y: &mut [S], lambda: S, pool: Option<&rayon::ThreadPool>) {
-        par_map(pool, &mut self.blocks, |block| block.matvec(x));
+    /// Pack Q2Jp (rows `3..`, pose columns `0..6*n_kf`) into the flat contiguous PCG arena
+    /// once per LM attempt so every PCG matvec runs without per-block heap indirection.
+    fn fill_pcg_arena(&mut self, pool: Option<&rayon::ThreadPool>) {
         let blocks = &self.blocks;
-        let (ptr, entries) = (&self.pose_ptr, &self.pose_entries);
-        par_poses(pool, y, |k, out| {
+        let meta = &self.pcg_arena.meta;
+        let chunks = &self.pcg_arena.chunks;
+        let mut q2_slices = split_ranges(
+            &mut self.pcg_arena.q2_vals,
+            chunks.iter().map(|ch| ch.q2_end - ch.q2_start),
+        );
+        let pack_chunk = |(ch, dst): (&ArenaChunk, &mut &mut [S])| {
+            let base = ch.q2_start;
+            for b in ch.block_start..ch.block_end {
+                let block = &blocks[b];
+                let mb = meta[b];
+                let rows = block.rows();
+                let m = mb.m;
+                let cols = 6 * mb.n_kf;
+                let dst_b = &mut dst[mb.q2_off - base..mb.q2_off - base + m * cols];
+                for c in 0..cols {
+                    dst_b[c * m..(c + 1) * m]
+                        .copy_from_slice(&block.storage[c * rows + 3..c * rows + 3 + m]);
+                }
+            }
+        };
+        par_zip_mut(pool, chunks, &mut q2_slices, pack_chunk);
+    }
+
+    /// `y = (J^T J + lambda I) x` over the reduced system using the flat contiguous PCG arena.
+    fn matvec(&mut self, x: &[S], y: &mut [S], lambda: S, pool: Option<&rayon::ThreadPool>) {
+        let meta = &self.pcg_arena.meta;
+        let chunks = &self.pcg_arena.chunks;
+        let kfs = &self.pcg_arena.kfs;
+        let q2_vals = &self.pcg_arena.q2_vals;
+        let ptr = &self.pose_ptr;
+        let pose_offs = &self.pcg_arena.pose_contrib_offs;
+
+        let eval_chunk = |(ch, out_chunk): (&ArenaChunk, &mut &mut [S])| {
+            let (c_base, slice) = (ch.contrib_start, &meta[ch.block_start..ch.block_end]);
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[allow(unsafe_code)]
+            if kornia_staging_algebra::linalg::simd::has_fma_f32_simd::<S>() {
+                // SAFETY: `has_fma_f32_simd` guarantees `S == f32` and CPU support; slices match arena.
+                unsafe {
+                    let q2_f32 =
+                        std::slice::from_raw_parts(q2_vals.as_ptr().cast::<f32>(), q2_vals.len());
+                    let x_f32 = std::slice::from_raw_parts(x.as_ptr().cast::<f32>(), x.len());
+                    let out_f32 = std::slice::from_raw_parts_mut(
+                        out_chunk.as_mut_ptr().cast::<f32>(),
+                        out_chunk.len(),
+                    );
+                    eval_arena_chunk_simd_f32(slice, kfs, q2_f32, x_f32, c_base, out_f32);
+                }
+                return;
+            }
+            let mut t_stack = [S::zero(); 64];
+            let mut t_heap: Vec<S> = Vec::new();
+            for &mb in slice {
+                let m = mb.m;
+                let t: &mut [S] = if m <= 64 {
+                    let s = &mut t_stack[..m];
+                    s.fill(S::zero());
+                    s
+                } else {
+                    t_heap.clear();
+                    t_heap.resize(m, S::zero());
+                    &mut t_heap
+                };
+                let b_kfs = &kfs[mb.kf_off..mb.kf_off + mb.n_kf];
+                let b_q2 = &q2_vals[mb.q2_off..mb.q2_off + m * 6 * mb.n_kf];
+                for (s, &kf) in b_kfs.iter().enumerate() {
+                    axpy6_strided(
+                        t,
+                        &b_q2[6 * s * m..(6 * s + 6) * m],
+                        m,
+                        &x[6 * kf..6 * kf + 6],
+                        m,
+                    );
+                }
+                let b_out =
+                    &mut out_chunk[mb.contrib_off - c_base..mb.contrib_off - c_base + 6 * mb.n_kf];
+                for s in 0..mb.n_kf {
+                    dot6_lanes(
+                        &b_q2[6 * s * m..(6 * s + 6) * m],
+                        t,
+                        &mut b_out[6 * s..6 * s + 6],
+                        m,
+                    );
+                }
+            }
+        };
+        let reduce_pose = |contrib: &[S], k: usize, out: &mut [S]| {
             for (o, xi) in out.iter_mut().zip(&x[6 * k..6 * k + 6]) {
                 *o = lambda * *xi;
             }
-            for &(b, s) in &entries[ptr[k]..ptr[k + 1]] {
-                for (o, v) in out.iter_mut().zip(&blocks[b].contrib[6 * s..6 * s + 6]) {
-                    *o += *v;
+            for &off in &pose_offs[ptr[k]..ptr[k + 1]] {
+                for (o, c) in out.iter_mut().zip(&contrib[off..off + 6]) {
+                    *o += *c;
                 }
             }
-        });
+        };
+
+        let contrib_buf = &mut self.pcg_arena.contrib;
+        let mut contrib_slices = split_ranges(
+            contrib_buf,
+            chunks.iter().map(|ch| ch.contrib_end - ch.contrib_start),
+        );
+        par_zip_mut(pool, chunks, &mut contrib_slices, eval_chunk);
+        drop(contrib_slices);
+        let contrib: &[S] = contrib_buf;
+        par_poses(pool, y, |k, out| reduce_pose(contrib, k, out));
         for row in &self.rel_rows {
             let jx = row.ja * Vector6::from_column_slice(&x[6 * row.a..6 * row.a + 6])
                 + row.jb * Vector6::from_column_slice(&x[6 * row.b..6 * row.b + 6]);
@@ -1100,21 +1426,19 @@ pub fn solve_global<S: Scalar, C: GbaCamera<S>>(
     options: &GbaOptions,
     pool: Option<&rayon::ThreadPool>,
 ) -> Result<GbaReport, GbaError> {
-    solve_global_with(problem, rig, options, pool, None)
+    // Enter the pool once for the entire LM+PCG solve so inner `pool.install` calls run
+    // inline on the worker thread without per-PCG-iteration cross-thread futex wakeups.
+    match pool {
+        Some(tp) => tp.install(|| solve_global_inner(problem, rig, options, Some(tp))),
+        None => solve_global_inner(problem, rig, options, None),
+    }
 }
 
-/// [`solve_global`] with the PCG of every LM attempt on `lane` (`None`: on the
-/// host, as [`solve_global`]). Everything else stays on the host.
-///
-/// # Errors
-/// As [`solve_global`], and [`GbaError::Lane`] when the lane fails: the problem
-/// then holds the last accepted state.
-pub fn solve_global_with<S: Scalar, C: GbaCamera<S>>(
+fn solve_global_inner<S: Scalar, C: GbaCamera<S>>(
     problem: &mut GbaProblem<S>,
     rig: &[GbaRigCamera<S, C>],
     options: &GbaOptions,
     pool: Option<&rayon::ThreadPool>,
-    mut lane: Option<&mut dyn PcgLane<S>>,
 ) -> Result<GbaReport, GbaError> {
     let n_kf = problem.imu_from_world.len();
     let mut solver = Solver::new(problem, rig, options)?;
@@ -1157,30 +1481,13 @@ pub fn solve_global_with<S: Scalar, C: GbaCamera<S>>(
             report.preconditioner_fallbacks += precond.fallbacks();
             seconds.stage2 = t.elapsed().as_secs_f64();
             let t = Instant::now();
-            let (summary, pcg_syncs) = match lane.as_deref_mut() {
-                None => (
-                    pcg(
-                        |v, out| solver.matvec(v, out, lambda_s, pool),
-                        &precond,
-                        &b,
-                        &mut x,
-                        &options.pcg,
-                    ),
-                    0,
-                ),
-                Some(lane) => {
-                    let rel = solver.rel_blocks();
-                    let solved = lane.solve(
-                        &solver.reduced(lambda_s, &rel),
-                        &precond,
-                        &b,
-                        &mut x,
-                        &options.pcg,
-                    )?;
-                    seconds.pcg_upload = solved.upload_s;
-                    (solved.summary, solved.syncs)
-                }
-            };
+            let summary = pcg(
+                |v, out| solver.matvec(v, out, lambda_s, pool),
+                &precond,
+                &b,
+                &mut x,
+                &options.pcg,
+            );
             seconds.pcg = t.elapsed().as_secs_f64();
             // We solved H x = J^T r; the step is -x (scaled).
             x.iter_mut().for_each(|v| *v = -*v);
@@ -1190,7 +1497,6 @@ pub fn solve_global_with<S: Scalar, C: GbaCamera<S>>(
                 model_decrease: f64::NAN,
                 accepted: false,
                 pcg: summary,
-                pcg_syncs,
                 seconds,
             };
             let step_finite = x.iter().all(|v| v.is_finite())

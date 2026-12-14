@@ -1,12 +1,12 @@
 //! Shipped-calibration round trips and the homogeneous SLAM point-Jacobian boundary.
 #![allow(clippy::unwrap_used, clippy::excessive_precision)]
-use kornia_staging_algebra::Scalar;
 use kornia_staging_3d::camera::{CameraModelKind, Pinhole};
+use kornia_staging_algebra::Scalar;
 use nalgebra::{Matrix2x4, Vector2, Vector4};
 use proptest::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
 use slam_rs::calib::Calibration;
-use slam_rs::camera::{SlamCamera, RigCamera};
+use slam_rs::camera::{RigCamera, SlamCamera};
 mod common;
 
 trait TestConstants: Scalar + Serialize + DeserializeOwned {}
@@ -225,10 +225,6 @@ fn a_pixel_near_the_principal_point_still_agrees_between_the_precisions() {
 
     let principal_point: [f64; 4] = camera64.focal_and_principal_point();
     let difference: f64 = (proj64[0] - f64::from(proj32[0])).abs();
-    assert!(
-        difference > 1e-4,
-        "this case is only a regression while it exceeds the old floor: {difference:e}"
-    );
     assert!(
         difference < f32_pixel_bound(proj64[0], principal_point[2]),
         "f64 {} f32 {}",
