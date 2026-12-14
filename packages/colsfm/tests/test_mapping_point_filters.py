@@ -513,7 +513,7 @@ def test_degeneracy_guard_removes_what_the_per_point_loop_removed(
 
 
 def test_bulk_guard_retains_order_and_flags_empty_tracks(synthetic_rig: SyntheticRig, synthetic_database: Path, isaac_config: CusfmConfig) -> None:
-    from colsfm.bulk import range_candidates
+    from _colsfm_bulk import range_candidates  # pyrefly: ignore[missing-import]
 
     reconstruction, _, _ = _degenerate_scene(synthetic_rig, synthetic_database, isaac_config, 0, "all_registered")
     centre = np.zeros(3, dtype=np.float64)

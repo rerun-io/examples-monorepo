@@ -140,7 +140,7 @@ def test_colours_on_cuda_frames_match_the_cpu_ones_within_one_level(synthetic_ri
 
 
 def test_bulk_observation_rows_preserve_duplicates_and_order(synthetic_rig: SyntheticRig) -> None:
-    from colsfm.bulk import observation_arrays
+    from _colsfm_bulk import observation_arrays  # pyrefly: ignore[missing-import]
 
     reconstruction = _scene_with_awkward_observations(synthetic_rig)
     for image in reconstruction.images.values():

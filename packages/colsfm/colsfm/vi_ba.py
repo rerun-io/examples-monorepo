@@ -85,30 +85,6 @@ def add_imu_factors(
         problem.add_residual_block(pyceres.factors.NormalPrior(np.zeros(9), cov), None, [states[k].params])
 
 
-def _solve_inertial_only(
-    edges: list[ImuEdge],
-    frames: list[int],
-    imu_from_ref: pycolmap.Rigid3d,
-    poses: dict[int, pycolmap.Rigid3d],
-    states: dict[int, pycolmap.ImuState],
-    gravity: Float64[ndarray, "3"],
-    num_threads: int,
-) -> None:
-    """Solve velocities, biases, and gravity with rig poses held constant to warm-start the joint solve."""
-    prob = pyceres.Problem()
-    log_scale: Float64[ndarray, "1"] = np.zeros(1)
-    add_imu_factors(prob, edges, frames, imu_from_ref, poses, states, gravity, log_scale)
-    for k in frames:
-        prob.set_parameter_block_constant(poses[k].params)
-    opts = pyceres.SolverOptions()
-    opts.linear_solver_type = pyceres.LinearSolverType.SPARSE_NORMAL_CHOLESKY
-    opts.sparse_linear_algebra_library_type = pyceres.SparseLinearAlgebraLibraryType.SUITE_SPARSE
-    opts.max_num_iterations = 30
-    opts.num_threads = num_threads
-    summary = pyceres.SolverSummary()
-    pyceres.solve(opts, prob, summary)
-
-
 def _warm_start_and_reintegrate(
     edges: list[ImuEdge],
     frames: list[int],
@@ -118,12 +94,26 @@ def _warm_start_and_reintegrate(
     gravity: Float64[ndarray, "3"],
     num_threads: int,
 ) -> None:
-    """Warm-start inertial states on the visual trajectory and reintegrate once at the resulting biases.
+    """Solve velocities, biases and gravity on the fixed visual trajectory, reintegrate once at those biases, re-solve.
 
     Linearising each IMU factor at the converged inertial-only bias keeps first-order analytical bias
     Jacobians accurate through the joint solve without reintegrating inside every Ceres iteration.
     """
-    _solve_inertial_only(edges, frames, imu_from_ref, poses, states, gravity, num_threads)
+
+    def solve_inertial_only() -> None:
+        problem = pyceres.Problem()
+        log_scale: Float64[ndarray, "1"] = np.zeros(1)  # Ceres keeps a pointer into it until the solve ends
+        add_imu_factors(problem, edges, frames, imu_from_ref, poses, states, gravity, log_scale)
+        for k in frames:
+            problem.set_parameter_block_constant(poses[k].params)
+        options = pyceres.SolverOptions()
+        options.linear_solver_type = pyceres.LinearSolverType.SPARSE_NORMAL_CHOLESKY
+        options.sparse_linear_algebra_library_type = pyceres.SparseLinearAlgebraLibraryType.SUITE_SPARSE
+        options.max_num_iterations = 30
+        options.num_threads = num_threads
+        pyceres.solve(options, problem, pyceres.SolverSummary())
+
+    solve_inertial_only()
     thresholds = inertial.ImuReintegrationOptions()
     reintegrated: int = 0
     for edge in edges:
@@ -137,7 +127,7 @@ def _warm_start_and_reintegrate(
             edge.integrator.update(edge.data)
             reintegrated += 1
     if reintegrated > 0:
-        _solve_inertial_only(edges, frames, imu_from_ref, poses, states, gravity, num_threads)
+        solve_inertial_only()
 
 
 def vi_ba_solver_options(
@@ -218,6 +208,4 @@ def refine_visual_inertial(
         gravity=gravity.tolist(),
         gyro_bias=bias[:3].tolist(),
         accel_bias=bias[3:].tolist(),
-        gyro_bias_norm=float(np.linalg.norm(bias[:3])),
-        accel_bias_norm=float(np.linalg.norm(bias[3:])),
     )

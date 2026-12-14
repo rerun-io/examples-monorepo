@@ -257,14 +257,6 @@ class PipelineObserver:
             result: The refined model, the re-calibrated collection and the movement.
         """
 
-    def on_vi_ba(self, report: ViBaReport | None, mapping: MappingResult) -> None:
-        """Stage 7c finished; only called when a catalog IMU track was resolved.
-
-        Args:
-            report: The visual-inertial solve report, or None if no rig intervals were covered.
-            mapping: The mapping result updated in place by VI-BA.
-        """
-
     def on_export(self, result: ExportStageResult, mapping: MappingResult) -> None:
         """Stage 8 finished and every artifact but `summary.json` is on disk.
 
@@ -458,7 +450,6 @@ def _run_stages(
             )
             if vi_report is not None:
                 print(f"[colsfm] VI-BA {to_json(vi_report)}")
-        watcher.on_vi_ba(vi_report, mapping)
 
     # `MappingResult.refined_extrinsics` reads the live reconstruction, and stage 7b excludes
     # `refine_camera_model`, so one pass after VI-BA covers both visual and visual-inertial runs.

@@ -19,10 +19,10 @@ from dataclasses import dataclass
 
 import numpy as np
 import pycolmap
+from _colsfm_bulk import range_candidates  # pyrefly: ignore[missing-import]
 from jaxtyping import Bool, Float64
 from numpy import ndarray
 
-from colsfm.bulk import range_candidates
 from colsfm.config import VisionMappingConfig
 
 

@@ -121,21 +121,9 @@ REPLACED_SUFFIX: Final[str] = ".colsfm-replaced"
 
 
 def stage_names(optimize_extrinsics: bool, *, vi_ba: bool = False) -> tuple[StageName, ...]:
-    """The stages a run will record, in order.
-
-    Args:
-        optimize_extrinsics: Whether the run makes the second mapping pass (`extrinsic_refinement`).
-        vi_ba: Whether the run executes joint visual-inertial bundle adjustment (`vi_ba`).
-
-    Returns:
-        The ordered stage tuple planned for the run.
-    """
-    excluded: set[StageName] = set()
-    if not optimize_extrinsics:
-        excluded.add(EXTRINSIC_REFINEMENT_STAGE)
-    if not vi_ba:
-        excluded.add(VI_BA_STAGE)
-    return tuple(stage for stage in ALL_STAGE_NAMES if stage not in excluded)
+    """The stages a run will record, in order; `extrinsic_refinement` and `vi_ba` only when the run makes them."""
+    skipped: dict[StageName, bool] = {EXTRINSIC_REFINEMENT_STAGE: not optimize_extrinsics, VI_BA_STAGE: not vi_ba}
+    return tuple(stage for stage in ALL_STAGE_NAMES if not skipped.get(stage, False))
 
 
 def git_sha(repo_root: Path = PACKAGE_DIR) -> str:

@@ -161,10 +161,6 @@ class ViBaReport:
     """Mean estimated gyroscope bias across inertial states, rad/s (`[bx, by, bz]`)."""
     accel_bias: list[float]
     """Mean estimated accelerometer bias across inertial states, m/s^2 (`[bx, by, bz]`)."""
-    gyro_bias_norm: float
-    """Euclidean norm of `gyro_bias`, rad/s."""
-    accel_bias_norm: float
-    """Euclidean norm of `accel_bias`, m/s^2."""
 
 
 @serde

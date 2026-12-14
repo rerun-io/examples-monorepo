@@ -27,11 +27,11 @@ import cv2
 import numpy as np
 import pycolmap
 import torch
+from _colsfm_bulk import observation_arrays  # pyrefly: ignore[missing-import]
 from numpy import ndarray
 from torch import Tensor
 from torchvision.io import ImageReadMode, decode_jpeg
 
-from colsfm.bulk import observation_arrays
 from colsfm.frame_manifest import FRAME_SOURCE_FILE, FrameSource, FrameSourceManifest, StreamKeyframes, read_manifest
 
 READ_WORKERS: Final[int] = 4
