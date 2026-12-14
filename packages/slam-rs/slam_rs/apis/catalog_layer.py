@@ -34,6 +34,9 @@ class Config:
     """This dataset's results directory, visible at the same path to this host and the catalog server."""
     catalog: str | None = None
     """Catalog URL; defaults to slam.toml."""
+    dataset: str | None = None
+    """Catalog dataset that holds the segment, for a catalog that names it differently from slam.toml (e.g.
+    ``dataforge-euroc-small``); None takes ``dataforge-<segment prefix>``. The VIO config still follows the prefix."""
     profile: Literal["fast", "reference"] = "fast"
     """Estimator configuration profile."""
     backend: BackendRequest = "auto"
@@ -62,7 +65,7 @@ def main(config: Config) -> None:
     catalog_url: str = config.catalog or settings.catalog_url
     run_start: RunStart = start_run(dataclasses.replace(config, catalog=catalog_url), source=Path(__file__), environment=(CATALOG_URL_ENV,))
     # One manifest query resolves the dataset handle that open_segment and the final register share.
-    segment: CatalogSegment = resolve_catalog_segments((CatalogSegment(catalog_url, dataset_name, config.segment),))[0]
+    segment: CatalogSegment = resolve_catalog_segments((CatalogSegment(catalog_url, config.dataset or dataset_name, config.segment),))[0]
     dataset: DatasetEntry | None = segment.dataset
     if dataset is None:
         raise ValueError(f"{config.segment}: catalog resolution returned no dataset handle")

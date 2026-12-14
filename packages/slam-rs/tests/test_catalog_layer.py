@@ -279,3 +279,25 @@ def test_drop_reasons_keep_their_serialized_strings() -> None:
         encoded = to_json(Record(reason))
         assert encoded == '{"reason":"' + text + '"}'
         assert from_json(Record, encoded).reason is reason
+
+
+class _Resolved(Exception):
+    """Raised by the stand-in resolver so ``main`` stops once it knows which dataset to read."""
+
+
+def test_the_tool_reads_the_named_catalog_dataset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """``--dataset`` names the catalog dataset that holds the segment when the catalog names it differently from
+    slam.toml (e.g. a ``-small`` copy); the VIO config still follows the segment's prefix."""
+    requested: list[CatalogSegment] = []
+
+    def resolve(sources: tuple[CatalogSegment, ...]) -> tuple[CatalogSegment, ...]:
+        requested.extend(sources)
+        raise _Resolved
+
+    monkeypatch.setattr(catalog_layer_api, "resolve_catalog_segments", resolve)
+    segment_id: str = "euroc__MH_01_easy"
+    with pytest.raises(_Resolved):
+        catalog_layer_api.main(
+            catalog_layer_api.Config(segment=segment_id, output_dir=tmp_path, catalog="rerun+http://catalog", dataset="dataforge-euroc-small")
+        )
+    assert [(source.dataset_name, source.segment_id) for source in requested] == [("dataforge-euroc-small", segment_id)]

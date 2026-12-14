@@ -92,8 +92,17 @@ def test_explicit_local_recording_pair_is_preserved(monkeypatch: pytest.MonkeyPa
     base: Path = tmp_path / "base.rrd"
     truth: Path | None = tmp_path / "truth.rrd" if with_gt else None
     with pytest.raises(_Opened):
-        main(Config(rr_config=RerunTyroConfig(headless=True), rrd=base, gt_rrd=truth))
+        main(Config(rr_config=RerunTyroConfig(headless=True), segment=SMOKE_SEGMENTS[1], rrd=base, gt_rrd=truth))
     assert seen == [LocalSegment(base, truth)]
+
+
+def test_a_local_recording_needs_its_segment_id(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """``--rrd`` without ``--segment`` would replay the file with the smoke segment's dataset config (a G2 file got the
+    Index config); the run stops with a sentence instead."""
+    seen: list[SegmentSource] = _capture_source(monkeypatch)
+    with pytest.raises(ValueError, match="--rrd needs --segment"):
+        main(Config(rr_config=RerunTyroConfig(headless=True), rrd=tmp_path / "base.rrd"))
+    assert seen == []
 
 
 def test_unlisted_odyssey_opens_without_a_segment_row(settings: SlamConfig, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -120,3 +129,18 @@ def test_a_robocap_segment_replays_with_the_robocap_rig(monkeypatch: pytest.Monk
     with pytest.raises(_Opened):
         main(Config(rr_config=RerunTyroConfig(headless=True), segment=segment, catalog=CATALOG, config_overlay='{"config.vio_max_iterations": 5}'))
     assert profiles == [FeedOptions(camera_names=("left_front", "right_front", "left", "right"), downscale=3)]
+
+
+def test_a_named_dataset_opens_a_catalog_with_other_dataset_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--dataset`` names the catalog dataset that holds the segment (e.g. a ``-small`` copy); the VIO config still
+    follows the segment's own dataset in slam.toml."""
+    seen: list[SegmentSource] = _capture_source(monkeypatch)
+    with pytest.raises(_Opened):
+        main(Config(rr_config=RerunTyroConfig(headless=True), segment=UNLISTED, catalog=CATALOG, dataset="dataforge-msd-g2-small"))
+    assert seen == [CatalogSegment(url=CATALOG, dataset_name="dataforge-msd-g2-small", segment_id=UNLISTED)]
+
+
+def test_a_named_dataset_needs_a_catalog_source(tmp_path: Path) -> None:
+    """A local recording has no catalog dataset; naming one would be ignored, so the run stops instead."""
+    with pytest.raises(ValueError, match="--dataset"):
+        main(Config(rr_config=RerunTyroConfig(headless=True), segment=UNLISTED, rrd=tmp_path / "base.rrd", dataset="dataforge-msd-g2-small"))

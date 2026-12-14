@@ -44,8 +44,9 @@ class Config:
 
     rr_config: RerunTyroConfig = field(default_factory=RerunTyroConfig)
     """Viewer, save and headless behaviour."""
-    segment: str = SMOKE_SEGMENT
-    """Segment id from ``benchmarks.toml``; also names the IMU parameters used for ``--rrd``."""
+    segment: str | None = None
+    """Segment id (any catalog segment; ``benchmarks.toml`` ones are scored). None replays the smoke panorama. With
+    ``--rrd`` it is required: its dataset prefix picks the VIO config and IMU model the recording runs with."""
     rrd: Path | None = None
     """Local base recording; retains the selected dataset configuration and IMU model."""
     gt_rrd: Path | None = None
@@ -59,6 +60,9 @@ class Config:
     catalog segment."""
     catalog: str | None = None
     """Catalog URL override; defaults to slam.toml. Exclusive with local recording files."""
+    dataset: str | None = None
+    """Catalog dataset that holds the segment, for a catalog that names it differently from slam.toml (e.g.
+    ``dataforge-euroc-small``); None takes ``dataforge-<segment prefix>``. The VIO config still follows the prefix."""
     max_framesets: int | None = None
     """Stop after this many framesets; None replays the whole segment."""
     frame_stride: int = 1
@@ -110,10 +114,13 @@ def main(config: Config) -> None:
     Args:
         config: Parsed CLI options.
     """
+    if config.segment is None and config.rrd is not None:
+        raise ValueError("--rrd needs --segment: its dataset prefix picks the VIO config and IMU model for the recording")
+    segment_id: str = config.segment or SMOKE_SEGMENT
     settings: SlamConfig = load_slam_config()
     benchmarks: Benchmarks = load_benchmarks(settings)
-    listed: ReferenceSegment | None = next((s for s in benchmarks.segments if s.segment_id == config.segment), None)
-    dataset_name: str = listed.dataset_name if listed is not None else segment_dataset(config.segment)
+    listed: ReferenceSegment | None = next((s for s in benchmarks.segments if s.segment_id == segment_id), None)
+    dataset_name: str = listed.dataset_name if listed is not None else segment_dataset(segment_id)
     # RoboCap is slam.toml's [robocap] section, not a [[dataset]]: its own VIO config and rig, as the catalog layer reads them.
     is_robocap: bool = dataset_name == "robocap" and listed is None
     vio_config: _core.VioConfig
@@ -138,15 +145,17 @@ def main(config: Config) -> None:
     if config.rrd is not None:
         if config.catalog is not None:
             raise ValueError("--catalog and --rrd name two sources for one replay")
+        if config.dataset is not None:
+            raise ValueError("--dataset names a catalog dataset; --rrd reads a local recording")
         source = LocalSegment(config.rrd, config.gt_rrd, config.mask_rrd)
         origin = str(config.rrd)
     else:
         if config.gt_rrd is not None or config.mask_rrd is not None:
             raise ValueError("--gt-rrd and --mask-rrd require --rrd")
         origin = config.catalog or settings.catalog_url
-        source = CatalogSegment(origin, dataset_name, config.segment)
+        source = CatalogSegment(origin, config.dataset or dataset_name, segment_id)
     print(
-        f"replaying {config.segment} ({f'{listed.tier} tier' if listed is not None else 'not in the reference set: ground truth only'}) from {origin}"
+        f"replaying {segment_id} ({f'{listed.tier} tier' if listed is not None else 'not in the reference set: ground truth only'}) from {origin}"
     )
 
     feed: SegmentFeed
