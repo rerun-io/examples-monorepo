@@ -1,4 +1,4 @@
-"""GPU weight placement and async PCIe streaming for H3 routes (`bf16-offload`, `fp8`, `bf16-fast`)."""
+"""GPU weight placement and async PCIe streaming for H3 routes (`bf16-resident`, `bf16-offload`, `bf16-fast`)."""
 
 import functools
 import time
@@ -8,14 +8,13 @@ from typing import Any, Literal, TypeAlias, get_args
 
 import torch
 
-from viewnext_rerun.kernels.fp8 import quantize_dit_fp8
 from viewnext_rerun.runtime.adaln import reduce_adaln
 from viewnext_rerun.runtime.fast_route import FAST_ROUTES, FastConfig, place_fast
 from viewnext_rerun.runtime.memory import GIB, module_bytes, point_slot, point_slots, slot_tensor, tensor_slots
 
-Route: TypeAlias = Literal["bf16-resident", "bf16-offload", "bf16-fast", "fp8", "mxfp8", "nvfp4", "nvfp4-1lvl", "hybrid"]
+Route: TypeAlias = Literal["bf16-resident", "bf16-offload", "bf16-fast"]
 ROUTES: tuple[Route, ...] = get_args(Route)
-RESIDENT_MIN_BYTES, SMALL_GPU_ROUTE, OFFLOAD_BUDGET_BYTES, STREAM_SLOTS = 90 * GIB, "bf16-offload", 20 * GIB, 2
+RESIDENT_MIN_BYTES, SMALL_GPU_ROUTE, OFFLOAD_BUDGET_BYTES, STREAM_SLOTS = 90 * GIB, "bf16-fast", 21 * GIB, 2
 
 
 def resolve_route(requested: str, gpu_total_bytes: int) -> Route:
@@ -153,17 +152,13 @@ def place(nvs: Any, route: Route, device: torch.device, offload_budget_bytes: in
     placement.adaln_rank, placement.adaln_error = adaln.rank, adaln.error
     log(f"placement: AdaLN rank {adaln.rank} (curve error {adaln.error:.1e}), {adaln.freed_bytes / GIB:.1f} GiB of dense AdaLN dropped")
     _move_non_block(dit, device)
-    if route == "fp8":
-        rep = quantize_dit_fp8(dit, device)
-        placement.fp8_modules, placement.resident_blocks, placement.gpu_weight_bytes = rep.modules, len(dit.blocks), module_bytes(dit)
-    else:
-        other = module_bytes(dit) - sum(module_bytes(b) for b in dit.blocks)
-        plan = plan_streaming(len(dit.blocks), module_bytes(dit.blocks[-1]), other, offload_budget_bytes)
-        for index in plan.resident:
-            dit.blocks[index].to(device)
-        if plan.streamed:
-            placement.streamer = BlockStreamer(dit.blocks, plan.streamed, device)
-        placement.resident_blocks, placement.streamed_blocks, placement.gpu_weight_bytes = len(plan.resident), len(plan.streamed), plan.gpu_bytes
+    other = module_bytes(dit) - sum(module_bytes(b) for b in dit.blocks)
+    plan = plan_streaming(len(dit.blocks), module_bytes(dit.blocks[-1]), other, offload_budget_bytes)
+    for index in plan.resident:
+        dit.blocks[index].to(device)
+    if plan.streamed:
+        placement.streamer = BlockStreamer(dit.blocks, plan.streamed, device)
+    placement.resident_blocks, placement.streamed_blocks, placement.gpu_weight_bytes = len(plan.resident), len(plan.streamed), plan.gpu_bytes
     for child_owner, exclude in ((pipe, ("dit", "video_vae")), (nvs, ("pipe",))):
         for name, child in child_owner.named_children():
             if name not in exclude:

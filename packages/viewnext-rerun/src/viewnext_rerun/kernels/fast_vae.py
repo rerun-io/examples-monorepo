@@ -13,9 +13,7 @@ from diffsynth.models.minimax_h3_video_vae import (
     _pack_tensors_3d,
     _unpack_tensors_3d,
     apply_rotary_pos_emb,
-    cache_frame_weights,
     create_token_ids,
-    set_single_frame_conv2d,
 )
 
 from viewnext_rerun.kernels.quant_blackwell import Mxfp8Linear, swiglu_quant_mxfp8_triton
@@ -30,7 +28,7 @@ except ImportError:
     tl: Any = None
     _HAS_TRITON = False
 
-VaeAttentionMode = Literal["sdpa", "cudnn", "sage"]
+VaeAttentionMode = Literal["sdpa", "sage"]
 
 if _HAS_TRITON:
 
@@ -243,19 +241,12 @@ def install_fast_vae_attention(vae: MiniMaxH3VideoVAE, mode: VaeAttentionMode = 
         attn_any.forward, ff_any.forward, blk_any.forward = fast_attn, fast_ff, fast_blk
 
 
-def install_fast_vae(vae: MiniMaxH3VideoVAE, *, attention_mode: VaeAttentionMode = "sdpa", max_batch: int = 24, single_frame_conv2d: bool = False, tile_size_override: int | None = None, tile_overlap_override: int | None = None) -> None:
-    if single_frame_conv2d:
-        set_single_frame_conv2d(True)
-        cache_frame_weights(vae.encoder)
+def install_fast_vae(vae: MiniMaxH3VideoVAE, *, attention_mode: VaeAttentionMode = "sdpa", max_batch: int = 8, tile_overlap_override: int | None = None) -> None:
     install_fast_vae_attention(vae, mode=attention_mode)
 
     def _tiled_or_direct(z: torch.Tensor) -> torch.Tensor:
         if tile_overlap_override is not None:
             vae.tile_overlap_min = tile_overlap_override
-        if tile_size_override is not None:
-            if tile_size_override <= 0:
-                return decode_vit_chunked(vae.decoder, vae.post_quant_conv, z, only_frame_index=None, max_batch=max_batch)
-            vae.tile_size = tile_size_override
         return batched_tiled_decode(vae, z, only_frame_index=None, max_batch=max_batch)
 
     vae.tiled_decode = _tiled_or_direct  # type: ignore[method-assign]

@@ -10,7 +10,7 @@ def test_auto_keeps_everything_resident_on_a_big_gpu() -> None:
 
 
 def test_auto_takes_the_bakeoff_winner_on_a_small_gpu() -> None:
-    assert resolve_route("auto", 32 * GIB) == SMALL_GPU_ROUTE == "bf16-offload"   # the RTX 5090 (bake-off decision)
+    assert resolve_route("auto", 32 * GIB) == SMALL_GPU_ROUTE == "bf16-fast"   # RTX 5090 default passing route
 
 
 def test_an_explicit_route_wins() -> None:

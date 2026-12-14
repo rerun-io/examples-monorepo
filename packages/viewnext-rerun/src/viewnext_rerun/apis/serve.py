@@ -165,10 +165,10 @@ def adapt(app: Any, models: Path, route: Route) -> None:
         if cfg.fast_postprocess:
             install_fast_postprocess(app)
         if cfg.step_cache:
-            app._render_gpu = with_step_cache(app.NVS.pipe.dit, app._render_gpu, lambda: int(app.DEMO_STEPS))
-            app._window_gpu = with_step_cache(app.NVS.pipe.dit, app._window_gpu, lambda: int(app.VIDEO_STEPS))
+            app._render_gpu = with_step_cache(app.NVS.pipe.dit, app._render_gpu)
+            app._window_gpu = with_step_cache(app.NVS.pipe.dit, app._window_gpu)
         if cfg.fast_caption:
-            adapt_fast_caption(app, models, memory, keep_gemma_resident=(route not in ("mxfp8", "bf16-fast")), gemma_default="bf16" if route == "bf16-fast" else "nvfp4_1lvl")
+            adapt_fast_caption(app, models, memory)
 
 
 def main() -> None:

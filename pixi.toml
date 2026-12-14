@@ -4562,7 +4562,6 @@ transformers = "==5.26.0"
 peft = "==0.22.0"
 onnx = "*"
 simplecv = { path = "packages/simplecv", editable = true }
-trtkit = { path = "packages/trtkit", editable = true }
 viewnext-rerun = { path = "packages/viewnext-rerun", editable = true }
 
 [feature.viewnext-rerun.activation.env]

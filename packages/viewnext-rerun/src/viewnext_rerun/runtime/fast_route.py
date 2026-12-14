@@ -17,35 +17,34 @@ from viewnext_rerun.kernels.derived_cache import cache_key, load_quantized_dit, 
 from viewnext_rerun.kernels.fast_vae import VaeAttentionMode, decode_image_latents_batched, install_fast_vae
 from viewnext_rerun.kernels.fused_dit import install_fast_camera_branch
 from viewnext_rerun.kernels.quant_blackwell import QuantFormat, quantize_linear
-from viewnext_rerun.kernels.step_cache import StepCacheConfig, install_step_cache
+from viewnext_rerun.kernels.step_cache import install_step_cache
 from viewnext_rerun.runtime.adaln import reduce_adaln
 from viewnext_rerun.runtime.memory import GIB, module_bytes
 
-FastRouteName: TypeAlias = Literal["bf16-fast", "mxfp8", "nvfp4", "nvfp4-1lvl", "hybrid"]
-FAST_ROUTES: tuple[FastRouteName, ...] = ("bf16-fast", "mxfp8", "nvfp4", "nvfp4-1lvl", "hybrid")
+FastRouteName: TypeAlias = Literal["bf16-fast"]
+FAST_ROUTES: tuple[FastRouteName, ...] = ("bf16-fast",)
 
 
 @dataclass(frozen=True, slots=True)
 class FastConfig:
-    route: FastRouteName
-    edge_blocks: int = 0
+    route: FastRouteName = "bf16-fast"
     vae_quant: QuantFormat = "mxfp8"
     vae_attention: VaeAttentionMode = "sage"
     vae_resident: bool = True
     vae_max_batch: int = 8
-    vae_tile_overlap: int | None = None
-    vae_image_repeat: int | None = None
-    vae_image_frame: int | None = None
-    fast_caption: bool = False
+    vae_tile_overlap: int | None = 32
+    vae_image_repeat: int | None = 4
+    vae_image_frame: int | None = 3
+    fast_caption: bool = True
     fast_postprocess: bool = True
     cache_dir: Path | None = None
     step_cache: bool = True
 
     @staticmethod
-    def from_env(route: FastRouteName) -> FastConfig:
-        b, oi = route == "bf16-fast", lambda k, d="": int(v) if (v := os.environ.get(k, d).strip()) else None  # noqa: E731
+    def from_env(route: FastRouteName = "bf16-fast") -> FastConfig:
+        oi = lambda k, d="": int(v) if (v := os.environ.get(k, d).strip()) else None  # noqa: E731
         c = os.environ.get("VIEWNEXT_CACHE_DIR", "").strip()
-        return FastConfig(route, int(os.environ.get("VIEWNEXT_EDGE_BLOCKS", "0" if route in ("mxfp8", "bf16-fast") else "2")), os.environ.get("VIEWNEXT_VAE_QUANT", "mxfp8"), os.environ.get("VIEWNEXT_VAE_ATTENTION", "sage"), os.environ.get("VIEWNEXT_VAE_RESIDENT", "1") != "0", int(os.environ.get("VIEWNEXT_VAE_MAX_BATCH", "8" if b else "24")), oi("VIEWNEXT_VAE_TILE_OVERLAP", "32" if b else ""), oi("VIEWNEXT_VAE_IMAGE_REPEAT", "4" if b else ""), oi("VIEWNEXT_VAE_IMAGE_FRAME", "3" if b else ""), os.environ.get("VIEWNEXT_FAST_CAPTION", "1" if b else "0") == "1", os.environ.get("VIEWNEXT_FAST_POSTPROCESS", "1") != "0", Path(c) if c else None, os.environ.get("VIEWNEXT_STEP_CACHE", "1") != "0")  # type: ignore[arg-type]
+        return FastConfig(route, os.environ.get("VIEWNEXT_VAE_QUANT", "mxfp8"), os.environ.get("VIEWNEXT_VAE_ATTENTION", "sage"), os.environ.get("VIEWNEXT_VAE_RESIDENT", "1") != "0", int(os.environ.get("VIEWNEXT_VAE_MAX_BATCH", "8")), oi("VIEWNEXT_VAE_TILE_OVERLAP", "32"), oi("VIEWNEXT_VAE_IMAGE_REPEAT", "4"), oi("VIEWNEXT_VAE_IMAGE_FRAME", "3"), os.environ.get("VIEWNEXT_FAST_CAPTION", "1") == "1", os.environ.get("VIEWNEXT_FAST_POSTPROCESS", "1") != "0", Path(c) if c else None, os.environ.get("VIEWNEXT_STEP_CACHE", "1") != "0")  # type: ignore[arg-type]
 
 
 def quantize_vae_decoder_blackwell(vae: Any, device: torch.device, fmt: QuantFormat) -> int:
@@ -159,28 +158,21 @@ def hook_vae_decode_profile(app: Any, max_batch: int = 24, *, tile_overlap_overr
     vae._fast_decode_image_batch = timed_batch_decode
 
 
-def with_step_cache(dit: nn.Module, function: Callable[..., Any], steps_getter: Callable[[], int]) -> Callable[..., Any]:
+def with_step_cache(dit: nn.Module, function: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(function)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        total_steps, step_counter = max(1, int(steps_getter())), [0]
-        with install_step_cache(dit, StepCacheConfig()) as ctrl:
-            orig_fwd = dit.forward
-            dit.forward = lambda *fa, **fkw: (ctrl.set_step(step_counter[0], total_steps) if step_counter[0] < total_steps else None, step_counter.__setitem__(0, step_counter[0] + 1), orig_fwd(*fa, **fkw))[-1]  # type: ignore[method-assign]
-            try:
-                return function(*args, **kwargs)
-            finally:
-                dit.forward = orig_fwd  # type: ignore[method-assign]
+        with install_step_cache(dit):
+            return function(*args, **kwargs)
 
     return wrapper
 
 
-def adapt_fast_caption(app: Any, models: Path, memory: Any, *, keep_gemma_resident: bool = True, gemma_default: QuantFormat = "bf16") -> None:
+def adapt_fast_caption(app: Any, models: Path, memory: Any) -> None:
     from viewnext_rerun.runtime.fast_caption import FastGemmaCaptioner, FastRef2VAEncoder
     from viewnext_rerun.runtime.text_encoder import LocalTextEncoder
 
-    cap = FastGemmaCaptioner(models / "gemma-4-E4B-it", quant_fmt=os.environ.get("VIEWNEXT_GEMMA_QUANT", gemma_default), keep_resident=keep_gemma_resident)  # type: ignore[arg-type]
-    r2v = os.environ.get("VIEWNEXT_REF2VA_CACHE_DIR", "").strip()
-    enc = FastRef2VAEncoder(models / "MiniMax-H3" / "Ref2VA", quant_fmt=os.environ.get("VIEWNEXT_REF2VA_QUANT", "bf16"), cache_dir=Path(r2v) if r2v else None)  # type: ignore[arg-type]
+    cap = FastGemmaCaptioner(models / "gemma-4-E4B-it", keep_resident=False)
+    enc = FastRef2VAEncoder(models / "MiniMax-H3" / "Ref2VA")
     cap.ensure_loaded()
     enc.ensure_loaded()
     app._embedding = LocalTextEncoder(memory=memory, caption=lambda imgs: cap(imgs), encode=lambda txt: enc(txt), cache_get=app._cache_get, cache_put=app._cache_put, fallback=(app.EMBEDDINGS["scene"], app.DEFAULT_PROMPT), caption_view=app._caption_view, encode_beside_dit=True)

@@ -7,7 +7,7 @@ from diffsynth.models.minimax_h3_video_vae import ViT3DDecoder
 from torch import nn
 
 from viewnext_rerun.kernels import derived_cache as cache
-from viewnext_rerun.kernels.quant_blackwell import FusedFp8Linear, Mxfp8Linear, Nvfp4Linear
+from viewnext_rerun.kernels.quant_blackwell import Mxfp8Linear
 from viewnext_rerun.runtime.adaln import LowRankLinear
 
 
@@ -27,9 +27,9 @@ def test_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     model: TinyDit = TinyDit()
     model.adaln_proj.linear = LowRankLinear.from_linear(model.adaln_proj.linear, torch.randn(64, 8))
     model.blocks[0] = Mxfp8Linear(model.blocks[0])
-    model.blocks[1] = Nvfp4Linear(model.blocks[1], two_level=False)
-    model.blocks[2] = Nvfp4Linear(model.blocks[2])
-    model.blocks[3] = FusedFp8Linear(model.blocks[3])
+    model.blocks[1] = Mxfp8Linear(model.blocks[1])
+    model.blocks[2] = Mxfp8Linear(model.blocks[2])
+    model.blocks[3] = Mxfp8Linear(model.blocks[3])
     with torch.device("meta"):
         restored: TinyDit = TinyDit()
     key: str = cache.cache_key("dit", None, {}, 8)

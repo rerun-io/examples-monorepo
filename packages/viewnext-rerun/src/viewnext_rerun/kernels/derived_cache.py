@@ -13,11 +13,11 @@ from pydantic import BaseModel, ConfigDict, PositiveInt
 from safetensors.torch import load_file, save_file
 from torch import nn
 
-from viewnext_rerun.kernels.quant_blackwell import FusedFp8Linear, Mxfp8Linear, Nvfp4Linear, round_up
+from viewnext_rerun.kernels.quant_blackwell import Mxfp8Linear, round_up
 from viewnext_rerun.runtime.adaln import LowRankLinear
 
 CODE_VERSION, MAX_SHARD_BYTES = "1", 4 << 30
-_QUANT: tuple[type[nn.Module], ...] = (Mxfp8Linear, Nvfp4Linear, FusedFp8Linear, LowRankLinear)
+_QUANT: tuple[type[nn.Module], ...] = (Mxfp8Linear, LowRankLinear)
 
 
 def cache_key(route: str, adapter: Path | None, quant_config: dict[str, Any], adaln_rank: int | None, code_version: str = CODE_VERSION) -> str:
@@ -82,17 +82,14 @@ def _replacement(linear: nn.Linear, kind: str, state: dict[str, torch.Tensor], n
     if kind == "LowRankLinear":
         r = state[name + ".basis"].size(1)
         return LowRankLinear(torch.empty(i, r), torch.empty(o, r), torch.empty(o))
-    cls_map: dict[str, type[nn.Module]] = {c.__name__: c for c in (Mxfp8Linear, Nvfp4Linear, FusedFp8Linear)}
-    cls: type[nn.Module] = cls_map[kind]
-    layer: Any = cls.__new__(cls)
+    if kind != "Mxfp8Linear":
+        raise ValueError(f"Unsupported cached layer kind: {kind}")
+    layer: Any = Mxfp8Linear.__new__(Mxfp8Linear)
     nn.Module.__init__(layer)
-    layer.in_features, layer.out_features, nv = i, o, cls is Nvfp4Linear
+    layer.in_features, layer.out_features = i, o
     layer.register_buffer("bias", None if linear.bias is None else torch.empty(o, dtype=torch.bfloat16))
-    layer.register_buffer("weight", torch.empty(o, i // 2 if nv else i, dtype=torch.float4_e2m1fn_x2 if nv else torch.float8_e4m3fn))
-    layer.register_buffer("weight_scale", torch.empty(1, o) if cls is FusedFp8Linear else torch.empty(round_up(o, 128) * round_up(i // (16 if nv else 32), 4), dtype=torch.float8_e4m3fn if nv else torch.float8_e8m0fnu))
-    if nv:
-        layer.two_level = name + ".weight_global_scale" in state
-        layer.register_buffer("weight_global_scale", torch.empty(1) if layer.two_level else None)
+    layer.register_buffer("weight", torch.empty(o, i, dtype=torch.float8_e4m3fn))
+    layer.register_buffer("weight_scale", torch.empty(round_up(o, 128) * round_up(i // 32, 4), dtype=torch.float8_e8m0fnu))
     return layer
 
 

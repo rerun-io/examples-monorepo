@@ -102905,7 +102905,6 @@ environments:
       - conda_source: viewnext-space-src[0103ad22] @ recipes/viewnext-space-src
       - conda_source: viewnext-src[87502a0a] @ recipes/viewnext-src
       - pypi: ./packages/simplecv
-      - pypi: ./packages/trtkit
       - pypi: ./packages/viewnext-rerun
       - pypi: https://files.pythonhosted.org/packages/00/d7/b6073ea61281ced62d52fdaef8ca68351cc08802a2f1dea72148f72c5318/onnx_ir-1.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/0d/9d/1c607ee4f504075604ab7a474f447252659081842402284d3b443b5187ca/transformers-5.26.0-py3-none-any.whl
@@ -103489,7 +103488,6 @@ environments:
       - conda_source: viewnext-space-src[0103ad22] @ recipes/viewnext-space-src
       - conda_source: viewnext-src[78c194c5] @ recipes/viewnext-src
       - pypi: ./packages/simplecv
-      - pypi: ./packages/trtkit
       - pypi: ./packages/viewnext-rerun
       - pypi: https://files.pythonhosted.org/packages/00/d7/b6073ea61281ced62d52fdaef8ca68351cc08802a2f1dea72148f72c5318/onnx_ir-1.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/03/ed/cebf3832661094e57804f4bb98cccbf756978a12d748f02dacb03f79f786/cuda_bindings-13.5.1-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl
@@ -104097,7 +104095,6 @@ environments:
       - conda_source: viewnext-space-src[0103ad22] @ recipes/viewnext-space-src
       - conda_source: viewnext-src[87502a0a] @ recipes/viewnext-src
       - pypi: ./packages/simplecv
-      - pypi: ./packages/trtkit
       - pypi: ./packages/viewnext-rerun
       - pypi: https://files.pythonhosted.org/packages/00/d7/b6073ea61281ced62d52fdaef8ca68351cc08802a2f1dea72148f72c5318/onnx_ir-1.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/0d/9d/1c607ee4f504075604ab7a474f447252659081842402284d3b443b5187ca/transformers-5.26.0-py3-none-any.whl
@@ -104691,7 +104688,6 @@ environments:
       - conda_source: viewnext-space-src[0103ad22] @ recipes/viewnext-space-src
       - conda_source: viewnext-src[78c194c5] @ recipes/viewnext-src
       - pypi: ./packages/simplecv
-      - pypi: ./packages/trtkit
       - pypi: ./packages/viewnext-rerun
       - pypi: https://files.pythonhosted.org/packages/00/d7/b6073ea61281ced62d52fdaef8ca68351cc08802a2f1dea72148f72c5318/onnx_ir-1.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/03/ed/cebf3832661094e57804f4bb98cccbf756978a12d748f02dacb03f79f786/cuda_bindings-13.5.1-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl
@@ -193266,7 +193262,6 @@ packages:
   name: viewnext-rerun
   requires_dist:
   - simplecv @ ./packages/simplecv
-  - trtkit @ ./packages/trtkit
   requires_python: '>=3.12'
 - pypi: ./packages/vipe-mojo
   name: vipe-mojo

@@ -1,4 +1,4 @@
-"""Warm Gemma 4 E4B captioning and unpinned-streamed / quantized H3 Ref2VA text encoding."""
+"""Exact BF16 warm Gemma 4 E4B captioner and pinned-host 2-slot async H3 Ref2VA text encoder."""
 
 from __future__ import annotations
 
@@ -12,30 +12,16 @@ import torch.nn as nn
 from PIL import Image
 from safetensors.torch import load_file
 
-from viewnext_rerun.kernels.derived_cache import cache_key, load_quantized_dit, save_quantized_dit
-from viewnext_rerun.kernels.quant_blackwell import QuantFormat, quantize_linear
-from viewnext_rerun.runtime.memory import HostSwap, empty_cache
-from viewnext_rerun.runtime.placement import BlockStreamer
+from viewnext_rerun.runtime.memory import HostSwap, empty_cache, point_slots, slot_tensor, tensor_slots
 
 
-def _quantize_module_linears(module: nn.Module, fmt: QuantFormat, *, skip_names: tuple[str, ...] = (), four_over_six: bool = False) -> int:
-    replaced = 0
-    for name, child in list(module.named_modules()):
-        if not isinstance(child, nn.Linear) or any(s in name for s in skip_names) or child.in_features % 32 or child.out_features % 32:
-            continue
-        p_name, _, attr = name.rpartition(".")
-        setattr(module.get_submodule(p_name) if p_name else module, attr, quantize_linear(child, fmt, four_over_six=four_over_six))
-        replaced += 1
-    return replaced
-
-
-def load_ref2va_text_layers_only(ref2va_root: Path, *, num_layers: int = 50, embed_only: bool = False) -> tuple[Any, Any]:
+def load_ref2va_text_layers_only(ref2va_root: Path, *, num_layers: int = 50) -> tuple[Any, Any]:
     from diffsynth.models.minimax_h3_text_encoder import MiniMaxH3TextEncoder
     from transformers import AutoProcessor
 
     text_dir = ref2va_root / "text_encoder"
     wm: dict[str, str] = json.loads((text_dir / "model.safetensors.index.json").read_text())["weight_map"]
-    prefixes: tuple[str, ...] = ("model.language_model.embed_tokens.",) if embed_only else ("model.language_model.embed_tokens.", *(f"model.language_model.layers.{i}." for i in range(num_layers)))
+    prefixes: tuple[str, ...] = ("model.language_model.embed_tokens.", *(f"model.language_model.layers.{i}." for i in range(num_layers)))
     shard_to_keys: dict[str, list[str]] = {}
     for k, s in wm.items():
         if k.startswith(prefixes):
@@ -52,49 +38,32 @@ def load_ref2va_text_layers_only(ref2va_root: Path, *, num_layers: int = 50, emb
 
 
 class FastRef2VAEncoder:
-    """Warm MiniMax-H3 Ref2VA text encoder (~0.3-7.8 s, < 1.5 GiB VRAM) preserving exact BF16 option."""
+    """Warm exact-BF16 MiniMax-H3 Ref2VA text encoder (pinned host RAM, ephemeral 2-slot async DMA)."""
 
-    def __init__(self, ref2va_root: Path, *, device: str = "cuda", quant_fmt: QuantFormat = "bf16", cache_dir: Path | None = None) -> None:
-        self.ref2va_root, self.device, self.quant_fmt, self.cache_dir = ref2va_root, torch.device(device), quant_fmt, cache_dir
+    def __init__(self, ref2va_root: Path, *, device: str = "cuda") -> None:
+        self.ref2va_root, self.device = ref2va_root, torch.device(device)
         self._encoder: Any = None
         self._processor: Any = None
-        self._streamer: Any = None
+        self._layout: list[list[tuple[nn.Module, str, bool]]] = []
+        self._host: list[list[torch.Tensor]] = []
 
     def ensure_loaded(self) -> None:
         if self._encoder is not None:
             return
         t0: float = time.perf_counter()
-        key: str | None = cache_key(f"ref2va:{self.quant_fmt}", None, {"num_layers": 50, "four_over_six": False}, None) if self.cache_dir and self.quant_fmt != "bf16" else None
-        cache_hit: bool = bool(self.cache_dir and key and (self.cache_dir / key / "COMPLETE").is_file())
-        encoder, processor = load_ref2va_text_layers_only(self.ref2va_root, num_layers=50, embed_only=cache_hit)
+        encoder, processor = load_ref2va_text_layers_only(self.ref2va_root, num_layers=50)
         layers: nn.ModuleList = encoder.model.language_model.layers
-        loaded_from_cache: bool = bool(cache_hit and self.cache_dir and key and load_quantized_dit(layers, self.cache_dir, key, "cpu"))
-        if not loaded_from_cache:
-            if cache_hit:
-                encoder, processor = load_ref2va_text_layers_only(self.ref2va_root, num_layers=50, embed_only=False)
-                layers = encoder.model.language_model.layers
-            if self.quant_fmt != "bf16":
-                with torch.no_grad():
-                    for layer in layers:
-                        layer.to(self.device)
-                        _quantize_module_linears(layer, self.quant_fmt, four_over_six=False)
-                        layer.to("cpu")
-                if self.cache_dir and key:
-                    save_quantized_dit(layers, self.cache_dir, key, {"quant_fmt": self.quant_fmt, "num_layers": 50})
         encoder.model.language_model.rotary_emb.to(self.device)
         empty_cache()
-        if self.quant_fmt == "bf16":
-            dev: torch.device = self.device
-            for layer in layers:
-                pairs: list[tuple[torch.Tensor, torch.Tensor]] = [*((p, p.data) for p in layer.parameters()), *((b, b.data) for b in layer.buffers())]
-                layer.register_forward_pre_hook(lambda _m, _a, ps=pairs: [setattr(o, "data", h.to(dev)) for o, h in ps] and None)  # type: ignore[arg-type]
-                layer.register_forward_hook(lambda _m, _a, _o, ps=pairs: [setattr(o, "data", h) for o, h in ps] and None)  # type: ignore[arg-type]
-            self._streamer = None
-        else:
-            self._streamer = BlockStreamer(layers, tuple(range(len(layers))), self.device, slots=2)
+        self._layout, self._host = [], []
+        for layer in layers:
+            slots = tensor_slots(layer)
+            pinned = [slot_tensor(o, n, p).detach().to("cpu").pin_memory() for o, n, p in slots]
+            point_slots(slots, pinned)
+            self._layout.append(slots)
+            self._host.append(pinned)
         self._encoder, self._processor = encoder, processor
-        src: str = "cache" if loaded_from_cache else ("unpinned" if self.quant_fmt == "bf16" else "quantized")
-        print(f"fast_caption: Ref2VA ({self.quant_fmt}, {src}, 50 layers) ready in {time.perf_counter() - t0:.1f} s", flush=True)
+        print(f"fast_caption: Ref2VA (bf16, pinned-ephemeral, 50 layers) ready in {time.perf_counter() - t0:.1f} s", flush=True)
 
     @torch.inference_mode()
     def __call__(self, text: str) -> torch.Tensor:
@@ -104,18 +73,59 @@ class FastRef2VAEncoder:
         assert self._processor is not None and self._encoder is not None
         token_ids, _tags = presentation_t2va(self._processor.tokenizer, text or " ")
         lm = self._encoder.model.language_model
-        inputs_embeds: torch.Tensor = lm.embed_tokens(token_ids.unsqueeze(0)).to(device=self.device, dtype=torch.bfloat16)
-        seq_len: int = int(inputs_embeds.shape[1])
-        pos_ids: torch.Tensor = torch.arange(seq_len, device=self.device, dtype=torch.long).view(1, 1, seq_len).expand(3, 1, seq_len)
-        hidden: torch.Tensor = lm(inputs_embeds=inputs_embeds, attention_mask=torch.ones((1, seq_len), device=self.device, dtype=torch.long), position_ids=pos_ids, use_cache=False, output_hidden_states=False, return_dict=True).last_hidden_state[0]
-        return hidden.detach().cpu().to(torch.bfloat16).contiguous()
+        layers: nn.ModuleList = lm.layers
+        dev, n_layers, n_slots = self.device, len(layers), 2
+        bufs = [[torch.empty_like(t, device=dev) for t in self._host[0]] for _ in range(n_slots)]
+        ready, free = [torch.cuda.Event() for _ in range(n_slots)], [torch.cuda.Event() for _ in range(n_slots)]
+        copy_stream = torch.cuda.Stream(dev)
+
+        def fetch(idx: int) -> None:
+            if idx >= n_layers:
+                return
+            slot = idx % n_slots
+            copy_stream.wait_event(free[slot])
+            with torch.cuda.stream(copy_stream):
+                for tgt, src in zip(bufs[slot], self._host[idx], strict=True):
+                    tgt.copy_(src, non_blocking=True)
+                ready[slot].record(copy_stream)
+
+        handles: list[Any] = []
+        for idx in range(n_layers):
+            def _pre(_m: nn.Module, _a: Any, i: int = idx) -> None:
+                torch.cuda.current_stream(dev).wait_event(ready[i % n_slots])
+                point_slots(self._layout[i], bufs[i % n_slots])
+
+            def _post(_m: nn.Module, _a: Any, _o: Any, i: int = idx) -> None:
+                free[i % n_slots].record(torch.cuda.current_stream(dev))
+                point_slots(self._layout[i], self._host[i])
+                fetch(i + n_slots)
+
+            handles.append(layers[idx].register_forward_pre_hook(_pre))
+            handles.append(layers[idx].register_forward_hook(_post))
+
+        try:
+            for idx in range(min(n_slots, n_layers)):
+                fetch(idx)
+            inputs_embeds: torch.Tensor = lm.embed_tokens(token_ids.unsqueeze(0)).to(device=dev, dtype=torch.bfloat16)
+            seq_len: int = inputs_embeds.shape[1]
+            pos_ids: torch.Tensor = torch.arange(seq_len, device=dev, dtype=torch.long).view(1, 1, seq_len).expand(3, 1, seq_len)
+            hidden: torch.Tensor = lm(inputs_embeds=inputs_embeds, attention_mask=torch.ones((1, seq_len), device=dev, dtype=torch.long), position_ids=pos_ids, use_cache=False, output_hidden_states=False, return_dict=True).last_hidden_state[0]
+            return hidden.detach().cpu().to(torch.bfloat16).contiguous()
+        finally:
+            torch.cuda.synchronize(dev)
+            for h in handles:
+                h.remove()
+            for idx in range(n_layers):
+                point_slots(self._layout[idx], self._host[idx])
+            del bufs, copy_stream, ready, free
+            empty_cache()
 
 
 class FastGemmaCaptioner:
-    """Warm Gemma 4 E4B captioner: strips unused audio tower and avoids pinned-RAM contention."""
+    """Warm exact-BF16 Gemma 4 E4B captioner: strips unused audio tower and swaps cleanly to host."""
 
-    def __init__(self, model_dir: Path, *, device: str = "cuda", quant_fmt: QuantFormat = "mxfp8", keep_resident: bool = True) -> None:
-        self.model_dir, self.device, self.quant_fmt, self.keep_resident = model_dir, torch.device(device), quant_fmt, keep_resident
+    def __init__(self, model_dir: Path, *, device: str = "cuda", keep_resident: bool = False) -> None:
+        self.model_dir, self.device, self.keep_resident = model_dir, torch.device(device), keep_resident
         self._processor: Any = None
         self._model: Any = None
         self._swap: HostSwap | None = None
@@ -132,14 +142,6 @@ class FastGemmaCaptioner:
             for attr in ("audio_tower", "embed_audio", "audio_projector"):
                 if hasattr(inner, attr):
                     setattr(inner, attr, None)
-        if self.quant_fmt != "bf16":
-            with torch.no_grad():
-                for name, child in list(model.named_modules()):
-                    if isinstance(child, nn.Linear) and not any(s in name for s in ("lm_head", "embed", "vision", "audio", "multi_modal")) and child.in_features % 32 == 0 and child.out_features % 32 == 0:
-                        p_name, _, attr = name.rpartition(".")
-                        child.to(self.device)
-                        setattr(model.get_submodule(p_name) if p_name else model, attr, quantize_linear(child, self.quant_fmt, four_over_six=False).to("cpu"))
-            empty_cache()
         if self.keep_resident:
             free_bytes, _ = torch.cuda.mem_get_info(self.device)
             need = sum(t.numel() * t.element_size() for t in [*model.parameters(), *model.buffers()])
@@ -149,7 +151,7 @@ class FastGemmaCaptioner:
             self._swap = HostSwap(model, on_device=lambda _t: True, to_host=lambda t: t.detach().to("cpu"), to_device=lambda t: t.to(self.device, non_blocking=True), keep_host_copy=True)
             self._swap.release()
             empty_cache()
-        print(f"fast_caption: Gemma 4 E4B ({self.quant_fmt}, resident={self.keep_resident}) ready in {time.perf_counter() - t0:.1f} s", flush=True)
+        print(f"fast_caption: Gemma 4 E4B (bf16, resident={self.keep_resident}) ready in {time.perf_counter() - t0:.1f} s", flush=True)
 
     @torch.inference_mode()
     def __call__(self, images: list[Image.Image], *, attempts: int = 3, max_new_tokens: int = 768) -> str:
