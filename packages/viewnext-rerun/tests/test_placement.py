@@ -54,3 +54,17 @@ def test_an_odd_block_count_that_cannot_stream_in_whole_slot_cycles_raises_not_a
         plan_streaming(num_blocks=5, block_bytes=10, other_bytes=0, budget_bytes=20, slots=2)
     plan = plan_streaming(num_blocks=5, block_bytes=10, other_bytes=0, budget_bytes=30, slots=2)
     assert plan.resident == (0,) and plan.streamed == (1, 2, 3, 4)
+
+
+def test_interleaved_streaming_spreads_streamed_blocks_with_same_budget() -> None:
+    plain = plan_streaming(num_blocks=50, block_bytes=10, other_bytes=10, budget_bytes=270, slots=2, interleave=False)
+    inter = plan_streaming(num_blocks=50, block_bytes=10, other_bytes=10, budget_bytes=270, slots=2, interleave=True)
+    assert len(plain.resident) == 24 and len(plain.streamed) == 26
+    assert len(inter.resident) == 24 and len(inter.streamed) == 26
+    assert inter.gpu_bytes == plain.gpu_bytes
+    assert set(inter.resident) | set(inter.streamed) == set(range(50))
+    assert set(inter.resident).isdisjoint(inter.streamed)
+    assert inter.resident == tuple(sorted(inter.resident))
+    assert inter.streamed == tuple(sorted(inter.streamed))
+    # Every slot reuse (p -> p + 2) spans at least 3 block indices (at least 2 full blocks of compute overlap).
+    assert min(inter.streamed[p + 2] - inter.streamed[p] for p in range(len(inter.streamed) - 2)) >= 3
