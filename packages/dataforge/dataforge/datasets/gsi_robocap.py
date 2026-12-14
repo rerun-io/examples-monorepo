@@ -33,13 +33,24 @@ from dataforge.datasets.gsi_robocap_hands import SOURCE_ENCODING, SOURCE_MODEL
 from dataforge.datasets.gsi_robocap_source import DownloadedEpisode, Extras, ManifestRow, manifest_rows, read_extras
 from dataforge.gsi.layers import (
     POSE_LAYER,
-    gsi_video_path,
     trail_overrides,
     write_base_layer,
     write_pose_layer,
     write_projections_layer,
 )
-from dataforge.gsi.source import RIG, SIDES, VIEWS, Episode, GsiClocks, Streams, episode_streams, read_episode, shipped_store, static_value
+from dataforge.gsi.source import (
+    RIG,
+    SIDES,
+    VIEWS,
+    Episode,
+    GsiClocks,
+    Streams,
+    episode_start_ns,
+    episode_streams,
+    gsi_video_path,
+    read_episode,
+    shipped_store,
+)
 from dataforge.identity import SequenceIdentity
 
 PUBLIC_URL: str = "https://public.rrd.store"
@@ -188,8 +199,8 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
     def layer_chunks(self, identity: SequenceIdentity) -> GsiClocks:
         """GSI's clocks on every chunk (``GsiClocks``); the first frame's time comes from the episode, else its published base."""
         if identity.recording_id not in self.start_ns:
-            store: rrc.ChunkStore = rrc.RrdReader(self.targets(identity)[paths.BASE_LAYER]).stream().collect()
-            self.start_ns[identity.recording_id] = int(static_value(store, "/__properties/episode", "start_ns")[0])
+            base: Streams = episode_streams(self.targets(identity)[paths.BASE_LAYER])
+            self.start_ns[identity.recording_id] = episode_start_ns(base().filter(content="/__properties/episode", is_static=True).collect())
         return GsiClocks(self.start_ns[identity.recording_id])
 
     @property
@@ -313,7 +324,7 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
             shipped: rrc.ChunkStore = shipped_store(streams)
             track: Episode = read_episode(shipped, source.rrd)
             extras: Extras = read_extras(shipped, source.rrd, track, row)
-            self.start_ns[identity.recording_id] = int(static_value(shipped, "/__properties/episode", "start_ns")[0])
+            self.start_ns[identity.recording_id] = episode_start_ns(shipped)
         if paths.BASE_LAYER in targets:
             with self.timer.stage(f"write:{paths.BASE_LAYER}"):
                 self.write_base(identity, streams, shipped, targets[paths.BASE_LAYER], track, row, extras)
