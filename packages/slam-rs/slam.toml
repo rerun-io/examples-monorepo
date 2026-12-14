@@ -28,6 +28,20 @@ vio_config = "configs/euroc_config.json"
 name = "dataforge-tum-vi"
 vio_config = "configs/tumvi_config.json"
 
+# ARKitScenes (dataforge arkitscenes, catalog dataset dataforge-arkitscenes): the iPad's wide camera and IMU, run
+# mono-inertial. Its own section, not a [[dataset]]: the mono phone config is not a gate config. It also holds what the
+# segments leave open, so replay and catalog-layer need no flags (a segment's own values win): the
+# iPad replay's wide camera at 1/3, and mono-init-r2's phone IMU noise x0.5 (gyro and accel noise densities, gyro and
+# accel bias random walks; the multiplier chosen on slam-arkitscenes' held-out captures) with no applied time shift.
+# The segments state no capture start: video_time 0 is the capture epoch (dataforge's CLOCK_SOURCE), as on TartanAir.
+[arkitscenes]
+vio_config = "configs/mono_phone_config.json"
+cameras = ["cam_00"]
+downscale = 3
+imu_noise = [0.0036, 0.0072, 2.55e-06, 1.05e-05]
+imu_time_shift_ns = 0
+capture_start_time_ns = 0
+
 [robocap]
 device_id = "f408193e6447b3b0"
 vio_config = "configs/msdmo_config.json"

@@ -144,3 +144,42 @@ def test_a_named_dataset_needs_a_catalog_source(tmp_path: Path) -> None:
     """A local recording has no catalog dataset; naming one would be ignored, so the run stops instead."""
     with pytest.raises(ValueError, match="--dataset"):
         main(Config(rr_config=RerunTyroConfig(headless=True), segment=UNLISTED, rrd=tmp_path / "base.rrd", dataset="dataforge-msd-g2-small"))
+
+
+def _capture_options(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    seen: list[object] = []
+
+    def opened(_source: SegmentSource, *_args: object, options: object, **_kwargs: object) -> None:
+        seen.append(options)
+        raise _Opened
+
+    monkeypatch.setattr(replay, "open_segment", opened)
+    return seen
+
+
+def test_an_arkitscenes_segment_replays_with_its_section(settings: SlamConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ARKitScenes is a slam.toml ``[[dataset]]`` whose segments leave the camera and the IMU model open: replay takes
+    them from ``[arkitscenes]``, so the mono-inertial run needs no flags."""
+    from slam_rs.catalog_feed import FeedOptions
+
+    seen: list[object] = _capture_options(monkeypatch)
+    with pytest.raises(_Opened):
+        main(Config(rr_config=RerunTyroConfig(headless=True), segment="arkitscenes__40777079", catalog=CATALOG, dataset="dataforge-arkitscenes-small"))
+    arkit = settings.arkitscenes
+    assert seen == [
+        FeedOptions(
+            camera_names=arkit.cameras,
+            downscale=arkit.downscale,
+            imu_noise=arkit.imu_noise,
+            imu_time_shift_ns=arkit.imu_time_shift_ns,
+            capture_start_time_ns=arkit.capture_start_time_ns,
+        )
+    ]
+
+
+def test_cameras_picks_the_fed_cameras(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--cameras`` feeds one camera of a stereo rig (mono with its IMU), by ``cam_NN`` id or ``name`` static."""
+    seen: list[object] = _capture_options(monkeypatch)
+    with pytest.raises(_Opened):
+        main(Config(rr_config=RerunTyroConfig(headless=True), segment=UNLISTED, catalog=CATALOG, cameras=("cam_00",)))
+    assert [options.camera_names for options in seen] == [("cam_00",)]  # type: ignore[attr-defined]

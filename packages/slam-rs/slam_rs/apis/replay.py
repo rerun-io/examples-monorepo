@@ -21,13 +21,12 @@ from slam_rs import BackendRequest, _core
 from slam_rs.catalog_feed import (
     DEFAULT_WINDOW_S,
     CatalogSegment,
-    FeedOptions,
     LocalSegment,
     SegmentFeed,
     SegmentSource,
     open_segment,
 )
-from slam_rs.catalog_layer import LayerDetail, LayerRun, track_layer
+from slam_rs.catalog_layer import LayerDetail, LayerRun, feed_options, track_layer
 from slam_rs.config import SlamConfig, load_slam_config, overlay_config_text, segment_dataset
 from slam_rs.reference import SMOKE_SEGMENTS, Benchmarks, ReferenceSegment, load_benchmarks, resolved_flow_config
 from slam_rs.tracking import SegmentRun
@@ -88,6 +87,9 @@ class Config:
     hash covers the merged text."""
     blank_cameras: tuple[int, ...] = ()
     """Cameras fed black images instead of their frames: a mono-inertial proxy on a stereo recording (:attr:`SegmentFeed.blank_cameras`)."""
+    cameras: tuple[str, ...] | None = None
+    """Cameras to feed, by ``name`` static or ``cam_NN`` id, in this order (e.g. ``cam_00`` for one camera of a rig, mono
+    with its IMU); None feeds slam.toml's choice for the dataset, else every video camera."""
     decode_threads: int = 1
     """PyAV decoder threads per camera stream (CPU decode); the Insta360 lenses decode at about 2.6x real time with 4."""
     map: Literal["off", "offline", "realtime"] | None = None
@@ -121,15 +123,13 @@ def main(config: Config) -> None:
     benchmarks: Benchmarks = load_benchmarks(settings)
     listed: ReferenceSegment | None = next((s for s in benchmarks.segments if s.segment_id == segment_id), None)
     dataset_name: str = listed.dataset_name if listed is not None else segment_dataset(segment_id)
-    # RoboCap is slam.toml's [robocap] section, not a [[dataset]]: its own VIO config and rig, as the catalog layer reads them.
-    is_robocap: bool = dataset_name == "robocap" and listed is None
     vio_config: _core.VioConfig
     config_text: str
     if listed is not None:
         vio_config, config_text = resolved_flow_config(settings, listed, profile=config.profile)
     else:
-        # vio_config_text refuses an unknown dataset.
-        config_text = settings.robocap_config_text(config.profile) if is_robocap else settings.vio_config_text(dataset_name, profile=config.profile)
+        # RoboCap and ARKitScenes have their own slam.toml sections; any other unknown dataset is refused.
+        config_text = settings.dataset_config_text(dataset_name, profile=config.profile)
         vio_config = _core.VioConfig.from_json(config_text)
     if config.config_overlay is not None:
         config_text = overlay_config_text(config_text, config.config_overlay)
@@ -161,11 +161,7 @@ def main(config: Config) -> None:
     feed: SegmentFeed
     with open_segment(
         source,
-        options=FeedOptions(
-            camera_names=settings.robocap.cameras if is_robocap else None,
-            downscale=settings.robocap.downscale if is_robocap else 1,
-            decode_threads=config.decode_threads,
-        ),
+        options=feed_options(settings, dataset_name, config.cameras, config.decode_threads),
         frame_stride=config.frame_stride,
         window_s=config.window_s,
         decode_device=select_decode_device(config.decode_device),

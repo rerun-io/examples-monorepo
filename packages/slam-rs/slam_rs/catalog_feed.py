@@ -156,6 +156,14 @@ class FeedOptions:
     """Disambiguating ``rig_NN`` when multiple VIO rigs exist."""
     imu: str | None = None
     """Disambiguating ``imu_NN`` when a rig has multiple IMUs."""
+    imu_noise: tuple[float, float, float, float] | None = None
+    """For a segment that states no noise model: gyro and accel noise densities, gyro and accel bias random walks. The
+    segment's own values win, field by field (the Rust reader's ``--imu-noise``)."""
+    imu_time_shift_ns: int | None = None
+    """For a segment that states no applied IMU time shift. The segment's own value wins."""
+    capture_start_time_ns: int | None = None
+    """For a segment that states no ``capture:start_time_ns``, the capture start on its ``video_time`` clock (0 when
+    ``video_time`` counts from the start). The segment's own value wins."""
 
     def __post_init__(self) -> None:
         if self.downscale < 1:
@@ -165,6 +173,27 @@ class FeedOptions:
 
 
 DEFAULT_OPTIONS: FeedOptions = FeedOptions()
+
+IMU_NOISE_FIELDS: tuple[str, str, str, str] = ("gyro_noise_density", "accel_noise_density", "gyro_bias_random_walk", "accel_bias_random_walk")
+"""The order of :attr:`FeedOptions.imu_noise`."""
+
+
+def _gyro_rate_hz(table: pa.Table, imu_entity: str) -> float:
+    """The gyro's sample rate over a whole segment's gyro rows, for an IMU that states none: (samples - 1) / span, the
+    Rust reader's rule and arithmetic, so both readers build the same noise model."""
+    valid: Bool[ndarray, " n_rows"] = table[f"{imu_entity}/gyro:Scalars:scalars"].combine_chunks().is_valid().to_numpy(zero_copy_only=False)
+    t_ns: Int64[ndarray, " n_samples"] = np.asarray(table[TIMELINE].combine_chunks().cast(pa.int64()))[valid]
+    span_ns: int = int(t_ns.max() - t_ns.min()) if len(t_ns) else 0
+    if len(t_ns) < 2 or span_ns <= 0:
+        raise ValueError(f"{imu_entity}: too few gyro samples to tell their rate")
+    return (len(t_ns) - 1) * 1e9 / span_ns
+
+
+def _noise_or(calibration: ImuCalibration, noise: tuple[float, float, float, float] | None) -> ImuCalibration:
+    """The segment's noise model, with ``noise`` for every field it states none of."""
+    if noise is None:
+        return calibration
+    return replace(calibration, **{name: value for name, value in zip(IMU_NOISE_FIELDS, noise, strict=True) if getattr(calibration, name) is None})
 
 
 def _static_cell(statics: pa.Table, column: str) -> pa.Scalar:
@@ -510,6 +539,12 @@ def _read_imu(dataset: DatasetEntry, segment_id: str, imu_entity: str, first_ns:
         raise ValueError(f"{segment_id}: {error}") from error
 
 
+def _trajectory_or_none(ground_truth: DatasetEntry) -> DatasetEntry | None:
+    """A ``gt`` layer only when it holds the rig's trajectory: ARKitScenes' ``gt`` is its static 3D boxes."""
+    moving: bool = any(str(c.entity_path) == RIG_ENTITY and not c.is_static for c in ground_truth.schema().component_columns())
+    return ground_truth if moving else None
+
+
 def _read_ground_truth(dataset: DatasetEntry, segment_id: str, first_ns: int, last_ns: int) -> Trajectory:
     return _rig_trajectory(_read_window(dataset, segment_id, [RIG_ENTITY], first_ns, last_ns), segment_id)
 
@@ -621,8 +656,13 @@ def _build_feed(
     # Validate calibration before fetching or decoding camera payloads.
     try:
         imu_T_rig: list[float] = imu_t_rig(statics, rig_entity, imu_entity)
-        calibration: ImuCalibration = ImuCalibration.from_catalog(statics, imu_entity)
+        calibration: ImuCalibration = _noise_or(ImuCalibration.from_catalog(statics, imu_entity), options.imu_noise)
+        if calibration.rate_hz is None:
+            gyro: pa.Table = one.filter_contents([f"{imu_entity}/gyro"]).reader(index=TIMELINE).to_arrow_table()
+            calibration = replace(calibration, rate_hz=_gyro_rate_hz(gyro, imu_entity))
         applied_shift_ns: int | None = ImuTimeShift.from_catalog(statics, imu_entity).applied_ns
+        if applied_shift_ns is None:
+            applied_shift_ns = options.imu_time_shift_ns
         if applied_shift_ns is None:
             raise ValueError(f"{imu_entity} states no applied time shift (simplecv.ImuTimeShift:applied_ns); say 0 when none was applied")
         gravity_ms2: float | None = Gravity.from_catalog(statics, WORLD_ENTITY).magnitude_ms2
@@ -656,13 +696,15 @@ def _build_feed(
             [(int(s.resolution_wh[0]), int(s.resolution_wh[1])) for s in fed_statics],
         )
     imu_T_body: Float64[ndarray, "4 4"] = np.asarray(imu_T_rig, dtype=np.float64).reshape(4, 4)
-    capture_start_time_ns: int = _static_int(statics, "property:capture:start_time_ns")
+    start_column: str = "property:capture:start_time_ns"
+    stated_start_ns: int | None = _static_int(statics, start_column) if start_column in statics.column_names else options.capture_start_time_ns
+    export_offset_ns: int = _video_time_offset_ns(min(int(stream.t_ns[0]) for stream in streams), stated_start_ns)
     return SegmentFeed(
         segment_id=segment_id,
         cameras=cameras,
         imu=replace(imu, imu_T_body=imu_T_body),
-        capture_start_time_ns=capture_start_time_ns,
-        export_offset_ns=_video_time_offset_ns(min(int(stream.t_ns[0]) for stream in streams), capture_start_time_ns),
+        capture_start_time_ns=int(stated_start_ns),  # type: ignore[arg-type]  # _video_time_offset_ns refused None
+        export_offset_ns=export_offset_ns,
         frame_t_ns=index.t_ns + imu.cam_time_offset_ns,
         camera_positions=camera_positions,
         rig_cameras=camera_count,
@@ -704,7 +746,7 @@ def open_segment(
             if len(segment_ids) != 1:
                 raise ValueError(f"{source.base_rrd} holds {len(segment_ids)} segments; the feed reads one")
             yield _build_feed(
-                base, client.get_dataset("gt") if "gt" in datasets else None, segment_ids[0], options, frame_stride,
+                base, _trajectory_or_none(client.get_dataset("gt")) if "gt" in datasets else None, segment_ids[0], options, frame_stride,
                 window_s, decode_device, mask_dataset=client.get_dataset("masks") if "masks" in datasets else None, mask_entity=mask_entity,
             )
     else:
@@ -722,6 +764,7 @@ def open_segment(
                 # Separate GT-only catalog keeps animated-rig estimates out of scoring reads.
                 ground_truth = stack.enter_context(rr.server.Server()).client().create_dataset("gt")
                 ground_truth.register([resolved.ground_truth_uri]).wait()
+                ground_truth = _trajectory_or_none(ground_truth)
             yield _build_feed(
                 resolved.dataset, ground_truth, resolved.segment_id, options, frame_stride, window_s, decode_device, mask_entity=mask_entity,
             )

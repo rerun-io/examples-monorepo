@@ -47,6 +47,30 @@ class RobocapConfig:
     """Integer downscale replay applies to frames and intrinsics."""
 
 
+ARKITSCENES_DATASET: str = "dataforge-arkitscenes"
+"""The dataset whose segments run with :class:`ArkitscenesConfig` (``arkitscenes__<video id>`` segments)."""
+
+
+@serde(type_check=coerce, deny_unknown_fields=True)
+@dataclass(slots=True, frozen=True)
+class ArkitscenesConfig:
+    """ARKitScenes' VIO config and what its segments leave open: the camera and the IMU model a replay assumes when a
+    segment states none."""
+
+    vio_config: str
+    """VIO configuration (mono-inertial), relative to the package root."""
+    cameras: tuple[str, ...]
+    """The cameras replay feeds, by ``name`` static or ``cam_NN`` id."""
+    downscale: int
+    """Integer downscale replay applies to frames and intrinsics."""
+    imu_noise: tuple[float, float, float, float]
+    """Gyro and accel noise densities, gyro and accel bias random walks, for a segment that states no noise model."""
+    imu_time_shift_ns: int
+    """The IMU time shift its conversion applied, for a segment that states none."""
+    capture_start_time_ns: int
+    """The capture start on ``video_time``, for a segment that states none."""
+
+
 @serde(type_check=coerce, deny_unknown_fields=True)
 @dataclass(slots=True, frozen=True)
 class SlamConfig:
@@ -60,6 +84,8 @@ class SlamConfig:
     """Estimator configurations by dataset."""
     robocap: RobocapConfig
     """RoboCap camera selection and estimator files."""
+    arkitscenes: ArkitscenesConfig
+    """ARKitScenes camera choice and IMU model."""
     package_root: Path = field(skip=True, default=SLAM_CONFIG_PATH.parent, compare=False)
     """Directory containing slam.toml; estimator file paths are relative to it."""
 
@@ -92,6 +118,15 @@ class SlamConfig:
     def robocap_config_text(self, profile: str = "reference") -> str:
         """The VIO config RoboCap sessions run with, overlaid like :meth:`vio_config_text`."""
         return self._config_text(self.robocap.vio_config, profile)
+
+    def dataset_config_text(self, dataset_name: str, profile: str = "reference") -> str:
+        """The VIO config one dataset's segments run with: RoboCap's and ARKitScenes' from their own sections, every
+        other dataset's from its ``[[dataset]]`` (:meth:`vio_config_text`)."""
+        if dataset_name == "robocap":
+            return self.robocap_config_text(profile)
+        if dataset_name == ARKITSCENES_DATASET:
+            return self._config_text(self.arkitscenes.vio_config, profile)
+        return self.vio_config_text(dataset_name, profile)
 
     def _config_text(self, relative: str | Path, profile: str) -> str:
         path: Path = self.package_root / relative

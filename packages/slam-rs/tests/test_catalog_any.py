@@ -79,3 +79,45 @@ def test_a_synthetic_segment_feeds_with_rules_from_its_own_data(tmp_path: Path) 
         assert np.all(imu.t_ns % 5_000_000 == 0)
         first = next(iter(feed.framesets()))
         assert [image.shape for image in first.images] == [(16, 16), (16, 16)]
+
+
+def test_a_missing_noise_model_takes_the_callers_values_field_by_field() -> None:
+    """As the Rust reader's ``--imu-noise``: the segment's stated fields win, the caller's fill the rest."""
+    from simplecv.imu_calibration import ImuCalibration
+
+    from slam_rs.catalog_feed import _noise_or
+
+    stated = ImuCalibration(gyro_noise_density=1e-3, rate_hz=200.0)
+    filled = _noise_or(stated, (1.0, 2.0, 3.0, 4.0))
+    assert (filled.gyro_noise_density, filled.accel_noise_density, filled.gyro_bias_random_walk, filled.accel_bias_random_walk) == (1e-3, 2.0, 3.0, 4.0)
+    assert filled.rate_hz == 200.0
+    assert _noise_or(stated, None) is stated
+
+
+def test_an_imu_without_a_stated_rate_is_measured_like_the_rust_reader() -> None:
+    """ARKitScenes states no ``rate_hz``: the feed measures it from the gyro samples, (samples - 1) / span, as the Rust
+    reader does, instead of refusing the segment."""
+    import pyarrow as pa
+
+    from slam_rs.catalog_feed import TIMELINE, _gyro_rate_hz
+
+    t_ns = [0, 10_000_000, 20_000_000, 30_000_000, 40_000_000]
+    gyro = pa.array([[0.0, 0.0, 0.0]] * 4 + [None], type=pa.list_(pa.float64()))
+    table = pa.table({TIMELINE: pa.array(t_ns, type=pa.int64()), "/world/rig_00/imu_00/gyro:Scalars:scalars": gyro})
+
+    assert _gyro_rate_hz(table, "/world/rig_00/imu_00") == 3 * 1e9 / 30_000_000
+
+
+def test_a_gt_layer_without_a_rig_trajectory_is_no_ground_truth(tmp_path: Path) -> None:
+    """ARKitScenes' ``gt`` layer is its static 3D boxes: the segment replays unscored instead of failing on a ground
+    truth read that has no ``video_time``."""
+    import rerun as rr
+    from synthetic_segment import SEGMENT_ID
+
+    gt: Path = tmp_path / "gt.rrd"
+    rec = rr.RecordingStream("slam-rs-synthetic", recording_id=SEGMENT_ID)
+    rec.save(gt)
+    rec.log("/world/gt/boxes", rr.Boxes3D(half_sizes=[[1.0, 1.0, 1.0]]), static=True)
+    rec.flush()
+    with open_segment(LocalSegment(write_segment(tmp_path / "base.rrd"), gt), FeedOptions()) as feed:
+        assert not feed.has_ground_truth
