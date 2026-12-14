@@ -2669,8 +2669,9 @@ description = "Build the core, then score catalog segments against ground truth 
 [feature.slam-rs.tasks.slam-rs-replay]
 cmd = "python tools/apps/replay.py"
 cwd = "packages/slam-rs"
-depends-on = [{ task = "slam-rs-build", environment = "slam-rs-cuda" }]
-# NVDEC decode by default: `pixi run slam-rs-replay` takes slam-rs-cuda; `-e slam-rs` keeps the CPU decoder.
+depends-on = ["slam-rs-build"]
+# NVDEC decode by default: `pixi run slam-rs-replay` takes slam-rs-cuda; `-e slam-rs` keeps the CPU decoder
+# and builds the core there, so it never installs the CUDA env.
 default-environment = "slam-rs-cuda"
 description = "Build the core, then replay a segment in the viewer (GPU frontend when available)"
 
@@ -2678,8 +2679,9 @@ description = "Build the core, then replay a segment in the viewer (GPU frontend
 [feature.slam-rs.tasks.slam-rs-insv-calibrate]
 cmd = "python tools/apps/insv_calibrate.py"
 cwd = "packages/slam-rs"
-depends-on = [{ task = "slam-rs-build", environment = "slam-rs-cuda" }]
-# NVDEC decode by default: `pixi run slam-rs-insv-calibrate` takes slam-rs-cuda; `-e slam-rs` keeps the CPU decoder.
+depends-on = ["slam-rs-build"]
+# NVDEC decode by default: `pixi run slam-rs-insv-calibrate` takes slam-rs-cuda; `-e slam-rs` keeps the CPU decoder
+# and builds the core there, so it never installs the CUDA env.
 default-environment = "slam-rs-cuda"
 description = "Build the core, then measure a converted Insta360 recording's R_P_imu, frame time offset and rolling-shutter readout from its own pixels (prints the converter flags)"
 
