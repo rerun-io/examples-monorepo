@@ -19,10 +19,27 @@ from viewnext_rerun.kernels.fused_dit import install_fast_camera_branch
 from viewnext_rerun.kernels.quant_blackwell import QuantFormat, quantize_linear
 from viewnext_rerun.kernels.step_cache import install_step_cache
 from viewnext_rerun.runtime.adaln import reduce_adaln
-from viewnext_rerun.runtime.memory import GIB, module_bytes
+from viewnext_rerun.runtime.memory import (
+    GIB,
+    HostSwap,
+    PartialHostSwap,
+    cuda_free_bytes,
+    module_bytes,
+    pinned_host_copy,
+    process_rss_bytes,
+    select_release_modules,
+    slot_tensor,
+    system_available_bytes,
+    tensor_slots,
+)
 
 FastRouteName: TypeAlias = Literal["bf16-fast"]
 FAST_ROUTES: tuple[FastRouteName, ...] = ("bf16-fast",)
+# Gemma 4 E4B peaks at ~9.2 GiB VRAM once its 5.25 GiB per-layer table stays on CPU; releasing ~10.2 GiB
+# (14 resident DiT blocks) leaves ~3.6 GiB VRAM margin while keeping pinned host RAM and PCIe restore small.
+DIT_RELEASE_FOR_GEMMA_BYTES: int = 10 * GIB
+# Minimum free GPU VRAM required before Gemma moves onto the GPU; if partial release leaves less, overflow releases the rest of DiT.
+GEMMA_MIN_FREE_VRAM_BYTES: int = 11 * GIB
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,13 +184,80 @@ def with_step_cache(dit: nn.Module, function: Callable[..., Any]) -> Callable[..
     return wrapper
 
 
+def _log_host_memory_accounting(app: Any, memory: Any, cap: Any, enc: Any) -> None:
+    """Log process RSS and per-owner host/pinned bytes once after the caption models are warm."""
+    dit_swap: Any = memory._models.get("dit")
+    dit_logical: int = dit_swap.host_bytes() if hasattr(dit_swap, "host_bytes") else 0
+    dit_slab: int = dit_swap.slab_bytes() if hasattr(dit_swap, "slab_bytes") else 0
+    gemma_swap: Any = cap._swap
+    gemma_logical: int = gemma_swap.host_bytes() if gemma_swap is not None else 0
+    gemma_slab: int = gemma_swap.slab_bytes() if gemma_swap is not None else 0
+    gemma_ple: int = 0
+    gemma_pageable_other: int = 0
+    if cap._model is not None:
+        ple = getattr(getattr(getattr(cap._model, "model", None), "language_model", None), "embed_tokens_per_layer", None)
+        ple_owners: set[int] = {id(m) for m in ple.modules()} if ple is not None else set()
+        seen_ptrs: set[int] = set()
+        for o, n, is_p in tensor_slots(cap._model):
+            t: torch.Tensor = slot_tensor(o, n, is_p)
+            if t.is_cuda or t.data_ptr() in seen_ptrs:
+                continue
+            seen_ptrs.add(t.data_ptr())
+            nb: int = t.numel() * t.element_size()
+            if id(o) in ple_owners:
+                gemma_ple += nb
+            elif not t.is_pinned():
+                gemma_pageable_other += nb
+    ref2va_bytes: int = sum(t.numel() * t.element_size() for layer in enc._host for t in layer)
+    streamer: Any = getattr(getattr(getattr(app, "NVS", None), "placement", None), "streamer", None)
+    streamed_dit_bytes: int = (
+        sum(t.numel() * t.element_size() for tensors in streamer.host.values() for t in tensors) if streamer is not None else 0
+    )
+    print(
+        f"fast_caption: host memory accounting | VmRSS={process_rss_bytes() / GIB:.2f} GiB | "
+        f"MemAvailable={system_available_bytes() / GIB:.2f} GiB | "
+        f"streamed_dit={streamed_dit_bytes / GIB:.2f} GiB | "
+        f"dit_kept={dit_logical / GIB:.2f} GiB (slabs {dit_slab / GIB:.2f} GiB) | "
+        f"gemma_pinned={gemma_logical / GIB:.2f} GiB (slabs {gemma_slab / GIB:.2f} GiB) | "
+        f"gemma_ple_cpu={gemma_ple / GIB:.2f} GiB | gemma_pageable_other={gemma_pageable_other / GIB:.2f} GiB | "
+        f"ref2va_pinned={ref2va_bytes / GIB:.2f} GiB",
+        flush=True,
+    )
+
+
 def adapt_fast_caption(app: Any, models: Path, memory: Any) -> None:
     from viewnext_rerun.runtime.fast_caption import FastGemmaCaptioner, FastRef2VAEncoder
     from viewnext_rerun.runtime.text_encoder import LocalTextEncoder
 
+    if os.environ.get("VIEWNEXT_PINNED_SWAP", "1") != "0" and hasattr(app, "NVS") and hasattr(app.NVS, "pipe") and hasattr(app.NVS.pipe, "dit"):
+        cpu_ple: bool = os.environ.get("VIEWNEXT_GEMMA_CPU_PLE", "1") != "0"
+        dit: nn.Module = app.NVS.pipe.dit
+        target: nn.Module = select_release_modules(dit, DIT_RELEASE_FOR_GEMMA_BYTES) if cpu_ple else dit
+        primary = HostSwap(
+            target,
+            to_host=pinned_host_copy,
+            to_device=lambda t: t.to("cuda", non_blocking=True),
+            keep_host_copy=True,
+            sync_on_restore=True,
+            pack_pinned=True,
+        )
+        if target is dit:
+            memory.register("dit", primary)
+        else:
+            overflow = HostSwap(dit, keep_host_copy=False)
+            memory.register("dit", PartialHostSwap(primary, overflow, min_free_bytes=GEMMA_MIN_FREE_VRAM_BYTES, free_bytes=cuda_free_bytes))
     cap = FastGemmaCaptioner(models / "gemma-4-E4B-it", keep_resident=False)
     enc = FastRef2VAEncoder(models / "MiniMax-H3" / "Ref2VA")
     if os.environ.get("VIEWNEXT_PRELOAD_CAPTION", "0") == "1":
         cap.ensure_loaded()
         enc.ensure_loaded()
-    app._embedding = LocalTextEncoder(memory=memory, caption=lambda imgs: cap(imgs), encode=lambda txt: enc(txt), cache_get=app._cache_get, cache_put=app._cache_put, fallback=(app.EMBEDDINGS["scene"], app.DEFAULT_PROMPT), caption_view=app._caption_view, encode_beside_dit=True)
+    reported: list[bool] = [False]
+
+    def encode_and_account(txt: str) -> torch.Tensor:
+        out: torch.Tensor = enc(txt)
+        if not reported[0]:
+            reported[0] = True
+            _log_host_memory_accounting(app, memory, cap, enc)
+        return out
+
+    app._embedding = LocalTextEncoder(memory=memory, caption=lambda imgs: cap(imgs), encode=encode_and_account, cache_get=app._cache_get, cache_put=app._cache_put, fallback=(app.EMBEDDINGS["scene"], app.DEFAULT_PROMPT), caption_view=app._caption_view, encode_beside_dit=True)

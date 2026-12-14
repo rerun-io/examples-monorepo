@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -13,7 +14,7 @@ import torch.nn as nn
 from PIL import Image
 from safetensors import safe_open
 
-from viewnext_rerun.runtime.memory import HostSwap, empty_cache, point_slots, slot_tensor, tensor_slots
+from viewnext_rerun.runtime.memory import HostSwap, empty_cache, pinned_host_copy, point_slots, slot_tensor, tensor_slots
 
 
 def load_ref2va_text_layers_only(ref2va_root: Path, *, num_layers: int = 50) -> tuple[Any, Any]:
@@ -138,6 +139,23 @@ class FastRef2VAEncoder:
             empty_cache()
 
 
+def keep_per_layer_embeddings_on_cpu(model: nn.Module, device: torch.device) -> set[int]:
+    """Keep Gemma 4's 5.25 GiB per-layer token lookup table on CPU; transfer only looked-up rows to `device`."""
+    inner: Any = getattr(model, "model", None)
+    lm: Any = getattr(inner, "language_model", None) if inner is not None else None
+    ple: nn.Module | None = getattr(lm, "embed_tokens_per_layer", None) if lm is not None else None
+    if ple is None:
+        return set()
+    orig_forward = ple.forward
+
+    def _cpu_forward(input_ids: torch.Tensor) -> torch.Tensor:
+        out: torch.Tensor = orig_forward(input_ids.to("cpu"))
+        return out.to(device, non_blocking=True)
+
+    ple.forward = _cpu_forward  # type: ignore[method-assign]
+    return {id(m) for m in ple.modules()}
+
+
 class FastGemmaCaptioner:
     """Warm exact-BF16 Gemma 4 E4B captioner: strips unused audio tower and swaps cleanly to host."""
 
@@ -169,9 +187,22 @@ class FastGemmaCaptioner:
                 model.to(self.device) if need + 3 * (2**30) <= free_bytes else setattr(self, "keep_resident", False)
             self._model = model
             if not self.keep_resident:
-                self._swap = HostSwap(model, on_device=lambda _t: True, to_host=lambda t: t.detach().to("cpu"), to_device=lambda t: t.to(self.device, non_blocking=True), keep_host_copy=True)
+                use_pinned: bool = os.environ.get("VIEWNEXT_PINNED_SWAP", "1") != "0"
+                cpu_ple: bool = os.environ.get("VIEWNEXT_GEMMA_CPU_PLE", "1") != "0"
+                exclude_owners: set[int] = keep_per_layer_embeddings_on_cpu(model, self.device) if cpu_ple else set()
+                to_host = pinned_host_copy if use_pinned else (lambda t: t.detach().to("cpu"))
+                self._swap = HostSwap(
+                    model,
+                    on_device=lambda _t: True,
+                    to_host=to_host,
+                    to_device=lambda t: t.to(self.device, non_blocking=True),
+                    keep_host_copy=True,
+                    exclude_owners=exclude_owners,
+                    sync_on_restore=use_pinned,
+                    pack_pinned=use_pinned,
+                )
                 self._swap.release()
-                empty_cache()
+                empty_cache(collect=False)
             print(f"fast_caption: Gemma 4 E4B (bf16, resident={self.keep_resident}) ready in {time.perf_counter() - t0:.1f} s", flush=True)
 
     @torch.inference_mode()
@@ -196,4 +227,4 @@ class FastGemmaCaptioner:
         finally:
             if self._swap is not None:
                 self._swap.release()
-                empty_cache()
+                empty_cache(collect=False)

@@ -13,6 +13,69 @@ from safetensors.torch import load_file, save_file
 
 GIB: int = 2**30
 COMPLETE: str = "COMPLETE"
+_PIN_ALIGN: int = 256
+_MAX_SLAB_BYTES: int = 512 * 1024 * 1024  # 512 MiB exact pow2 slabs avoid CachingHostAllocator pow2 rounding bloat
+
+
+def _next_pow2(n: int) -> int:
+    return 1 << (max(1, n) - 1).bit_length()
+
+
+def process_rss_bytes() -> int:
+    """Current resident set size (VmRSS) of this process from /proc/self/status."""
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def pack_pinned_tensors(tensors: list[torch.Tensor], *, pin: bool = True) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Pack tensors into exact power-of-2 pinned host slabs so PyTorch's CachingHostAllocator wastes <1%."""
+    if not tensors:
+        return [], []
+    # Largest-first bin packing lets >512 MiB tensors (e.g. Gemma's 1.25 GiB embed_tokens) share their
+    # 2 GiB slab tail with smaller tensors instead of wasting 768 MiB to pow2 rounding.
+    indexed: list[tuple[int, int, torch.Tensor]] = [
+        (i, t.numel() * t.element_size(), t) for i, t in enumerate(tensors) if t.numel() > 0
+    ]
+    indexed.sort(key=lambda item: item[1], reverse=True)
+
+    bins: list[int] = []
+    bin_caps: list[int] = []
+    placements: list[tuple[int, int, int, torch.Tensor]] = []
+    for orig_idx, nbytes, t in indexed:
+        aligned: int = (nbytes + _PIN_ALIGN - 1) & ~(_PIN_ALIGN - 1)
+        placed: int = -1
+        for b_idx, used in enumerate(bins):
+            if used + nbytes <= bin_caps[b_idx]:
+                placed = b_idx
+                break
+        if placed == -1:
+            cap: int = max(_MAX_SLAB_BYTES, _next_pow2(max(nbytes, _PIN_ALIGN)))
+            placed = len(bins)
+            bins.append(0)
+            bin_caps.append(cap)
+        offset: int = bins[placed]
+        bins[placed] = offset + aligned
+        placements.append((orig_idx, placed, offset, t))
+
+    use_pin: bool = pin and torch.cuda.is_available()
+    slabs: list[torch.Tensor] = [
+        torch.empty(_next_pow2(max(used, 4096)), dtype=torch.uint8, pin_memory=use_pin)
+        for used in bins
+    ]
+    views: list[torch.Tensor | None] = [
+        torch.empty(t.shape, dtype=t.dtype) if t.numel() == 0 else None for t in tensors
+    ]
+    for orig_idx, b_idx, offset, t in placements:
+        nbytes = t.numel() * t.element_size()
+        view: torch.Tensor = slabs[b_idx][offset : offset + nbytes].view(t.dtype).view(t.shape)
+        view.copy_(t.detach())
+        views[orig_idx] = view
+    return [v for v in views if v is not None], slabs
 
 
 @runtime_checkable
@@ -73,14 +136,15 @@ class MemoryManager:
                 for n in names:
                     if self._resident[n]:
                         t0 = time.perf_counter()
-                        self._models[n].release()
+                        model: Swappable = self._models[n]
+                        model.release()
                         self._resident[n] = False
                         taken.append(n)
-                        empty_cache()
+                        empty_cache(collect=_needs_gc(model))
                         self._report("released", n, t0)
                 yield
             finally:
-                empty_cache()
+                empty_cache(collect=any(_needs_gc(self._models[n]) for n in taken))
                 for n in taken:
                     t0 = time.perf_counter()
                     self._models[n].restore()
@@ -112,10 +176,21 @@ def _print(line: str) -> None:
     print(line, flush=True)
 
 
-def empty_cache() -> None:
-    gc.collect()
+def empty_cache(*, collect: bool = True) -> None:
+    if collect:
+        gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def _needs_gc(model: Swappable) -> bool:
+    # Kept HostSwaps only reassign tensor.data so old GPU storage drops to refcount 0 without cycles;
+    # skipping a full gen-2 gc.collect() saves ~0.3 s per swap boundary.
+    if isinstance(model, HostSwap) and model.keep_host_copy:
+        return False
+    if isinstance(model, PartialHostSwap) and not model.used_overflow:
+        return not model.primary.keep_host_copy
+    return True
 
 
 class ModuleSwap:
@@ -159,32 +234,167 @@ def _host_copy(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.detach().to("cpu")
 
 
+def pinned_host_copy(tensor: torch.Tensor) -> torch.Tensor:
+    cpu: torch.Tensor = tensor.detach().to("cpu")
+    return cpu.pin_memory() if torch.cuda.is_available() else cpu
+
+
 class HostSwap:
-    def __init__(self, module: torch.nn.Module, on_device: Callable[[torch.Tensor], bool] = lambda t: t.is_cuda, to_host: Callable[[torch.Tensor], torch.Tensor] = _host_copy, to_device: Callable[[torch.Tensor], torch.Tensor] | None = None, keep_host_copy: bool = False) -> None:
+    def __init__(
+        self,
+        module: torch.nn.Module,
+        on_device: Callable[[torch.Tensor], bool] = lambda t: t.is_cuda,
+        to_host: Callable[[torch.Tensor], torch.Tensor] = _host_copy,
+        to_device: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        keep_host_copy: bool = False,
+        exclude_owners: set[int] | None = None,
+        sync_on_restore: bool = False,
+        pack_pinned: bool = False,
+    ) -> None:
         self.module, self.on_device, self.to_host = module, on_device, to_host
         self.to_device: Callable[[torch.Tensor], torch.Tensor] = to_device if to_device is not None else (lambda t: t.to("cuda"))
         self.keep_host_copy: bool = keep_host_copy
+        self.exclude_owners: set[int] = set(exclude_owners) if exclude_owners is not None else set()
+        self.sync_on_restore: bool = sync_on_restore
+        self.pack_pinned: bool = pack_pinned
         self.host: dict[tuple[int, str, bool], torch.Tensor] = {}
+        self._slabs: list[torch.Tensor] = []
+        self._alias: dict[tuple[int, str, bool], tuple[int, str, bool]] = {}
         self.released: list[tuple[torch.nn.Module, str, bool, tuple[int, str, bool]]] = []
 
+    def host_bytes(self) -> int:
+        return sum(t.numel() * t.element_size() for t in self.host.values())
+
+    def slab_bytes(self) -> int:
+        return sum(s.numel() * s.element_size() for s in self._slabs) if self._slabs else self.host_bytes()
+
     def release(self) -> None:
+        # Inspect all slots before mutating any param.data: when two modules share the same Parameter object
+        # (e.g. Gemma lm_head and embed_tokens), mutating the first changes the second's data_ptr immediately.
+        pending: list[tuple[torch.nn.Module, str, bool, tuple[int, str, bool], torch.Tensor]] = []
+        seen: dict[tuple[int, tuple[int, ...], tuple[int, ...], torch.dtype], tuple[int, str, bool]] = {}
+        missing_keys: list[tuple[int, str, bool]] = []
+        missing_tensors: list[torch.Tensor] = []
+        missing_seen: set[tuple[int, str, bool]] = set()
         for owner, name, is_p in tensor_slots(self.module):
+            if id(owner) in self.exclude_owners:
+                continue
             t: torch.Tensor = slot_tensor(owner, name, is_p)
             if not self.on_device(t):
                 continue
             key: tuple[int, str, bool] = (id(owner), name, is_p)
-            if key not in self.host:
-                self.host[key] = self.to_host(t)
-            point_slot(owner, name, is_p, self.host[key])
-            self.released.append((owner, name, is_p, key))
+            canonical: tuple[int, str, bool] | None = self._alias.get(key)
+            if canonical is None:
+                sig: tuple[int, tuple[int, ...], tuple[int, ...], torch.dtype] = (t.data_ptr(), tuple(t.shape), tuple(t.stride()), t.dtype)
+                canonical = seen.setdefault(sig, key)
+                self._alias[key] = canonical
+            if canonical not in self.host and canonical not in missing_seen:
+                missing_seen.add(canonical)
+                missing_keys.append(canonical)
+                missing_tensors.append(t)
+            pending.append((owner, name, is_p, canonical, t))
+        packed_now: bool = False
+        if missing_keys and self.pack_pinned:
+            views, slabs = pack_pinned_tensors(missing_tensors, pin=True)
+            for canonical, view in zip(missing_keys, views, strict=True):
+                self.host[canonical] = view
+            self._slabs.extend(slabs)
+            packed_now = True
+        for owner, name, is_p, canonical, t in pending:
+            if canonical not in self.host:
+                self.host[canonical] = self.to_host(t)
+            point_slot(owner, name, is_p, self.host[canonical])
+            self.released.append((owner, name, is_p, canonical))
+        del pending, missing_tensors
+        if packed_now:
+            # Drop the source tensors (e.g. pageable from_pretrained weights) once packed into pinned slabs.
+            gc.collect()
 
     def restore(self) -> None:
-        for owner, name, is_p, key in self.released:
-            point_slot(owner, name, is_p, self.to_device(self.host[key]))
+        restored: dict[tuple[int, str, bool], torch.Tensor] = {}
+        for owner, name, is_p, canonical in self.released:
+            if canonical not in restored:
+                restored[canonical] = self.to_device(self.host[canonical])
+            point_slot(owner, name, is_p, restored[canonical])
         self.released = []
+        if self.sync_on_restore and torch.cuda.is_available():
+            torch.cuda.synchronize()
         if not self.keep_host_copy:
             self.host = {}
+            self._slabs = []
+            self._alias = {}
             gc.collect()
+
+
+class PartialHostSwap:
+    """Release a pinned partial subset first; fall back to releasing the rest of the module if VRAM is tight."""
+
+    def __init__(
+        self,
+        primary: HostSwap,
+        overflow: HostSwap,
+        *,
+        min_free_bytes: int,
+        free_bytes: Callable[[], int] = cuda_free_bytes,
+        log: Callable[[str], None] | None = None,
+    ) -> None:
+        self.primary: HostSwap = primary
+        self.overflow: HostSwap = overflow
+        self.min_free_bytes: int = min_free_bytes
+        self.free_bytes: Callable[[], int] = free_bytes
+        self._log: Callable[[str], None] = log if log is not None else _print
+        self.used_overflow: bool = False
+
+    def host_bytes(self) -> int:
+        return self.primary.host_bytes() + self.overflow.host_bytes()
+
+    def slab_bytes(self) -> int:
+        return self.primary.slab_bytes() + self.overflow.slab_bytes()
+
+    def release(self) -> None:
+        self.used_overflow = False
+        self.primary.release()
+        empty_cache(collect=False)
+        free: int = self.free_bytes()
+        if free < self.min_free_bytes:
+            self._log(
+                f"memory: partial dit release left {free / GIB:.1f} GiB GPU free (< {self.min_free_bytes / GIB:.1f} GiB); releasing remaining dit"
+            )
+            self.overflow.release()
+            empty_cache(collect=True)
+            self.used_overflow = True
+
+    def restore(self) -> None:
+        if self.used_overflow:
+            self.overflow.restore()
+            self.used_overflow = False
+        self.primary.restore()
+
+
+def select_release_modules(
+    dit: torch.nn.Module,
+    target_bytes: int,
+    on_device: Callable[[torch.Tensor], bool] = lambda t: t.is_cuda,
+) -> torch.nn.Module:
+    """Select the fewest resident DiT blocks whose device tensors cover `target_bytes`, or fall back to `dit`."""
+    blocks = getattr(dit, "blocks", None)
+    if not isinstance(blocks, torch.nn.ModuleList):
+        return dit
+    chosen: list[torch.nn.Module] = []
+    acc: int = 0
+    for block in reversed(blocks):
+        block_bytes: int = sum(
+            slot_tensor(o, n, p).numel() * slot_tensor(o, n, p).element_size()
+            for o, n, p in tensor_slots(block)
+            if on_device(slot_tensor(o, n, p))
+        )
+        if block_bytes == 0:
+            continue
+        chosen.append(block)
+        acc += block_bytes
+        if acc >= target_bytes:
+            return torch.nn.ModuleList(chosen)
+    return dit
 
 
 def tensor_slots(m: torch.nn.Module) -> list[tuple[torch.nn.Module, str, bool]]:
