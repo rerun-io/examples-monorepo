@@ -15,7 +15,7 @@ import torch.nn as nn
 
 from viewnext_rerun.kernels.derived_cache import cache_key, load_quantized_dit, save_quantized_dit
 from viewnext_rerun.kernels.fast_vae import VaeAttentionMode, decode_image_latents_batched, install_fast_vae
-from viewnext_rerun.kernels.fused_dit import install_fast_camera_branch
+from viewnext_rerun.kernels.fused_dit import install_fast_dit
 from viewnext_rerun.kernels.quant_blackwell import QuantFormat, quantize_linear
 from viewnext_rerun.kernels.step_cache import install_step_cache
 from viewnext_rerun.runtime.adaln import reduce_adaln
@@ -56,12 +56,33 @@ class FastConfig:
     fast_postprocess: bool = True
     cache_dir: Path | None = None
     step_cache: bool = True
+    stream_interleave: bool = True
+    fused_camera_branch: bool = True
+    fused_dit_attn: bool = True
+    fused_dit_block: bool = True
 
     @staticmethod
     def from_env(route: FastRouteName = "bf16-fast") -> FastConfig:
         oi = lambda k, d="": int(v) if (v := os.environ.get(k, d).strip()) else None  # noqa: E731
         c = os.environ.get("VIEWNEXT_CACHE_DIR", "").strip()
-        return FastConfig(route, os.environ.get("VIEWNEXT_VAE_QUANT", "mxfp8"), os.environ.get("VIEWNEXT_VAE_ATTENTION", "sage"), os.environ.get("VIEWNEXT_VAE_RESIDENT", "1") != "0", int(os.environ.get("VIEWNEXT_VAE_MAX_BATCH", "8")), oi("VIEWNEXT_VAE_TILE_OVERLAP", "32"), oi("VIEWNEXT_VAE_IMAGE_REPEAT", "4"), oi("VIEWNEXT_VAE_IMAGE_FRAME", "3"), os.environ.get("VIEWNEXT_FAST_CAPTION", "1") == "1", os.environ.get("VIEWNEXT_FAST_POSTPROCESS", "1") != "0", Path(c) if c else None, os.environ.get("VIEWNEXT_STEP_CACHE", "1") != "0")  # type: ignore[arg-type]
+        return FastConfig(
+            route,
+            os.environ.get("VIEWNEXT_VAE_QUANT", "mxfp8"),  # type: ignore[arg-type]
+            os.environ.get("VIEWNEXT_VAE_ATTENTION", "sage"),  # type: ignore[arg-type]
+            os.environ.get("VIEWNEXT_VAE_RESIDENT", "1") != "0",
+            int(os.environ.get("VIEWNEXT_VAE_MAX_BATCH", "8")),
+            oi("VIEWNEXT_VAE_TILE_OVERLAP", "32"),
+            oi("VIEWNEXT_VAE_IMAGE_REPEAT", "4"),
+            oi("VIEWNEXT_VAE_IMAGE_FRAME", "3"),
+            os.environ.get("VIEWNEXT_FAST_CAPTION", "1") == "1",
+            os.environ.get("VIEWNEXT_FAST_POSTPROCESS", "1") != "0",
+            Path(c) if c else None,
+            os.environ.get("VIEWNEXT_STEP_CACHE", "1") != "0",
+            os.environ.get("VIEWNEXT_STREAM_INTERLEAVE", "1") != "0",
+            os.environ.get("VIEWNEXT_FUSED_CAMERA_BRANCH", "1") != "0",
+            os.environ.get("VIEWNEXT_FUSED_DIT_ATTN", "1") != "0",
+            os.environ.get("VIEWNEXT_FUSED_DIT_BLOCK", "1") != "0",
+        )
 
 
 def quantize_vae_decoder_blackwell(vae: Any, device: torch.device, fmt: QuantFormat) -> int:
@@ -123,12 +144,24 @@ def place_fast(nvs: Any, cfg: FastConfig, device: torch.device, log: Callable[[s
     _move_non_block(dit, device)
     streamer: BlockStreamer | None = None
     other = module_bytes(dit) - sum(module_bytes(b) for b in dit.blocks)
-    plan = plan_streaming(len(dit.blocks), module_bytes(dit.blocks[-1]), other, int(offload_budget_bytes if offload_budget_bytes is not None else (OFFLOAD_BUDGET_BYTES + GIB)))
+    plan = plan_streaming(
+        len(dit.blocks),
+        module_bytes(dit.blocks[-1]),
+        other,
+        int(offload_budget_bytes if offload_budget_bytes is not None else (OFFLOAD_BUDGET_BYTES + GIB)),
+        interleave=cfg.stream_interleave,
+    )
     for idx in plan.resident:
         dit.blocks[idx].to(device)
     if plan.streamed:
         streamer = BlockStreamer(dit.blocks, plan.streamed, device)
-    install_fast_camera_branch(dit)
+    install_fast_dit(
+        dit,
+        fast_camera_branch=cfg.fused_camera_branch,
+        fast_attn=cfg.fused_dit_attn,
+        fast_block=cfg.fused_dit_block,
+        log=log,
+    )
     for name, child in pipe.named_children():
         if name not in ("dit", "video_vae"):
             child.to(device)

@@ -32,14 +32,30 @@ class StreamPlan:
     gpu_bytes: int
 
 
-def plan_streaming(num_blocks: int, block_bytes: int, other_bytes: int, budget_bytes: int, slots: int = STREAM_SLOTS) -> StreamPlan:
+def plan_streaming(
+    num_blocks: int,
+    block_bytes: int,
+    other_bytes: int,
+    budget_bytes: int,
+    slots: int = STREAM_SLOTS,
+    *,
+    interleave: bool = False,
+) -> StreamPlan:
     if other_bytes + num_blocks * block_bytes <= budget_bytes:
         return StreamPlan(tuple(range(num_blocks)), (), other_bytes + num_blocks * block_bytes)
     resident = min((budget_bytes - other_bytes) // block_bytes - slots, num_blocks - slots)
     resident -= (num_blocks - resident) % slots
     if resident < 0:
         raise MemoryError(f"{slots} streaming slots of {block_bytes / GIB:.2f} GiB do not fit {budget_bytes / GIB:.1f} GiB")
-    return StreamPlan(tuple(range(resident)), tuple(range(resident, num_blocks)), other_bytes + (resident + slots) * block_bytes)
+    gpu_bytes = other_bytes + (resident + slots) * block_bytes
+    if not interleave:
+        return StreamPlan(tuple(range(resident)), tuple(range(resident, num_blocks)), gpu_bytes)
+    n_streamed = num_blocks - resident
+    # Bresenham spacing maximizes resident blocks between consecutive uses of the same streaming slot.
+    streamed_idx = tuple(i for i in range(num_blocks) if (i * n_streamed) // num_blocks != ((i + 1) * n_streamed) // num_blocks)
+    streamed_set = set(streamed_idx)
+    resident_idx = tuple(i for i in range(num_blocks) if i not in streamed_set)
+    return StreamPlan(resident_idx, streamed_idx, gpu_bytes)
 
 
 def _pin(layout: list[tuple[torch.nn.Module, str, bool]]) -> list[torch.Tensor]:
