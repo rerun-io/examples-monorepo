@@ -41,6 +41,14 @@ def test_the_video_time_origin_comes_from_the_capture_start() -> None:
         _video_time_offset_ns(0, None)
 
 
+def test_a_capture_start_of_zero_needs_no_offset_either_way() -> None:
+    # TartanAir states start_time_ns = 0: "on the capture clock" and "counts from zero" both mean offset 0, so the
+    # equal distances are no ambiguity (it was an error, and the Python replay refused every TartanAir segment).
+    assert _video_time_offset_ns(100_000_000, 0) == 0
+    with pytest.raises(ValueError, match="as far from 0"):
+        _video_time_offset_ns(50, 100)
+
+
 def test_channels_on_one_clock_pair_as_stored_and_others_are_interpolated() -> None:
     gyro_t = np.array([10, 20, 30], dtype=np.int64)
     same = _core.catalog_pair_imu(gyro_t, np.ones((3, 3)), gyro_t, np.full((3, 3), 2.0))

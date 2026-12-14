@@ -553,7 +553,8 @@ def _video_time_offset_ns(first_video_ns: int, capture_start_ns: int | None) -> 
     if capture_start_ns is None:
         raise ValueError("the segment states no property:capture:start_time_ns, so whether video_time is the capture clock cannot be told")
     to_start, to_zero = abs(first_video_ns - capture_start_ns), abs(first_video_ns)
-    if to_start == to_zero:
+    # A capture start of 0 makes both readings the same offset, so equal distances are no ambiguity there.
+    if to_start == to_zero and capture_start_ns != 0:
         raise ValueError(f"video_time starts at {first_video_ns} ns, as far from 0 as from the capture start {capture_start_ns} ns")
     return 0 if to_start < to_zero else capture_start_ns
 
