@@ -180,7 +180,7 @@ def parse_rig_layout(components: Iterable[CatalogComponent], rig_kinds: Mapping[
     imu_channels: dict[tuple[str, str], set[str]] = {}
     for item in components:
         video_match: re.Match[str] | None = _CAMERA_VIDEO_PATH.fullmatch(item.entity_path)
-        if video_match is not None and item.archetype == "VideoStream" and item.field == "sample":
+        if video_match is not None and (item.archetype, item.field) in (("VideoStream", "sample"), ("VideoFrameReference", "video_reference")):
             video_cameras.add((video_match.group(1), video_match.group(2)))
             continue
         imu_match: re.Match[str] | None = _IMU_CHANNEL_PATH.fullmatch(item.entity_path)

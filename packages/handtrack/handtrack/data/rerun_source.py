@@ -28,6 +28,7 @@ from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from rerun.experimental.dataloader import BlockShuffle, DataSource, Field, RerunIterableDataset
 from rerun.experimental.spans import Curation
+from simplecv.catalog_video_reader import video_source
 from simplecv.catalog_video_codec import CatalogCodecName
 from simplecv.rerun_dataloader import KeyedFrame
 from torch import Tensor
@@ -120,11 +121,18 @@ class FrameLabels:
     in_front: Bool[Tensor, "f c 2 21"]
 
 
-def _video_field(camera: str) -> str:
-    return f"{camera}/pinhole/video:VideoStream:sample"
+def _video_field(camera: str, dataset: DatasetEntry | None = None) -> str:
+    if dataset is None:
+        return f"{camera}/pinhole/video:VideoStream:sample"
+    return f"{video_source(dataset, f'{camera}/pinhole/video')[0]}:VideoStream:sample"
 
 
-def camera_field(spec: SourceSpec, camera: int, device: torch.device) -> Field:
+def frame_clock(dataset: DatasetEntry, spec: SourceSpec) -> str:
+    """The dataloader index: the video's own frame clock (``frame_index`` unless the data names another)."""
+    return video_source(dataset, f"{spec.cameras[0]}/pinhole/video")[1].get("frame_index", "frame_index")
+
+
+def camera_field(spec: SourceSpec, camera: int, device: torch.device, dataset: DatasetEntry | None = None) -> Field:
     """Camera ``camera``'s DetNet image ``Field``: the source stream converted to RGB, grey, and DetNet's pooled input (``detnet_pooled``)."""
     from simplecv.ops.gpu_image import grey_from_rgb
     from simplecv.rerun_dataloader import KeyedBatchNvdecDecoder
@@ -132,7 +140,7 @@ def camera_field(spec: SourceSpec, camera: int, device: torch.device) -> Field:
     def to_pooled(frames: UInt8[Tensor, "n 3 h w"]) -> UInt8[Tensor, "n 120 160"]:
         return detnet_pooled(grey_from_rgb(frames))
 
-    return Field(_video_field(spec.cameras[camera]), decode=KeyedBatchNvdecDecoder(spec.codec, device, max_frames_per_call=NVDEC_SLICE, transform=to_pooled))
+    return Field(_video_field(spec.cameras[camera], dataset), decode=KeyedBatchNvdecDecoder(spec.codec, device, max_frames_per_call=NVDEC_SLICE, transform=to_pooled))
 
 
 def hand_row_labels(spec: SourceSpec, columns: HandColumns, rows: LabelRows, statics: HandStatics) -> FrameLabels:
@@ -474,7 +482,7 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
     (``data.label_fields``) in the same block; ``KeyedBatchNvdecDecoder`` decodes the fetched windows and turns them into DetNet's pooled
     input on the device (``detnet_pooled``). ``curation`` given: its segments, ``segments`` ignored.
     """
-    fields: dict[str, Field] = {f"cam{c}": camera_field(spec, c, device) for c in range(len(spec.cameras))}
+    fields: dict[str, Field] = {f"cam{c}": camera_field(spec, c, device, dataset) for c in range(len(spec.cameras))}
     setup: FieldLabels = field_labels(spec, dataset, curated_segments(spec.dataset, curation, segments), keynet=False)
     fields |= setup.fields
     names: list[str] = setup.columns.all()
@@ -486,7 +494,7 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
             return hand_row_labels(spec, columns, rows, setup.hands[segment])
         return coco133_row_labels(spec, columns, rows, setup.statics[segment], setup.faces)
 
-    stream = RerunIterableDataset(DataSource(dataset, None if curation is not None else list(segments), curation=curation), index="frame_index", fields=fields,
+    stream = RerunIterableDataset(DataSource(dataset, None if curation is not None else list(segments), curation=curation), index=frame_clock(dataset, spec), fields=fields,
                                   fetch_block_size=fetch_block_size, shuffle_strategy=BlockShuffle(), decode_threads=len(spec.cameras))
 
     def produce(epoch: int) -> Iterator[DetNetSamples]:

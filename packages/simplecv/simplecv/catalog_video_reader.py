@@ -179,6 +179,24 @@ def _check_stream_columns(schema: pa.Schema, path: str, timeline: str, where: st
         raise ValueError(f"{where} {path}: the video stream carries no codec, so its samples cannot be decoded")
 
 
+def video_source(selection, path: str) -> tuple[str, dict[str, str]]:
+    """Where ``path``'s samples are, and that entity's name for each of our clocks.
+
+    A path without ``VideoStream:sample`` may hold a ``VideoFrameReference`` to another entity's stream; its static
+    ``video_time`` / ``frame_index`` values then name that stream's clocks. Without them the clocks keep their names.
+    """
+    table = selection.filter_contents([path]).reader(index=None).to_arrow_table()
+    if any(name.endswith("VideoStream:sample") for name in selection.filter_contents([path]).reader(index=None).schema().names):
+        return path, {}
+
+    def value(column: str) -> str | None:
+        return table[column].combine_chunks().flatten()[0].as_py() if column in table.column_names else None
+
+    target: str | None = value(f"{path}:VideoFrameReference:video_reference")
+    clocks: dict[str, str] = {clock: name for clock in ("video_time", "frame_index") if (name := value(f"{path}:{clock}")) is not None}
+    return (target, clocks) if target is not None else (path, {})
+
+
 def read_video_index(
     dataset: DatasetEntry,
     segment_id: str,
@@ -203,6 +221,7 @@ def read_video_index(
         ValueError: If a stream has no samples, no codec, or timestamps that do not strictly increase.
     """
     paths: list[str] = [_entity_path(entity) for entity in entities]
+    own_timeline: str = timeline
     selection = dataset.filter_segments(segment_id)
     ranges: pa.Table = selection.get_index_ranges().to_arrow_table()
     if ranges.num_rows != 1:
@@ -211,6 +230,8 @@ def read_video_index(
     end: int = int(ranges[f"{timeline}:end"].combine_chunks().cast(pa.int64())[0].as_py())
 
     def read_stream(path: str) -> StreamIndex:
+        path, clocks = video_source(selection, path)
+        timeline = clocks.get(own_timeline, own_timeline)
         reader: DataFrame = selection.filter_contents([path]).reader(index=timeline)
         schema: pa.Schema = reader.schema()
         _check_stream_columns(schema, path, timeline, segment_id)
