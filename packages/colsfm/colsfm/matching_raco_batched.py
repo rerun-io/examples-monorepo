@@ -136,8 +136,18 @@ def select_revisit_anchors(
 
 
 def normalize_keypoints_raco(keypoints_xy: Keypoints, image_width: int, image_height: int) -> Float32[np.ndarray, "1 n 2"]:
-    """Pixels back into RaCo's `align_corners=False` frame for LightGlue+: the exact inverse of
-    `colsfm.features_native.normalized_to_pixels`, `(2 * p + 1) / size - 1`."""
+    """Put pixel keypoints back into RaCo's `align_corners=False` frame for LightGlue+.
+
+    The exact inverse of `colsfm.features_native.normalized_to_pixels`, `(2 * p + 1) / size - 1`.
+
+    Args:
+        keypoints_xy: Float32 `[n, 2]` xy pixel coordinates.
+        image_width: Image width in pixels.
+        image_height: Image height in pixels.
+
+    Returns:
+        Float32 `[1, n, 2]`, the engine's binding shape.
+    """
     size_xy: Float32[np.ndarray, " 2"] = np.asarray([image_width, image_height], dtype=np.float32)
     normalized: Float32[np.ndarray, "n 2"] = (np.float32(2.0) * np.asarray(keypoints_xy, dtype=np.float32) + np.float32(1.0)) / size_xy - np.float32(1.0)
     return np.ascontiguousarray(normalized[None])
@@ -358,7 +368,7 @@ def match_resident(
                     # Hand PyTorch's cached blocks back before TensorRT and the next cache allocate outside it.
                     with batched_runtime() if mode == "lightglue" else nullcontext() as runtime:
                         release_cuda_cache()
-                        cache = GpuFeatureCache(mode, sorted({image for pair in group for image in pair}), cameras, store)
+                        cache: GpuFeatureCache = GpuFeatureCache(mode, sorted({image for pair in group for image in pair}), cameras, store)
                         for finished in verifier.verified(match_chunks(group, cache, options, poses, runtime)):
                             write_and_count(database, finished, stats, write_matches=True)
                         del cache

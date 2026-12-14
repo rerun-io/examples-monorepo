@@ -265,13 +265,8 @@ def store_feature_batch(
             if feature_cache is not None:
                 if device_descriptors is None:
                     raise ValueError("Resident extraction needs descriptors")
-                row: Float16[Tensor, "n 128"] = device_descriptors[index]
-                if row.is_cuda or row.dtype != torch.float16:
-                    row = row.detach().to(device="cpu", dtype=torch.float16)
-                # Copy out of the pinned batch staging tensor into regular host RAM so GPU VRAM stays O(batch).
-                selected: Float16[Tensor, "kept 128"] = (
-                    row[kept].contiguous() if not kept.all() else row.contiguous().clone()
-                )
+                # Mask indexing copies out of the pinned batch staging tensor into regular host RAM.
+                selected: Float16[Tensor, "kept 128"] = device_descriptors[index][kept]
                 feature_cache.images[task.image_id] = ImageFeatures(keypoints_xy, selected, scores[kept])
                 continue
             if features.descriptors_bnd is None:

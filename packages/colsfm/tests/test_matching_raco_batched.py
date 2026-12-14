@@ -151,7 +151,7 @@ def test_hybrid_anchor_dispatch(tmp_path: Path) -> None:
     with (
         patch.object(resident, "read_frames_meta") as meta,
         patch.object(resident, "select_revisit_anchors", return_value=([(1, 3)], [(2, 3)])),
-        patch.object(resident, "GpuFeatureCache"),
+        patch.object(resident, "GpuFeatureCache", type("NoCache", (), {"__init__": lambda self, *args: None})),
         patch.object(resident, "batched_runtime"),
         patch.object(resident, "match_chunks", calls.chunks),
         patch("colsfm.flexglue_trt.match_pairs_flexglue", calls.flex),

@@ -29,12 +29,11 @@ def frames_device(runtime: InferenceRuntime) -> torch.device:
     return torch.device(runtime_device(runtime))
 
 
-def available_cuda_memory_bytes(device: torch.device | None = None) -> tuple[int, int]:
-    """Return `(available_bytes, total_bytes)` on CUDA, counting reclaimable Linux page cache on integrated GPUs."""
-    free, total = torch.cuda.mem_get_info() if device is None else torch.cuda.mem_get_info(device)
+def available_cuda_memory_bytes() -> tuple[int, int]:
+    """Return `(available_bytes, total_bytes)` on the current CUDA device, counting reclaimable Linux page cache on integrated GPUs."""
+    free, total = torch.cuda.mem_get_info()
     available: int = free
-    target: int | torch.device = torch.cuda.current_device() if device is None else device
-    if torch.cuda.get_device_properties(target).is_integrated:
+    if torch.cuda.get_device_properties(torch.cuda.current_device()).is_integrated:
         # On Linux unified-memory GPUs (e.g. GB10), cudaMemGetInfo can exclude clean file pages, including input videos.
         meminfo: Path = Path("/proc/meminfo")
         if meminfo.is_file():

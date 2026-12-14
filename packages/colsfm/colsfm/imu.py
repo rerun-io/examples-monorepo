@@ -13,7 +13,7 @@ import pycolmap
 import pycolmap.inertial as inertial
 from jaxtyping import Float64, Int64
 from numpy import ndarray
-from rerun.catalog import DatasetEntry
+from rerun.catalog import DatasetEntry, DatasetSelection
 from simplecv.imu_calibration import Gravity, ImuCalibration, ImuTimeShift
 from simplecv.rrd_query_utils import first_valid_value
 
@@ -111,7 +111,7 @@ def applied_shift(statics: pa.Table) -> int | None:
     legacy: str = f"{IMU}:{ImuTimeShift.UNTYPED_COLUMNS[0]}"
     has_typed: bool = typed in statics.column_names and first_valid_value(statics[typed], allow_none=True) is not None
     if legacy in statics.column_names and not has_typed:
-        raw = first_valid_value(statics[legacy], allow_none=True, component_name=legacy)
+        raw: object = first_valid_value(statics[legacy], allow_none=True, component_name=legacy)
         values: list[int] = [] if raw is None else np.asarray(raw, dtype=np.int64).reshape(-1).tolist()
         return values[0] if values else None
     return ImuTimeShift.from_catalog(statics, IMU).applied_ns
@@ -150,7 +150,7 @@ def read_catalog_imu(
     dataset: DatasetEntry, segment: str, timeline: str = DEFAULT_TIMELINE, *, require_full_metadata: bool = True
 ) -> ImuTrack | str:
     """`imu_track` on one catalog segment."""
-    view = dataset.filter_segments(segment)
+    view: DatasetSelection = dataset.filter_segments(segment)
     statics: pa.Table = view.filter_contents([IMU, "/world"]).reader(index=None).to_arrow_table()
     return imu_track(
         statics,
