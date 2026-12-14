@@ -24,9 +24,9 @@ from typing import ClassVar, Generic, Self, TypeVar
 
 import rerun as rr
 import rerun.blueprint as rrb
-import rerun.chunk as rrc
 from rerun.catalog import DatasetEntry
 from serde import serde
+from simplecv.catalog_layers import ChunkMap
 from simplecv.run_record import RunStart, start_run, write_run_record
 
 from dataforge import paths, video_encoding, writing
@@ -334,7 +334,7 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
             yield recording
             write_run_record(recording, sequence.finish(layer, identity.recording_id))
 
-    def layer_chunks(self, identity: SequenceIdentity) -> Callable[[rrc.Chunk], Iterable[rrc.Chunk]] | None:
+    def layer_chunks(self, identity: SequenceIdentity) -> ChunkMap | None:
         """A map every chunk of the sequence's layers passes through before publication; None (most datasets) writes them as logged."""
         return None
 

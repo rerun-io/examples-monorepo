@@ -24,6 +24,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeAlias
 from urllib.parse import unquote, urlparse
 
 import pyarrow as pa
@@ -37,6 +38,8 @@ LENS_MASK_LAYER: str = "lens_mask"
 """A 360 recording's lens masks: written by posekit's lens mask step, read by SLAM and the face masks."""
 DATASET_RETRY_DELAY_S: float = 1.0
 """Wait before the one retry of ``ensure_dataset`` (another worker may be creating the same dataset)."""
+ChunkMap: TypeAlias = Callable[[rrc.Chunk], Iterable[rrc.Chunk]]
+"""A map every chunk of a layer passes through before ``atomic_recording`` publishes it."""
 
 
 @contextmanager
@@ -82,7 +85,7 @@ def atomic_recording(
     send_properties: bool = True,
     optimize: bool = False,
     exclusive: bool = False,
-    chunks: Callable[[rrc.Chunk], Iterable[rrc.Chunk]] | None = None,
+    chunks: ChunkMap | None = None,
 ) -> Iterator[rr.RecordingStream]:
     """Yield a recording saved to a temp file that replaces ``target`` on success.
 

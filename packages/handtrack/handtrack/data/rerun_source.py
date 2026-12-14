@@ -122,9 +122,9 @@ class FrameLabels:
 
 
 def _video_field(camera: str, dataset: DatasetEntry | None = None) -> str:
-    if dataset is None:
-        return f"{camera}/pinhole/video:VideoStream:sample"
-    return f"{video_source(dataset, f'{camera}/pinhole/video')[0]}:VideoStream:sample"
+    path: str = f"{camera}/pinhole/video"
+    source: str = path if dataset is None else video_source(dataset, path)[0]
+    return f"{source}:VideoStream:sample"
 
 
 def frame_clock(dataset: DatasetEntry) -> str:
