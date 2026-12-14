@@ -27,15 +27,15 @@ from colsfm.features_raco import extraction_groups
 from colsfm.frames_meta import FramesMeta
 from colsfm.inference import InferenceRuntime
 from colsfm.matching import MatchingBackend, MatchingOptions, MatchReport, match_pairs
-from colsfm.model_assets import RACO_LIGHTGLUE_ONNX_PATH, required_raco_graphs
+from colsfm.model_assets import required_raco_graphs
 from colsfm.pairs import select_pairs
 
 RACO_KEYPOINT_SHARE: Final[float] = 0.93
 """Smallest per-image share of TensorRT's RaCo keypoints that ONNX Runtime finds within 0.5 px. Measured 0.940-0.976 on
 Galileo's first rig frame (RTX 5090, 2026-11-27): the engine runs TF32, and the top-2048 cut swaps near-ties."""
-MATCH_INLIER_DIFFERENCE: Final[dict[MatchingBackend, float]] = {"flexglue": 0.03, "raco": 0.03}
+MATCH_INLIER_DIFFERENCE: Final[dict[MatchingBackend, float]] = {"flexglue": 0.03}
 """Largest summed per-pair |ONNX Runtime - TensorRT| verified-inlier difference, as a share of TensorRT's total. Measured on
-the same frame: FlexGlue 0.010 (589 = 589 inliers; TensorRT runs its FP8 matcher), LightGlue+ 0.008 (1487 vs 1499)."""
+the same frame: FlexGlue 0.010 (589 = 589 inliers; TensorRT runs its FP8 matcher)."""
 
 
 def test_onnx_runtime_groups_carry_the_graphs_and_build_no_engine(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -51,7 +51,7 @@ def test_onnx_runtime_groups_carry_the_graphs_and_build_no_engine(monkeypatch: p
 
 
 def _graphs_and_cuda() -> bool:
-    graphs: list[Path] = [*required_raco_graphs("raco", "flexglue", "onnxruntime"), RACO_LIGHTGLUE_ONNX_PATH]
+    graphs: list[Path] = list(required_raco_graphs("raco", "flexglue", "onnxruntime"))
     return torch.cuda.is_available() and all(path.is_file() for path in graphs)
 
 
@@ -67,8 +67,8 @@ class RuntimeRun:
     """What each matcher reported."""
 
 
-MATCHERS: Final[tuple[MatchingBackend, ...]] = ("flexglue", "raco")
-"""The two matchers with an engine: FlexGlue (the default) and LightGlue+."""
+MATCHERS: Final[tuple[MatchingBackend, ...]] = ("flexglue",)
+"""The matcher with an engine on both runtimes."""
 
 
 @pytest.fixture(scope="module")
@@ -77,7 +77,7 @@ def galileo_on_both_runtimes(
 ) -> dict[InferenceRuntime, RuntimeRun]:
     """The first Galileo rig frame through RaCo and both matchers, on TensorRT and on ONNX Runtime's CPU provider."""
     if not _graphs_and_cuda():
-        pytest.skip("needs the RaCo / LightGlue+ / FlexGlue graphs and a CUDA device (TensorRT is the reference)")
+        pytest.skip("needs the RaCo / FlexGlue graphs and a CUDA device (TensorRT is the reference)")
     subset: FramesMeta = galileo_input.filtered(list(galileo_input.rig_frames()[0].keyframe_ids))
     names: list[str] = [keyframe.image_name for keyframe in subset.keyframes]
     pairs: list[ImagePair] = select_pairs(subset, connected_keyframe_num=1)

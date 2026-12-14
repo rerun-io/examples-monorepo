@@ -6,8 +6,7 @@ bindings, `select_keypoints` is the score gate plus the top-k, and `store_featur
 columns. `run_native_extraction` sequences them over a list of `ExtractionGroup`s (one per engine and network size),
 reusing one trtkit `TensorRtDynamicRuntime` (direct binding) per engine.
 
-**Subsampling order**: gate first, then rank the survivors and keep the strongest `max_num_features`; the SSC thinning
-that selects points for LightGlue+ happens later, on its scores (`colsfm.matching_trt`).
+**Subsampling order**: gate first, then rank the survivors and keep the strongest `max_num_features`.
 """
 
 from __future__ import annotations

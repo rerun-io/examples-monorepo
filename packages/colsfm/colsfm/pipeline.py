@@ -67,12 +67,10 @@ Ordering notes worth knowing before reading the code:
 * **The two learned stages have their own backends.** `--features-backend` picks RaCo-ALIKED on TensorRT
   (`colsfm.features_raco`, the default) or COLMAP's own ALIKED; `--matching-backend` picks the hybrid matcher on TensorRT
   (`colsfm.matching_raco_batched`, the default: pose-guided MNN, FlexGlue revisit anchors, batched LightGlue+), FlexGlue on TensorRT
-  (`colsfm.flexglue_trt`), LightGlue+ on TensorRT (`colsfm.matching_trt`), COLMAP's LightGlue, or COLMAP's
+  (`colsfm.flexglue_trt`), COLMAP's LightGlue, or COLMAP's
   ONNX Runtime FlexGlue (the parity reference). They are independent, and the choice is invisible past
   the database: all write the same keypoint and descriptor columns and leave the
-  same matches and two-view geometries. The `pycolmap` matcher is the only one
-  that cannot see a per-match score, so it is the only one that substitutes a grid
-  subsample for the blob's real SSC spatial NMS.
+  same matches and two-view geometries.
 * **`--use-gpu` governs the ONNX stages only.** ALIKED and LightGlue run on the
   GPU; the Ceres solves stay on the CPU by default, as the blob's own
   `keypoints_mapper_main` and `pose_graph_main` do (docs/open-pipeline-plan.md,

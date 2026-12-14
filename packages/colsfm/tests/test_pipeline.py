@@ -34,7 +34,6 @@ from colsfm.matching import MatchingOptions, MatchLimitPolicy
 from colsfm.model_assets import (
     RACO_BATCHED_LIGHTGLUE_ONNX_PATH,
     RACO_DYNAMIC_ONNX_PATH,
-    RACO_LIGHTGLUE_ONNX_PATH,
     RACO_ONNX_PATH,
     missing_raco_graphs_message,
     required_raco_graphs,
@@ -607,8 +606,6 @@ def test_the_raco_default_needs_two_graphs_and_the_ablation_needs_none() -> None
     """Which model files each backend choice requires, before a run creates anything."""
     assert required_raco_graphs("pycolmap", "pycolmap", "tensorrt") == ()
     assert required_raco_graphs("raco", "pycolmap", "tensorrt") == (RACO_ONNX_PATH,)
-    assert required_raco_graphs("pycolmap", "raco", "tensorrt") == (RACO_LIGHTGLUE_ONNX_PATH,)
-    assert required_raco_graphs("raco", "raco", "tensorrt") == (RACO_ONNX_PATH, RACO_LIGHTGLUE_ONNX_PATH)
     assert RACO_BATCHED_LIGHTGLUE_ONNX_PATH in required_raco_graphs("raco", "hybrid", "tensorrt")
     # ONNX Runtime builds no engine that would name the shape-dynamic graph, so it is asked for up front.
     assert required_raco_graphs("raco", "pycolmap", "onnxruntime") == (RACO_ONNX_PATH, RACO_DYNAMIC_ONNX_PATH)

@@ -377,36 +377,6 @@ def export_dynamic_shape_extractor(config: ExportConfig, output_path: Path) -> N
     _stamp_model(output_path, "cusfm-raco-aliked-dynamic-shape-extractor")
 
 
-def export_matcher(config: ExportConfig, output_path: Path) -> None:
-    """Export the cuSFM-compatible RaCo-trained LightGlue graph."""
-    module: CusfmLightGlue = CusfmLightGlue(config).eval()
-    example_points0_bnc: torch.Tensor = torch.zeros(1, config.num_keypoints, 2, dtype=torch.float32)
-    example_points1_bnc: torch.Tensor = torch.zeros(1, config.num_keypoints, 2, dtype=torch.float32)
-    example_descriptors0_bnd: torch.Tensor = torch.zeros(1, config.num_keypoints, 128, dtype=torch.float32)
-    example_descriptors1_bnd: torch.Tensor = torch.zeros(1, config.num_keypoints, 128, dtype=torch.float32)
-    count0: torch.export.Dim = torch.export.Dim("num_keypoints0", min=128, max=4096)
-    count1: torch.export.Dim = torch.export.Dim("num_keypoints1", min=128, max=4096)
-    dynamic_shapes: tuple[dict[int, object], ...] = (
-        {1: count0},
-        {1: count1},
-        {1: count0},
-        {1: count1},
-    )
-    torch.onnx.export(
-        module,
-        (example_points0_bnc, example_points1_bnc, example_descriptors0_bnd, example_descriptors1_bnd),
-        str(output_path),
-        input_names=["kpts0", "kpts1", "desc0", "desc1"],
-        output_names=["matches0", "mscores0"],
-        opset_version=config.opset,
-        dynamic_shapes=dynamic_shapes,
-        dynamo=True,
-        external_data=False,
-        optimize=False,
-    )
-    _stamp_model(output_path, "cusfm-raco-lightglue-matcher")
-
-
 class BatchedLightGlue(CusfmLightGlue):
     """Dense target-indexed output keeps batch boundaries and avoids a dynamic NonZero."""
 

@@ -1,8 +1,7 @@
 """FlexGlue on TensorRT: COLMAP's FlexGlue graphs (cvg/FlexGlue v0.1) run from colsfm's own matching loop.
 
 COLMAP runs FlexGlue through ONNX Runtime (`colsfm.matching`'s `flexglue_ort` backend, kept as the parity reference).
-This module builds the same two graphs as strongly typed TensorRT engines through trtkit and drives them pair by pair,
-the way `colsfm.matching_trt` drives LightGlue+:
+This module builds the same two graphs as strongly typed TensorRT engines through trtkit and drives them pair by pair:
 
 * **Descriptor** (`flexglue_descriptor.onnx`): image `[1, 3, 512, 512]` in [0, 1] -> dense features `[1, 256, 64, 64]`.
   Each image runs once; its features stay in an LRU on the GPU (`FlexGlueRunner.features`), like COLMAP's cache.
@@ -630,7 +629,7 @@ def pair_schedule(pairs: Sequence[ImagePair], images: OrderedDict[int, Any], enc
 def match_pairs_flexglue(database_path: Path, pairs: Sequence[ImagePair], options: MatchingOptions, frames: FrameSource | None = None) -> MatchReport:
     """Match and verify a pair list with FlexGlue on TensorRT, writing both tables into the database.
 
-    The same contract as `colsfm.matching_trt.match_pairs_tensorrt` (both tables filled), but streamed: each downloaded
+    Both tables filled, streamed: each downloaded
     chunk is verified on `colsfm.verification`'s worker threads while the GPU matches the next one, and the chunk's raw
     matches and geometries are written together.
 

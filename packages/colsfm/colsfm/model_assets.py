@@ -14,8 +14,8 @@ quietly changed backend would be a different experiment wearing the same name. T
 message names both ways out: build the graphs, or ask for the ablation.
 
 The path constants live here rather than beside the code that runs them because
-naming a file has no business importing TensorRT: `colsfm.features_raco` and
-`colsfm.matching_trt` both pull in `colsfm.tensorrt_runtime`, which imports
+naming a file has no business importing TensorRT: `colsfm.features_raco` pulls in
+`colsfm.tensorrt_runtime`, which imports
 `tensorrt` and `cuda.bindings` at module scope, and `colsfm.run_config` has to be
 able to check for a missing graph without any of that.
 """
@@ -48,12 +48,6 @@ image whose size group the fixed-shape engine does not cover
 (`colsfm.features_raco.select_raco_engine`), which Galileo, at the profile maximum,
 never is, and a dataset that does need it says so at the engine build, by name. ONNX
 Runtime builds nothing, so it asks up front."""
-
-RACO_LIGHTGLUE_ONNX_PATH: Final[Path] = MODEL_DIR / "raco" / "aliked_lightglue" / "lightglue_aliked.onnx"
-"""The RaCo-trained LightGlue+ graph; its engine is cached beside it.
-
-Not committed either. Produce it with `pixi run -e colsfm colsfm-raco-export`, which writes
-both this and the batch-1 extractor under `MODEL_DIR/raco/aliked_lightglue/`."""
 
 RACO_BATCHED_LIGHTGLUE_TOP_K: Final[int] = 512
 """Fixed top-K keypoint count exported in `RACO_BATCHED_LIGHTGLUE_ONNX_PATH` for the hybrid matcher."""
@@ -93,8 +87,6 @@ def required_raco_graphs(
     graphs: list[Path] = []
     if features_backend == "raco":
         graphs.extend((RACO_ONNX_PATH,) if inference_runtime == "tensorrt" else (RACO_ONNX_PATH, RACO_DYNAMIC_ONNX_PATH))
-    if matching_backend == "raco":
-        graphs.append(RACO_LIGHTGLUE_ONNX_PATH)
     if matching_backend in ("flexglue", "flexglue_ort", "hybrid"):
         graphs.extend(FLEXGLUE_MODEL_DIR / name for name in FLEXGLUE_MODEL_FILES.values())
     if matching_backend == "hybrid":

@@ -62,14 +62,6 @@ against the blob's 8 (2.4 %). The default here is COLMAP's own 0.1, measured at
 13 empty pairs (3.9 %) with a 10th-percentile match count of 116 against the
 blob's 118. `BLOB_MATCH_THRESHOLD` is kept for parity runs.
 
-**The LightGlue+ backend.** `MatchingOptions.backend = "raco"` runs LightGlue+ (`colsfm.matching_trt`) on a TensorRT
-engine (a run's default matcher is FlexGlue, below). It *does* see the per-match score, so it runs the real SSC
-(`select_by_square_covering`) before verification, at the blob's own 0.3 threshold, and skips the grid subsample below
-entirely. Everything above this paragraph describes the `pycolmap` path, the ablation for a machine with no engine.
-Both leave the same two database tables filled, so the choice is invisible to every later stage. (The fork's third
-backend, the cuSFM blob's own LightGlue engine, is not part of this package; `colsfm.matching_trt` keeps the engine
-matching loop LightGlue+ runs through.)
-
 **FlexGlue.** `MatchingOptions.backend = "flexglue"` runs FlexGlue's graphs (cvg/FlexGlue, COLMAP main #4908) as TensorRT
 engines from `colsfm.flexglue_trt`; `"flexglue_ort"` runs COLMAP's own ONNX Runtime FlexGlue through the same
 `match_image_pairs` call as the `pycolmap` path (the parity reference: 20 MGO07 pairs agree to within 2 matches). It reads only keypoint *locations* (RaCo-ALIKED's work as well
@@ -91,7 +83,7 @@ from typing import Final, Literal, TypeAlias
 
 import numpy as np
 import pycolmap
-from jaxtyping import Float32, Int64
+from jaxtyping import Int64
 from numpy import ndarray
 
 from colsfm import MODEL_DIR
@@ -192,23 +184,18 @@ def gpu_has_fp8() -> bool:
 MatcherVariant: TypeAlias = Literal["ALIKED_LIGHTGLUE", "ALIKED_BRUTEFORCE"]
 """The ALIKED matchers COLMAP 4.2 offers; the pipeline uses LightGlue."""
 
-MatchingBackend: TypeAlias = Literal["pycolmap", "raco", "flexglue", "flexglue_ort", "hybrid"]
-"""Which matcher runs: COLMAP's own ONNX LightGlue, LightGlue+ on a TensorRT engine, or COLMAP's FlexGlue.
+MatchingBackend: TypeAlias = Literal["pycolmap", "flexglue", "flexglue_ort", "hybrid"]
+"""Which matcher runs: COLMAP's own ONNX LightGlue, COLMAP's FlexGlue, or the hybrid.
 
 `flexglue` is COLMAP's FlexGlue graphs run from colsfm's own matching loop (`colsfm.flexglue_trt`): TensorRT engines, or
 with `MatchingOptions.inference_runtime="onnxruntime"` the shipped graphs on ONNX Runtime's CPU provider (Python, colsfm's
 pre/post code). `flexglue_ort` is COLMAP's C++ FlexGlue on COLMAP's own ONNX Runtime session (`pycolmap.match_image_pairs`),
 kept as its parity reference. All ignore the descriptors.
 
-`raco` is `colsfm.matching_trt`, the LightGlue+ that fabio-sim trained against RaCo-ALIKED. It has the per-match
-score COLMAP's bindings hide and therefore runs the blob's real SSC spatial NMS rather than
-`subsample_matches_by_coverage`'s score-free stand-in.
-
 `hybrid` gates RaCo descriptors with prior camera poses on low-roll pairs, matches high-roll revisit anchors with
 FlexGlue, and runs batched LightGlue+ on remaining high-roll pairs, all with the post-verification spatial cap.
 
-A run asks for `hybrid` by default (`colsfm.run_config.PipelineOptions`); `raco` is the matcher trained against the
-default extractor and keeps per-match scores for SSC. `pycolmap` is the ablation, and the default of `MatchingOptions`
+A run asks for `hybrid` by default (`colsfm.run_config.PipelineOptions`). `pycolmap` is the ablation, and the default of `MatchingOptions`
 below, which is the *stage's* API rather than the run's."""
 
 MatchCapMode: TypeAlias = Literal["fixed", "image_area", "off"]
@@ -216,9 +203,6 @@ MatchCapMode: TypeAlias = Literal["fixed", "image_area", "off"]
 
 MatchLimitKind: TypeAlias = Literal["unlimited", "fixed", "image_area"]
 """A resolved match limit. `off` and a `None` count both become `unlimited` exactly once."""
-
-MatchScores: TypeAlias = Float32[ndarray, " num_matches"]
-"""LightGlue's confidence per match, which only the TensorRT backend can see."""
 
 DEFAULT_MIN_SCORE: Final[float] = 0.1
 """COLMAP's own `LightGlueONNXMatchingOptions.min_score`, measured best on Galileo."""
@@ -241,9 +225,6 @@ BLOB_RANSAC_CONFIDENCE: Final[float] = 0.98
 
 BLOB_MATCH_TOP_K: Final[int] = 500
 """`lightglue_params.match_top_k`; the match budget the blob's SSC NMS aims at."""
-
-BLOB_NUM_POINTS_TOLERANCE_FRACTION: Final[float] = 0.3
-"""`lightglue_params.num_points_tolerance_fraction`; SSC's acceptance band around `match_top_k`."""
 
 CAP_REFERENCE_IMAGE_AREA_PX: Final[int] = 1920 * 1200
 """The image area `BLOB_MATCH_TOP_K` was calibrated on, i.e. one Galileo camera.
@@ -339,15 +320,7 @@ class MatchingOptions:
     `pycolmap` here even though a *run* defaults to `hybrid`, for the reason
     `colsfm.features.FeatureOptions.backend` gives: this is the stage's API, and it
     must work where no engine does. `colsfm.run_config` always passes the run's
-    choice explicitly.
-
-    On `raco` the `variant`, `model_path`, `min_score`, `max_num_matches`,
-    `skip_image_pairs_in_same_frame`, `device` and `gpu_index` fields are not
-    read: the engine is LightGlue+, its score gate is
-    `tensorrt_min_score`, its thinning is `select_by_square_covering`, and it
-    runs on CUDA device 0 or not at all. Verification is the same
-    `colsfm.verification` path on every backend, so `min_num_inliers`,
-    `max_error_px`, `confidence` and `verify` still apply."""
+    choice explicitly."""
     variant: MatcherVariant = "ALIKED_LIGHTGLUE"
     """Matcher COLMAP runs; LightGlue is what the blob uses."""
     min_score: float = DEFAULT_MIN_SCORE
@@ -383,22 +356,17 @@ class MatchingOptions:
     """How many verified matches one pair may keep, as one resolved policy.
 
     The score-free stand-in for the blob's SSC spatial NMS — see
-    `subsample_matches_by_coverage` and the module docstring. On the `raco`
-    backend the number is the SSC *target* instead, applied before verification
-    with the real LightGlue scores, and the post-verification grid subsample does
-    not run at all. `MatchLimitPolicy.of` is what turns `--match-cap-mode` and
+    `subsample_matches_by_coverage` and the module docstring. `MatchLimitPolicy.of` is what turns `--match-cap-mode` and
     `--max-matches-per-pair` into it."""
     inference_runtime: InferenceRuntime = "tensorrt"
-    """On `raco` and `flexglue`: TensorRT engines on the GPU, or the same graphs on ONNX Runtime's CPU provider."""
+    """On `flexglue`: TensorRT engines on the GPU, or the same graphs on ONNX Runtime's CPU provider."""
     tensorrt_min_score: float = BLOB_MATCH_THRESHOLD
-    """LightGlue score gate on the engine (`raco`) backend, applied with `>` as the blob does.
+    """LightGlue+ score gate on the hybrid's batched engine, applied with `>` as the blob does.
 
     A second field rather than a second default for `min_score`, because the two
     graphs are not the same graph: 0.3 is the blob's engine threshold, which the
     LightGlue+ path keeps, while `min_score` is calibrated for COLMAP's, which the
     `pycolmap` backend runs (see the module docstring's "score threshold" note)."""
-    num_points_tolerance_fraction: float = BLOB_NUM_POINTS_TOLERANCE_FRACTION
-    """SSC's acceptance band around the target, as a fraction of it; `raco` only."""
     image_dir: Path | None = None
     """Root the database's image names resolve against; required by `flexglue`, which reads the pixels."""
     flexglue_model_dir: Path = FLEXGLUE_MODEL_DIR
@@ -420,11 +388,7 @@ class PairMatchStats:
     raw_matches: int
     """Matches LightGlue kept before verification.
 
-    On the `pycolmap` backend that is after the score gate only, because the grid
-    subsample runs later; on `raco` it is after the score gate *and* SSC,
-    because that is where the blob puts its spatial NMS too. `retention` is
-    therefore comparable to the blob's published 0.985 on the TensorRT path and
-    is a different quantity on the pycolmap one."""
+    That is after the score gate only, because the grid subsample runs after verification."""
     inlier_matches: int
     """Matches surviving two-view verification; 0 when the pair was emptied."""
 
@@ -570,8 +534,7 @@ def subsample_matches_by_coverage(
     sort key nor the "strongest per cell" rule is reachable *on this backend*.
     What *is* reachable is the property the blob is buying with it — spatial
     uniformity — so this lays a fixed grid over image 0 and keeps one match per
-    occupied cell. The TensorRT backend does see the score and runs the real
-    thing instead; that is `select_by_square_covering`.
+    occupied cell.
 
     The grid is `num_columns = floor(sqrt(max_matches * width / height))` by
     `num_rows = floor(max_matches / num_columns)`, i.e. cells of roughly
@@ -612,134 +575,6 @@ def subsample_matches_by_coverage(
     # the sorted keypoint order above, so the winner per cell is the lowest index.
     _, first_in_cell = np.unique(cells, return_index=True)
     return ordered[np.sort(first_in_cell)]
-
-
-def select_by_square_covering(
-    keypoints_xy: KeypointsXY,
-    scores: MatchScores,
-    image_width: int,
-    image_height: int,
-    target: int,
-    tolerance: float = BLOB_NUM_POINTS_TOLERANCE_FRACTION,
-) -> Int64[ndarray, " num_kept"]:
-    """The blob's spatial non-maximum suppression: SSC over scored points.
-
-    `GlobalNonMaximumSuppressionViaSquareCovering` (feature_matcher_main.md §5.3)
-    is the SSC algorithm of Bailo et al. 2018: sort the points by strength, then
-    binary-search a suppression square width `w`; for each candidate width, lay a
-    grid of cells `w/2` on a side, walk the points strongest first, keep a point
-    whose cell is not yet covered and mark the 5x5 block of cells around it.
-    Stop as soon as the surviving count lands inside
-    `[target - target*tolerance, target + target*tolerance]`.
-
-    This is the real thing, not `subsample_matches_by_coverage`'s score-free
-    stand-in: it is only reachable on the TensorRT matching backend, which has
-    the LightGlue score the blob uses as each point's response
-    (`colsfm.matching_trt`). Unlike the stand-in it targets a *band* around
-    `target` rather than a hard ceiling, so a result slightly above `target` is
-    the algorithm working, not a bug.
-
-    The search bounds are the blob's: `low = floor(sqrt(n / target))` and
-    `high = (exp1 + exp3) / (2*target - 2)` with `exp1 = width + height + 2*target`
-    and `exp3 = sqrt(exp2)`, `exp2` the discriminant of the same quadratic.
-
-    Args:
-        keypoints_xy: Float32 `[num_points, 2]` xy pixel coordinates, one per
-            scored point — for a match list, the coordinates in the *first* image.
-        scores: Float32 `[num_points]` strength per point; the LightGlue score.
-        image_width: Image width in pixels.
-        image_height: Image height in pixels.
-        target: Points to aim for, i.e. the blob's `match_top_k`.
-        tolerance: Half-width of the acceptable band as a fraction of `target`.
-
-    Returns:
-        Int64 indices into `keypoints_xy`, ascending. Every point is kept —
-        `arange(num_points)` — when `target` is not positive, when there are
-        already no more than `target` points, or when the image has no area,
-        which is the blob's own `matches.size() < match_top_k` early return. A
-        `target` of one short-circuits to the single strongest point.
-    """
-    num_points: int = len(scores)
-    if target <= 0 or num_points <= target or image_width <= 0 or image_height <= 0:
-        return np.arange(num_points, dtype=np.int64)
-
-    order: Int64[ndarray, " num_points"] = np.argsort(-np.asarray(scores, dtype=np.float64), kind="stable")
-    if target < 2:
-        # The search bound below divides by `2 * target - 2`. A target of one is not a
-        # suppression problem anyway: it is "keep the strongest point".
-        return np.sort(order[:target])
-    ordered_xy: KeypointsXY = np.asarray(keypoints_xy, dtype=np.float32)[order]
-    ordered_indices: list[int] = order.tolist()
-
-    exp1: float = float(image_width + image_height + 2 * target)
-    exp2: float = float(
-        4 * image_width
-        + 4 * target
-        + 4 * image_height * target
-        + image_height * image_height
-        + image_width * image_width
-        - 2 * image_height * image_width
-        + 4 * image_height * image_width * target
-    )
-    low: float = float(math.floor(math.sqrt(num_points / target)))
-    high: float = (exp1 + math.sqrt(max(exp2, 0.0))) / (2 * target - 2)
-    lowest_acceptable: int = round(target - target * tolerance)
-    highest_acceptable: int = round(target + target * tolerance)
-
-    previous_width: float = -1.0
-    kept: list[int] = ordered_indices[:target]
-    while low <= high:
-        width: float = low + (high - low) / 2.0
-        if width == previous_width:
-            break
-        previous_width = width
-        kept = _cover_squares(ordered_xy, ordered_indices, width, image_width, image_height)
-        if lowest_acceptable <= len(kept) <= highest_acceptable:
-            break
-        if len(kept) < lowest_acceptable:
-            high = width - 1.0
-        else:
-            low = width + 1.0
-    return np.sort(np.asarray(kept, dtype=np.int64))
-
-
-def _cover_squares(ordered_xy: KeypointsXY, ordered_indices: Sequence[int], width: float, image_width: int, image_height: int) -> list[int]:
-    """One SSC pass at one suppression width.
-
-    The covered set is a Python `set` of flat cell ids rather than a boolean
-    grid: only the kept points write, and each writes 25 cells, so the whole pass
-    is a few thousand hash operations instead of a NumPy slice assignment per
-    point. That is what keeps the binary search inside the per-pair budget.
-
-    Args:
-        ordered_xy: Float32 `[num_points, 2]` coordinates, already sorted strongest first.
-        ordered_indices: The original index of each row of `ordered_xy`.
-        width: Suppression square width in pixels; cells are `width / 2` on a side.
-        image_width: Image width in pixels.
-        image_height: Image height in pixels.
-
-    Returns:
-        The original indices of the kept points, strongest first.
-    """
-    cell_size: float = max(width / 2.0, 1e-6)
-    num_cell_columns: int = int(image_width / cell_size)
-    num_cell_rows: int = int(image_height / cell_size)
-    stride: int = num_cell_columns + 1
-    span: int = int(width / cell_size)
-    columns: list[int] = np.clip((ordered_xy[:, 0] / cell_size).astype(np.int64), 0, num_cell_columns).tolist()
-    rows: list[int] = np.clip((ordered_xy[:, 1] / cell_size).astype(np.int64), 0, num_cell_rows).tolist()
-
-    covered: set[int] = set()
-    kept: list[int] = []
-    for index, row, column in zip(ordered_indices, rows, columns, strict=True):
-        if row * stride + column in covered:
-            continue
-        kept.append(index)
-        column_low: int = max(0, column - span)
-        column_high: int = min(num_cell_columns, column + span)
-        for covered_row in range(max(0, row - span), min(num_cell_rows, row + span) + 1):
-            covered.update(range(covered_row * stride + column_low, covered_row * stride + column_high + 1))
-    return kept
 
 
 def spatial_cap(options: MatchingOptions, sizes: Mapping[int, tuple[int, int]]) -> CapFunction | None:
@@ -835,8 +670,7 @@ def verify_and_report(
         options: Verification, chunking and match-limit settings.
         device: What the report names as the matching device.
         started: `time.perf_counter()` at the start of matching, for the report's wall time.
-        cap: Apply the post-verification spatial cap (the backends without per-match scores; LightGlue+ runs SSC before
-            verification instead).
+        cap: Apply the post-verification spatial cap.
 
     Returns:
         The report, and the inlier matches the cap removed (0 without it).
@@ -896,29 +730,11 @@ def match_pairs(
         FileNotFoundError: When the database is missing.
         KeyError: When a pair names an image the database does not hold.
         RuntimeError: When `options.device` is `cuda` and CUDA is unusable.
-        ImportError: When `options.backend` is `raco` on TensorRT and TensorRT or
-            `cuda-python` is not importable.
     """
     if options.backend == "hybrid":
         from colsfm.matching_raco_batched import match_resident
 
         return match_resident(database_path, list(pairs), options, frames, feature_cache)
-    if options.backend == "raco":
-        # Imported here, not at module scope: TensorRT and `cuda-python` are only needed by this branch.
-        from colsfm.matching_trt import LIGHTGLUE_PROFILE, match_pairs_tensorrt, normalize_keypoints_raco
-        from colsfm.model_assets import RACO_LIGHTGLUE_ONNX_PATH
-
-        # LightGlue+ on RaCo-ALIKED: the blob's graph path with its own graph and keypoint frame, and the same profile
-        # so the two engines stay comparable (both are fed 2048 keypoints per image).
-        return match_pairs_tensorrt(
-            database_path,
-            list(pairs),
-            options,
-            onnx_path=RACO_LIGHTGLUE_ONNX_PATH,
-            profile=LIGHTGLUE_PROFILE,
-            normalize=normalize_keypoints_raco,
-            label="raco",
-        )
     if options.backend == "flexglue":
         # Imported here for the same reason: TensorRT, torch and cv2 are only needed by this branch.
         from colsfm.flexglue_trt import match_pairs_flexglue

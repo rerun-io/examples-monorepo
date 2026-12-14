@@ -56,8 +56,7 @@ smallest of those is `1/2048 = 0.00049`, which is *below* the blob's
 `detector_threshold` of 0.005, so applying that gate here would throw away ten
 points per image for no reason and for no meaning. `min_score` is therefore read
 but compared against a rank, and `DEFAULT_MIN_SCORE` is 0: the honest reading is
-that this graph has no score gate, and the matcher's SSC (which runs on
-*LightGlue* scores, `colsfm.matching_trt`) is where selection actually happens.
+that this graph has no score gate.
 """
 
 from __future__ import annotations

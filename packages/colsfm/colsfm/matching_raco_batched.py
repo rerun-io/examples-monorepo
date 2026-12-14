@@ -38,7 +38,6 @@ from colsfm.matching import (
     verifier_inputs,
     write_and_count,
 )
-from colsfm.matching_trt import normalize_keypoints_raco
 from colsfm.model_assets import RACO_BATCHED_LIGHTGLUE_ONNX_PATH, RACO_BATCHED_LIGHTGLUE_TOP_K
 from colsfm.retrieval import ALIKED_DESCRIPTOR_DIM
 from colsfm.tensorrt_runtime import ShapeProfile, resolve_engine
@@ -134,6 +133,14 @@ def select_revisit_anchors(
             step: int = max(1, len(group) // min_per_camera_pair)
             chosen.update(islice((pair for *_, pair in sorted(group)[::step][:min_per_camera_pair] if pair not in chosen), need))
     return [pair for pair in pairs if pair in chosen], [pair for pair in pairs if pair not in chosen]
+
+
+def normalize_keypoints_raco(keypoints_xy: Keypoints, image_width: int, image_height: int) -> Float32[np.ndarray, "1 n 2"]:
+    """Pixels back into RaCo's `align_corners=False` frame for LightGlue+: the exact inverse of
+    `colsfm.features_native.normalized_to_pixels`, `(2 * p + 1) / size - 1`."""
+    size_xy: Float32[np.ndarray, " 2"] = np.asarray([image_width, image_height], dtype=np.float32)
+    normalized: Float32[np.ndarray, "n 2"] = (np.float32(2.0) * np.asarray(keypoints_xy, dtype=np.float32) + np.float32(1.0)) / size_xy - np.float32(1.0)
+    return np.ascontiguousarray(normalized[None])
 
 
 def batched_runtime() -> TensorRtDynamicRuntime:

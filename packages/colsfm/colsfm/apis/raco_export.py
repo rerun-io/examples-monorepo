@@ -14,10 +14,9 @@ from colsfm.model_assets import (
     RACO_BATCHED_LIGHTGLUE_ONNX_PATH,
     RACO_BATCHED_LIGHTGLUE_TOP_K,
     RACO_DYNAMIC_ONNX_PATH,
-    RACO_LIGHTGLUE_ONNX_PATH,
     RACO_ONNX_PATH,
 )
-from colsfm.raco_export import ExportConfig, export_batched_extractor, export_batched_matcher, export_matcher
+from colsfm.raco_export import ExportConfig, export_batched_extractor, export_batched_matcher
 
 
 @dataclass
@@ -31,7 +30,7 @@ class Config:
 
 
 def main(config: Config) -> None:
-    """Write the LightGlue+ matcher, the batch-dynamic extractor and the shape-dynamic extractor.
+    """Write the batched LightGlue+ matcher, the batch-dynamic extractor and the shape-dynamic extractor.
 
     Each graph is exported to a temporary file beside its destination and renamed into place, so an interrupted or
     failed export never leaves a partial graph that a later run would keep as "exists".
@@ -40,10 +39,7 @@ def main(config: Config) -> None:
         config: Export settings.
     """
     torch.set_grad_enabled(False)
-    matcher_dir: Path = RACO_LIGHTGLUE_ONNX_PATH.parent
-    matcher_dir.mkdir(parents=True, exist_ok=True)
     jobs: list[tuple[str, Path, Callable[[Path], None]]] = [
-        ("LightGlue+ matcher", RACO_LIGHTGLUE_ONNX_PATH, lambda path: export_matcher(config.export, path)),
         (
             "batched LightGlue+ matcher",
             RACO_BATCHED_LIGHTGLUE_ONNX_PATH,
