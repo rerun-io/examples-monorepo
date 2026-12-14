@@ -626,14 +626,12 @@ def test_the_retimer_keeps_every_framed_row_and_moves_it_onto_the_exoego_clocks(
     assert not {"frame", "source_frame"} & set(table.column_names)
 
 
-def test_the_table_card_draws_the_soma_x_joints_only(tmp_path: Path) -> None:
+def test_the_table_card_draws_the_soma_x_meshes_and_joints_and_not_the_133_point_keypoints(tmp_path: Path) -> None:
     card: rrb.Blueprint = GsiRobocapConfig(root=tmp_path).setup().table_blueprint()
     scene, pane = writing.blueprint_views(card)
-    hidden: set[str] = {
-        *(schema.hand_mesh_path(side) for side in ("left", "right")),
-        schema.coco133_xyz_path(),
-        schema.coco133_uv_projected_path(0, 0),
-    }
+    hidden: set[str] = {schema.coco133_xyz_path(), schema.coco133_uv_projected_path(0, 0)}
+    hands: set[str] = {path for side in ("left", "right") for path in (schema.hand_mesh_path(side), soma_x.joints_path(side))}
     assert all(f"- {path}" in scene.contents for path in hidden)  # type: ignore[operator]
-    assert not hidden & set(pane.contents), "the pane projects joints only"  # type: ignore[arg-type]
-    assert {soma_x.joints_path(side) for side in ("left", "right")} <= set(pane.contents)  # type: ignore[arg-type]
+    assert not any(f"- {path}" in scene.contents for path in hands), "the XLO meshes are small: the card draws them, as the full view does"  # type: ignore[operator]
+    assert not hidden & set(pane.contents)  # type: ignore[arg-type]
+    assert hands <= set(pane.contents), "the pane projects each hand's mesh and joints"  # type: ignore[arg-type]

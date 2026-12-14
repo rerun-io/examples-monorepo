@@ -223,7 +223,8 @@ the rotations at the mid level of detail; the mesh is posed again at XLO (134 ve
 - Default blueprint: the hands, frustums with their videos, the path and the last 10 s of trail in a view that rides the
   rig, over the caption lanes, beside the six views in eye, front and side pairs; each pane shows its video, GSI's
   projected keypoints and both SOMA-X hands (mesh, joints, links) drawn through its pinhole. Views say
-  "SOMA-X hands (XLO)". Table card: the same 3D view without videos beside left_front.
+  "SOMA-X hands (XLO)". Table card: the same 3D view, with both SOMA-X hands (mesh and joints) but no videos and no
+  GSI keypoints, beside left_front with the hands projected.
 
 ## Differences from simplecv
 
