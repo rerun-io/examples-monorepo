@@ -686,13 +686,11 @@ def run_vi_ba_stage(
     options: PipelineOptions,
     model: PosedModel,
     meta: FramesMeta,
-    track: ImuTrack | None,
+    track: ImuTrack,
     *,
     depth_threshold: float,
 ) -> ViBaReport | None:
     """Refine the mapped reconstruction with the pre-probed IMU track, performing no catalog I/O."""
-    if track is None:
-        return None
     from colsfm.vi_ba import refine_visual_inertial
 
     stamps: dict[int, int] = {f.synced_sample_id: f.timestamp_microseconds * 1000 for f in meta.rig_frames()}

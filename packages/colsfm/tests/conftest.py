@@ -466,14 +466,6 @@ def write_synthetic_run(run_dir: Path, frames_meta: FramesMeta, *, error_px: flo
     return run_dir
 
 
-def colmap_model_bytes(tmp_path: Path, name: str, reconstruction: pycolmap.Reconstruction) -> dict[str, bytes]:
-    """Write a COLMAP text model under `tmp_path / name` and return its file bytes keyed by filename."""
-    from colsfm.export import write_colmap_model
-
-    sparse_dir: Path = write_colmap_model(tmp_path / name, reconstruction)
-    return {path.name: path.read_bytes() for path in sparse_dir.iterdir()}
-
-
 BLOB_RUNTIMES: dict[str, float] = {
     "feature_extractor_main --input_image_directory in": 8.0,
     "generate_bow_vocabulary_main --keyframe_directory kf": 6.0,

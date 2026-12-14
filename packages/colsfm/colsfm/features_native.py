@@ -357,9 +357,6 @@ def run_native_extraction(
     def write_batch(tasks: Sequence[ImageTask], host: dict[str, Tensor], descriptors: Tensor | None, ready: torch.cuda.Event | None) -> None:
         if ready is not None:
             ready.synchronize()
-        if descriptors is not None and descriptors.is_cuda:
-            # The writer can still be gathering masked rows when the extraction stream recycles this allocation.
-            descriptors.record_stream(torch.cuda.current_stream(descriptors.device))
         features: FeatureBatch = FeatureBatch.from_bindings({name: tensor.numpy() for name, tensor in host.items()}, len(tasks))
         store_feature_batch(
             database, tasks, features, min_score=min_score, max_num_features=max_num_features, descriptor_type=model.descriptor_type, masks=masks,
@@ -405,16 +402,12 @@ def run_native_extraction(
                     network_tensor: Tensor = _device_batch(decoded, tasks, network_height, network_width)
                     outputs: dict[str, Tensor] = runtime({model.image_binding: network_tensor})
                     # TensorRT reuses its bindings. Queue independent copies before the next execution.
-                    host: dict[str, Tensor] = {}
-                    descriptors: Tensor | None = None
-                    for name, tensor in outputs.items():
-                        if feature_cache is not None and name == "descriptors":
-                            fp16: Tensor = tensor.to(dtype=torch.float16).reshape(len(tasks), -1, 128)
-                            descriptors = torch.empty_like(fp16, device="cpu", pin_memory=fp16.is_cuda)
-                            descriptors.copy_(fp16, non_blocking=fp16.is_cuda)
-                            continue
-                        host[name] = torch.empty_like(tensor, device="cpu", pin_memory=tensor.is_cuda)
-                        host[name].copy_(tensor, non_blocking=tensor.is_cuda)
+                    host: dict[str, Tensor] = {
+                        name: _host_copy(tensor) for name, tensor in outputs.items() if feature_cache is None or name != "descriptors"
+                    }
+                    descriptors: Tensor | None = (
+                        None if feature_cache is None else _host_copy(outputs["descriptors"].to(torch.float16).reshape(len(tasks), -1, 128))
+                    )
                     ready: torch.cuda.Event | None = torch.cuda.Event() if network_tensor.is_cuda else None
                     if ready is not None:
                         ready.record(torch.cuda.current_stream(network_tensor.device))
@@ -428,6 +421,12 @@ def run_native_extraction(
                         raise ValueError("Frame source yielded more frames than requested")
             if torch.cuda.is_initialized():
                 torch.cuda.empty_cache()
+
+
+def _host_copy(tensor: Tensor) -> Tensor:
+    """Queue a copy into pinned host memory; the caller's CUDA event marks when it has landed."""
+    host: Tensor = torch.empty_like(tensor, device="cpu", pin_memory=tensor.is_cuda)
+    return host.copy_(tensor, non_blocking=tensor.is_cuda)
 
 
 def _device_batch(decoded: Sequence[tuple[str, Tensor]], tasks: Sequence[ImageTask], network_height: int, network_width: int) -> Tensor:

@@ -85,25 +85,13 @@ def test_the_cli_takes_a_base_rrd_and_named_layers() -> None:
 
 
 @pytest.mark.integration
-def test_recording_without_imu_keeps_visual_options(tmp_path: Path, synthetic_rig) -> None:
-    from conftest import colmap_model_bytes  # pyrefly: ignore[missing-import]
-
+def test_recording_without_imu_keeps_visual_options(tmp_path: Path) -> None:
     from colsfm.frame_manifest import FRAME_SOURCE_FILE, FrameSourceManifest, write_manifest
-    from colsfm.reconstruction import build_reconstruction
     from colsfm.run_config import PipelineOptions, resolve_imu
-    from colsfm.stages import run_vi_ba_stage
 
-    baseline = PipelineOptions(input_dir=tmp_path, output_dir=tmp_path / "out")
     with serve_catalog_input(_local(tmp_path)) as c:
         write_manifest(tmp_path / FRAME_SOURCE_FILE, FrameSourceManifest(c.catalog_url, c.dataset, c.segment, c.timeline, []))
-        meta = synthetic_rig.frames_meta
-        model = build_reconstruction(meta)
-        before = colmap_model_bytes(tmp_path, "main", model.reconstruction)
-        track = resolve_imu(baseline)
-        report = run_vi_ba_stage(baseline, model, meta, track, depth_threshold=300.0)
-        after = colmap_model_bytes(tmp_path, "candidate", model.reconstruction)
-        assert before == after
-        assert track is None and report is None
+        assert resolve_imu(PipelineOptions(input_dir=tmp_path, output_dir=tmp_path / "out")) is None
 
 
 @pytest.mark.integration

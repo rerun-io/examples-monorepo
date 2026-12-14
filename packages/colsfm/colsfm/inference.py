@@ -35,12 +35,10 @@ def available_cuda_memory_bytes() -> tuple[int, int]:
     available: int = free
     if torch.cuda.get_device_properties(torch.cuda.current_device()).is_integrated:
         # On Linux unified-memory GPUs (e.g. GB10), cudaMemGetInfo can exclude clean file pages, including input videos.
-        meminfo: Path = Path("/proc/meminfo")
-        if meminfo.is_file():
-            for line in meminfo.read_text().splitlines():
-                if line.startswith("MemAvailable:"):
-                    available = max(free, min(total, int(line.split()[1]) * 1024))
-                    break
+        lines: list[str] = Path("/proc/meminfo").read_text().splitlines() if Path("/proc/meminfo").is_file() else []
+        kib: int | None = next((int(line.split()[1]) for line in lines if line.startswith("MemAvailable:")), None)
+        if kib is not None:
+            available = max(free, min(total, kib * 1024))
     return available, total
 
 

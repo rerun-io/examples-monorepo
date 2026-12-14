@@ -1,16 +1,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import numpy as np
 import pycolmap as c
 import pytest
 from serde.json import to_json
-
-if TYPE_CHECKING:
-    from mapping_helpers import SyntheticRig  # pyrefly: ignore[missing-import]
-
 from test_imu import BA, BG, G, motion  # pyrefly: ignore[missing-import]
 
 from colsfm.reconstruction import RigReference, camera_sensor_id, vehicle_sensor_id
@@ -138,29 +133,17 @@ def test_legacy_options_bytes() -> None:
 
 
 @pytest.mark.parametrize("disabled", [True, False])
-def test_visual_only_model_is_byte_identical(capsys: pytest.CaptureFixture[str], tmp_path: Path, disabled: bool, synthetic_rig: SyntheticRig) -> None:
+def test_visual_only_runs_resolve_no_track(capsys: pytest.CaptureFixture[str], tmp_path: Path, disabled: bool) -> None:
+    """`off` never opens the frame source; `auto` on a non-catalog input says why it stays visual."""
     from dataclasses import replace
 
-    from conftest import colmap_model_bytes  # pyrefly: ignore[missing-import]
-
-    from colsfm.reconstruction import build_reconstruction
     from colsfm.run_config import resolve_imu
-    from colsfm.stages import run_vi_ba_stage
 
-    baseline = PipelineOptions(input_dir=tmp_path, output_dir=tmp_path / "out")
     if disabled:
         (tmp_path / "frame_source.json").write_text("must never be opened")
-    meta = synthetic_rig.frames_meta
-    model = build_reconstruction(meta)
-    before = colmap_model_bytes(tmp_path, "main", model.reconstruction)
-    options = replace(baseline, imu="off" if disabled else "auto")
-    track = resolve_imu(options)
-    report = run_vi_ba_stage(options, model, meta, track, depth_threshold=300.0)
-    after = colmap_model_bytes(tmp_path, "candidate", model.reconstruction)
-    assert track is None and report is None
+    assert resolve_imu(replace(PipelineOptions(input_dir=tmp_path, output_dir=tmp_path / "out"), imu="off" if disabled else "auto")) is None
     expected = "off: disabled (--options.imu off)" if disabled else "off (auto): not a catalog input"
     assert f"[colsfm] IMU {expected}" in capsys.readouterr().out.splitlines()
-    assert before == after
 
 
 @pytest.mark.parametrize(

@@ -38,12 +38,12 @@ framesets are every `cube_stride`-th video frame, every second frameset): half t
 | Knob | Default | Ablation |
 |---|---|---|
 | `--features-backend` | `raco` (RaCo-ALIKED, TensorRT FP16 conv, 512 px pinhole cap) | `pycolmap` (COLMAP's ALIKED through ONNX Runtime; no engine) |
-| `--matching-backend` | `hybrid` (pose-guided MNN + FlexGlue anchors + batched LightGlue+) | `flexglue` (FlexGlue on TensorRT, covisibility gate); `raco` (LightGlue+, TensorRT, real SSC); `pycolmap` (COLMAP's LightGlue); `flexglue_ort` (COLMAP's ONNX Runtime FlexGlue, parity reference, image folders only) |
+| `--matching-backend` | `hybrid` (pose-guided MNN + FlexGlue anchors + batched LightGlue+) | `flexglue` (FlexGlue on TensorRT, covisibility gate); `pycolmap` (COLMAP's LightGlue) |
 | `--ba-backend` | `caspar` (COLMAP's GPU bundle adjuster; reduced camera system, no closing Ceres solve) | `ceres`; `--caspar-ceres-polish` adds one Ceres global bundle adjustment after CASPAR; `--caspar-option reduced_camera_system=false` runs CASPAR's full-system PCG |
 | `--imu` | `auto` (joint Ceres VI-BA when catalog IMU + calibration + time shift are present) | `on` (force VI-BA, allowing default noise / unknown shift), `off` (visual only) |
 | `--optimize-extrinsics` | on (regularised, cuSFM's priors) | `--no-optimize-extrinsics`, `--no-regularised-extrinsics` |
 | `--loop-closure` | on | `--no-loop-closure` |
-| `--inference-runtime` | `tensorrt` (engines for RaCo, LightGlue+ and FlexGlue, on the GPU) | `onnxruntime`: the same graphs (FlexGlue: COLMAP's own fp32 ones) on ONNX Runtime's CPU provider, frames decoded on the CPU; no GPU and no engine, much slower |
+| `--inference-runtime` | `tensorrt` (engines for RaCo, batched LightGlue+ and FlexGlue, on the GPU) | `onnxruntime`: the same graphs (FlexGlue: COLMAP's own fp32 ones) on ONNX Runtime's CPU provider, frames decoded on the CPU; no GPU and no engine, much slower |
 
 The RaCo graphs are exported, not shipped: a run that cannot find them **stops** and names `colsfm-raco-export` (a silent
 change of extractor would be a different experiment under the same name). TensorRT 11 builds strongly typed engines:
@@ -51,19 +51,10 @@ RaCo runs convolutions in FP16 while keeping pixel coordinates in FP32, and keep
 `OPENCV_FISHEYE` groups. Non-fisheye inputs are capped to a 512 px long edge while decoding keypoints into original
 image coordinates. trtkit caches the graphs and engines per machine.
 
-## Hybrid GPU matching
-
-The default `hybrid` matcher runs on CUDA/TensorRT with GPU-resident FP16 RaCo descriptors (held in memory through loop
-closure instead of written to SQLite). Pairs with `|roll| <= 30°` use epipolar-guided mutual nearest neighbours
-(`5°` tolerance, `0.92` Lowe ratio, `0.60` min cosine). High-roll pairs (`|roll| > 30°`) route revisit anchors to
-FlexGlue and remaining pairs to batched FP16 LightGlue+ over the top 512 RaCo keypoints.
-
-### Visual-inertial refinement
-
-`--options.imu auto|on|off` (default `auto`) runs joint Ceres visual-inertial BA after visual mapping when overlapping
-`/world/rig_00/imu_00` samples, `rig_T_imu`, `ImuCalibration`, and `ImuTimeShift` are present (`on` allows default noise
-and unknown shift; `off` skips IMU completely). Scale and `rig_T_imu` stay fixed; `summary.json` records the result
-under `vi_ba`.
+The `hybrid` matcher keeps FP16 RaCo descriptors in host memory through loop closure (not in SQLite) and pages them
+to the GPU. Pairs with `|roll| <= 30°` use epipolar-guided mutual nearest neighbours; high-roll revisit anchors go to
+FlexGlue and the rest to batched LightGlue+ over the top 512 keypoints. VI-BA (`--imu`) holds scale and `rig_T_imu`
+fixed and records its result under `vi_ba` in `summary.json`.
 
 ## What it is built on
 

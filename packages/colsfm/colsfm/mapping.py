@@ -466,8 +466,7 @@ def _triangulate(
     for pass_index in range(max(mapping_config.iterative_triangulation_times, 1)):
         added: int = sum(triangulator.triangulate_image(options, image_id) for image_id in image_ids)
         total += added
-        if pass_index == 0:
-            first = added
+        first = first or added
         if verbose:
             print(f"[colsfm] triangulation pass {pass_index}: {added} observations")
         if added == 0 or added < TRIANGULATION_MIN_GAIN_RATIO * first:
