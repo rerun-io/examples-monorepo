@@ -93,6 +93,56 @@ def test_joint_solve(camera_reference: bool, model: str, count: int) -> None:
     np.testing.assert_allclose(report.accel_bias, BA, atol=0.022)
 
 
+def test_subsampled_landmarks_matches_full_solve() -> None:
+    """Observation-budgeted VI-BA with scaled IMU weights, rigid point transport, and point refinement agrees with full VI-BA."""
+    track, truth = motion()
+    rng = np.random.default_rng(7)
+    rec = c.Reconstruction()
+    rig = c.Rig(rig_id=1)
+    cam = c.Camera.create_from_model_name(1, "PINHOLE", 350, 640, 480)
+    mount = c.Rigid3d(c.Rotation3d(np.array([0.0, 0.0, 0.0, 1.0])), np.array([0.12, 0.02, 0.0]))
+    ref = RigReference(1, mount)
+    rig.add_ref_sensor(camera_sensor_id(1))
+    rec.add_camera(cam)
+    rec.add_rig(rig)
+    xyz = rng.uniform([-1, -0.6, 4], [1, 0.6, 6], (120, 3))
+    tracks = [c.Track() for _ in xyz]
+    for i, pose in truth.items():
+        frame = c.Frame(frame_id=i, rig_id=1, rig_from_world=(pose * ref.vehicle_T_reference).inverse())
+        k = i + 1
+        frame.add_data_id(c.data_t(camera_sensor_id(1), k))
+        uv = cam.img_from_cam((pose * mount).inverse() * xyz)
+        assert uv is not None
+        image = c.Image(name=str(k), camera_id=1, image_id=k, keypoints=uv + rng.normal(0, 0.15, uv.shape))
+        for j, point in enumerate(tracks):
+            point.add_element(k, j)
+        if i:
+            assert frame.rig_from_world is not None
+            frame.rig_from_world.translation += rng.normal(0, 0.025, 3)
+        rec.add_frame(frame)
+        rec.register_frame(i)
+        image.frame_id = i
+        rec.add_image(image)
+    for point, obs in zip(xyz, tracks, strict=True):
+        rec.add_point3D(point, obs)
+
+    stamps = {i: i * 200_000_000 for i in truth}
+    rec_full = c.Reconstruction(rec)
+    rec_sub = c.Reconstruction(rec)
+    full_report = refine_visual_inertial(rec_full, ref, track, stamps, depth_threshold=300.0)
+    sub_report = refine_visual_inertial(rec_sub, ref, track, stamps, depth_threshold=300.0, max_observations=rec_sub.compute_num_observations() // 3)
+    assert full_report and full_report.termination == "CONVERGENCE"
+    assert sub_report and sub_report.termination == "CONVERGENCE"
+    assert rec_sub.num_points3D() == rec_full.num_points3D()
+    poses_full = ref.world_T_vehicle_by_frame_id(rec_full)
+    poses_sub = ref.world_T_vehicle_by_frame_id(rec_sub)
+    max_diff_m = max(float(np.linalg.norm(poses_sub[i].translation - poses_full[i].translation)) for i in truth)
+    assert max_diff_m < 0.01
+    np.testing.assert_allclose(sub_report.gravity, full_report.gravity, atol=0.002)
+    np.testing.assert_allclose(sub_report.gyro_bias, full_report.gyro_bias, atol=0.001)
+    np.testing.assert_allclose(sub_report.accel_bias, full_report.accel_bias, atol=0.022)
+
+
 def test_pyceres_abi_matches_pycolmap_bundle_adjuster() -> None:
     """Catch pybind11 ABI mismatches between pyceres and pycolmap before VI-BA runs."""
     import pyceres

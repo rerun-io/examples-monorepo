@@ -457,6 +457,7 @@ def _run_stages(
                 mapped_meta,
                 resolved.imu,
                 depth_threshold=config.vision_mapping.depth_threshold,
+                ba_plan=resolved.mapping.ba_plan,
             )
             if vi_report is not None:
                 print(f"[colsfm] VI-BA {to_json(vi_report)}")

@@ -23,6 +23,7 @@ import pycolmap
 from jaxtyping import Int, UInt32
 from numpy import ndarray
 
+from colsfm.ba_backend import CERES_ONLY_PLAN, BaExecutionPlan
 from colsfm.config import CusfmConfig, KeyframeSelectionConfig, PoseGraphConfig, PriorOverlapConfig, read_config_directory
 from colsfm.database import (
     Descriptors,
@@ -700,6 +701,7 @@ def run_vi_ba_stage(
     track: ImuTrack | None,
     *,
     depth_threshold: float,
+    ba_plan: BaExecutionPlan = CERES_ONLY_PLAN,
 ) -> ViBaReport | None:
     """Refine the mapped reconstruction with the pre-probed IMU track, performing no catalog I/O."""
     if track is None:
@@ -715,6 +717,7 @@ def run_vi_ba_stage(
         threads=options.ba_num_threads or options.num_threads,
         refine_camera_model=options.refine_camera_model,
         depth_threshold=depth_threshold,
+        ba_plan=ba_plan,
     )
     if report is None:
         print(f"[colsfm] IMU off ({options.imu}): no covered rig intervals")
