@@ -9,4 +9,5 @@ pub mod metrics;
 pub mod photometric;
 pub mod rerun_log;
 pub mod seeding;
+pub mod sog;
 pub mod thermal;
