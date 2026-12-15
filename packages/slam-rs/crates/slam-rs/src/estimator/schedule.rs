@@ -116,12 +116,27 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         lost_landmarks: &BTreeSet<LandmarkId>,
         pool: Option<&crate::frontend::parallel::WorkPool>,
     ) -> Result<MarginalizationOutcome, EstimatorError> {
+        self.marginalize_with_hook(num_points_connected, lost_landmarks, pool, |_, _, _| {})
+    }
+
+    pub(super) fn marginalize_with_hook<F>(
+        &mut self,
+        num_points_connected: &BTreeMap<FrameId, usize>,
+        lost_landmarks: &BTreeSet<LandmarkId>,
+        pool: Option<&crate::frontend::parallel::WorkPool>,
+        on_scheduled: F,
+    ) -> Result<MarginalizationOutcome, EstimatorError>
+    where
+        F: FnOnce(&Self, Option<&BTreeSet<FrameId>>, Option<&BTreeSet<LandmarkId>>),
+    {
         if !self.opt_started {
+            on_scheduled(self, None, None);
             return Ok(MarginalizationOutcome::default());
         }
         if !(self.ba.frame_poses.len() > self.ltkfs.len() + self.max_kfs
             || self.ba.frame_states.len() >= self.max_states)
         {
+            on_scheduled(self, None, None);
             return Ok(MarginalizationOutcome::default());
         }
         let mark: std::time::Instant = std::time::Instant::now();
@@ -185,6 +200,15 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             states_to_marg_all,
             states_to_marg_vel_bias,
         };
+        // The newest state and surviving landmarks are already final; notify
+        // callers before running the square-root marginalization reduction.
+        on_scheduled(
+            self,
+            Some(&schedule.kfs_to_marg),
+            self.config
+                .vio_marg_lost_landmarks
+                .then_some(lost_landmarks),
+        );
         // The evicted keyframes' final values, before the window drops them.
         self.stamp_marginalized(&schedule.kfs_to_marg);
         let inputs: MarginalizeInputs<'_, S> = MarginalizeInputs {

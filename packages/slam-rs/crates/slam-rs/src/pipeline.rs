@@ -1091,25 +1091,113 @@ impl<S: Scalar> Vio<S> {
         }
         let observations = std::sync::Arc::new(observations);
         #[cfg(feature = "gpu-wgpu")]
+        let gravity = self.gravity();
+        #[cfg(feature = "gpu-wgpu")]
         if let (FrontendLane::Gpu(flow), Some(next)) = (&mut self.frontend, _klt_hint_ns)
             && let Some(pool) = self.lag_worker.as_ref()
         {
-            // The pyramid and FAST cells depend only on pixels. Keep their upload
-            // off the estimator pool and wait for feedback before choosing KLT seeds.
+            // The pyramid and FAST cells depend only on pixels. Once optimize()
+            // finalizes the newest state and surviving depth, submit GPU KLT
+            // inline on lag_worker so GPU execution overlaps marginalization.
             flow.queue_lookahead(next, &mut self.next_frames)?;
+            let use_reproj_depth = flow.config().optical_flow_matching_guess_type
+                == config::MatchingGuessType::ReprojAvgDepth;
+            let default_depth = flow.config().optical_flow_matching_default_depth;
+            let frontend_imu = &self.frontend_imu;
+            let frontend_pending = self.frontend_pending;
+            let calib_f32 = &self.calib_f32;
+            let estimator = &mut self.estimator;
+            let estimator_pool = self.estimator_pool.as_ref();
+            let (tx, rx) =
+                std::sync::mpsc::sync_channel::<(frontend::flow::PosePrediction, Option<f32>)>(1);
+            let mut presubmitted_depth: Option<Option<f32>> = None;
             let (outcome, done) = pool.in_place_scope(|scope| {
-                scope.spawn(|_| flow.prepare_lookahead());
-                let outcome = self
-                    .estimator
-                    .process_frame(observations, self.estimator_pool.as_ref());
+                scope.spawn(move |_| {
+                    flow.prepare_lookahead();
+                    if let Ok((pred, depth_opt)) = rx.recv() {
+                        if let Some(depth) = depth_opt {
+                            flow.set_depth_guess(depth);
+                        }
+                        flow.presubmit(&pred, pool);
+                    }
+                });
+                let outcome = estimator.process_frame_with_post_optimize(
+                    observations,
+                    estimator_pool,
+                    |est, kfs_to_marg, lost| {
+                        let Some(state) = est.state() else {
+                            return;
+                        };
+                        let latest = types::PoseVelBiasState {
+                            t_ns: state.t_ns,
+                            t_w_i: state.t_w_i.cast(),
+                            vel_w_i: state.vel_w_i.map(kornia_staging_algebra::Scalar::to_f64),
+                            bias_gyro: state.bias_gyro.map(kornia_staging_algebra::Scalar::to_f64),
+                            bias_accel: state
+                                .bias_accel
+                                .map(kornia_staging_algebra::Scalar::to_f64),
+                        };
+                        let mut peek =
+                            kornia_staging_sensors::imu::IntegratedImuMeasurement::new(
+                                t_ns,
+                                &latest.bias_gyro,
+                                &latest.bias_accel,
+                            );
+                        let mut samples = frontend_imu.iter();
+                        if imu::accumulate_state_to(
+                            &mut peek,
+                            frontend_pending,
+                            || samples.next().map(|s| calibrated(calib_f32, s)),
+                            t_ns,
+                            next,
+                        )
+                        .is_ok()
+                        {
+                            let dest = peek
+                                .predict_state(&latest.pose_vel_state(), &gravity)
+                                .t_w_i;
+                            let depth_opt = if use_reproj_depth {
+                                est.ba
+                                    .avg_depth_guess_excluding(
+                                        est.last_state_t_ns(),
+                                        kfs_to_marg,
+                                        lost,
+                                        default_depth,
+                                    )
+                                    .ok()
+                            } else {
+                                None
+                            };
+                            if tx
+                                .send((
+                                    frontend::flow::PosePrediction {
+                                        t_w_i_previous: latest.t_w_i.cast(),
+                                        t_w_i_current: dest.cast(),
+                                    },
+                                    depth_opt,
+                                ))
+                                .is_ok()
+                            {
+                                presubmitted_depth = Some(depth_opt);
+                            }
+                        }
+                    },
+                );
+                drop(tx);
                 (outcome, std::time::Instant::now())
             });
             // Only the tail past measurement adds to the frame's wall time.
             self.frontend_timings.flow.track_ns += duration_ns(done);
-            let result = self.accept_outcome(t_ns, outcome?)?;
-            let mark = std::time::Instant::now();
-            self.presubmit_next(t_ns, next);
-            self.frontend_timings.flow.track_ns += duration_ns(mark);
+            let result = self.accept_outcome_with_depth(
+                t_ns,
+                outcome?,
+                presubmitted_depth.flatten(),
+            )?;
+            if presubmitted_depth.is_none() {
+                let mark = std::time::Instant::now();
+                self.presubmit_next(t_ns, next);
+                self.frontend_timings.flow.track_ns += duration_ns(mark);
+            }
             return Ok(result);
         }
         let (result_t_ns, outcome) = if self.frontend.config().port_frontend_lag {
@@ -1190,6 +1278,15 @@ impl<S: Scalar> Vio<S> {
         t_ns: i64,
         outcome: estimator::FrameOutcome<S>,
     ) -> Result<VioResult, VioError> {
+        self.accept_outcome_with_depth(t_ns, outcome, None)
+    }
+
+    fn accept_outcome_with_depth(
+        &mut self,
+        t_ns: i64,
+        outcome: estimator::FrameOutcome<S>,
+        precomputed_depth: Option<f32>,
+    ) -> Result<VioResult, VioError> {
         #[cfg(feature = "backend")]
         self.hold_keyframe_images(t_ns, &outcome);
         self.step_map();
@@ -1206,6 +1303,7 @@ impl<S: Scalar> Vio<S> {
                 self.last_stats = Some(stats);
                 // Return the newest state, then the depth feedback.
                 self.publish_state();
+                let mut rescaled = false;
                 if self.camera_count == 1
                     && let Some(state) = self.latest_state
                     && let Some(scale) = self.scale.observe(
@@ -1217,8 +1315,33 @@ impl<S: Scalar> Vio<S> {
                 {
                     self.estimator.rescale(S::from_literal(scale));
                     self.publish_state();
+                    rescaled = true;
                 }
-                self.publish_depth_guess()?;
+                if !rescaled
+                    && let Some(depth) = precomputed_depth
+                {
+                    #[cfg(debug_assertions)]
+                    {
+                        let post = self
+                            .estimator
+                            .ba
+                            .avg_depth_guess_excluding(
+                                self.estimator.last_state_t_ns(),
+                                None,
+                                None,
+                                self.frontend.config().optical_flow_matching_default_depth,
+                            )
+                            .map_err(estimator::EstimatorError::from)?;
+                        debug_assert_eq!(
+                            depth.to_bits(),
+                            post.to_bits(),
+                            "pre-marginalization depth guess diverged from post-marginalization"
+                        );
+                    }
+                    self.frontend.set_depth_guess(depth);
+                } else {
+                    self.publish_depth_guess()?;
+                }
                 VioStatus::Tracking
             }
         };

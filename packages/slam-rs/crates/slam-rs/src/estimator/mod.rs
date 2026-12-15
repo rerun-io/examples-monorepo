@@ -532,6 +532,18 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         frame: Arc<FlowObservations>,
         pool: Option<&WorkPool>,
     ) -> Result<FrameOutcome<S>, EstimatorError> {
+        self.process_frame_with_post_optimize(frame, pool, |_, _, _| {})
+    }
+
+    pub(crate) fn process_frame_with_post_optimize<F>(
+        &mut self,
+        frame: Arc<FlowObservations>,
+        pool: Option<&WorkPool>,
+        on_post_optimize: F,
+    ) -> Result<FrameOutcome<S>, EstimatorError>
+    where
+        F: FnOnce(&Self, Option<&BTreeSet<FrameId>>, Option<&BTreeSet<LandmarkId>>),
+    {
         let num_cams: usize = self.ba.calib.t_i_c.len();
         if frame.cameras.len() != num_cams {
             return Err(EstimatorError::CameraCountMismatch {
@@ -677,7 +689,8 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         }
 
         let integration_ns: u64 = duration_ns(predict_started);
-        let mut stats: FrameStats<S> = self.measure(Arc::clone(&frame), meas, pool)?;
+        let mut stats: FrameStats<S> =
+            self.measure_with_hook(Arc::clone(&frame), meas, pool, on_post_optimize)?;
         stats.timings.predict_ns += integration_ns;
         if initializing {
             log::info!(
@@ -717,12 +730,16 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     ///
     /// [`EstimatorError`] when an observation cannot be filed or when
     /// `optimize_and_marg` refuses.
-    fn measure(
+    fn measure_with_hook<F>(
         &mut self,
         frame: Arc<FlowObservations>,
         meas: Option<IntegratedImuMeasurement<S>>,
         pool: Option<&WorkPool>,
-    ) -> Result<FrameStats<S>, EstimatorError> {
+        on_post_optimize: F,
+    ) -> Result<FrameStats<S>, EstimatorError>
+    where
+        F: FnOnce(&Self, Option<&BTreeSet<FrameId>>, Option<&BTreeSet<LandmarkId>>),
+    {
         let started: std::time::Instant = std::time::Instant::now();
         let num_cams: usize = frame.cameras.len();
         debug_assert_eq!(num_cams, self.ba.calib.t_i_c.len());
@@ -890,6 +907,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
         let mut tail: MeasureTail<S> = match deferred_update {
             Some((lm, termination, mut timings)) => {
+                on_post_optimize(self, None, None);
                 self.deferred = Some(DeferredKeyframe {
                     frame: Arc::clone(&frame),
                     unconnected_obs,
@@ -942,8 +960,12 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 timings.optimize_ns = duration_ns(optimize_started);
                 timings.predict_ns = predict_ns;
                 timings.keyframe_ns = keyframe_ns;
-                let marg: MarginalizationOutcome =
-                    self.marginalize(&num_points_connected, &lost_landmarks, pool)?;
+                let marg: MarginalizationOutcome = self.marginalize_with_hook(
+                    &num_points_connected,
+                    &lost_landmarks,
+                    pool,
+                    on_post_optimize,
+                )?;
                 timings.marginalize_ns = marg.elapsed_ns;
                 if took_keyframe {
                     self.stamp_keyframe(frame.t_ns);

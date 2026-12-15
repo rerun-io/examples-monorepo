@@ -395,6 +395,76 @@ impl<S: Scalar> BundleAdjustmentBase<S> {
         Ok(data)
     }
 
+    /// Average scene depth for `last_state_t_ns` excluding landmarks about to be
+    /// removed by marginalization, preserving exact per-camera f64 summation order.
+    pub(crate) fn avg_depth_guess_excluding(
+        &self,
+        last_state_t_ns: FrameId,
+        excluded_hosts: Option<&std::collections::BTreeSet<FrameId>>,
+        excluded_ids: Option<&std::collections::BTreeSet<LandmarkId>>,
+        default_depth: f32,
+    ) -> Result<f32, BaError> {
+        let mut per_cam: Vec<Vec<f64>> = vec![Vec::new(); self.cameras.len()];
+        let zero: Vector2<S> = Vector2::zeros();
+        for (&tcid_h, targets) in self.lmdb.observations() {
+            if excluded_hosts.is_some_and(|hosts| hosts.contains(&tcid_h.frame_id)) {
+                continue;
+            }
+            for (&tcid_t, ids) in targets {
+                if tcid_t.frame_id != last_state_t_ns {
+                    continue;
+                }
+                let t_t_h: Matrix4<S> = self.rel_pose_matrix(tcid_h, tcid_t)?;
+                let (_, cam) = self.camera_of(tcid_t)?;
+                let camera_count: usize = self.cameras.len();
+                let out: &mut Vec<f64> =
+                    per_cam
+                        .get_mut(tcid_t.cam_id)
+                        .ok_or(BaError::UnknownCamera {
+                            cam_id: tcid_t.cam_id,
+                            camera_count,
+                        })?;
+                for &kpt_id in ids {
+                    if excluded_ids.is_some_and(|lost| lost.contains(&kpt_id)) {
+                        continue;
+                    }
+                    let kpt_pos: &Landmark<S> = self
+                        .lmdb
+                        .get_landmark(kpt_id)
+                        .ok_or(BaError::InconsistentLandmark(kpt_id))?;
+                    let mut res: Vector2<S> = Vector2::zeros();
+                    let mut proj: Vector4<S> = Vector4::zeros();
+                    linearize_point(
+                        &zero,
+                        kpt_pos,
+                        &t_t_h,
+                        cam,
+                        &mut res,
+                        &mut LinearizePointOut {
+                            proj: Some(&mut proj),
+                            ..LinearizePointOut::default()
+                        },
+                    );
+                    out.push(proj[2].to_f64());
+                }
+            }
+        }
+        let mut avg_invdepth: f64 = 0.0;
+        let mut num_features: f64 = 0.0;
+        for cam in &per_cam {
+            for &inv_d in cam {
+                avg_invdepth += inv_d;
+            }
+            num_features += cam.len() as f64;
+        }
+        let avg_depth: f64 = if avg_invdepth > 0.0 && num_features > 0.0 {
+            num_features / avg_invdepth
+        } else {
+            f64::from(default_depth)
+        };
+        Ok(avg_depth as f32)
+    }
+
     /// Stack deltas in the marginalization ordering.
     /// Every block must be frozen at its linearization point or this returns
     /// [`BaError::NotLinearized`].
