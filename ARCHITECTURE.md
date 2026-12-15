@@ -26,16 +26,33 @@
 |    • CPU Big Cores {3, 6, 7}: keyframe VIO estimator & bundle adjustment        |
 |      -> 125–229 Hz sustained concurrently (2.52 mm drift, 645/646 tracked)      |
 |                                                                                 |
-|  [LANE B — METRIC STEREO DEPTH: k1_stereo_qnn (--pipeline)]                     |
+|  [LANE B — METRIC STEREO DEPTH: k1_stereo_qnn V4.1 (--pipeline)]                |
 |    • CPU Little Cores {0, 1, 2} (2 OpenMP threads, overlapped double-buffer):   |
-|        Stage 1 (Pack): NEON luma->RGB triplet + QNN quant LUT (0.98 ms p50)     |
+|        Stage 1 (Pack): NEON luma->RGB triplet + 256x3 QNN quant LUT             |
+|        (0.98 ms p50; V4.1 LUT cuts ImageNet pack 5x to ~0.13 ms host)           |
 |    • Hexagon HTP v73 NPU (separate silicon, nspss idle 76–80 C, QNN v2.28):     |
-|        Stage 2 (Infer): 4D-rewritten LiteAnyStereo V2 S (6.04M params,          |
-|        pure 2D FasterNet, zero Conv3d, InstanceNorm2d decomposed):              |
-|          - Live 60 fps lock: 544x448 W8A8 pct999+CLE (15.13 ms p50, 16.46 p95)  |
-|          - Max-quality >=60 fps replay: 544x448 W8A8 pct9995+CLE+out16          |
-|            (15.22 ms p50, 96.1% d<1.25 vs 5090 FP32, 8.21 cm VIO med err)       |
-|          - Zero-quant FP16 option: 320x256 Native FP16 (12.22 ms p50, 77.6 fps) |
+|        Stage 2 (Infer — 2 Deployed Operating Modes):                            |
+|          [Mode A — Max Metric Quality @ 60 fps]                                 |
+|            4D-rewritten LiteAnyStereo V2 S (6.04M, pure 2D FasterNet, zero      |
+|            Conv3d, InstanceNorm2d preserved, Mul+ReduceSum soft-argmin):        |
+|            - K1 HW Verified Live 60 fps: 544x448 W8A8 pct999+CLE                |
+|              (15.13 ms p50, 16.46 p95, 59.97 fps, 0 drops / 902 frames)         |
+|            - K1 HW Verified Replay: 544x448 W8A8 pct9995+CLE+out16              |
+|              (15.22 ms p50, 60.44 fps, 96.1% d<1.25 vs FP32, 8.21 cm VIO)       |
+|            - Branch A Zero-K1 Champion (HTP v73 x86 sim verified, ready for K1):|
+|              544x448 W8A8 + selective head16 [0..128 px] (only 12 post-agg      |
+|              head tensors <0.5% FLOPs in uint16, zero K1 calibration frames)    |
+|              -> 5.44 cm VIO (0.9934x scale), 96.64% vs FP32, 88.57% unseen clip |
+|            - Branch B Multi-Res (head16 [0..128 px], HTP sim):                  |
+|              448x352 = 6.83 cm VIO (~95 fps tier); 384x320 = 8.17 cm (~120 fps) |
+|          [Mode B — Ultra-Fast >=104-237 fps / Low-Power SVS @ 60 fps]           |
+|            ZipStereo-S (0.15M, 580 KB) / ZipStereo-M (1.46M, 1.98 MB)           |
+|            (ZipDepth QARepBlock encoder + 2D cost volume, zero Conv3d):         |
+|            - K1 HW Verified Concurrent: ZipStereo-S = 236.7 fps (3.35 ms),      |
+|              ZipStereo-M = 103.8 fps concurrent / 173 fps raw HTP (5.77 ms)     |
+|            - K1 HW Verified power_saver (SVS @ 60 fps paced):                   |
+|              ZipStereo-S = 7.74 ms (46% NPU duty); ZipStereo-M = 9.93 ms (59%)  |
+|            - ZipStereo-S Native FP16 = 79.1 fps K1 HW, 11.85 cm VIO (1.008x)    |
 |    • CPU Little Cores {0, 1, 2} (overlapped):                                   |
 |        Stage 3 (Unpack): 1-pass LUT disparity->metric depth Z = (fx*B)/d        |
 |        (1.13 ms p50; hidden behind HTP execution of frame i+1)                  |
@@ -45,8 +62,8 @@
 +---------------------------------------------------------------------------------+
 | Outputs (Synchronized to Left Rectified Pinhole Camera Frame)                   |
 |  • 544x448 float32 metric depth map (meters, 100% valid pixels, 60.0 fps)       |
-|  • 6-DoF VIO camera poses + sparse bundle-adjusted 3D landmarks (0.98–1.00x     |
-|    scale agreement with stereo depth; 8.2 cm median discrepancy on 653 pts)     |
+|  • 6-DoF VIO camera poses + sparse bundle-adjusted 3D landmarks (0.993x         |
+|    scale agreement; 5.44 cm median VIO error with head16 vs 8.21 cm Hour-1)     |
 +---------------------------------------------------------------------------------+
 ```
 

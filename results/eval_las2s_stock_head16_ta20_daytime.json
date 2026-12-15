@@ -1,0 +1,17 @@
+{
+  "label": "LAS2-S Stock W8A8 + head16 [0..128 px] (Zero-K1 TA20 cal)",
+  "dump_shape": [
+    544,
+    448
+  ],
+  "n_frames": 10,
+  "vs_5090_ffs_abs_rel": 0.0683,
+  "vs_5090_ffs_d125": 0.9411,
+  "vs_5090_las2s_abs_rel": 0.0588,
+  "vs_5090_las2s_d125": 0.9664,
+  "vio_n": 653,
+  "vio_scale_med": 0.9934,
+  "vio_med_err_cm": 5.44,
+  "vio_abs_rel": 0.0959,
+  "vio_d125": 0.8867
+}

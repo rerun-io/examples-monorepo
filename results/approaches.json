@@ -44,17 +44,66 @@
     "note": "16-bit disparity output removes 8-bit staircase (96.1% d<1.25 vs 5090 FP32); 60.44 fps concurrent replay, 57.24 fps live (0 drops). Real K1 logs: logs/task-546, logs/task-553."
   },
   {
-    "approach": "LAS2-S BN-QAT ep4 Batched+NoNorm (544x448 W8A8, x86 HTP sim)",
+    "approach": "LAS2-S Stock W8A8 + head16 [0..128 px] (Zero-K1 TA20 cal, x86 HTP sim)",
+    "runtime": "QNN v2.28 HTP v73 x86 bit-accurate simulator (Batched+NoNorm+MulReduce)",
+    "unit": "Hexagon NPU (x86 sim)",
+    "input": "rectified",
+    "resolution": "544x448",
+    "abs_rel_vs_vio": 0.0959,
+    "vio_med_err_cm": 5.44,
+    "vs_ffs_d125": 0.9411,
+    "vs_fp32_d125": 0.9664,
+    "verdict": "Branch A winner (5.44 cm VIO, zero retraining, zero K1 cal, ready for K1 timing)",
+    "note": "9.12 MB ctx, 0 spill, InstanceNorm2d preserved. Only 12 tiny post-cost_agg head tensors (<0.5% FLOPs) in uint16 pinned to [0,1] softmax & [0,128 px] disparity (unclipped to 11.3 cm). Cuts VIO error 33.7% (8.21->5.44 cm, beats full W8A16 5.64 cm!), 0.9934x scale, 88.67% VIO d<1.25, 88.57% on unseen stand75 (33.9 px max disp). K1 FPS pending morning check (same W8A8 backbone as 60.44 fps)."
+  },
+  {
+    "approach": "LAS2-S BN-QAT ep8 + head16 [0..128 px] (Zero-K1 TA20 cal, x86 HTP sim)",
     "runtime": "QNN v2.28 HTP v73 x86 bit-accurate simulator",
     "unit": "Hexagon NPU (x86 sim)",
     "input": "rectified",
     "resolution": "544x448",
-    "abs_rel_vs_vio": 0.1188,
-    "vio_med_err_cm": 6.89,
-    "vs_ffs_d125": 0.9529,
-    "vs_fp32_d125": 0.9564,
-    "verdict": "partial (beats 5090 FP32 on daytime_k1, but BN loses cross-clip invariance)",
-    "note": "Zero-leakage TartanAir FFS distillation + W8A8 QAT (8.76 MB ctx, 0 spill, 0 InstanceNorm2d). Beats 5090 FP32 LAS2-S on daytime_k1 FFS d<1.25 (95.29% vs 94.21%, 6.89 cm VIO), but cross-clip check on unseen stand75 lighting dropped to 86.5% (vs 93.3% w/ InstanceNorm2d) and 384x320 shifted to 0.889x scale -> LAS2-S IN-QAT (keeping InstanceNorm2d) queued on Spark. K1 FPS not separately measured (K1 stopped 22:47)."
+    "abs_rel_vs_vio": 0.1121,
+    "vio_med_err_cm": 5.1,
+    "vs_ffs_d125": 0.956,
+    "verdict": "Branch A daytime_k1 peak (matches 5090 FFS 5.1 cm; caveat on unseen lighting)",
+    "note": "8.86 MB ctx, 0 spill, zero InstanceNorm2d; 8 ep zero-leakage TartanAir-v2 FFS distillation + W8A8 QAT. Hits 5.10 cm VIO & 95.60% FFS d<1.25 (+1.39% above 5090 FP32 LAS2-S!) on daytime_k1, but BN replacement + color-only training dropped to 83.42% on brighter unseen stand75."
+  },
+  {
+    "approach": "LAS2-S IN-QAT ep8 + head16 [0..128 px] (Zero-K1 TA20 cal, x86 HTP sim)",
+    "runtime": "QNN v2.28 HTP v73 x86 bit-accurate simulator",
+    "unit": "Hexagon NPU (x86 sim)",
+    "input": "rectified",
+    "resolution": "544x448",
+    "abs_rel_vs_vio": 0.1076,
+    "vio_med_err_cm": 5.68,
+    "vs_ffs_d125": 0.9274,
+    "vs_fp32_d125": 0.9519,
+    "verdict": "partial (5.68 cm VIO & 88.5% VIO d<1.25 on daytime_k1; color-only QAT overfits stand75)",
+    "note": "9.02 MB ctx, 0 spill, InstanceNorm2d preserved; 8 ep TartanAir FFS QAT. Shows monochrome+exposure-jitter augmentation is needed before fine-tuning 1M-pair pretrained LAS2-S on small synthetic sets."
+  },
+  {
+    "approach": "LAS2-S Mul+ReduceSum + head16 [0..128 px] (448x352 W8A8, x86 HTP sim)",
+    "runtime": "QNN v2.28 HTP v73 x86 bit-accurate simulator",
+    "unit": "Hexagon NPU (x86 sim)",
+    "input": "rectified",
+    "resolution": "448x352",
+    "abs_rel_vs_vio": 0.1251,
+    "vio_med_err_cm": 6.83,
+    "vs_ffs_d125": 0.9139,
+    "verdict": "Branch B ~95 fps tier (beats Hour-1 full-res 8.21 cm at 65% pixels)",
+    "note": "8.58 MB ctx, 0 spill. Proves Mul+ReduceSum avoids the 8-bit Conv1x1 weight drift (6.83 cm vs 17.24 cm w/ Conv1x1)."
+  },
+  {
+    "approach": "LAS2-S Mul+ReduceSum + head16 [0..128 px] (384x320 W8A8, x86 HTP sim)",
+    "runtime": "QNN v2.28 HTP v73 x86 bit-accurate simulator",
+    "unit": "Hexagon NPU (x86 sim)",
+    "input": "rectified",
+    "resolution": "384x320",
+    "abs_rel_vs_vio": 0.1335,
+    "vio_med_err_cm": 8.17,
+    "vs_ffs_d125": 0.9164,
+    "verdict": "Branch B ~120 fps tier (beats Hour-1 full-res 8.21 cm at 50% pixels)",
+    "note": "8.46 MB ctx, 0 spill. Cuts VIO error from 9.83 cm (out16) & 24.28 cm (Conv1x1 bug) to 8.17 cm (0.9734x scale) at half the pixels of 544x448."
   },
   {
     "approach": "ZipStereo-S (544x448 W8A8, QARepBlock + D=32, burst & power_saver)",
@@ -68,10 +117,13 @@
     "p95_ms": 3.8,
     "p50_ms_with_slam": 3.52,
     "p95_ms_with_slam": 4.27,
+    "abs_rel_vs_vio": 0.2994,
+    "vio_med_err_cm": 15.75,
+    "vs_ffs_d125": 0.4913,
     "peak_cpu_c": 95.4,
     "peak_gpu_c": 86.0,
-    "verdict": "Branch B speed/power winner (237 fps concurrent; 46% duty in power_saver); distillation queued",
-    "note": "0.15M params, 580 KB W8A8 ctx, 0 spill. Real K1 hardware: 256.66 fps alone, 236.69 fps concurrent w/ SLAM (215.7 Hz, 2.518 mm drift); in power_saver SVS @ 60 fps paced, infer_p50=7.74 ms (46% NPU duty) w/ SLAM 256-289 Hz and nspss 76-80 C. Logs: logs/task-1070, logs/task-1082. Training on Spark queued [3/5]."
+    "verdict": "Branch B speed/power winner (237 fps concurrent; 46% duty power_saver); needs >2.2k pretraining",
+    "note": "0.15M params, 580 KB W8A8 ctx, 0 spill. Real K1 hardware: 256.66 fps alone, 236.69 fps concurrent w/ SLAM (215.7 Hz, 2.518 mm drift); power_saver SVS @ 60 fps paced = 7.74 ms (46% NPU duty) w/ SLAM 256-289 Hz (logs/task-1070,1082). Accuracy (x86 HTP sim) after 25ep TartanAir from-scratch QAT: 15.75 cm VIO (1.046x scale)."
   },
   {
     "approach": "ZipStereo-S (544x448 Native FP16, QARepBlock + D=32)",
@@ -82,8 +134,11 @@
     "fps": 79.12,
     "p50_ms": 11.96,
     "p95_ms": 12.61,
-    "verdict": "Branch B zero-quant FP16 speed proof (79 fps full-res); distillation queued",
-    "note": "949 KB FP16 ctx, 0 spill; 79.12 fps standalone at full 544x448 with zero quantization on real K1 HTP v73 (logs/task-1070)."
+    "abs_rel_vs_vio": 0.1834,
+    "vio_med_err_cm": 11.85,
+    "vs_ffs_d125": 0.5864,
+    "verdict": "Branch B zero-quant FP16 proof (79.1 fps K1 HW; 11.85 cm VIO from 0.15M / 2.2k pairs)",
+    "note": "927 KB FP16 ctx, 0 spill; 79.12 fps standalone full-res on K1 HTP (logs/task-1070). Zero-shot x86 HTP FP16 sim after 19ep TartanAir matches PyTorch FP32 to 0.00 cm (11.85 cm VIO, 1.0082x scale, 77.7% VIO d<1.25)."
   },
   {
     "approach": "ZipStereo-M (544x448 W8A8, pretrained ZipDepth encoder + D=32+16)",
@@ -97,10 +152,13 @@
     "p95_ms": 6.77,
     "p50_ms_with_slam": 5.83,
     "p95_ms_with_slam": 7.08,
+    "abs_rel_vs_vio": 0.2363,
+    "vio_med_err_cm": 15.86,
+    "vs_ffs_d125": 0.4839,
     "peak_cpu_c": 95.4,
     "peak_gpu_c": 86.8,
-    "verdict": "Branch B 104-173 fps HTP architecture proven; Spark distillation ep20/25",
-    "note": "1.46M params (72 pretrained ZipDepth-base encoder tensors), 1.98 MB W8A8 ctx, 0 spill. Real K1 hardware: 5.77 ms HTP (173 fps raw HTP; V4.1 LUT removes V4's 6.8 ms scalar norm bottleneck), 103.84 fps concurrent w/ SLAM (154-272 Hz, 2.518 mm drift), 9.93 ms in power_saver @ 60 fps. Logs: logs/task-1108. Zero-shot Spark training at ep19: 15.35 cm VIO, 1.022x scale, 49.8% FFS d<1.25 (QAT running ep20-25)."
+    "verdict": "Branch B 104-173 fps HTP architecture proven (zero quant loss); needs SceneFlow-scale pretraining",
+    "note": "1.46M params (72 pretrained ZipDepth-base encoder tensors), 1.98 MB W8A8 ctx, 0 spill. Real K1 HW: 5.77 ms HTP (173 fps raw HTP), 103.84 fps concurrent w/ SLAM, 9.93 ms in power_saver @ 60 fps (logs/task-1108). Trained 25ep on 2.2k TartanAir: W8A8 HTP sim (15.86 cm VIO, 48.4% FFS) matched/beat PyTorch FP32 (16.29 cm, 47.7%)."
   },
   {
     "approach": "ZipStereo-M (768x640 W8A8, 2x pixels probe)",
@@ -125,8 +183,20 @@
     "vs_ffs_d125": 0.9256,
     "peak_cpu_c": 95.4,
     "peak_gpu_c": 82.0,
-    "verdict": "partial (6.49x HTP speedup 59.3->9.15 ms; 2x worse VIO than true stereo LAS2-S)",
-    "note": "Real K1 HTP v3 latency: 9.145 ms (109.3 fps raw HTP, 6.96 MB, 0 spill, logs/task-1041) after removing strided Slice(step=4) (75.6% cycles), ImageNet norm & Sigmoid (equivalence proven 0.0215 m vs FP32 across 10 frames). K1-adapted ep10 (x86 HTP sim): 14.14 cm VIO / 92.56% FFS d<1.25 with HTP 320 stereo prompt (18.35 cm / 68.7% with sparse VIO alone)."
+    "verdict": "partial (6.49x HTP speedup 59.3->9.15 ms; 2.6x worse VIO than 1-stage LAS2-S head16)",
+    "note": "Real K1 HTP v3 latency: 9.145 ms (109.3 fps raw HTP, 6.96 MB, 0 spill, logs/task-1041) after eliminating strided Slice(step=4) (75.6% cycles), ImageNet norm & Sigmoid (equivalence proven 0.0215 m vs FP32 across 10 frames). K1-adapted ep10 (x86 HTP sim): 14.14 cm VIO / 92.56% FFS d<1.25 w/ HTP 320 prompt (18.35 cm / 68.7% w/ 50/50 sparse VIO alone)."
+  },
+  {
+    "approach": "2-Stage Chained: LAS2-S 256x192 -> ZipDepthPrompt K1 v3 (W8A8, x86 HTP sim)",
+    "runtime": "QNN v2.28 HTP v73 x86 bit-accurate simulator (2-stage pipeline)",
+    "unit": "Hexagon NPU (x86 sim)",
+    "input": "rectified",
+    "resolution": "544x448",
+    "abs_rel_vs_vio": 0.1885,
+    "vio_med_err_cm": 15.81,
+    "vs_ffs_d125": 0.8737,
+    "verdict": "rejected (2.9x worse VIO than 1-stage LAS2-S head16; p2/p98 norm causes 6% scale drift)",
+    "note": "Stage 1 LAS2-S 256x192 (~4.5 ms) + Stage 2 ZipDepthPrompt v3 (9.15 ms) = ~13.7 ms (~70 fps class), 15.3 MB combined, but global p2/p98 prompt rescaling degrades VIO from 12.52 cm (Stage 1 alone) to 15.81 cm (0.938x scale) vs 5.44 cm (0.993x) for 1-stage LAS2-S head16."
   },
   {
     "approach": "K1 Built-In StereoNet-V1 (Booster stock, hobot_stereonet)",
@@ -179,8 +249,8 @@
     "vs_fp32_d125": 0.9326,
     "peak_cpu_c": 95.4,
     "peak_gpu_c": 85.6,
-    "verdict": "too slow (<60 fps; dominated by 544x448 W8A8+out16)",
-    "note": "Zero quantization loss via decomposed InstanceNorm2d, but 56.48 fps standalone (below 60 fps) and strictly dominated on both speed and full-res quality by 544x448 W8A8 pct9995+CLE+out16 (logs/task-717)."
+    "verdict": "too slow (<60 fps; dominated by 544x448 W8A8+head16)",
+    "note": "56.48 fps standalone on HTP v73 (logs/task-717)."
   },
   {
     "approach": "LiteAnyStereo V2 S (384x320 Native FP16)",
@@ -230,7 +300,7 @@
     "vs_ffs_d125": 0.949,
     "peak_cpu_c": 95.4,
     "peak_gpu_c": 84.0,
-    "verdict": "quality reference on K1 (too slow for 60 fps)",
+    "verdict": "quality reference on K1 (too slow for 60 fps; now beaten by W8A8+head16 5.44 cm!)",
     "note": "Near-FP32 accuracy on K1 (5.64 cm VIO, 0.996x scale), 32.8 fps."
   },
   {

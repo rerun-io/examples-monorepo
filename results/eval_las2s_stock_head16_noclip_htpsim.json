@@ -1,0 +1,17 @@
+{
+  "label": "LAS2-S Stock W8A8 + head16 [0..128 px] (544x448, x86 HTP sim)",
+  "dump_shape": [
+    544,
+    448
+  ],
+  "n_frames": 10,
+  "vs_5090_ffs_abs_rel": 0.062,
+  "vs_5090_ffs_d125": 0.9399,
+  "vs_5090_las2s_abs_rel": 0.0537,
+  "vs_5090_las2s_d125": 0.9568,
+  "vio_n": 653,
+  "vio_scale_med": 0.9905,
+  "vio_med_err_cm": 6.3,
+  "vio_abs_rel": 0.1062,
+  "vio_d125": 0.856
+}

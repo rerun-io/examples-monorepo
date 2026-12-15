@@ -1,0 +1,19 @@
+{
+  "name": "las2s_stock_pct9999_head16_noclip128_ta20",
+  "ctx_mb": 9.13,
+  "spillFillBufferSize": 0,
+  "daytime_k1": {
+    "vs_5090_ffs_abs_rel": 0.0851,
+    "vs_5090_ffs_d125": 0.8837,
+    "vio_n": 653,
+    "vio_med_err_cm": 5.38,
+    "vio_scale_med": 1.002,
+    "vio_abs_rel": 0.1072,
+    "vio_d125": 0.8576
+  },
+  "stand75_k1": {
+    "vs_5090_ffs_abs_rel": 0.081,
+    "vs_5090_ffs_d125": 0.889,
+    "max_disp_px": 42.26
+  }
+}

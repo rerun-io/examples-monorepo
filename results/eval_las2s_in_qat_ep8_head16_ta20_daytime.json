@@ -1,0 +1,17 @@
+{
+  "label": "LAS2-S IN-QAT ep8 + head16 [0..128 px] (544x448 W8A8, x86 HTP sim)",
+  "dump_shape": [
+    544,
+    448
+  ],
+  "n_frames": 10,
+  "vs_5090_ffs_abs_rel": 0.0765,
+  "vs_5090_ffs_d125": 0.9274,
+  "vs_5090_las2s_abs_rel": 0.0917,
+  "vs_5090_las2s_d125": 0.9519,
+  "vio_n": 653,
+  "vio_scale_med": 0.9882,
+  "vio_med_err_cm": 5.68,
+  "vio_abs_rel": 0.1076,
+  "vio_d125": 0.8851
+}

@@ -1,0 +1,18 @@
+{
+  "name": "las2s_bn_qat_ep8_head16_ta20",
+  "ctx_mb": 8.86,
+  "spillFillBufferSize": 0,
+  "daytime_k1": {
+    "vs_5090_ffs_abs_rel": 0.0687,
+    "vs_5090_ffs_d125": 0.956,
+    "vio_n": 653,
+    "vio_med_err_cm": 5.1,
+    "vio_scale_med": 0.9871,
+    "vio_abs_rel": 0.1121
+  },
+  "stand75_k1": {
+    "vs_5090_ffs_abs_rel": 0.1116,
+    "vs_5090_ffs_d125": 0.8342,
+    "max_disp_px": 128.0
+  }
+}

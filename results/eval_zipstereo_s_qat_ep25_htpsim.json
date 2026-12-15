@@ -1,0 +1,17 @@
+{
+  "label": "ZipStereo-S QAT ep25 (544x448 W8A8, x86 HTP sim)",
+  "dump_shape": [
+    544,
+    448
+  ],
+  "n_frames": 10,
+  "vs_5090_ffs_abs_rel": 0.6054,
+  "vs_5090_ffs_d125": 0.4913,
+  "vs_5090_las2s_abs_rel": 0.6136,
+  "vs_5090_las2s_d125": 0.4902,
+  "vio_n": 567,
+  "vio_scale_med": 1.0461,
+  "vio_med_err_cm": 15.75,
+  "vio_abs_rel": 0.2994,
+  "vio_d125": 0.6279
+}

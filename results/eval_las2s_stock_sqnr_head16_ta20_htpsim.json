@@ -1,0 +1,19 @@
+{
+  "name": "las2s_stock_sqnr_head16_noclip128_ta20",
+  "ctx_mb": 9.1,
+  "spillFillBufferSize": 0,
+  "daytime_k1": {
+    "vs_5090_ffs_abs_rel": 0.1889,
+    "vs_5090_ffs_d125": 0.6728,
+    "vio_n": 653,
+    "vio_med_err_cm": 8.46,
+    "vio_scale_med": 1.0383,
+    "vio_abs_rel": 0.1397,
+    "vio_d125": 0.8178
+  },
+  "stand75_k1": {
+    "vs_5090_ffs_abs_rel": 0.1163,
+    "vs_5090_ffs_d125": 0.8265,
+    "max_disp_px": 35.91
+  }
+}

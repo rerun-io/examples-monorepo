@@ -1,0 +1,20 @@
+{
+  "448x352": {
+    "ctx_mb": 8.58,
+    "spillFillBufferSize": 0,
+    "vs_5090_ffs_abs_rel": 0.0806,
+    "vs_5090_ffs_d125": 0.9139,
+    "vio_med_err_cm": 6.83,
+    "vio_scale_med": 0.9848,
+    "vio_abs_rel": 0.1251
+  },
+  "384x320": {
+    "ctx_mb": 8.46,
+    "spillFillBufferSize": 0,
+    "vs_5090_ffs_abs_rel": 0.0794,
+    "vs_5090_ffs_d125": 0.9164,
+    "vio_med_err_cm": 8.17,
+    "vio_scale_med": 0.9734,
+    "vio_abs_rel": 0.1335
+  }
+}

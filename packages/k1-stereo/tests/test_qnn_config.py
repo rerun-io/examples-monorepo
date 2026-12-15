@@ -2,7 +2,12 @@ import pytest
 from serde import SerdeError
 from serde.json import from_json, to_json
 
-from k1_stereo.qnn_config import HtpTargetConfig, QuantizationSpec, build_16bit_overrides_from_node_names
+from k1_stereo.qnn_config import (
+    HtpTargetConfig,
+    QuantizationSpec,
+    build_16bit_overrides_from_node_names,
+    build_head16_noclip_overrides,
+)
 
 
 def test_backend() -> None:
@@ -27,3 +32,15 @@ def test_overrides() -> None:
         "activation_encodings": {key: [{"bitwidth": 16, "dtype": "int"}] for key in ("a", "b", "Mul_4", "disparity")},
         "param_encodings": {},
     }
+
+
+def test_head16_noclip_overrides() -> None:
+    ov: dict[str, object] = build_head16_noclip_overrides(max_disp_px=128.0, num_disp_bins=48, include_logits=True)
+    acts = ov["activation_encodings"]
+    assert isinstance(acts, dict)
+    assert len(acts) == 12
+    assert acts["disparity"][0]["max"] == 128.0
+    assert acts["/Softmax_output_0"][0]["max"] == 1.0
+    assert ov["param_encodings"] == {}
+    with pytest.raises(ValueError):
+        build_head16_noclip_overrides(max_disp_px=0.0)

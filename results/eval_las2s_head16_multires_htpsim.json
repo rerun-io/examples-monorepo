@@ -1,0 +1,29 @@
+{
+  "448x352": {
+    "ctx_mb": 8.76,
+    "spillFillBufferSize": 0,
+    "vs_5090_ffs_abs_rel": 0.1136,
+    "vs_5090_ffs_d125": 0.9063,
+    "vio_med_err_cm": 17.24,
+    "vio_scale_med": 0.9208,
+    "vio_abs_rel": 0.1658
+  },
+  "384x320": {
+    "ctx_mb": 8.62,
+    "spillFillBufferSize": 0,
+    "vs_5090_ffs_abs_rel": 0.1256,
+    "vs_5090_ffs_d125": 0.8975,
+    "vio_med_err_cm": 24.28,
+    "vio_scale_med": 0.8988,
+    "vio_abs_rel": 0.1951
+  },
+  "320x256": {
+    "ctx_mb": 8.46,
+    "spillFillBufferSize": 0,
+    "vs_5090_ffs_abs_rel": 0.1293,
+    "vs_5090_ffs_d125": 0.9022,
+    "vio_med_err_cm": 26.46,
+    "vio_scale_med": 0.8844,
+    "vio_abs_rel": 0.2134
+  }
+}
