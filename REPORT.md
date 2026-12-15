@@ -471,8 +471,9 @@ Short WhatsApp version, deep-dive page and attachments: see "K1 hang deep dive p
 > 1. Is there a newer BSP, kernel, FastRPC/cDSP firmware or QNN/HTP build for the K1 (QCS8550) than ours? Does firmware V1.9 update any of them?
 > 2. Is a freeze at HTP session start (burst performance profile) a known problem? Is there a fix, or a setting that avoids it?
 > 3. How can we collect the ramdump from download mode (tool, cable, steps), or set `dload_mode` to mini/off safely so the robot reboots instead?
+> 4. Does the QCS8550 board have a debug UART / serial console or a USB port for download mode (EDL), and where? In software we see `console=ttyMSM0,115200n8` with a login prompt, and a Type-C port in device mode (USB gadget `05c6:901d` "QCS_KALAMAP-HDK" with ADB and DIAG), but no such connector is in the K1 documents. Can we reach either without opening the robot, and at what voltage is the UART?
 >
-> Attached: `k1-hang-kmsg-excerpt.txt` (kernel log around the freezes), `k1-versions.txt` (versions, kernel settings, trip points), `k1-hang-timeline.txt` (what ran, temperatures, last signs of life). We can send the full kernel and 2-4 s telemetry logs.
+> Attached: `k1-hang-kmsg-excerpt.txt` (kernel log around the freezes), `k1-versions.txt` (versions, kernel settings, trip points, debug interfaces), `k1-hang-timeline.txt` (what ran, temperatures, last signs of life). We can also send a `booster-cli log` zip, and the full kernel and 2-4 s telemetry logs.
 >
 > Thank you.
 
@@ -527,7 +528,7 @@ Evidence only, from the logs and commits above (49ca4f7a0, f8d2fdc8d, d698fa978,
 - **Attachments for Booster** (each under 5 KB): `/mnt/nas/ssd-8tb/scratch/k1-booster/{k1-hang-kmsg-excerpt,k1-versions,k1-hang-timeline}.txt`, copies in `logs/k1_hang_deep_dive_2026-12-15/booster/` and linked from the page.
 - **Correction to "Revised root cause" above:** hang 2 did not come within 1 s of the HTP start. The freeze falls between the last kernel line (12:47:14.9) and the missing 4 s logger sample (12:47:17), about 10–12 s after the concurrent step started. Hang 3 came within about 1 s; hang 1 is only bounded to the 30 s between status stamps. The conclusion is unchanged: all three came seconds after an HTP run started.
 
-**WhatsApp text (Pablo sends; nothing was sent):**
+**WhatsApp text (Pablo sends; nothing was sent; question 4 added 16:30):**
 
 ```text
 Hello Booster support team,
@@ -539,5 +540,31 @@ Our questions:
 1. Is there a newer BSP, kernel, FastRPC/cDSP or QNN build for the K1 than ours? Does firmware V1.9 update them?
 2. Is a freeze at NPU (HTP) session start a known problem? Is there a fix or a setting to avoid it?
 3. dload_mode is "full", so we think the board waits in download mode. How can we collect the ramdump, or turn this off safely?
-I attach a kernel-log excerpt, the versions and a timeline. Thank you!
+4. Does the QCS8550 board have a debug UART / serial console or a USB port for download mode (EDL), and where?
+I attach a kernel-log excerpt, the versions and a timeline. We can also send a booster-cli log zip. Thank you!
 ```
+
+
+---
+
+## K1 debug access (2026-12-15, Pablo's request 16:10 US Central)
+
+Read-only probe of the K1 (no root, nothing written, no HTP/GPU work): `logs/k1_debug_access_2026-12-15/probe.txt`. Public sources: Booster K1 docs and manual, Qualcomm Linux debug and build guides (links on the page, section "Debug access").
+
+**Answer.** A debug console and a debug USB exist in software; neither is in any public K1 document, so where the connectors are is Booster's question 4.
+
+| Path | What the K1 shows | Reachable? |
+|---|---|---|
+| USB-C device port | Type-C `port0` (dwc3 `a600000`), device/sink role, nothing attached; USB gadget `05c6:901d` "QCS_KALAMAP-HDK" with ADB + DIAG, `adbd` and `diag-router` running | Connector location unknown. If reachable: ADB while running; after a crash the PC should see `05c6:900e` (ramdump mode) and pull a full dump with QDL or PCAT |
+| Debug UART | `console=ttyMSM0,115200n8`, `earlycon=qcom_geni,0x00a9C000` (same GENI SE as the upstream SM8550 HDK debug UART), `agetty` on `ttyMSM0` | Probably pads/header inside the torso; Qualcomm I/O is 1.8 V (to confirm) |
+| Download mode / ramdump | `dload_mode` full, `qcom_dload_mode.download_mode=1`, `qcom_ramdump.enable_dump_collection=1`, `mem_dump_region` reserved, `apps_wdog_bark` IRQ, `core_hang_detect.enable=1` | Armed. Needs only the USB-C link to collect |
+| pstore / ramoops | `ramoops_region` reserved, `CONFIG_PSTORE_RAM=y`, `CONFIG_PSTORE_CONSOLE=y` | Survives a warm reset only; our power cycles wipe it; reading needs root |
+| EUD (USB debug hub) | `msm-eud` loaded, `eud.enable=0` | Enabling needs root; shares the USB-C port |
+| Netconsole | `# CONFIG_NETCONSOLE is not set`, no module | Not possible without a new kernel |
+| `booster-cli log` | `/usr/local/bin/booster-cli` with `log` and `upload_log` | Exists; not run (current boot only, so it cannot hold a freeze) |
+
+The board identifies as Qualcomm's reference design (`Kalamap QCS8550 DK`, `hw_platform=HDK`, gadget string `QCS_KALAMAP-HDK`); the module vendor is not visible in software or in public sources. Host-side USB devices: RTL8153 Ethernet (`usbeth`), a WCH USB serial (`ttyACM0`, probably the motion-board link; not touched), C-Media audio. `eth0` is 192.168.13.102 (the Orin manual's wired port uses 192.168.10.102).
+
+**What Pablo should connect, in order:** (1) a USB-C cable from the K1's device port to a Linux PC, if Booster confirms an external port: `adb devices` before a run, `lsusb` after a freeze (`900e` ramdump, `9008` EDL, `901d` still alive); (2) a 1.8 V USB-UART adapter on the debug UART at 115200 8N1, if Booster shows the pads; (3) ask Booster for `dload_mode` mini/off so a panic reboots warm and pstore keeps the console; (4) only then, with Pablo's go, force the hang with the HTP burst replay that froze before.
+
+WhatsApp text and e-mail draft: question 4 added (debug UART / EDL USB port location) plus the `booster-cli log` offer.

@@ -356,7 +356,8 @@ Our questions:
 1. Is there a newer BSP, kernel, FastRPC/cDSP or QNN build for the K1 than ours? Does firmware V1.9 update them?
 2. Is a freeze at NPU (HTP) session start a known problem? Is there a fix or a setting to avoid it?
 3. dload_mode is "full", so we think the board waits in download mode. How can we collect the ramdump, or turn this off safely?
-I attach a kernel-log excerpt, the versions and a timeline. Thank you!"""
+4. Does the QCS8550 board have a debug UART / serial console or a USB port for download mode (EDL), and where?
+I attach a kernel-log excerpt, the versions and a timeline. We can also send a booster-cli log zip. Thank you!"""
 
 ATTACH = [
     ("k1-hang-kmsg-excerpt.txt", "Kernel log around hangs 2 and 3, plus the AHB line counts"),
@@ -376,7 +377,7 @@ ICON_PROGRESS = icon('<path d="M10 20.777a8.942 8.942 0 0 1 -2.48 -.969"/><path 
 
 now = datetime.now(UTC).strftime("%H:%M")
 wip = "" if FINAL else (f'<div class="rr-wip" data-wip role="status">{ICON_PROGRESS}Work in progress <span>updated '
-                        f'<time>{now} UTC</time></span><span class="rr-wip-now">Now: checking the page at four sizes.</span></div>')
+                        f'<time>{now} UTC</time></span><span class="rr-wip-now">Now: adding the Debug access section.</span></div>')
 
 kmsg2 = "\n".join(l.split(" robot kernel: ")[0][7:22] + "  " + l.split(" robot kernel: ")[1][:96]
                   for l in (WT / "logs/k1diag_night_2026-12-14/kmsg.log").read_text().splitlines()
@@ -472,6 +473,18 @@ table.stack td.ver { font-family: var(--rr-mono); font-size: 12.5px; overflow-wr
 details { margin-top: 14px; border-top: 1px solid var(--rr-border); }
 details summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--rr-subtle); font: 500 13px var(--rr-mono); text-transform: uppercase; }
 .aha { margin-top: 14px; }
+.paths { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 760px) { .paths { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 1100px) { .paths { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.paths li { background: var(--rr-panel); border: 1px solid var(--rr-border-strong); border-radius: 8px; padding: 14px; font-size: 14px; }
+.paths li.best { border-color: var(--rr-good); }
+.paths li.no { border-style: dashed; }
+.paths h3 { font: 600 14px/1.35 var(--rr-mono); text-transform: uppercase; margin: 8px 0 6px; }
+.paths p { margin: 4px 0 0; }
+.paths code { color: var(--rr-api); overflow-wrap: anywhere; }
+.rank { margin: 0; padding-left: 22px; } .rank li { margin: 8px 0; } .rank li b { color: var(--rr-fg); }
+.rank code, .rr-callout code { overflow-wrap: anywhere; }
+.src { font-size: 13px; columns: 2 320px; padding-left: 18px; } .src li { margin: 4px 0; break-inside: avoid; }
 """
 
 
@@ -524,7 +537,7 @@ body = f"""
 <h1>Why the K1 freezes</h1>
 <hr class="rr-brand-rule">
 <p class="lead">Three hard freezes in two days. Each came seconds after an NPU (Hexagon HTP) run started. This page shows the evidence, what we ruled out, and what we ask Booster.</p>
-<nav class="toc" aria-label="Sections"><a href="#timeline">Timeline</a><a href="#ruled-out">Ruled out</a><a href="#no-reboot">No reboot</a><a href="#stack">Software stack</a><a href="#healthy">What works</a><a href="#gpu-lane">GPU vs CPU lane</a><a href="#ask">Ask Booster</a></nav>
+<nav class="toc" aria-label="Sections"><a href="#timeline">Timeline</a><a href="#ruled-out">Ruled out</a><a href="#no-reboot">No reboot</a><a href="#stack">Software stack</a><a href="#healthy">What works</a><a href="#gpu-lane">GPU vs CPU lane</a><a href="#debug">Debug access</a><a href="#ask">Ask Booster</a></nav>
 
 <section id="answer" aria-labelledby="h-answer">
 <h2 id="h-answer">The answer</h2>
@@ -660,6 +673,61 @@ trips: cpu-1-* 108/110/115/125 C, cpu-0-* 110/112/115/125 C, gpuss-*/nspss-* 95/
 <li><b>The 2024 driver.</b> The Vulkan user driver is from 2024-01-02 (build 718171c32e); newer drivers may submit faster.</li>
 <li><b>Big-core pinning.</b> Cores 3,6,7 include the fast core 7. The CPU lane uses it for compute, the GPU lane mostly for waiting.</li>
 </ol>
+</section>
+
+<section id="debug" aria-labelledby="h-dbg">
+<h2 id="h-dbg">Debug access: can we catch the freeze?</h2>
+<p class="sub">Read-only probe of the K1 on Dec 15, plus public Booster and Qualcomm documents.</p>
+<div class="rr-callout"><b style="color:var(--rr-fg)">Answer:</b> probably yes, but every useful path needs Booster's help or opening the robot. In software the board has a serial console (<code>ttyMSM0</code>, 115200 8N1, login prompt) and a USB-C port in device mode with Qualcomm's debug USB (ADB, DIAG, and the ramdump port after a crash). No public K1 document shows either connector. Netconsole is not in this kernel.</div>
+<figure class="fig viz" style="margin-top:18px" aria-label="Debug paths on the K1 and their status">
+<ul class="paths">
+<li class="best m-land" style="--i:0"><span class="tag w">Exists · connector unknown</span><h3>USB-C device port</h3><p>Type-C <code>port0</code> in device/sink role, nothing attached. Gadget <code>05c6:901d</code> "QCS_KALAMAP-HDK" with ADB and DIAG; <code>adbd</code> and <code>diag-router</code> run.</p><p>After a crash in download mode a PC would see <code>05c6:900e</code> and could pull the full ramdump (QDL or PCAT).</p></li>
+<li class="m-land" style="--i:1"><span class="tag w">Exists · pads unknown</span><h3>Debug UART</h3><p><code>console=ttyMSM0,115200n8</code>, <code>earlycon=qcom_geni,0x00a9C000</code>, and <code>agetty</code> on it. This would print the panic text live.</p><p>Probably test pads or a header inside the torso, at 1.8 V logic (Qualcomm I/O level, to confirm).</p></li>
+<li class="m-land" style="--i:2"><span class="tag w">Exists · needs a warm reboot</span><h3>pstore / ramoops</h3><p><code>ramoops_region</code> is reserved and <code>PSTORE_RAM</code> + <code>PSTORE_CONSOLE</code> are on. It keeps the last console log across a warm reset only; our power cycles erase it. Reading it needs root.</p></li>
+<li class="m-land" style="--i:3"><span class="tag w">Off · root needed</span><h3>EUD (USB debugger)</h3><p>Qualcomm's on-chip USB debug hub is loaded (<code>msm-eud</code>) but disabled (<code>eud.enable=0</code>). It shares the USB-C port.</p></li>
+<li class="no m-land" style="--i:4"><span class="tag b">Not possible</span><h3>Netconsole</h3><p><code># CONFIG_NETCONSOLE is not set</code> and there is no module. Sending kernel messages over Ethernet needs a new kernel from Booster.</p></li>
+<li class="no m-land" style="--i:5"><span class="tag d">Have it · too slow</span><h3>Our logger, booster-cli log</h3><p>The 2–4 s logger over Wi-Fi caught nothing. <code>booster-cli log</code> exists (Booster's log zip) but keeps only the current boot; not run.</p></li>
+</ul>
+<figcaption><b>How to read:</b> one card per way to see the freeze. Green outline = best first step. Yellow = present but needs a connector, a warm reboot or root; red = not possible; grey = what we already use.</figcaption>
+</figure>
+<p class="aha">The crash path is already armed: <code>download_mode=1</code>, <code>dload_mode=full</code>, <code>enable_dump_collection=1</code>, an apps watchdog (<code>apps_wdog_bark</code>) and <code>core_hang_detect</code>. A PC on the USB-C port at the moment of a freeze is probably all it takes to get a full ramdump.</p>
+<h3 style="margin-top:32px">What Pablo should connect, in order</h3>
+<ol class="rank">
+<li><b>A USB-C cable to a Linux PC</b>, if Booster confirms an external USB-C port on the main board. Check <code>adb devices</code> before a run. After a freeze, <code>lsusb</code>: <code>05c6:900e</code> = ramdump mode (collect with QDL or PCAT), <code>05c6:9008</code> = EDL, <code>05c6:901d</code> = still running.</li>
+<li><b>A 1.8 V USB-UART adapter</b> on the debug UART pads, 115200 8N1, only if Booster shows where they are. Log it on the PC during the run; it shows the last kernel lines and any panic.</li>
+<li><b>Ask Booster</b> for <code>dload_mode</code> mini or off (or <code>download_mode=0</code>) so a panic reboots warm; then pstore keeps the console log, and root reads <code>/sys/fs/pstore</code>.</li>
+<li><b>Then force it</b>, only with Pablo's go: the HTP burst replay that froze before (about 1 in 10 sessions), capture path connected first.</li>
+</ol>
+<details><summary>The probe lines behind this section</summary>
+<pre class="log">console=ttyMSM0,115200n8 earlycon=qcom_geni,0x00a9C000 qcom_geni_serial.con_enabled=1
+/dev/ttyMSM0 (root tty), agetty --keep-baud 115200 ttyMSM0 vt220
+a9c000.qcom,qup_uart = ttyMSM0 console; 898000.qcom,qup_uart = ttyHS0 (Bluetooth)
+model "Qualcomm Technologies, Inc. Kalamap QCS8550 DK", soc0 machine=QCS_KALAMAP hw_platform=HDK
+/sys/class/udc/a600000.dwc3 state=not attached, gadget g1 05c6:901d "QCOM / QCS_KALAMAP-HDK"
+typec port0 data_role=host [device] power_role=source [sink]
+processes: /sbin/adbd (user adb), /usr/bin/diag-router, /usr/bin/usbd
+dload_mode "DLOAD dump type: full", qcom_dload_mode.download_mode=1, emmc_dload=0
+qcom_ramdump.enable_dump_collection=1, core_hang_detect.enable=1, eud.enable=0
+panic=-1 panic_on_oops=1 softlockup_panic=1 hung_task_panic=0 sysrq=176
+reserved-memory: mem_dump_region, ramoops_region; CONFIG_PSTORE_RAM=y, CONFIG_PSTORE_CONSOLE=y
+# CONFIG_NETCONSOLE is not set (no module); CONFIG_MAGIC_SYSRQ_SERIAL=y
+host USB: RTL8153 Ethernet (usbeth), WCH USB serial (ttyACM0), C-Media audio
+eth0 192.168.13.102/24 (the Orin manual's wired port is 192.168.10.102)
+/usr/local/bin/booster-cli: "log: Extract robot logs", "upload_log: Upload robot log"</pre>
+<p>Full output: <code>logs/k1_debug_access_2026-12-15/probe.txt</code>. Nothing was written on the K1, nothing was run as root, and no HTP or GPU work ran.</p>
+</details>
+<details><summary>Sources</summary>
+<ul class="src">
+<li><a href="https://docs.booster.tech/docs/product-manual/k1/getting-started/specifications/">Booster K1 specifications</a>: Gigabit Ethernet, Wi-Fi, power and 3 buttons; no USB, UART or debug port listed.</li>
+<li><a href="https://funduinoshop.com/media/pdf/66/1f/7a/Booster-K1-Instruction-Manual-V1-0-Feishu-Docs.pdf">K1 Instruction Manual V1.0</a> (Jetson Orin NX version): Ethernet 192.168.10.102, power button, no debug port.</li>
+<li><a href="https://www.roboticscenter.ai/hardware/booster-k1/setup">K1 setup guide (Robotics Center)</a>: <code>booster-cli log -st … -et … -o …</code>.</li>
+<li><a href="https://docs.qualcomm.com/doc/80-80022-12/topic/collect_and_parse_ram_dumps.html">Qualcomm Linux Debug Guide: collect and parse RAM dump</a>: download mode, PID 900E, QDL or PCAT.</li>
+<li><a href="https://docs.qualcomm.com/bundle/publicresource/topics/80-70018-254/flash_images.html">Qualcomm Linux Build Guide: flash images</a>: EDL = <code>05c6:9008</code>, entered by <code>adb reboot edl</code> or a board switch.</li>
+<li><a href="https://lists.infradead.org/pipermail/linux-arm-kernel/2023-September/864952.html">Qualcomm minidump guide (kernel patch)</a>: <code>download_mode</code> full / mini.</li>
+<li><a href="https://mjmwired.net/kernel/Documentation/ABI/testing/sysfs-driver-eud">Kernel ABI: sysfs-driver-eud</a>: EUD enable through sysfs.</li>
+<li><a href="http://www.mail-archive.com/u-boot@lists.denx.de/msg581052.html">U-Boot sm8550 defconfig</a>: debug UART base <code>0xa9c000</code> (GENI), the same address as the K1 console.</li>
+</ul>
+</details>
 </section>
 
 <section id="ask" aria-labelledby="h-ask">

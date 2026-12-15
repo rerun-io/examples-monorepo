@@ -31,3 +31,13 @@ Boot-time kernel messages (current boot, before any of our programs ran)
              "'thermal_zone_device_update' must not be called without 'get_temp' ops set" (from mode_store)
   at 48 s:   msm_adreno_tz: get_status failed -71
              kgsl-3d ... failed to update frequency from PM QoS (-71)   (4 lines)
+
+Debug interfaces we can see in software (read-only, no root)
+  kernel console   console=ttyMSM0,115200n8 earlycon=qcom_geni,0x00a9C000; agetty runs on ttyMSM0
+  USB device port  Type-C port0 (dwc3 a600000), device/sink role, nothing attached;
+                   gadget 05c6:901d "QCS_KALAMAP-HDK" with ADB + DIAG (adbd, diag-router running)
+  download mode    dload_mode=full, qcom_dload_mode.download_mode=1, qcom_ramdump.enable_dump_collection=1
+  EUD              msm-eud loaded, eud.enable=0
+  pstore           ramoops_region reserved, CONFIG_PSTORE_RAM=y, CONFIG_PSTORE_CONSOLE=y
+  netconsole       not built (CONFIG_NETCONSOLE not set)
+  booster-cli      /usr/local/bin/booster-cli has "log" and "upload_log"

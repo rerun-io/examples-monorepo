@@ -1,0 +1,54 @@
+<section id="debug" aria-labelledby="h-dbg">
+<h2 id="h-dbg">Debug access: can we catch the freeze?</h2>
+<p class="sub">Read-only probe of the K1 on Dec 15, plus public Booster and Qualcomm documents.</p>
+<div class="rr-callout"><b style="color:var(--rr-fg)">Answer:</b> probably yes, but every useful path needs Booster's help or opening the robot. In software the board has a serial console (<code>ttyMSM0</code>, 115200 8N1, login prompt) and a USB-C port in device mode with Qualcomm's debug USB (ADB, DIAG, and the ramdump port after a crash). No public K1 document shows either connector. Netconsole is not in this kernel.</div>
+<figure class="fig viz" style="margin-top:18px" aria-label="Debug paths on the K1 and their status">
+<ul class="paths">
+<li class="best m-land" style="--i:0"><span class="tag w">Exists · connector unknown</span><h3>USB-C device port</h3><p>Type-C <code>port0</code> in device/sink role, nothing attached. Gadget <code>05c6:901d</code> "QCS_KALAMAP-HDK" with ADB and DIAG; <code>adbd</code> and <code>diag-router</code> run.</p><p>After a crash in download mode a PC would see <code>05c6:900e</code> and could pull the full ramdump (QDL or PCAT).</p></li>
+<li class="m-land" style="--i:1"><span class="tag w">Exists · pads unknown</span><h3>Debug UART</h3><p><code>console=ttyMSM0,115200n8</code>, <code>earlycon=qcom_geni,0x00a9C000</code>, and <code>agetty</code> on it. This would print the panic text live.</p><p>Probably test pads or a header inside the torso, at 1.8 V logic (Qualcomm I/O level, to confirm).</p></li>
+<li class="m-land" style="--i:2"><span class="tag w">Exists · needs a warm reboot</span><h3>pstore / ramoops</h3><p><code>ramoops_region</code> is reserved and <code>PSTORE_RAM</code> + <code>PSTORE_CONSOLE</code> are on. It keeps the last console log across a warm reset only; our power cycles erase it. Reading it needs root.</p></li>
+<li class="m-land" style="--i:3"><span class="tag w">Off · root needed</span><h3>EUD (USB debugger)</h3><p>Qualcomm's on-chip USB debug hub is loaded (<code>msm-eud</code>) but disabled (<code>eud.enable=0</code>). It shares the USB-C port.</p></li>
+<li class="no m-land" style="--i:4"><span class="tag b">Not possible</span><h3>Netconsole</h3><p><code># CONFIG_NETCONSOLE is not set</code> and there is no module. Sending kernel messages over Ethernet needs a new kernel from Booster.</p></li>
+<li class="no m-land" style="--i:5"><span class="tag d">Have it · too slow</span><h3>Our logger, booster-cli log</h3><p>The 2–4 s logger over Wi-Fi caught nothing. <code>booster-cli log</code> exists (Booster's log zip) but keeps only the current boot; not run.</p></li>
+</ul>
+<figcaption><b>How to read:</b> one card per way to see the freeze. Green outline = best first step. Yellow = present but needs a connector, a warm reboot or root; red = not possible; grey = what we already use.</figcaption>
+</figure>
+<p class="aha">The crash path is already armed: <code>download_mode=1</code>, <code>dload_mode=full</code>, <code>enable_dump_collection=1</code>, an apps watchdog (<code>apps_wdog_bark</code>) and <code>core_hang_detect</code>. A PC on the USB-C port at the moment of a freeze is probably all it takes to get a full ramdump.</p>
+<h3 style="margin-top:32px">What Pablo should connect, in order</h3>
+<ol class="rank">
+<li><b>A USB-C cable to a Linux PC</b>, if Booster confirms an external USB-C port on the main board. Check <code>adb devices</code> before a run. After a freeze, <code>lsusb</code>: <code>05c6:900e</code> = ramdump mode (collect with QDL or PCAT), <code>05c6:9008</code> = EDL, <code>05c6:901d</code> = still running.</li>
+<li><b>A 1.8 V USB-UART adapter</b> on the debug UART pads, 115200 8N1, only if Booster shows where they are. Log it on the PC during the run; it shows the last kernel lines and any panic.</li>
+<li><b>Ask Booster</b> for <code>dload_mode</code> mini or off (or <code>download_mode=0</code>) so a panic reboots warm; then pstore keeps the console log, and root reads <code>/sys/fs/pstore</code>.</li>
+<li><b>Then force it</b>, only with Pablo's go: the HTP burst replay that froze before (about 1 in 10 sessions), capture path connected first.</li>
+</ol>
+<details><summary>The probe lines behind this section</summary>
+<pre class="log">console=ttyMSM0,115200n8 earlycon=qcom_geni,0x00a9C000 qcom_geni_serial.con_enabled=1
+/dev/ttyMSM0 (root tty), agetty --keep-baud 115200 ttyMSM0 vt220
+a9c000.qcom,qup_uart = ttyMSM0 console; 898000.qcom,qup_uart = ttyHS0 (Bluetooth)
+model "Qualcomm Technologies, Inc. Kalamap QCS8550 DK", soc0 machine=QCS_KALAMAP hw_platform=HDK
+/sys/class/udc/a600000.dwc3 state=not attached, gadget g1 05c6:901d "QCOM / QCS_KALAMAP-HDK"
+typec port0 data_role=host [device] power_role=source [sink]
+processes: /sbin/adbd (user adb), /usr/bin/diag-router, /usr/bin/usbd
+dload_mode "DLOAD dump type: full", qcom_dload_mode.download_mode=1, emmc_dload=0
+qcom_ramdump.enable_dump_collection=1, core_hang_detect.enable=1, eud.enable=0
+panic=-1 panic_on_oops=1 softlockup_panic=1 hung_task_panic=0 sysrq=176
+reserved-memory: mem_dump_region, ramoops_region; CONFIG_PSTORE_RAM=y, CONFIG_PSTORE_CONSOLE=y
+# CONFIG_NETCONSOLE is not set (no module); CONFIG_MAGIC_SYSRQ_SERIAL=y
+host USB: RTL8153 Ethernet (usbeth), WCH USB serial (ttyACM0), C-Media audio
+eth0 192.168.13.102/24 (the Orin manual's wired port is 192.168.10.102)
+/usr/local/bin/booster-cli: "log: Extract robot logs", "upload_log: Upload robot log"</pre>
+<p>Full output: <code>logs/k1_debug_access_2026-12-15/probe.txt</code>. Nothing was written on the K1, nothing was run as root, and no HTP or GPU work ran.</p>
+</details>
+<details><summary>Sources</summary>
+<ul class="src">
+<li><a href="https://docs.booster.tech/docs/product-manual/k1/getting-started/specifications/">Booster K1 specifications</a>: Gigabit Ethernet, Wi-Fi, power and 3 buttons; no USB, UART or debug port listed.</li>
+<li><a href="https://funduinoshop.com/media/pdf/66/1f/7a/Booster-K1-Instruction-Manual-V1-0-Feishu-Docs.pdf">K1 Instruction Manual V1.0</a> (Jetson Orin NX version): Ethernet 192.168.10.102, power button, no debug port.</li>
+<li><a href="https://www.roboticscenter.ai/hardware/booster-k1/setup">K1 setup guide (Robotics Center)</a>: <code>booster-cli log -st … -et … -o …</code>.</li>
+<li><a href="https://docs.qualcomm.com/doc/80-80022-12/topic/collect_and_parse_ram_dumps.html">Qualcomm Linux Debug Guide: collect and parse RAM dump</a>: download mode, PID 900E, QDL or PCAT.</li>
+<li><a href="https://docs.qualcomm.com/bundle/publicresource/topics/80-70018-254/flash_images.html">Qualcomm Linux Build Guide: flash images</a>: EDL = <code>05c6:9008</code>, entered by <code>adb reboot edl</code> or a board switch.</li>
+<li><a href="https://lists.infradead.org/pipermail/linux-arm-kernel/2023-September/864952.html">Qualcomm minidump guide (kernel patch)</a>: <code>download_mode</code> full / mini.</li>
+<li><a href="https://mjmwired.net/kernel/Documentation/ABI/testing/sysfs-driver-eud">Kernel ABI: sysfs-driver-eud</a>: EUD enable through sysfs.</li>
+<li><a href="http://www.mail-archive.com/u-boot@lists.denx.de/msg581052.html">U-Boot sm8550 defconfig</a>: debug UART base <code>0xa9c000</code> (GENI), the same address as the K1 console.</li>
+</ul>
+</details>
+</section>
