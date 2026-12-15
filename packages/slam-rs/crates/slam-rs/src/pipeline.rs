@@ -829,6 +829,17 @@ impl<S: Scalar> Vio<S> {
         images: &[ImageView<'_>],
         lookahead: Option<(i64, &[ImageView<'_>])>,
     ) -> Result<VioResult, VioError> {
+        self.track_with_storage(t_ns, images, lookahead, None, None)
+    }
+
+    pub(crate) fn track_with_storage(
+        &mut self,
+        t_ns: i64,
+        images: &[ImageView<'_>],
+        lookahead: Option<(i64, &[ImageView<'_>])>,
+        owner: Option<&bytes::Bytes>,
+        next_owner: Option<&bytes::Bytes>,
+    ) -> Result<VioResult, VioError> {
         if let Some((next_t_ns, next_images)) = lookahead {
             check_frameset(next_images, self.camera_count)?;
             let shift = usize::from(self.half);
@@ -846,13 +857,14 @@ impl<S: Scalar> Vio<S> {
                 .into());
             }
         }
-        let prepared = self.prepare_track_hinted(t_ns, images)?;
+        let prepared = self.prepare_track_hinted(t_ns, images, owner)?;
         if prepared.prediction.is_some()
             && prepared.vio.frontend.backend() == Backend::Gpu
             && let Some((next_t_ns, next_images)) = lookahead
         {
             let vio = &mut *prepared.vio;
-            vio.next_frames.fill(next_images, vio.half);
+            vio.next_frames
+                .fill_shared(next_images, vio.half, next_owner);
             vio.frontend
                 .queue_lookahead(next_t_ns, &mut vio.next_frames)?;
         }
@@ -872,7 +884,7 @@ impl<S: Scalar> Vio<S> {
         t_ns: i64,
         images: &[ImageView<'_>],
     ) -> Result<PreparedTrack<'_, S>, VioError> {
-        let prepared = self.prepare_track_hinted(t_ns, images)?;
+        let prepared = self.prepare_track_hinted(t_ns, images, None)?;
         if prepared.prediction.is_some() {
             prepared.vio.frontend.discard_lookahead();
         }
@@ -883,6 +895,7 @@ impl<S: Scalar> Vio<S> {
         &mut self,
         t_ns: i64,
         images: &[ImageView<'_>],
+        owner: Option<&bytes::Bytes>,
     ) -> Result<PreparedTrack<'_, S>, VioError> {
         // Every refusal is decided here, before **any** mutation, and the
         // coverage test is one of them. Everything below moves the pipeline
@@ -961,7 +974,12 @@ impl<S: Scalar> Vio<S> {
             std::mem::swap(&mut self.frames, &mut spare);
             self.lagged_frames = Some((previous_t_ns, spare));
         }
-        if let Some(packed) = self
+        if let (Some(bytes), frontend::input::FrameStorage::Packed(packed)) =
+            (owner, &mut self.frames)
+        {
+            // The GPU still verifies timestamp, geometry and pixel identity in prepare.
+            packed.fill_shared(images, self.half, Some(bytes));
+        } else if let Some(packed) = self
             .frontend
             .ready_lookahead_if_matches(t_ns, images, self.half)
         {

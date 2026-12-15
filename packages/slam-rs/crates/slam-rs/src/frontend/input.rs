@@ -8,6 +8,8 @@ use std::sync::Mutex;
 #[derive(Default)]
 pub struct PackedImages {
     bytes: bytes::Bytes,
+    // An upload or a keyframe may still own the last slab when borrowed views arrive.
+    retired: Vec<bytes::Bytes>,
     /// Each camera's uploaded size and byte offset.
     frames: Vec<(ImageSize, usize)>,
     host: Vec<Mutex<Image<u16, 1>>>,
@@ -27,6 +29,15 @@ impl PackedImages {
     /// Copy validated visible rows directly into the reusable upload buffer. With `half`, the frontend sees each
     /// view reduced by two; the bytes stay full size and the device or the host reduces them.
     pub(crate) fn fill(&mut self, views: &[ImageView<'_>], half: bool) {
+        self.fill_shared(views, half, None);
+    }
+
+    pub(crate) fn fill_shared(
+        &mut self,
+        views: &[ImageView<'_>],
+        half: bool,
+        owner: Option<&bytes::Bytes>,
+    ) {
         self.frames.clear();
         self.host
             .resize_with(views.len(), || Mutex::new(image::empty()));
@@ -41,10 +52,36 @@ impl PackedImages {
             ));
             total += view.width * view.height;
         }
+        self.half = half;
         let aligned = total.next_multiple_of(4);
-        let mut bytes = std::mem::take(&mut self.bytes)
-            .try_into_mut()
-            .unwrap_or_default();
+        // Only tight views covering the exact upload range can share their owner's bytes.
+        if let Some(bytes) = owner
+            && bytes.len() == total
+            && total == aligned
+            && views.iter().zip(&self.frames).all(|(view, &(_, offset))| {
+                view.stride == view.width && view.data.as_ptr() == bytes[offset..].as_ptr()
+            })
+        {
+            self.bytes = bytes.clone();
+            return;
+        }
+        let mut bytes = match std::mem::take(&mut self.bytes).try_into_mut() {
+            Ok(bytes) => bytes,
+            Err(held) => {
+                let spare = self
+                    .retired
+                    .iter()
+                    .position(bytes::Bytes::is_unique)
+                    .and_then(|index| self.retired.swap_remove(index).try_into_mut().ok());
+                if !held.is_empty() {
+                    if self.retired.len() == 3 {
+                        self.retired.remove(0);
+                    }
+                    self.retired.push(held);
+                }
+                spare.unwrap_or_default()
+            }
+        };
         // The caller just read these frames. Keep the copy on that thread and
         // initialize only alignment padding when a retained upload needs new storage.
         bytes.clear();
@@ -61,7 +98,6 @@ impl PackedImages {
         }
         bytes.resize(aligned, 0);
         self.bytes = bytes.freeze();
-        self.half = half;
     }
     /// The full size every camera shares when the frontend sees them reduced by two, for the device's half ingest.
     #[cfg(feature = "gpu-core")]
@@ -115,6 +151,7 @@ impl PackedImages {
         host.resize_with(self.frames.len(), || Mutex::new(image::empty()));
         Self {
             bytes: self.bytes.clone(),
+            retired: Vec::new(),
             frames: self.frames.clone(),
             host,
             half: self.half,
@@ -330,6 +367,33 @@ impl FrameStorage {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    #[test]
+    fn tight_frames_share_the_upload_and_other_views_use_their_own_pixels() {
+        let bytes = bytes::Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let views = crate::replay::slice_views(&[(2, 2), (2, 2)], &bytes);
+        let mut packed = PackedImages::default();
+        packed.fill_shared(&views, false, Some(&bytes));
+        assert_eq!(packed.bytes.as_ptr(), bytes.as_ptr());
+        packed.fill_shared(&[views[1], views[0]], false, Some(&bytes));
+        assert_eq!(&packed.bytes[..], &[5, 6, 7, 8, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn released_upload_slab_is_reused_while_its_successor_is_in_flight() {
+        let mut packed = PackedImages::default();
+        let views = crate::replay::slice_views(&[(2, 2)], &[1, 2, 3, 4]);
+        packed.fill(&views, false);
+        let first = packed.bytes.clone();
+        let ptr = first.as_ptr();
+        packed.fill(&views, false);
+        let second = packed.bytes.clone();
+        assert!(!first.is_unique());
+        drop(first);
+        packed.fill(&views, false);
+        assert_eq!(packed.bytes.as_ptr(), ptr);
+        assert_ne!(packed.bytes.as_ptr(), second.as_ptr());
+    }
+
     #[test]
     fn retained_upload_bytes_do_not_change_when_the_next_frame_arrives() {
         let mut packed = PackedImages::default();
