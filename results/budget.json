@@ -1,6 +1,6 @@
 {
   "frame_budget_ms": 16.67,
-  "source": "K1 concurrent LIVE 15s (task-569: 902/902 frames, 59.97 fps, 0 drops) + concurrent Replay A1 (task-546: 60.44 fps + 3x 668-frame k1-slam-rs GPU passes @ 176-223 Hz)",
+  "source": "logs/task-569_live_60fps_concurrent_slam.log (902/902 frames, 59.97 fps, 0 drops) + logs/task-546_replay_60fps_out16_concurrent_slam.log (60.44 fps + 3x 668-frame k1-slam-rs GPU passes @ 176-223 Hz)",
   "blocks": [
     {
       "lane": "Adreno GPU",
