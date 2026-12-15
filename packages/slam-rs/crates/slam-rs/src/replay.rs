@@ -508,6 +508,45 @@ pub struct ReplayRun {
     pub gpu_presubmitted_frames: usize,
 }
 
+enum ReplayPixels {
+    Memory(Bytes),
+    Stream(PixelSource),
+}
+
+impl ReplayPixels {
+    fn from_source(source: PixelSource) -> Self {
+        match source {
+            PixelSource::Memory(data) => Self::Memory(Bytes::from(data)),
+            stream @ PixelSource::Stream { .. } => Self::Stream(stream),
+        }
+    }
+
+    fn pair(
+        &mut self,
+        frame: usize,
+        need_next: bool,
+        frameset_bytes: usize,
+    ) -> Result<(Bytes, Option<Bytes>), String> {
+        match self {
+            Self::Memory(data) => {
+                let slice = |f: usize| data.slice(f * frameset_bytes..(f + 1) * frameset_bytes);
+                Ok((slice(frame), need_next.then(|| slice(frame + 1))))
+            }
+            Self::Stream(source) => {
+                let (current, next) = source.stream_pair(frame, need_next)?;
+                Ok((current.clone(), next.cloned()))
+            }
+        }
+    }
+
+    fn read_s(&self) -> f64 {
+        match self {
+            Self::Memory(_) => 0.0,
+            Self::Stream(source) => source.read_s(),
+        }
+    }
+}
+
 pub fn run_replay(
     input: ReplayInput,
     config: VioConfig,
@@ -519,12 +558,9 @@ pub fn run_replay(
         clip,
         calibration,
         imu,
-        mut pixels,
+        pixels,
     } = input;
-    let memory = match &mut pixels {
-        PixelSource::Memory(data) => Some(Bytes::from(std::mem::take(data))),
-        PixelSource::Stream { .. } => None,
-    };
+    let mut pixels = ReplayPixels::from_source(pixels);
     let mut recovery = (clip.num_cameras == 1).then(|| MonoRecovery::for_config(&config));
     let framesets = clip.framesets;
     let frameset_bytes = clip.frameset_bytes();
@@ -619,13 +655,7 @@ pub fn run_replay(
                 && !vio.frontend().config().port_frontend_lag
                 && frame + 1 < framesets
                 && lookahead_ready);
-        let (cur_bytes, next_bytes) = if let Some(data) = &memory {
-            let slice = |f: usize| data.slice(f * frameset_bytes..(f + 1) * frameset_bytes);
-            (slice(frame), need_next.then(|| slice(frame + 1)))
-        } else {
-            let (current, next) = pixels.stream_pair(frame, need_next)?;
-            (current.clone(), next.cloned())
-        };
+        let (cur_bytes, next_bytes) = pixels.pair(frame, need_next, frameset_bytes)?;
         let views = slice_views(&clip.resolution_wh, &cur_bytes);
         let next_views = next_bytes
             .as_ref()

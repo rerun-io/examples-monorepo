@@ -467,8 +467,8 @@ impl CpuCornerScan {
         let stride = lanes + 6;
         // Split only inside the caller's pool. Keep the output in grid order
         // and give each band its own reusable FAST and suppression buffers.
-        let bands = if out.len() >= 32 && rayon::current_thread_index().is_some() {
-            (2 * rayon::current_num_threads()).min(rows)
+        let bands = if out.len() >= 32 {
+            crate::caller_pool_threads().map_or(1, |threads| (2 * threads).min(rows))
         } else {
             1
         };

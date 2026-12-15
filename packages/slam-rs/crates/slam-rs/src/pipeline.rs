@@ -1431,27 +1431,13 @@ impl<S: Scalar> Vio<S> {
         {
             return Ok(());
         }
-        let projections: Vec<Vec<nalgebra::Vector4<S>>> = self
+        let default_depth: f32 = self.frontend.config().optical_flow_matching_default_depth;
+        let avg_depth: f32 = self
             .estimator
             .ba
-            .compute_projections(self.estimator.last_state_t_ns())
+            .avg_depth_guess_excluding(self.estimator.last_state_t_ns(), None, None, default_depth)
             .map_err(estimator::EstimatorError::from)?;
-        let mut avg_invdepth: f64 = 0.0;
-        let mut num_features: f64 = 0.0;
-        for cam in &projections {
-            for entry in cam {
-                avg_invdepth += entry[2].to_f64();
-            }
-            num_features += cam.len() as f64;
-        }
-        let valid: bool = avg_invdepth > 0.0 && num_features > 0.0;
-        let default_depth: f32 = self.frontend.config().optical_flow_matching_default_depth;
-        let avg_depth: f64 = if valid {
-            num_features / avg_invdepth
-        } else {
-            f64::from(default_depth)
-        };
-        self.frontend.set_depth_guess(avg_depth as f32);
+        self.frontend.set_depth_guess(avg_depth);
         Ok(())
     }
 }

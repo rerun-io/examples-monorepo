@@ -243,21 +243,34 @@ impl<S: Scalar> CameraModelKind<S> {
     }
     /// Project once and retain both the pixel and checked-domain status.
     /// A rejected pixel is unchecked and must not enter downstream geometry.
-    #[inline]
+    #[inline(always)]
     pub fn project_with_status(
         &self,
         point: [S; 3],
         jacobian: Option<&mut [[S; 3]; 2]>,
     ) -> ([S; 2], Result<(), ProjectionReject>) {
+        // Keep the intrinsic Jacobian statically absent in the hot SLAM models.
         match self {
             Self::Pinhole(v) => v.project_with_status(point, jacobian, None),
-            Self::Fisheye624(v) => v.project_with_status(point, jacobian, None),
             Self::BrownConrady(v) => v.project_with_status(point, jacobian, None),
             Self::Kb4(v) => v.project_with_status(point, jacobian, None),
             Self::DoubleSphere(v) => v.project_with_status(point, jacobian, None),
             Self::Eucm(v) => v.project_with_status(point, jacobian, None),
+            _ => self.project_with_status_rare(point, jacobian),
+        }
+    }
+
+    #[cold]
+    fn project_with_status_rare(
+        &self,
+        point: [S; 3],
+        jacobian: Option<&mut [[S; 3]; 2]>,
+    ) -> ([S; 2], Result<(), ProjectionReject>) {
+        match self {
+            Self::Fisheye624(v) => v.project_with_status(point, jacobian, None),
             Self::Equirectangular(v) => v.project_with_status(point, jacobian, None),
             Self::Mei(v) => v.project_with_status(point, jacobian, None),
+            _ => unreachable!(),
         }
     }
     /// Return a unit bearing.

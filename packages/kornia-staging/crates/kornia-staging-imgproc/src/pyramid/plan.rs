@@ -170,8 +170,7 @@ impl PyramidPlanU16 {
         // pool a second worker can copy level zero while the levels build.
         let parallel = !self.scratch.is_empty()
             && source.as_slice().len() >= 256 * 1024
-            && rayon::current_thread_index().is_some()
-            && rayon::current_num_threads() > 1;
+            && crate::caller_pool_threads().is_some();
         let reduce = || {
             let mut input = source;
             for output in reduced {

@@ -5,8 +5,11 @@
 /// Capacity shared by the built-in sampling patterns.
 pub(crate) const MAX_PATTERN_SIZE: usize = 52;
 
-mod sealed {
-    pub trait Sealed {}
+pub(super) mod sealed {
+    pub trait Sealed {
+        /// True when the pattern lies on a 10x10 unit-spaced half-integer grid (`Pattern51`).
+        const HAS_HALF_STEP_TEMPLATE_GRID: bool = false;
+    }
 }
 
 /// Built-in compile-time sampling pattern, with finite offsets in sampling order.
@@ -121,7 +124,9 @@ pub struct Pattern51;
 /// `0.5 * Pattern52::pattern2`.
 const PATTERN51_RAW: [[f32; 2]; 52] = scaled_pattern52(0.5);
 
-impl sealed::Sealed for Pattern51 {}
+impl sealed::Sealed for Pattern51 {
+    const HAS_HALF_STEP_TEMPLATE_GRID: bool = true;
+}
 
 impl Pattern for Pattern51 {
     const SIZE: usize = 52;

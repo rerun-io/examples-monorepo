@@ -28,3 +28,13 @@ pub mod optical_flow;
 
 #[cfg(all(any(test, feature = "test-fixtures"), feature = "features"))]
 pub mod test_fixtures;
+
+/// Worker count of the enclosing Rayon pool when invoked from a multi-thread worker.
+/// Returns `None` outside a pool or on a single-thread pool so helpers never touch Rayon's global pool.
+#[inline]
+pub(crate) fn caller_pool_threads() -> Option<usize> {
+    rayon::current_thread_index()
+        .is_some()
+        .then(rayon::current_num_threads)
+        .filter(|&threads| threads > 1)
+}

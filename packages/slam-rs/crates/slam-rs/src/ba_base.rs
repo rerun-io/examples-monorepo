@@ -344,6 +344,67 @@ impl<S: Scalar> BundleAdjustmentBase<S> {
         Ok((local_error, num_points))
     }
 
+    fn for_each_frame_projection(
+        &self,
+        last_state_t_ns: FrameId,
+        schedule: Option<&crate::marg::MarginalizeSchedule>,
+        excluded_ids: Option<&std::collections::BTreeSet<LandmarkId>>,
+        mut visit: impl FnMut(usize, LandmarkId, Vector4<S>),
+    ) -> Result<(), BaError> {
+        if schedule.is_some_and(|s| s.removes_frame(last_state_t_ns)) {
+            return Ok(());
+        }
+        let zero: Vector2<S> = Vector2::zeros();
+        let camera_count: usize = self.cameras.len();
+        let landmarks: &[Landmark<S>] = self.lmdb.landmarks();
+        let range =
+            TimeCamId::new(last_state_t_ns, 0)..=TimeCamId::new(last_state_t_ns, usize::MAX);
+        for (&tcid_h, targets) in self.lmdb.observations() {
+            if schedule.is_some_and(|s| s.kfs_to_marg.contains(&tcid_h.frame_id)) {
+                continue;
+            }
+            for (&tcid_t, ids) in targets.range(range.clone()) {
+                let t_t_h: Matrix4<S> = self.rel_pose_matrix(tcid_h, tcid_t)?;
+                let (_, cam) = self.camera_of(tcid_t)?;
+                if tcid_t.cam_id >= camera_count {
+                    return Err(BaError::UnknownCamera {
+                        cam_id: tcid_t.cam_id,
+                        camera_count,
+                    });
+                }
+                let mut cursor: usize = 0;
+                for &kpt_id in ids {
+                    if excluded_ids.is_some_and(|lost| lost.contains(&kpt_id)) {
+                        continue;
+                    }
+                    cursor += landmarks[cursor..].partition_point(|lm| lm.id < kpt_id);
+                    let kpt_pos: &Landmark<S> = landmarks
+                        .get(cursor)
+                        .filter(|lm| lm.id == kpt_id)
+                        .ok_or(BaError::InconsistentLandmark(kpt_id))?;
+                    if schedule.is_some_and(|s| !kpt_pos.survives_marginalization(s)) {
+                        continue;
+                    }
+                    let mut res: Vector2<S> = Vector2::zeros();
+                    let mut proj: Vector4<S> = Vector4::zeros();
+                    linearize_point(
+                        &zero,
+                        kpt_pos,
+                        &t_t_h,
+                        cam,
+                        &mut res,
+                        &mut LinearizePointOut {
+                            proj: Some(&mut proj),
+                            ..LinearizePointOut::default()
+                        },
+                    );
+                    visit(tcid_t.cam_id, kpt_id, proj);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Project every landmark into the newest frame, returning one list per camera.
     /// Each entry is `[u, v, inverse depth, landmark id]`. A zero observation leaves
     /// the projection in the first two components; the id replaces the fourth.
@@ -353,51 +414,16 @@ impl<S: Scalar> BundleAdjustmentBase<S> {
         last_state_t_ns: FrameId,
     ) -> Result<Vec<Vec<Vector4<S>>>, BaError> {
         let mut data: Vec<Vec<Vector4<S>>> = vec![Vec::new(); self.cameras.len()];
-        let zero: Vector2<S> = Vector2::zeros();
-        for (&tcid_h, targets) in self.lmdb.observations() {
-            for (&tcid_t, ids) in targets {
-                if tcid_t.frame_id != last_state_t_ns {
-                    continue;
-                }
-                let t_t_h: Matrix4<S> = self.rel_pose_matrix(tcid_h, tcid_t)?;
-                let (_, cam) = self.camera_of(tcid_t)?;
-                let camera_count: usize = self.cameras.len();
-                let out: &mut Vec<Vector4<S>> =
-                    data.get_mut(tcid_t.cam_id).ok_or(BaError::UnknownCamera {
-                        cam_id: tcid_t.cam_id,
-                        camera_count,
-                    })?;
-                for &kpt_id in ids {
-                    let kpt_pos: &Landmark<S> = self
-                        .lmdb
-                        .get_landmark(kpt_id)
-                        .ok_or(BaError::InconsistentLandmark(kpt_id))?;
-                    let mut res: Vector2<S> = Vector2::zeros();
-                    let mut proj: Vector4<S> = Vector4::zeros();
-                    linearize_point(
-                        &zero,
-                        kpt_pos,
-                        &t_t_h,
-                        cam,
-                        &mut res,
-                        &mut LinearizePointOut {
-                            proj: Some(&mut proj),
-                            ..LinearizePointOut::default()
-                        },
-                    );
-                    proj[3] = c::<S>(kpt_id.0 as f64);
-                    out.push(proj);
-                }
-            }
-        }
+        self.for_each_frame_projection(last_state_t_ns, None, None, |cam_id, kpt_id, mut proj| {
+            proj[3] = c::<S>(kpt_id.0 as f64);
+            data[cam_id].push(proj);
+        })?;
         Ok(data)
     }
 
-    /// Average scene depth for `last_state_t_ns` excluding landmarks about to be
-    /// removed by marginalization (matching `remove_keyframes_and_landmarks`
-    /// including the `MIN_NUM_OBS` pruning rule), preserving exact per-camera
-    /// f64 summation order.
-    #[cfg(feature = "gpu-core")]
+    /// Average scene depth for `last_state_t_ns`, optionally excluding landmarks
+    /// about to be removed by marginalization, preserving exact per-camera f64
+    /// summation order (`cam 0`, then `cam 1`, ...).
     pub(crate) fn avg_depth_guess_excluding(
         &self,
         last_state_t_ns: FrameId,
@@ -405,71 +431,35 @@ impl<S: Scalar> BundleAdjustmentBase<S> {
         excluded_ids: Option<&std::collections::BTreeSet<LandmarkId>>,
         default_depth: f32,
     ) -> Result<f32, BaError> {
-        let mut per_cam: Vec<Vec<f64>> = vec![Vec::new(); self.cameras.len()];
-        let zero: Vector2<S> = Vector2::zeros();
-        let is_removed_target = |fid: FrameId| -> bool {
-            schedule.is_some_and(|s| {
-                s.poses_to_marg.contains(&fid)
-                    || s.states_to_marg_all.contains(&fid)
-                    || s.kfs_to_marg.contains(&fid)
-            })
-        };
-        for (&tcid_h, targets) in self.lmdb.observations() {
-            if schedule.is_some_and(|s| s.kfs_to_marg.contains(&tcid_h.frame_id)) {
-                continue;
-            }
-            for (&tcid_t, ids) in targets {
-                if tcid_t.frame_id != last_state_t_ns || is_removed_target(tcid_t.frame_id) {
-                    continue;
-                }
-                let t_t_h: Matrix4<S> = self.rel_pose_matrix(tcid_h, tcid_t)?;
-                let (_, cam) = self.camera_of(tcid_t)?;
-                let camera_count: usize = self.cameras.len();
-                let out: &mut Vec<f64> =
-                    per_cam
-                        .get_mut(tcid_t.cam_id)
-                        .ok_or(BaError::UnknownCamera {
-                            cam_id: tcid_t.cam_id,
-                            camera_count,
-                        })?;
-                for &kpt_id in ids {
-                    if excluded_ids.is_some_and(|lost| lost.contains(&kpt_id)) {
-                        continue;
-                    }
-                    let kpt_pos: &Landmark<S> = self
-                        .lmdb
-                        .get_landmark(kpt_id)
-                        .ok_or(BaError::InconsistentLandmark(kpt_id))?;
-                    if schedule.is_some() {
-                        let kept_obs = kpt_pos
-                            .obs
-                            .keys()
-                            .filter(|target| !is_removed_target(target.frame_id))
-                            .count();
-                        if kept_obs < crate::landmark::MIN_NUM_OBS {
-                            continue;
-                        }
-                    }
-                    let mut res: Vector2<S> = Vector2::zeros();
-                    let mut proj: Vector4<S> = Vector4::zeros();
-                    linearize_point(
-                        &zero,
-                        kpt_pos,
-                        &t_t_h,
-                        cam,
-                        &mut res,
-                        &mut LinearizePointOut {
-                            proj: Some(&mut proj),
-                            ..LinearizePointOut::default()
-                        },
-                    );
-                    out.push(proj[2].to_f64());
-                }
-            }
-        }
         let mut avg_invdepth: f64 = 0.0;
         let mut num_features: f64 = 0.0;
-        for cam in &per_cam {
+        let mut cam1: Vec<f64> = Vec::new();
+        let mut extra_cams: Vec<Vec<f64>> = if self.cameras.len() > 2 {
+            vec![Vec::new(); self.cameras.len() - 2]
+        } else {
+            Vec::new()
+        };
+        self.for_each_frame_projection(
+            last_state_t_ns,
+            schedule,
+            excluded_ids,
+            |cam_id, _, proj| {
+                let inv_d: f64 = proj[2].to_f64();
+                match cam_id {
+                    0 => {
+                        avg_invdepth += inv_d;
+                        num_features += 1.0;
+                    }
+                    1 => cam1.push(inv_d),
+                    _ => extra_cams[cam_id - 2].push(inv_d),
+                }
+            },
+        )?;
+        for &inv_d in &cam1 {
+            avg_invdepth += inv_d;
+        }
+        num_features += cam1.len() as f64;
+        for cam in &extra_cams {
             for &inv_d in cam {
                 avg_invdepth += inv_d;
             }

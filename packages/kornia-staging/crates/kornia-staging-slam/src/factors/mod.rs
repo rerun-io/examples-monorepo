@@ -133,18 +133,9 @@ pub fn linearize_point_bearing<S: Scalar>(
     });
     let mut point_j = [[S::zero(); 3]; 2];
     let needs_jacobian = out.d_res_d_xi.is_some() || out.d_res_d_p.is_some();
-    use kornia_staging_3d::camera::{CameraModel, CameraModelKind};
     let target = [px, py, pz];
     let jac = needs_jacobian.then_some(&mut point_j);
-    // Keep the intrinsic Jacobian statically absent in the common SLAM models.
-    let (pixel, status) = match camera {
-        CameraModelKind::BrownConrady(model) => model.project_with_status(target, jac, None),
-        CameraModelKind::Kb4(model) => model.project_with_status(target, jac, None),
-        CameraModelKind::DoubleSphere(model) => model.project_with_status(target, jac, None),
-        CameraModelKind::Eucm(model) => model.project_with_status(target, jac, None),
-        CameraModelKind::Pinhole(model) => model.project_with_status(target, jac, None),
-        _ => camera.project_with_status(target, jac),
-    };
+    let (pixel, status) = camera.project_with_status(target, jac);
     *residual = Vector2::from(pixel);
     if let Some(proj) = out.proj.as_deref_mut() {
         proj[0] = pixel[0];

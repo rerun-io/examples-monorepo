@@ -145,7 +145,7 @@ fn interior_axis(p: f32, limit: usize) -> bool {
 
 #[inline]
 fn template_grid<P: Pattern>(image: U16View<'_>, positions: [[f32; 2]; 4]) -> Option<[F32x4; 100]> {
-    if std::any::TypeId::of::<P>() != std::any::TypeId::of::<super::Pattern51>()
+    if !P::HAS_HALF_STEP_TEMPLATE_GRID
         || !positions
             .iter()
             .all(|&[x, y]| interior_axis(x, image.width) && interior_axis(y, image.height))
@@ -246,7 +246,7 @@ impl LevelPatch {
         transform: &AffineCompact2<f32>,
     ) -> Option<[f32; 3]> {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if P::SIZE == 52
+        if P::SIZE == super::MAX_PATTERN_SIZE
             && source.width >= 2
             && source.height >= 2
             && source.width.max(source.height) <= 1 << 24

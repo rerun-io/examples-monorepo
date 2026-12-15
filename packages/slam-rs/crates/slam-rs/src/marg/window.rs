@@ -57,6 +57,15 @@ pub struct MarginalizeSchedule {
     pub states_to_marg_vel_bias: BTreeSet<FrameId>,
 }
 
+impl MarginalizeSchedule {
+    /// True if `fid` is dropped as an observation target frame by this schedule.
+    pub(crate) fn removes_frame(&self, fid: FrameId) -> bool {
+        self.poses_to_marg.contains(&fid)
+            || self.states_to_marg_all.contains(&fid)
+            || self.kfs_to_marg.contains(&fid)
+    }
+}
+
 /// The configuration bits `marginalize()` reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MarginalizeOptions {

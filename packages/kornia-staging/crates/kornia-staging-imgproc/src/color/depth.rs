@@ -57,7 +57,7 @@ pub fn widen_u8_shift8_strided_unchecked(src: &[u8], stride: usize, dst: &mut Im
     let dst = dst.as_slice_mut();
     // Camera-level parallelism already covers small views. Split large
     // images only on an existing worker, never on Rayon's global pool.
-    if dst.len() >= 512 * 1024 && rayon::current_thread_index().is_some() {
+    if dst.len() >= 512 * 1024 && crate::caller_pool_threads().is_some() {
         use rayon::prelude::*;
         let rows = (dst.len() / width).div_ceil(2);
         dst.par_chunks_mut(rows * width)

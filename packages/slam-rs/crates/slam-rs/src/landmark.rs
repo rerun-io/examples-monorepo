@@ -100,6 +100,19 @@ impl<S: Scalar> Landmark<S> {
         self.direction = self.backup_direction;
         self.inv_dist = self.backup_inv_dist;
     }
+
+    /// True if at least `MIN_NUM_OBS` observations survive `schedule`.
+    pub(crate) fn survives_marginalization(
+        &self,
+        schedule: &crate::marg::MarginalizeSchedule,
+    ) -> bool {
+        self.obs
+            .keys()
+            .filter(|target| !schedule.removes_frame(target.frame_id))
+            .take(MIN_NUM_OBS)
+            .count()
+            >= MIN_NUM_OBS
+    }
 }
 
 /// Typed database failures prevent data errors from panicking with the GIL released (D32).
@@ -112,7 +125,7 @@ pub enum LandmarkError {
 }
 
 /// Minimum observations needed for a landmark to retain information.
-pub(crate) const MIN_NUM_OBS: usize = 2;
+const MIN_NUM_OBS: usize = 2;
 
 /// The landmark store and the host -> target -> landmark adjacency the
 /// linearizer iterates.
