@@ -18,7 +18,8 @@ from test_gsi_range_source import KEY as EPISODE_KEY
 from test_gsi_range_source import row_of, serve_ranges
 from test_gsi_robocap import EPISODE, episode_rrd
 
-from dataforge.apis.gsi_release import COMMIT_ENVIRONMENT, UnitRunner, WorkerConfig, pinned_run
+from dataforge.apis.compare_layers import compare_layers
+from dataforge.apis.gsi_release import COMMIT_ENVIRONMENT, UnitRunner, WorkerConfig, pinned_run, same_content
 from dataforge.datasets.base import RUN_ENVIRONMENT
 from dataforge.datasets.gsi_robocap import PUBLIC_URL, GsiRobocapConfig, GsiRobocapDataset, episode_identity
 from dataforge.datasets.gsi_robocap_source import DownloadedEpisode, ManifestRow, manifest_rows
@@ -288,3 +289,19 @@ def test_units_in_one_process_leave_a_flat_thread_count(tmp_path: Path, monkeypa
         finally:
             runner.close()
     assert max(after[1:]) - min(after[1:]) <= 4, f"threads after each unit: {after}"
+
+
+CONFLICTS: Path = Path(os.environ.get("GSI_CONFLICTS", "/mnt/nas/ssd-8tb/scratch/gsi-full-run/conflicts"))
+
+
+def test_the_full_runs_hand_mesh_conflicts_are_the_same_fit_on_another_device() -> None:
+    """The full run's 408 conflicts were hand_mesh refits against the L4 fit in the bucket; five pairs are kept."""
+    pairs: list[Path] = sorted((CONFLICTS / "recomputed" / "hand_mesh").glob("ep_*.rrd"))
+    if not pairs:
+        pytest.skip(f"the conflict pairs are not on this machine: {CONFLICTS}")
+    for fresh in pairs:
+        held: bytes = (CONFLICTS / "bucket" / "hand_mesh" / fresh.name).read_bytes()
+        assert same_content(held, fresh, "hand_mesh"), fresh.name
+        assert [m for m in compare_layers(CONFLICTS / "bucket" / "hand_mesh" / fresh.name, fresh).mismatches if "/run_hand_mesh'" not in m], (
+            f"{fresh.name}: at 1e-6 on every column the pair differs"
+        )

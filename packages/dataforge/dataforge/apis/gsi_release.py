@@ -193,9 +193,16 @@ class Published:
     error: str | None = None
 
 
-LAYER_TOLERANCE_M: dict[str, float] = {paths.HAND_MESH_LAYER: 1e-4}
-"""Float tolerance of the content check of an object already in the bucket: hand_mesh within 0.1 mm (a fit is not bit-stable
-across GPUs); every other layer to ``compare_layers``' default 1e-6."""
+HAND_MESH_TOLERANCES: dict[str, float] = {
+    **dict.fromkeys(("Mesh3D:vertex_positions", "Points3D:positions", "root_translation"), 1e-4),  # metres
+    "rotations": 1e-2,  # radians
+    **dict.fromkeys(("fit_error_mm", "joint_error_mm"), 1e-2),  # millimetres, and the properties of their percentiles:
+    **{f"{side}_{error}_{stat}": 1e-2 for side in SIDES for error in ("fit_error_mm", "joint_error_mm") for stat in ("median", "p95", "max")},
+}
+"""Float tolerance per hand_mesh component in the content check of an object already in the bucket: a SOMA-X fit is not
+bit-stable across devices (an L4 fit and a refit differ by up to 3.7e-6 m, 8.9e-4 rad and 1.3e-3 mm; CONFLICTS-408.md), so each
+quantity gets a bound in its own unit. Every other float column, and every other layer, holds to ``compare_layers``' 1e-6;
+tracks, row counts and non-float columns always match exactly."""
 
 
 def same_content(existing: bytes, fresh: Path, layer: str) -> bool:
@@ -203,10 +210,11 @@ def same_content(existing: bytes, fresh: Path, layer: str) -> bool:
     is never byte-equal to the first (its run record and chunk row ids differ), so a sha256 cannot tell."""
     from dataforge.apis.compare_layers import compare_layers
 
+    tolerances: dict[str, float] = HAND_MESH_TOLERANCES if layer == paths.HAND_MESH_LAYER else {}
     with tempfile.TemporaryDirectory() as scratch:
         held: Path = Path(scratch) / fresh.name
         held.write_bytes(existing)
-        mismatches: list[str] = compare_layers(held, fresh, atol=LAYER_TOLERANCE_M.get(layer, 1e-6)).mismatches
+        mismatches: list[str] = compare_layers(held, fresh, tolerances=tolerances).mismatches
     return not [mismatch for mismatch in mismatches if not mismatch.startswith(f"('/__properties/run_{layer}'")]
 
 

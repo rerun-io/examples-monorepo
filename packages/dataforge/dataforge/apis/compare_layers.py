@@ -8,6 +8,7 @@ values use absolute tolerance 1e-6, with NaNs equal. Row counts remain exact.
 """
 
 from collections import defaultdict
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, NamedTuple, TypeAlias
 
@@ -99,9 +100,12 @@ def max_float_difference(left: pa.Array, right: pa.Array) -> float | None:
     return None
 
 
-def compare_layers(a: Path, b: Path, *, atol: float = 1e-6, ignore: list[tuple[str, str]] | None = None) -> Comparison:
+def compare_layers(
+    a: Path, b: Path, *, atol: float = 1e-6, ignore: list[tuple[str, str]] | None = None, tolerances: Mapping[str, float] | None = None
+) -> Comparison:
     """Return the compared track count and every track/column mismatch, without printing.
 
+    ``tolerances`` gives a component (by name, e.g. ``Points3D:positions``) its own absolute tolerance in place of ``atol``.
     Row indices are zero-based in source-clock order. Float deltas cover all
     comparable values in the column; n/a means no aligned float values exist.
     """
@@ -122,7 +126,7 @@ def compare_layers(a: Path, b: Path, *, atol: float = 1e-6, ignore: list[tuple[s
         for name in table.column_names:
             first: pa.Array = table[name].combine_chunks().slice(0, count)
             second: pa.Array = other[name].combine_chunks().slice(0, count)
-            tolerance: float = atol if name == key[1] else 0.0
+            tolerance: float = (tolerances or {}).get(name, atol) if name == key[1] else 0.0
             if first_mismatch(first, second, atol=tolerance) is not None:
                 # Search prefixes to locate the first differing row without expanding blobs.
                 low: int = 0

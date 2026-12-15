@@ -26,6 +26,7 @@ from dataforge.apis.gsi_release import (
     pinned_run,
     publish_blueprints,
     quarantined_units,
+    same_content,
 )
 from dataforge.datasets.gsi_robocap_source import ManifestRow
 from dataforge.gsi.bucket import ENVIRONMENT, BucketWriter
@@ -414,3 +415,37 @@ def test_a_failed_fit_error_read_puts_nothing(tmp_path: Path) -> None:
     publisher: BucketPublisher = BucketPublisher(writer, WorkerConfig())
     publisher.publish_episode("ep_a", files)
     assert publisher.published["ep_a"].error is not None and fake.objects == {}
+
+
+def hand_layer(path: Path, layer: str, run: str, *, metres: float = 0.0, radians: float = 0.0, millimetres: float = 0.0, other: float = 0.0) -> None:
+    """A hand_mesh-like layer whose fitted quantities move by the given amounts, each in its own unit."""
+    recording = rr.RecordingStream("dataforge", recording_id="ep_a", send_properties=False)
+    recording.save(path)
+    rr.log("/world/gt/hands/left/soma_x/joints", rr.Points3D([[0.1 + metres, 0.2, 0.3]]), recording=recording)
+    rr.log(
+        "/world/gt/hands/left/soma_x/params",
+        rr.AnyValues(rotations=[0.5 + radians, -0.25], fit_error_mm=[1.5 + millimetres], betas=[0.75 + other]),
+        recording=recording,
+    )
+    recording.send_property("hand_mesh", rr.AnyValues(left_fit_error_mm_median=1.5 + millimetres))
+    recording.send_property(f"run_{layer}", rr.AnyValues(started_at=run))
+    recording.flush()
+    recording.disconnect()
+
+
+def test_a_hand_mesh_fit_matches_within_each_quantitys_own_tolerance(tmp_path: Path) -> None:
+    # ep_3e1ee117181c1d5302aab01e, fitted on an L4 and again on the dl-server: joints 3.3e-6 m, rotations 7.6e-4 rad, fit error 4.7e-4 mm
+    # and its median property 1.4e-4 mm apart (CONFLICTS-408.md).
+    measured: dict[str, float] = {"metres": 3.3e-6, "radians": 7.6e-4, "millimetres": 4.7e-4}
+    for name, amounts, layer, same in (
+        ("as measured", measured, "hand_mesh", True),
+        ("as measured, another layer", measured, "pose", False),
+        ("a joint 0.2 mm off", {"metres": 2e-4}, "hand_mesh", False),
+        ("a rotation 0.02 rad off", {"radians": 2e-2}, "hand_mesh", False),
+        ("a fit error 0.02 mm off", {"millimetres": 2e-2}, "hand_mesh", False),
+        ("an unlisted column 1e-5 off", {"other": 1e-5}, "hand_mesh", False),
+    ):
+        held, fresh = tmp_path / f"{name}-held.rrd", tmp_path / f"{name}.rrd"
+        hand_layer(held, layer, "an L4")
+        hand_layer(fresh, layer, "a refit", **amounts)
+        assert same_content(held.read_bytes(), fresh, layer) is same, name
