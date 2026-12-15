@@ -1,0 +1,33 @@
+{
+  "model": "ZipDepthPrompt v1 (unmodified SpaceToDepth strided Slice, in-graph ImageNet norm + Sigmoid)",
+  "context": "zipdepth_prompt_544x448_w8a8_pct9995_cle_out16.bin",
+  "device": "Booster K1 QCS8550 Hexagon HTP v73 (measured on hardware before 22:47 CST stop)",
+  "measured_at_cst": "2026-12-14 22:29:08 CST",
+  "source_log": "logs/step-982_zdp_v1_k1_htp.log",
+  "accelerator_execute_us": [
+    59332,
+    58893,
+    60180
+  ],
+  "accelerator_execute_median_ms": 59.332,
+  "accelerator_execute_excl_wait_us": [
+    59156,
+    58747,
+    58967
+  ],
+  "accelerator_cycles": [
+    108102831,
+    107357476,
+    107765001
+  ],
+  "raw_htp_fps_median": 16.85,
+  "k1_guard": {
+    "start_cpu_c": 95.0,
+    "peak_cpu_c": 95.8,
+    "end_cpu_c": 93.9,
+    "start_gpu_c": 82.0,
+    "peak_gpu_c": 82.4,
+    "end_gpu_c": 82.0
+  },
+  "top_bottleneck": "strided Slice(step=4) SpaceToDepth = 75.6% of total HTP cycles; Sigmoid = 3.22M cycles; ImageNet Sub/Div = 1.28M cycles"
+}

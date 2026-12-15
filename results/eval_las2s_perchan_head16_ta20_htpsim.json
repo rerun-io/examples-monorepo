@@ -1,0 +1,44 @@
+{
+  "stock_544_pc_cle_head16_ta20": {
+    "ctx_path": "/home/pablo/work/k1-stereo/las2s_perchan_head16/build_stock_544_pc_cle_head16_ta20/ctx/stock_544_pc_cle_head16_ta20.bin",
+    "ctx_mb": 9.11,
+    "spillFillBufferSize": 0,
+    "daytime_k1": {
+      "vs_5090_fp32_abs_rel": 0.0481,
+      "vs_5090_fp32_d125": 0.9727,
+      "vs_5090_ffs_abs_rel": 0.0742,
+      "vs_5090_ffs_d125": 0.938,
+      "vio_n": 653,
+      "vio_med_err_cm": 5.42,
+      "vio_scale_med": 1.0015,
+      "vio_abs_rel": 0.0999,
+      "vio_d125": 0.8821
+    },
+    "stand75_k1": {
+      "vs_5090_ffs_abs_rel": 0.0769,
+      "vs_5090_ffs_d125": 0.8975,
+      "max_disp_px": 29.32
+    }
+  },
+  "stock_544_pc_sqnr_cle_head16_ta20": {
+    "ctx_path": "/home/pablo/work/k1-stereo/las2s_perchan_head16/build_stock_544_pc_sqnr_cle_head16_ta20/ctx/stock_544_pc_sqnr_cle_head16_ta20.bin",
+    "ctx_mb": 9.12,
+    "spillFillBufferSize": 0,
+    "daytime_k1": {
+      "vs_5090_fp32_abs_rel": 0.0521,
+      "vs_5090_fp32_d125": 0.9729,
+      "vs_5090_ffs_abs_rel": 0.0676,
+      "vs_5090_ffs_d125": 0.9461,
+      "vio_n": 653,
+      "vio_med_err_cm": 5.24,
+      "vio_scale_med": 0.9959,
+      "vio_abs_rel": 0.0948,
+      "vio_d125": 0.8913
+    },
+    "stand75_k1": {
+      "vs_5090_ffs_abs_rel": 0.0781,
+      "vs_5090_ffs_d125": 0.8934,
+      "max_disp_px": 31.83
+    }
+  }
+}

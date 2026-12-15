@@ -1,0 +1,140 @@
+{
+  "stock_544_pc_sqnr_head16_cal_stand75": {
+    "calibration": "10 unlabeled k1_stand_75s frames (100% ZERO-SHOT on daytime_k1)",
+    "resolution": "544x448",
+    "ctx_path": "/home/pablo/work/k1-stereo/las2s_perchan_sqnr_suite/build_stock_544_pc_sqnr_head16_cal_stand75/ctx/stock_544_pc_sqnr_head16_cal_stand75.bin",
+    "ctx_mb": 9.13,
+    "spillFillBufferSize": 0,
+    "daytime_k1": {
+      "vs_5090_fp32_abs_rel": 0.0398,
+      "vs_5090_fp32_d125": 0.9735,
+      "vs_5090_ffs_abs_rel": 0.0687,
+      "vs_5090_ffs_d125": 0.94,
+      "vio_n": 653,
+      "vio_med_err_cm": 4.88,
+      "vio_scale_med": 0.9954,
+      "vio_abs_rel": 0.0964,
+      "vio_d125": 0.8821
+    },
+    "stand75_k1": {
+      "vs_5090_ffs_abs_rel": 0.0779,
+      "vs_5090_ffs_d125": 0.8963,
+      "max_disp_px": 28.43
+    }
+  },
+  "stock_544_pc_sqnr_head16_cal_daytime": {
+    "calibration": "10 unlabeled daytime_k1 frames (100% ZERO-SHOT on k1_stand_75s)",
+    "resolution": "544x448",
+    "ctx_path": "/home/pablo/work/k1-stereo/las2s_perchan_sqnr_suite/build_stock_544_pc_sqnr_head16_cal_daytime/ctx/stock_544_pc_sqnr_head16_cal_daytime.bin",
+    "ctx_mb": 9.11,
+    "spillFillBufferSize": 0,
+    "daytime_k1": {
+      "vs_5090_fp32_abs_rel": 0.0462,
+      "vs_5090_fp32_d125": 0.9696,
+      "vs_5090_ffs_abs_rel": 0.0626,
+      "vs_5090_ffs_d125": 0.9434,
+      "vio_n": 653,
+      "vio_med_err_cm": 5.7,
+      "vio_scale_med": 0.9896,
+      "vio_abs_rel": 0.0988,
+      "vio_d125": 0.8836
+    },
+    "stand75_k1": {
+      "vs_5090_ffs_abs_rel": 0.0743,
+      "vs_5090_ffs_d125": 0.9059,
+      "max_disp_px": 30.59
+    }
+  },
+  "stock_448x352_pc_sqnr_head16_ta20": {
+    "calibration": "20 TartanAir-v2 monochrome frames (100% ZERO-K1)",
+    "resolution": "448x352",
+    "ctx_path": "/home/pablo/work/k1-stereo/las2s_perchan_sqnr_suite/build_stock_448x352_pc_sqnr_head16_ta20/ctx/stock_448x352_pc_sqnr_head16_ta20.bin",
+    "ctx_mb": 8.66,
+    "spillFillBufferSize": 0,
+    "daytime_k1": {
+      "vs_5090_fp32_abs_rel": 0.0527,
+      "vs_5090_fp32_d125": 0.9552,
+      "vs_5090_ffs_abs_rel": 0.0815,
+      "vs_5090_ffs_d125": 0.9223,
+      "vio_n": 653,
+      "vio_med_err_cm": 5.98,
+      "vio_scale_med": 0.989,
+      "vio_abs_rel": 0.1069,
+      "vio_d125": 0.876
+    },
+    "stand75_k1": {
+      "vs_5090_ffs_abs_rel": 0.0889,
+      "vs_5090_ffs_d125": 0.8786,
+      "max_disp_px": 23.65
+    }
+  },
+  "stock_384x320_pc_sqnr_head16_ta20": {
+    "calibration": "20 TartanAir-v2 monochrome frames (100% ZERO-K1)",
+    "resolution": "384x320",
+    "ctx_path": "/home/pablo/work/k1-stereo/las2s_perchan_sqnr_suite/build_stock_384x320_pc_sqnr_head16_ta20/ctx/stock_384x320_pc_sqnr_head16_ta20.bin",
+    "ctx_mb": 8.57,
+    "spillFillBufferSize": 0,
+    "daytime_k1": {
+      "vs_5090_fp32_abs_rel": 0.0608,
+      "vs_5090_fp32_d125": 0.9464,
+      "vs_5090_ffs_abs_rel": 0.0789,
+      "vs_5090_ffs_d125": 0.9214,
+      "vio_n": 653,
+      "vio_med_err_cm": 7.07,
+      "vio_scale_med": 0.9847,
+      "vio_abs_rel": 0.1245,
+      "vio_d125": 0.8239
+    },
+    "stand75_k1": {
+      "vs_5090_ffs_abs_rel": 0.0944,
+      "vs_5090_ffs_d125": 0.8626,
+      "max_disp_px": 21.59
+    }
+  },
+  "bn_qat_ep8_544_pc_sqnr_head16_ta20": {
+    "calibration": "20 TartanAir-v2 monochrome frames (100% ZERO-K1)",
+    "resolution": "544x448",
+    "ctx_path": "/home/pablo/work/k1-stereo/las2s_perchan_sqnr_suite/build_bn_qat_ep8_544_pc_sqnr_head16_ta20/ctx/bn_qat_ep8_544_pc_sqnr_head16_ta20.bin",
+    "ctx_mb": 8.98,
+    "spillFillBufferSize": 0,
+    "daytime_k1": {
+      "vs_5090_fp32_abs_rel": 0.092,
+      "vs_5090_fp32_d125": 0.945,
+      "vs_5090_ffs_abs_rel": 0.0748,
+      "vs_5090_ffs_d125": 0.9283,
+      "vio_n": 653,
+      "vio_med_err_cm": 5.11,
+      "vio_scale_med": 0.9945,
+      "vio_abs_rel": 0.1105,
+      "vio_d125": 0.8668
+    },
+    "stand75_k1": {
+      "vs_5090_ffs_abs_rel": 0.0939,
+      "vs_5090_ffs_d125": 0.8535,
+      "max_disp_px": 128.0
+    }
+  },
+  "in_qat_ep8_544_pc_sqnr_head16_ta20": {
+    "calibration": "20 TartanAir-v2 monochrome frames (100% ZERO-K1)",
+    "resolution": "544x448",
+    "ctx_path": "/home/pablo/work/k1-stereo/las2s_perchan_sqnr_suite/build_in_qat_ep8_544_pc_sqnr_head16_ta20/ctx/in_qat_ep8_544_pc_sqnr_head16_ta20.bin",
+    "ctx_mb": 9.11,
+    "spillFillBufferSize": 0,
+    "daytime_k1": {
+      "vs_5090_fp32_abs_rel": 0.097,
+      "vs_5090_fp32_d125": 0.9313,
+      "vs_5090_ffs_abs_rel": 0.0867,
+      "vs_5090_ffs_d125": 0.8955,
+      "vio_n": 653,
+      "vio_med_err_cm": 5.45,
+      "vio_scale_med": 1.0057,
+      "vio_abs_rel": 0.1062,
+      "vio_d125": 0.8652
+    },
+    "stand75_k1": {
+      "vs_5090_ffs_abs_rel": 0.112,
+      "vs_5090_ffs_d125": 0.8203,
+      "max_disp_px": 128.0
+    }
+  }
+}

@@ -21,15 +21,29 @@ format has no separate version field.
    for 192 input disparities at quarter resolution. Apply
    `ContextUpsample3x3Conv()` to the scaled disparity, resize the nine planes
    with nearest interpolation, and sum with the learned softmax weights.
-3. Export the adapted model as fixed-shape ONNX opset 17. Compare its
-   disparity with PyTorch before conversion. Use `QuantizationSpec` for
-   W8A8, W8A16 or FP16. For mixed precision, pass the result of
-   `build_16bit_overrides_from_node_names` as QNN quantization overrides.
-4. Pass `HtpTargetConfig().to_htp_backend_dict(graph_name)` as the HTP
-   backend configuration when generating the QNN context. The cross-compiled
-   C++17 on-device runner lives in `runtime/k1_stereo_qnn/` (see its README for
-   `aarch64` build flags, `--pipeline`, and `--tee-listen` TCP fan-out). The
-   model weights and Qualcomm QNN SDK remain external to this package.
+3. Export the adapted model as fixed-shape ONNX opset 17 (with `Mul + ReduceSum`
+   soft-argmin rather than `Conv1x1`, which drifts under int8 weight quantization).
+   Compare its disparity with PyTorch before conversion. For maximum W8A8 metric
+   accuracy without close-range saturation, use `build_head16_noclip_overrides`
+   (12 lightweight post-aggregation head tensors pinned to `[0, 1]` softmax and
+   `[0, 128 px]` disparity) together with `--use_per_channel_quantization`,
+   `--param_quantizer_calibration sqnr`, `--algorithms cle`, and
+   `--act_quantizer_calibration percentile --percentile_calibration_value 99.95`.
+   Generate all three JSON configs in one step with:
+
+   ```sh
+   python tools/make_qnn_configs.py --out-dir /tmp/k1-qnn-cfg --graph-name las2s_head16
+   ```
+
+4. Pass `HtpTargetConfig().to_htp_backend_dict(graph_name)` (or the generated
+   `htp_backend.json` / `htp_ext.json`) when generating the QNN context binary.
+   For ultra-fast (`104–237 fps` concurrent) or low-power (`power_saver` SVS)
+   operation, `k1_stereo.zip_stereo` provides `ZipStereo` (0.15M) and `ZipStereoM`
+   (1.46M) built on `QARepBlock` + 2D cost volume. The cross-compiled C++17
+   on-device runner V4.1 lives in `runtime/k1_stereo_qnn/` (supports `--pipeline`,
+   `--tee-listen`, `--imagenet` 256×3 LUT, `--power-profile`, `--target-fps`,
+   `--output-mode logits_sigmoid`, and `--refine-context`). The model weights and
+   Qualcomm QNN SDK remain external to this package.
 
 ## Evaluate a saved dump
 

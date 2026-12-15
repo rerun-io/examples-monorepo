@@ -1,5 +1,5 @@
 {
-  "model": "LAS2-S Stock W8A8 SQNR + head16 [0..128 px] (ta20 zero-K1 cal, QNN HTP v73 x86 sim)",
+  "model": "LAS2-S Stock W8A8 Percentile 99.99 + CLE + head16 [0..128 px] (ta20 zero-K1 cal, QNN HTP v73 x86 sim)",
   "n_points": 653,
   "abs_rel": 0.1072,
   "median_err_cm": 5.38,

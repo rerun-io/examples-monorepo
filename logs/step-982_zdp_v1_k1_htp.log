@@ -1,0 +1,137 @@
+=== K1 raw run step 982 (2026-12-15T04:29:08Z) ===
+Created At: 2026-12-14T22:29:08-06:00
+Completed At: 2026-12-14T22:29:18-06:00
+Command exited with code 0.
+
+Command output:
+qnn-net-run pid:613249
+qnn-net-run I 613249 613249 BufferAllocator.cpp:100] Using DMA-BUF heap named: system
+/prj/qct/webtech_hyd3/mlg_user_admin/qaisw_repo_rel/2.28.0/release/snpe_src/avante-tools/prebuilt/dsp/hexagon-sdk-5.4.0/ipc/fastrpc/rpcmem/src/rpcmem_android.c:38:dummy call to rpcmem_init, rpcmem APIs will be used from libxdsprpc
+/prj/qct/webtech_hyd3/mlg_user_admin/qaisw_repo_rel/2.28.0/release/snpe_src/avante-tools/prebuilt/dsp/hexagon-sdk-5.4.0/ipc/fastrpc/rpcmem/src/rpcmem_android.c:42:dummy call to rpcmem_deinit, rpcmem APIs will be used from libxdsprpc
+     0.0ms [WARNING] QnnDsp <W> Function not called, PrepareLib isn't loaded!
+
+    NetRun: 16850 us
+    Backend (Accelerator (load binary) time): 7293 us
+    NetRun: 0 us
+    NetRun: 30615 us
+    Backend (QNN Accelerator (deinit) time): 12284 us
+    Backend (Accelerator (deinit) time): 12242 us
+    NetRun IPS (includes IO and misc. time): 6.4382 inf/sec 
+Total Inference Time: 
+    NetRun: 71827 us
+    Backend (Accelerator (execute) time (cycles)): 108102831 cycles
+    Backend (Accelerator (execute) time): 59332 us
+    Backend (Accelerator (execute excluding wait) time): 59156 us
+    Backend (QNN (execute) time): 71813 us
+Total Inference Time: 
+    NetRun: 70685 us
+    Backend (Accelerator (execute) time (cycles)): 107357476 cycles
+    Backend (Accelerator (execute) time): 58893 us
+    Backend (Accelerator (execute excluding wait) time): 58747 us
+    Backend (QNN (execute) time): 70671 us
+Total Inference Time: 
+    NetRun: 90600 us
+    Backend (Accelerator (execute) time (cycles)): 107765001 cycles
+    Backend (Accelerator (execute) time): 60180 us
+    Backend (Accelerator (execute excluding wait) time): 58967 us
+    Backend (QNN (execute) time): 90584 us
+[k1_guard] {"cmd": ["taskset", "-c", "0,1,2", "/opt/qcom/qirp-sdk/bin/aarch64-oe-linux-gcc11.2/qnn-net-run", "--backend", "/opt/qcom/qirp-sdk/lib/aarch64-oe-linux-gcc11.2/libQnnHtp.so", "--retrieve_context", "/home/booster/k1-stereo/ctx/zipdepth_prompt_544x448_w8a8_pct9995_cle_out16.bin", "--input_list", "/home/booster/k1-stereo/ctx/zdp_list50.txt", "--perf_profile", "burst", "--shared_buffer", "--output_dir", "/home/booster/k1-stereo/out/zdp50", "--profiling_level", "detailed"], "returncode": 0, "wall_s": 8.4702, "free_gb": 3.104, "start_cpu_c": 95.0, "peak_cpu_c": 95.8, "end_cpu_c": 93.9, "start_gpu_c": 82.0, "peak_gpu_c": 82.4, "end_gpu_c": 82.0, "aborted": null}
+K1 HTP output: (243712,) 0.09027099609375 0.456787109375 0.899749755859375 True
+
+
+=== K1 raw run step 986 (2026-12-15T04:29:45Z) ===
+Created At: 2026-12-14T22:29:45-06:00
+Completed At: 2026-12-14T22:29:47-06:00
+Command exited with code 0.
+
+Command output:
+Input Log File Location: /home/booster/k1-stereo/out/zdp3/qnn-profiling-data_0.log
+Log File Created: Tue Dec 15 12:29:46 2026
+Time Scale: 1e-06
+Epoch Timestamp: 1797308986354657 Steady Clock Timestamp: 3947471691
+Generated using: 
+qnn-profile-viewer v2.28.0.241029232508_102474
+qnn-net-run        v2.28.0.241029232508_102474
+Backend            v2.28.0.241029232508_102474
+
+Qnn Init/Prepare/Finalize/De-Init/Execute/Lib-Load Statistics:
+------------------------------------------------------------
+Init Stats:
+-----------
+    NetRun: 13828 us
+    Backend (RPC (load binary) time): 8024 us
+    Backend (QNN accelerator (load binary) time): 7482 us
+    Backend (Accelerator (load binary) time): 7148 us
+    Backend (QNN (load binary) time): 13795 us
+
+Compose Graphs Stats:
+--------------
+    NetRun: 0 us
+
+Finalize Stats:
+---------------
+
+De-Init Stats:
+--------------
+    NetRun: 27218 us
+    Backend (RPC (deinit) time): 12863 us
+    Backend (QNN Accelerator (deinit) time): 12233 us
+    Backend (Accelerator (deinit) time): 12193 us
+    Backend (QNN (deinit) time): 27213 us
+
+Execute Stats (Overall):
+------------------------
+    NetRun IPS (includes IO and misc. time): 9.1599 inf/sec 
+
+Execute Stats (Average):
+------------------------
+Total Inference Time: 
+---------------------
+Graph 0 (zipdepth_prompt_544x448_w8a8_pct9995_cle_out16):
+    NetRun: 77596 us
+    Backend (Number of HVX threads used): 4 count
+    Backend (RPC (execute) time): 77329 us
+    Backend (QNN accelerator (execute) time): 76684 us
+    Backend (Num times yield occured): 0 count
+    Backend (Time for initial VTCM acquire): 787 us
+    Backend (Time for HVX + HMX power on and acquire): 6922 us
+    Backend (Accelerator (execute) time (cycles)): 107899455 cycles
+        Input OpId_2 (cycles): 0 cycles
+        _Div:OpId_17 (cycles): 486231 cycles
+        _Sub:OpId_20 (cycles): 1276678 cycles
+
+<truncated 4 bytes>
+    OpId_22 (cycles): 4363 cycles
+        _Div_1:OpId_23 (cycles): 5698163 cycles
+        _encoder_stem_half_conv_Conv:OpId_32 (cycles): 429584 cycles
+        _encoder_stem_quarter_conv_Conv:OpId_41 (cycles): 131589 cycles
+        _encoder_stage1_stage1_0_fused_conv_Conv:OpId_50 (cycles): 38109 cycles
+        _encoder_stage1_stage1_1_fused_conv_Conv:OpId_59 (cycles): 36992 cycles
+--- TOP CYCLES/US ---
+=== TOP 25 (cycles), count=396, sum=323302261 ===
+  20458997 cycles | _Slice_5:OpId_666 (cycles): 20458997 cycles
+  20412353 cycles | _Slice_6:OpId_680 (cycles): 20412353 cycles
+  20395376 cycles | _Slice_6:OpId_680 (cycles): 20395376 cycles
+  20379353 cycles | _Slice_5:OpId_666 (cycles): 20379353 cycles
+  20338132 cycles | _Slice_5:OpId_666 (cycles): 20338132 cycles
+  20261884 cycles | _Slice_6:OpId_680 (cycles): 20261884 cycles
+  20226913 cycles | _Slice_8:OpId_708 (cycles): 20226913 cycles
+  20149924 cycles | _Slice_7:OpId_694 (cycles): 20149924 cycles
+  20089766 cycles | _Slice_8:OpId_708 (cycles): 20089766 cycles
+  20070214 cycles | _Slice_7:OpId_694 (cycles): 20070214 cycles
+  20008596 cycles | _Slice_8:OpId_708 (cycles): 20008596 cycles
+  19919057 cycles | _Slice_7:OpId_694 (cycles): 19919057 cycles
+   5719856 cycles | _Div_1:OpId_23 (cycles): 5719856 cycles
+   5698163 cycles | _Div_1:OpId_23 (cycles): 5698163 cycles
+   5683164 cycles | _Div_1:OpId_23 (cycles): 5683164 cycles
+   3244699 cycles | _Sigmoid:OpId_729 (cycles): 3244699 cycles
+   3234698 cycles | _Sigmoid:OpId_729 (cycles): 3234698 cycles
+   3218670 cycles | _Sigmoid:OpId_729 (cycles): 3218670 cycles
+   1431023 cycles | Output OpId_3 (cycles): 1431023 cycles
+   1420705 cycles | Output OpId_3 (cycles): 1420705 cycles
+   1414926 cycles | Output OpId_3 (cycles): 1414926 cycles
+   1282526 cycles | _Sub:OpId_20 (cycles): 1282526 cycles
+   1276678 cycles | _Sub:OpId_20 (cycles): 1276678 cycles
+   1273193 cycles | _Sub:OpId_20 (cycles): 1273193 cycles
+   1136612 cycles | _fuse_half_Resize:OpId_598 (cycles): 1136612 cycles
+

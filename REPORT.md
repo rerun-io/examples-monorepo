@@ -254,9 +254,45 @@ While auditing why Hour-1 `LAS2-S W8A8 out16` lost `3.50 cm` against RTX 5090 FP
 | 2-Stage `LAS2-S 256×192 -> ZipDepthPrompt K1 v3` (~70 fps) | `15.3 MB / 0` | `daytime10` pct99.95 | `15.81 cm` | `0.9382×` | `73.20%` | `87.37%` | — | `eval_2stage_las256_zdp_k1_v3_htpsim.json` |
 | *Reference: RTX 5090 `LAS2-S` FP32* | — | FP32 | *`4.71 cm`* | *`0.9996×`* | *`89.3%`* | *`94.21%`* | *`93.7%`* | `eval_5090_all_models` |
 
-### 12.3 Ready-to-Run Morning Checklist for Pablo (When K1 Is Power-Cycled)
+### 12.3 Per-Channel + Param-SQNR + `head16 [0..128 px]` Breakthrough (`01:34 CST`, QNN HTP v73 x86 Sim — ZERO Retraining)
 
-1. **First K1 hardware timing check (~2 minutes, cool boot <= 85°C):** Deploy `k1_stereo_qnn_v4` (`4bc84cc5f3efce41`, fast 256×3 ImageNet LUT) + our **Branch A winner** `/home/pablo/work/k1-stereo/las2s_zero_k1_cal/build_ta20_head16_full_noclip128/ctx/ta20_head16_full_noclip128.bin` (`9.12 MB`, `0` spill-fill, `5.44 cm` VIO, `96.64%` vs FP32, `0` K1 calibration frames) — run a 10-frame probe first, then 668-frame concurrent replay + 60 fps LIVE X5 with `k1-slam-rs` GPU!
-2. **Branch B >= 120 fps check:** Also time `/home/pablo/work/k1-stereo/las2s_multires_h16_noclip/build_384x320/ctx/las2s_mr_384x320.bin` (`8.46 MB`, `0` spill-fill, `8.17 cm` VIO) and `448×352` (`8.58 MB`, `6.83 cm` VIO) with `k1_stereo_qnn_v4` + `--power-profile balanced` / `power_saver`.
-3. **Future distillation recipe (for `ZipStereo-M` 173 fps & `LAS2-S` QAT):** Pretrain `ZipStereo-M` (`1.46M`, `5.77 ms` HTP, zero W8A8 quant loss!) on SceneFlow + FoundationStereo scale (`~100k+` pairs) with **monochrome conversion + random exposure/contrast jitter** matching the K1 SC132GS sensors; apply the same monochrome + exposure-jitter augmentation when fine-tuning `LAS2-S` QAT so `5.10 cm` / `95.6%` generalizes cleanly across all lighting conditions.
-4. **Updated Visuals & Rerun Artifact:** `media/depth_hero_comparison_5090_xlens_htp_adreno_frame150.png` (2×4 hero), `media/k1_runtime_and_concurrent_summary.png` (updated Pareto + 16.67 ms dual-mode budget), and `media/k1_stereo_vio_metric.rrd` (`33.45 MB`, `rerun rrd optimize`d, **7 synchronized depth streams** + RGB + 2D/3D VIO landmarks).
+Comparing `las2s_nonorm` (`93.3%` on unseen `stand75`) against our `ta20_head16` build (`88.57%`) revealed that `--use_per_channel_quantization` had been omitted in the initial `head16` sweeps. Re-enabling `--use_per_channel_quantization --param_quantizer_calibration sqnr --algorithms cle` (zero extra HTP runtime cost; same `9.11–9.13 MB` context, `0` spill-fill) pushed every resolution to new records across BOTH `daytime_k1` (`653` VIO landmarks) AND independent unseen `k1_stand_75s` (`results/eval_las2s_perchan_head16_ta20_htpsim.json`, `results/eval_las2s_perchan_sqnr_suite_htpsim.json`; all accuracy numbers below are **QNN v2.28 HTP v73 x86 bit-accurate simulator**; on-device fps awaits morning K1 validation):
+
+| Config (`per-channel + param_sqnr + CLE + head16 [0..128 px]`, `0` spill) | Calibration (Zero-Shot Eval) | Ctx MB | `daytime_k1` VIO Med Err | VIO Scale | VIO δ<1.25 | vs 5090 FP32 δ<1.25 | vs 5090 FFS δ<1.25 | `stand75` FFS δ<1.25 (`max_disp`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **★ `LAS2-S` Stock 544×448 (`cal=stand75`)** | 10 unlabeled `stand75` (**ZERO-SHOT `daytime_k1`**) | `9.13` | **`4.88 cm`** | **`0.9954×`** | `88.21%` | **`97.35%`** (`0.0398`) | `94.00%` | `89.63%` (`28.4 px`) |
+| **★ `LAS2-S` Stock 544×448 (`cal=ta20`)** | 20 TartanAir mono (**100% ZERO-K1**) | `9.12` | **`5.24 cm`** | **`0.9959×`** | **`89.13%`** | **`97.29%`** (`0.0521`) | **`94.61%`** | `89.34%` (`31.8 px`) |
+| `LAS2-S` Stock 544×448 (`cal=daytime`) | 10 unlabeled `daytime_k1` (**ZERO-SHOT `stand75`**) | `9.11` | `5.70 cm` | `0.9896×` | `88.36%` | `96.96%` (`0.0462`) | `94.34%` | **`90.59%`** (`30.6 px`) |
+| **★ `LAS2-S` Stock 448×352 (`cal=ta20`)** | 20 TartanAir mono (**100% ZERO-K1**, ~95 fps est.) | `8.66` | **`5.98 cm`** | `0.9890×` | `87.60%` | `95.52%` (`0.0527`) | `92.23%` | `87.86%` (`23.7 px`) |
+| **★ `LAS2-S` Stock 384×320 (`cal=ta20`)** | 20 TartanAir mono (**100% ZERO-K1**, ~120 fps est.) | `8.57` | **`7.07 cm`** | `0.9847×` | `82.39%` | `94.64%` (`0.0608`) | `92.14%` | `86.26%` (`21.6 px`) |
+| `LAS2-S BN-QAT ep8` 544×448 (`cal=ta20`) | 20 TartanAir mono (unanchored 8ep QAT) | `8.98` | `5.11 cm` | `0.9945×` | `86.68%` | `94.50%` | `92.83%` | `85.35%` (`128.0` border) |
+| `LAS2-S IN-QAT ep8` 544×448 (`cal=ta20`) | 20 TartanAir mono (unanchored 8ep QAT) | `9.11` | `5.45 cm` | `1.0057×` | `86.52%` | `93.13%` | `89.55%` | `82.03%` (`128.0` border) |
+
+- **Raw `ZipDepthPrompt v1` K1 baseline log archived:** `logs/step-982_zdp_v1_k1_htp.log` + `logs/zdp_v1_k1_htp_timing.json` (`59.332 ms` / `58.893 ms` / `60.180 ms`, `108.1M` cycles on K1 HTP v73 @ 22:29 CST, proving the `6.49×` speedup to `9.145 ms` in `logs/task-1041_zdp_v3_k1_htp.log`).
+- **Fixed `media/k1_stereo_vio_metric.rrd`:** Corrected `DepthImage` `depth_range` to raw `uint16` mm units `[200.0, 6000.0]` (matching `meter=1000.0`) and moved 3D VIO landmarks out of the 2D Pinhole entity to `/world/vio/landmarks`.
+
+---
+
+## K1 Thermal Analysis & Safe-run Protocol (Next K1 Session)
+
+**Thermal Reality & Both Tonight's Hangs:** After ~5 minutes of uptime in damping mode, the K1 QCS8550's idle CPU thermal zones settle at **`92–95 °C`** (never returning to `<= 90 °C`), while **`gpuss` idles at `82–83 °C`** and **`nspss` (Hexagon HTP) idles at `76–80 °C`**. Two hard SoC drops occurred tonight:
+1. **`21:18–21:19 CST` Hang #1:** Immediately after `qnn-net-run` launched the new `14 MB` `LAS2-M d192 W8A8` context while CPU zones were ~95 °C (system `service_status.log` froze at `11:18:59`; power-cycled by Pablo at `21:24 CST`).
+2. **`22:47–22:48 CST` Hang #2 (`logs/task-1135_incident_zipstereo_m_768.log`):** Occurred during Step 2 of `task-1135`, which **chained** a 10-frame `ZipStereo-M 768×640` probe (`11.72 ms`) immediately into a concurrent `k1-slam-rs` + `ZipStereo-M 768×640` run without a cooling pause while CPU was already `94–95 °C` (the K1 remained off-robot for the rest of the night after the `22:49 CST` stop order).
+
+**Safe-run Protocol (Enforced in Code by `packages/k1-stereo/k1_stereo/apis/k1_safe_harness.py`):**
+- **Safety Boundary:** INFERENCE ONLY. Never touch motion, locomotion, joint, motor, controller, ROS, or Booster agent services; never publish to robot topics; robot stays in damping; never pin CPU cores `4–5`.
+- **Reachable Start Gate (replaces unreachable `<= 90 °C CPU` rule):** Start a step ONLY when **`GPU max <= 85.0 °C`** AND **our own added CPU load `<= 0.5`** (measured from `/sys/class/thermal/thermal_zone*` and `/proc/loadavg` / `~/k1diag/state.log`). Abort immediately if **`CPU max >= 97.0 °C`** or **`GPU max >= 92.0 °C`** (polled every `1 s` by the harness).
+- **Transfer & Duty-Cycle Rules:** Keep contexts `<= 9.5 MB` (zero spill-fill, inspected with `qnn-context-binary-utility` + x86 HTP sim first). Transfer one file at a time with `rsync -az --bwlimit=1000`, verify `sha256sum` on both ends, then **pause `>= 60 s`** before running. Cap every heavy run at **`<= 120 s`**, **pause `>= 90 s` cool-down between runs**, and **NEVER chain a probe into a heavy run** (each probe and each benchmark is an independent invocation).
+- **Who Checks Temps:** Automated pre-flight, 1 Hz runtime abort monitor, and post-run cool-down check inside `k1_safe_harness.py` (`tools/k1_safe_harness.py`), cross-checked by the operator against `~/k1diag/state.log`.
+- **Step 0 Tomorrow (Before Any New Run):** Pull `~/k1diag/state.log` and `~/k1diag/kmsg.log` up to the `22:48 CST` hang into `logs/` (`rsync -az --bwlimit=1000`), verify `uptime`, idle temps (`GPU <= 85 °C`), `>= 1.5 GB` free disk, and that Booster motion services are untouched.
+
+**Ready List for Tomorrow's Short K1 Session (Priority Order, via `k1_safe_harness.py`):**
+
+| # | Context Binary (on `pablo-dl-server`, all `0` spill) | Role & Expected Quality (HTP Sim) | Command Template (10-frame probe first -> 90 s cool -> 668-frame concurrent replay) | Est. Time |
+|---|---|---|---|---|
+| 0 | *(Diagnostics only)* | Pull `~/k1diag/state.log` & `kmsg.log` up to 22:48 hang | `rsync -az --bwlimit=1000 booster@192.168.1.86:~/k1diag/{state,kmsg}.log logs/` | 10 s |
+| 1 | `las2s_perchan_sqnr_suite/build_stock_544_pc_sqnr_head16_cal_stand75/ctx/stock_544_pc_sqnr_head16_cal_stand75.bin` (`9.13 MB`) | **Branch A #1:** `4.88 cm` VIO zero-shot (`97.35%` vs FP32) | `k1_stereo_qnn_v4 --context ... --clip daytime_k1.clip --pipeline --imagenet --cpus 0,1,2 --threads 2 --power-profile burst` (+ `k1-slam-rs` on cores `3,6,7`) | ~15 s run + 90 s cool |
+| 2 | `las2s_perchan_head16/build_stock_544_pc_sqnr_cle_head16_ta20/ctx/stock_544_pc_sqnr_cle_head16_ta20.bin` (`9.12 MB`) | **Branch A Zero-K1:** `5.24 cm` VIO (`94.61%` vs FFS, `89.13%` VIO δ<1.25) | Same as #1 (verify `~60 fps` live X5 lock + zero drops) | ~15 s run + 90 s cool |
+| 3 | `las2s_perchan_sqnr_suite/build_stock_448x352_pc_sqnr_head16_ta20/ctx/stock_448x352_pc_sqnr_head16_ta20.bin` (`8.66 MB`) | **Branch B ~95 fps tier:** `5.98 cm` VIO (`95.52%` vs FP32) | Same as #1 + test `--power-profile balanced` @ `--target-fps 60` | ~12 s run + 90 s cool |
+| 4 | `las2s_perchan_sqnr_suite/build_stock_384x320_pc_sqnr_head16_ta20/ctx/stock_384x320_pc_sqnr_head16_ta20.bin` (`8.57 MB`) | **Branch B ~120 fps tier:** `7.07 cm` VIO (`94.64%` vs FP32) | Same as #1 + test `--power-profile power_saver` @ `--target-fps 60` | ~10 s run + 90 s cool |
+| 5 | `zip_stereo_s_trained/ctx/zip_stereo_s_fp16.bin` (`0.93 MB`) & `zip_stereo_m_trained/ctx/zip_stereo_m_qat.bin` (`1.98 MB`) | **Branch B Ultra-Fast / SVS:** `79.1 fps` FP16 (`11.85 cm`) / `103.8–236.7 fps` W8A8 | Already timed on K1 HW (`logs/task-1070,1082,1108`); verify trained dumps only | ~10 s run |

@@ -44,7 +44,33 @@
     "note": "16-bit disparity output removes 8-bit staircase (96.1% d<1.25 vs 5090 FP32); 60.44 fps concurrent replay, 57.24 fps live (0 drops). Real K1 logs: logs/task-546, logs/task-553."
   },
   {
-    "approach": "LAS2-S Stock W8A8 + head16 [0..128 px] (Zero-K1 TA20 cal, x86 HTP sim)",
+    "approach": "LAS2-S Stock W8A8 per-channel + param_sqnr + head16 [0..128 px] (cal=unlabeled stand75, ZERO-SHOT daytime_k1, x86 HTP sim)",
+    "runtime": "QNN v2.28 HTP v73 x86 bit-accurate simulator",
+    "unit": "Hexagon NPU (x86 sim)",
+    "input": "rectified",
+    "resolution": "544x448",
+    "abs_rel_vs_vio": 0.0964,
+    "vio_med_err_cm": 4.88,
+    "vs_ffs_d125": 0.94,
+    "vs_fp32_d125": 0.9735,
+    "verdict": "Branch A #1 zero-shot (4.88 cm VIO, beats 5090 FFS 5.1 cm, ready for morning K1 safe-run)",
+    "note": "9.13 MB ctx, 0 spill, InstanceNorm2d preserved, zero retraining. Calibrated on 10 unlabeled k1_stand_75s frames -> 100% ZERO-SHOT on daytime_k1: 4.88 cm VIO (-40.6% vs Hour-1 8.21 cm), 0.9954x scale, 97.35% vs 5090 FP32 (0.0398 abs-rel), 89.63% on stand75 (28.4 px max disp). On-device K1 fps pending morning safe-run (same W8A8 backbone as 60.44 fps)."
+  },
+  {
+    "approach": "LAS2-S Stock W8A8 per-channel + param_sqnr + head16 [0..128 px] (Zero-K1 TA20 cal, x86 HTP sim)",
+    "runtime": "QNN v2.28 HTP v73 x86 bit-accurate simulator",
+    "unit": "Hexagon NPU (x86 sim)",
+    "input": "rectified",
+    "resolution": "544x448",
+    "abs_rel_vs_vio": 0.0948,
+    "vio_med_err_cm": 5.24,
+    "vs_ffs_d125": 0.9461,
+    "vs_fp32_d125": 0.9729,
+    "verdict": "Branch A zero-K1 winner (5.24 cm VIO, 94.61% vs FFS, 89.13% VIO d<1.25, ready for morning K1 safe-run)",
+    "note": "9.12 MB ctx, 0 spill, InstanceNorm2d preserved, 100% ZERO-K1 TartanAir-20 calibration. 5.24 cm VIO (0.9959x scale), 97.29% vs 5090 FP32, 94.61% vs FFS (exceeds 5090 FP32 LAS2-S 94.21%), 89.34% on unseen stand75 (31.8 px max disp). On-device K1 fps pending morning safe-run."
+  },
+  {
+    "approach": "LAS2-S Stock W8A8 + head16 [0..128 px] (per-tensor weights, Zero-K1 TA20 cal, x86 HTP sim)",
     "runtime": "QNN v2.28 HTP v73 x86 bit-accurate simulator (Batched+NoNorm+MulReduce)",
     "unit": "Hexagon NPU (x86 sim)",
     "input": "rectified",
@@ -53,8 +79,8 @@
     "vio_med_err_cm": 5.44,
     "vs_ffs_d125": 0.9411,
     "vs_fp32_d125": 0.9664,
-    "verdict": "Branch A winner (5.44 cm VIO, zero retraining, zero K1 cal, ready for K1 timing)",
-    "note": "9.12 MB ctx, 0 spill, InstanceNorm2d preserved. Only 12 tiny post-cost_agg head tensors (<0.5% FLOPs) in uint16 pinned to [0,1] softmax & [0,128 px] disparity (unclipped to 11.3 cm). Cuts VIO error 33.7% (8.21->5.44 cm, beats full W8A16 5.64 cm!), 0.9934x scale, 88.67% VIO d<1.25, 88.57% on unseen stand75 (33.9 px max disp). K1 FPS pending morning check (same W8A8 backbone as 60.44 fps)."
+    "verdict": "superseded by per-channel + param_sqnr (5.24 cm zero-K1 / 4.88 cm cross-session)",
+    "note": "9.12 MB ctx, 0 spill, InstanceNorm2d preserved. First head16 breakthrough (omitted --use_per_channel_quantization); adding per-channel + param_sqnr improved both daytime_k1 (5.44->5.24 cm) and stand75 (88.57->89.34%)."
   },
   {
     "approach": "LAS2-S BN-QAT ep8 + head16 [0..128 px] (Zero-K1 TA20 cal, x86 HTP sim)",
@@ -82,28 +108,30 @@
     "note": "9.02 MB ctx, 0 spill, InstanceNorm2d preserved; 8 ep TartanAir FFS QAT. Shows monochrome+exposure-jitter augmentation is needed before fine-tuning 1M-pair pretrained LAS2-S on small synthetic sets."
   },
   {
-    "approach": "LAS2-S Mul+ReduceSum + head16 [0..128 px] (448x352 W8A8, x86 HTP sim)",
+    "approach": "LAS2-S Mul+ReduceSum + per-channel + param_sqnr + head16 [0..128 px] (448x352 W8A8, x86 HTP sim)",
     "runtime": "QNN v2.28 HTP v73 x86 bit-accurate simulator",
     "unit": "Hexagon NPU (x86 sim)",
     "input": "rectified",
     "resolution": "448x352",
-    "abs_rel_vs_vio": 0.1251,
-    "vio_med_err_cm": 6.83,
-    "vs_ffs_d125": 0.9139,
-    "verdict": "Branch B ~95 fps tier (beats Hour-1 full-res 8.21 cm at 65% pixels)",
-    "note": "8.58 MB ctx, 0 spill. Proves Mul+ReduceSum avoids the 8-bit Conv1x1 weight drift (6.83 cm vs 17.24 cm w/ Conv1x1)."
+    "abs_rel_vs_vio": 0.1069,
+    "vio_med_err_cm": 5.98,
+    "vs_ffs_d125": 0.9223,
+    "vs_fp32_d125": 0.9552,
+    "verdict": "Branch B 448x352 winner (5.98 cm VIO at 65% pixels; K1 fps pending morning safe-run)",
+    "note": "8.66 MB ctx, 0 spill, 100% zero-K1 ta20 cal. Beats Hour-1 full-res 8.21 cm by 2.23 cm at 65% pixels (0.9890x scale, 87.60% VIO d<1.25, 87.86% on unseen stand75). On-device K1 fps estimated/pending morning safe-run."
   },
   {
-    "approach": "LAS2-S Mul+ReduceSum + head16 [0..128 px] (384x320 W8A8, x86 HTP sim)",
+    "approach": "LAS2-S Mul+ReduceSum + per-channel + param_sqnr + head16 [0..128 px] (384x320 W8A8, x86 HTP sim)",
     "runtime": "QNN v2.28 HTP v73 x86 bit-accurate simulator",
     "unit": "Hexagon NPU (x86 sim)",
     "input": "rectified",
     "resolution": "384x320",
-    "abs_rel_vs_vio": 0.1335,
-    "vio_med_err_cm": 8.17,
-    "vs_ffs_d125": 0.9164,
-    "verdict": "Branch B ~120 fps tier (beats Hour-1 full-res 8.21 cm at 50% pixels)",
-    "note": "8.46 MB ctx, 0 spill. Cuts VIO error from 9.83 cm (out16) & 24.28 cm (Conv1x1 bug) to 8.17 cm (0.9734x scale) at half the pixels of 544x448."
+    "abs_rel_vs_vio": 0.1245,
+    "vio_med_err_cm": 7.07,
+    "vs_ffs_d125": 0.9214,
+    "vs_fp32_d125": 0.9464,
+    "verdict": "Branch B 384x320 winner (7.07 cm VIO at 50% pixels; K1 fps pending morning safe-run)",
+    "note": "8.57 MB ctx, 0 spill, 100% zero-K1 ta20 cal. Cuts VIO error from 9.83 cm (out16) & 24.28 cm (Conv1x1 bug) to 7.07 cm (0.9847x scale, 86.26% on unseen stand75) at half the pixels of 544x448. On-device K1 fps estimated/pending morning safe-run."
   },
   {
     "approach": "ZipStereo-S (544x448 W8A8, QARepBlock + D=32, burst & power_saver)",
