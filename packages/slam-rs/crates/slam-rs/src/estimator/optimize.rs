@@ -332,7 +332,10 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 }
                 timings.solver_ns += duration_ns(mark);
 
-                ba.backup();
+                // Rejection restores this same linearization point without consuming the backup.
+                if backtrack == 0 {
+                    ba.backup();
+                }
 
                 // D13: negate, then back-substitute.
                 let mark: std::time::Instant = std::time::Instant::now();
