@@ -1817,6 +1817,46 @@ cwd = "packages/mast3r-slam"
 description = "Launch MASt3R-SLAM Gradio web UI"
 
 # ═══════════════════════════════════════════════════════════════════════════
+# k1-splat — Booster K1 real-time stereo Gaussian splatting SLAM (Brush/wgpu)
+# ═══════════════════════════════════════════════════════════════════════════
+[feature.k1-splat]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+
+[feature.k1-splat.dependencies]
+brush-src = { path = "recipes/brush-src" }
+python = "3.12.*"
+rust = "1.98.*"
+numpy = "*"
+jaxtyping = "*"
+tyro = ">=0.9.1,<0.10"
+pyserde = ">=0.31.2"
+tomli-w = ">=1.2,<2"
+orjson = ">=3.11,<4"
+
+[feature.k1-splat.pypi-dependencies]
+k1-splat = { path = "packages/k1-splat", editable = true }
+
+[feature.k1-splat.activation]
+scripts = ["packages/k1-splat/activate.sh"]
+
+[feature.k1-splat.activation.env]
+PACKAGE_DIR = "packages/k1-splat"
+PYREFLY_TARGET = "k1_splat tools tests"
+CARGO_PROFILE_DEV_DEBUG = "0"
+CARGO_PROFILE_TEST_DEBUG = "0"
+CARGO_INCREMENTAL = "0"
+
+[feature.k1-splat.tasks.k1-splat-build]
+cmd = "cargo build --release --locked -p k1-splat-cli"
+cwd = "packages/k1-splat"
+description = "Build the k1-splat Vulkan/Metal incremental Brush CLI"
+
+[feature.k1-splat.tasks.k1-splat-rust-tests]
+cmd = "cargo test --release --locked -p k1-splat-core --lib"
+cwd = "packages/k1-splat"
+description = "Run k1-splat-core Rust unit tests"
+
+# ═══════════════════════════════════════════════════════════════════════════
 # gsplat-rust-renderer
 # ═══════════════════════════════════════════════════════════════════════════
 # Native viewer, render, evaluation and training tools share one workspace.
@@ -4959,6 +4999,15 @@ mast3r-slam-dev = { features = [
     "torchcodec",
     "ffmpeg",
 ], solve-group = "mast3r-slam", no-default-feature = true }
+k1-splat = { features = [
+    "k1-splat",
+    "ffmpeg",
+], solve-group = "k1-splat", no-default-feature = true }
+k1-splat-dev = { features = [
+    "k1-splat",
+    "dev",
+    "ffmpeg",
+], solve-group = "k1-splat", no-default-feature = true }
 gsplat-rust-renderer = { features = [
     "gsplat-rust-renderer",
     "ffmpeg",

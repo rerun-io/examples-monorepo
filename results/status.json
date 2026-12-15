@@ -1,19 +1,39 @@
 {
-  "updated_at": "2026-12-14T22:40:00-06:00",
-  "elapsed_minutes": 18,
+  "updated_at": "2026-12-15T00:28:00-06:00",
+  "elapsed_minutes": 125,
   "budget_minutes": 390,
-  "phase": "Step 0 complete: papers identified (Stipple v2 arXiv:2608.00931v2, PERF-GS electronicarts/perf-gs); starting dataset prep & dgx-spark setup",
+  "phase": "COMPLETE — packages/k1-splat gate+CI verified, 4-host benchmarks complete (24 runs in results/runs.json), K1-ready aarch64 Vulkan probe binary staged for Coordinator",
   "branch": "k1/stereo-splat-slam",
   "papers": {
     "stipple_v2": "arXiv:2608.00931v2 (Northoff, de Mayo, Cremers, TUM/MCML, 2026-12-03)",
     "perf_gs": "electronicarts/perf-gs (EA SEED, Vulkan/D3D12 Slang 3DGS in 10s)"
   },
+  "gates": {
+    "k1_splat_dev_gate": "PASS (ruff 0, pyrefly 0, vulture 0, pytest-beartype 10/10)",
+    "monorepo_ci": "PASS (ruff 0, ci/tests 495/495, pixi lock --check OK)",
+    "rust_tests": "PASS (27/27 unit + 6/6 Vulkan GPU fisheye/RT8/photometric, 0 warnings)"
+  },
+  "k1_probe_binary": {
+    "host": "dgx-spark",
+    "path": "/home/pablo/work/k1-splat-release/k1-splat-aarch64-vulkan-k1probe",
+    "size_mb": 103,
+    "sha256": "8e5922225fc8f3ef339d3e069f21d076f5b039a0e5995851ea1ec84f41a94b90",
+    "max_glibc": "GLIBC_2.35",
+    "cuda_deps": 0,
+    "probe_dataset": "/home/pablo/work/k1-splat-release/k1_daytime_probe8"
+  },
   "best_numbers": {
-    "rectified_k1_psnr": null,
-    "fisheye_psnr": null,
-    "best_train_ms_per_step_spark": null,
-    "best_train_ms_per_step_3060": null,
-    "best_train_ms_per_step_5090": null,
-    "k1_adreno_budget_estimate_ms": null
+    "rectified_k1_psnr_db": 33.94,
+    "rectified_k1_ssim": 0.9487,
+    "rectified_k1_lpips": 0.3136,
+    "fisheye_tumvi_kb4_psnr_db": 22.31,
+    "fisheye_tumvi_kb4_coverage_ratio": 2.039,
+    "k1_rt8_coverage_ratio": 1.256,
+    "best_train_ms_per_step_5090": 5.49,
+    "best_train_ms_per_step_3060": 8.69,
+    "best_train_ms_per_step_spark": 11.1,
+    "best_train_ms_per_step_m4_metal": 16.52,
+    "k1_adreno_budget_estimate_ms_10k": 35.8,
+    "k1_adreno_budget_estimate_ms_25k": 46.4
   }
 }

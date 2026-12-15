@@ -1,0 +1,484 @@
+{
+  "rtx5090_vulkan": {
+    "quality": [
+      {
+        "gaussians": 10000,
+        "preset": "quality",
+        "steps": 50,
+        "warmup": 10,
+        "median_ms": 6.807072,
+        "mean_ms": 7.624323280000001,
+        "p95_ms": 12.400276999999999,
+        "num_intersections": 34452.8
+      },
+      {
+        "gaussians": 25000,
+        "preset": "quality",
+        "steps": 50,
+        "warmup": 10,
+        "median_ms": 9.925113,
+        "mean_ms": 10.909589620000002,
+        "p95_ms": 20.013654,
+        "num_intersections": 79153.6
+      },
+      {
+        "gaussians": 50000,
+        "preset": "quality",
+        "steps": 50,
+        "warmup": 10,
+        "median_ms": 15.972077499999997,
+        "mean_ms": 17.20239298,
+        "p95_ms": 30.707826,
+        "num_intersections": 149693.2
+      },
+      {
+        "gaussians": 100000,
+        "preset": "quality",
+        "steps": 50,
+        "warmup": 10,
+        "median_ms": 16.096272,
+        "mean_ms": 17.605025119999993,
+        "p95_ms": 24.993347,
+        "num_intersections": 288832.2
+      }
+    ],
+    "balanced": [
+      {
+        "gaussians": 10000,
+        "preset": "balanced",
+        "steps": 50,
+        "warmup": 10,
+        "median_ms": 22.091514,
+        "mean_ms": 22.603640760000005,
+        "p95_ms": 54.106067,
+        "num_intersections": 34532.4
+      },
+      {
+        "gaussians": 25000,
+        "preset": "balanced",
+        "steps": 50,
+        "warmup": 10,
+        "median_ms": 7.7187355,
+        "mean_ms": 12.899510799999996,
+        "p95_ms": 36.250059,
+        "num_intersections": 79282.0
+      },
+      {
+        "gaussians": 50000,
+        "preset": "balanced",
+        "steps": 50,
+        "warmup": 10,
+        "median_ms": 10.002123000000001,
+        "mean_ms": 14.9190294,
+        "p95_ms": 44.460390000000004,
+        "num_intersections": 150475.0
+      },
+      {
+        "gaussians": 100000,
+        "preset": "balanced",
+        "steps": 50,
+        "warmup": 10,
+        "median_ms": 17.114520499999998,
+        "mean_ms": 21.481529339999998,
+        "p95_ms": 44.620371999999996,
+        "num_intersections": 289971.4
+      }
+    ],
+    "ultrafast": [
+      {
+        "gaussians": 10000,
+        "preset": "ultrafast",
+        "steps": 50,
+        "warmup": 10,
+        "median_ms": 5.3998955,
+        "mean_ms": 5.361761100000001,
+        "p95_ms": 6.794012,
+        "num_intersections": 35614.6
+      },
+      {
+        "gaussians": 25000,
+        "preset": "ultrafast",
+        "steps": 50,
+        "warmup": 10,
+        "median_ms": 5.97804,
+        "mean_ms": 5.99540348,
+        "p95_ms": 7.001633999999999,
+        "num_intersections": 80591.0
+      },
+      {
+        "gaussians": 50000,
+        "preset": "ultrafast",
+        "steps": 50,
+        "warmup": 10,
+        "median_ms": 7.937246999999999,
+        "mean_ms": 7.956348060000002,
+        "p95_ms": 9.424079,
+        "num_intersections": 151524.2
+      },
+      {
+        "gaussians": 100000,
+        "preset": "ultrafast",
+        "steps": 50,
+        "warmup": 10,
+        "median_ms": 11.672285500000001,
+        "mean_ms": 12.09448086,
+        "p95_ms": 16.978784,
+        "num_intersections": 291354.0
+      }
+    ]
+  },
+  "rtx3060_vulkan": {
+    "quality": [
+      {
+        "gaussians": 10000,
+        "preset": "quality",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 10.988268,
+        "mean_ms": 11.031530125,
+        "p95_ms": 11.225953,
+        "num_intersections": 32733.6
+      },
+      {
+        "gaussians": 25000,
+        "preset": "quality",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 16.028982,
+        "mean_ms": 16.093563449999998,
+        "p95_ms": 16.356596,
+        "num_intersections": 76930.4
+      },
+      {
+        "gaussians": 50000,
+        "preset": "quality",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 22.8699,
+        "mean_ms": 22.932193674999997,
+        "p95_ms": 23.373503,
+        "num_intersections": 148081.0
+      },
+      {
+        "gaussians": 100000,
+        "preset": "quality",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 34.17436,
+        "mean_ms": 35.262128624999995,
+        "p95_ms": 34.867429,
+        "num_intersections": 287517.2
+      }
+    ],
+    "balanced": [
+      {
+        "gaussians": 10000,
+        "preset": "balanced",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 9.4563775,
+        "mean_ms": 9.446790375000003,
+        "p95_ms": 9.685126,
+        "num_intersections": 33198.8
+      },
+      {
+        "gaussians": 25000,
+        "preset": "balanced",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 12.4047765,
+        "mean_ms": 12.414045124999998,
+        "p95_ms": 12.753475,
+        "num_intersections": 77519.0
+      },
+      {
+        "gaussians": 50000,
+        "preset": "balanced",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 16.2474215,
+        "mean_ms": 16.2568862,
+        "p95_ms": 16.551942,
+        "num_intersections": 149054.6
+      },
+      {
+        "gaussians": 100000,
+        "preset": "balanced",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 22.919367,
+        "mean_ms": 23.472585300000002,
+        "p95_ms": 23.623300999999998,
+        "num_intersections": 289026.2
+      }
+    ],
+    "ultrafast": [
+      {
+        "gaussians": 10000,
+        "preset": "ultrafast",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 8.312910500000001,
+        "mean_ms": 9.926839950000002,
+        "p95_ms": 21.378134,
+        "num_intersections": 33596.0
+      },
+      {
+        "gaussians": 25000,
+        "preset": "ultrafast",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 10.260289,
+        "mean_ms": 10.394242250000001,
+        "p95_ms": 11.173745,
+        "num_intersections": 79042.8
+      },
+      {
+        "gaussians": 50000,
+        "preset": "ultrafast",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 12.657750499999999,
+        "mean_ms": 12.700723325000002,
+        "p95_ms": 13.035593,
+        "num_intersections": 150422.0
+      },
+      {
+        "gaussians": 100000,
+        "preset": "ultrafast",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 16.8969835,
+        "mean_ms": 17.463781025000007,
+        "p95_ms": 18.332027,
+        "num_intersections": 290285.2
+      }
+    ]
+  },
+  "gb10_aarch64_vulkan_shared": {
+    "quality": [
+      {
+        "gaussians": 10000,
+        "preset": "quality",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 12.597472,
+        "mean_ms": 12.957622400000002,
+        "p95_ms": 16.57819,
+        "num_intersections": 32344.6
+      },
+      {
+        "gaussians": 25000,
+        "preset": "quality",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 16.5917495,
+        "mean_ms": 16.579908050000004,
+        "p95_ms": 19.441891,
+        "num_intersections": 76821.2
+      },
+      {
+        "gaussians": 50000,
+        "preset": "quality",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 18.8844955,
+        "mean_ms": 18.999071975,
+        "p95_ms": 21.94519,
+        "num_intersections": 147764.4
+      },
+      {
+        "gaussians": 100000,
+        "preset": "quality",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 27.456648,
+        "mean_ms": 27.25825815,
+        "p95_ms": 29.662065000000002,
+        "num_intersections": 287545.6
+      }
+    ],
+    "balanced": [
+      {
+        "gaussians": 10000,
+        "preset": "balanced",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 14.031682,
+        "mean_ms": 14.031003649999999,
+        "p95_ms": 16.247579,
+        "num_intersections": 32692.2
+      },
+      {
+        "gaussians": 25000,
+        "preset": "balanced",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 14.250892,
+        "mean_ms": 14.301476099999997,
+        "p95_ms": 16.562476999999998,
+        "num_intersections": 77226.8
+      },
+      {
+        "gaussians": 50000,
+        "preset": "balanced",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 16.733679,
+        "mean_ms": 16.610837075,
+        "p95_ms": 18.915983,
+        "num_intersections": 148687.2
+      },
+      {
+        "gaussians": 100000,
+        "preset": "balanced",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 19.811565,
+        "mean_ms": 19.859669924999995,
+        "p95_ms": 22.431897,
+        "num_intersections": 288803.4
+      }
+    ],
+    "ultrafast": [
+      {
+        "gaussians": 10000,
+        "preset": "ultrafast",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 10.909262,
+        "mean_ms": 10.76423765,
+        "p95_ms": 13.173742,
+        "num_intersections": 33143.8
+      },
+      {
+        "gaussians": 25000,
+        "preset": "ultrafast",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 12.0630865,
+        "mean_ms": 12.469785025000004,
+        "p95_ms": 14.170501,
+        "num_intersections": 78646.0
+      },
+      {
+        "gaussians": 50000,
+        "preset": "ultrafast",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 13.340999499999999,
+        "mean_ms": 13.844039124999998,
+        "p95_ms": 15.802513000000001,
+        "num_intersections": 150121.8
+      },
+      {
+        "gaussians": 100000,
+        "preset": "ultrafast",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 17.280123500000002,
+        "mean_ms": 17.348559974999993,
+        "p95_ms": 20.943094,
+        "num_intersections": 290087.6
+      }
+    ]
+  },
+  "m4_metal": {
+    "quality": [
+      {
+        "gaussians": 10000,
+        "preset": "quality",
+        "steps": 30,
+        "warmup": 8,
+        "median_ms": 10.525729,
+        "mean_ms": 10.893150100000002,
+        "p95_ms": 12.682542,
+        "num_intersections": 30888.0
+      },
+      {
+        "gaussians": 25000,
+        "preset": "quality",
+        "steps": 30,
+        "warmup": 8,
+        "median_ms": 16.8768125,
+        "mean_ms": 16.69823753333333,
+        "p95_ms": 18.7605,
+        "num_intersections": 74600.6
+      },
+      {
+        "gaussians": 50000,
+        "preset": "quality",
+        "steps": 30,
+        "warmup": 8,
+        "median_ms": 20.605145999999998,
+        "mean_ms": 20.713211166666667,
+        "p95_ms": 22.202375,
+        "num_intersections": 145598.8
+      }
+    ],
+    "balanced": [
+      {
+        "gaussians": 10000,
+        "preset": "balanced",
+        "steps": 30,
+        "warmup": 8,
+        "median_ms": 16.9502915,
+        "mean_ms": 17.0776292,
+        "p95_ms": 23.014833,
+        "num_intersections": 31184.0
+      },
+      {
+        "gaussians": 25000,
+        "preset": "balanced",
+        "steps": 30,
+        "warmup": 8,
+        "median_ms": 20.416896,
+        "mean_ms": 20.701763800000002,
+        "p95_ms": 24.401042,
+        "num_intersections": 75640.2
+      },
+      {
+        "gaussians": 50000,
+        "preset": "balanced",
+        "steps": 30,
+        "warmup": 8,
+        "median_ms": 26.132562,
+        "mean_ms": 25.917110966666662,
+        "p95_ms": 28.390833,
+        "num_intersections": 147084.8
+      }
+    ],
+    "ultrafast": [
+      {
+        "gaussians": 10000,
+        "preset": "ultrafast",
+        "steps": 30,
+        "warmup": 8,
+        "median_ms": 16.036,
+        "mean_ms": 14.998619466666668,
+        "p95_ms": 20.025707999999998,
+        "num_intersections": 31261.6
+      },
+      {
+        "gaussians": 25000,
+        "preset": "ultrafast",
+        "steps": 30,
+        "warmup": 8,
+        "median_ms": 21.795958,
+        "mean_ms": 21.403538866666672,
+        "p95_ms": 25.336375,
+        "num_intersections": 76069.4
+      },
+      {
+        "gaussians": 50000,
+        "preset": "ultrafast",
+        "steps": 30,
+        "warmup": 8,
+        "median_ms": 25.5542085,
+        "mean_ms": 25.244601400000008,
+        "p95_ms": 27.541791999999997,
+        "num_intersections": 148490.8
+      }
+    ]
+  }
+}

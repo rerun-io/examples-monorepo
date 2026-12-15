@@ -121,7 +121,7 @@ class _RunsJson(JsonDeserializer):
 
     @classmethod
     def deserialize(cls, data: str | bytes, **opts: object) -> list[object]:
-        rows: object = super().deserialize(data, **opts)
+        rows: object = super(cls, cls).deserialize(data, **opts)
         if not isinstance(rows, list):
             raise ValueError("Expected a JSON array of run records")
         required: set[str] = {field.name for field in fields(RunMetricsReport)}
