@@ -31,7 +31,6 @@ pub(crate) const fn camera_params_start(model: u32) -> usize {
     PARAM_HEADER + parameter_count(model)
 }
 
-use crate::frontend::selection::{ping_pong_dst, ping_pong_src, selected_xy_slots_in_bounds};
 use cubecl::prelude::*;
 use kornia_staging_gpu::kernels::finite::is_finite;
 
@@ -39,18 +38,6 @@ use kornia_staging_gpu::kernels::finite::is_finite;
 pub(crate) const FUSED_SELECT_MAX_CELLS: usize = 1024;
 const WINNER_BITS: usize = FUSED_SELECT_MAX_CELLS.ilog2() as usize + 1;
 const WINNER_MASK: usize = (1 << WINNER_BITS) - 1;
-
-// Runtime device values cannot call the Rust const fn. Keep this in sync
-// with frontend::selection::onewait_budget_safe (compared in tests below).
-#[cube]
-#[allow(clippy::implicit_saturating_sub)]
-fn onewait_budget_safe_cube(capacity: usize, survivors: usize) -> usize {
-    if survivors < capacity {
-        capacity - survivors
-    } else {
-        0usize
-    }
-}
 
 // The test harness also launches the selection step alone to probe invalid grids.
 #[cfg_attr(test, cube(launch_unchecked))]
@@ -129,9 +116,8 @@ pub(crate) fn occupancy_and_select(
     }
     // Scan both counts together. At most 1024 winners fit in the low 11 bits,
     // so no prefix carries into the survivor count (at most 262140 KLT tracks).
-    // Keep the shared ping-pong indexing and a single rolled barrier loop.
-    let half = comptime!(ping_pong_src(1, 0) as usize);
-    let mut prefix = Shared::<[usize]>::new_slice(comptime!(ping_pong_dst(0, 63) as usize + 1));
+    let half = 64usize;
+    let mut prefix = Shared::<[usize]>::new_slice(128usize);
     prefix[unit] = (local_survivors << WINNER_BITS) | count_local;
     sync_cube();
     for step in 0..6usize {
@@ -144,7 +130,7 @@ pub(crate) fn occupancy_and_select(
         prefix[half - src + unit] = sum;
         sync_cube();
     }
-    let total = prefix[comptime!(ping_pong_dst(5, 63) as usize)];
+    let total = prefix[63usize];
     let survivors = total >> WINNER_BITS;
     let ratio = params[1usize];
     let skip = is_finite(ratio)
@@ -152,7 +138,10 @@ pub(crate) fn occupancy_and_select(
         && params[2usize] != 0.0f32
         && f32::cast_from(survivors) >= ratio * params[2usize];
     let cap = usize::cast_from(params[3usize]);
-    let budget = select(skip, 0usize, onewait_budget_safe_cube(cap, survivors));
+    let mut budget = 0usize;
+    if !skip && survivors < cap {
+        budget = cap - survivors;
+    }
     if unit == 0usize {
         selected[0usize] = f32::cast_from(min(total & WINNER_MASK, budget));
     }
@@ -170,10 +159,7 @@ pub(crate) fn occupancy_and_select(
 }
 
 // Count + XY slots, occupancy and scan together fit in the 16 KiB minimum.
-const MAX_SELECTED: usize = {
-    let n = FUSED_SELECT_MAX_CELLS as u32;
-    selected_xy_slots_in_bounds(n - 1, n, n) as usize + 2
-};
+const MAX_SELECTED: usize = 1 + 2 * FUSED_SELECT_MAX_CELLS;
 
 /// One workgroup produces all camera records. Redistribute the compacted
 /// points after the scan so a sparse range cannot serialize the projections.
@@ -633,7 +619,6 @@ mod tests {
     #[test]
     #[allow(unsafe_code)]
     fn onewait_saturates_the_budget_when_survivors_exceed_capacity() {
-        use crate::frontend::selection::onewait_budget_safe;
         use kornia_staging_gpu::GpuRuntime;
 
         let client = gpu_client().unwrap();
@@ -675,7 +660,7 @@ mod tests {
             let budget = if cells == oversized {
                 0
             } else {
-                onewait_budget_safe(capacity, survivors)
+                usize::saturating_sub(capacity, survivors)
             };
             assert_eq!(actual[0], budget as f32, "capacity {capacity}");
             assert_eq!(actual[1], if budget == 0 { -1. } else { 50. });

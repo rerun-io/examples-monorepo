@@ -294,15 +294,10 @@ impl PixelSource {
         Ok((
             slot(frame, current)?,
             need_next
-                .then(|| slot(frame + 1, ring_next_index(current, STREAM_SLOTS)))
+                .then(|| slot(frame + 1, (frame + 1) % STREAM_SLOTS))
                 .transpose()?,
         ))
     }
-}
-
-/// Advance one position, restarting at zero for an empty or stale index.
-const fn ring_next_index(idx: usize, cap: usize) -> usize {
-    if cap > 0 && idx < cap - 1 { idx + 1 } else { 0 }
 }
 
 /// Fully prepared inputs; neither loader does any work inside the replay clock.
@@ -891,12 +886,5 @@ mod tests {
     fn trajectory_csv_is_written_w_first() {
         let text = trajectory_csv([(5, [1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0])]);
         assert_eq!(text.lines().nth(1), Some("5,1.0,2.0,3.0,1.0,0.0,0.0,0.0"));
-    }
-
-    #[test]
-    fn ring_wraps_before_overflow() {
-        assert_eq!(ring_next_index(0, 2), 1);
-        assert_eq!(ring_next_index(1, 2), 0);
-        assert_eq!(ring_next_index(usize::MAX, usize::MAX), 0);
     }
 }

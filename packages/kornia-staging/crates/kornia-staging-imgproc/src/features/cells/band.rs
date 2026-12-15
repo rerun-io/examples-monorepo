@@ -317,8 +317,6 @@ impl Tile {
                             raw[col].into(),
                             raw[col + 2].into(),
                             lane as u32,
-                            true,
-                            true,
                         ) == 0
                         {
                             continue;
@@ -536,15 +534,8 @@ impl CpuCornerScan {
                 // Lower scores cannot suppress a survivor of the high pass.
                 let cutoff = threshold.max(FAST_PASS1_THRESHOLD);
                 let mut key = tile.winner([x, y], &tile_scan, cutoff);
-                // The sentinel decodes to score zero. The strongest omitted lane
-                // can score at most the cutoff, including a tie at the cutoff.
-                if threshold < cutoff
-                    && !keys::two_tier_dominance(
-                        keys::unpack_cell_key_score(key),
-                        cutoff.into(),
-                        cutoff.into(),
-                    )
-                {
+                // `winner()` starts at `best = cutoff`, so a non-sentinel key is already > cutoff.
+                if threshold < cutoff && key == NO_CELL_WINNER {
                     key = tile.winner([x, y], &tile_scan, threshold);
                 }
                 *slot = decode_cell_key(key);

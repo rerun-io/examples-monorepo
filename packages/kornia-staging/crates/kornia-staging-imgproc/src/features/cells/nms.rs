@@ -16,17 +16,9 @@ pub const fn nms_3x3_strict(
     (c > n0) & (c > n1) & (c > n2) & (c > n3) & (c > n4) & (c > n5) & (c > n6) & (c > n7)
 }
 
-/// Horizontal suppression within a complete block. Lane is relative to the FAST border.
-pub const fn kept_score_lane(
-    score: u32,
-    left: u32,
-    right: u32,
-    lane: u32,
-    use_filter: bool,
-    in_filtered: bool,
-) -> u32 {
-    let keep = !(use_filter & in_filtered)
-        | (((lane == 0) | (score > left)) & ((lane == 15) | (score > right)));
+/// Horizontal suppression within a filtered 16-lane block. Lane is relative to the FAST border.
+pub const fn kept_score_lane(score: u32, left: u32, right: u32, lane: u32) -> u32 {
+    let keep = ((lane == 0) | (score > left)) & ((lane == 15) | (score > right));
     if keep {
         score
     } else {

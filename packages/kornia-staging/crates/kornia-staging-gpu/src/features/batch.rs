@@ -7,7 +7,6 @@ use cubecl::prelude::*;
 use super::{GpuCornerScan, PendingSelection, SelectionLayout};
 use crate::kernels;
 use kornia_image::ImageSize;
-use kornia_staging_imgproc::features::backend::cell_pixel_in_bounds;
 use kornia_staging_imgproc::features::CellSelect;
 
 #[derive(Clone)]
@@ -81,17 +80,9 @@ impl<R: Runtime> GpuCornerScan<R> {
         // Only batch complete cells. Custom grids with an overhanging
         // rim use the immediate path, which pads that rim.
         let cell = geometry.cell;
-        if !cell_pixel_in_bounds(
-            width.saturating_sub(geometry.x_start),
-            cell,
-            geometry.cells_x - 1,
-            cell - 1,
-        ) || !cell_pixel_in_bounds(
-            height.saturating_sub(geometry.y_start),
-            cell,
-            geometry.cells_y - 1,
-            cell - 1,
-        ) {
+        if geometry.x_start + geometry.cells_x * cell > width
+            || geometry.y_start + geometry.cells_y * cell > height
+        {
             return None;
         }
         let count = end - first;

@@ -1,5 +1,5 @@
 //! Detection-cell geometry, eligibility, masks, and private winner keys.
-use super::geometry::{cell_grid_cells, cell_grid_x_start, cell_pixel_in_bounds};
+use super::geometry::{cell_grid_cells, cell_grid_start};
 use super::FAST_BORDER;
 use kornia_image::ImageSize;
 
@@ -146,7 +146,7 @@ impl CellGrid {
     /// Rejects zero or oversized cells, unrepresentable dimensions and occupancy
     /// above [`MAX_CELLS`]. No allocation is performed.
     pub fn new(width: usize, height: usize, cell: usize) -> Result<Self, CellGridError> {
-        if !cell_pixel_in_bounds(width, cell, 0, 0) || !cell_pixel_in_bounds(height, cell, 0, 0) {
+        if cell == 0 || width < cell || height < cell {
             return Err(CellGridError::InvalidGeometry {
                 width,
                 height,
@@ -166,8 +166,8 @@ impl CellGrid {
                 ceiling: MAX_CELLS,
             });
         }
-        let x_start: usize = cell_grid_x_start(width, cell);
-        let y_start: usize = cell_grid_x_start(height, cell);
+        let x_start: usize = cell_grid_start(width, cell);
+        let y_start: usize = cell_grid_start(height, cell);
         Ok(Self {
             cell,
             x_start,

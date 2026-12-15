@@ -1,4 +1,4 @@
-//! Pyramid level dimensions, reflect-101 border indexing, and NEON row bounds.
+//! Pyramid level dimensions and reflect-101 border indexing.
 
 /// Geometry only. For N reductions the smallest source is level N-1.
 pub const fn pyramid_level_fits(width: usize, height: usize, levels: usize) -> bool {
@@ -10,11 +10,6 @@ pub const fn pyramid_level_fits(width: usize, height: usize, levels: usize) -> b
     }
     let shift = levels - 1;
     (width >> shift >= 3) & (height >> shift >= 3)
-}
-
-/// Floor-halved side length.
-pub const fn pyramid_next_dim(dim: usize) -> usize {
-    dim / 2
 }
 
 /// Raw tile row is the signed source coordinate plus two. After low
@@ -50,14 +45,4 @@ pub const fn reflect101_low(twice: usize, k: usize) -> usize {
     } else {
         k - twice
     }
-}
-
-/// Exclusive end of the next eight-input deinterleaving load.
-pub const fn neon_pyr_next_load_end(c: u32) -> u32 {
-    2 * c + 14
-}
-
-/// Exclusive end of the four-output pyramid store.
-pub const fn neon_pyr_out_end(c: u32) -> u32 {
-    c + 4
 }

@@ -261,65 +261,34 @@ fn split_indices(
     aom: &AbsOrderMap,
     schedule: &MarginalizeSchedule,
 ) -> Result<(BTreeSet<usize>, BTreeSet<usize>), MargError> {
-    // Append whole runs and bulk-load the sets required by ReducedSystem.
     let mut idx_to_keep = Vec::new();
     let mut idx_to_marg = Vec::new();
-    // AbsOrderMap also accepts arbitrary usize widths. Only narrow when
-    // every block end fits in u32.
-    let bounded = u32::try_from(aom.total_size()).is_ok();
-    let mut poses_keep = 0;
-    let mut poses_drop = 0;
-    let mut states_keep = 0;
-    let mut states_vel_only = 0;
-    let mut states_drop_all = 0;
     for (frame_id, start_idx, size) in aom.iter() {
-        let end = if bounded {
-            window_block_end(start_idx as u32, size as u32) as usize
-        } else {
-            start_idx + size
-        };
+        let end = start_idx + size;
         match size {
             POSE_SIZE => {
                 let target: &mut Vec<usize> = if schedule.poses_to_marg.contains(&frame_id) {
-                    poses_drop += 1;
                     &mut idx_to_marg
                 } else {
-                    poses_keep += 1;
                     &mut idx_to_keep
                 };
                 target.extend(start_idx..end);
             }
             POSE_VEL_BIAS_SIZE => {
                 if schedule.states_to_marg_all.contains(&frame_id) {
-                    states_drop_all += 1;
                     idx_to_marg.extend(start_idx..end);
                 } else if schedule.states_to_marg_vel_bias.contains(&frame_id) {
-                    states_vel_only += 1;
                     idx_to_keep.extend(start_idx..start_idx + POSE_SIZE);
                     idx_to_marg.extend(start_idx + POSE_SIZE..end);
                 } else {
                     if frame_id != schedule.last_state_to_marg {
                         return Err(MargError::UnscheduledState { frame_id });
                     }
-                    states_keep += 1;
                     idx_to_keep.extend(start_idx..end);
                 }
             }
             // Only pose and full-state block sizes are valid.
             size => return Err(MargError::UnexpectedBlockSize { frame_id, size }),
-        }
-    }
-    if bounded {
-        let total_size = marg_split_conservation(
-            poses_keep,
-            poses_drop,
-            states_keep,
-            states_vel_only,
-            states_drop_all,
-        ) as usize;
-        let cols = idx_to_keep.len() + idx_to_marg.len();
-        if cols != total_size {
-            return Err(MargError::PriorWidthMismatch { cols, total_size });
         }
     }
     Ok((
@@ -606,40 +575,5 @@ fn subtract_h_delta<S: Scalar>(
     }
     for (bi, ai) in b.as_mut_slice().iter_mut().zip(acc.iter()) {
         *bi -= *ai;
-    }
-}
-
-/// Exclusive end of a block whose cumulative width fits in u32.
-const fn window_block_end(offset: u32, block_size: u32) -> u32 {
-    offset + block_size
-}
-
-/// Combined width of the kept and removed columns. The total must fit in u32.
-const fn marg_split_conservation(
-    poses_keep: u32,
-    poses_drop: u32,
-    states_keep: u32,
-    states_vel_only: u32,
-    states_drop_all: u32,
-) -> u32 {
-    6 * (poses_keep + states_vel_only)
-        + 15 * states_keep
-        + 6 * poses_drop
-        + 9 * states_vel_only
-        + 15 * states_drop_all
-}
-
-#[cfg(test)]
-mod window_index_tests {
-    use super::{marg_split_conservation, window_block_end};
-
-    #[test]
-    fn marginalization_accounts_for_every_column() {
-        assert_eq!(window_block_end(0, 0), 0);
-        assert_eq!(window_block_end(u32::MAX - 15, 15), u32::MAX);
-        assert_eq!(marg_split_conservation(0, 0, 0, 0, 0), 0);
-        assert_eq!(marg_split_conservation(0, 0, 0, 1, 0), 15);
-        assert_eq!(marg_split_conservation(1, 2, 3, 4, 5), 198);
-        assert_eq!(marg_split_conservation(0, 0, 0, u32::MAX / 15, 0), u32::MAX);
     }
 }

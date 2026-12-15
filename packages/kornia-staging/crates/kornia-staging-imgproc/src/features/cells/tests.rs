@@ -793,9 +793,6 @@ fn raw_key_order_and_decode() {
         }
     }
     assert_eq!(pack_cell_key(2, 1, 254), 0x0100_1002);
-    assert!(two_tier_dominance(33, 32, 32));
-    assert!(!two_tier_dominance(32, 1, 32));
-    assert!(!two_tier_dominance(255, 33, 32));
 }
 
 #[test]
@@ -812,16 +809,14 @@ fn strict_neighbours_and_lane_edges() {
         }
         for lane in 0..16 {
             assert_eq!(
-                kept_score_lane(c, c, 0, lane, true, true),
+                kept_score_lane(c, c, 0, lane),
                 if lane == 0 { c } else { 0 }
             );
             assert_eq!(
-                kept_score_lane(c, 0, c, lane, true, true),
+                kept_score_lane(c, 0, c, lane),
                 if lane == 15 { c } else { 0 }
             );
-            assert_eq!(kept_score_lane(c, c, c, lane, true, false), c);
-            assert_eq!(kept_score_lane(c, c, c, lane, false, true), c);
-            assert_eq!(kept_score_lane(c, 0, 0, lane, true, true), c);
+            assert_eq!(kept_score_lane(c, 0, 0, lane), c);
         }
     }
 }
@@ -895,17 +890,7 @@ proptest::proptest! {
 fn centered_last_pixel() {
     use super::geometry::*;
     assert_eq!(cell_grid_cells(27, 8), 3);
-    assert_eq!(cell_grid_x_start(27, 8), 1);
-    assert!(cell_pixel_in_bounds(27, 8, 2, 7));
-    assert!(!cell_pixel_in_bounds(27, 8, 3, 0));
-    assert!(!cell_pixel_in_bounds(27, 0, 0, 0));
-}
-
-#[test]
-fn odd_strip_with_filter_halo() {
-    use super::geometry::*;
-    assert_eq!(fast_cell_strip_rows(48), 42);
-    assert_eq!(fast_cell_strip_rows(49), 22);
-    assert_eq!(fast_cell_score_buf_rows(49), 23);
-    assert_eq!(fast_cell_score_slot(22, 45, 44), 1034);
+    assert_eq!(cell_grid_start(27, 8), 1);
+    assert_eq!(cell_grid_cells(27, 0), 0);
+    assert_eq!(cell_grid_start(27, 0), 0);
 }

@@ -5,7 +5,6 @@ use crate::duration_ns;
 use crate::frontend::detect::FrameCornerScan;
 use crate::frontend::input::FrameImages;
 use crate::frontend::parallel::WorkPool;
-use crate::frontend::selection::onewait_budget_safe;
 use crate::frontend::stages::FrameStages;
 use crate::types::KeypointId;
 use kornia_staging_imgproc::features::{
@@ -106,7 +105,9 @@ impl<
                       out: &mut CenteredCellKeypoints| {
             out.corners.clear();
             out.responses.clear();
-            let budget = onewait_budget_safe(options.max_keypoints, frame.cameras[camera].len());
+            let budget = options
+                .max_keypoints
+                .saturating_sub(frame.cameras[camera].len());
             if budget == 0 {
                 return Ok(());
             }

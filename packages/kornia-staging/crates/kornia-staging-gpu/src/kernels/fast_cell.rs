@@ -4,15 +4,33 @@ use super::{
     layout::Buffer,
 };
 use cubecl::prelude::*;
-use kornia_staging_imgproc::features::backend::{
-    fast_cell_score_buf_rows, fast_cell_score_slot, fast_cell_strip_rows,
-};
 
 const UNITS: usize = 128;
 const BORDER: usize = kornia_staging_imgproc::features::FAST_BORDER;
 const EDGE: f32 = kornia_staging_imgproc::features::EDGE_THRESHOLD;
 const FILTER_LANES: usize = kornia_staging_imgproc::features::backend::FAST_FILTER_LANES;
 const FILTER_LAST: usize = FILTER_LANES - 1;
+const STRIP_SPLIT_CELL: usize = 48;
+
+/// Rows owned by a strip, splitting cells above 48px in two so shared memory stays <= 4 KiB on Mali-G610.
+const fn fast_cell_strip_rows(cell: usize) -> usize {
+    let side = cell.saturating_sub(2 * BORDER);
+    if cell <= STRIP_SPLIT_CELL {
+        side
+    } else {
+        side.div_ceil(2)
+    }
+}
+
+/// Rows of packed scores including one shared boundary row for split cells.
+const fn fast_cell_score_buf_rows(cell: usize) -> usize {
+    let side = cell.saturating_sub(2 * BORDER);
+    if cell <= STRIP_SPLIT_CELL {
+        side
+    } else {
+        side.div_ceil(2) + 1
+    }
+}
 
 #[cube]
 fn tile_pixel(tile: &Shared<[u32]>, slot: usize) -> u32 {
@@ -170,11 +188,8 @@ fn fast_cell_kernel(
     let num_strips = comptime!(side_ct.div_ceil(strip_rows));
     let score_buf_rows = comptime!(fast_cell_score_buf_rows(cell));
     let mut tile = Shared::<[u32]>::new_slice((tile_w * cell).div_ceil(4).max(UNITS));
-    let mut scores = Shared::<[u32]>::new_slice(
-        comptime!(fast_cell_score_slot(score_buf_rows - 1, score_w, score_w - 1) + 1)
-            .div_ceil(4)
-            .max(UNITS),
-    );
+    let mut scores =
+        Shared::<[u32]>::new_slice(comptime!(score_buf_rows * score_w).div_ceil(4).max(UNITS));
     for word in range_stepped(unit, (tile_w * cell).div_ceil(4), UNITS) {
         let i0 = word * 4usize;
         let col0 = i0 % tile_w;
@@ -379,9 +394,7 @@ pub(crate) fn cell_shared_bytes(cell: usize) -> usize {
     let side = cell - 2 * BORDER;
     let score_buf_rows = fast_cell_score_buf_rows(cell);
     (((cell + 2) * cell).div_ceil(4).max(UNITS)
-        + (fast_cell_score_slot(score_buf_rows - 1, side + 2, side + 1) + 1)
-            .div_ceil(4)
-            .max(UNITS))
+        + (score_buf_rows * (side + 2)).div_ceil(4).max(UNITS))
         * size_of::<u32>()
 }
 

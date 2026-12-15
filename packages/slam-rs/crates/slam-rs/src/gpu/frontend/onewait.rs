@@ -7,9 +7,6 @@ use cubecl::prelude::*;
 use super::GpuStages;
 use crate::config::MatchingGuessType;
 use crate::frontend::flow::FrontendError;
-use crate::frontend::selection::{
-    col_major_to_row_major, onewait_budget_safe, scan_chunk_size, scan_range_end, scan_range_start,
-};
 use crate::frontend::stages::StereoContext;
 use crate::gpu::{kernels, pyramid::GpuPyramid, submission};
 use kornia_staging_gpu::camera::{DeviceCamera, MODEL_BROWN8};
@@ -224,14 +221,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             state.phase = Phase::Off;
             return Ok(());
         };
-        // Check the greatest key address reached by the 64 contiguous ranges
-        // before dispatching the unchecked kernel. Idle units clamp to n.
-        let (columns, rows) = state.grid.dimensions();
-        let n = state.cells as u32;
-        let chunk = scan_chunk_size(n);
-        let end = scan_range_end(scan_range_start(63, chunk), chunk, n);
-        let last = col_major_to_row_major(end - 1, rows as u32, columns as u32);
-        if end != n || last as usize >= keys[0].size_in_used() as usize / size_of::<u32>() {
+        if state.cells > keys[0].size_in_used() as usize / size_of::<u32>() {
             return Err(GpuError::DeviceReadFailed {
                 what: "one-wait cell key buffer",
             }
@@ -296,7 +286,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         // Lane zero still holds camera zero's temporal results. Publishing
         // stereo below replaces it, so capture the survivor count once.
         let survivors = self.tracker.result(0).tracked().len();
-        let budget = onewait_budget_safe(self.tracker.capacity(), survivors);
+        let budget = usize::saturating_sub(self.tracker.capacity(), survivors);
         let values = f32::from_bytes(&bytes);
         for (lane, input) in inputs.iter().enumerate() {
             let count = input.positions.len();

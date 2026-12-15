@@ -1,5 +1,5 @@
 //! Exact integer Gaussian downsampling with reusable row scratch.
-use super::geometry::{pyramid_next_dim, reflect101_composed, reflect101_high, reflect101_low};
+use super::geometry::{reflect101_composed, reflect101_high, reflect101_low};
 use kornia_image::{Image, ImageError};
 
 const KERNEL: [i32; 5] = [1, 4, 6, 4, 1];
@@ -35,14 +35,12 @@ pub fn pyrdown_floor_u16(src: &Image<u16, 1>, dst: &mut Image<u16, 1>) -> Result
             3,
         ));
     }
-    if dst.width() != pyramid_next_dim(src.width())
-        || dst.height() != pyramid_next_dim(src.height())
-    {
+    if dst.width() != src.width() / 2 || dst.height() != src.height() / 2 {
         return Err(ImageError::InvalidImageSize(
             dst.width(),
             dst.height(),
-            pyramid_next_dim(src.width()),
-            pyramid_next_dim(src.height()),
+            src.width() / 2,
+            src.height() / 2,
         ));
     }
     let mut scratch = vec![0; src.width()];
@@ -115,7 +113,6 @@ unsafe fn filter_row(rows: [&[u16]; 5], band: &mut [i32], out: &mut [u16]) -> (u
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 unsafe fn filter_row(rows: [&[u16]; 5], band: &mut [i32], out: &mut [u16]) -> (usize, usize) {
-    use super::geometry::{neon_pyr_next_load_end, neon_pyr_out_end};
     use core::arch::aarch64::*;
     let mut x = 0;
     let mut c = 1;
@@ -138,11 +135,9 @@ unsafe fn filter_row(rows: [&[u16]; 5], band: &mut [i32], out: &mut [u16]) -> (u
         }
         // Adjacent windows share eight inputs. Keep even and odd columns
         // in registers so only one new deinterleaving load is needed.
-        if x >= 16 && x <= (u32::MAX - 8) as usize {
+        if x >= 16 {
             let mut current = vld2q_s32(band.as_ptr());
-            while neon_pyr_next_load_end(c as u32) as usize <= x
-                && neon_pyr_out_end(c as u32) as usize <= out.len()
-            {
+            while 2 * c + 14 <= x && c + 4 <= out.len() {
                 let next = vld2q_s32(band.as_ptr().add(2 * c + 6));
                 let sum = kernel(
                     current.0,

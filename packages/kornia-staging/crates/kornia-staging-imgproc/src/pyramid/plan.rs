@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use kornia_image::{Image, ImageSize};
 
-use super::geometry::{pyramid_level_fits, pyramid_next_dim};
+use super::geometry::pyramid_level_fits;
 use super::u16::pyrdown_floor_u16_with_scratch;
 
 /// Opaque identity of one complete pyramid build.
@@ -136,8 +136,8 @@ impl PyramidPlanU16 {
             let level = Image::new(ImageSize { width, height }, vec![0u16; width * height])
                 .map_err(|_| PyramidPlanError::LayoutOverflow { width, height })?;
             levels.push(level);
-            width = pyramid_next_dim(width);
-            height = pyramid_next_dim(height);
+            width /= 2;
+            height /= 2;
         }
         Ok(Self {
             levels,

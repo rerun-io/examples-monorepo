@@ -18,5 +18,3 @@ pub mod input;
 pub mod detect;
 
 pub mod masks;
-
-pub mod selection;

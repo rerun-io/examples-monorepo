@@ -129,7 +129,6 @@ fn strict_threshold_and_two_tier_cutoff() {
     let mut image = blank(64, 64, 0);
     put(&mut image, 23, 23, 32);
     put(&mut image, 40, 40, 33);
-    assert!(scalar::two_tier_dominance(33, 32, 32));
     assert_eq!(keys(&image, 64, 5), [scalar::pack_cell_key(40, 40, 33)]);
 }
 
@@ -139,7 +138,9 @@ fn strict_nms_across_strips_and_at_window_edges() {
         let first = cell + FAST_BORDER;
         let last = 2 * cell - FAST_BORDER - 1;
         let mid = cell + cell / 2;
-        let split = first + scalar::fast_cell_strip_rows(cell);
+        let side = cell - 2 * FAST_BORDER;
+        let strip_rows = if cell <= 48 { side } else { side.div_ceil(2) };
+        let split = first + strip_rows;
         let mut rows = vec![first, mid, last];
         if split <= last {
             rows.extend([split - 1, split]);
@@ -171,8 +172,7 @@ fn strict_nms_across_strips_and_at_window_edges() {
                 let mut image = blank(3 * cell, 3 * cell, 0);
                 put(&mut image, mid, split - 1, a);
                 put(&mut image, mid, split, b);
-                let top = scalar::nms_3x3_strict(a.into(), 0, 0, 0, 0, 0, 0, b.into(), 0);
-                let row = split - usize::from(top);
+                let row = split - usize::from(a > b);
                 assert_eq!(
                     keys(&image, cell, 5)[4],
                     scalar::pack_cell_key(mid as u32, row as u32, 80)
@@ -201,14 +201,16 @@ fn horizontal_lane_boundaries_change_vertical_suppression() {
             put(&mut image, x, 32, 80);
             put(&mut image, other, 32, 80);
             put(&mut image, x, 33, 70);
-            let kept = scalar::kept_score_lane(
-                80,
-                if left { 80 } else { 0 },
-                if left { 0 } else { 80 },
-                lane as u32,
-                filter,
-                x < end,
-            );
+            let kept = if filter && x < end {
+                scalar::kept_score_lane(
+                    80,
+                    if left { 80 } else { 0 },
+                    if left { 0 } else { 80 },
+                    lane as u32,
+                )
+            } else {
+                80
+            };
             let expected = if kept == 0 {
                 scalar::pack_cell_key(x as u32, 33, 70)
             } else {

@@ -133,7 +133,6 @@ impl<R: Runtime> GpuPyramid<R> {
         let layout_error = || PyramidPlanError::LayoutOverflow { width, height };
         let mut levels: Vec<Level> = Vec::with_capacity(num_levels + 1);
         let mut lengths: [usize; 2] = [0, 0];
-        use kornia_staging_imgproc::pyramid::geometry::pyramid_next_dim;
         let (mut level_width, mut level_height) = (width, height);
         for level in 0..=num_levels {
             let odd: bool = level % 2 == 1;
@@ -148,8 +147,8 @@ impl<R: Runtime> GpuPyramid<R> {
             *slot = slot
                 .checked_add(level_width * level_height)
                 .ok_or_else(layout_error)?;
-            level_width = pyramid_next_dim(level_width);
-            level_height = pyramid_next_dim(level_height);
+            level_width /= 2;
+            level_height /= 2;
         }
 
         for pixels in lengths {
