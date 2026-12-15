@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-15T13:45:34.107930-06:00",
+  "generated_at": "2026-12-15T13:55:31.977488-06:00",
   "codebase_and_brush_audit": {
     "stipple_final_repo_public": false,
     "stipple_prerelease_branches_public": true,
@@ -3706,5 +3706,361 @@
       "camera_model": "kb4",
       "resolution": "512x512"
     }
-  ]
+  ],
+  "masked_rescore_all6": {
+    "masks": {
+      "EV201": {
+        "short": "EV201",
+        "width": 752,
+        "height": 480,
+        "center_p99": 255.0,
+        "p99_thresh": 60.0,
+        "valid_pct": 100.0,
+        "masked_pct": 0.0,
+        "mask_path": "/mnt/nas/ssd-8tb/scratch/stipple-compare/datasets/EV/V2_01_easy/lens_mask.png"
+      },
+      "EMH02": {
+        "short": "EMH02",
+        "width": 752,
+        "height": 480,
+        "center_p99": 255.0,
+        "p99_thresh": 60.0,
+        "valid_pct": 100.0,
+        "masked_pct": 0.0,
+        "mask_path": "/mnt/nas/ssd-8tb/scratch/stipple-compare/datasets/EMH/MH_02_easy/lens_mask.png"
+      },
+      "MIO07": {
+        "short": "MIO07",
+        "width": 960,
+        "height": 960,
+        "center_p99": 184.7,
+        "p99_thresh": 51.7,
+        "valid_pct": 85.63,
+        "masked_pct": 14.37,
+        "mask_path": "/mnt/nas/ssd-8tb/scratch/stipple-compare/datasets/MI/MIO07_mapping_easy/lens_mask.png"
+      },
+      "MGO07": {
+        "short": "MGO07",
+        "width": 480,
+        "height": 640,
+        "center_p99": 255.0,
+        "p99_thresh": 60.0,
+        "valid_pct": 90.54,
+        "masked_pct": 9.46,
+        "mask_path": "/mnt/nas/ssd-8tb/scratch/stipple-compare/datasets/MG/MGO07_mapping_easy/lens_mask.png"
+      },
+      "MOO07": {
+        "short": "MOO07",
+        "width": 640,
+        "height": 480,
+        "center_p99": 249.0,
+        "p99_thresh": 60.0,
+        "valid_pct": 96.7,
+        "masked_pct": 3.3,
+        "mask_path": "/mnt/nas/ssd-8tb/scratch/stipple-compare/datasets/MO/MOO07_mapping_easy/lens_mask.png"
+      },
+      "TR1": {
+        "short": "TR1",
+        "width": 512,
+        "height": 512,
+        "center_p99": 147.9,
+        "p99_thresh": 41.4,
+        "valid_pct": 98.26,
+        "masked_pct": 1.74,
+        "mask_path": "/mnt/nas/ssd-8tb/scratch/stipple-compare/datasets/TR/room1/lens_mask.png"
+      },
+      "TR2": {
+        "short": "TR2",
+        "width": 512,
+        "height": 512,
+        "center_p99": 153.1,
+        "p99_thresh": 42.9,
+        "valid_pct": 97.9,
+        "masked_pct": 2.1,
+        "mask_path": "/mnt/nas/ssd-8tb/scratch/stipple-compare/datasets/TR/room2/lens_mask.png"
+      }
+    },
+    "scores": {
+      "rtx3060_EV201": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 16.71,
+          "ssim": 0.638,
+          "lpips_alex": 0.227
+        },
+        "masked": {
+          "psnr": 16.71,
+          "ssim": 0.638,
+          "lpips_alex_zero": 0.227,
+          "lpips_alex_spatial": 0.227
+        },
+        "delta_masked_minus_unmasked": {
+          "psnr_db": -0.0,
+          "ssim": 0.0,
+          "lpips_alex_zero": 0.0,
+          "lpips_alex_spatial": 0.0
+        }
+      },
+      "rtx3060_EMH02": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 17.95,
+          "ssim": 0.598,
+          "lpips_alex": 0.226
+        },
+        "masked": {
+          "psnr": 17.95,
+          "ssim": 0.598,
+          "lpips_alex_zero": 0.226,
+          "lpips_alex_spatial": 0.226
+        },
+        "delta_masked_minus_unmasked": {
+          "psnr_db": -0.0,
+          "ssim": 0.0,
+          "lpips_alex_zero": 0.0,
+          "lpips_alex_spatial": 0.0
+        }
+      },
+      "rtx3060_MIO07": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 21.97,
+          "ssim": 0.896,
+          "lpips_alex": 0.228
+        },
+        "masked": {
+          "psnr": 24.65,
+          "ssim": 0.924,
+          "lpips_alex_zero": 0.173,
+          "lpips_alex_spatial": 0.214
+        },
+        "delta_masked_minus_unmasked": {
+          "psnr_db": 2.68,
+          "ssim": 0.028,
+          "lpips_alex_zero": -0.055,
+          "lpips_alex_spatial": -0.015
+        }
+      },
+      "rtx3060_MGO07": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 18.15,
+          "ssim": 0.742,
+          "lpips_alex": 0.325
+        },
+        "masked": {
+          "psnr": 18.6,
+          "ssim": 0.755,
+          "lpips_alex_zero": 0.305,
+          "lpips_alex_spatial": 0.333
+        },
+        "delta_masked_minus_unmasked": {
+          "psnr_db": 0.45,
+          "ssim": 0.013,
+          "lpips_alex_zero": -0.02,
+          "lpips_alex_spatial": 0.008
+        }
+      },
+      "rtx3060_MOO07": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 19.71,
+          "ssim": 0.809,
+          "lpips_alex": 0.276
+        },
+        "masked": {
+          "psnr": 19.7,
+          "ssim": 0.81,
+          "lpips_alex_zero": 0.271,
+          "lpips_alex_spatial": 0.28
+        },
+        "delta_masked_minus_unmasked": {
+          "psnr_db": -0.01,
+          "ssim": 0.001,
+          "lpips_alex_zero": -0.005,
+          "lpips_alex_spatial": 0.004
+        }
+      },
+      "rtx3060_TR1": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 24.11,
+          "ssim": 0.87,
+          "lpips_alex": 0.2
+        },
+        "masked": {
+          "psnr": 24.51,
+          "ssim": 0.876,
+          "lpips_alex_zero": 0.194,
+          "lpips_alex_spatial": 0.2
+        },
+        "delta_masked_minus_unmasked": {
+          "psnr_db": 0.4,
+          "ssim": 0.007,
+          "lpips_alex_zero": -0.006,
+          "lpips_alex_spatial": 0.0
+        }
+      },
+      "rtx3060_TR2": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 25.42,
+          "ssim": 0.879,
+          "lpips_alex": 0.187
+        },
+        "masked": {
+          "psnr": 25.7,
+          "ssim": 0.883,
+          "lpips_alex_zero": 0.181,
+          "lpips_alex_spatial": 0.188
+        },
+        "delta_masked_minus_unmasked": {
+          "psnr_db": 0.27,
+          "ssim": 0.004,
+          "lpips_alex_zero": -0.006,
+          "lpips_alex_spatial": 0.001
+        }
+      },
+      "rtx5090_EV201": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 16.85,
+          "ssim": 0.64,
+          "lpips_alex": 0.211
+        },
+        "masked": {
+          "psnr": 16.85,
+          "ssim": 0.64,
+          "lpips_alex_zero": 0.211,
+          "lpips_alex_spatial": 0.211
+        },
+        "delta_masked_minus_unmasked": {
+          "psnr_db": -0.0,
+          "ssim": 0.0,
+          "lpips_alex_zero": 0.0,
+          "lpips_alex_spatial": 0.0
+        }
+      },
+      "rtx5090_EMH02": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 18.17,
+          "ssim": 0.605,
+          "lpips_alex": 0.2
+        },
+        "masked": {
+          "psnr": 18.17,
+          "ssim": 0.605,
+          "lpips_alex_zero": 0.2,
+          "lpips_alex_spatial": 0.2
+        },
+        "delta_masked_minus_unmasked": {
+          "psnr_db": -0.0,
+          "ssim": 0.0,
+          "lpips_alex_zero": 0.0,
+          "lpips_alex_spatial": 0.0
+        }
+      },
+      "rtx5090_MIO07": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 26.03,
+          "ssim": 0.928,
+          "lpips_alex": 0.172
+        },
+        "masked": {
+          "psnr": 26.62,
+          "ssim": 0.935,
+          "lpips_alex_zero": 0.137,
+          "lpips_alex_spatial": 0.171
+        },
+        "delta_masked_minus_unmasked": {
+          "psnr_db": 0.58,
+          "ssim": 0.008,
+          "lpips_alex_zero": -0.035,
+          "lpips_alex_spatial": -0.002
+        }
+      },
+      "rtx5090_MGO07": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 17.77,
+          "ssim": 0.725,
+          "lpips_alex": 0.32
+        },
+        "masked": {
+          "psnr": 18.12,
+          "ssim": 0.739,
+          "lpips_alex_zero": 0.302,
+          "lpips_alex_spatial": 0.327
+        },
+        "delta_masked_minus_unmasked": {
+          "psnr_db": 0.35,
+          "ssim": 0.014,
+          "lpips_alex_zero": -0.018,
+          "lpips_alex_spatial": 0.007
+        }
+      },
+      "rtx5090_MOO07": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 19.54,
+          "ssim": 0.776,
+          "lpips_alex": 0.269
+        },
+        "masked": {
+          "psnr": 19.54,
+          "ssim": 0.779,
+          "lpips_alex_zero": 0.265,
+          "lpips_alex_spatial": 0.272
+        },
+        "delta_masked_minus_unmasked": {
+          "psnr_db": -0.0,
+          "ssim": 0.002,
+          "lpips_alex_zero": -0.004,
+          "lpips_alex_spatial": 0.003
+        }
+      },
+      "rtx5090_TR1": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 24.89,
+          "ssim": 0.884,
+          "lpips_alex": 0.158
+        },
+        "masked": {
+          "psnr": 25.11,
+          "ssim": 0.889,
+          "lpips_alex_zero": 0.154,
+          "lpips_alex_spatial": 0.158
+        },
+        "delta_masked_minus_unmasked": {
+          "psnr_db": 0.22,
+          "ssim": 0.005,
+          "lpips_alex_zero": -0.004,
+          "lpips_alex_spatial": 0.0
+        }
+      },
+      "rtx5090_TR2": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 26.23,
+          "ssim": 0.89,
+          "lpips_alex": 0.139
+        },
+        "masked": {
+          "psnr": 26.42,
+          "ssim": 0.894,
+          "lpips_alex_zero": 0.135,
+          "lpips_alex_spatial": 0.14
+        },
+        "delta_masked_minus_unmasked": {
+          "psnr_db": 0.19,
+          "ssim": 0.003,
+          "lpips_alex_zero": -0.004,
+          "lpips_alex_spatial": 0.001
+        }
+      }
+    }
+  }
 }
