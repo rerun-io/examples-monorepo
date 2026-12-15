@@ -173,10 +173,13 @@ fn cholesky_solve_body<const USE_SIMD: bool>(a: &mut [f64], rhs: &mut [f64], n: 
     unsafe {
         #[allow(unused_mut)]
         let mut first_pivot = 0;
-        #[cfg(target_arch = "aarch64")]
-        let panels = USE_SIMD && n >= 32;
-        #[cfg(target_arch = "x86_64")]
-        let panels = USE_SIMD && n >= 32 && std::is_x86_feature_detected!("avx512f");
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        let panels = USE_SIMD
+            && n >= 32
+            && matches!(
+                crate::linalg::simd::simd_tier(),
+                crate::linalg::simd::SimdTier::Avx512 | crate::linalg::simd::SimdTier::Neon
+            );
         for j in 0..n {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if panels && j % 4 == 0 && j > 0 {
@@ -270,20 +273,21 @@ unsafe fn cholesky_solve_neon(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool 
 
 #[inline]
 fn cholesky_solve_in_place(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
-    #[cfg(target_arch = "x86_64")]
+    use crate::linalg::simd::{simd_tier, SimdTier};
     #[allow(unsafe_code)]
-    if n > 16 && std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 confirmed by runtime feature detection above.
-        return unsafe { cholesky_solve_avx2(a, rhs, n) };
+    match simd_tier() {
+        #[cfg(target_arch = "x86_64")]
+        SimdTier::Avx2 | SimdTier::Avx512 if n > 16 => {
+            // SAFETY: active SIMD tier guarantees AVX2 support.
+            unsafe { cholesky_solve_avx2(a, rhs, n) }
+        }
+        #[cfg(target_arch = "aarch64")]
+        SimdTier::Neon => {
+            // SAFETY: active SIMD tier guarantees NEON support.
+            unsafe { cholesky_solve_neon(a, rhs, n) }
+        }
+        _ => cholesky_solve_body::<false>(a, rhs, n),
     }
-    #[cfg(target_arch = "aarch64")]
-    #[allow(unsafe_code)]
-    // SAFETY: NEON is part of the AArch64 baseline.
-    unsafe {
-        cholesky_solve_neon(a, rhs, n)
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    cholesky_solve_body::<false>(a, rhs, n)
 }
 
 #[inline]
@@ -430,34 +434,22 @@ fn scaled_cholesky<S: Scalar>(
             );
         }
     };
-    #[cfg(target_arch = "x86_64")]
+    use crate::linalg::simd::{as_f32_slice, simd_tier, SimdTier};
     #[allow(unsafe_code)]
-    if (32..=512).contains(&size)
-        && std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>()
-        && std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx2")
-    {
-        // SAFETY: f32 square input checked by caller, 7 * size fits i32.
-        unsafe {
-            let h_f32 = std::slice::from_raw_parts(h_slice.as_ptr().cast::<f32>(), h_slice.len());
-            scale_lower_f32(h_f32, inv_scales, lower);
+    match (as_f32_slice(h_slice), simd_tier()) {
+        // AVX-512 scatter uses 32-bit indices (`7 * size`), and smaller windows stay faster scalar.
+        #[cfg(target_arch = "x86_64")]
+        (Some(h_f32), SimdTier::Avx512) if (32..=512).contains(&size) => {
+            // SAFETY: active tier guarantees AVX2 + AVX-512F; square input validated by caller.
+            unsafe { scale_lower_f32(h_f32, inv_scales, lower) };
         }
-    } else {
-        scale(lower);
-    }
-    #[cfg(target_arch = "aarch64")]
-    #[allow(unsafe_code)]
-    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
-        // SAFETY: checked square f32 input, NEON is baseline on AArch64.
-        unsafe {
-            let h_f32 = std::slice::from_raw_parts(h_slice.as_ptr().cast::<f32>(), h_slice.len());
-            scale_lower_f32(h_f32, inv_scales, lower);
+        #[cfg(target_arch = "aarch64")]
+        (Some(h_f32), SimdTier::Neon) => {
+            // SAFETY: active tier guarantees NEON; square input validated by caller.
+            unsafe { scale_lower_f32(h_f32, inv_scales, lower) };
         }
-    } else {
-        scale(lower);
+        _ => scale(lower),
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    scale(lower);
     if !cholesky_solve_in_place(lower, rhs, size) {
         return false;
     }
@@ -538,54 +530,64 @@ mod tests {
     use super::*;
     #[test]
     fn scaled_f32_solve_matches_widened_inputs_across_vector_tails() {
-        for n in (15..=19).chain(31..=40).chain(63..=67) {
-            // Unequal triangles exercise symmetrization. A power of two keeps
-            // the damping product identical before and after widening.
-            let h = DMatrix::from_fn(n, n, |i, j| {
-                if i == j {
-                    2.0 + i as f32
-                } else {
-                    (i + 2 * j) as f32 * 0.0001
+        use crate::linalg::simd::{supported_simd_tiers, with_simd_tier_cap};
+        for tier in supported_simd_tiers() {
+            with_simd_tier_cap(tier, || {
+                for n in (15..=19).chain(31..=40).chain(63..=67) {
+                    // Unequal triangles exercise symmetrization. A power of two keeps
+                    // the damping product identical before and after widening.
+                    let h = DMatrix::from_fn(n, n, |i, j| {
+                        if i == j {
+                            2.0 + i as f32
+                        } else {
+                            (i + 2 * j) as f32 * 0.0001
+                        }
+                    });
+                    let b = DVector::from_fn(n, |i, _| (i as f32 - 6.0) * 0.5);
+                    let mut expected = DVector::zeros(n);
+                    let mut actual = DVector::zeros(n);
+                    solve_scaled_damped(
+                        &h.map(f64::from),
+                        &b.map(f64::from),
+                        0.125,
+                        0.0,
+                        &mut expected,
+                    )
+                    .unwrap();
+                    solve_scaled_damped(&h, &b, 0.125, 0.0, &mut actual).unwrap();
+                    assert_eq!(actual, expected.map(|v| v as f32), "tier={tier:?} n={n}");
                 }
             });
-            let b = DVector::from_fn(n, |i, _| (i as f32 - 6.0) * 0.5);
-            let mut expected = DVector::zeros(n);
-            let mut actual = DVector::zeros(n);
-            solve_scaled_damped(
-                &h.map(f64::from),
-                &b.map(f64::from),
-                0.125,
-                0.0,
-                &mut expected,
-            )
-            .unwrap();
-            solve_scaled_damped(&h, &b, 0.125, 0.0, &mut actual).unwrap();
-            assert_eq!(actual, expected.map(|v| v as f32));
         }
     }
 
     #[test]
     fn panel_tails_match_scalar_cholesky() {
-        for n in [32, 33, 58, 75, 87, 96] {
-            // Unit diagonal and zero damping make scaling the identity.
-            let h = DMatrix::from_fn(n, n, |i, j| {
-                if i == j {
-                    1.0
-                } else {
-                    ((i + j) % 17) as f64 * 0.0005
+        use crate::linalg::simd::{supported_simd_tiers, with_simd_tier_cap};
+        for tier in supported_simd_tiers() {
+            with_simd_tier_cap(tier, || {
+                for n in [32, 33, 58, 75, 87, 96] {
+                    // Unit diagonal and zero damping make scaling the identity.
+                    let h = DMatrix::from_fn(n, n, |i, j| {
+                        if i == j {
+                            1.0
+                        } else {
+                            ((i + j) % 17) as f64 * 0.0005
+                        }
+                    });
+                    let b = DVector::from_fn(n, |i, _| i as f64 - 3.0);
+                    let mut expected = b.clone();
+                    let mut lower = h.clone();
+                    assert!(cholesky_solve_body::<false>(
+                        lower.as_mut_slice(),
+                        expected.as_mut_slice(),
+                        n
+                    ));
+                    let mut actual = DVector::zeros(n);
+                    assert_eq!(solve_scaled_damped(&h, &b, 0.0, 0.0, &mut actual), Ok(()));
+                    assert_eq!(actual, expected, "tier={tier:?} n={n}");
                 }
             });
-            let b = DVector::from_fn(n, |i, _| i as f64 - 3.0);
-            let mut expected = b.clone();
-            let mut lower = h.clone();
-            assert!(cholesky_solve_body::<false>(
-                lower.as_mut_slice(),
-                expected.as_mut_slice(),
-                n
-            ));
-            let mut actual = DVector::zeros(n);
-            assert_eq!(solve_scaled_damped(&h, &b, 0.0, 0.0, &mut actual), Ok(()));
-            assert_eq!(actual, expected);
         }
     }
 

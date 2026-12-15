@@ -218,15 +218,17 @@ fn reflect_cols<S: Scalar>(
     }
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(unsafe_code)]
-    if crate::linalg::simd::has_f32_simd::<S>() {
-        // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support.
-        unsafe {
-            let data_f32 =
-                std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f32>(), data.len());
-            let axis_f32 = std::slice::from_raw_parts(axis.as_ptr().cast::<f32>(), axis.len());
-            reflect_cols_simd_f32(data_f32, rows, start_row, axis_f32, spans);
+    if crate::linalg::simd::simd_tier() != crate::linalg::simd::SimdTier::Scalar {
+        if let (Some(data_f32), Some(axis_f32)) = (
+            crate::linalg::simd::as_f32_slice_mut(data),
+            crate::linalg::simd::as_f32_slice(axis),
+        ) {
+            // SAFETY: active SIMD tier guarantees ISA support.
+            unsafe {
+                reflect_cols_simd_f32(data_f32, rows, start_row, axis_f32, spans);
+            }
+            return;
         }
-        return;
     }
     for (c, col) in data.chunks_exact_mut(rows).enumerate() {
         reflect_col(
@@ -321,13 +323,14 @@ unsafe fn make_axis_f32(column: &[f32], axis: &mut [f32]) -> (bool, f32) {
 fn make_axis<S: Scalar>(column: &[S], axis: &mut [S]) -> (bool, S) {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(unsafe_code)]
-    if crate::linalg::simd::has_f32_simd::<S>() {
-        // SAFETY: the SIMD predicate checks the scalar type and ISA.
-        let axis = &mut axis[..column.len()];
-        unsafe {
-            let col = std::slice::from_raw_parts(column.as_ptr().cast(), column.len());
-            let out = std::slice::from_raw_parts_mut(axis.as_mut_ptr().cast(), axis.len());
-            let (active, beta) = make_axis_f32(col, out);
+    if crate::linalg::simd::simd_tier() != crate::linalg::simd::SimdTier::Scalar {
+        let axis_prefix = &mut axis[..column.len()];
+        if let (Some(col), Some(out)) = (
+            crate::linalg::simd::as_f32_slice(column),
+            crate::linalg::simd::as_f32_slice_mut(axis_prefix),
+        ) {
+            // SAFETY: active SIMD tier guarantees ISA support.
+            let (active, beta) = unsafe { make_axis_f32(col, out) };
             return (active, S::from_literal(f64::from(beta)));
         }
     }

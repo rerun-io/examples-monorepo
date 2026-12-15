@@ -456,40 +456,47 @@ fn accumulate_compact_qj<S: Scalar>(
     let m = qj.len();
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(unsafe_code)]
-    if (4..=48).contains(&m) && kornia_staging_algebra::linalg::simd::has_f32_simd::<S>() {
-        use kornia_staging_algebra::linalg::simd::F32x4;
-        assert!(m <= num_rows && active_cols.len() <= compact.len() / num_rows);
-        // SAFETY: the gate checks S == f32 and CPU support. All columns
-        // contain at least m values. The first and last vectors, including
-        // overlapping lanes, lie inside the m-row slice.
-        unsafe {
-            let pose = std::slice::from_raw_parts(pose_inc.as_ptr().cast::<f32>(), pose_inc.len());
-            let dst = std::slice::from_raw_parts_mut(qj.as_mut_ptr().cast::<f32>(), m);
-            let src = compact.as_ptr().cast::<f32>();
-            if m < 8 {
-                let mut lo = F32x4::zero();
-                let mut hi = F32x4::zero();
-                for (i, &col) in active_cols.iter().enumerate() {
-                    let x = F32x4::splat(pose[col]);
-                    let p = src.add(i * num_rows);
-                    lo = F32x4::load(p).mul_add(x, lo);
-                    hi = F32x4::load(p.add(m - 4)).mul_add(x, hi);
+    if (4..=48).contains(&m)
+        && kornia_staging_algebra::linalg::simd::simd_tier()
+            != kornia_staging_algebra::linalg::simd::SimdTier::Scalar
+    {
+        use kornia_staging_algebra::linalg::simd::{as_f32_slice, as_f32_slice_mut, F32x4};
+        if let (Some(pose), Some(dst), Some(compact_f32)) = (
+            as_f32_slice(pose_inc),
+            as_f32_slice_mut(qj),
+            as_f32_slice(compact),
+        ) {
+            assert!(m <= num_rows && active_cols.len() <= compact_f32.len() / num_rows);
+            let src = compact_f32.as_ptr();
+            // SAFETY: active SIMD tier guarantees ISA support. All columns
+            // contain at least m values. The first and last vectors, including
+            // overlapping lanes, lie inside the m-row slice.
+            unsafe {
+                if m < 8 {
+                    let mut lo = F32x4::zero();
+                    let mut hi = F32x4::zero();
+                    for (i, &col) in active_cols.iter().enumerate() {
+                        let x = F32x4::splat(pose[col]);
+                        let p = src.add(i * num_rows);
+                        lo = F32x4::load(p).mul_add(x, lo);
+                        hi = F32x4::load(p.add(m - 4)).mul_add(x, hi);
+                    }
+                    lo.store(dst.as_mut_ptr());
+                    hi.store(dst.as_mut_ptr().add(m - 4));
+                } else {
+                    macro_rules! dispatch {
+                        ($($n:literal),*) => {
+                            match m.div_ceil(8) {
+                                $($n => accumulate_compact_qj_simd_f32::<$n>(src, num_rows, active_cols, pose, dst),)*
+                                _ => unreachable!(),
+                            }
+                        };
+                    }
+                    dispatch!(1, 2, 3, 4, 5, 6);
                 }
-                lo.store(dst.as_mut_ptr());
-                hi.store(dst.as_mut_ptr().add(m - 4));
-            } else {
-                macro_rules! dispatch {
-                    ($($n:literal),*) => {
-                        match m.div_ceil(8) {
-                            $($n => accumulate_compact_qj_simd_f32::<$n>(src, num_rows, active_cols, pose, dst),)*
-                            _ => unreachable!(),
-                        }
-                    };
-                }
-                dispatch!(1, 2, 3, 4, 5, 6);
             }
+            return;
         }
-        return;
     }
     qj.fill(S::zero());
     for (slot, &col) in active_cols.iter().enumerate() {

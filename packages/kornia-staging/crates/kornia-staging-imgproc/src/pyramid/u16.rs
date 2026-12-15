@@ -180,7 +180,11 @@ pub(super) fn pyrdown_floor_u16_with_scratch(
     let pixels = src.as_slice();
     let output = dst.as_slice_mut();
     #[cfg(target_arch = "x86_64")]
-    let simd = is_x86_feature_detected!("avx2");
+    let simd = matches!(
+        kornia_staging_algebra::linalg::simd::simd_tier(),
+        kornia_staging_algebra::linalg::simd::SimdTier::Avx2
+            | kornia_staging_algebra::linalg::simd::SimdTier::Avx512
+    );
     #[cfg(target_arch = "aarch64")]
     let simd = true;
 

@@ -81,27 +81,15 @@ pub(crate) unsafe fn apply_householder_simd_f32(
     stride: usize,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if rows >= 64 && cols >= 4 && std::is_x86_feature_detected!("avx512f") {
+    if rows >= 64 && cols >= 4 && super::simd::simd_tier() == super::simd::SimdTier::Avx512 {
         let full = cols & !3;
         reflect_wide(mat, ax, rows, full, stride);
         if full < cols {
-            reflect_panel::<0>(mat.add(full * stride), ax, rows, cols - full, stride);
+            reflect_panel(mat.add(full * stride), ax, rows, cols - full, stride);
         }
         return;
     }
-    // The three landmark reflectors typically have 2..24 live rows.
-    // Constant lengths let LLVM unroll the SIMD remainder and fold.
-    macro_rules! specialize {
-        ($($n:literal),*) => {
-            match rows {
-                $($n => reflect_panel::<$n>(mat, ax, rows, cols, stride),)*
-                _ => reflect_panel::<0>(mat, ax, rows, cols, stride),
-            }
-        };
-    }
-    specialize!(
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24
-    );
+    reflect_panel(mat, ax, rows, cols, stride);
 }
 
 // Keep the dot and update in the same AVX-512 function for a whole run of
@@ -136,10 +124,7 @@ unsafe fn reflect_wide(mat: *mut f32, ax: *const f32, rows: usize, cols: usize, 
             }
             i += 8;
         }
-        let mut d = fold_four(
-            [0.; 4],
-            acc.map(|v| F32x8::load(&v as *const _ as *const f32).fold_sum_4()),
-        );
+        let mut d = fold_four([0.; 4], acc.map(|v| F32x8::from(v).fold_sum_4()));
         if i + 4 <= rows {
             let x = F32x4::load(ax.add(i));
             d = fold_four(d, cs.map(|p| x.mul(F32x4::load(p.add(i)))));
@@ -212,14 +197,7 @@ unsafe fn fold_four(sums: [f32; 4], columns: [super::simd::F32x4; 4]) -> [f32; 4
 #[allow(unsafe_code)]
 #[inline]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
-unsafe fn reflect_panel<const N: usize>(
-    mat: *mut f32,
-    ax: *const f32,
-    rows: usize,
-    cols: usize,
-    stride: usize,
-) {
-    let rows = if N == 0 { rows } else { N };
+unsafe fn reflect_panel(mat: *mut f32, ax: *const f32, rows: usize, cols: usize, stride: usize) {
     use super::simd::{F32x4, F32x8};
     let mut col = 0usize;
     while col + 4 <= cols {
@@ -319,27 +297,32 @@ pub fn apply_householder_unchecked<S: Scalar>(
     }
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(unsafe_code)]
-    if super::simd::has_f32_simd::<S>() && (rows >= 4 || cols >= 4) {
-        assert!(
-            axis.len() >= rows
-                && (cols == 0
-                    || (cols - 1)
-                        .checked_mul(stride)
-                        .and_then(|off| off.checked_add(rows))
-                        .is_some_and(|end| end <= matrix.len())),
-            "insufficient matrix/axis storage"
-        );
-        // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support; bounds asserted above.
-        unsafe {
-            apply_householder_simd_f32(
-                matrix.as_mut_ptr().cast::<f32>(),
-                axis.as_ptr().cast::<f32>(),
-                rows,
-                cols,
-                stride,
+    if super::simd::simd_tier() != super::simd::SimdTier::Scalar && (rows >= 4 || cols >= 4) {
+        if let (Some(matrix_f32), Some(axis_f32)) = (
+            super::simd::as_f32_slice_mut(matrix),
+            super::simd::as_f32_slice(axis),
+        ) {
+            assert!(
+                axis_f32.len() >= rows
+                    && (cols == 0
+                        || (cols - 1)
+                            .checked_mul(stride)
+                            .and_then(|off| off.checked_add(rows))
+                            .is_some_and(|end| end <= matrix_f32.len())),
+                "insufficient matrix/axis storage"
             );
+            // SAFETY: active SIMD tier is vectorized and bounds are asserted above.
+            unsafe {
+                apply_householder_simd_f32(
+                    matrix_f32.as_mut_ptr(),
+                    axis_f32.as_ptr(),
+                    rows,
+                    cols,
+                    stride,
+                );
+            }
+            return;
         }
-        return;
     }
     let axis = DVectorView::from_slice(&axis[..rows], rows);
     for col in 0..cols {
@@ -674,4 +657,34 @@ mod tests {
     }
     pivot_boundary_properties!(pivot_boundary_f32, f32);
     pivot_boundary_properties!(pivot_boundary_f64, f64);
+
+    #[test]
+    fn householder_simd_tiers_match_scalar_bits_across_tall_and_short_panels() {
+        use super::super::simd::{supported_simd_tiers, with_simd_tier_cap, SimdTier};
+        for &(rows, cols) in &[(5, 6), (17, 9), (64, 8), (83, 11)] {
+            let stride = rows + 3;
+            let mut axis = vec![0.0f32; rows];
+            let col0: Vec<f32> = (0..rows)
+                .map(|r| ((r * 19 + 7) % 41) as f32 * 0.05 - 1.0)
+                .collect();
+            let (active, _) = make_householder_unchecked(&col0, &mut axis);
+            assert!(active);
+            let initial: Vec<f32> = (0..cols * stride)
+                .map(|i| ((i * 29 + 11) % 67) as f32 * 0.03 - 1.0)
+                .collect();
+            let mut expected = initial.clone();
+            with_simd_tier_cap(SimdTier::Scalar, || {
+                apply_householder_unchecked(&mut expected, rows, cols, stride, &axis, true);
+            });
+            for tier in supported_simd_tiers() {
+                let mut actual = initial.clone();
+                with_simd_tier_cap(tier, || {
+                    apply_householder_unchecked(&mut actual, rows, cols, stride, &axis, true);
+                });
+                let got_bits: Vec<u32> = actual.iter().map(|v| v.to_bits()).collect();
+                let want_bits: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(got_bits, want_bits, "tier={tier:?} rows={rows} cols={cols}");
+            }
+        }
+    }
 }

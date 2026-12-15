@@ -79,8 +79,12 @@ fn widen_rows(src: &[u8], stride: usize, width: usize, dst: &mut [u16]) {
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") {
-        // SAFETY: runtime detection above.
+    if matches!(
+        kornia_staging_algebra::linalg::simd::simd_tier(),
+        kornia_staging_algebra::linalg::simd::SimdTier::Avx2
+            | kornia_staging_algebra::linalg::simd::SimdTier::Avx512
+    ) {
+        // SAFETY: active SIMD tier guarantees AVX2 support.
         return unsafe { widen_avx2(src, stride, width, dst) };
     }
     for (source, target) in src.chunks_exact(stride).zip(dst.chunks_exact_mut(width)) {

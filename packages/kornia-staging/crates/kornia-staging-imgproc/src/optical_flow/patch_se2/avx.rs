@@ -5,7 +5,11 @@ use crate::interpolation::U16View;
 use core::arch::x86_64::*;
 #[inline]
 pub(super) fn available() -> bool {
-    is_x86_feature_detected!("avx2")
+    matches!(
+        kornia_staging_algebra::linalg::simd::simd_tier(),
+        kornia_staging_algebra::linalg::simd::SimdTier::Avx2
+            | kornia_staging_algebra::linalg::simd::SimdTier::Avx512
+    )
 }
 
 /// All sealed patterns have 52 taps. The final vector overlaps by four;

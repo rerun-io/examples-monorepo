@@ -147,19 +147,23 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
         } else {
             rows.truncate(total);
         }
-        if self.compact && std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
-            // SAFETY: TypeId guarantees `S == f32`; `rows.len() == nrows * stride`,
-            // `self.storage.len() == col_stride * self.qr.compact_columns()`, and
-            // `live < self.qr.compact_columns()` with `res_col = self.qr.compact_residual_column()`.
-            let ok = unsafe {
-                let src_base = self.storage.as_ptr().cast::<f32>().add(3);
-                let dst_base = rows.as_mut_ptr().cast::<f32>();
-                let res_col = self.qr.compact_residual_column();
-                fill_compact_f32_transpose(
-                    src_base, dst_base, nrows, live, col_stride, stride, res_col,
-                )
-            };
-            return ok.then_some(stride);
+        if self.compact {
+            if let (Some(storage_f32), Some(rows_f32)) = (
+                kornia_staging_algebra::linalg::simd::as_f32_slice(self.storage),
+                kornia_staging_algebra::linalg::simd::as_f32_slice_mut(rows),
+            ) {
+                // SAFETY: `rows_f32.len() == nrows * stride`, `storage_f32.len() == col_stride * compact_columns()`,
+                // and `live < compact_columns()` with `res_col = compact_residual_column()`.
+                let ok = unsafe {
+                    let src_base = storage_f32.as_ptr().add(3);
+                    let dst_base = rows_f32.as_mut_ptr();
+                    let res_col = self.qr.compact_residual_column();
+                    fill_compact_f32_transpose(
+                        src_base, dst_base, nrows, live, col_stride, stride, res_col,
+                    )
+                };
+                return ok.then_some(stride);
+            }
         }
         // Only padding lanes `(live + 1)..stride` need zeroing; live + residual are overwritten below.
         for r in 0..nrows {
@@ -862,7 +866,8 @@ unsafe fn accumulate_chunk_simd_f32(
     b: &mut [f32],
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
-    let avx512 = std::is_x86_feature_detected!("avx512f");
+    let avx512 = kornia_staging_algebra::linalg::simd::simd_tier()
+        == kornia_staging_algebra::linalg::simd::SimdTier::Avx512;
     for block in chunk {
         let columns = block.qr.active_columns();
         let (packed, stride) = if !block.packed.is_empty() {
@@ -909,6 +914,22 @@ unsafe fn accumulate_chunk_simd_f32(
     true
 }
 
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+#[inline(always)]
+fn as_f32_blocks<'a, S: Scalar>(
+    blocks: &'a [DenseBlock<'a, S>],
+) -> Option<&'a [DenseBlock<'a, f32>]> {
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
+        // SAFETY: `TypeId` equality guarantees `S` is `f32`, so `DenseBlock<'a, S>` and `DenseBlock<'a, f32>` are identical types.
+        Some(unsafe {
+            std::mem::transmute::<&'a [DenseBlock<'a, S>], &'a [DenseBlock<'a, f32>]>(blocks)
+        })
+    } else {
+        None
+    }
+}
+
 fn accumulate_chunk_into<S: Scalar>(
     chunk: &[DenseBlock<'_, S>],
     n: usize,
@@ -918,15 +939,20 @@ fn accumulate_chunk_into<S: Scalar>(
 ) -> bool {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(unsafe_code)]
-    if kornia_staging_algebra::linalg::simd::has_f32_simd::<S>() {
-        // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support.
-        return unsafe {
-            let chunk_f32: &[DenseBlock<'_, f32>] = std::mem::transmute(chunk);
-            let rows_f32: &mut Vec<f32> = &mut *std::ptr::from_mut(rows).cast();
-            let h_f32 = std::slice::from_raw_parts_mut(h.as_mut_ptr().cast::<f32>(), h.len());
-            let b_f32 = std::slice::from_raw_parts_mut(b.as_mut_ptr().cast::<f32>(), b.len());
-            accumulate_chunk_simd_f32(chunk_f32, n, rows_f32, h_f32, b_f32)
-        };
+    if kornia_staging_algebra::linalg::simd::simd_tier()
+        != kornia_staging_algebra::linalg::simd::SimdTier::Scalar
+    {
+        if let (Some(chunk_f32), Some(h_f32), Some(b_f32)) = (
+            as_f32_blocks(chunk),
+            kornia_staging_algebra::linalg::simd::as_f32_slice_mut(h),
+            kornia_staging_algebra::linalg::simd::as_f32_slice_mut(b),
+        ) {
+            // SAFETY: active SIMD tier guarantees ISA support and `S == f32` guarantees `Vec<S>` layout equals `Vec<f32>`.
+            return unsafe {
+                let rows_f32: &mut Vec<f32> = &mut *std::ptr::from_mut(rows).cast();
+                accumulate_chunk_simd_f32(chunk_f32, n, rows_f32, h_f32, b_f32)
+            };
+        }
     }
     accumulate_chunk_body(chunk, n, rows, h, b)
 }
@@ -1003,7 +1029,8 @@ fn reduce_pose_panels(
         transposed.resize_with(blocks.len(), Default::default);
     }
     #[cfg(target_arch = "x86_64")]
-    let avx512 = std::is_x86_feature_detected!("avx512f");
+    let avx512 = kornia_staging_algebra::linalg::simd::simd_tier()
+        == kornia_staging_algebra::linalg::simd::SimdTier::Avx512;
     let ok = pool.install(|| {
         if !cached
             && !blocks
@@ -1116,26 +1143,29 @@ impl<S: Scalar> DenseHbWorkspace<S> {
             }
         }
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-        #[allow(unsafe_code)]
         if let Some(tp) = pool.filter(|tp| {
             (32..200).contains(&blocks.len())
                 && tp.current_num_threads() > 1
-                && kornia_staging_algebra::linalg::simd::has_f32_simd::<S>()
+                && kornia_staging_algebra::linalg::simd::simd_tier()
+                    != kornia_staging_algebra::linalg::simd::SimdTier::Scalar
         }) {
-            // SAFETY: the runtime check verifies S == f32 and SIMD availability.
-            let ok = unsafe {
-                reduce_pose_panels(
-                    std::mem::transmute::<&[DenseBlock<'_, S>], &[DenseBlock<'_, f32>]>(blocks),
+            if let (Some(blocks_f32), Some(h_f32), Some(b_f32)) = (
+                as_f32_blocks(blocks),
+                kornia_staging_algebra::linalg::simd::as_f32_slice_mut(h.as_mut_slice()),
+                kornia_staging_algebra::linalg::simd::as_f32_slice_mut(b.as_mut_slice()),
+            ) {
+                let ok = reduce_pose_panels(
+                    blocks_f32,
                     &mut self.transposed,
                     &mut self.panels,
                     &mut self.active_bases,
-                    std::slice::from_raw_parts_mut(h.as_mut_ptr().cast(), n * n),
-                    std::slice::from_raw_parts_mut(b.as_mut_ptr().cast(), n),
+                    h_f32,
+                    b_f32,
                     tp,
-                )
-            };
-            if ok {
-                return Ok(());
+                );
+                if ok {
+                    return Ok(());
+                }
             }
         }
         let n_chunks = if blocks.len() < 200 { 1 } else { FIXED_CHUNKS };
@@ -1288,12 +1318,15 @@ fn contract_rows_k<const K: usize, S: Scalar>(
 ) -> [[S; LANES]; K] {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(unsafe_code)]
-    if kornia_staging_algebra::linalg::simd::has_f32_simd::<S>() {
-        // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support; bounds hold per caller.
-        unsafe {
-            let rows_f32 = std::slice::from_raw_parts(rows.as_ptr().cast::<f32>(), rows.len());
-            let out = contract_rows_k_simd_f32::<K>(rows_f32, stride, slot, lo);
-            return std::mem::transmute_copy(&out);
+    if kornia_staging_algebra::linalg::simd::simd_tier()
+        != kornia_staging_algebra::linalg::simd::SimdTier::Scalar
+    {
+        if let Some(rows_f32) = kornia_staging_algebra::linalg::simd::as_f32_slice(rows) {
+            // SAFETY: active SIMD tier guarantees ISA support; `S == f32` and bounds hold per caller.
+            unsafe {
+                let out = contract_rows_k_simd_f32::<K>(rows_f32, stride, slot, lo);
+                return std::mem::transmute_copy(&out);
+            }
         }
     }
     let mut partial = [[S::zero(); LANES]; K];
@@ -1480,29 +1513,38 @@ mod tests {
         check_reduce_blocks(width, &cached);
         let large: Vec<_> = cached.iter().copied().cycle().take(208).collect();
         check_reduce_blocks(width, &large);
-        // Windows below the four-chunk boundary must preserve the single left fold.
+        // Windows below the four-chunk boundary must preserve the single left fold across every SIMD tier.
+        use kornia_staging_algebra::linalg::simd::{supported_simd_tiers, with_simd_tier_cap};
         let repeated: Vec<_> = blocks.iter().copied().cycle().take(199).collect();
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
             .build()
             .unwrap();
-        for size in [17, 31, 32, 199] {
-            let (mut h, mut b) = (DMatrix::zeros(width, width), DVector::zeros(width));
-            let (mut expected_h, mut expected_b) = (h.clone(), b.clone());
-            let mut workspace = DenseHbWorkspace::default();
-            workspace
-                .reduce_into(
-                    repeated[..size].iter().copied(),
-                    &mut expected_h,
-                    &mut expected_b,
-                )
-                .unwrap();
-            workspace
-                .reduce_blocks_into(&repeated[..size], &mut h, &mut b, Some(&pool))
-                .unwrap();
-            for (v, expected) in h.iter().chain(&b).zip(expected_h.iter().chain(&expected_b)) {
-                assert_eq!(v.to_bits(), expected.to_bits());
-            }
+        for tier in supported_simd_tiers() {
+            with_simd_tier_cap(tier, || {
+                check_reduce_blocks(width, &cached);
+                check_reduce_blocks(width, &large);
+                for size in [17, 31, 32, 199] {
+                    let (mut h, mut b) = (DMatrix::zeros(width, width), DVector::zeros(width));
+                    let (mut expected_h, mut expected_b) = (h.clone(), b.clone());
+                    let mut workspace = DenseHbWorkspace::default();
+                    workspace
+                        .reduce_into(
+                            repeated[..size].iter().copied(),
+                            &mut expected_h,
+                            &mut expected_b,
+                        )
+                        .unwrap();
+                    workspace
+                        .reduce_blocks_into(&repeated[..size], &mut h, &mut b, Some(&pool))
+                        .unwrap();
+                    for (v, expected) in
+                        h.iter().chain(&b).zip(expected_h.iter().chain(&expected_b))
+                    {
+                        assert_eq!(v.to_bits(), expected.to_bits(), "tier={tier:?} size={size}");
+                    }
+                }
+            });
         }
     }
 }
