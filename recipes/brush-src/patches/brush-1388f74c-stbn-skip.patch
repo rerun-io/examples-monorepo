@@ -1,0 +1,146 @@
+--- a/crates/brush-render/src/bwd/kernels/rasterize_backwards.rs
++++ b/crates/brush-render/src/bwd/kernels/rasterize_backwards.rs
+@@ -109,14 +109,17 @@
+     #[comptime] smooth_cutoff: bool,
+ ) {
+     let (tile_id, tile_origin_x, tile_origin_y) = tile_origin(u.tile_bw);
+-    // Only `pix_state` lives in shared memory — it gets read-modify-
+-    // written each iteration (alpha decay) so threads need to see each
+-    // other's writes. The other per-pixel inputs (`v_output`, the alpha
+-    // pre-roll) are read-only post-init and L1-cached, so we re-derive
+-    // them inline in the inner loop. Smaller shared footprint → more
+-    // workgroup occupancy on Apple.
+     let mut pix_state = Shared::new_slice((TILE_SIZE * 4u32) as usize);
+-    load_pixel_state(output, u, tile_origin_x, tile_origin_y, &mut pix_state);
++    let mut ranks = Shared::new_slice(TILE_SIZE as usize);
++    let count = load_pixel_state(
++        output,
++        v_output,
++        u,
++        tile_origin_x,
++        tile_origin_y,
++        &mut pix_state,
++        &mut ranks,
++    );
+     let (range_lo, range_hi) = load_range(tile_offsets, tile_id);
+     let num_splats_in_tile = range_hi - range_lo;
+     let rounds = (num_splats_in_tile + SPLAT_BATCH - 1u32) / SPLAT_BATCH;
+@@ -138,6 +141,8 @@
+             num_splats_in_tile,
+             batch_idx,
+             &mut pix_state,
++            &ranks,
++            count,
+             output,
+             v_output,
+             u,
+@@ -183,22 +188,26 @@
+     )
+ }
+
+-/// Seed `pix_state` with the post-rasterise RGB minus the bg pre-roll
+-/// (so subtracting visited splats walks back to zero) and `T=1`. Pixels
+-/// outside the image area get all-zero state — the inner loop's
+-/// `state_w > 1.0e-4` guard then skips them.
++/// Compact nonzero adjoints in raster order. Each lane owns eight
++/// consecutive pixels. Keep state indexed by the original tile rank.
+ #[cube]
+ fn load_pixel_state(
+     output: &Tensor<f32>,
++    v_output: &Tensor<f32>,
+     u: RasterizeUniforms,
+     tile_origin_x: u32,
+     tile_origin_y: u32,
+     pix_state: &mut Shared<[f32]>,
+-) {
++    ranks: &mut Shared<[u32]>,
++) -> u32 {
++    let mut counts = Shared::new_slice(SPLAT_BATCH as usize);
++    let mut total = Shared::new_slice(1usize);
++    let mut bits = 0u32;
++    let mut n = 0u32;
+     let pixels_per_load = (TILE_SIZE + SPLAT_BATCH - 1u32) / SPLAT_BATCH;
+     let mut p = 0u32;
+     while p < pixels_per_load {
+-        let pix_rank = UNIT_POS + p * SPLAT_BATCH;
++        let pix_rank = UNIT_POS * pixels_per_load + p;
+         if pix_rank < TILE_SIZE {
+             let pix_x = tile_origin_x + pix_rank % TILE_WIDTH;
+             let pix_y = tile_origin_y + pix_rank / TILE_WIDTH;
+@@ -207,6 +216,14 @@
+             if inside {
+                 let pix_id = pix_x + pix_y * u.img_w;
+                 let base = (pix_id * 4u32) as usize;
++                if v_output[base] != 0.0f32
++                    || v_output[base + 1] != 0.0f32
++                    || v_output[base + 2] != 0.0f32
++                    || v_output[base + 3] != 0.0f32
++                {
++                    bits |= 1u32 << p;
++                    n += 1u32;
++                }
+                 let final_r = output[base];
+                 let final_g = output[base + 1];
+                 let final_b = output[base + 2];
+@@ -216,15 +233,27 @@
+                 pix_state[s + 1] = final_g - t_final * u.bg_g;
+                 pix_state[s + 2] = final_b - t_final * u.bg_b;
+                 pix_state[s + 3] = 1.0f32;
+-            } else {
+-                pix_state[s] = 0.0f32;
+-                pix_state[s + 1] = 0.0f32;
+-                pix_state[s + 2] = 0.0f32;
+-                pix_state[s + 3] = 0.0f32;
+             }
+         }
+         p += 1u32;
+     }
++    counts[UNIT_POS as usize] = n;
++    sync_cube();
++    let mut offset = 0u32;
++    for lane in 0u32..UNIT_POS {
++        offset += counts[lane as usize];
++    }
++    if UNIT_POS == SPLAT_BATCH - 1u32 {
++        total[0] = offset + n;
++    }
++    for j in 0u32..pixels_per_load {
++        if (bits & (1u32 << j)) != 0u32 {
++            ranks[offset as usize] = UNIT_POS * pixels_per_load + j;
++            offset += 1u32;
++        }
++    }
++    sync_cube();
++    workgroup_uniform_load(&total[0])
+ }
+
+ #[cube]
+@@ -257,6 +286,8 @@
+     num_splats_in_tile: u32,
+     batch_idx: u32,
+     pix_state: &mut Shared<[f32]>,
++    ranks: &Shared<[u32]>,
++    count: u32,
+     output: &Tensor<f32>,
+     v_output: &Tensor<f32>,
+     u: RasterizeUniforms,
+@@ -272,16 +303,16 @@
+     let clamped_b = max(splat.color_b, 0.0f32);
+
+     let num_splats_this_batch = min(SPLAT_BATCH, num_splats_in_tile - batch_idx * SPLAT_BATCH);
+-    let total_iters = num_splats_this_batch + TILE_SIZE - 1u32;
++    let total_iters = num_splats_this_batch + count - 1u32;
+
+     let mut grad = zero_grad();
+
+     let mut i = 0u32;
+     while i < total_iters {
+-        let active_iter = splat_active && i >= UNIT_POS && (i - UNIT_POS) < TILE_SIZE;
++        let active_iter = splat_active && i >= UNIT_POS && (i - UNIT_POS) < count;
+
+         if active_iter {
+-            let pixel_rank = i - UNIT_POS;
++            let pixel_rank = ranks[(i - UNIT_POS) as usize];
+             let s = (pixel_rank * 4u32) as usize;
+             let state_x = pix_state[s];
+             let state_y = pix_state[s + 1];
