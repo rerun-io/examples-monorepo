@@ -1,0 +1,19 @@
+[package]
+name = "k1-splat-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "k1-splat"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+brush-process.workspace = true
+brush-render.workspace = true
+burn.workspace = true
+clap.workspace = true
+k1-splat-core = { path = "../k1-splat-core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

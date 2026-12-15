@@ -1,0 +1,19 @@
+{
+  "updated_at": "2026-12-14T22:40:00-06:00",
+  "elapsed_minutes": 18,
+  "budget_minutes": 390,
+  "phase": "Step 0 complete: papers identified (Stipple v2 arXiv:2608.00931v2, PERF-GS electronicarts/perf-gs); starting dataset prep & dgx-spark setup",
+  "branch": "k1/stereo-splat-slam",
+  "papers": {
+    "stipple_v2": "arXiv:2608.00931v2 (Northoff, de Mayo, Cremers, TUM/MCML, 2026-12-03)",
+    "perf_gs": "electronicarts/perf-gs (EA SEED, Vulkan/D3D12 Slang 3DGS in 10s)"
+  },
+  "best_numbers": {
+    "rectified_k1_psnr": null,
+    "fisheye_psnr": null,
+    "best_train_ms_per_step_spark": null,
+    "best_train_ms_per_step_3060": null,
+    "best_train_ms_per_step_5090": null,
+    "k1_adreno_budget_estimate_ms": null
+  }
+}

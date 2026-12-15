@@ -1,0 +1,31 @@
+[workspace]
+members = ["crates/*"]
+exclude = ["target/brush-src"]
+resolver = "3"
+
+[workspace.dependencies]
+anyhow = "1.0"
+bytemuck = { version = "1.23", features = ["derive", "min_const_generics"] }
+clap = { version = "4", features = ["derive"] }
+glam = "0.30"
+image = "0.25"
+half = "2.7"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+wgpu = "=30.0.0"
+burn = { git = "https://github.com/tracel-ai/burn", branch = "main", version = "=0.22.0-pre.3", default-features = false, features = ["std", "wgpu"] }
+tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "fs", "sync"] }
+brush-render = { path = "target/brush-src/crates/brush-render" }
+brush-serde = { path = "target/brush-src/crates/brush-serde" }
+brush-loss = { path = "target/brush-src/crates/brush-loss" }
+lpips = { path = "target/brush-src/crates/lpips" }
+brush-process = { path = "target/brush-src/crates/brush-process" }
+brush-train = { path = "target/brush-src/crates/brush-train" }
+brush-dataset = { path = "target/brush-src/crates/brush-dataset" }
+rerun = { version = "0.46", default-features = false }
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
