@@ -1,0 +1,27 @@
+{
+  "npu": {
+    "verdict": "chosen",
+    "evidence": [
+      "Hexagon HTP v73 runs 6.04M-param LiteAnyStereo V2 S at 67.72 fps standalone / 60.62 fps concurrent replay / 59.97 fps LIVE X5 camera (902/902 frames, 0 drops) at full 544x448 alongside k1-slam-rs GPU lane (125-229 Hz, 2.52 mm drift).",
+      "Highest-quality full-res config (544x448 W8A8 pct9995+CLE+out16) hits 63.11 fps standalone / 60.44 fps concurrent replay with 96.1% d<1.25 vs RTX 5090 FP32 and 8.21 cm median error vs 653 VIO landmarks.",
+      "Zero-quantization native HTP FP16 at 320x256 hits 77.57 fps (12.22 ms infer p50, 93.5% d<1.25 vs 5090 FFS).",
+      "Separate silicon from Adreno 740 (nspss thermal zones idle at 76-80 C); full concurrent SLAM+Depth peaks at 95.4-96.2 C CPU and 86.8-87.2 C GPU (well under 97 C / 92 C limits)."
+    ]
+  },
+  "rust": {
+    "verdict": "rejected",
+    "evidence": [
+      "Audited Rust/wgpu Vulkan Census 5x5 + LR shader on K1 Adreno 740 hits 118.8 fps in a 25-frame burst (8.51 ms p50), but spikes Adreno 740 GPU from 83.2 C to 92.3 C thermal abort in 1.31 s even WITHOUT slam-rs running.",
+      "Classical block matching produces only 47.4% valid pixels indoors (49.9% d<1.25 vs 5090 FFS) on textureless walls/carpet.",
+      "Putting neural stereo on Adreno 740 via QNN OpenCL FP16 measured 76.8 ms (12.6 fps) and tripped the 92.3 C GPU abort in <15 frames, while directly contending with slam-rs's Vulkan GPU frontend."
+    ]
+  },
+  "mojo": {
+    "verdict": "rejected",
+    "evidence": [
+      "Studied modular/skills (96224e5), modular/modular main (014cd48d Target/lib/DriverPlugin), and slam-rs/speed10x-mojo-cap-b (mojo2vk.py SPIR-V route): Modular DriverPlugin ships CPU/CUDA/HIP/Metal only with NO Hexagon HTP/QNN backend or compiler target.",
+      "While Pablo's mojo2vk.py -> LLVM 23 SPIR-V 1.6 -> Vulkan runner works on mobile Vulkan GPUs (proven on Mali-G610), targeting K1's Adreno 740 Vulkan GPU suffers the exact same hardware blocker proven by k1_stereo_wgpu and QNN GPU: Adreno 740 dense stereo trips the 92.3 C GPU thermal ceiling in <1.3 s and contends directly with slam-rs.",
+      "Mojo ARM64 NEON static libs could accelerate CPU pre/post-processing, but audited C++17 NEON k1_stereo_qnn already runs pre_p50=0.98 ms and post_p50=1.13 ms completely hidden behind HTP execution."
+    ]
+  }
+}

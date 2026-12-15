@@ -1,0 +1,42 @@
+{
+  "frame_budget_ms": 16.67,
+  "source": "K1 concurrent LIVE 15s (task-569: 902/902 frames, 59.97 fps, 0 drops) + concurrent Replay A1 (task-546: 60.44 fps + 3x 668-frame k1-slam-rs GPU passes @ 176-223 Hz)",
+  "blocks": [
+    {
+      "lane": "Adreno GPU",
+      "label": "slam-rs GPU KLT+FAST (p50)",
+      "kind": "slam",
+      "start_ms": 0.0,
+      "ms": 2.21
+    },
+    {
+      "lane": "CPU",
+      "label": "slam-rs VIO Est/BA (cores 3,6,7)",
+      "kind": "slam",
+      "start_ms": 2.21,
+      "ms": 2.28
+    },
+    {
+      "lane": "CPU",
+      "label": "stereo NEON pack (cores 0,1,2)",
+      "kind": "depth",
+      "start_ms": 0.0,
+      "ms": 0.98
+    },
+    {
+      "lane": "Hexagon NPU",
+      "label": "LAS2-S 544x448 W8A8+CLE (HTP v73, p50)",
+      "kind": "depth",
+      "start_ms": 0.98,
+      "ms": 15.13
+    },
+    {
+      "lane": "CPU",
+      "label": "stereo LUT unpack (cores 0,1,2, overlapped)",
+      "kind": "depth",
+      "start_ms": 16.11,
+      "ms": 1.13
+    }
+  ],
+  "notes": "With --pipeline double-buffering, CPU pack (0.98 ms) and LUT unpack (1.13 ms) run on little cores {0,1,2} overlapped behind Hexagon HTP v73 execution (15.13 ms p50 / 16.46 ms p95), yielding 59.97 fps live (0 drops) while slam-rs runs 125-229 Hz on Adreno 740 Vulkan + big cores {3,6,7} with cores {4,5} untouched."
+}

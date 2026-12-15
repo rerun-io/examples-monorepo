@@ -1,0 +1,14 @@
+{
+  "mode": "xlens_vits_fp32_fisheye_camtype0",
+  "resolution": [
+    546,
+    448
+  ],
+  "rtx5090_p50_ms": 24.01,
+  "matched_vio_pts": 644,
+  "metric_scale": 0.8141,
+  "metric_med_err_cm": 66.68,
+  "metric_abs_rel": 0.478,
+  "metric_d1_25": 36.65,
+  "scale_aligned_abs_rel": 0.3376
+}

@@ -1,0 +1,218 @@
+[
+  {
+    "tag": "las2_s_544x448_w8a8_pct999_cle",
+    "file_mb": 8.93,
+    "top": {
+      "backendId": 6,
+      "buildId": "v2.28.0.241029232508_102474",
+      "coreApiVersion": "2.21.0",
+      "backendApiVersion": "5.28.0",
+      "socVersion": "",
+      "contextBlobVersion": "3.2.0",
+      "contextBlobSize": 8931536,
+      "numContextTensors": 0,
+      "numGraphs": 1,
+      "contextMetadataSize": 8,
+      "soc model": 43
+    },
+    "graph": {
+      "graphName": "las2_s_544x448_w8a8_pct999_cle",
+      "numGraphInputs": 2,
+      "numGraphOutputs": 1,
+      "numUpdateableTensors": 0,
+      "graphBlobInfoSize": 40
+    },
+    "blob": {
+      "version": "QNN_SYSTEM_CONTEXT_HTP_GRAPH_INFO_BLOB_VERSION_V1"
+    }
+  },
+  {
+    "tag": "las2_s_544x448_w8a8_pct9995_cle_out16",
+    "file_mb": 8.94,
+    "top": {
+      "backendId": 6,
+      "buildId": "v2.28.0.241029232508_102474",
+      "coreApiVersion": "2.21.0",
+      "backendApiVersion": "5.28.0",
+      "socVersion": "",
+      "contextBlobVersion": "3.2.0",
+      "contextBlobSize": 8943896,
+      "numContextTensors": 0,
+      "numGraphs": 1,
+      "contextMetadataSize": 8,
+      "soc model": 43
+    },
+    "graph": {
+      "graphName": "las2_s_544x448_w8a8_pct9995_cle_out16",
+      "numGraphInputs": 2,
+      "numGraphOutputs": 1,
+      "numUpdateableTensors": 0,
+      "graphBlobInfoSize": 40
+    },
+    "blob": {
+      "version": "QNN_SYSTEM_CONTEXT_HTP_GRAPH_INFO_BLOB_VERSION_V1"
+    }
+  },
+  {
+    "tag": "las2_s_htp_384x320_d192_w8a16",
+    "file_mb": 9.86,
+    "top": {
+      "backendId": 6,
+      "buildId": "v2.28.0.241029232508_102474",
+      "coreApiVersion": "2.21.0",
+      "backendApiVersion": "5.28.0",
+      "socVersion": "",
+      "contextBlobVersion": "3.2.0",
+      "contextBlobSize": 9863456,
+      "numContextTensors": 0,
+      "numGraphs": 1,
+      "contextMetadataSize": 8,
+      "soc model": 43
+    },
+    "graph": {
+      "graphName": "las2_s_htp_384x320_d192_w8a16",
+      "numGraphInputs": 2,
+      "numGraphOutputs": 1,
+      "numUpdateableTensors": 0,
+      "graphBlobInfoSize": 40
+    },
+    "blob": {
+      "version": "QNN_SYSTEM_CONTEXT_HTP_GRAPH_INFO_BLOB_VERSION_V1"
+    }
+  },
+  {
+    "tag": "las2_s_htp_544x448_d192_w8a16",
+    "file_mb": 12.14,
+    "top": {
+      "backendId": 6,
+      "buildId": "v2.28.0.241029232508_102474",
+      "coreApiVersion": "2.21.0",
+      "backendApiVersion": "5.28.0",
+      "socVersion": "",
+      "contextBlobVersion": "3.2.0",
+      "contextBlobSize": 12140832,
+      "numContextTensors": 0,
+      "numGraphs": 1,
+      "contextMetadataSize": 8,
+      "soc model": 43
+    },
+    "graph": {
+      "graphName": "las2_s_htp_544x448_d192_w8a16",
+      "numGraphInputs": 2,
+      "numGraphOutputs": 1,
+      "numUpdateableTensors": 0,
+      "graphBlobInfoSize": 40
+    },
+    "blob": {
+      "version": "QNN_SYSTEM_CONTEXT_HTP_GRAPH_INFO_BLOB_VERSION_V1"
+    }
+  },
+  {
+    "tag": "las2_s_noin_320x256_d192_fp16",
+    "file_mb": 16.08,
+    "top": {
+      "backendId": 6,
+      "buildId": "v2.28.0.241029232508_102474",
+      "coreApiVersion": "2.21.0",
+      "backendApiVersion": "5.28.0",
+      "socVersion": "",
+      "contextBlobVersion": "3.2.0",
+      "contextBlobSize": 16079192,
+      "numContextTensors": 0,
+      "numGraphs": 1,
+      "contextMetadataSize": 8,
+      "soc model": 43
+    },
+    "graph": {
+      "graphName": "las2_s_noin_320x256_d192_fp16",
+      "numGraphInputs": 2,
+      "numGraphOutputs": 1,
+      "numUpdateableTensors": 0,
+      "graphBlobInfoSize": 40
+    },
+    "blob": {
+      "version": "QNN_SYSTEM_CONTEXT_HTP_GRAPH_INFO_BLOB_VERSION_V1"
+    }
+  },
+  {
+    "tag": "las2_s_noin_352x288_d192_fp16",
+    "file_mb": 16.29,
+    "top": {
+      "backendId": 6,
+      "buildId": "v2.28.0.241029232508_102474",
+      "coreApiVersion": "2.21.0",
+      "backendApiVersion": "5.28.0",
+      "socVersion": "",
+      "contextBlobVersion": "3.2.0",
+      "contextBlobSize": 16288088,
+      "numContextTensors": 0,
+      "numGraphs": 1,
+      "contextMetadataSize": 8,
+      "soc model": 43
+    },
+    "graph": {
+      "graphName": "las2_s_noin_352x288_d192_fp16",
+      "numGraphInputs": 2,
+      "numGraphOutputs": 1,
+      "numUpdateableTensors": 0,
+      "graphBlobInfoSize": 40
+    },
+    "blob": {
+      "version": "QNN_SYSTEM_CONTEXT_HTP_GRAPH_INFO_BLOB_VERSION_V1"
+    }
+  },
+  {
+    "tag": "las2_s_noin_384x320_d192_fp16",
+    "file_mb": 16.34,
+    "top": {
+      "backendId": 6,
+      "buildId": "v2.28.0.241029232508_102474",
+      "coreApiVersion": "2.21.0",
+      "backendApiVersion": "5.28.0",
+      "socVersion": "",
+      "contextBlobVersion": "3.2.0",
+      "contextBlobSize": 16341336,
+      "numContextTensors": 0,
+      "numGraphs": 1,
+      "contextMetadataSize": 8,
+      "soc model": 43
+    },
+    "graph": {
+      "graphName": "las2_s_noin_384x320_d192_fp16",
+      "numGraphInputs": 2,
+      "numGraphOutputs": 1,
+      "numUpdateableTensors": 0,
+      "graphBlobInfoSize": 40
+    },
+    "blob": {
+      "version": "QNN_SYSTEM_CONTEXT_HTP_GRAPH_INFO_BLOB_VERSION_V1"
+    }
+  },
+  {
+    "tag": "las2_m_htp_544x448_d192_w8a8",
+    "file_mb": 13.99,
+    "top": {
+      "backendId": 6,
+      "buildId": "v2.28.0.241029232508_102474",
+      "coreApiVersion": "2.21.0",
+      "backendApiVersion": "5.28.0",
+      "socVersion": "",
+      "contextBlobVersion": "3.2.0",
+      "contextBlobSize": 13985624,
+      "numContextTensors": 0,
+      "numGraphs": 1,
+      "contextMetadataSize": 8,
+      "soc model": 43
+    },
+    "graph": {
+      "graphName": "las2_m_htp_544x448_d192_w8a8",
+      "numGraphInputs": 2,
+      "numGraphOutputs": 1,
+      "numUpdateableTensors": 0,
+      "graphBlobInfoSize": 40
+    },
+    "blob": {
+      "version": "QNN_SYSTEM_CONTEXT_HTP_GRAPH_INFO_BLOB_VERSION_V1"
+    }
+  }
+]

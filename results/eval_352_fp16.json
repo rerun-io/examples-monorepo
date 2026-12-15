@@ -1,0 +1,17 @@
+{
+  "label": "LAS2-S 352x288 HTP FP16 (zero quant)",
+  "dump_shape": [
+    352,
+    288
+  ],
+  "n_frames": 10,
+  "vs_5090_ffs_abs_rel": 0.0859,
+  "vs_5090_ffs_d125": 0.9049,
+  "vs_5090_las2s_abs_rel": 0.0647,
+  "vs_5090_las2s_d125": 0.9326,
+  "vio_n": 653,
+  "vio_scale_med": 0.9781,
+  "vio_med_err_cm": 7.93,
+  "vio_abs_rel": 0.1458,
+  "vio_d125": 0.7994
+}

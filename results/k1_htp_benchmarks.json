@@ -1,0 +1,137 @@
+{
+  "las2_s_htp_384x320_d192_w8a16": {
+    "tag": "las2_s_htp_384x320_d192_w8a16",
+    "resolution": [
+      384,
+      320
+    ],
+    "ctx_size_mb": 9.86,
+    "htp_avg_ms": 13.908,
+    "htp_acc_ms": 13.331,
+    "htp_min_ms": 13.64,
+    "htp_max_ms": 19.292,
+    "htp_fps": 71.9,
+    "thermal": {
+      "start_cpu_c": 93.1,
+      "peak_cpu_c": 95.8,
+      "start_gpu_c": 82.4,
+      "peak_gpu_c": 84.0,
+      "free_gb": 2.91
+    },
+    "vs_fp32_same": {
+      "abs_rel": 0.1033,
+      "rmse_m": 0.4356,
+      "d1_05": 38.1168,
+      "d1_10": 76.1433,
+      "d1_25": 95.3211,
+      "median_ratio": 0.9422
+    },
+    "vs_ffs_5090": {
+      "abs_rel": 0.0711,
+      "rmse_m": 0.5772,
+      "d1_05": 60.8197,
+      "d1_10": 83.9631,
+      "d1_25": 94.1497,
+      "median_ratio": 0.97
+    },
+    "vs_vio_landmarks": {
+      "matched_pts": 653,
+      "abs_rel": 0.1535,
+      "med_err_cm": 13.51,
+      "d1_05": 24.81,
+      "d1_10": 55.13,
+      "d1_25": 80.55,
+      "scale": 0.936
+    }
+  },
+  "las2_s_htp_544x448_d192_w8a16": {
+    "tag": "las2_s_htp_544x448_d192_w8a16",
+    "resolution": [
+      544,
+      448
+    ],
+    "ctx_size_mb": 12.14,
+    "htp_avg_ms": 30.492,
+    "htp_acc_ms": 29.713,
+    "htp_min_ms": 29.875,
+    "htp_max_ms": 31.163,
+    "htp_fps": 32.8,
+    "thermal": {
+      "start_cpu_c": 95.0,
+      "peak_cpu_c": 95.4,
+      "start_gpu_c": 82.4,
+      "peak_gpu_c": 84.0,
+      "free_gb": 2.92
+    },
+    "vs_fp32_same": {
+      "abs_rel": 0.038,
+      "rmse_m": 0.187,
+      "d1_05": 81.8842,
+      "d1_10": 97.1964,
+      "d1_25": 98.6233,
+      "median_ratio": 0.9786
+    },
+    "vs_ffs_5090": {
+      "abs_rel": 0.0598,
+      "rmse_m": 0.5842,
+      "d1_05": 69.6068,
+      "d1_10": 88.3844,
+      "d1_25": 94.9017,
+      "median_ratio": 1.0117
+    },
+    "vs_vio_landmarks": {
+      "matched_pts": 653,
+      "abs_rel": 0.0915,
+      "med_err_cm": 5.64,
+      "d1_05": 57.58,
+      "d1_10": 74.43,
+      "d1_25": 92.19,
+      "scale": 0.9959
+    }
+  },
+  "las2_s_htp_544x448_d192_w8a8": {
+    "tag": "las2_s_htp_544x448_d192_w8a8",
+    "resolution": [
+      544,
+      448
+    ],
+    "ctx_size_mb": 9.07,
+    "htp_avg_ms": 11.192,
+    "htp_acc_ms": 10.598,
+    "htp_min_ms": 10.902,
+    "htp_max_ms": 18.854,
+    "htp_fps": 89.35,
+    "thermal": {
+      "start_cpu_c": 95.8,
+      "peak_cpu_c": 95.8,
+      "start_gpu_c": 82.8,
+      "peak_gpu_c": 83.6,
+      "free_gb": 2.931
+    },
+    "vs_fp32_same": {
+      "abs_rel": 0.1917,
+      "rmse_m": 0.7854,
+      "d1_05": 42.6836,
+      "d1_10": 58.5002,
+      "d1_25": 72.6744,
+      "median_ratio": 1.0115
+    },
+    "vs_ffs_5090": {
+      "abs_rel": 0.2004,
+      "rmse_m": 0.9702,
+      "d1_05": 38.3544,
+      "d1_10": 55.2508,
+      "d1_25": 70.5833,
+      "median_ratio": 1.0258
+    },
+    "vs_vio_landmarks": {
+      "matched_pts": 653,
+      "abs_rel": 0.1965,
+      "med_err_cm": 8.54,
+      "d1_05": 42.88,
+      "d1_10": 63.71,
+      "d1_25": 78.56,
+      "scale": 1.0053
+    }
+  }
+}

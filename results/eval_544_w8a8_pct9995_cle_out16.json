@@ -1,0 +1,17 @@
+{
+  "label": "K1 HTP LAS2-S 544x448 W8A8 pct9995+CLE+out16",
+  "dump_shape": [
+    544,
+    448
+  ],
+  "n_frames": 10,
+  "vs_5090_ffs_abs_rel": 0.0768,
+  "vs_5090_ffs_d125": 0.9254,
+  "vs_5090_las2s_abs_rel": 0.0622,
+  "vs_5090_las2s_d125": 0.961,
+  "vio_n": 653,
+  "vio_scale_med": 0.9781,
+  "vio_med_err_cm": 8.21,
+  "vio_abs_rel": 0.1214,
+  "vio_d125": 0.8392
+}

@@ -1,0 +1,17 @@
+{
+  "label": "Rust/wgpu Vulkan Census 5x5 (d=64+LR)",
+  "dump_shape": [
+    544,
+    448
+  ],
+  "n_frames": 10,
+  "vs_5090_ffs_abs_rel": 0.524,
+  "vs_5090_ffs_d125": 0.4989,
+  "vs_5090_las2s_abs_rel": 0.5387,
+  "vs_5090_las2s_d125": 0.4997,
+  "vio_n": 626,
+  "vio_scale_med": 1.0094,
+  "vio_med_err_cm": 6.52,
+  "vio_abs_rel": 0.2117,
+  "vio_d125": 0.7236
+}

@@ -1,0 +1,17 @@
+{
+  "label": "K1 HTP LAS2-S 448x352 mix_corr_head16",
+  "dump_shape": [
+    448,
+    352
+  ],
+  "n_frames": 10,
+  "vs_5090_ffs_abs_rel": 0.0902,
+  "vs_5090_ffs_d125": 0.9072,
+  "vs_5090_las2s_abs_rel": 0.0786,
+  "vs_5090_las2s_d125": 0.921,
+  "vio_n": 653,
+  "vio_scale_med": 0.9809,
+  "vio_med_err_cm": 7.6,
+  "vio_abs_rel": 0.1421,
+  "vio_d125": 0.8162
+}

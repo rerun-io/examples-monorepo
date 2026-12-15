@@ -1,0 +1,17 @@
+{
+  "label": "K1 HTP LAS2-S 320x256 Native FP16",
+  "dump_shape": [
+    320,
+    256
+  ],
+  "n_frames": 10,
+  "vs_5090_ffs_abs_rel": 0.0697,
+  "vs_5090_ffs_d125": 0.9351,
+  "vs_5090_las2s_abs_rel": 0.0828,
+  "vs_5090_las2s_d125": 0.9434,
+  "vio_n": 653,
+  "vio_scale_med": 0.964,
+  "vio_med_err_cm": 11.69,
+  "vio_abs_rel": 0.1358,
+  "vio_d125": 0.8086
+}

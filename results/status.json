@@ -1,0 +1,18 @@
+{
+  "updated_cst": "2026-12-14 22:15 CST",
+  "elapsed_min": 80,
+  "budget_min": 480,
+  "phase": "COMPLETE — 60 fps Concurrent Live+Replay Proven, K1 Built-In Measured, packages/k1-stereo/ Gate-Verified",
+  "k1_health": "online, k1diag active (rxerr=0, txerr=0), CPU idle ~94-95 C, GPU idle ~82 C, 3.2 GB free (<1 MB ours), 0 sudo on K1, cam_stream untouched at 60.00 fps",
+  "gate": {
+    "k1_stereo_dev_gate": "PASS (lint, pyrefly 0 errors, vulture, 23/23 pytest-beartype, tests-integration)",
+    "monorepo_ci": "PASS (repo ruff, 493/493 ci/tests, pixi lock --check)",
+    "cpp_k1_stereo_qnn_tests": "PASS (7/7 C++17 unit + NEON parity tests)"
+  },
+  "current_best": {
+    "live_60fps_concurrent": "LAS2-S 544x448 W8A8 pct999+CLE on HTP v73: 59.97 fps LIVE X5 (902/902, 0 drops) + k1-slam-rs GPU @ 125-229 Hz (2.52 mm drift)",
+    "replay_60fps_concurrent_max_quality": "LAS2-S 544x448 W8A8 pct9995+CLE+out16 on HTP v73: 60.44 fps concurrent replay, 96.1% d<1.25 vs 5090 FP32, 8.21 cm VIO",
+    "zero_quant_fp16": "LAS2-S 320x256 Native HTP FP16: 77.57 fps standalone (12.22 ms infer p50, 93.5% d<1.25 vs FFS)",
+    "k1_builtin_baseline": "X5 StereoNet-V1.bin (hobot_stereonet): 19.0 fps / 158 ms p50 e2e (48.25 ms raw BPU), 7.40 cm VIO / 0.1513 VIO abs-rel, blocks 60 fps cam_stream"
+  }
+}
