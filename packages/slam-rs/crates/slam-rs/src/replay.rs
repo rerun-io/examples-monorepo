@@ -468,6 +468,11 @@ pub struct ReplayRun {
     pub track_ns: u64,
     pub stereo_ns: u64,
     pub imu_ns: u64,
+    pub estimator_timings: crate::estimator::StageTimings,
+    pub overlap_estimator_ns: u64,
+    pub overlap_wait_ns: u64,
+    pub keyframes: usize,
+    pub lm_iters: usize,
     pub gpu_lookahead_frames: usize,
     pub gpu_one_wait_frames: usize,
 }
@@ -510,6 +515,9 @@ pub fn run_replay(
     let (mut dropped_frames, mut late_frames, mut processed_frames) = (0usize, 0, 0);
     let (mut pyramid_ns, mut detect_ns, mut track_ns, mut stereo_ns, mut imu_ns) =
         (0u64, 0, 0, 0, 0);
+    let mut estimator_timings = crate::estimator::StageTimings::default();
+    let (mut overlap_estimator_ns, mut overlap_wait_ns) = (0u64, 0u64);
+    let (mut keyframes, mut lm_iters) = (0usize, 0usize);
     let (mut gpu_lookahead_frames, mut gpu_one_wait_frames) = (0usize, 0usize);
     let pace_period_s: Option<f64> = options
         .pace_fps
@@ -605,6 +613,30 @@ pub fn run_replay(
         );
         gpu_lookahead_frames += usize::from(flow.gpu_lookahead);
         gpu_one_wait_frames += usize::from(flow.gpu_one_wait);
+        let overlap = vio.overlap_timings();
+        overlap_estimator_ns += overlap.estimator_ns;
+        overlap_wait_ns += overlap.wait_ns;
+        let add_stage = |acc: &mut crate::estimator::StageTimings,
+                         s: &crate::estimator::StageTimings| {
+            acc.predict_ns += s.predict_ns;
+            acc.keyframe_ns += s.keyframe_ns;
+            acc.optimize_ns += s.optimize_ns;
+            acc.linearize_ns += s.linearize_ns;
+            acc.solver_ns += s.solver_ns;
+            acc.back_substitution_ns += s.back_substitution_ns;
+            acc.error_ns += s.error_ns;
+            acc.marginalize_ns += s.marginalize_ns;
+            acc.measure_ns += s.measure_ns;
+        };
+        if let Some(stats) = vio.last_stats() {
+            add_stage(&mut estimator_timings, &stats.timings);
+            keyframes += usize::from(stats.took_keyframe);
+            lm_iters += stats.lm.len();
+        }
+        if let Some(def) = vio.last_deferred_keyframe() {
+            add_stage(&mut estimator_timings, &def.timings);
+            lm_iters += def.lm.len();
+        }
         if let Some(estimate) = &result.pose {
             raw.push((result.t_ns, estimate.world_from_rig));
             if let Some(pose_arrival) = arrival_by_t_ns.remove(&result.t_ns) {
@@ -656,6 +688,11 @@ pub fn run_replay(
         track_ns,
         stereo_ns,
         imu_ns,
+        estimator_timings,
+        overlap_estimator_ns,
+        overlap_wait_ns,
+        keyframes,
+        lm_iters,
         gpu_lookahead_frames,
         gpu_one_wait_frames,
     })
