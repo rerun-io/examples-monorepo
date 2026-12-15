@@ -71,6 +71,8 @@ pub struct LiveConfig {
     pub max_wait_ms: u64,
     pub checkpoint_every_secs: f64,
     pub out_ply: Option<PathBuf>,
+    pub out_rrd: Option<PathBuf>,
+    pub sog_rrd: bool,
 }
 
 struct Arrival {
@@ -385,6 +387,11 @@ pub async fn live(
             step_seconds: 0.,
         }),
     };
+    let rec = opts
+        .out_rrd
+        .as_deref()
+        .map(crate::rerun_log::start)
+        .transpose()?;
     let mut last_batch = Duration::ZERO;
     let mut latencies = Vec::new();
     let stream_duration_s = loop {
@@ -439,6 +446,30 @@ pub async fn live(
         latencies.extend(arrivals.into_iter().map(|(arrival, eval)| {
             (visible - arrival - (eval_at_visibility - eval)).as_secs_f64() * 1000.
         }));
+        if let (Some(stream_rec), Some(last_frame), Ok(splats)) =
+            (rec.as_ref(), frames.last(), trainer.splats())
+        {
+            let before = Instant::now();
+            {
+                let mut pool = shared.0.lock().unwrap();
+                pool.paused = true;
+            }
+            let step_ms = trainer.step_seconds * 1000. / trainer.steps.max(1) as f64;
+            crate::rerun_log::snapshot_live(
+                stream_rec,
+                m,
+                last_frame,
+                splats,
+                step_ms,
+                opts.sog_rrd,
+            )
+            .await?;
+            let mut pool = shared.0.lock().unwrap();
+            run.eval += before.elapsed();
+            pool.eval = run.eval;
+            pool.paused = false;
+            shared.1.notify_all();
+        }
     };
     // Pending insertions contribute latency only. Final scoring and PLY use
     // the immutable map published at the last capture, even if a step straddled it.
@@ -449,6 +480,9 @@ pub async fn live(
     let gaussians = snapshot.splats.num_splats();
     if let Some(path) = opts.out_ply {
         save_map(&path, snapshot.splats).await?;
+    }
+    if let Some(stream_rec) = rec {
+        stream_rec.flush_blocking()?;
     }
     Ok(LiveSummary {
         mode: "live_stream",

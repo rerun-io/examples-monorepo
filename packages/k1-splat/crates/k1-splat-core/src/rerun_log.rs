@@ -146,6 +146,14 @@ fn gaussian_rows(
 
 /// Full native rows including all non-DC coefficients supported by Rerun.
 pub fn log_splats_raw_gaussian(rec: &RecordingStream, scene: &Scene<'_>) -> Result<()> {
+    log_splats_raw_gaussian_at(rec, scene, true)
+}
+
+pub fn log_splats_raw_gaussian_at(
+    rec: &RecordingStream,
+    scene: &Scene<'_>,
+    is_static: bool,
+) -> Result<()> {
     let mut rows = gaussian_rows(scene, 0..scene.means.len());
     if scene.degree > 0 {
         rows = rows
@@ -156,12 +164,21 @@ pub fn log_splats_raw_gaussian(rec: &RecordingStream, scene: &Scene<'_>) -> Resu
                 coefficients
             }));
     }
-    rec.log_static(MAP, &rows)?;
+    if is_static {
+        rec.log_static(MAP, &rows)?;
+    } else {
+        rec.log(MAP, &rows)?;
+    }
     Ok(())
 }
 
 /// One static row containing the canonical payload and a stock-viewer preview.
 pub fn log_splats_sog(rec: &RecordingStream, scene: &Scene<'_>) -> Result<()> {
+    log_splats_sog_at(rec, scene, true)
+}
+
+/// Log a `SogSplats3D` payload + stock-viewer preview (static or temporal timeline row).
+pub fn log_splats_sog_at(rec: &RecordingStream, scene: &Scene<'_>, is_static: bool) -> Result<()> {
     use rerun::external::arrow::array::{StringArray, UInt8Array};
     use rerun::{AsComponents, ComponentDescriptor, ComponentIdentifier, SerializedComponentBatch};
     use std::sync::Arc;
@@ -193,6 +210,62 @@ pub fn log_splats_sog(rec: &RecordingStream, scene: &Scene<'_>) -> Result<()> {
             array: Arc::new(UInt8Array::from(bytes)),
         });
     }
-    rec.log_serialized_batches(MAP, true, batches)?;
+    rec.log_serialized_batches(MAP, is_static, batches)?;
+    Ok(())
+}
+
+/// Read live GPU `Splats` back to CPU and log on the active timeline as SOG v2 or raw `GaussianSplats3D`.
+pub async fn snapshot_live(
+    rec: &RecordingStream,
+    m: &DatasetManifest,
+    f: &LoadedFrame,
+    map: &Splats,
+    step_ms: f64,
+    sog: bool,
+) -> Result<()> {
+    log_frame(rec, m, f)?;
+    let baked = map.clone().bake_min_scale();
+    let transforms = baked
+        .transforms
+        .val()
+        .into_data_async()
+        .await?
+        .try_into_vec::<f32>()?;
+    let sh = baked
+        .sh_coeffs
+        .val()
+        .into_data_async()
+        .await?
+        .try_into_vec::<f32>()?;
+    let raw_opacities = baked
+        .raw_opacities
+        .val()
+        .into_data_async()
+        .await?
+        .try_into_vec::<f32>()?;
+    let n = raw_opacities.len();
+    let mut means = Vec::with_capacity(3 * n);
+    let mut rotations = Vec::with_capacity(4 * n);
+    let mut log_scales = Vec::with_capacity(3 * n);
+    for t in transforms.chunks_exact(10) {
+        means.extend_from_slice(&t[0..3]);
+        rotations.extend_from_slice(&t[3..7]);
+        log_scales.extend_from_slice(&t[7..10]);
+    }
+    let data = brush_serde::SplatData {
+        means,
+        rotations: Some(rotations),
+        log_scales: Some(log_scales),
+        sh_coeffs: Some(sh),
+        raw_opacities: Some(raw_opacities),
+    };
+    let scene = Scene::new(&data)?;
+    if sog {
+        log_splats_sog_at(rec, &scene, false)?;
+    } else {
+        log_splats_raw_gaussian_at(rec, &scene, false)?;
+    }
+    rec.log("training/splats", &Scalars::single(n as f64))?;
+    rec.log("training/step_ms", &Scalars::single(step_ms))?;
     Ok(())
 }

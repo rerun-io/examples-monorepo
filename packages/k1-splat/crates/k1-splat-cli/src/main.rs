@@ -121,6 +121,11 @@ enum Command {
         thermal_guard: bool,
         #[arg(long)]
         out_ply: Option<PathBuf>,
+        #[arg(long)]
+        out_rrd: Option<PathBuf>,
+        /// Log raw GaussianSplats3D instead of SogSplats3D in --out-rrd (for size A/B).
+        #[arg(long)]
+        raw_rrd: bool,
     },
     /// Map training frames in order, then evaluate every holdout.
     Train {
@@ -190,6 +195,8 @@ async fn main() -> Result<()> {
             checkpoint_every_secs,
             thermal_guard,
             out_ply,
+            out_rrd,
+            raw_rrd,
         } => {
             let m = load_manifest(dataset)?;
             let mut cfg = options.config();
@@ -209,6 +216,8 @@ async fn main() -> Result<()> {
                     max_wait_ms: *max_wait_ms,
                     checkpoint_every_secs: *checkpoint_every_secs,
                     out_ply: out_ply.clone(),
+                    out_rrd: out_rrd.clone(),
+                    sog_rrd: !*raw_rrd,
                 },
             )
             .await?;
