@@ -122,15 +122,14 @@ diff --git a/src/compute/schedule.rs b/src/compute/schedule.rs
 diff --git a/src/compute/server.rs b/src/compute/server.rs
 --- a/src/compute/server.rs
 +++ b/src/compute/server.rs
-@@ -394,9 +394,15 @@
+@@ -394,9 +394,14 @@
              resources.push((resource, desc.shape, desc.elem_size));
          }
  
-+        // Fold single-stream compute dispatches and readback copies into one queue.submit().
-+        let defer = streams.len() == 1;
-+        if defer {
-+            self.scheduler.stream(&stream_id).defer_scheduler_flush = true;
-+        }
++        // Fold reading-stream compute dispatches and readback copies into one queue.submit().
++        // In Interleave scheduling, all other streams flush before `stream_id` (`streams[0]`),
++        // and `read_resources()` flushes `stream_id` once after appending the staging copies.
++        self.scheduler.stream(&stream_id).defer_scheduler_flush = true;
          self.scheduler.execute_streams(streams);
  
          let stream = self.scheduler.stream(&stream_id);
@@ -192,12 +191,16 @@ diff --git a/src/compute/storage.rs b/src/compute/storage.rs
              memory.buffer.clone(),
              memory.address,
              handle.offset(),
-@@ -142,7 +155,9 @@
+@@ -142,7 +155,13 @@
  
      #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip(self)))]
      fn dealloc(&mut self, id: StorageId) {
 -        self.memory.remove(&id);
-+        if self.memory.remove(&id).is_some() {
++        if self.memory.remove(&id).is_some()
++            && self
++                .buffer_usages
++                .intersects(BufferUsages::STORAGE | BufferUsages::UNIFORM)
++        {
 +            BUFFER_DEALLOC_EPOCH.fetch_add(1, Ordering::Relaxed);
 +        }
      }
@@ -262,7 +265,7 @@ diff --git a/src/compute/stream.rs b/src/compute/stream.rs
  
 +type BindGroupKey = (usize, SmallVec<[(u64, u64, u64); 8]>);
 +
-+const BIND_GROUP_CACHE_LIMIT: usize = 256;
++const BIND_GROUP_CACHE_LIMIT: usize = 2048;
 +const STAGING_BELT_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 +/// Align every slice inside a coalesced readback buffer so typed casts (`f32`, `u64`, etc.) stay aligned.
 +const READ_SLICE_ALIGN: u64 = 32;
