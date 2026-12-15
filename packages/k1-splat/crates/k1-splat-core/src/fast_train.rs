@@ -1,8 +1,8 @@
 //! Sparse pixel supervision, Gaussian ordering and fast training schedules.
 
-use brush_loss::{ImageLossConfig, image_loss, image_loss_eval};
+use brush_loss::{ImageLossConfig, image_loss};
 use brush_render::Splats;
-use burn::tensor::{Int, Tensor, TensorData, s};
+use burn::tensor::{Int, Tensor, TensorData};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Density {
@@ -145,9 +145,9 @@ pub async fn reorder_splats_by_morton(splats: Splats) -> Splats {
 
 /// Brush packed RGB(A) targets, and optional [H,W,1] weights from
 /// stbn_weights on the prediction's autodiff device. Brush uses -SSIM.
-/// Masking window centers alone leaks gradients to neighboring pixels.
-/// Report the sampled scalar but estimate the dense gradient by sampling
-/// *after* the full 11x11 SSIM backward, including all overlapping windows.
+/// Masking window centers alone leaks gradients to neighboring pixels,
+/// so we stop-grad the forward value and gate only the incoming gradient
+/// after the full 11x11 SSIM backward pass (single image_loss call).
 pub fn masked_image_loss(
     pred_rgba: Tensor<3>,
     target_rgb: Tensor<2, Int>,
@@ -168,12 +168,8 @@ pub fn masked_image_loss(
     assert_eq!(c, 4);
     assert_eq!(weights.dims(), [h, w, 1]);
     let fixed = pred_rgba.clone().detach();
-    let map =
-        image_loss_eval(fixed.clone().inner(), target_rgb.clone(), cfg).slice(s![.., .., 0..3]);
-    let sampled = Tensor::from_inner((map * weights.clone().inner()).mean());
     let proxy = fixed.clone() + (pred_rgba - fixed) * weights;
-    let dense = image_loss(proxy, target_rgb, cfg);
-    sampled + (dense.clone() - dense.detach())
+    image_loss(proxy, target_rgb, cfg)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, clap::ValueEnum)]
