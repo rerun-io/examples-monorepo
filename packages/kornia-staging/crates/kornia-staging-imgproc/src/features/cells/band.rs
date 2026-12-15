@@ -4,10 +4,7 @@ use super::{
     EDGE_THRESHOLD,
 };
 use kornia_image::{Image, ImageSize};
-use kornia_imgproc::features::{
-    fast_detect_cells_u8_into, fast_detect_rect_u8, CellDetectConfig, CellDetectScratch,
-    CellKeypoint, Rect as KorniaRect,
-};
+use kornia_imgproc::features::{fast_detect_rect_u8, Rect as KorniaRect};
 
 /// Radius of the FAST sampling ring and excluded image border.
 pub const FAST_BORDER: usize = 3;
@@ -101,22 +98,264 @@ impl BandCache {
     }
 }
 
-/// CPU FAST scanner with a reusable narrowed frame and cached row bands.
+const FAST_PASS1_THRESHOLD: u8 = 32;
+
+#[derive(Default)]
+struct Tile {
+    pixels: Vec<u8>,
+    raw: Vec<u8>,
+    scores: Vec<u8>,
+    candidates: Vec<usize>,
+    masks: Vec<u32>,
+}
+
+// A nine-sample arc hits both a vertical and a horizontal cardinal.
+// For starts 2i and 2i+1 the middle eight samples coincide. Reduce
+// overlapping pairs once, then choose the better of the two endpoints.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! score_blocks {
+    ($pixels:ident,$stride:ident,$out:ident,$threshold:ident,$lanes:literal,$load:ident,$store:ident,$min:ident,$max:ident,$sub:ident,$splat:ident,$empty:ident,$masks:ident,$mask:ident) => {{
+        let t = $splat($threshold as _);
+        for (i, dst) in $out.chunks_exact_mut($lanes).enumerate() {
+            let base = $pixels.as_ptr().add(i * $lanes);
+            let center = $load(base.add(3 * $stride + 3).cast());
+            let ring = |k: usize| {
+                $load(
+                    base.add(
+                        (3 + FAST_RING_ROW[k]) as usize * $stride
+                            + (3 + FAST_RING_COLUMN[k]) as usize,
+                    )
+                    .cast(),
+                )
+            };
+            let bright = $min($max(ring(0), ring(8)), $max(ring(4), ring(12)));
+            let dark = $max($min(ring(0), ring(8)), $min(ring(4), ring(12)));
+            if $empty($sub($max($sub(bright, center), $sub(center, dark)), t)) {
+                dst.fill(0);
+                $masks[i] = 0;
+                continue;
+            }
+            macro_rules! arcs {
+                ($inner:ident,$outer:ident) => {{
+                    let pairs: [_; 8] =
+                        std::array::from_fn(|j| $inner(ring(2 * j + 1), ring((2 * j + 2) % 16)));
+                    let quads: [_; 8] =
+                        std::array::from_fn(|j| $inner(pairs[j], pairs[(j + 1) % 8]));
+                    let arc = |j: usize| {
+                        $inner(
+                            $inner(quads[j], quads[(j + 2) % 8]),
+                            $outer(ring(2 * j), ring((2 * j + 9) % 16)),
+                        )
+                    };
+                    let pair = |j: usize| $outer(arc(j), arc(j + 1));
+                    $outer($outer(pair(0), pair(2)), $outer(pair(4), pair(6)))
+                }};
+            }
+            let score = $max(
+                $sub(arcs!($min, $max), center),
+                $sub(center, arcs!($max, $min)),
+            );
+            $masks[i] = $mask(score, t);
+            $store(dst.as_mut_ptr().cast(), score);
+        }
+    }};
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn avx_row(pixels: &[u8], stride: usize, out: &mut [u8], threshold: u8, masks: &mut [u32]) {
+    use core::arch::x86_64::*;
+    let mask = |v, t| {
+        !_mm256_movemask_epi8(_mm256_cmpeq_epi8(
+            _mm256_subs_epu8(v, t),
+            _mm256_setzero_si256(),
+        )) as u32
+    };
+    let empty = |v| _mm256_testz_si256(v, v) != 0;
+    // SAFETY: caller dispatches AVX2 and provides seven rows of stride
+    // out.len()+6. All loads include at most six extra horizontal pixels.
+    unsafe {
+        score_blocks!(
+            pixels,
+            stride,
+            out,
+            threshold,
+            32,
+            _mm256_loadu_si256,
+            _mm256_storeu_si256,
+            _mm256_min_epu8,
+            _mm256_max_epu8,
+            _mm256_subs_epu8,
+            _mm256_set1_epi8,
+            empty,
+            masks,
+            mask
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+unsafe fn neon_row(pixels: &[u8], stride: usize, out: &mut [u8], threshold: u8, masks: &mut [u32]) {
+    use core::arch::aarch64::*;
+    // SAFETY: NEON is baseline, and the seven padded rows each contain
+    // out.len()+6 bytes, including both ring margins.
+    unsafe {
+        let bits = vld1q_u8([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
+        let mask = |v, t| {
+            let passed = vandq_u8(vcgtq_u8(v, t), bits);
+            u32::from(vaddv_u8(vget_low_u8(passed)))
+                | (u32::from(vaddv_u8(vget_high_u8(passed))) << 8)
+        };
+        let empty = |v| vmaxvq_u8(v) == 0;
+        score_blocks!(
+            pixels, stride, out, threshold, 16, vld1q_u8, vst1q_u8, vminq_u8, vmaxq_u8, vqsubq_u8,
+            vdupq_n_u8, empty, masks, mask
+        );
+    }
+}
+
+fn scalar_row(pixels: &[u8], stride: usize, out: &mut [u8], threshold: u8, masks: &mut [u32]) {
+    masks.fill(0);
+    for (x, dst) in out.iter_mut().enumerate() {
+        let c = pixels[3 * stride + 3 + x];
+        let ring = |k: usize| {
+            pixels
+                [(3 + FAST_RING_ROW[k]) as usize * stride + x + (3 + FAST_RING_COLUMN[k]) as usize]
+        };
+        let bright = ring(0).max(ring(8)).min(ring(4).max(ring(12)));
+        let dark = ring(0).min(ring(8)).max(ring(4).min(ring(12)));
+        *dst = 0;
+        if bright.saturating_sub(c).max(c.saturating_sub(dark)) <= threshold {
+            continue;
+        }
+        for i in 0..16 {
+            let (mut lo, mut hi) = (255, 0);
+            for j in i..i + 9 {
+                let v = ring(j % 16);
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            *dst = (*dst).max(lo.saturating_sub(c)).max(c.saturating_sub(hi));
+        }
+        if *dst > threshold {
+            masks[x / 32] |= 1 << (x % 32);
+        }
+    }
+}
+
+impl Tile {
+    #[allow(unsafe_code, clippy::too_many_arguments)]
+    fn winner(
+        &mut self,
+        origin: [usize; 2],
+        size: [usize; 2],
+        select: &CellSelect,
+        filter_end: usize,
+        threshold: u8,
+        simd: bool,
+    ) -> Option<FastCorner> {
+        let [width, height] = size;
+        let [x, y] = origin;
+        let n = select.grid.cell - 6;
+        let stride = self.raw.len() + 6;
+        let pitch = n + 2;
+        self.scores.fill(0);
+        self.candidates.clear();
+        for row in 0..n {
+            let pixels = &self.pixels[row * stride..][..7 * stride];
+            let raw = &mut self.raw;
+            if simd {
+                // SAFETY: runtime feature check, seven rows, each raw.len()+6
+                // bytes wide. The padded output is a multiple of 32.
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    avx_row(pixels, stride, raw, threshold, &mut self.masks);
+                }
+                #[cfg(target_arch = "aarch64")]
+                // SAFETY: same padded input and output as the AVX2 path.
+                unsafe {
+                    neon_row(pixels, stride, raw, threshold, &mut self.masks);
+                }
+            } else {
+                scalar_row(pixels, stride, raw, threshold, &mut self.masks);
+            }
+            let start = (row + 1) * pitch + 1;
+            let lanes = raw.len() / self.masks.len();
+            for (block, &bits) in self.masks.iter().enumerate() {
+                let mut mask = bits;
+                while mask != 0 {
+                    let offset = block * lanes + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if offset == 0 || offset > n {
+                        continue;
+                    }
+                    let col = offset - 1;
+                    let s = raw[offset];
+                    let px = x + col + 3;
+                    if px < filter_end {
+                        let lane = (px - 3) % 16;
+                        if (lane != 0 && s <= raw[col]) || (lane != 15 && s <= raw[col + 2]) {
+                            continue;
+                        }
+                    }
+                    self.scores[start + col] = s;
+                    self.candidates.push(start + col);
+                }
+            }
+        }
+        let mut best = threshold;
+        let mut winner = None;
+        let scores = &self.scores;
+        for &i in &self.candidates {
+            let s = scores[i];
+            if s <= best || s <= scores[i - 1] || s <= scores[i + 1] {
+                continue;
+            }
+            if [i - pitch, i + pitch]
+                .into_iter()
+                .any(|j| s <= scores[j - 1].max(scores[j]).max(scores[j + 1]))
+            {
+                continue;
+            }
+            let px = (x + i % pitch + 2) as f32;
+            let py = (y + i / pitch + 2) as f32;
+            if px < EDGE_THRESHOLD
+                || py < EDGE_THRESHOLD
+                || px >= width as f32 - EDGE_THRESHOLD - 1.
+                || py >= height as f32 - EDGE_THRESHOLD - 1.
+            {
+                continue;
+            }
+            let dx = px - (width / 2) as f32;
+            let dy = py - (height / 2) as f32;
+            if select.safe_radius != 0. && (dx * dx + dy * dy).sqrt() >= select.safe_radius {
+                continue;
+            }
+            best = s;
+            winner = Some(FastCorner {
+                xy: [px, py],
+                response: f32::from(s - 1),
+            });
+        }
+        winner
+    }
+}
+
+/// CPU FAST scanner with reusable tile storage and a cached band fallback.
 pub struct CpuCornerScan {
     gray: Option<Image<u8, 1>>,
     width: usize,
     height: usize,
     bands: BandCache,
-    cell_cfg: CellDetectConfig,
-    cell_occ: Vec<bool>,
-    cell_scratch: CellDetectScratch,
-    cell_kps: Vec<CellKeypoint>,
+    tile: Tile,
     select_by_cell: bool,
 }
 
 impl Default for CpuCornerScan {
     fn default() -> Self {
-        Self::with_cell_selection(cfg!(target_arch = "aarch64") && kornia_uses_simd())
+        Self::with_cell_selection(true)
     }
 }
 
@@ -134,10 +373,7 @@ impl CpuCornerScan {
             width: 0,
             height: 0,
             bands: BandCache::default(),
-            cell_cfg: CellDetectConfig::default(),
-            cell_occ: Vec::new(),
-            cell_scratch: CellDetectScratch::default(),
-            cell_kps: Vec::new(),
+            tile: Tile::default(),
             select_by_cell,
         }
     }
@@ -171,93 +407,84 @@ impl CpuCornerScan {
         Ok(())
     }
 
-    fn select_from_gray(
+    fn select_tiles<T: Copy>(
         &mut self,
+        pixels: &[T],
+        size: [usize; 2],
+        narrow: impl Fn(T) -> u8,
         select: &CellSelect,
         eligibility: Option<(&Occupancy<'_>, &[bool])>,
         out: &mut Vec<Option<FastCorner>>,
     ) {
+        let [width, height] = size;
         let grid = &select.grid;
-        let (cells_x, cells_y) = grid.dimensions();
-        let total = cells_x * cells_y;
+        let (cols, rows) = grid.dimensions();
         out.clear();
-        out.resize(total, None);
-        // Kornia clamps its threshold to u8. A threshold of 255 admits nothing.
-        let threshold = select.threshold.clamp(0, 255) as u8;
-        if threshold == 255 || grid.cell <= 2 * FAST_BORDER {
+        out.resize(cols * rows, None);
+        let threshold = select.threshold.min(255) as u8;
+        let cell = grid.cell;
+        if threshold == 255 || cell <= 6 || cell > width.min(height) {
             return;
         }
-        let Some(gray) = self.gray.as_ref() else {
-            return;
+        let simd = kornia_uses_simd();
+        let (end, filter) = block_filter_end(width);
+        let filter_end = if filter { end } else { 0 };
+        let tile = &mut self.tile;
+        // Centre lanes start at offset one to allow one horizontal filter
+        // neighbour on each side. Padding is never eligible for selection.
+        let lanes = (cell - 4).next_multiple_of(32);
+        let stride = lanes + 6;
+        tile.pixels.resize(cell * stride, 0);
+        tile.raw.resize(lanes, 0);
+        let block = if cfg!(target_arch = "aarch64") && simd {
+            16
+        } else {
+            32
         };
-        self.cell_occ.clear();
-        self.cell_occ.resize(total, false);
-        if let Some((occupancy, masked)) = eligibility {
-            for row in 0..cells_y {
-                for col in 0..cells_x {
-                    let idx = row * cells_x + col;
-                    self.cell_occ[idx] = masked[idx]
-                        || row >= occupancy.rows
-                        || col >= occupancy.columns
-                        || occupancy.counts[row * occupancy.columns + col] >= 1;
-                }
-            }
-        }
-        self.cell_cfg.cell_size = grid.cell;
-        self.cell_cfg.threshold_cascade.clear();
-        self.cell_cfg.threshold_cascade.push(f32::from(threshold));
-        self.cell_cfg.target_per_cell = usize::MAX;
-        self.cell_cfg.arc_length = FAST_ARC_LENGTH;
-        self.cell_cfg.border = FAST_BORDER;
-
-        let roi = KorniaRect {
-            x: grid.x_start,
-            y: grid.y_start,
-            w: cells_x * grid.cell,
-            h: cells_y * grid.cell,
-        };
-        fast_detect_cells_u8_into(
-            gray,
-            roi,
-            &self.cell_cfg,
-            Some(&self.cell_occ),
-            FAST_BORDER,
-            true,
-            &mut self.cell_scratch,
-            &mut self.cell_kps,
-        );
-
-        let (width, height) = (self.width, self.height);
-        let safe_radius_sq = select.safe_radius * select.safe_radius;
-        let (half_w, half_h) = ((width / 2) as f32, (height / 2) as f32);
-        let (max_x, max_y) = (
-            width as f32 - EDGE_THRESHOLD - 1.0,
-            height as f32 - EDGE_THRESHOLD - 1.0,
-        );
-        for kp in &self.cell_kps {
-            let [x, y] = kp.xy;
-            if !(EDGE_THRESHOLD <= x && x < max_x && EDGE_THRESHOLD <= y && y < max_y) {
+        tile.masks.resize(lanes / block, 0);
+        tile.scores.resize((cell - 4) * (cell - 4), 0);
+        for (idx, slot) in out.iter_mut().enumerate() {
+            let (row, col) = (idx / cols, idx % cols);
+            if eligibility.is_some_and(|(occ, mask)| {
+                mask[idx]
+                    || row >= occ.rows
+                    || col >= occ.columns
+                    || occ.counts[row * occ.columns + col] >= 1
+            }) {
                 continue;
             }
-            if select.safe_radius != 0.0 {
-                let (dx, dy) = (x - half_w, y - half_h);
-                let d2 = dx * dx + dy * dy;
-                // Keep exact sqrt parity with d2.sqrt() >= select.safe_radius.
-                if d2 >= safe_radius_sq && d2.sqrt() >= select.safe_radius {
+            let x = grid.x_start + col * cell;
+            let y = grid.y_start + row * cell;
+            if x > width - cell || y > height - cell {
+                continue;
+            }
+            if select.safe_radius != 0. {
+                let dx = (width / 2).abs_diff((width / 2).clamp(x + 3, x + cell - 4)) as f32;
+                let dy = (height / 2).abs_diff((height / 2).clamp(y + 3, y + cell - 4)) as f32;
+                if (dx * dx + dy * dy).sqrt() >= select.safe_radius {
                     continue;
                 }
             }
-            let response = opencv_corner_score(kp.response);
-            if response <= 0.0 {
-                continue;
+            let left = usize::from(filter && x > 0);
+            let right = usize::from(filter && x + cell < width);
+            let len = cell + left + right;
+            for (src, dst) in pixels[y * width..]
+                .chunks_exact(width)
+                .zip(tile.pixels.chunks_exact_mut(stride))
+            {
+                let src = &src[x - left..][..len];
+                for (d, &s) in dst[1 - left..][..len].iter_mut().zip(src) {
+                    *d = narrow(s);
+                }
             }
-            let slot = &mut out[kp.cell_id as usize];
-            // Strict `>` preserves row-major `(y, x)` scan-order tie breaking.
-            if slot.is_none_or(|best| response > best.response) {
-                *slot = Some(FastCorner {
-                    xy: kp.xy,
-                    response,
-                });
+            // Lower scores cannot suppress a survivor of the high pass.
+            let mut pass = threshold.max(FAST_PASS1_THRESHOLD);
+            loop {
+                *slot = tile.winner([x, y], size, select, filter_end, pass, simd);
+                if slot.is_some() || pass == threshold {
+                    break;
+                }
+                pass = threshold;
             }
         }
     }
@@ -277,10 +504,7 @@ impl CpuCornerScan {
         {
             return Ok(SelectionStatus::Unsupported);
         }
-        let gray = self.ensure_gray(width, height)?;
-        gray.as_slice_mut()
-            .copy_from_slice(&pixels[..width * height]);
-        self.select_from_gray(select, eligibility, out);
+        self.select_tiles(pixels, [width, height], |v| v, select, eligibility, out);
         Ok(SelectionStatus::Selected)
     }
 }
@@ -314,8 +538,14 @@ impl CornerScan for CpuCornerScan {
         if !self.select_by_cell || !select.supports(image.width(), image.height()) {
             return Ok(SelectionStatus::Unsupported);
         }
-        self.narrow_u16(image)?;
-        self.select_from_gray(select, eligibility, out);
+        self.select_tiles(
+            image.as_slice(),
+            [image.width(), image.height()],
+            |v| (v >> 8) as u8,
+            select,
+            eligibility,
+            out,
+        );
         Ok(SelectionStatus::Selected)
     }
 
@@ -359,4 +589,139 @@ impl CornerScan for CpuCornerScan {
 #[inline]
 pub fn opencv_corner_score(normalized: f32) -> f32 {
     (normalized * 255.0).round() - 1.0
+}
+
+#[test]
+fn default_selector_matches_band_winners() {
+    use super::{
+        detect_keypoints_with_cells, CellGrid, CellMasks, CenteredCellConfig,
+        CenteredCellKeypoints, DetectorScratch,
+    };
+    for (width, cell, contrast) in [
+        (799, 50, 255),
+        (800, 50, 31),
+        (837, 37, 255),
+        (801, 15, 63),
+        (850, 50, 255),
+    ] {
+        let height = 150;
+        let mut seed = 73u32;
+        let pixels: Vec<u8> = (0..width * height)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8 & contrast
+            })
+            .collect();
+        let grid = CellGrid::new(width, height, cell).unwrap();
+        let select = CellSelect {
+            grid,
+            threshold: 5,
+            safe_radius: 360.0,
+        };
+        let mut winners = Vec::new();
+        let mut cpu = CpuCornerScan::default();
+        assert!(matches!(
+            cpu.select_cells_u8(&pixels, width, height, &select, None, &mut winners)
+                .unwrap(),
+            SelectionStatus::Selected
+        ));
+        let image = Image::new(
+            ImageSize { width, height },
+            pixels.iter().map(|&v| u16::from(v) * 257).collect(),
+        )
+        .unwrap();
+        let mut wide = Vec::new();
+        cpu.select_cells(0, &image, &select, None, &mut wide)
+            .unwrap();
+        let flatten = |v: &[Option<FastCorner>]| {
+            grid.cells()
+                .filter_map(|(x, y)| v[y * grid.dimensions().0 + x].map(|p| (p.xy, p.response)))
+                .collect::<Vec<_>>()
+        };
+        let mut reference = CenteredCellKeypoints::default();
+        let occupancy = Occupancy {
+            counts: &vec![0; grid.rows * grid.columns],
+            rows: grid.rows,
+            columns: grid.columns,
+        };
+        let config = CenteredCellConfig {
+            num_points_cell: 1,
+            min_threshold: 5,
+            max_threshold: 40,
+            safe_radius: select.safe_radius,
+        };
+        detect_keypoints_with_cells(
+            &image,
+            0,
+            &grid,
+            &occupancy,
+            &config,
+            &CellMasks::default(),
+            usize::MAX,
+            &mut DetectorScratch::with_scanner(Box::new(CpuCornerScan::with_cell_selection(false))),
+            &mut reference,
+        )
+        .unwrap();
+        let expected = reference
+            .corners
+            .into_iter()
+            .zip(reference.responses)
+            .collect::<Vec<_>>();
+        assert_eq!(flatten(&winners), expected);
+        assert_eq!(flatten(&wide), expected);
+    }
+}
+
+#[test]
+fn scalar_fallback_matches_rectangle_candidates() {
+    let width = 70;
+    let mut state = 17u32;
+    let image = Image::new(
+        ImageSize { width, height: 37 },
+        (0..width * 37)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+            .collect::<Vec<u8>>(),
+    )
+    .unwrap();
+    for threshold in [1, 5, 32, 40, 127, 254] {
+        let expected = fast_detect_rect_u8(
+            &image,
+            KorniaRect {
+                x: 0,
+                y: 3,
+                w: width,
+                h: 31,
+            },
+            threshold as f32,
+            9,
+            3,
+        );
+        let mut actual = Vec::new();
+        for row in 0..31 {
+            let mut scores = [0; 64];
+            let mut masks = [0; 2];
+            scalar_row(
+                &image.as_slice()[row * width..],
+                width,
+                &mut scores,
+                threshold,
+                &mut masks,
+            );
+            for (i, &score) in scores.iter().enumerate() {
+                if masks[i / 32] & (1 << (i % 32)) != 0 {
+                    actual.push(([(i + 3) as f32, (row + 3) as f32], f32::from(score) - 1.));
+                }
+            }
+        }
+        assert_eq!(
+            actual,
+            expected
+                .iter()
+                .map(|corner| (corner.xy, opencv_corner_score(corner.response)))
+                .collect::<Vec<_>>()
+        );
+    }
 }

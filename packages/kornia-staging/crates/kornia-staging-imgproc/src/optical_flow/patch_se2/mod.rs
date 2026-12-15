@@ -1,11 +1,13 @@
 //! Mean-normalized inverse-compositional SE(2) patch alignment.
+#[cfg(target_arch = "x86_64")]
+mod avx;
 mod ldlt;
 mod patch;
 mod patterns;
 mod se2;
 mod simd;
 pub use patch::PATCH_BORDER;
-pub(crate) use patch::{build_patch_group, patch_increment_rows, patch_residual_taps};
+pub(crate) use patch::{build_patch_group, patch_residual_taps, LevelPatch};
 #[cfg(any(test, feature = "test-oracles"))]
 pub mod oracle;
 pub(crate) use patterns::MAX_PATTERN_SIZE;

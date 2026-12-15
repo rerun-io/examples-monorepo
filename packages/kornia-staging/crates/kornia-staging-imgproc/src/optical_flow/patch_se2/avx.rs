@@ -1,0 +1,125 @@
+//! Eight warped taps per gather pair. Each 32-bit read holds adjacent u16 pixels.
+#![allow(unsafe_code)]
+use super::{AffineCompact2f, Pattern};
+use crate::interpolation::U16View;
+use core::arch::x86_64::*;
+
+/// All sealed patterns have 52 taps. The final vector overlaps by four;
+/// reductions visit each tap exactly once, in original order.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
+    data: &[f32],
+    image: U16View<'_>,
+    transform: &AffineCompact2f,
+    out: &mut [f32],
+) -> bool {
+    // Split the fixed pattern into contiguous vector loads at compile time.
+    let axes = &const {
+        let mut axes = [[0.; 52]; 2];
+        let mut i = 0;
+        while i < 52 {
+            axes[0][i] = P::OFFSETS[i][0];
+            axes[1][i] = P::OFFSETS[i][1];
+            i += 1;
+        }
+        axes
+    };
+    let warp = transform.coefficients().map(|v| _mm256_set1_ps(v));
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.);
+    let two = _mm256_set1_ps(2.);
+    let limit_x = _mm256_set1_ps(image.width as f32 - 3.);
+    let limit_y = _mm256_set1_ps(image.height as f32 - 3.);
+    let pitch = _mm256_set1_epi32(image.width as i32);
+    let mut values = [0f32; 52];
+    let mut masks = [zero; 7];
+    let mut count = 0;
+    let starts = [0, 8, 16, 24, 32, 40, 44];
+    for (block, base) in starts.into_iter().enumerate() {
+        // SAFETY: each eight-tap window ends at or before tap 52.
+        let (x, y) = unsafe {
+            (
+                _mm256_loadu_ps(axes[0].as_ptr().add(base)),
+                _mm256_loadu_ps(axes[1].as_ptr().add(base)),
+            )
+        };
+        let project =
+            |a, b, t| _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(a, x), _mm256_mul_ps(b, y)), t);
+        let px = project(warp[0], warp[1], warp[4]);
+        let py = project(warp[2], warp[3], warp[5]);
+        let inside = |p, limit| {
+            _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_GE_OQ>(p, two),
+                _mm256_cmp_ps::<_CMP_LT_OQ>(p, limit),
+            )
+        };
+        let valid = if INTERIOR {
+            _mm256_castsi256_ps(_mm256_set1_epi32(-1))
+        } else {
+            _mm256_and_ps(inside(px, limit_x), inside(py, limit_y))
+        };
+        masks[block] = valid;
+        let lanes = if base == 44 { 0xf0 } else { 0xff };
+        count += (_mm256_movemask_ps(valid) & lanes).count_ones();
+        let ix = _mm256_cvttps_epi32(px);
+        let iy = _mm256_cvttps_epi32(py);
+        let index = _mm256_and_si256(
+            _mm256_castps_si256(valid),
+            _mm256_add_epi32(ix, _mm256_mullo_epi32(iy, pitch)),
+        );
+        let dx = _mm256_sub_ps(px, _mm256_cvtepi32_ps(ix));
+        let dy = _mm256_sub_ps(py, _mm256_cvtepi32_ps(iy));
+        let wx = _mm256_sub_ps(one, dx);
+        let wy = _mm256_sub_ps(one, dy);
+        let pair = |offset| {
+            // SAFETY: exact dimensions (<=2^24), image length <= i32::MAX.
+            // Invalid lanes read index 0. Both rows have at least two pixels
+            // from every valid index due to the two-pixel border.
+            let packed =
+                unsafe { _mm256_i32gather_epi32::<2>(image.pixels.as_ptr().cast(), offset) };
+            (
+                _mm256_cvtepi32_ps(_mm256_and_si256(packed, _mm256_set1_epi32(65535))),
+                _mm256_cvtepi32_ps(_mm256_srli_epi32::<16>(packed)),
+            )
+        };
+        let (a, c) = pair(index);
+        let (b, d) = pair(_mm256_add_epi32(index, pitch));
+        let term = |u, v, p| _mm256_mul_ps(_mm256_mul_ps(u, v), p);
+        let top = _mm256_add_ps(term(wx, wy, a), term(wx, dy, b));
+        let value = _mm256_add_ps(_mm256_add_ps(top, term(dx, wy, c)), term(dx, dy, d));
+        // SAFETY: largest base is 44, leaving eight f32s.
+        unsafe {
+            _mm256_storeu_ps(values.as_mut_ptr().add(base), _mm256_and_ps(valid, value));
+        }
+    }
+    let sum = values.iter().copied().sum::<f32>();
+    if sum < f32::EPSILON {
+        out[..52].fill(0.);
+        return false;
+    }
+    let mut used = 0;
+    for (block, base) in starts.into_iter().enumerate() {
+        // SAFETY: caller checked the 52-tap template, base+8 <= 52.
+        let stored = unsafe { _mm256_loadu_ps(data.as_ptr().add(base)) };
+        // SAFETY: base+8 <= 52.
+        let raw = unsafe { _mm256_loadu_ps(values.as_ptr().add(base)) };
+        let norm = _mm256_sub_ps(
+            _mm256_div_ps(
+                _mm256_mul_ps(_mm256_set1_ps(count as f32), raw),
+                _mm256_set1_ps(sum),
+            ),
+            stored,
+        );
+        let valid = if INTERIOR {
+            masks[block]
+        } else {
+            _mm256_and_ps(masks[block], _mm256_cmp_ps::<_CMP_GE_OQ>(stored, zero))
+        };
+        used += (_mm256_movemask_ps(valid) & if base == 44 { 0xf0 } else { 0xff }).count_ones();
+        // SAFETY: output covers all 52 taps.
+        unsafe {
+            _mm256_storeu_ps(out.as_mut_ptr().add(base), _mm256_and_ps(valid, norm));
+        }
+    }
+    used > 26
+}

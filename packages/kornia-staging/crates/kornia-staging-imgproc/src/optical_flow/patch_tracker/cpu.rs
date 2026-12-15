@@ -2,7 +2,7 @@
 use super::*;
 use crate::interpolation::U16View;
 use crate::optical_flow::patch_se2::{
-    patch_increment_rows, patch_residual_taps, se2_exp, Pattern, MAX_PATTERN_SIZE,
+    patch_residual_taps, se2_exp, LevelPatch, Pattern, MAX_PATTERN_SIZE,
 };
 use crate::pyramid::PyramidPlanU16;
 use nalgebra::{Matrix2, Vector3};
@@ -15,14 +15,16 @@ pub struct PatchTrackerPlan<P: Pattern> {
     capacity: usize,
     steps: TrackingSteps,
     pool: Option<Arc<ThreadPool>>,
-    /// Backward source patches, built from `next` at the forward result.
+    scratch: Vec<GroupScratch<P>>,
+    results: Vec<(AffineCompact2f, bool)>,
+}
+
+// One four-point SIMD group per work chunk. Each chunk reuses the same
+// templates immediately, without a barrier or a frame-sized reverse store.
+#[derive(Debug)]
+struct GroupScratch<P: Pattern> {
     backward: PatchSoA<P>,
-    /// Forward result per input, before the backward check.
-    forward: FlowTransforms,
-    /// Whether the forward track succeeded, per input.
-    forward_valid: Vec<bool>,
-    /// The positions the backward patches are built at.
-    backward_positions: PointsSoA,
+    positions: PointsSoA,
 }
 impl<P: Pattern> PatchTrackerPlan<P> {
     /// A tracker sized for `capacity` keypoints over `num_levels` pyramid levels.
@@ -47,21 +49,24 @@ impl<P: Pattern> PatchTrackerPlan<P> {
         pool: Option<Arc<ThreadPool>>,
     ) -> Result<Self, TrackerError> {
         validate_tracking_parameters(max_iterations, max_recovered_dist2)?;
-        // First, so the smaller buffers below cannot be sized from a capacity the
-        // patch storage would have refused.
-        let backward: PatchSoA<P> = PatchSoA::new(capacity, num_levels)?.with_pool(pool.clone());
-        let mut forward: FlowTransforms = FlowTransforms::with_capacity(capacity);
-        forward.resize(capacity);
-        let mut backward_positions: PointsSoA = PointsSoA::with_capacity(capacity);
-        backward_positions.resize(capacity);
+        checked_patch_shape(capacity, num_levels, P::SIZE)?;
+        let chunks = pool
+            .as_ref()
+            .map_or(1, |p| p.current_num_threads() * 8)
+            .min(capacity.div_ceil(4).max(1));
+        let mut scratch = Vec::with_capacity(chunks);
+        for _ in 0..chunks {
+            scratch.push(GroupScratch {
+                backward: PatchSoA::new(4, num_levels)?,
+                positions: PointsSoA::with_capacity(4),
+            });
+        }
         Ok(Self {
             capacity,
             steps: TrackingSteps::new(num_levels, max_iterations, max_recovered_dist2)?,
             pool,
-            backward,
-            forward,
-            forward_valid: vec![false; capacity],
-            backward_positions,
+            scratch,
+            results: vec![(AffineCompact2f::identity(), false); capacity],
         })
     }
 
@@ -133,68 +138,77 @@ impl<P: Pattern> PatchTrackerPlan<P> {
             self.steps.num_levels,
         )?;
 
-        out.reset(count);
-        // A previous batch may have left these at a different live length.
-        self.forward.resize(count);
-        self.forward_valid.resize(count, false);
-
-        // ── forward: `trackPoint(pyr_1, pyr_2, transform_1, transform_2)`
-        let steps = self.steps();
-        {
-            let target = steps.borrow_target_unchecked(next);
-            self.forward.fill_with(
-                self.pool.as_deref(),
-                count,
-                &mut self.forward_valid[..count],
-                || (),
-                |_, index| {
-                    steps.forward_slot_unchecked(patches, index, &target, transforms_in.get(index))
-                },
-            );
-        }
-
-        // ── the backward source patches, from `next` at the forward result
-        {
-            // `build` wants `&mut self.backward` and `&self.backward_positions`
-            // at once, which is what the destructure is for; `resize(count)` is
-            // what `PatchSoA::build` reads as the patch count, and it comes
-            // before the writes so the next call's may be longer.
-            let Self {
-                backward,
-                backward_positions,
-                forward,
-                forward_valid,
-                ..
-            } = self;
-            backward_positions.resize(count);
-            for index in 0..count {
-                backward_positions.set(index, forward.translation(index));
-            }
-            backward.build(next, backward_positions, Some(&forward_valid[..count]))?;
-        }
-
-        // ── backward: `trackPoint(pyr_2, pyr_1, transform_2, transform_1_recovered)`
-        let backward: &PatchSoA<P> = &self.backward;
-        let forward: &FlowTransforms = &self.forward;
-        let forward_valid: &[bool] = &self.forward_valid[..count];
-        {
-            let target = steps.borrow_target_unchecked(prev);
-            out.fill_with(
-                self.pool.as_deref(),
-                || (),
-                |_, index| {
-                    steps.backward_slot_unchecked(
-                        backward,
+        let steps = self.steps;
+        let target = steps.borrow_target_unchecked(next);
+        let original = steps.borrow_target_unchecked(prev);
+        let chunk = count
+            .div_ceil(self.scratch.len())
+            .max(4)
+            .next_multiple_of(4);
+        let process = |block: usize,
+                       slots: &mut [(AffineCompact2f, bool)],
+                       scratch: &mut GroupScratch<P>|
+         -> Result<(), TrackerError> {
+            for (group, lanes) in slots.chunks_mut(4).enumerate() {
+                let start = block * chunk + 4 * group;
+                scratch.positions.clear();
+                let mut selected = [false; 4];
+                for (lane, slot) in lanes.iter_mut().enumerate() {
+                    let index = start + lane;
+                    let (coeffs, ok) = steps.forward_slot_unchecked(
+                        patches,
                         index,
                         &target,
-                        patches.position(index),
-                        transforms_in.translation(index),
-                        (forward.get(index), forward_valid[index]),
-                    )
-                },
-            );
+                        transforms_in.get(index),
+                    );
+                    let warp = AffineCompact2f::from_coefficients(coeffs);
+                    *slot = (warp, ok);
+                    scratch.positions.push(warp.translation);
+                    selected[lane] = ok;
+                }
+                if !selected.iter().any(|&ok| ok) {
+                    continue;
+                }
+                scratch
+                    .backward
+                    .build(next, &scratch.positions, Some(&selected[..lanes.len()]))?;
+                for (lane, slot) in lanes.iter_mut().enumerate() {
+                    let index = start + lane;
+                    slot.1 = steps
+                        .backward_slot_unchecked(
+                            &scratch.backward,
+                            lane,
+                            &original,
+                            patches.position(index),
+                            transforms_in.translation(index),
+                            *slot,
+                        )
+                        .1;
+                }
+            }
+            Ok(())
+        };
+        let results = &mut self.results[..count];
+        if let Some(pool) = &self.pool {
+            use rayon::prelude::*;
+            pool.install(|| {
+                results
+                    .par_chunks_mut(chunk)
+                    .zip(self.scratch.par_iter_mut())
+                    .enumerate()
+                    .try_for_each(|(i, (slots, scratch))| process(i, slots, scratch))
+            })?;
+        } else {
+            results
+                .chunks_mut(chunk)
+                .zip(&mut self.scratch)
+                .enumerate()
+                .try_for_each(|(i, (slots, scratch))| process(i, slots, scratch))?;
         }
-
+        out.reset(count);
+        for (index, (warp, ok)) in results.iter().enumerate() {
+            out.set_track(index, *ok, warp);
+        }
         out.finish();
         Ok(())
     }
@@ -428,8 +442,10 @@ fn track_point_at_level<P: Pattern>(
     let mut residual: [f32; MAX_PATTERN_SIZE] = [0.0; MAX_PATTERN_SIZE];
     let data_offset: usize = patches.data_offset(level, index);
     let jacobian_offset: usize = patches.jacobian_offset(level, index);
-    let element_stride: usize = 4;
-    let row_stride: usize = P::SIZE * element_stride;
+    let patch = LevelPatch::new::<P>(
+        &patches.data[data_offset..],
+        &patches.h_inv_jt[jacobian_offset..],
+    );
     let mut patch_valid: bool = true;
 
     for _ in 0..steps.max_iterations {
@@ -438,21 +454,10 @@ fn track_point_at_level<P: Pattern>(
             continue;
         }
 
-        patch_valid &= patch_residual_taps::<P>(
-            &patches.data[data_offset..],
-            element_stride,
-            image,
-            transform,
-            &mut residual,
-        );
+        patch_valid &= patch_residual_taps::<P>(&patch, image, transform, &mut residual);
 
         if patch_valid {
-            let increment: Vector3<f32> = -Vector3::from(patch_increment_rows::<P>(
-                &patches.h_inv_jt[jacobian_offset..],
-                element_stride,
-                row_stride,
-                &residual,
-            ));
+            let increment: Vector3<f32> = -Vector3::from(patch.increment::<P>(&residual));
 
             patch_valid &= increment.iter().all(|value| value.is_finite());
             // Fold absolute coefficients from element zero, retaining a left-hand NaN.
@@ -494,5 +499,64 @@ fn small_rotation_preserves_the_transverse_step() -> Result<(), TrackerError> {
     steps.set_precise_warp(true);
     let warp = steps.warp(&[1.0_f32, 0., 0.0001]);
     assert!((warp.translation[1] - 0.00005).abs() < 1e-8);
+    Ok(())
+}
+
+#[test]
+fn fused_tracking_matches_staged_slots() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::{optical_flow::patch_se2::Pattern51, test_fixtures::random_image};
+    let image = random_image(123, 89, 71);
+    let mut prev = PyramidPlanU16::new(image.size(), 2)?;
+    prev.run(&image)?;
+    let mut next = PyramidPlanU16::new(image.size(), 2)?;
+    next.run(&image)?;
+    let mut points = PointsSoA::default();
+    let mut guesses = FlowTransforms::default();
+    for i in 0..73 {
+        let xy = [(i * 11 % 118) as f32 + 0.75, (i * 17 % 81) as f32 + 0.5];
+        points.push(xy);
+        guesses.push(&AffineCompact2f::at(if i % 7 == 0 {
+            [-1., 0.]
+        } else {
+            [xy[0] + 0.15, xy[1] - 0.2]
+        }));
+    }
+    let mut source = PatchSoA::<Pattern51>::new(73, 3)?;
+    source.build(&prev, &points, None)?;
+    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build()?);
+    let mut plan = PatchTrackerPlan::new(73, 3, 5, 0.04, Some(pool))?;
+    let mut out = FlowResult::default();
+    plan.track(&prev, &next, &source, &guesses, &mut out)?;
+    assert!(!out.is_empty());
+    let steps = plan.steps();
+    let target = steps.borrow_target_unchecked(&next);
+    let mut positions = PointsSoA::default();
+    let mut valid = Vec::new();
+    let mut forward = Vec::new();
+    for i in 0..73 {
+        let (coeffs, ok) = steps.forward_slot_unchecked(&source, i, &target, guesses.get(i));
+        let warp = AffineCompact2f::from_coefficients(coeffs);
+        positions.push(warp.translation);
+        valid.push(ok);
+        forward.push(warp);
+    }
+    let mut backward = PatchSoA::<Pattern51>::new(73, 3)?;
+    backward.build(&next, &positions, Some(&valid))?;
+    let target = steps.borrow_target_unchecked(&prev);
+    for i in 0..73 {
+        let (coeffs, ok) = steps.backward_slot_unchecked(
+            &backward,
+            i,
+            &target,
+            points.get(i),
+            guesses.translation(i),
+            (forward[i], valid[i]),
+        );
+        assert_eq!(out.is_valid(i), ok);
+        assert_eq!(
+            out.transform(i).coefficients().map(f32::to_bits),
+            coeffs.map(f32::to_bits)
+        );
+    }
     Ok(())
 }

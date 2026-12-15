@@ -47,6 +47,107 @@ pub fn pyrdown_floor_u16(src: &Image<u16, 1>, dst: &mut Image<u16, 1>) -> Result
     Ok(())
 }
 
+// Return the first remaining source column and destination column.
+// Column zero is reflected separately by the caller.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn filter_row(rows: [&[u16]; 5], band: &mut [i32], out: &mut [u16]) -> (usize, usize) {
+    use core::arch::x86_64::*;
+    let kernel = |a, b, c, d, e| {
+        let odd = _mm256_slli_epi32::<2>(_mm256_add_epi32(b, d));
+        let even = _mm256_add_epi32(a, e);
+        _mm256_add_epi32(
+            _mm256_add_epi32(odd, even),
+            _mm256_mullo_epi32(c, _mm256_set1_epi32(6)),
+        )
+    };
+    let mut x = 0;
+    // SAFETY: all rows and band have the same length. Each iteration
+    // widens eight consecutive samples before multiplying or adding.
+    unsafe {
+        while x + 8 <= band.len() {
+            let load =
+                |i: usize| _mm256_cvtepu16_epi32(_mm_loadu_si128(rows[i].as_ptr().add(x).cast()));
+            let sum = kernel(load(0), load(1), load(2), load(3), load(4));
+            _mm256_storeu_si256(band.as_mut_ptr().add(x).cast(), sum);
+            x += 8;
+        }
+    }
+    let mut c = 1;
+    // SAFETY: x columns have been written. Three overlapping 16-sample
+    // windows end at 2*c+17. The last output corresponds to 2*c+14.
+    unsafe {
+        while 2 * c + 18 <= x {
+            let load =
+                |offset: usize| _mm256_loadu_si256(band.as_ptr().add(2 * c - 2 + offset).cast());
+            // shufps selects even/odd columns in order 0,1,4,5,2,3,6,7.
+            // Packing the two halves below undoes this permutation.
+            let split = |a, b| {
+                let (a, b) = (_mm256_castsi256_ps(a), _mm256_castsi256_ps(b));
+                (
+                    _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(a, b)),
+                    _mm256_castps_si256(_mm256_shuffle_ps::<0xdd>(a, b)),
+                )
+            };
+            let (a, b) = split(load(0), load(8));
+            let (mid, d) = split(load(2), load(10));
+            let (e, _) = split(load(4), load(12));
+            let sum = kernel(a, b, mid, d, e);
+            let rounded = _mm256_srli_epi32::<8>(_mm256_add_epi32(sum, _mm256_set1_epi32(128)));
+            let packed = _mm_packus_epi32(
+                _mm256_castsi256_si128(rounded),
+                _mm256_extracti128_si256::<1>(rounded),
+            );
+            _mm_storeu_si128(
+                out.as_mut_ptr().add(c).cast(),
+                _mm_shuffle_epi32::<0xd8>(packed),
+            );
+            c += 8;
+        }
+    }
+    (x, c)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+unsafe fn filter_row(rows: [&[u16]; 5], band: &mut [i32], out: &mut [u16]) -> (usize, usize) {
+    use core::arch::aarch64::*;
+    let mut x = 0;
+    let mut c = 1;
+    // SAFETY: equal row lengths, four widened samples per vertical
+    // iteration. Horizontal loads end at 2*c+9 within the written band.
+    // Every sum fits in 24 bits and out has floor(band.len()/2) entries.
+    unsafe {
+        let kernel = |a, b, m, d, e| {
+            let odd = vshlq_n_s32::<2>(vaddq_s32(b, d));
+            vmlaq_n_s32(vaddq_s32(vaddq_s32(a, e), odd), m, 6)
+        };
+        while x + 4 <= band.len() {
+            let load =
+                |i: usize| vreinterpretq_s32_u32(vmovl_u16(vld1_u16(rows[i].as_ptr().add(x))));
+            vst1q_s32(
+                band.as_mut_ptr().add(x),
+                kernel(load(0), load(1), load(2), load(3), load(4)),
+            );
+            x += 4;
+        }
+        while 2 * c + 10 <= x {
+            let p = band.as_ptr().add(2 * c - 2);
+            let a = vld2q_s32(p);
+            let m = vld2q_s32(p.add(2));
+            let e = vld2q_s32(p.add(4));
+            let sum = kernel(a.0, a.1, m.0, m.1, e.0);
+            vst1_u16(
+                out.as_mut_ptr().add(c),
+                vreinterpret_u16_s16(vrshrn_n_s32::<8>(sum)),
+            );
+            c += 4;
+        }
+    }
+    (x, c)
+}
+
 /// Filter a level whose geometry and scratch have already been checked.
 ///
 /// # Arguments
@@ -84,7 +185,24 @@ pub(super) fn pyrdown_floor_u16_with_scratch(
             rows.map(|row| &pixels[row * src_width..][..src_width]);
         // `tmp(r, c)`, one contiguous run of `c` rather than one column of it.
         let band: &mut [i32] = &mut scratch[..src_width];
-        for c in 0..src_width {
+        #[cfg(target_arch = "x86_64")]
+        let simd = is_x86_feature_detected!("avx2");
+        #[cfg(target_arch = "aarch64")]
+        let simd = true;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let (start, tail) = if simd {
+            // SAFETY: AVX2 checked or baseline NEON. All five rows and
+            // band span src_width, out_row spans src_width/2.
+            #[allow(unsafe_code)]
+            unsafe {
+                filter_row([row_m2, row_m1, row_0, row_p1, row_p2], band, out_row)
+            }
+        } else {
+            (0, 1)
+        };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let (start, tail) = (0, 1);
+        for c in start..src_width {
             band[c] = KERNEL[0] * i32::from(row_m2[c])
                 + KERNEL[1] * i32::from(row_m1[c])
                 + KERNEL[2] * i32::from(row_0[c])
@@ -93,7 +211,8 @@ pub(super) fn pyrdown_floor_u16_with_scratch(
         }
         // Consume the vertical row immediately. Reflection is about the source
         // width, and rounding still occurs only after both integer passes.
-        for (c, pixel) in out_row.iter_mut().enumerate() {
+        for c in std::iter::once(0).chain(tail..dst_width) {
+            let pixel = &mut out_row[c];
             // Interior five-tap windows are contiguous. Peel low/high border columns to keep
             // reflection arithmetic out of the large interior loop.
             let value: i32 = match (2 * c)
@@ -270,6 +389,16 @@ mod tests {
                 .map(|byte| u16::from(*byte))
                 .collect();
             assert_eq!(got.as_slice(), expected.as_slice(), "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn full_range_rows_match_naive_across_vector_tails() {
+        for width in 63..98 {
+            let image = random_image(width, 13, width as u64);
+            let mut got = zeros(width / 2, 6);
+            pyrdown_floor_u16(&image, &mut got).unwrap();
+            assert_eq!(got.as_slice(), subsample_naive(&image).as_slice());
         }
     }
 
