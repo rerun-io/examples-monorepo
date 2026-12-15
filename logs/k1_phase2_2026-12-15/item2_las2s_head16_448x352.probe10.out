@@ -1,0 +1,9 @@
+[safe] start cpu=86.4 gpu=72.9 nsp=70.0 free_gb=3.01 mode=htp max_s=60.0
+k1_stereo_qnn_v4 I 209525 209525 BufferAllocator.cpp:100] Using DMA-BUF heap named: system
+left_norm [1,352,448,3] type=0x408 scale=0.0185287 offset=-114
+right_norm [1,352,448,3] type=0x408 scale=0.0185287 offset=-114
+disparity [1,352,448,1] type=0x416 scale=0.00195315 offset=0
+left input index 0
+{"mode":"replay","backend":"htp","frames":10,"pipeline":true,"wall_s":0.089361644,"fps":111.9048347,"pre_p50_ms":5.364356,"infer_p50_ms":7.568055,"infer_p95_ms":7.863101,"post_p50_ms":0.614309,"total_p50_ms":15.434281,"total_p95_ms":20.030373,"total_max_ms":20.030373,"input_dims":[[1,352,448,3],[1,352,448,3]],"output_dims":[1,352,448,1],"depth_valid_pct":100,"depth_median_m":1.796594143,"perf_profile":"burst","target_fps":0}
+[trace] t=  1.0 cpu=85.2 gpu=72.9 nsp=70.4
+[safe] {"cmd": ["/home/booster/k1-stereo/bin/k1_stereo_qnn_v4", "replay", "--backend", "htp", "--context", "/home/booster/k1-stereo/ctx/stock_448x352_pc_sqnr_head16_ta20.bin", "--clip", "/home/booster/slam-rs-speedup-test/daytime_k1.clip", "--cpus", "0,1,2", "--threads", "2", "--pipeline", "--input-norm", "imagenet", "--perf-profile", "burst", "--max-frames", "10"], "rc": 0, "wall_s": 1.0, "aborted": null, "start": {"cpu": 86.4, "gpu": 72.9, "nsp": 70.0}, "peak": {"cpu": 86.4, "gpu": 72.9, "nsp": 70.4}, "end_3s": {"cpu": 82.9, "gpu": 72.5, "nsp": 69.2}, "kernel_error_lines": []}

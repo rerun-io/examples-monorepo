@@ -1,0 +1,7 @@
+[safe] start cpu=89.2 gpu=73.3 nsp=69.2 free_gb=3.00 mode=htp max_s=120.0
+k1_stereo_qnn_v4 I 224871 224871 BufferAllocator.cpp:100] Using DMA-BUF heap named: system
+left_norm [1,352,448,3] type=0x408 scale=0.0185287 offset=-114
+right_norm [1,352,448,3] type=0x408 scale=0.0185287 offset=-114
+disparity [1,352,448,1] type=0x416 scale=0.00195315 offset=0
+left input index 0
+Timeout, server 192.168.1.86 not responding.

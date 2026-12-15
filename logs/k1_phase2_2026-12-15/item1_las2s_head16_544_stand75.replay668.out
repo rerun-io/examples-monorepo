@@ -1,0 +1,18 @@
+[safe] start cpu=87.2 gpu=70.5 nsp=67.3 free_gb=3.02 mode=htp max_s=120.0
+k1_stereo_qnn_v4 I 128707 128707 BufferAllocator.cpp:100] Using DMA-BUF heap named: system
+left_norm [1,448,544,3] type=0x408 scale=0.0185856 offset=-113
+right_norm [1,448,544,3] type=0x408 scale=0.0185856 offset=-113
+disparity [1,448,544,1] type=0x416 scale=0.00195315 offset=0
+left input index 0
+[trace] t=  1.0 cpu=84.4 gpu=72.5 nsp=86.0
+[trace] t=  2.0 cpu=83.3 gpu=73.7 nsp=84.4
+[trace] t=  3.0 cpu=84.8 gpu=74.5 nsp=86.8
+[trace] t=  4.0 cpu=87.2 gpu=75.7 nsp=88.8
+[trace] t=  5.0 cpu=88.4 gpu=76.1 nsp=88.8
+[trace] t=  6.0 cpu=87.6 gpu=76.1 nsp=87.6
+[trace] t=  7.0 cpu=90.7 gpu=76.5 nsp=89.6
+[trace] t=  8.0 cpu=89.5 gpu=76.5 nsp=91.1
+[trace] t=  9.0 cpu=88.0 gpu=76.9 nsp=91.1
+{"mode":"replay","backend":"htp","frames":668,"pipeline":true,"wall_s":8.734598597,"fps":76.47746975,"pre_p50_ms":8.564914,"infer_p50_ms":12.573315,"infer_p95_ms":12.762842,"post_p50_ms":1.212629,"total_p50_ms":25.589484,"total_p95_ms":29.586167,"total_max_ms":35.215313,"input_dims":[[1,448,544,3],[1,448,544,3]],"output_dims":[1,448,544,1],"depth_valid_pct":100,"depth_median_m":1.829277277,"perf_profile":"burst","target_fps":0}
+[trace] t= 10.1 cpu=84.8 gpu=74.5 nsp=72.4
+[safe] {"cmd": ["/home/booster/k1-stereo/bin/k1_stereo_qnn_v4", "replay", "--backend", "htp", "--context", "/home/booster/k1-stereo/ctx/stock_544_pc_sqnr_head16_cal_stand75.bin", "--clip", "/home/booster/slam-rs-speedup-test/daytime_k1.clip", "--cpus", "0,1,2", "--threads", "2", "--pipeline", "--input-norm", "imagenet", "--perf-profile", "burst"], "rc": 0, "wall_s": 10.06, "aborted": null, "start": {"cpu": 87.2, "gpu": 70.5, "nsp": 67.3}, "peak": {"cpu": 90.7, "gpu": 76.9, "nsp": 91.1}, "end_3s": {"cpu": 81.7, "gpu": 71.3, "nsp": 68.8}, "kernel_error_lines": []}

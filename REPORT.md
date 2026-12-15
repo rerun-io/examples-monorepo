@@ -378,3 +378,91 @@ Read-only diagnosis after Pablo's power cycle this morning. No sudo, no robot se
 3. **Start gate:** CPU max ≤ 88 °C **and** GPU ≤ 80 °C (both reachable today), plus the existing load ≤ 0.5 rule. Abort at 97 °C CPU / 92 °C GPU as before.
 4. Keep the transfer rules (one file, ≤ 9.5 MB, `--bwlimit=1000`, sha256 on both ends, ≥ 60 s idle), ≥ 90 s between runs, ≤ 120 s per run, never chain, one process from us at a time.
 5. Keep the `k1diag` logger running for the whole session (restarted today: PID 22191, logs in `~/k1diag/`; the night's files were renamed to `*.night-2026-12-14.log`).
+
+---
+
+## K1 phase 2 results and hang 3 (2026-12-15)
+
+Phase 2 ran HTP-only, one invocation per run, through `logs/k1_phase2_2026-12-15/scripts/item.sh` (gate, transfer with sha256, idle, run) and the on-robot monitor `k1dep_safe_run.py`. The monitor writes a 1 Hz temperature trace, aborts at CPU ≥ 97 / GPU ≥ 92 / NSP ≥ 94 °C (the NSP limit was added from item 2 on), aborts on new kernel driver-error lines, and enforces a 120 s limit. Gate: CPU ≤ 88, GPU ≤ 80, NSP ≤ 85 °C (from item 2 on), none of our processes running. Every command, gate check and checksum: `logs/k1_phase2_2026-12-15/session.log`; per-run output and traces: `*.probe10.out`, `*.replay668.out`. Runner: `k1_stereo_qnn_v4 replay --backend htp --pipeline --input-norm imagenet --perf-profile burst --cpus 0,1,2 --threads 2` on `daytime_k1.clip`.
+
+| Item | Context | Run | NPU p50 measured on K1 | Profiler estimate | End-to-end fps (pipeline) | Peak CPU / GPU / NSP °C | Kernel errors |
+|---|---|---|---:|---:|---:|---|---|
+| 1 | LAS2-S head16 544×448 stand75 (4.88 cm) | probe 10 | 12.58 ms | 15.21 ms | 73.5 | 88.0 / 70.1 / 68.8 | none |
+| 1 | same | replay 668 | **12.57 ms** (p95 12.76) | 15.21 ms | **76.5** | 90.7 / 76.9 / **91.1** | none |
+| 1b | LAS2-S head16 544×448 ta20 (5.24 cm, zero K1 data) | probe 10 | 12.53 ms | 15.27 ms | 74.4 | 90.3 / 73.3 / 70.0 | none |
+| 1b | same | replay 668 | **12.49 ms** (p95 12.68) | 15.27 ms | **77.6** | 91.5 / 78.1 / **92.3** | none |
+| 2 | LAS2-S head16 448×352 ta20 (5.98 cm) | probe 10 | 7.57 ms | 9.92 ms | 111.9 | 86.4 / 72.9 / 70.4 | none |
+| 2 | same | replay 668 | — | 9.92 ms | — | start 89.2 / 73.3 / 69.2 | **K1 hung (hang 3)** |
+
+The measured NPU time is 18–24 % below the profiler-cycle estimates: the calibration anchor (`task-569`, 15.13 ms) was measured concurrently with slam-rs. End-to-end fps is bounded by CPU preprocessing (7–8.6 ms p50) plus postprocessing in the pipeline, not by the NPU. During a 9 s burst replay the NSP climbs from about 69 to 91–92 °C, 3–4 °C below its 95 °C passive trip. Longer runs would throttle.
+
+**Hang 3.** At 09:22:18 US Central (23:22:18 K1) the item-2 668-frame replay started. The gate read CPU 84.4 / GPU 72.9 / NSP 70.0 °C, with no GPU work and none of our other processes. The runner printed its tensor list ("left input index 0", the point just before graph execution). The monitor never printed its first 1 s trace line. ssh reported "server not responding" at 09:22:43; ping 0/4 and ARP STALE at 09:22:53. The 10-frame probe of the same context had run cleanly 90 s before. Items 3, 4 and 5 were not run; all K1 access stopped.
+
+**Revised root cause (replaces the GPU emphasis in "K1 hang root cause (2026-12-15)").** GPU load is not needed for a hang. All three hangs came within about 1 s of an HTP (FastRPC/cDSP) execution starting with the burst power vote:
+- hang 1: `qnn-net-run` start;
+- hang 2: the HTP burst start next to the slam-rs GPU start;
+- hang 3: an HTP-only replay start.
+
+None came at peak temperature (NSP 69 °C at hang 3), and there was no memory pressure. The trigger is therefore in the HTP path at session or execution start: the FastRPC/cDSP driver or firmware, or a power transient from the burst clock vote. It looks random: about 3 hangs in 25–30 HTP sessions over two days, and today 5 sessions passed before one hung. Temperature gates do not prevent it. The kernel log of hang 3 is on the K1 (`~/k1diag/kmsg.log`, synced every ~4 s) and can be read only after a power cycle.
+
+**Recommendation:** no further HTP runs on the K1 until Booster comments, or until Pablo accepts the risk of a test that changes one variable. The first such test is `--perf-profile balanced` (or the default profile) instead of `burst`, with the kernel log pulled after any power cycle first.
+
+---
+
+## K1 driver stack, newer versions and vendor contact (2026-12-15)
+
+Read-only inventory, taken between runs (no run active). Web check from the dl-server. Nobody was contacted.
+
+### What the robot runs
+
+| Layer | Version on the K1 | Source |
+|---|---|---|
+| Booster firmware | **1.8.0.9-release-02011-2026-09-14-global** (installed 2026-09-19); before that v1.5.0.9-release-0387-2026-01-23 | `/opt/booster/version.txt` |
+| Base system image | `2026_01_23`, Ubuntu 22.04.2 LTS | `/etc/image_version`, `/etc/os-release` |
+| Kernel | `5.15.153-qki-consolidate-android13-8-g412c9682f705-dirty`, SMP PREEMPT, built **2025-10-29** (Android clang 14.0.7); DT "Qualcomm Technologies, Inc. Kalamap QCS8550 DK" | `uname -a`, boot log |
+| GPU kernel driver | `msm_kgsl` (out-of-tree module), Adreno740v2, `ft_policy=0xC2`, snapshot crash dumper on | `/sys/class/kgsl/kgsl-3d0` |
+| GPU firmware | `a740_sqe.fw` (75,380 B), `gmu_gen70200.bin` (67,172 B), `a740_zap.*` | `/lib/firmware` |
+| GPU user driver (used by `k1-slam-rs`) | `adreno-vulkan 2.0-r0`, `/usr/lib/libvulkan_adreno.so` "Driver Build: 718171c32e, Id3c306c34c, 1704211840" (= **2024-01-02**), ICD api 1.1.128; slam-rs also preloads our `libadreno_headless_shim.so` | dpkg, `strings`, `~/k1-adreno-check/` |
+| FastRPC / DSP | `adsprpc 13.0-r1`, `packagegroup-qti-dsp 1.0-r0`, `frpc_adsprpc` + `cdsp_loader` + `cdsprm` modules | dpkg, module list |
+| QNN / HTP runtime | `qti-qnn 1.0-r0`, `qirp-sdk 2.0.0-r0`; `libQnnHtp.so` = **v2.28.0.241029232508_102474** (same 2.28 as our x86 SDK), `libQnnHtpV73Skel.so` from the same 2.28.0 build | `strings` on the libs |
+| Video firmware | `vfw-3.1:rel0086` | boot log |
+
+Two boot-time kernel messages are worth knowing (both from this boot, before any of our runs):
+- `WARNING: ... thermal_zone_device_update+0x4f4` "'thermal_zone_device_update' must not be called without 'get_temp' ops set" at 16.3 s. A userspace write to a thermal zone's `mode` file (`mode_store`) hit a zone without a temperature callback. `panic_on_warn=0`, so it is only a warning, but it shows the thermal stack is not fully wired.
+- `msm_adreno_tz: get_status failed -71` / `kgsl-3d ... failed to update frequency from PM QoS (-71)` at 48 s (4 lines). The GPU frequency governor briefly failed to talk to TrustZone.
+
+### Newest versions available
+
+| Component | Newest found | Does it address our symptoms? |
+|---|---|---|
+| Booster firmware | **V1.9, 2026-12-09** (also 1.8.1, 1.8.3 (T2 only), 1.8.4 after our 1.8.0.9) | The release notes mention no kernel, BSP, GPU, NPU, hang or freeze fixes. They mention camera frame-rate stability and stereo left/right sync, CAN-bus drop in soccer mode (1.8.0), video stream loss after restarts (1.8.4). Unknown whether the OTA also updates the kernel or base image (`/etc/image_version` stayed `2026_01_23` across the 1.5 → 1.8 update). |
+| Qualcomm AI runtime (QNN, now "QAIRT") | QAIRT 2.37 (ExecuTorch's recommended stable), AI Hub builds QCS8550 assets with QAIRT 2.42 | Fixes listed for v73 are accuracy and performance, not FastRPC hangs. The robot's DSP side (skel + `adsprpc`) belongs to the BSP image, so a newer QAIRT on our side would also need a matching skel on the robot. |
+| Qualcomm robotics SDK (QIR SDK) | QIR SDK 2.7.0 (June 2026) for Qualcomm Linux 2.0 | Its release notes do not list QCS8550. Not something we can install; Booster owns the image. |
+
+**Known reports that match the AHB lines:** the same `kgsl: CP: AHB bus error (CP_RL_ERROR_DETAILS_0:0x10008e07)` appears on another QCS8550 / Adreno 740 device (AYN Thor) with Qualcomm's proprietary driver, about twice a second, without a freeze. The Mesa Turnip A7xx forks explain it: the user-space driver writes some render-backend registers from the binning (BV) thread, the hardware rejects them and KGSL logs an AHB bus error; rendering is unchanged. Their fix moves those writes to the render (BR) thread. That matches what we saw: the error appears in every slam-rs GPU session, including the ones that completed, so it is a driver quirk and probably not the hang itself. No public fix was found for a QCS8550 SoC freeze under concurrent HTP + GPU load.
+
+### How to reach Booster
+
+- E-mail **software_support@booster.tech**; phone +86 400-865-2028 (Mon–Fri 10:00–19:00 Beijing time); the customer-service entry in the Booster app (per Booster's app privacy policy). Sales: sales@booster.tech.
+- GitHub: `BoosterRobotics/booster_robotics_sdk` issues (SDK-level; a BSP/kernel issue is better sent by e-mail).
+- US dealer: Maverick (sales@maverickdrone.com).
+- No official forum or Discord was found.
+
+### Draft message for Pablo (not sent)
+
+> Subject: K1 (QCS8550) hard SoC hang under concurrent HTP + Adreno load, firmware 1.8.0.9
+>
+> Hello Booster support,
+>
+> Our K1 (firmware 1.8.0.9-release-02011-2026-09-14-global, image 2026_01_23, kernel 5.15.153-qki-consolidate-android13-8-g412c9682f705-dirty built 2025-10-29) hung three times (2026-12-14 twice, 2026-12-15 once) while running inference only, robot in damping mode. Each time the board stayed powered but stopped responding completely (no ping, the root `service_status.log` stopped, the kernel log stopped). It did not reboot by itself; it needed a power cycle (the second time it stayed hung for 10 h).
+>
+> 1. 2026-12-15 11:18:59 (robot clock, UTC+8): the first run of a 14 MB QNN 2.28 HTP context on the cDSP (Hexagon v73).
+> 2. 2026-12-15 12:47:05–12:47:35: within 1 s we started a Vulkan compute workload on the Adreno 740 (proprietary `libvulkan_adreno.so`, Driver Build 718171c32e) and a QNN HTP burst inference, plus CPU preprocessing. The last kernel lines before the freeze were 10 x `kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144` (12:47:10.256–12:47:11.163). The same AHB error appears in every GPU session we run, including ones that complete normally.
+>
+> 3. 2026-12-15 23:22:18 (robot clock): HTP only, no GPU work. A QNN 2.28 HTP replay of an 8.7 MB context (burst performance profile) hung within about 1 s of graph execution start. The same context had run cleanly 90 s earlier. CPU 89 °C, GPU 73 °C, NSP 69 °C.
+>
+> At hang 2: CPU max 94.7 °C, GPU 84.4 °C (no thermal trip reached: first passive trips 108 °C CPU / 95 °C GPU), 8.5 GB memory available, no OOM, Wi-Fi without errors. Kernel settings: `panic_on_oops=1`, `softlockup_panic=1`, `panic_on_rcu_stall=1`, `panic=-1`, `/sys/kernel/dload/dload_mode` = "full", so we suspect a panic into download mode or a bus lockup, but we cannot read pstore or previous-boot logs without root.
+>
+> Questions: (1) Does firmware 1.9 (or a newer system image) update the kernel, KGSL, Adreno user driver or cDSP/FastRPC firmware? (2) Is this hang known, and is there a fix? (3) How can we collect the ramdump or pstore from such a hang? (4) Is HTP (cDSP) inference with the burst power vote, alone or next to GPU compute, supported on the K1 while the motion stack runs? We can send the full kernel and 2 s telemetry logs.
+>
+> Thank you.
