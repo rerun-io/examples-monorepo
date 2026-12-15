@@ -1,0 +1,33 @@
+Booster K1 - software versions and kernel settings
+Read on the robot 2026-12-15 (read-only, no root). Robot clock: UTC+8.
+
+Booster firmware     1.8.0.9-release-02011-2026-09-14-global (installed 2026-09-19)
+                     before that: v1.5.0.9-release-0387-2026-01-23
+Base system image    2026_01_23, Ubuntu 22.04.2 LTS
+Kernel               5.15.153-qki-consolidate-android13-8-g412c9682f705-dirty, SMP PREEMPT, built 2025-10-29
+Device tree          "Qualcomm Technologies, Inc. Kalamap QCS8550 DK"
+GPU kernel driver    msm_kgsl (Adreno740v2), ft_policy=0xC2, snapshot crash dumper on
+GPU firmware         a740_sqe.fw (75,380 B), gmu_gen70200.bin (67,172 B), a740_zap.*
+GPU user driver      adreno-vulkan 2.0-r0, /usr/lib/libvulkan_adreno.so
+                     "Driver Build: 718171c32e, Id3c306c34c, 1704211840" (2024-01-02), ICD API 1.1.128
+FastRPC / DSP        adsprpc 13.0-r1, packagegroup-qti-dsp 1.0-r0; modules frpc_adsprpc, cdsp_loader, cdsprm
+QNN / HTP runtime    qti-qnn 1.0-r0, qirp-sdk 2.0.0-r0
+                     libQnnHtp.so v2.28.0.241029232508_102474, libQnnHtpV73Skel.so from the same 2.28.0 build
+Video firmware       vfw-3.1:rel0086
+
+Kernel settings
+  panic=-1  panic_on_oops=1  softlockup_panic=1  hung_task_panic=0  panic_on_warn=0
+  kernel.panic_on_rcu_stall=1 (kernel command line)
+  /sys/kernel/dload/dload_mode = "DLOAD dump type: full"
+  no /dev/watchdog visible; /sys/fs/pstore: permission denied; journal keeps only the current boot
+
+Thermal trip points (enabled zones, all passive; nothing critical below 115 C)
+  cpu-1-*: 108/110/115/125 C   cpu-0-*: 110/112/115/125 C
+  gpuss-*, nspss-*: 95/115/125 C   ddr: 90/115 C
+  pm8550 PMIC zones disabled; BCL zones read 0
+
+Boot-time kernel messages (current boot, before any of our programs ran)
+  at 16.3 s: WARNING in thermal_zone_device_update+0x4f4:
+             "'thermal_zone_device_update' must not be called without 'get_temp' ops set" (from mode_store)
+  at 48 s:   msm_adreno_tz: get_status failed -71
+             kgsl-3d ... failed to update frequency from PM QoS (-71)   (4 lines)

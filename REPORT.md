@@ -448,22 +448,31 @@ Two boot-time kernel messages are worth knowing (both from this boot, before any
 - US dealer: Maverick (sales@maverickdrone.com).
 - No official forum or Discord was found.
 
-### Draft message for Pablo (not sent)
+### Draft message for Pablo (not sent; refreshed 2026-12-15 after hang 3)
 
-> Subject: K1 (QCS8550) hard SoC hang under concurrent HTP + Adreno load, firmware 1.8.0.9
+Short WhatsApp version, deep-dive page and attachments: see "K1 hang deep dive page and Booster message" below. This longer e-mail says the same with more detail.
+
+> Subject: K1 (QCS8550) freezes completely at NPU (HTP) session start, firmware 1.8.0.9
 >
 > Hello Booster support,
 >
-> Our K1 (firmware 1.8.0.9-release-02011-2026-09-14-global, image 2026_01_23, kernel 5.15.153-qki-consolidate-android13-8-g412c9682f705-dirty built 2025-10-29) hung three times (2026-12-14 twice, 2026-12-15 once) while running inference only, robot in damping mode. Each time the board stayed powered but stopped responding completely (no ping, the root `service_status.log` stopped, the kernel log stopped). It did not reboot by itself; it needed a power cycle (the second time it stayed hung for 10 h).
+> Our K1 freezes completely when we start a model on the NPU (Hexagon HTP v73, Qualcomm QNN 2.28). The board stays powered but stops responding: no ping, no ssh, the root-written `/var/log/booster/booster_shell/service_status.log` stops, the kernel log stops. It does not reboot by itself; it needs a power cycle (once it stayed frozen for 10 h). The robot is in damping mode and we run inference only; nothing controls the motors.
 >
-> 1. 2026-12-15 11:18:59 (robot clock, UTC+8): the first run of a 14 MB QNN 2.28 HTP context on the cDSP (Hexagon v73).
-> 2. 2026-12-15 12:47:05–12:47:35: within 1 s we started a Vulkan compute workload on the Adreno 740 (proprietary `libvulkan_adreno.so`, Driver Build 718171c32e) and a QNN HTP burst inference, plus CPU preprocessing. The last kernel lines before the freeze were 10 x `kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144` (12:47:10.256–12:47:11.163). The same AHB error appears in every GPU session we run, including ones that complete normally.
+> Versions: firmware 1.8.0.9-release-02011-2026-09-14-global, system image 2026_01_23 (Ubuntu 22.04.2), kernel 5.15.153-qki-consolidate-android13-8-g412c9682f705-dirty (built 2025-10-29), `libQnnHtp.so` / `libQnnHtpV73Skel.so` v2.28.0.241029232508, `adsprpc` 13.0-r1, Adreno Vulkan driver build 718171c32e (2024-01-02).
 >
-> 3. 2026-12-15 23:22:18 (robot clock): HTP only, no GPU work. A QNN 2.28 HTP replay of an 8.7 MB context (burst performance profile) hung within about 1 s of graph execution start. The same context had run cleanly 90 s earlier. CPU 89 °C, GPU 73 °C, NSP 69 °C.
+> It happened 3 times in about 25-30 NPU sessions, each time seconds after an NPU run started (robot clock, UTC+8):
+> 1. 2026-12-15 ~11:19: first run of a new 14 MB QNN HTP context (`qnn-net-run`). Last status stamp 11:18:59.
+> 2. 2026-12-15 ~12:47:15: NPU inference (burst profile, 768x640) together with Vulkan compute on the Adreno 740 and CPU preprocessing. The last kernel lines were 10 x `kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144`; this line appears in every Vulkan session, also in sessions that finish normally.
+> 3. 2026-12-15 ~23:22:18: NPU only (burst profile, 448x352 context, 8.7 MB), no GPU work. The program reached the step just before graph execution and the SoC froze within about 1 s. The same context had run cleanly 90 s before.
 >
-> At hang 2: CPU max 94.7 °C, GPU 84.4 °C (no thermal trip reached: first passive trips 108 °C CPU / 95 °C GPU), 8.5 GB memory available, no OOM, Wi-Fi without errors. Kernel settings: `panic_on_oops=1`, `softlockup_panic=1`, `panic_on_rcu_stall=1`, `panic=-1`, `/sys/kernel/dload/dload_mode` = "full", so we suspect a panic into download mode or a bus lockup, but we cannot read pstore or previous-boot logs without root.
+> It is not heat: at the third freeze the NPU was at 69 °C, CPU 89 °C, GPU 73 °C, while runs that completed the same day reached NPU 92 °C (first passive trips: 95 °C GPU/NPU, 108 °C CPU). It is not memory (8.6-8.7 GB available, no OOM) and not Wi-Fi (no rx/tx errors, and the local status log stops too). The kernel printed nothing before the third freeze: no kgsl, adsprpc, fastrpc, cdsp, smmu, Oops, BUG or watchdog line. Kernel settings: `panic_on_oops=1`, `softlockup_panic=1`, `panic_on_rcu_stall=1`, `panic=-1`, `/sys/kernel/dload/dload_mode` = full. We think the board panics into Qualcomm download mode and waits there, but we cannot read pstore or previous-boot logs without root.
 >
-> Questions: (1) Does firmware 1.9 (or a newer system image) update the kernel, KGSL, Adreno user driver or cDSP/FastRPC firmware? (2) Is this hang known, and is there a fix? (3) How can we collect the ramdump or pstore from such a hang? (4) Is HTP (cDSP) inference with the burst power vote, alone or next to GPU compute, supported on the K1 while the motion stack runs? We can send the full kernel and 2 s telemetry logs.
+> Our questions:
+> 1. Is there a newer BSP, kernel, FastRPC/cDSP firmware or QNN/HTP build for the K1 (QCS8550) than ours? Does firmware V1.9 update any of them?
+> 2. Is a freeze at HTP session start (burst performance profile) a known problem? Is there a fix, or a setting that avoids it?
+> 3. How can we collect the ramdump from download mode (tool, cable, steps), or set `dload_mode` to mini/off safely so the robot reboots instead?
+>
+> Attached: `k1-hang-kmsg-excerpt.txt` (kernel log around the freezes), `k1-versions.txt` (versions, kernel settings, trip points), `k1-hang-timeline.txt` (what ran, temperatures, last signs of life). We can send the full kernel and 2-4 s telemetry logs.
 >
 > Thank you.
 
@@ -506,3 +515,29 @@ Speed-up after/before: **CPU 1.435×** (mean track ms; p50 1.444×, p95 1.367×)
 That matches the other machines' expectation (identical trajectory before/after, per lane). The same two drift values were also produced on the K1 on 2026-12-13 by an older build (`~/slam-rs-speedup-test/{cpu,gpu}.json`: CPU 2.7332854323667197, GPU 2.775866851114659; 505 / 464 Hz). CPU and GPU lanes differ from each other (2.733 vs 2.776 mm), as on the other machines. The 2.518 mm / 645 of 646 of the 2026-12-11 Adreno check and the concurrent runs came from the earlier app/estimator build (`55a9bd775`-era, GPU global BA), not from this change. Tracked frames (645/646) are unchanged. daytime_k1 has no ground truth (the robot stands still), so drift is the accuracy measure; there is no ATE.
 
 **Notes.** One CPU-lane "before" run peaked at 95.0 °C for one 1 s sample (abort 97 °C); the "after" CPU runs peaked at 85.6–90.7 °C because they finish in 0.95 s instead of 1.3–1.6 s. The K1 stayed up throughout (uptime 51 min at the end, load 2.4, 3.0 GB free).
+
+
+---
+
+## K1 hang deep dive page and Booster message (2026-12-15, Pablo's request 14:40 US Central)
+
+Evidence only, from the logs and commits above (49ca4f7a0, f8d2fdc8d, d698fa978, 34cb0f6c3); no K1 access for this step.
+
+- **Page:** https://artifacts.ilish-ruler.ts.net/k1/k1-hang-deep-dive.html (answer, timeline of the three hangs, what is ruled out, why it never reboots, software stack, what still works, GPU-lane-vs-CPU-lane hypotheses marked "not investigated yet", the Booster message). Built from the logs by `logs/k1_hang_deep_dive_2026-12-15/build.py`.
+- **Attachments for Booster** (each under 5 KB): `/mnt/nas/ssd-8tb/scratch/k1-booster/{k1-hang-kmsg-excerpt,k1-versions,k1-hang-timeline}.txt`, copies in `logs/k1_hang_deep_dive_2026-12-15/booster/` and linked from the page.
+- **Correction to "Revised root cause" above:** hang 2 did not come within 1 s of the HTP start. The freeze falls between the last kernel line (12:47:14.9) and the missing 4 s logger sample (12:47:17), about 10–12 s after the concurrent step started. Hang 3 came within about 1 s; hang 1 is only bounded to the 30 s between status stamps. The conclusion is unchanged: all three came seconds after an HTP run started.
+
+**WhatsApp text (Pablo sends; nothing was sent):**
+
+```text
+Hello Booster support team,
+Our K1 freezes completely when we run a model on the NPU (Hexagon HTP). No ping, no logs, and it does not reboot by itself; only a power cycle brings it back. The robot is in damping mode and we run inference only.
+Versions: firmware 1.8.0.9 (2026-09-14), system image 2026_01_23, kernel 5.15.153 (built 2025-10-29), Qualcomm QNN 2.28 on HTP v73 (QCS8550).
+It happened 3 times in about 30 NPU runs, each time within seconds of an NPU run starting. Robot clock (UTC+8): 2026-12-15 11:19, 12:47 and 23:22.
+It is not heat (NPU at 69 °C the last time), not memory (8.7 GB free) and not Wi-Fi. The kernel log shows nothing before the freeze.
+Our questions:
+1. Is there a newer BSP, kernel, FastRPC/cDSP or QNN build for the K1 than ours? Does firmware V1.9 update them?
+2. Is a freeze at NPU (HTP) session start a known problem? Is there a fix or a setting to avoid it?
+3. dload_mode is "full", so we think the board waits in download mode. How can we collect the ramdump, or turn this off safely?
+I attach a kernel-log excerpt, the versions and a timeline. Thank you!
+```

@@ -1,0 +1,35 @@
+Booster K1 - three freezes, 2026-12-15 (robot clock, UTC+8)
+Robot in damping mode the whole time. Inference only: nothing controls motors.
+Each freeze: no ping, ssh stops, the root-written service_status.log stops, the kernel log stops.
+The board stays powered and never reboots by itself (hang 2 stayed frozen 10 h). Power cycle needed.
+
+Hang 1   2026-12-15 11:18:59-11:19:29   (UTC 03:19, Dec 15)
+  Running: first run of a new 14 MB QNN 2.28 HTP context (qnn-net-run), right after copying the file.
+  Temps: CPU ~95 C, GPU ~84 C (from the run just before). NPU temperature not logged.
+  Last sign of life: service_status.log stamp 11:18:59; the 11:19:29 stamp is missing.
+
+Hang 2   2026-12-15 ~12:47:15   (UTC 04:47, Dec 15)
+  Running: NPU (HTP, burst profile) inference 768x640 + Vulkan compute on the Adreno 740 + CPU
+           preprocessing, all started within ~1 s, right after a 10-frame NPU test that completed.
+  Temps at the last sample (12:47:13): CPU 94.7 C, GPU 84.4 C. Memory available 8.56 GB.
+  Last lines: 10 x kgsl "CP: AHB bus error" at 12:47:10.26-12:47:11.16 (seen in every GPU session),
+              last kernel line 12:47:14.9 (Wi-Fi scan). service_status.log: last stamp 12:47:05.
+  logger samples (every ~4 s):
+    12:47:05 cpu=94.3 gpu=82.4 memavail=8.69 GB load=2.96
+    12:47:09 cpu=94.7 gpu=84.4 memavail=8.56 GB load=3.45
+    12:47:13 cpu=94.7 gpu=84.4 memavail=8.56 GB load=3.65   <- last sample
+
+Hang 3   2026-12-15 ~23:22:18   (UTC 15:22, Dec 15)
+  Running: NPU (HTP, burst profile) only, 448x352 context (8.7 MB), no GPU work.
+           The same context had run 10 frames cleanly 90 s before.
+  Temps at start: CPU 89.2 C, GPU 73.3 C, NPU (nspss) 69.2 C. Memory available 8.72 GB.
+  The program printed its input tensor list (the step just before graph execution); the 1 s
+  temperature monitor never printed its first line. Freeze within about 1-2 s of execution start.
+  Last logger sample 23:22:15: cpu=84.0 gpu=72.5 memavail=8.72 GB load=2.07, Wi-Fi errors 0.
+  No driver lines in the kernel log before the freeze.
+
+For comparison, runs that completed the same day:
+  - 5 NPU runs before hang 3 (same burst profile): NPU peaked at 91-92 C, CPU 91.5 C, no errors.
+  - 12 Vulkan + CPU SLAM runs after the power cycle: all complete, no errors except the known AHB lines.
+  Roughly 3 freezes in 25-30 NPU sessions over two days. Temperature did not separate the
+  failing runs from the good ones.

@@ -1,0 +1,55 @@
+Booster K1 - kernel log excerpts around the hangs
+Source: 'journalctl -k -f' written to a file every ~4 s by a user-level logger (no root).
+Robot clock: UTC+8. 'irq_count' dump lines are periodic and are left out unless noted.
+
+=== Hang 2: 2026-12-15 ~12:47:15 (robot clock). Last kernel lines before the freeze ===
+Dec 15 12:45:43.887423 robot kernel: wlan: wfd0 START SCAN
+Dec 15 12:45:49.408423 robot kernel: wlan: SCAN COMPLETED: scanned AP count=86
+Dec 15 12:47:10.255730 robot kernel: gen7_err_callback: 478 callbacks suppressed
+Dec 15 12:47:10.256223 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:10.257608 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:10.326464 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:10.331478 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:10.334435 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:10.335887 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:10.337167 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:10.573379 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:10.579481 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:11.163250 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:14.899215 robot kernel: wlan: uap0 START SCAN
+
+The same AHB error appears in every GPU (Vulkan compute) session, also in sessions that
+finished normally. Lines per minute over that night (all CP_RL_ERROR_DETAILS_0:0x10008e79):
+     20 11:45
+     70 11:49
+     50 11:50
+     50 11:51
+     40 11:52
+     40 11:53
+     50 12:39
+     20 12:43
+     40 12:44
+     10 12:47
+  11:45-11:53 and 12:39-12:44: GPU sessions that completed normally. 12:47: hang 2.
+
+=== Hang 3: 2026-12-15 ~23:22:18 (robot clock). NPU only, no GPU work ===
+No kgsl, adsprpc, fastrpc, cdsp, smmu, Oops, BUG or watchdog line in the whole session (23:01-23:22),
+including five NPU runs that completed. Last kernel lines (complete, irq_count dumps included):
+Dec 15 23:21:52.161677 robot kernel: (cpu:irq_count)- 0:4593575 1:3501174 2:3451142 3:1690065 4:9494285 5:5754709 6:1798051 7:14810061 
+Dec 15 23:21:52.161815 robot kernel: (ipi:irq_count)- 0:15152561 1:10452021 2:0 3:0 4:0 5:257278 6:0 
+Dec 15 23:21:58.461217 robot kernel: wlan: uap0 START SCAN
+Dec 15 23:22:01.633097 robot kernel: (virq:irq_count)- GICv3:IPI(1):15242360 ITS-MSI:eth0(398):13032384 GICv3:IPI(2):10535991 GICv3:arch_timer(11):5913007 GICv3:IPI(6):258381 GICv3:mmc1(33):109640 GICv3:apps_rsc-drv-2(20):100187 gic_msm_pci_msi:xhci_hcd(400):76325 GICv3:ufshcd(36):32830 GICv3:240b6400.qcom,bwmon-llcc(40):23481 
+Dec 15 23:22:01.633569 robot kernel: (cpu:irq_count)- 0:4623208 1:3525163 2:3474422 3:1702980 4:9554214 5:5792087 6:1811986 7:14899914 
+Dec 15 23:22:01.633713 robot kernel: (ipi:irq_count)- 0:15242362 1:10535991 2:0 3:0 4:0 5:258381 6:0 
+Dec 15 23:22:05.309254 robot kernel: wlan: SCAN COMPLETED: scanned AP count=99
+Dec 15 23:22:09.457174 robot kernel: wlan: wfd0 START SCAN
+Dec 15 23:22:11.105183 robot kernel: (virq:irq_count)- GICv3:IPI(1):15332819 ITS-MSI:eth0(398):13109173 GICv3:IPI(2):10596844 GICv3:arch_timer(11):5949023 GICv3:IPI(6):259475 GICv3:mmc1(33):110120 GICv3:apps_rsc-drv-2(20):100754 gic_msm_pci_msi:xhci_hcd(400):76725 GICv3:ufshcd(36):32892 GICv3:240b6400.qcom,bwmon-llcc(40):23620 
+Dec 15 23:22:11.105808 robot kernel: (cpu:irq_count)- 0:4650412 1:3545323 2:3494887 3:1712920 4:9611196 5:5826323 6:1822838 7:14987181 
+Dec 15 23:22:11.105960 robot kernel: (ipi:irq_count)- 0:15332823 1:10596844 2:0 3:0 4:0 5:259475 6:0 
+Dec 15 23:22:14.889252 robot kernel: wlan: SCAN COMPLETED: scanned AP count=111
+
+=== Hang 1: 2026-12-15 ~11:19 (robot clock) ===
+No kernel log for this one (the logger started after it). Root-written
+/var/log/booster/booster_shell/service_status.log (stamp every 30 s, local disk):
+  [2026-12-15 11:18:29]
+  [2026-12-15 11:18:59]   <- last stamp; next expected 11:19:29 never written
