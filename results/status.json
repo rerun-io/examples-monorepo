@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-15T13:39:43.553793-06:00",
+  "updated_at": "2026-12-15T13:45:34.107930-06:00",
   "elapsed_minutes": 274.6,
   "budget_minutes": 390,
   "phase": "STIPPLE COMPARISON + FOLLOW-UP AUDITS COMPLETE \u2014 Full TR group mean (TR1+TR2) beats Stipple Table 2 (24.82 dB RTX 5060 Ti) on idle RTX 3060 (24.87 dB across 10 runs: TR1 24.30 / TR2 25.44, 0.878 SSIM, 2.27 GB VRAM = 39% lower) and RTX 5090 (25.63 dB: TR1 25.00 shared GPU / TR2 26.26 idle); AlexNet LPIPS audit resolved 0.357 vs 0.16 gap (Brush VGG16 vs Stipple \u00a74.1 AlexNet -> 0.193 on 3060, 0.148 on 5090 beating 0.16, and beats Stipple on 5/6 groups on 5090 & 4/6 on 3060); Stipple repo confirmed not public; Brush main (d43bd1e) confirmed native KB4 + both RT8 patches still needed.",
@@ -98,7 +98,7 @@
     "results_json": "results/stipple_compare.json",
     "figure": "media/stipple_compare_6groups.png",
     "total_final_runs": 62,
-    "stipple_code_public": false,
+    "stipple_code_public": "pre-release branches public on gitlab.freedesktop.org/mateosss/basalt (BSD-3-Clause) and github.com/mateosss/brush (Apache-2.0); final tum-vision/stipple HTTP 404",
     "brush_upstream_head": "d43bd1e",
     "brush_kb4_native_used": true,
     "brush_rt8_patches_still_needed": true,

@@ -1,11 +1,34 @@
 {
-  "generated_at": "2026-12-15T13:38:04.647016-06:00",
+  "generated_at": "2026-12-15T13:45:34.107930-06:00",
   "codebase_and_brush_audit": {
-    "stipple_code_public": false,
-    "stipple_checked_urls": [
-      "https://github.com/tum-vision/stipple (HTTP 404)",
-      "GitHub API search: tum-vision, cvg, knorthoff, mateodemayo (0 stipple repos)",
-      "https://arxiv.org/html/2608.00931v2 (0 GitHub/code links)"
+    "stipple_final_repo_public": false,
+    "stipple_prerelease_branches_public": true,
+    "stipple_public_repos_cloned_readonly": [
+      {
+        "url": "https://gitlab.freedesktop.org/mateosss/basalt",
+        "branch": "feature/brush_integration",
+        "commit": "bae7db60e72407e0cadee00cd63d3e20734ba37b",
+        "date": "2026-08-20",
+        "license": "BSD-3-Clause",
+        "local_readonly_clone": "/mnt/nas/ssd-8tb/scratch/stipple-compare/stipple-src/mateosss-basalt",
+        "notes": "Kilian Northoff commits (a3cf4a0 method freeze for workshop paper, 8a35b1a FFS, ab09d90 LAS2-H fp16, bae7db6 fixes for monado); references thirdparty/brush/apps/stipple-bridge from the private repo"
+      },
+      {
+        "url": "https://github.com/mateosss/brush",
+        "branch": "mateosss/wip (and feature/basalt_integration)",
+        "commit": "9066841c0c",
+        "date": "2026-07-27",
+        "license": "Apache-2.0",
+        "local_readonly_clone": "/mnt/nas/ssd-8tb/scratch/stipple-compare/stipple-src/mateosss-brush",
+        "notes": "Contains brush-incremental (occupancy grid, SSIM-weighted densify, pose_update.rs), brush-train/src/pose_optimization.rs (Approach B autodiff SE(3) pose opt, lr 1e-4), brush-loss/src/lib.rs inverse-depth L1 (w=0.5) + anti-needle loss (1e-5), apps/brush-cxx-bridge (--mask-path alpha masking). Photometric exposure/vignette and final offline eval harness are in the private tum-vision/stipple repo."
+      }
+    ],
+    "stipple_checked_not_public": [
+      "https://github.com/tum-vision/stipple (indexed by Google search w/ mateosss commits, currently HTTP 404 / private)",
+      "https://gitlab.com/api/v4/projects?search=stipple (0 TUM/3DGS matches)",
+      "https://gitlab.com/api/v4/users/{mateosss,VladyslavUsenko,Deepthought73,knorthoff}/projects (0 stipple)",
+      "https://gitlab.vision.in.tum.de/api/v4/projects (16 legacy public repos, 0 stipple)",
+      "https://arxiv.org/abs/2608.00931 & html/2608.00931v2 (0 code links)"
     ],
     "stipple_paper_version": "arXiv:2608.00931v2 (2026-12-03, \u00a73 method + \u00a74.1 metrics audited verbatim)",
     "brush_pinned_commit": "94ee1d8f",
