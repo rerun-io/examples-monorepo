@@ -63,7 +63,7 @@ The GPU gate also tests the patched wgpu poll scheduler. On a fresh Cargo home,
 fetch its standalone test dependencies once with `cargo fetch --locked --manifest-path
 packages/kornia-staging/target/patch/cubecl-wgpu-0.11.0-pre.3/Cargo.toml` after patch preparation.
 
-Archived Lean 4 proofs and receipts for the shared scalar FAST/pyramid/scan/window functions live on branch `slam-rs/anneal-2x-proofs` (`21401816e`).
+Archived Lean 4 proofs and receipts for the FAST/pyramid/scan/window scalar reference functions are stored in the NAS archive (`/mnt/nas/ssd-8tb/scratch/slam-rs-anneal-2x/proofs-archive-21401816e/`, commit `21401816e`).
 
 ## Numerical layouts
 

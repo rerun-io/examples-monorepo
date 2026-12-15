@@ -1,4 +1,11 @@
 //! Image processing extensions prepared for kornia-imgproc.
+//!
+//! # Parallelism convention
+//!
+//! Helpers in [`color`], [`pyramid`], and [`features`] fan out across Rayon only when invoked
+//! from inside a caller-owned multi-thread Rayon pool (`rayon::current_thread_index().is_some()`
+//! and `rayon::current_num_threads() > 1`), and never touch Rayon's global thread pool. Calling
+//! them from a regular thread or a 1-thread pool always runs serially.
 #![deny(missing_docs)]
 
 /// Image resizing and pooling.

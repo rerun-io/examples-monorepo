@@ -37,6 +37,65 @@ use crate::types::{
 /// `max_num_iter` for the damped solve.
 const MAX_SOLVE_ATTEMPTS: u32 = 3;
 
+/// Frozen marginalization prior normal matrix `(H_p, b_p)` cached across LM iterations of a frame.
+/// `H_p` depends only on the frozen prior Jacobian and is built on the first iteration; later
+/// iterations refresh only `b_p` at the updated state delta.
+#[derive(Debug, Clone)]
+struct FrozenPrior<S: Scalar> {
+    h: DMatrix<S>,
+    b: DVector<S>,
+    ready: bool,
+}
+
+impl<S: Scalar> Default for FrozenPrior<S> {
+    fn default() -> Self {
+        Self {
+            h: DMatrix::zeros(0, 0),
+            b: DVector::zeros(0),
+            ready: false,
+        }
+    }
+}
+
+impl<S: Scalar> FrozenPrior<S> {
+    fn reset(&mut self) {
+        self.ready = false;
+    }
+
+    fn refresh(
+        &mut self,
+        ba: &crate::ba_base::BundleAdjustmentBase<S>,
+        marg_data: &crate::types::MargLinData<S>,
+        aom: &AbsOrderMap,
+    ) -> Result<(), EstimatorError> {
+        let width = marg_data.order.total_size();
+        if self.b.len() == width {
+            self.b.fill(S::zero());
+        } else {
+            self.b = DVector::zeros(width);
+        }
+        if self.ready {
+            let delta = ba.compute_delta(&marg_data.order)?;
+            crate::ba_base::marg_prior(marg_data, &delta)?.add_rhs(&mut self.b);
+        } else {
+            if self.h.nrows() == width {
+                self.h.fill(S::zero());
+            } else {
+                self.h = DMatrix::zeros(width, width);
+            }
+            ba.linearize_marg_prior(marg_data, aom, &mut self.h, &mut self.b)?;
+            self.ready = true;
+        }
+        Ok(())
+    }
+
+    fn add_to(&self, h: &mut DMatrix<S>, b: &mut DVector<S>) {
+        let width = self.b.len();
+        b.rows_mut(0, width).add_assign(&self.b);
+        h.view_mut((0, 0), (width, width)).add_assign(&self.h);
+    }
+}
+
 /// Everything one `optimize` call works in that outlives the call.
 ///
 /// The estimator holds one and hands it to the loop, so the buffers survive
@@ -52,8 +111,7 @@ pub(super) struct OptimizeScratch<S: Scalar> {
     /// The dense accumulator and per-landmark transpose scratch.
     pub(super) dense: DenseSystem<S>,
     /// Frozen prior normal matrix, refreshed on the first assembly of each frame.
-    prior_h: DMatrix<S>,
-    prior_b: DVector<S>,
+    prior: FrozenPrior<S>,
     /// The increment [`damped_solve`] writes and the loop then negates.
     pub(super) increment: DVector<S>,
 }
@@ -66,8 +124,7 @@ impl<S: Scalar> Default for OptimizeScratch<S> {
         Self {
             window: None,
             dense: DenseSystem::default(),
-            prior_h: DMatrix::zeros(0, 0),
-            prior_b: DVector::zeros(0),
+            prior: FrozenPrior::default(),
             increment: DVector::zeros(0),
         }
     }
@@ -201,8 +258,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         let OptimizeScratch {
             ref mut window,
             ref mut dense,
-            ref mut prior_h,
-            ref mut prior_b,
+            ref mut prior,
             ref mut increment,
         } = *scratch;
 
@@ -267,7 +323,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         let accel_bias_weight: Vector3<S> = imu_lin.accel_bias_weight_sqrt.map(|w| w * w);
 
         let mut it: i32 = 0;
-        let mut prior_ready = false;
+        prior.reset();
         let mut termination: Option<LmTermination> = None;
 
         while it <= config.vio_max_iterations && termination.is_none() {
@@ -281,49 +337,20 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             // A rejected trial restores the state and leaves the factors unchanged.
             // Assemble once; retries change only damping and solve scratch.
             let mark: std::time::Instant = std::time::Instant::now();
-            // The prior Jacobian is frozen for this window. Keep its normal
-            // matrix separate so every iteration adds it after vision and IMU.
+            // The prior Jacobian is frozen for this window. Form its contribution
+            // independently while workers assemble the vision and IMU blocks.
             let without_prior = LinearizationInputs {
                 marg: None,
                 ..inputs
             };
-            let width = marg_data.order.total_size();
-            // The prior uses only the frozen prefix. Form its contribution
-            // independently while workers assemble the vision and IMU blocks.
-            let workspace = &mut *dense;
-            let dense_system = || {
-                let dense = workspace;
-                lqr.get_dense_h_b_into_with_pool(ba, &without_prior, dense, pool)
-            };
-            let mut prior_system = || -> Result<(), EstimatorError> {
-                if prior_b.len() == width {
-                    prior_b.fill(S::zero());
-                } else {
-                    *prior_b = DVector::zeros(width);
-                }
-                if prior_ready {
-                    let delta = ba.compute_delta(&marg_data.order)?;
-                    crate::ba_base::marg_prior(marg_data, &delta)?.add_rhs(prior_b);
-                } else {
-                    if prior_h.nrows() == width {
-                        prior_h.fill(S::zero());
-                    } else {
-                        *prior_h = DMatrix::zeros(width, width);
-                    }
-                    ba.linearize_marg_prior(marg_data, &aom, prior_h, prior_b)?;
-                }
-                Ok(())
-            };
-            let (system, prior) = if pool.and_then(WorkPool::thread_pool).is_some() {
-                rayon::join(dense_system, prior_system)
-            } else {
-                (dense_system(), prior_system())
-            };
+            let (system, prior_res) = WorkPool::join_opt(
+                pool,
+                || lqr.get_dense_h_b_into_with_pool(ba, &without_prior, dense, pool),
+                || prior.refresh(ba, marg_data, &aom),
+            );
             let (h, b) = system?;
-            prior?;
-            prior_ready = true;
-            b.rows_mut(0, width).add_assign(&*prior_b);
-            h.view_mut((0, 0), (width, width)).add_assign(&*prior_h);
+            prior_res?;
+            prior.add_to(h, b);
             // The reduced system is the ordering's: every `(idx, size)` in
             // `aom` is a block of it, and every frame of the two maps has
             // an entry, because `aom` was built from those maps above and
@@ -410,26 +437,24 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 let mark: std::time::Instant = std::time::Instant::now();
                 // The solve already runs inside the explicit pool. Overlap
                 // independent costs, then check and add them in the original order.
-                let vision = || lqr.compute_error(ba, pool);
-                let prior_and_imu = || {
-                    let prior = ba.compute_marg_prior_error(marg_data);
-                    let imu = compute_imu_error(
-                        &aom,
-                        &ba.frame_states,
-                        imu_meas,
-                        &gyro_bias_weight,
-                        &accel_bias_weight,
-                        &Vector3::from(imu_lin.g),
-                    );
-                    (prior, imu)
-                };
-                let (vision, (prior, imu)) = if pool.and_then(WorkPool::thread_pool).is_some() {
-                    rayon::join(vision, prior_and_imu)
-                } else {
-                    (vision(), prior_and_imu())
-                };
+                let (vision, (prior_err, imu)) = WorkPool::join_opt(
+                    pool,
+                    || lqr.compute_error(ba, pool),
+                    || {
+                        let prior_err = ba.compute_marg_prior_error(marg_data);
+                        let imu = compute_imu_error(
+                            &aom,
+                            &ba.frame_states,
+                            imu_meas,
+                            &gyro_bias_weight,
+                            &accel_bias_weight,
+                            &Vector3::from(imu_lin.g),
+                        );
+                        (prior_err, imu)
+                    },
+                );
                 let (vision_error, _) = vision?;
-                let marg_prior_error = prior?;
+                let marg_prior_error = prior_err?;
                 let (imu_error, bias_gyro_error, bias_accel_error) = imu?;
                 // `vision += ((imu + bg) + ba)`, in that association.
                 let vision_and_inertial: S =

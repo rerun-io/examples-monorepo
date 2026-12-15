@@ -894,3 +894,166 @@ fn centered_last_pixel() {
     assert_eq!(cell_grid_cells(27, 0), 0);
     assert_eq!(cell_grid_start(27, 0), 0);
 }
+
+#[test]
+fn cutoff_ties_use_row_order_and_a_stronger_late_peak_wins() {
+    let select = CellSelect {
+        grid: CellGrid::new(64, 64, 64).unwrap(),
+        threshold: 5,
+        safe_radius: 0.,
+    };
+    let mut pixels = vec![0; 64 * 64];
+    // Isolated bright pixels have a FAST score equal to their intensity.
+    pixels[24 * 64 + 38] = 32;
+    let mut cpu = CpuCornerScan::default();
+    let mut winners = Vec::new();
+    for (intensity, xy) in [(32, [38., 24.]), (33, [24., 38.])] {
+        pixels[38 * 64 + 24] = intensity;
+        cpu.select_cells_u8(&pixels, 64, 64, &select, None, &mut winners)
+            .unwrap();
+        let corner = winners[0].unwrap();
+        assert_eq!(corner.xy, xy);
+        assert_eq!(corner.response, f32::from(intensity - 1));
+    }
+}
+
+#[test]
+fn default_selector_matches_band_winners() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let height = 150;
+    let centered =
+        |width, cell, contrast| (width, CellGrid::new(width, height, cell).unwrap(), contrast);
+    // Exercise a partial last column and row even on CPU-only targets.
+    let overhanging = CellGrid {
+        cell: 50,
+        x_start: 20,
+        x_stop: 170,
+        y_start: 10,
+        y_stop: 110,
+        columns: 4,
+        rows: 3,
+    };
+    for (width, grid, contrast) in [
+        centered(799, 50, 255),
+        centered(800, 50, 31),
+        centered(837, 37, 255),
+        centered(801, 15, 63),
+        centered(850, 50, 255),
+        (200, overhanging, 255),
+    ] {
+        let mut seed = 73u32;
+        let mut pixels = vec![0u8; width * height];
+        crate::test_fixtures::lcg_bytes(&mut seed, &mut pixels);
+        for px in &mut pixels {
+            *px &= contrast;
+        }
+        let select = CellSelect {
+            grid,
+            threshold: 5,
+            safe_radius: 360.0,
+        };
+        let mut winners = Vec::new();
+        let mut cpu = CpuCornerScan::default();
+        assert!(matches!(
+            cpu.select_cells_u8(&pixels, width, height, &select, None, &mut winners)
+                .unwrap(),
+            SelectionStatus::Selected
+        ));
+        let image = Image::new(
+            kornia_image::ImageSize { width, height },
+            pixels.iter().map(|&v| u16::from(v) * 257).collect(),
+        )
+        .unwrap();
+        let mut wide = Vec::new();
+        pool.install(|| cpu.select_cells(0, &image, &select, None, &mut wide))
+            .unwrap();
+        let flatten = |v: &[Option<FastCorner>]| {
+            grid.cells()
+                .filter_map(|(x, y)| v[y * grid.dimensions().0 + x].map(|p| (p.xy, p.response)))
+                .collect::<Vec<_>>()
+        };
+        let mut reference = CenteredCellKeypoints::default();
+        let occupancy = Occupancy {
+            counts: &vec![0; grid.rows * grid.columns],
+            rows: grid.rows,
+            columns: grid.columns,
+        };
+        let config = CenteredCellConfig {
+            num_points_cell: 1,
+            min_threshold: 5,
+            max_threshold: 40,
+            safe_radius: select.safe_radius,
+        };
+        detect_keypoints_with_cells(
+            &image,
+            0,
+            &grid,
+            &occupancy,
+            &config,
+            &CellMasks::default(),
+            usize::MAX,
+            &mut DetectorScratch::with_scanner(Box::new(CpuCornerScan::with_cell_selection(false))),
+            &mut reference,
+        )
+        .unwrap();
+        let expected = reference
+            .corners
+            .into_iter()
+            .zip(reference.responses)
+            .collect::<Vec<_>>();
+        assert_eq!(flatten(&winners), expected);
+        assert_eq!(flatten(&wide), expected);
+    }
+}
+
+#[test]
+fn scalar_fallback_matches_rectangle_candidates() {
+    use kornia_imgproc::features::{fast_detect_rect_u8, Rect as KorniaRect};
+
+    let width = 70;
+    let mut state = 17u32;
+    let mut buf = vec![0u8; width * 37];
+    crate::test_fixtures::lcg_bytes(&mut state, &mut buf);
+    let image = Image::new(kornia_image::ImageSize { width, height: 37 }, buf).unwrap();
+    for threshold in [1, 5, 32, 40, 127, 254] {
+        let expected = fast_detect_rect_u8(
+            &image,
+            KorniaRect {
+                x: 0,
+                y: 3,
+                w: width,
+                h: 31,
+            },
+            threshold as f32,
+            9,
+            3,
+        );
+        let mut actual = Vec::new();
+        for row in 0..31 {
+            let mut scores = [0; 64];
+            let mut masks = [0; 2];
+            super::band::scalar_row(
+                &image.as_slice()[row * width..],
+                width,
+                &mut scores,
+                threshold,
+                &mut masks,
+            );
+            for (i, &score) in scores.iter().enumerate() {
+                if masks[i / 32] & (1 << (i % 32)) != 0 {
+                    actual.push(([(i + 3) as f32, (row + 3) as f32], f32::from(score) - 1.));
+                }
+            }
+        }
+        assert_eq!(
+            actual,
+            expected
+                .iter()
+                .map(|corner| (corner.xy, super::band::opencv_corner_score(corner.response)))
+                .collect::<Vec<_>>()
+        );
+    }
+}

@@ -1,9 +1,25 @@
 //! Deterministic dense scatter from packed column-major landmark rows.
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod avx512;
+#[cfg(target_arch = "aarch64")]
+mod neon;
+
 use super::{LandmarkQr, SqrtBaError};
 use kornia_staging_algebra::Scalar;
 use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
 const LANES: usize = 8;
+
+/// Minimum landmark blocks to parallelize across 6-column pose panels.
+/// Preserves serial block summation order (does not change floating-point bits).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const POSE_PANEL_MIN_BLOCKS: usize = 32;
+
+/// Minimum landmark blocks to switch from serial/panel reduction to `FIXED_CHUNKS` chunked
+/// reduction. Crossing this threshold changes floating-point summation order (and therefore bits).
+const FOUR_CHUNK_MIN_BLOCKS: usize = 200;
 
 #[inline]
 pub(super) const fn packed_row_stride(live_cols: usize) -> usize {
@@ -580,302 +596,49 @@ fn is_pose6_blocked(columns: &[usize]) -> bool {
         && (0..live / 6).all(|p| columns[p * 6 + 5] == columns[p * 6] + 5)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+type PosePairKernel = unsafe fn(&[f32], usize, &[usize], usize, &mut [f32], &mut [f32], usize);
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn add_f32x8_6(dst: *mut f32, v: kornia_staging_algebra::linalg::simd::F32x8) {
-    let tmp = v.to_array();
-    for (k, &val) in tmp.iter().enumerate().take(6) {
-        *dst.add(k) += val;
+fn pose_pair_kernel() -> Option<PosePairKernel> {
+    use kornia_staging_algebra::linalg::simd::{simd_tier, SimdTier};
+    match simd_tier() {
+        #[cfg(target_arch = "x86_64")]
+        SimdTier::Avx512 => Some(avx512::accumulate_pose_pair),
+        #[cfg(target_arch = "x86_64")]
+        SimdTier::Avx2 => Some(avx2::accumulate_pose_pair),
+        #[cfg(target_arch = "aarch64")]
+        SimdTier::Neon => Some(neon::accumulate_pose_pair),
+        _ => None,
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-// `k` indexes the pose row of `rp`, `acc` and `h_ptr` together; iterator chains over three of them read worse.
-#[allow(unsafe_code, clippy::too_many_arguments, clippy::needless_range_loop)]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn accum_offdiag_simd<const TILES: usize>(
-    rows: &[f32],
-    stride: usize,
-    columns: &[usize],
-    off_i: usize,
-    pj: usize,
-    n: usize,
-    h_ptr: *mut f32,
-) {
-    use kornia_staging_algebra::linalg::simd::F32x8;
-    let bases: [usize; TILES] = std::array::from_fn(|t| *columns.get_unchecked((pj + t) * 6));
-    let offs: [usize; TILES] = std::array::from_fn(|t| (pj + t) * 6);
-    debug_assert!(offs[TILES - 1] + 8 <= stride);
-    let mut acc = [[F32x8::zero(); 6]; TILES];
-    for row in rows.chunks_exact(stride) {
-        let rp = row.as_ptr();
-        let mut vj = [F32x8::zero(); TILES];
-        for t in 0..TILES {
-            vj[t] = F32x8::load(rp.add(offs[t]));
-        }
-        for k in 0..6 {
-            let vi = F32x8::splat(*rp.add(off_i + k));
-            for t in 0..TILES {
-                acc[t][k] = vi.mul_add(vj[t], acc[t][k]);
-            }
-        }
-    }
-    for k in 0..6 {
-        for t in 0..TILES {
-            add_f32x8_6(h_ptr.add(k * n + bases[t]), acc[t][k]);
-        }
-    }
-}
-
-/// Accumulate the 6-row pose panel `pi` against all poses `pj >= pi` into `(h, b)` using AVX-512.
-///
-/// # Safety
-/// - The CPU must support AVX-512F.
-/// - `rows.len()` is a multiple of `stride`, with `stride > columns.len()`.
-/// - `columns.len()` is a multiple of 6, `(pi + 1) * 6 <= columns.len()`, and every pose base
-///   `columns[j]` satisfies `columns[j] + 6 <= n`.
-/// - `h.len() >= 6 * n` and `b.len() >= 6`.
-// Process two adjacent six-DoF poses per vector. The two poses are contiguous
-// in the packed rows but may be separated by velocity/bias columns in H.
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
-#[target_feature(enable = "avx512f")]
-unsafe fn accumulate_pose_pair(
-    rows: &[f32],
-    stride: usize,
-    columns: &[usize],
-    n: usize,
-    h: &mut [f32],
-    b: &mut [f32],
-    pi: usize,
-) {
-    use std::arch::x86_64::*;
-    debug_assert!(stride > columns.len() && rows.len().is_multiple_of(stride));
-    debug_assert!(columns.len().is_multiple_of(6) && (pi + 1) * 6 <= columns.len());
-    debug_assert!(h.len() >= 6 * n && b.len() >= 6);
-    let i = pi * 6;
-    let mut j = i;
-    while j < columns.len() {
-        let pair = j + 12 <= columns.len();
-        let mask = if pair { 0xfff } else { 0x3f };
-        let mut acc = [_mm512_setzero_ps(); 6];
-        let mut rhs = _mm512_setzero_ps();
-        for row in rows.chunks_exact(stride) {
-            let p = row.as_ptr();
-            let x = _mm512_maskz_loadu_ps(mask, p.add(j));
-            if j == i {
-                let r = _mm512_set1_ps(*p.add(columns.len()));
-                rhs = _mm512_add_ps(rhs, _mm512_mul_ps(r, x));
-            }
-            for (k, sum) in acc.iter_mut().enumerate() {
-                let y = _mm512_set1_ps(*p.add(i + k));
-                *sum = _mm512_add_ps(*sum, _mm512_mul_ps(y, x));
-            }
-        }
-        if j == i {
-            let dst = b.as_mut_ptr();
-            let sum = _mm512_add_ps(_mm512_maskz_loadu_ps(0x3f, dst), rhs);
-            _mm512_mask_storeu_ps(dst, 0x3f, sum);
-        }
-        let first = columns[j];
-        let adjacent = pair && columns[j + 6] == first + 6;
-        let first_mask = if adjacent { 0xfff } else { 0x3f };
-        for (k, sum) in acc.into_iter().enumerate() {
-            // Upper triangle is overwritten by mirror_lower_to_upper.
-            let dst = h.as_mut_ptr().add(k * n + first);
-            let v = _mm512_add_ps(_mm512_maskz_loadu_ps(first_mask, dst), sum);
-            _mm512_mask_storeu_ps(dst, first_mask, v);
-            if pair && !adjacent {
-                let dst = h.as_mut_ptr().add(k * n + columns[j + 6] - 6);
-                let v = _mm512_add_ps(_mm512_maskz_loadu_ps(0xfc0, dst), sum);
-                _mm512_mask_storeu_ps(dst, 0xfc0, v);
-            }
-        }
-        j += 12;
-    }
-}
-
-/// Accumulate the 6-row pose panel `pi` against all poses `pj >= pi` into `(h, b)` using AVX2.
-///
-/// # Safety
-/// - The CPU must support AVX2.
-/// - `rows.len()` is a multiple of `stride`, with `stride >= columns.len() + 2` so every 6-DoF
-///   pose starts at least 8 `f32` elements before the end of the row.
-/// - `columns.len()` is a multiple of 6, `(pi + 1) * 6 <= columns.len()`, and every pose base
-///   `columns[j]` satisfies `columns[j] + 6 <= n`.
-/// - `h.len() >= 6 * n` and `b.len() >= 6`.
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
-#[target_feature(enable = "avx2")]
-unsafe fn accumulate_pose6_simd_f32(
-    rows: &[f32],
-    stride: usize,
-    columns: &[usize],
-    n: usize,
-    h: &mut [f32],
-    b: &mut [f32],
-    pi: usize,
-) {
-    use kornia_staging_algebra::linalg::simd::F32x8;
-    let (live, num_poses) = (columns.len(), columns.len() / 6);
-    debug_assert!(rows.len().is_multiple_of(stride) && stride > live);
-    debug_assert!(live.is_multiple_of(6) && pi < num_poses);
-    debug_assert!(h.len() >= 6 * n && b.len() >= 6);
-    let (h_ptr, b_ptr) = (h.as_mut_ptr(), b.as_mut_ptr());
-    let (base_i, off_i) = (*columns.get_unchecked(pi * 6), pi * 6);
-    debug_assert!(off_i + 8 <= stride);
-    let (mut ab, mut diag) = (F32x8::zero(), [F32x8::zero(); 6]);
-    for row in rows.chunks_exact(stride) {
-        let rp = row.as_ptr();
-        let vi = F32x8::load(rp.add(off_i));
-        ab = F32x8::splat(*rp.add(live)).mul_add(vi, ab);
-        for (k, dk) in diag.iter_mut().enumerate() {
-            *dk = F32x8::splat(*rp.add(off_i + k)).mul_add(vi, *dk);
-        }
-    }
-    add_f32x8_6(b_ptr, ab);
-    for (k, &dk) in diag.iter().enumerate() {
-        let tmp = dk.to_array();
-        let hp = h_ptr.add(k * n + base_i);
-        for (l, &val) in tmp.iter().enumerate().take(6).skip(k) {
-            *hp.add(l) += val;
-        }
-    }
-    let mut pj = pi + 1;
-    while pj + 2 <= num_poses {
-        accum_offdiag_simd::<2>(rows, stride, columns, off_i, pj, n, h_ptr);
-        pj += 2;
-    }
-    if pj < num_poses {
-        accum_offdiag_simd::<1>(rows, stride, columns, off_i, pj, n, h_ptr);
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-use accum_pose_pair_neon as accumulate_pose6_simd_f32;
-
-/// Accumulate the 6-row pose panel `pi` against all poses `pj >= pi` into `(h, b)` using NEON.
-///
-/// # Safety
-/// - The CPU must support NEON.
-/// - `rows.len()` is a multiple of `stride`, with `stride > columns.len()`.
-/// - `columns.len()` is a multiple of 6, `(pi + 1) * 6 <= columns.len()`, and every pose base
-///   `columns[j]` satisfies `columns[j] + 6 <= n`.
-/// - `h.len() >= 6 * n` and `b.len() >= 6`.
-// Each pair of poses contributes a 6x6 tile. The packed columns are contiguous,
-// but adjacent poses may be separated by velocity and bias columns in H.
-#[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code)]
-unsafe fn accum_pose_pair_neon(
-    rows: &[f32],
-    stride: usize,
-    columns: &[usize],
-    n: usize,
-    h: &mut [f32],
-    b: &mut [f32],
-    pi: usize,
-) {
-    use std::arch::aarch64::*;
-    debug_assert!(stride > columns.len() && rows.len().is_multiple_of(stride));
-    debug_assert!(columns.len().is_multiple_of(6) && (pi + 1) * 6 <= columns.len());
-    debug_assert!(h.len() >= 6 * n && b.len() >= 6);
-    // SAFETY: both callers validate the pose layout and pass six columns of H
-    // and six entries of b starting at pose pi. Each row ends with a residual.
-    unsafe {
-        let add = |dst: *mut f32, (head, tail)| {
-            vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), head));
-            let dst = dst.add(4);
-            vst1_f32(dst, vadd_f32(vld1_f32(dst), tail));
-        };
-        let i = pi * 6;
-        for j in (i..columns.len()).step_by(6) {
-            let zero = (vdupq_n_f32(0.), vdup_n_f32(0.));
-            let mut acc = [zero; 6];
-            let mut rhs = zero;
-            for row in rows.chunks_exact(stride) {
-                let p = row.as_ptr();
-                let head = vld1q_f32(p.add(j));
-                let tail = vld1_f32(p.add(j + 4));
-                // Keep each dot product in row order, with two roundings per row.
-                let accumulate = |(lo, hi), y| {
-                    (
-                        vaddq_f32(lo, vmulq_n_f32(head, y)),
-                        vadd_f32(hi, vmul_n_f32(tail, y)),
-                    )
-                };
-                if i == j {
-                    rhs = accumulate(rhs, *p.add(columns.len()));
-                }
-                for (k, sum) in acc.iter_mut().enumerate() {
-                    *sum = accumulate(*sum, *p.add(i + k));
-                }
-            }
-            if i == j {
-                add(b.as_mut_ptr(), rhs);
-            }
-            // The mirror pass overwrites the upper half of a diagonal tile.
-            let dst = h.as_mut_ptr().add(columns[j]);
-            for (k, sum) in acc.into_iter().enumerate() {
-                add(dst.add(k * n), sum);
-            }
-        }
-    }
-}
-
-/// Accumulate all `(block_idx, pose_idx)` entries belonging to one 6-row pose panel using AVX-512.
-///
-/// # Safety
-/// - The CPU must support AVX-512F.
-/// - Every `(i, pi)` in `panel` must satisfy `accumulate_pose_pair`'s layout contract for
-///   `blocks[i]` (or `transposed[i]` when `!cached`).
-/// - `hp.len() >= 6 * n` and `bp.len() == 6`.
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
-#[target_feature(enable = "avx512f")]
-unsafe fn accumulate_pose_panel_avx512(
-    panel: &[(usize, usize)],
-    blocks: &[DenseBlock<'_, f32>],
-    transposed: &[(Vec<f32>, usize)],
+fn rows_of<'a>(
+    blocks: &'a [DenseBlock<'a, f32>],
+    transposed: &'a [(Vec<f32>, usize)],
     cached: bool,
-    n: usize,
-    hp: &mut [f32],
-    bp: &mut [f32],
-) {
-    debug_assert!(hp.len() >= 6 * n && bp.len() == 6);
-    let mut local_b = [0.0; 6];
-    for &(i, pi) in panel {
-        let (rows, stride) = if cached {
-            (blocks[i].packed, blocks[i].packed_stride())
-        } else {
-            (transposed[i].0.as_slice(), transposed[i].1)
-        };
-        accumulate_pose_pair(
-            rows,
-            stride,
-            blocks[i].qr.active_columns(),
-            n,
-            hp,
-            &mut local_b,
-            pi,
-        );
+    i: usize,
+) -> (&'a [f32], usize) {
+    if cached {
+        (blocks[i].packed, blocks[i].packed_stride())
+    } else {
+        (transposed[i].0.as_slice(), transposed[i].1)
     }
-    bp.copy_from_slice(&local_b);
 }
 
-/// Accumulate all `(block_idx, pose_idx)` entries belonging to one 6-row pose panel using AVX2/NEON.
+/// Accumulate all `(block_idx, pose_idx)` entries belonging to one 6-row pose panel using `kernel`.
 ///
 /// # Safety
-/// - The CPU must support AVX2 (on x86_64) or NEON (on aarch64).
-/// - Every `(i, pi)` in `panel` must satisfy `accumulate_pose6_simd_f32`'s layout contract for
-///   `blocks[i]` (or `transposed[i]` when `!cached`).
+/// - `kernel` must match the active host SIMD tier.
+/// - Every `(i, pi)` in `panel` must satisfy `kernel`'s layout contract for `rows_of(i)`.
 /// - `hp.len() >= 6 * n` and `bp.len() == 6`.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[allow(unsafe_code)]
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
-unsafe fn accumulate_pose_panel_simd(
+#[allow(unsafe_code, clippy::too_many_arguments)]
+unsafe fn accumulate_pose_panel(
+    kernel: PosePairKernel,
     panel: &[(usize, usize)],
     blocks: &[DenseBlock<'_, f32>],
     transposed: &[(Vec<f32>, usize)],
@@ -887,12 +650,8 @@ unsafe fn accumulate_pose_panel_simd(
     debug_assert!(hp.len() >= 6 * n && bp.len() == 6);
     let mut local_b = [0.0; 6];
     for &(i, pi) in panel {
-        let (rows, stride) = if cached {
-            (blocks[i].packed, blocks[i].packed_stride())
-        } else {
-            (transposed[i].0.as_slice(), transposed[i].1)
-        };
-        accumulate_pose6_simd_f32(
+        let (rows, stride) = rows_of(blocks, transposed, cached, i);
+        kernel(
             rows,
             stride,
             blocks[i].qr.active_columns(),
@@ -907,17 +666,14 @@ unsafe fn accumulate_pose_panel_simd(
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
 unsafe fn accumulate_chunk_simd_f32(
+    kernel: PosePairKernel,
     chunk: &[DenseBlock<'_, f32>],
     n: usize,
     rows: &mut Vec<f32>,
     h: &mut [f32],
     b: &mut [f32],
 ) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    let avx512 = kornia_staging_algebra::linalg::simd::simd_tier()
-        == kornia_staging_algebra::linalg::simd::SimdTier::Avx512;
     for block in chunk {
         let columns = block.qr.active_columns();
         let (packed, stride) = if !block.packed.is_empty() {
@@ -934,20 +690,7 @@ unsafe fn accumulate_chunk_simd_f32(
                 reason = "as_chunks changes the x86_64 release loop"
             )]
             for (pi, pose) in columns.chunks_exact(6).enumerate() {
-                #[cfg(target_arch = "x86_64")]
-                if avx512 {
-                    accumulate_pose_pair(
-                        packed,
-                        stride,
-                        columns,
-                        n,
-                        &mut h[pose[0] * n..],
-                        &mut b[pose[0]..],
-                        pi,
-                    );
-                    continue;
-                }
-                accumulate_pose6_simd_f32(
+                kernel(
                     packed,
                     stride,
                     columns,
@@ -989,18 +732,16 @@ fn accumulate_chunk_into<S: Scalar>(
 ) -> bool {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(unsafe_code)]
-    if kornia_staging_algebra::linalg::simd::simd_tier()
-        != kornia_staging_algebra::linalg::simd::SimdTier::Scalar
-    {
+    if let Some(kernel) = pose_pair_kernel() {
         if let (Some(chunk_f32), Some(h_f32), Some(b_f32)) = (
             as_f32_blocks(chunk),
             kornia_staging_algebra::linalg::simd::as_f32_slice_mut(h),
             kornia_staging_algebra::linalg::simd::as_f32_slice_mut(b),
         ) {
-            // SAFETY: active SIMD tier guarantees ISA support and `S == f32` guarantees `Vec<S>` layout equals `Vec<f32>`.
+            // SAFETY: `pose_pair_kernel()` matches the active SIMD tier and `S == f32` guarantees `Vec<S>` layout equals `Vec<f32>`.
             return unsafe {
                 let rows_f32: &mut Vec<f32> = &mut *std::ptr::from_mut(rows).cast();
-                accumulate_chunk_simd_f32(chunk_f32, n, rows_f32, h_f32, b_f32)
+                accumulate_chunk_simd_f32(kernel, chunk_f32, n, rows_f32, h_f32, b_f32)
             };
         }
     }
@@ -1078,9 +819,9 @@ fn reduce_pose_panels(
     if !cached && transposed.len() < blocks.len() {
         transposed.resize_with(blocks.len(), Default::default);
     }
-    #[cfg(target_arch = "x86_64")]
-    let avx512 = kornia_staging_algebra::linalg::simd::simd_tier()
-        == kornia_staging_algebra::linalg::simd::SimdTier::Avx512;
+    let Some(kernel) = pose_pair_kernel() else {
+        return false;
+    };
     let ok = pool.install(|| {
         if !cached
             && !blocks
@@ -1100,15 +841,10 @@ fn reduce_pose_panels(
         jobs.into_par_iter().for_each(|(panel, hp, bp)| {
             // Adjacent six-entry RHS panels share a cache line. Keep writes
             // local until all landmarks for this pose have been accumulated.
-            // SAFETY: SIMD checked by caller. Each panel spans six disjoint
+            // SAFETY: `kernel` matches the active SIMD tier, each panel spans six disjoint
             // columns, and every active row belongs to a validated pose.
             unsafe {
-                #[cfg(target_arch = "x86_64")]
-                if avx512 {
-                    accumulate_pose_panel_avx512(panel, blocks, transposed, cached, n, hp, bp);
-                    return;
-                }
-                accumulate_pose_panel_simd(panel, blocks, transposed, cached, n, hp, bp);
+                accumulate_pose_panel(kernel, panel, blocks, transposed, cached, n, hp, bp);
             }
         });
         true
@@ -1194,10 +930,9 @@ impl<S: Scalar> DenseHbWorkspace<S> {
         }
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         if let Some(tp) = pool.filter(|tp| {
-            (32..200).contains(&blocks.len())
+            (POSE_PANEL_MIN_BLOCKS..FOUR_CHUNK_MIN_BLOCKS).contains(&blocks.len())
                 && tp.current_num_threads() > 1
-                && kornia_staging_algebra::linalg::simd::simd_tier()
-                    != kornia_staging_algebra::linalg::simd::SimdTier::Scalar
+                && pose_pair_kernel().is_some()
         }) {
             if let (Some(blocks_f32), Some(h_f32), Some(b_f32)) = (
                 as_f32_blocks(blocks),
@@ -1218,7 +953,11 @@ impl<S: Scalar> DenseHbWorkspace<S> {
                 }
             }
         }
-        let n_chunks = if blocks.len() < 200 { 1 } else { FIXED_CHUNKS };
+        let n_chunks = if blocks.len() < FOUR_CHUNK_MIN_BLOCKS {
+            1
+        } else {
+            FIXED_CHUNKS
+        };
         let chunk_size = blocks.len().div_ceil(n_chunks);
         let actual_chunks = blocks.len().div_ceil(chunk_size);
         if actual_chunks == 1 {
