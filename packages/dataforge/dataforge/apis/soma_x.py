@@ -224,7 +224,7 @@ def main(config: Config) -> None:
     # dirty files) cost 5 s of the writer's 6.6 s per 100 segments.
     dataset.run = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
     poses: list[Path] = select_recordings(paths.layer_files(config.output_root / "pose", config.dataset), config.dataset, config.sequences)
-    identities: list[tuple[SequenceIdentity, Path]] = [(SequenceIdentity(config.dataset, tuple(pose.stem.split("__")[1:])), pose) for pose in poses]
+    identities: list[tuple[SequenceIdentity, Path]] = [(SequenceIdentity.from_recording_id(config.dataset, pose.stem), pose) for pose in poses]
     todo: list[tuple[SequenceIdentity, Path, Path]] = [
         (identity, pose, target)
         for identity, pose in identities

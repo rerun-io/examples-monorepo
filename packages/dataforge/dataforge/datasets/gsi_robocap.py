@@ -171,6 +171,12 @@ class GsiRobocapConfig(DataforgeDatasetConfig):
         )
 
 
+def episode_identity(episode_id: str, dataset: str = GsiRobocapConfig.command) -> SequenceIdentity:
+    """An episode's segment: unscoped, so every layer we write carries the recording id of GSI's own file (``ep_<id>``) and a
+    bucket prefix of any one layer registers into the same segments as GSI's ``episodes/``."""
+    return SequenceIdentity(dataset, (episode_id,), scoped=False)
+
+
 class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
     """One catalog dataset in the exoego:v2 layout; one segment per episode."""
 
@@ -279,7 +285,8 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
         ]
 
     def identity(self, episode_id: str) -> SequenceIdentity:
-        return SequenceIdentity(self.config.name, (episode_id,))
+        """An episode's segment; every layer carries GSI's own recording id (``episode_identity``)."""
+        return episode_identity(episode_id, self.config.name)
 
     def raw_files(self, identity: SequenceIdentity, source: DownloadedEpisode) -> tuple[Path, ...]:
         """The episode as shipped, and the shared manifest."""

@@ -411,7 +411,7 @@ def test_convert_in_worker_processes_writes_the_layers_and_one_timing_record_per
     assert all(targets[layer].is_file() for layer in ("base", "pose", "projections", "actions"))
     assert (raw / f"episodes/{EPISODE}.rrd").is_file(), "the converted episode stays: it is the gsi layer (source_layer)"
     [record] = load_records(tmp_path / "out/timing/convert.jsonl", ConvertRecord)
-    assert record.error is None and record.recording_id == f"gsi-robocap__{EPISODE}" and record.stage_s["write:base"] > 0
+    assert record.error is None and record.recording_id == EPISODE and record.stage_s["write:base"] > 0
 
 
 def test_discover_reads_the_manifest_once_and_convert_never_reopens_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -462,8 +462,8 @@ def test_every_layer_carries_gsis_capture_time_and_frame_beside_our_clocks(bucke
 def test_the_gsi_layer_is_the_downloaded_episode_else_its_object_in_the_bucket(tmp_path: Path) -> None:
     dataset = GsiRobocapConfig(root=local_raw(tmp_path / "raw", episode_rrd()), url="https://bucket.example").setup()
     assert dataset.source_layer == "gsi"
-    assert dataset.source_uri(f"gsi-robocap__{EPISODE}") == (tmp_path / f"raw/episodes/{EPISODE}.rrd").resolve().as_uri()
-    assert dataset.source_uri("gsi-robocap__ep_elsewhere") == "https://bucket.example/RoboCap-10k/episodes/ep_elsewhere.rrd"
+    assert dataset.source_uri(EPISODE) == (tmp_path / f"raw/episodes/{EPISODE}.rrd").resolve().as_uri()
+    assert dataset.source_uri("ep_elsewhere") == "https://bucket.example/RoboCap-10k/episodes/ep_elsewhere.rrd"
 
 
 # ── The shared GSI reader and writers (dataforge.gsi): frames, world hands, projections, a SLAM dropout ──

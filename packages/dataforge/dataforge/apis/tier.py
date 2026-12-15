@@ -487,8 +487,7 @@ def check_stale_catalog_gpu_layers(dataset: DataforgeDataset, converted: list[st
     except (LookupError, NotFoundError):
         return
     reg_urls = {r["rerun_segment_id"]: {n: Path(unquote(urlparse(u).path)).resolve() for n, u in zip(r["rerun_layer_names"], r["rerun_storage_urls"], strict=True)} for r in entry.segment_table().select("rerun_segment_id", "rerun_layer_names", "rerun_storage_urls").to_arrow_table().to_pylist()}
-    prefix = f"{dataset.config.name}__"
-    stale = [f"  {rid}/{layer}: catalog has {reg.name}, local rebuilt {local}" for rid in converted if rid in reg_urls for layer in checked_layers if (reg := reg_urls[rid].get(layer)) is not None and reg != (local := dataset.targets(SequenceIdentity(dataset.config.name, tuple(rid.removeprefix(prefix).split("__"))))[layer].resolve()) and local.is_file()]
+    stale = [f"  {rid}/{layer}: catalog has {reg.name}, local rebuilt {local}" for rid in converted if rid in reg_urls for layer in checked_layers if (reg := reg_urls[rid].get(layer)) is not None and reg != (local := dataset.targets(SequenceIdentity.from_recording_id(dataset.config.name, rid))[layer].resolve()) and local.is_file()]
     if stale:
         raise SystemExit("catalog already has an older GPU layer registered (SKIP would leave it stale); run `dataforge-register --replace`:\n" + "\n".join(stale))
 

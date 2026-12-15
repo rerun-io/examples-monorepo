@@ -35,3 +35,16 @@ def test_rrd_path_is_layer_major_with_recording_id_filename() -> None:
     identity: SequenceIdentity = SequenceIdentity(dataset="robocap", parts=("f408193e6447b3b0", "s1", "seg1"))
     path: Path = rrd_path(Path("/out"), layer="base", identity=identity)
     assert path == Path("/out/base/robocap__f408193e6447b3b0__s1__seg1.rrd")
+
+
+def test_an_unscoped_identity_keeps_the_sources_own_recording_id() -> None:
+    identity: SequenceIdentity = SequenceIdentity(dataset="gsi-robocap", parts=("ep_017a6f1bd37d9bec5d0f88c2",), scoped=False)
+    assert identity.recording_id == "ep_017a6f1bd37d9bec5d0f88c2"
+    assert rrd_path(Path("/out"), layer="pose", identity=identity) == Path("/out/pose/ep_017a6f1bd37d9bec5d0f88c2.rrd")
+
+
+def test_a_file_stem_reads_back_as_its_identity() -> None:
+    scoped: SequenceIdentity = SequenceIdentity(dataset="robocap", parts=("f408193e6447b3b0", "s1"))
+    unscoped: SequenceIdentity = SequenceIdentity(dataset="gsi-robocap", parts=("ep_a",), scoped=False)
+    assert SequenceIdentity.from_recording_id("robocap", scoped.recording_id) == scoped
+    assert SequenceIdentity.from_recording_id("gsi-robocap", unscoped.recording_id) == unscoped
