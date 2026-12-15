@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../../crates/kornia-staging-imgproc/src/features/cells",
+    "crate_root": "anneal_core.rs",
+    "crate_name": "anneal_core",
+    "source_files": [
+      "anneal_core.rs"
+    ]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "nms_3x3_strict",
+      "kept_score_lane"
+    ]
+  },
+  "proof": {
+    "source_root": "..",
+    "sources": [
+      {
+        "module": "Spec",
+        "path": "nms/Spec.lean",
+        "role": "specification"
+      },
+      {
+        "module": "Support",
+        "path": "Support.lean",
+        "role": "proof"
+      },
+      {
+        "module": "Proof",
+        "path": "nms/Proof.lean",
+        "role": "proof"
+      }
+    ]
+  }
+}
