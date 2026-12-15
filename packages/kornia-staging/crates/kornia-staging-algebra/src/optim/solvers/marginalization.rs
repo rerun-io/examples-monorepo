@@ -138,19 +138,27 @@ unsafe fn reflect_cols_simd_f32(
     let (base_ptr, ax_base) = (data.as_mut_ptr(), axis.as_ptr());
     let mut c = 0usize;
     while c < ncols {
-        if c + 4 <= ncols
-            && spans
-                .as_deref()
-                .is_none_or(|s| (0..4).all(|k| s[c + k].0 <= start_row && s[c + k].1 >= end_row))
+        // Dispatch once per contiguous run of dense panels. Sparse columns
+        // still use their individually aligned dot ranges below.
+        let mut stop = c;
+        while stop + 4 <= ncols
+            && spans.as_deref().is_none_or(|s| {
+                s[stop..stop + 4]
+                    .iter()
+                    .all(|&(lo, hi)| lo <= start_row && hi >= end_row)
+            })
         {
+            stop += 4;
+        }
+        if stop != c {
             crate::linalg::qr::apply_householder_simd_f32(
                 base_ptr.add(c * rows + start_row),
                 ax_base,
                 len,
-                4,
+                stop - c,
                 rows,
             );
-            c += 4;
+            c = stop;
             continue;
         }
         let span = spans.as_deref_mut().map(|s| &mut s[c]);
@@ -255,6 +263,30 @@ pub fn marginalize<S: Scalar>(
 pub fn marginalize_with_pool<S: Scalar>(
     mut q2jp: DMatrix<S>,
     mut q2r: DVector<S>,
+    idx_to_keep: &BTreeSet<usize>,
+    idx_to_marg: &BTreeSet<usize>,
+    pool: Option<&rayon::ThreadPool>,
+) -> Result<ReducedSystem<S>, MarginalizationError> {
+    ReducedSystem::from_stacked(&mut q2jp, &mut q2r, idx_to_keep, idx_to_marg, pool)
+}
+
+impl<S: Scalar> ReducedSystem<S> {
+    /// Reduce a stacked Jacobian and residual in place. The input buffers are
+    /// overwritten by QR and can be reused for the next window.
+    pub fn from_stacked(
+        q2jp: &mut DMatrix<S>,
+        q2r: &mut DVector<S>,
+        idx_to_keep: &BTreeSet<usize>,
+        idx_to_marg: &BTreeSet<usize>,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<Self, MarginalizationError> {
+        reduce_stacked(q2jp, q2r, idx_to_keep, idx_to_marg, pool)
+    }
+}
+
+fn reduce_stacked<S: Scalar>(
+    q2jp: &mut DMatrix<S>,
+    q2r: &mut DVector<S>,
     idx_to_keep: &BTreeSet<usize>,
     idx_to_marg: &BTreeSet<usize>,
     pool: Option<&rayon::ThreadPool>,

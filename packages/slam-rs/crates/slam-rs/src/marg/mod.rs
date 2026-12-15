@@ -8,6 +8,7 @@
 //! scores belong to the estimator module.
 
 mod window;
+pub(crate) use window::{MargScratch, marginalize_with_scratch};
 
 pub use window::{
     MarginalizeInputs, MarginalizeOptions, MarginalizeOutput, MarginalizeSchedule, marginalize,

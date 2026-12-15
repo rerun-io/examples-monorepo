@@ -149,6 +149,7 @@ pub struct BundleAdjustmentBase<S: Scalar> {
     /// Resolving [`crate::calib::BasaltCamera`] into [`SlamCamera`] rejects unsupported
     /// models at construction, before the residual loop.
     cameras: Vec<SlamCamera<S>>,
+    pub(crate) block_pool: crate::linearize::BlockPool<S>,
 }
 
 impl<S: Scalar> BundleAdjustmentBase<S> {
@@ -167,6 +168,7 @@ impl<S: Scalar> BundleAdjustmentBase<S> {
             huber_thresh,
             calib,
             cameras,
+            block_pool: Default::default(),
         })
     }
 

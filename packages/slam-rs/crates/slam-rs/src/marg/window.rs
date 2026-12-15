@@ -19,9 +19,24 @@ use crate::marg::{MargError, ScheduleSet};
 use crate::types::{
     AbsOrderMap, FrameId, LandmarkId, MargLinData, POSE_SIZE, POSE_VEL_BIAS_SIZE, PoseStateWithLin,
 };
-use kornia_staging_algebra::optim::solvers::{
-    ReducedSystem, marginalize_with_pool as marginalize_system_with_pool,
-};
+use kornia_staging_algebra::optim::solvers::ReducedSystem;
+
+#[derive(Debug, Clone)]
+pub(crate) struct MargScratch<S: Scalar> {
+    linearizer: Option<LinearizationAbsQR<S>>,
+    matrix: Vec<S>,
+    residual: Vec<S>,
+}
+
+impl<S: Scalar> Default for MargScratch<S> {
+    fn default() -> Self {
+        Self {
+            linearizer: None,
+            matrix: Vec::new(),
+            residual: Vec::new(),
+        }
+    }
+}
 
 /// Scheduled removals: poses, their hosted keyframes, full states, and state
 /// velocity/bias blocks. Pose removals and the two state sets are disjoint;
@@ -272,6 +287,7 @@ fn split_indices(
 ///
 /// Only square-root priors exist, so this always exports `Q2Jp` and `Q2r` (D68).
 fn linearize_for_marginalization<S: Scalar>(
+    scratch: &mut MargScratch<S>,
     estimator: &BundleAdjustmentBase<S>,
     aom: &AbsOrderMap,
     prior: &MargLinData<S>,
@@ -289,11 +305,21 @@ fn linearize_for_marginalization<S: Scalar>(
     };
     // The linearizer copies Huber threshold and observation deviation from the estimator.
     // Parallelize only when a keyframe eviction leaves enough landmark blocks to repay handoff.
-    let mut lqr: LinearizationAbsQR<S> =
-        LinearizationAbsQR::new(estimator, aom, LinearizationOptions::default(), &lin_inputs)?;
+    let lqr = LinearizationAbsQR::new_or_reuse(
+        &mut scratch.linearizer,
+        estimator,
+        aom,
+        LinearizationOptions::default(),
+        &lin_inputs,
+    )?;
     let lin_pool = pool.filter(|_| lqr.landmark_blocks().len() >= 32);
     let (error, numerically_valid) = lqr.linearize_and_qr(estimator, &lin_inputs, lin_pool)?;
-    let (h, b) = lqr.get_dense_q2jp_q2r(estimator, &lin_inputs)?;
+    let (h, b) = lqr.stack_into(
+        estimator,
+        &lin_inputs,
+        std::mem::take(&mut scratch.matrix),
+        std::mem::take(&mut scratch.residual),
+    )?;
     Ok(LinearizedWindow {
         h,
         b,
@@ -331,6 +357,24 @@ pub fn marginalize<S: Scalar>(
 /// Marginalize in place with optional parallel Householder QR across `pool`.
 /// Bit-for-bit identical to [`marginalize`].
 pub fn marginalize_with_pool<S: Scalar>(
+    estimator: &mut BundleAdjustmentBase<S>,
+    marg_data: &mut MargLinData<S>,
+    imu_meas: &mut BTreeMap<i64, IntegratedImuMeasurement<S>>,
+    inputs: &MarginalizeInputs<'_, S>,
+    pool: Option<&crate::frontend::parallel::WorkPool>,
+) -> Result<MarginalizeOutput<S>, MargError> {
+    marginalize_with_scratch(
+        &mut MargScratch::default(),
+        estimator,
+        marg_data,
+        imu_meas,
+        inputs,
+        pool,
+    )
+}
+
+pub(crate) fn marginalize_with_scratch<S: Scalar>(
+    scratch: &mut MargScratch<S>,
     estimator: &mut BundleAdjustmentBase<S>,
     marg_data: &mut MargLinData<S>,
     imu_meas: &mut BTreeMap<i64, IntegratedImuMeasurement<S>>,
@@ -379,7 +423,8 @@ pub fn marginalize_with_pool<S: Scalar>(
             .collect(),
     });
 
-    let live: LinearizedWindow<S> = linearize_for_marginalization(
+    let mut live: LinearizedWindow<S> = linearize_for_marginalization(
+        scratch,
         estimator,
         &aom,
         marg_data,
@@ -399,7 +444,9 @@ pub fn marginalize_with_pool<S: Scalar>(
 
     let tp = pool.and_then(crate::frontend::parallel::WorkPool::thread_pool);
     let reduced: ReducedSystem<S> =
-        marginalize_system_with_pool(live.h, live.b, &idx_to_keep, &idx_to_marg, tp)?;
+        ReducedSystem::from_stacked(&mut live.h, &mut live.b, &idx_to_keep, &idx_to_marg, tp)?;
+    scratch.matrix = live.h.data.into();
+    scratch.residual = live.b.data.into();
 
     // The linearization is done with the window; everything from here mutates.
     drop(imu_input);

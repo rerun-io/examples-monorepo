@@ -5,7 +5,7 @@
 //!
 //! Maps use sorted keys for deterministic accumulation (D31). Landmarks occupy
 //! an id-sorted vector with an id-to-index map, supporting contiguous access.
-//! Insertion and removal rebuild index entries affected by the shift.
+//! Insertion and removal update shifted indices in place.
 
 use kornia_staging_algebra::Scalar;
 use std::collections::{BTreeMap, BTreeSet};
@@ -189,7 +189,10 @@ impl<S: Scalar> LandmarkDatabase<S> {
                     at,
                     Landmark::new(lm_id, pos.host_kf_id, pos.direction, pos.inv_dist),
                 );
-                self.reindex_from(at);
+                for (_, pos) in self.index.range_mut(lm_id..) {
+                    *pos += 1;
+                }
+                self.index.insert(lm_id, at);
             }
         }
     }
@@ -205,10 +208,33 @@ impl<S: Scalar> LandmarkDatabase<S> {
             .index
             .get(&lm_id)
             .ok_or(LandmarkError::UnknownLandmark(lm_id))?;
-        let kpt: &mut Landmark<S> = self
-            .kpts
-            .get_mut(at)
-            .ok_or(LandmarkError::UnknownLandmark(lm_id))?;
+        self.add_observation_at(at, tcid_target, pos);
+        Ok(())
+    }
+
+    /// Merge one camera's sorted tracks with the sorted landmark vector.
+    /// The cursor belongs to this camera and starts at zero.
+    pub(crate) fn observe_sorted(
+        &mut self,
+        cursor: &mut usize,
+        target: TimeCamId,
+        id: LandmarkId,
+        pixel: Vector2<S>,
+    ) -> Option<FrameId> {
+        while self.kpts.get(*cursor).is_some_and(|lm| lm.id < id) {
+            *cursor += 1;
+        }
+        let lm = self.kpts.get(*cursor)?;
+        if lm.id != id {
+            return None;
+        }
+        let host = lm.host_kf_id.frame_id;
+        self.add_observation_at(*cursor, target, pixel);
+        Some(host)
+    }
+
+    fn add_observation_at(&mut self, at: usize, tcid_target: TimeCamId, pos: Vector2<S>) {
+        let kpt = &mut self.kpts[at];
         kpt.obs.insert(tcid_target, pos);
         let host: TimeCamId = kpt.host_kf_id;
         self.observations
@@ -216,8 +242,7 @@ impl<S: Scalar> LandmarkDatabase<S> {
             .or_default()
             .entry(tcid_target)
             .or_default()
-            .insert(lm_id);
-        Ok(())
+            .insert(kpt.id);
     }
 
     /// Look up a landmark by id; return `None` if absent.
@@ -324,7 +349,7 @@ impl<S: Scalar> LandmarkDatabase<S> {
 
     /// Single-pass marginalization sweep: drops marginalized hosts, observations in removed
     /// frames, under-observed landmarks, and any explicitly lost landmarks with one `retain_mut`
-    /// and one `reindex_from(0)` instead of O(N * lost) repeated vector shifts and reindexes.
+    /// and one ordered pass over the index.
     pub(crate) fn remove_keyframes_and_landmarks(
         &mut self,
         kfs_to_marg: &BTreeSet<FrameId>,
@@ -363,7 +388,7 @@ impl<S: Scalar> LandmarkDatabase<S> {
     // ─── internals ────────────────────────────────────────────────────────
 
     /// Remove selected hosts and observations, then delete under-observed landmarks.
-    /// Use one retain pass over the dense vector and one index rebuild.
+    /// Use one retain pass over the dense vector and update only the surviving indices.
     fn retain_observations(
         &mut self,
         keep_obs: impl Fn(TimeCamId) -> bool,
@@ -371,28 +396,38 @@ impl<S: Scalar> LandmarkDatabase<S> {
     ) {
         let observations: &mut BTreeMap<TimeCamId, BTreeMap<TimeCamId, BTreeSet<LandmarkId>>> =
             &mut self.observations;
+        // A removed target leaves every landmark. Drop its entire id set
+        // once instead of searching and erasing individual ids from it.
+        observations.retain(|_, targets| {
+            targets.retain(|&target, _| keep_obs(target));
+            !targets.is_empty()
+        });
+        let old_len = self.kpts.len();
         self.kpts.retain_mut(|kpt| {
             let host: TimeCamId = kpt.host_kf_id;
             if drop_lm(host, kpt.id) {
                 detach_landmark(observations, host, &kpt.obs, kpt.id);
                 return false;
             }
-            let id = kpt.id;
-            kpt.obs.retain(|&target, _| {
-                if keep_obs(target) {
-                    true
-                } else {
-                    detach_one(observations, host, target, id);
-                    false
-                }
-            });
+            kpt.obs.retain(|&target, _| keep_obs(target));
             if kpt.obs.len() < MIN_NUM_OBS {
                 detach_landmark(observations, host, &kpt.obs, kpt.id);
                 return false;
             }
             true
         });
-        self.reindex_from(0);
+        if self.kpts.len() != old_len {
+            let mut next = 0;
+            self.index.retain(|id, pos| {
+                if self.kpts.get(next).is_some_and(|lm| lm.id == *id) {
+                    *pos = next;
+                    next += 1;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
     }
 
     /// Erase the landmark at a known position and every adjacency entry it owns,
@@ -408,25 +443,16 @@ impl<S: Scalar> LandmarkDatabase<S> {
             self.detach_observation(host, target, lm_id);
         }
         self.kpts.remove(at);
-        self.reindex_from(at);
+        self.index.remove(&lm_id);
+        for (_, pos) in self.index.range_mut(lm_id..) {
+            *pos -= 1;
+        }
     }
 
     /// Remove one adjacency entry, skipping it if absent.
     /// A landmark added without observations has no entry to remove.
     fn detach_observation(&mut self, host: TimeCamId, target: TimeCamId, lm_id: LandmarkId) {
         detach_one(&mut self.observations, host, target, lm_id);
-    }
-
-    /// Rebuild `index` for every position from `at` on, which is exactly the
-    /// range an insert or a remove at `at` shifted.
-    ///
-    /// Entries at or past `at` are dropped first: a removal shrinks the `Vec`,
-    /// and re-adding alone would leave the erased id pointing past the end.
-    fn reindex_from(&mut self, at: usize) {
-        self.index.retain(|_, &mut pos| pos < at);
-        for (pos, lm) in self.kpts.iter().enumerate().skip(at) {
-            self.index.insert(lm.id, pos);
-        }
     }
 }
 

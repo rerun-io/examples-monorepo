@@ -100,7 +100,7 @@ fn accum_pose_block<S: Scalar>(
     d_res_d_xi: &Matrix2x6<S>,
     d_rel: &nalgebra::Matrix6<S>,
 ) {
-    assert!((local_slot + POSE_SIZE - 1) * stride + obs_idx + 1 < compact.len());
+    debug_assert!((local_slot + POSE_SIZE - 1) * stride + obs_idx + 1 < compact.len());
     let x0: [S; 6] = std::array::from_fn(|k| d_res_d_xi[(0, k)]);
     let x1: [S; 6] = std::array::from_fn(|k| d_res_d_xi[(1, k)]);
     let mut off = local_slot * stride + obs_idx;
@@ -140,6 +140,29 @@ impl<S: Scalar> LandmarkBlock<S> {
         aom: &AbsOrderMap,
         is_fixed: bool,
     ) -> Result<Self, LinearizeError> {
+        Self::allocate_reusing(
+            None,
+            lm_id,
+            lm,
+            aom,
+            is_fixed,
+            &mut Vec::new(),
+            |target, _| {
+                aom.get(target.frame_id)
+                    .map(|(idx, _)| (idx, rel_pose_index(lm.host_kf_id, target)))
+            },
+        )
+    }
+
+    pub(super) fn allocate_reusing(
+        previous: Option<Self>,
+        lm_id: LandmarkId,
+        lm: &Landmark<S>,
+        aom: &AbsOrderMap,
+        is_fixed: bool,
+        active_poses: &mut Vec<usize>,
+        mut resolve: impl FnMut(TimeCamId, Vector2<S>) -> Option<(usize, Option<usize>)>,
+    ) -> Result<Self, LinearizeError> {
         let host: TimeCamId = lm.host_kf_id;
         let (abs_h_idx, _) = aom
             .get(host.frame_id)
@@ -147,19 +170,22 @@ impl<S: Scalar> LandmarkBlock<S> {
                 frame_id: host.frame_id,
             })?;
 
-        let mut observations: Vec<BlockObservation<S>> = Vec::with_capacity(lm.obs.len());
-        let mut active_poses: Vec<usize> = Vec::with_capacity(lm.obs.len() + 1);
+        let (mut observations, mut active_cols, mut compact) = match previous {
+            Some(old) => (old.observations, old.qr.into_active_columns(), old.compact),
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
+        observations.clear();
+        observations.reserve(lm.obs.len());
+        active_poses.clear();
         for (&tcid_t, &pixel) in &lm.obs {
-            let (rel_pose, abs_t_idx): (Option<usize>, usize) = match aom.get(tcid_t.frame_id) {
-                Some((idx, _)) => {
-                    let rp = rel_pose_index(host, tcid_t).ok_or(
-                        LinearizeError::MissingRelativePose {
-                            host: host.frame_id,
-                            host_cam: host.cam_id,
-                            target: tcid_t.frame_id,
-                            target_cam: tcid_t.cam_id,
-                        },
-                    )?;
+            let (rel_pose, abs_t_idx): (Option<usize>, usize) = match resolve(tcid_t, pixel) {
+                Some((idx, relative)) => {
+                    let rp = relative.ok_or(LinearizeError::MissingRelativePose {
+                        host: host.frame_id,
+                        host_cam: host.cam_id,
+                        target: tcid_t.frame_id,
+                        target_cam: tcid_t.cam_id,
+                    })?;
                     if active_poses.is_empty() {
                         active_poses.push(abs_h_idx);
                     }
@@ -180,7 +206,7 @@ impl<S: Scalar> LandmarkBlock<S> {
         let padding_idx = aom.total_size();
         active_poses.sort_unstable();
         active_poses.dedup();
-        for &offset in &active_poses {
+        for &offset in active_poses.iter() {
             let end: usize = offset
                 .checked_add(POSE_SIZE)
                 .ok_or(kornia_staging_slam::sqrt_ba::SqrtBaError::LayoutOverflow)?;
@@ -192,8 +218,9 @@ impl<S: Scalar> LandmarkBlock<S> {
             }
         }
 
-        let mut active_cols: Vec<usize> = Vec::with_capacity(active_poses.len() * POSE_SIZE);
-        for &offset in &active_poses {
+        active_cols.clear();
+        active_cols.reserve(active_poses.len() * POSE_SIZE);
+        for &offset in active_poses.iter() {
             active_cols.extend(offset..offset + POSE_SIZE);
         }
         let overlapping = active_poses.windows(2).any(|w| w[0] + POSE_SIZE > w[1]);
@@ -218,7 +245,8 @@ impl<S: Scalar> LandmarkBlock<S> {
         }
 
         let qr = LandmarkQr::new(observations.len(), padding_idx, active_cols)?;
-        let compact = vec![S::zero(); qr.rows() * qr.compact_columns()];
+        compact.clear();
+        compact.resize(qr.rows() * qr.compact_columns(), S::zero());
         Ok(Self {
             compact,
             full: None,
@@ -241,7 +269,12 @@ impl<S: Scalar> LandmarkBlock<S> {
         options: &LandmarkBlockOptions<S>,
     ) -> Result<S, LinearizeError> {
         self.full = None;
-        self.compact.fill(S::zero());
+        // Allocation and rebuild already cleared every coefficient.
+        if self.state != LandmarkBlockState::Allocated {
+            self.compact.fill(S::zero());
+        }
+        // If a lookup fails mid-pass, a retry must clear the partial writes.
+        self.state = LandmarkBlockState::Uninitialized;
         let stride = self.qr.rows();
         let lm_col = self.qr.compact_landmark_column();
         let res_col = self.qr.compact_residual_column();

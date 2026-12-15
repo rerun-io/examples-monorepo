@@ -141,6 +141,7 @@ mod tests {
             candidate.push_imu(imu);
         }
         let mut solved = false;
+        let mut scratch = None;
         for frame in 0..16 {
             observations.t_ns = frame * 20_000_000;
             let frame = Arc::new(observations.clone());
@@ -167,6 +168,22 @@ mod tests {
                 .linearize_problem(&candidate.ba, &inputs, None)
                 .unwrap();
             linearizer.perform_qr(None).unwrap();
+            let reused = crate::linearize::LinearizationAbsQR::new_or_reuse(
+                &mut scratch,
+                &candidate.ba,
+                &order,
+                crate::linearize::LinearizationOptions::default(),
+                &inputs,
+            )
+            .unwrap();
+            reused
+                .linearize_and_qr(&candidate.ba, &inputs, None)
+                .unwrap();
+            assert_eq!(reused.landmark_blocks(), linearizer.landmark_blocks());
+            assert_eq!(
+                reused.compute_error(&candidate.ba, None).unwrap(),
+                linearizer.compute_error(&candidate.ba, None).unwrap()
+            );
             let (h, b) = reference_reduce(order.total_size(), linearizer.landmark_blocks());
             let mut workspace = DenseSystem::default();
             let (actual_h, actual_b) = workspace

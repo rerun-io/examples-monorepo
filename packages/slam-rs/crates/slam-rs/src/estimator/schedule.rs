@@ -21,8 +21,7 @@ use super::{EstimatorError, SqrtKeypointVio, WindowRole, duration_ns, fixed_keyf
 use crate::config::KeyframeMargCriteria;
 use crate::lie::Se3;
 use crate::marg::{
-    MarginalizeInputs, MarginalizeOptions, MarginalizeSchedule,
-    marginalize_with_pool as marginalize_window_with_pool,
+    MarginalizeInputs, MarginalizeOptions, MarginalizeSchedule, marginalize_with_scratch,
 };
 use crate::types::{FrameId, LandmarkId};
 
@@ -198,7 +197,8 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 marg_lost_landmarks: self.config.vio_marg_lost_landmarks,
             },
         };
-        let output = marginalize_window_with_pool(
+        let output = marginalize_with_scratch(
+            &mut self.marg_scratch,
             &mut self.ba,
             &mut self.marg_data,
             &mut self.imu_meas,

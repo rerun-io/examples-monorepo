@@ -223,6 +223,7 @@ pub struct SqrtKeypointVio<S: Scalar> {
     /// median MIO10 frame and each pass wanted a fresh `87x87` reduced system, a
     /// damped copy of it and the reduction's subtree partials.
     scratch: OptimizeScratch<S>,
+    marg_scratch: crate::marg::MargScratch<S>,
 
     /// A keyframe's second half, pending (D84). Every entry point that reads or
     /// moves the window finishes it first, so only the timing of that work
@@ -423,6 +424,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             last_marginalized: Vec::new(),
             frame_scratch: FrameUpdateScratch::default(),
             scratch: OptimizeScratch::default(),
+            marg_scratch: crate::marg::MargScratch::default(),
             deferred: None,
             map_stamps: None,
             missing_stamp_poses: 0,
@@ -760,30 +762,30 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         self.prev_opt_flow_res
             .insert(frame.t_ns, Arc::clone(&frame));
 
-        // file every observation the window already hosts, and
-        // remember the rest per camera.
+        // Merge each camera’s sorted tracks with the hosted landmarks.
         let mut connected: Vec<usize> = vec![0; num_cams];
         let mut num_points_connected: BTreeMap<FrameId, usize> = BTreeMap::new();
-        let mut unconnected_obs: Vec<BTreeSet<KeypointId>> = vec![BTreeSet::new(); num_cams];
         for (cam_id, keypoints) in frame.cameras.iter().enumerate() {
-            let tcid_target: TimeCamId = TimeCamId::new(frame.t_ns, cam_id);
-            for (kpt_id, pos) in keypoints {
-                let lm_id: LandmarkId = LandmarkId::from(*kpt_id);
-                match self.ba.lmdb.get_landmark(lm_id) {
-                    Some(landmark) => {
-                        let host: FrameId = landmark.host_kf_id.frame_id;
-                        self.ba
-                            .lmdb
-                            .add_observation(tcid_target, lm_id, cast_pixel::<S>(pos))?;
-                        *num_points_connected.entry(host).or_insert(0) += 1;
-                        connected[cam_id] += 1;
-                    }
-                    None => {
-                        unconnected_obs[cam_id].insert(*kpt_id);
-                    }
+            let tcid_target = TimeCamId::new(frame.t_ns, cam_id);
+            let mut cursor = 0;
+            for (&kpt_id, pos) in keypoints {
+                if let Some(host) = self.ba.lmdb.observe_sorted(
+                    &mut cursor,
+                    tcid_target,
+                    LandmarkId::from(kpt_id),
+                    cast_pixel::<S>(pos),
+                ) {
+                    *num_points_connected.entry(host).or_insert(0) += 1;
+                    connected[cam_id] += 1;
                 }
             }
         }
+        let unconnected = frame
+            .cameras
+            .iter()
+            .zip(&connected)
+            .map(|(cam, count)| cam.len() - count)
+            .collect();
 
         // D21: camera 0 alone votes, rate-limited to one keyframe
         // every `vio_min_frames_after_kf + 1` frames.
@@ -795,7 +797,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         // `float` field widened to `Scalar`, which in the `f64` instantiation is
         // `0.699999988079071`, not `0.7`.
         let keyframe_started: std::time::Instant = std::time::Instant::now();
-        let total0: usize = connected[0] + unconnected_obs[0].len();
+        let total0: usize = frame.cameras[0].len();
         let ratio: S = S::from_literal(connected[0] as f64) / S::from_literal(total0 as f64);
         let keyframe_vote: bool = ratio
             < S::from_literal(f64::from(self.config.vio_new_kf_keypoints_thresh))
@@ -833,8 +835,20 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         let keyframe_deferred = deferred_update.is_some();
 
         let took_keyframe: bool = self.take_kf;
+        // Only triangulation needs the ids. Most frames use just the counts.
+        let mut unconnected_obs: Vec<BTreeSet<KeypointId>> = Vec::new();
         let mut num_points_added: usize = 0;
         if self.take_kf {
+            unconnected_obs = frame
+                .cameras
+                .iter()
+                .map(|cam| {
+                    cam.keys()
+                        .copied()
+                        .filter(|&id| !self.ba.lmdb.landmark_exists(id.into()))
+                        .collect()
+                })
+                .collect();
             self.take_kf = false;
             self.frames_after_kf = 0;
             self.kf_ids.insert(self.last_state_t_ns);
@@ -855,7 +869,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         let lost_landmarks: BTreeSet<LandmarkId> = self.lost_landmarks(&frame);
 
         let num_lost_landmarks = lost_landmarks.len();
-        let unconnected = unconnected_obs.iter().map(BTreeSet::len).collect();
+
         let mut tail: MeasureTail<S> = match deferred_update {
             Some((lm, termination, mut timings)) => {
                 self.deferred = Some(DeferredKeyframe {

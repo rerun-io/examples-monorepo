@@ -13,6 +13,7 @@ mod relative_pose;
 
 pub(crate) use relative_pose::linearize_relative_pose;
 
+pub(crate) use abs_qr::BlockPool;
 pub use abs_qr::{ImuInput, LinearizationAbsQR, LinearizationInputs, LinearizationOptions};
 pub use dense_hb::DenseSystem;
 pub use landmark_block::{
