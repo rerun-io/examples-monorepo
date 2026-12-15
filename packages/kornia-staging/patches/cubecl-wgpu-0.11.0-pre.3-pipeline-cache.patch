@@ -49,10 +49,10 @@ index 32d4904..77c66cf 100644
  mod server;
 diff --git a/src/compute/pipeline_cache.rs b/src/compute/pipeline_cache.rs
 new file mode 100644
-index 0000000..ea1fa4e
+index 0000000..523864f
 --- /dev/null
 +++ b/src/compute/pipeline_cache.rs
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,147 @@
 +//! Persistent Vulkan [`wgpu::PipelineCache`] backed by an atomic file in CubeCL's cache root.
 +
 +use std::path::{Path, PathBuf};
@@ -139,6 +139,11 @@ index 0000000..ea1fa4e
 +        cubecl_spirv::SpirvCacheEntry,
 +    >,
 +> {
++    // The store keys kernels by (id, executable build-id); without a build-id an edited kernel is served stale.
++    if cubecl_runtime::compiler::build_id_hash() == cubecl_common::hash::StableHasher::hash_one(&None::<&[u8]>) {
++        log::warn!("cubecl-wgpu: executable has no GNU build-id; persistent SPIR-V cache disabled");
++        return None;
++    }
 +    if spirv_cache.is_some() || !pipeline_cache_active { return spirv_cache; }
 +    use cubecl_environment::persistence::{CacheOption, Namespace, Store, StoreOptions};
 +    Some(Store::new(

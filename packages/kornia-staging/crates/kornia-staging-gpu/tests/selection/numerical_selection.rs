@@ -120,6 +120,102 @@ fn cell_selection_matches_the_band_walk_on_random_strided_images() {
     }
 }
 
+/// Regression test for an Adreno 740 (Qualcomm Vulkan) miscompile of the fused `fast_cell_kernel`.
+///
+/// Its 3x3 non-maximum suppression was written as guarded neighbour loads in a fully unrolled
+/// loop. That compiler rejected true maxima, so about half of the cells chose a weaker corner,
+/// while NVIDIA and the CPU stayed exact. Only a per-cell comparison run on that GPU catches a
+/// return of that form. Each frame is flat apart from dark points, so the winner of one interior
+/// cell is known in advance. The points sit on every corner and edge of the cell's 44x44 score
+/// window (cell 50). A plateau of two equal peaks straddles the two-strip split (rows 21 and 22)
+/// and must lose to an isolated point. Widths 799 and 800 bracket the block-filter switch. The
+/// cell is 50 px, inside the fused kernel's 12..=64 range and far below every adapter's shared
+/// memory.
+#[test]
+fn fused_cell_winners_at_score_window_edges_match_the_band_walk() {
+    /// Dark points in score-window coordinates, and the one that must win the cell.
+    struct Case {
+        what: &'static str,
+        points: Vec<(usize, usize)>,
+        winner: (usize, usize),
+    }
+    const CELL: usize = 50;
+    let last = CELL - 2 * FAST_BORDER - 1;
+    let mut cases = Vec::new();
+    for (sx, sy) in [
+        (0, 0),
+        (last, 0),
+        (0, last),
+        (last, last),
+        (last / 2, 0),
+        (0, last / 2),
+    ] {
+        cases.push(Case {
+            what: "window edge",
+            points: vec![(sx, sy)],
+            winner: (sx, sy),
+        });
+    }
+    cases.push(Case {
+        what: "plateau across the strip split",
+        points: vec![(10, 21), (10, 22), (30, 5)],
+        winner: (30, 5),
+    });
+    for width in [640, 799, 800] {
+        let height = 3 * CELL;
+        let grid = CellGrid::new(width, height, CELL).unwrap();
+        let counts = vec![0; grid.rows * grid.columns];
+        let (wx, wy) = (
+            grid.x_start + CELL + FAST_BORDER,
+            grid.y_start + CELL + FAST_BORDER,
+        );
+        for Case {
+            what,
+            points,
+            winner,
+        } in &cases
+        {
+            let mut image = common::zeros(width, height);
+            for y in 0..height {
+                for x in 0..width {
+                    image.set_pixel(x, y, 0, 128 << 8).unwrap();
+                }
+            }
+            for &(sx, sy) in points {
+                image.set_pixel(wx + sx, wy + sy, 0, 0).unwrap();
+            }
+            let label = format!("width {width}, {what}, winner {winner:?}");
+            let config = detector_config(0.0);
+            let want = detect_with(
+                BandScan::default(),
+                &image,
+                &grid,
+                &counts,
+                &config,
+                &CellMasks::default(),
+                4096,
+            );
+            let expected = [(wx + winner.0) as f32, (wy + winner.1) as f32];
+            assert!(
+                want.corners.contains(&expected),
+                "{label}: the band walk does not pick {expected:?}: {want:?}"
+            );
+            detection_agrees(
+                DetectionCase {
+                    image: &image,
+                    grid: &grid,
+                    counts: &counts,
+                    config: &config,
+                    masks: &CellMasks::default(),
+                    budget: 4096,
+                    label: &label,
+                },
+                ExpectedPath::CellSelection,
+            );
+        }
+    }
+}
+
 #[test]
 fn cell_selection_keeps_scan_order_for_ties_and_rejects_plateaus() {
     let mut image = common::zeros(100, 100);

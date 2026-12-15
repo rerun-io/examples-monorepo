@@ -299,6 +299,8 @@ fn fast_cell_kernel(
                                         );
                                         if value > 0u32 && value >= best_score {
                                             let mut rival = 0u32;
+                                            // Branchless neighbour reads: the Adreno 740 compiler miscompiles
+                                            // the guarded, fully unrolled form and rejects true maxima.
                                             #[unroll]
                                             for dy in 0..3usize {
                                                 #[unroll]
@@ -306,28 +308,34 @@ fn fast_cell_kernel(
                                                     if comptime!(dx != 1 || dy != 1) {
                                                         let nx = x + dx;
                                                         let ny = y + dy;
-                                                        if nx > 0usize
+                                                        let inside = nx > 0usize
                                                             && nx <= side
                                                             && ny > 0usize
-                                                            && ny <= side
-                                                        {
-                                                            let n_row =
-                                                                (local_y + dy - 1usize) * score_w;
-                                                            let n_cx = nx - 1usize + halo;
-                                                            let n_px =
-                                                                origin_x + nx + BORDER - 1usize;
-                                                            rival = max(
-                                                                rival,
-                                                                kept_score(
-                                                                    &scores,
-                                                                    n_row,
-                                                                    n_cx,
-                                                                    n_px,
-                                                                    filtered_end,
-                                                                    use_block_filter,
-                                                                ),
-                                                            );
-                                                        }
+                                                            && ny <= side;
+                                                        let n_row = select(
+                                                            inside,
+                                                            (local_y + dy - 1usize) * score_w,
+                                                            local_y * score_w,
+                                                        );
+                                                        let n_cx =
+                                                            select(inside, nx - 1usize + halo, cx);
+                                                        let n_px = select(
+                                                            inside,
+                                                            origin_x + nx + BORDER - 1usize,
+                                                            px,
+                                                        );
+                                                        let neighbour = kept_score(
+                                                            &scores,
+                                                            n_row,
+                                                            n_cx,
+                                                            n_px,
+                                                            filtered_end,
+                                                            use_block_filter,
+                                                        );
+                                                        rival = max(
+                                                            rival,
+                                                            select(inside, neighbour, 0u32),
+                                                        );
                                                     }
                                                 }
                                             }
