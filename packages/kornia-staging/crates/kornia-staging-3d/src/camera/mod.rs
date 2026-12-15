@@ -104,6 +104,11 @@ pub trait CameraModel<S: Scalar>: Copy {
     /// # Errors
     /// Returns a typed domain or non-finite rejection; never returns a NaN pixel.
     fn project(&self, point: [S; 3]) -> Result<[S; 2], ProjectionReject>;
+    /// Project four independent points in input order with scalar rejection semantics.
+    #[inline]
+    fn project_four(&self, points: [[S; 3]; 4]) -> [Result<[S; 2], ProjectionReject>; 4] {
+        points.map(|point| self.project(point))
+    }
     /// Project and differentiate with the same validity checks as `project`.
     /// # Errors
     /// Returns a typed rejection outside the model's checked domain.

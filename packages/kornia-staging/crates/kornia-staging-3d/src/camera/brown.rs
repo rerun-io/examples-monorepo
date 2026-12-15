@@ -180,6 +180,31 @@ impl<S: Scalar> CameraModel<S> for BrownConrady<S> {
         }
     }
     #[inline]
+    fn project_four(&self, points: [[S; 3]; 4]) -> [Result<[S; 2], ProjectionReject>; 4] {
+        // A single domain check keeps the four distortion polynomials independent.
+        let xy = points.map(|[x, y, z]| [x / z, y / z]);
+        let valid = (0..4).fold(true, |ok, i| {
+            let [x, y, z] = points[i];
+            let [u, v] = xy[i];
+            ok & x.is_finite()
+                & y.is_finite()
+                & z.is_finite()
+                & (z >= S::sophus_epsilon_sqrt())
+                & self.valid_radius.is_none_or(|r| u * u + v * v <= r * r)
+        });
+        if !valid {
+            return points.map(|p| self.project(p));
+        }
+        let pixels = xy.map(|p| {
+            let q = self.distort(p, None, None);
+            [
+                self.param[0] * q[0] + self.param[2],
+                self.param[1] * q[1] + self.param[3],
+            ]
+        });
+        pixels.map(checked_pixel)
+    }
+    #[inline]
     fn project_with_jacobians(
         &self,
         point: [S; 3],
@@ -232,7 +257,7 @@ impl<S: Scalar> CameraModel<S> for BrownConrady<S> {
         }
         [fx * q[0] + cx, fy * q[1] + cy]
     }
-    #[inline]
+    #[inline(always)]
     fn project_with_status(
         &self,
         point: [S; 3],

@@ -112,22 +112,58 @@ fn accumulate_target<S: Scalar>(
     huber: S,
     obs_std: S,
     (local_error, num_points): (&mut S, &mut usize),
-    project: impl Fn([S; 3]) -> Result<[S; 2], kornia_staging_3d::camera::ProjectionReject>,
+    camera: &kornia_staging_3d::camera::CameraModelKind<S>,
 ) {
-    for &(slot, pixel) in obs_list {
+    use kornia_staging_3d::camera::{CameraModel, CameraModelKind};
+    let transform = |slot: usize| {
         let point = points[slot];
-        let p3 = std::array::from_fn(|r| {
+        std::array::from_fn(|r| {
             t_t_h[(r, 0)] * point[0]
                 + t_t_h[(r, 1)] * point[1]
                 + t_t_h[(r, 2)] * point[2]
                 + t_t_h[(r, 3)] * point[3]
-        });
-        if let Ok(proj) = project(p3) {
+        })
+    };
+    let mut accumulate = |projection: Result<[S; 2], _>, pixel: Vector2<S>| {
+        if let Ok(proj) = projection {
             let res = Vector2::new(proj[0] - pixel[0], proj[1] - pixel[1]);
             let e = res.norm();
             let (_, cost) = irls_huber_cost(&res, e, huber, obs_std);
             *local_error += cost;
             *num_points += 1;
+        }
+    };
+    // Batch the arithmetic but keep the host's cost fold in observation order.
+    fn evaluate<S: Scalar>(
+        model: &impl CameraModel<S>,
+        obs_list: &[(usize, Vector2<S>)],
+        transform: impl Fn(usize) -> [S; 3],
+        mut accumulate: impl FnMut(
+            Result<[S; 2], kornia_staging_3d::camera::ProjectionReject>,
+            Vector2<S>,
+        ),
+    ) {
+        let (groups, tail) = obs_list.as_chunks::<4>();
+        for group in groups {
+            let projected = model.project_four(group.map(|(slot, _)| transform(slot)));
+            for (p, &(_, pixel)) in projected.into_iter().zip(group) {
+                accumulate(p, pixel);
+            }
+        }
+        for &(slot, pixel) in tail {
+            accumulate(model.project(transform(slot)), pixel);
+        }
+    }
+    match camera {
+        CameraModelKind::BrownConrady(m) => evaluate(m, obs_list, transform, accumulate),
+        CameraModelKind::Kb4(m) => evaluate(m, obs_list, transform, accumulate),
+        CameraModelKind::DoubleSphere(m) => evaluate(m, obs_list, transform, accumulate),
+        CameraModelKind::Eucm(m) => evaluate(m, obs_list, transform, accumulate),
+        CameraModelKind::Pinhole(m) => evaluate(m, obs_list, transform, accumulate),
+        _ => {
+            for &(slot, pixel) in obs_list {
+                accumulate(camera.project(transform(slot)), pixel);
+            }
         }
     }
 }
@@ -580,8 +616,11 @@ impl<S: Scalar> LinearizationAbsQR<S> {
             }
             Ok::<_, LinearizeError>((contribution, valid))
         };
-        let (mut error, numerically_valid) =
-            linearize_blocks(blocks, pool.and_then(WorkPool::thread_pool), linearize)?;
+        // Rayon needs two chunks of eight before it can share the work.
+        let workers = pool
+            .filter(|_| blocks.len() >= 16)
+            .and_then(WorkPool::thread_pool);
+        let (mut error, numerically_valid) = linearize_blocks(blocks, workers, linearize)?;
 
         // 3a. the IMU blocks.
         self.imu_blocks.clear();
@@ -801,28 +840,20 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                     _ => estimator.rel_pose_matrix(host.tcid_h, *tcid_t)?,
                 };
                 let cam = &cameras[tcid_t.cam_id];
-                // Resolve the camera family once for a target's entire run.
-                use kornia_staging_3d::camera::{CameraModel, CameraModelKind};
-                let total = (&mut local_error, &mut num_points);
-                match &cam.inner {
-                    CameraModelKind::BrownConrady(model) => {
-                        accumulate_target(obs_list, &points, &t_t_h, huber, obs_std, total, |p| {
-                            model.project(p)
-                        })
-                    }
-                    CameraModelKind::Kb4(model) => {
-                        accumulate_target(obs_list, &points, &t_t_h, huber, obs_std, total, |p| {
-                            model.project(p)
-                        })
-                    }
-                    _ => accumulate_target(obs_list, &points, &t_t_h, huber, obs_std, total, |p| {
-                        cam.inner.project(p)
-                    }),
-                }
+                accumulate_target(
+                    obs_list,
+                    &points,
+                    &t_t_h,
+                    huber,
+                    obs_std,
+                    (&mut local_error, &mut num_points),
+                    &cam.inner,
+                );
             }
             Ok((local_error, num_points))
         };
         let partials: Vec<Result<(S, usize), BaError>> = pool
+            .filter(|_| self.error_hosts.len() > 1 && self.error_obs.len() >= 128)
             .and_then(|pool| pool.install(|| self.error_hosts.par_iter().map(eval_host).collect()))
             .unwrap_or_else(|| self.error_hosts.iter().map(eval_host).collect());
         let (mut error, mut num_points) = (S::zero(), 0usize);

@@ -93,31 +93,39 @@ pub fn compute_error_weight<S: Scalar>(
 }
 
 #[inline(always)]
-fn accum_pose_block<S: Scalar>(
+fn accum_pose_blocks<S: Scalar>(
     compact: &mut [S],
     stride: usize,
     obs_idx: usize,
-    local_slot: usize,
+    obs: &BlockObservation<S>,
     d_res_d_xi: &Matrix2x6<S>,
-    d_rel: &nalgebra::Matrix6<S>,
+    rel: &RelPoseLin<S>,
 ) {
-    debug_assert!((local_slot + POSE_SIZE - 1) * stride + obs_idx + 1 < compact.len());
-    let x0: [S; 6] = std::array::from_fn(|k| d_res_d_xi[(0, k)]);
-    let x1: [S; 6] = std::array::from_fn(|k| d_res_d_xi[(1, k)]);
-    let mut off = local_slot * stride + obs_idx;
-    for col in 0..3 {
-        let (m0, m1, m2) = (d_rel[(0, col)], d_rel[(1, col)], d_rel[(2, col)]);
-        compact[off] += x0[0] * m0 + x0[1] * m1 + x0[2] * m2;
-        compact[off + 1] += x1[0] * m0 + x1[1] * m1 + x1[2] * m2;
-        off += stride;
+    // Pair the two residual rows for host and target in one four-lane product.
+    let term = |k: usize, col: usize| {
+        let u = d_res_d_xi[(0, k)];
+        let v = d_res_d_xi[(1, k)];
+        let h = rel.d_rel_d_h[(k, col)];
+        let t = rel.d_rel_d_t[(k, col)];
+        nalgebra::Vector4::new(u * h, v * h, u * t, v * t)
+    };
+    let columns: [_; POSE_SIZE] = std::array::from_fn(|col| {
+        let mut d = term(0, col) + term(1, col) + term(2, col);
+        if col >= 3 {
+            d = d + term(3, col) + term(4, col) + term(5, col);
+        }
+        d
+    });
+    // Overlapping slots require every host addition to precede its target addition.
+    for (col, d) in columns.iter().enumerate() {
+        let h = (obs.local_h_slot + col) * stride + obs_idx;
+        compact[h] += d[0];
+        compact[h + 1] += d[1];
     }
-    for col in 3..POSE_SIZE {
-        let m: [S; 6] = std::array::from_fn(|r| d_rel[(r, col)]);
-        compact[off] +=
-            x0[0] * m[0] + x0[1] * m[1] + x0[2] * m[2] + x0[3] * m[3] + x0[4] * m[4] + x0[5] * m[5];
-        compact[off + 1] +=
-            x1[0] * m[0] + x1[1] * m[1] + x1[2] * m[2] + x1[3] * m[3] + x1[4] * m[4] + x1[5] * m[5];
-        off += stride;
+    for (col, d) in columns.iter().enumerate() {
+        let t = (obs.local_t_slot + col) * stride + obs_idx;
+        compact[t] += d[2];
+        compact[t + 1] += d[3];
     }
 }
 
@@ -278,15 +286,25 @@ impl<S: Scalar> LandmarkBlock<S> {
     ) -> Result<S, LinearizeError> {
         self.full = None;
         self.packed.clear();
-        // Allocation and rebuild already cleared every coefficient.
-        if self.state != LandmarkBlockState::Allocated {
-            self.compact.fill(S::zero());
-        }
-        // If a lookup fails mid-pass, a retry must clear the partial writes.
-        self.state = LandmarkBlockState::Uninitialized;
         let stride = self.qr.rows();
         let lm_col = self.qr.compact_landmark_column();
         let res_col = self.qr.compact_residual_column();
+        // Valid observations overwrite the landmark and residual rows.
+        if self.state != LandmarkBlockState::Allocated {
+            let first_written = if self.is_fixed { res_col } else { lm_col };
+            let (sparse, dense) = self.compact.split_at_mut(first_written * stride);
+            sparse.fill(S::zero());
+            for col in dense.chunks_exact_mut(stride) {
+                col[stride - 3..].fill(S::zero());
+            }
+        }
+        // If a lookup fails mid-pass, a retry must clear the partial writes.
+        self.state = LandmarkBlockState::Uninitialized;
+        let clear_skipped = |data: &mut [S], i: usize| {
+            for col in data[lm_col * stride..].chunks_exact_mut(stride) {
+                col[2 * i..2 * i + 2].fill(S::zero());
+            }
+        };
 
         let mut error_sum: S = S::zero();
         let inv_obs_std: S = S::one() / options.obs_std_dev;
@@ -305,7 +323,7 @@ impl<S: Scalar> LandmarkBlock<S> {
 
         for (i, obs) in self.observations.iter().enumerate() {
             let Some(rel_idx) = obs.rel_pose else {
-                // `if (pose_lin_vec[i])` : a dropped measurement.
+                clear_skipped(&mut self.compact, i);
                 continue;
             };
             let rel: &RelPoseLin<S> =
@@ -349,6 +367,7 @@ impl<S: Scalar> LandmarkBlock<S> {
             .is_ok();
 
             if options.use_valid_projections_only && !valid {
+                clear_skipped(&mut self.compact, i);
                 continue;
             }
 
@@ -395,22 +414,7 @@ impl<S: Scalar> LandmarkBlock<S> {
             if !same_image {
                 d_res_d_xi *= sqrt_weight;
                 // Both `d_rel_d_h` and `d_rel_d_t` are block upper-triangular (`rows 3..6, cols 0..3 == 0`).
-                accum_pose_block(
-                    &mut self.compact,
-                    stride,
-                    obs_idx,
-                    obs.local_h_slot,
-                    &d_res_d_xi,
-                    &rel.d_rel_d_h,
-                );
-                accum_pose_block(
-                    &mut self.compact,
-                    stride,
-                    obs_idx,
-                    obs.local_t_slot,
-                    &d_res_d_xi,
-                    &rel.d_rel_d_t,
-                );
+                accum_pose_blocks(&mut self.compact, stride, obs_idx, obs, &d_res_d_xi, rel);
             }
         }
 
@@ -871,6 +875,28 @@ mod tests {
             spread,
             "the QR was supposed to spread the NaN off the block's own columns"
         );
+    }
+
+    #[test]
+    fn rejected_rows_do_not_retain_the_previous_qr() {
+        for fixed in [false, true] {
+            let (aom, lm, mut rel) = fixture(1);
+            let mut block = LandmarkBlock::allocate(lm.id, &lm, &index, &aom, fixed).unwrap();
+            let mut fresh = block.clone();
+            block
+                .linearize_landmark(&lm, &rel, &cameras(), &options())
+                .unwrap();
+            block.perform_qr(&options()).unwrap();
+            rel[1].t_t_h = Matrix4::zeros();
+            let cost = block
+                .linearize_landmark(&lm, &rel, &cameras(), &options())
+                .unwrap();
+            let expected = fresh
+                .linearize_landmark(&lm, &rel, &cameras(), &options())
+                .unwrap();
+            assert_eq!(cost, expected);
+            assert_eq!(block.storage(), fresh.storage());
+        }
     }
 
     /// A measurement dropped during marginalization writes no pose columns.
