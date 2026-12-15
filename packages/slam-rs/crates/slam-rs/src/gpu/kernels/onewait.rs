@@ -109,34 +109,57 @@ pub(crate) fn occupancy_and_select(
         }
         sync_cube();
     }
+    let survivors = surv[0usize] + surv[1usize];
+    let ratio = params[1usize];
+    let skip = is_finite(ratio)
+        && ratio > 0.0f32
+        && params[2usize] != 0.0f32
+        && f32::cast_from(survivors) >= ratio * params[2usize];
+    let cap = usize::cast_from(params[3usize]);
+    let used = usize::cast_from(survivors);
+    let budget = select(skip || used >= cap, 0usize, cap - used);
+
+    // Contiguous column-major ranges keep the host's tie order even when
+    // the budget cuts through the middle of a range.
+    let chunk = cells.div_ceil(64usize);
+    let start = unit * chunk;
+    let end = min(start + chunk, cells);
+    let mut count_local = 0usize;
+    for rank in start..end {
+        let index = rank % rows * columns + rank / rows;
+        let key = select(occ[index].load() == 0u32, keys[index], NO_CELL_WINNER);
+        occ[index].store(key);
+        if key != NO_CELL_WINNER {
+            count_local += 1usize;
+        }
+    }
+    // Ping-pong halves keep each scan step independent of warp scheduling.
+    let mut prefix = Shared::<[usize]>::new_slice(128usize);
+    prefix[unit] = count_local;
+    sync_cube();
+    #[unroll]
+    for step in 0..6usize {
+        let offset = 1usize << step;
+        let src = step % 2usize * 64usize;
+        let mut sum = prefix[src + unit];
+        if unit >= offset {
+            sum += prefix[src + unit - offset];
+        }
+        prefix[64usize - src + unit] = sum;
+        sync_cube();
+    }
     if unit == 0usize {
-        let survivors = surv[0usize] + surv[1usize];
-        selected[0usize] = 0.0f32;
-        let ratio = params[1usize];
-        if !(is_finite(ratio)
-            && ratio > 0.0f32
-            && params[2usize] != 0.0f32
-            && f32::cast_from(survivors) >= ratio * params[2usize])
-        {
-            let cap = usize::cast_from(params[3usize]);
-            let surv_u = usize::cast_from(survivors);
-            let budget = select(cap > surv_u, cap - surv_u, 0usize);
-            let mut added = 0usize;
-            for column in 0..columns {
-                for row in 0..rows {
-                    if added < budget && occ[row * columns + column].load() == 0u32 {
-                        let key = keys[row * columns + column];
-                        if key != NO_CELL_WINNER {
-                            selected[1usize + added * 2usize] =
-                                f32::cast_from(key & KEY_FIELD_MASK);
-                            selected[2usize + added * 2usize] =
-                                f32::cast_from((key >> KEY_ROW_SHIFT) & KEY_FIELD_MASK);
-                            added += 1usize;
-                        }
-                    }
-                }
-            }
-            selected[0usize] = f32::cast_from(added);
+        selected[0usize] = f32::cast_from(min(prefix[63usize], budget));
+    }
+    let mut added = prefix[unit] - count_local;
+    for rank in start..end {
+        let index = rank % rows * columns + rank / rows;
+        let key = occ[index].load();
+        if added < budget && key != NO_CELL_WINNER {
+            selected[1usize + added * 2usize] = f32::cast_from(key & KEY_FIELD_MASK);
+            selected[2usize + added * 2usize] =
+                f32::cast_from((key >> KEY_ROW_SHIFT) & KEY_FIELD_MASK);
+            added += 1usize;
         }
     }
 }
@@ -220,6 +243,51 @@ mod tests {
         runtime::{GpuError, gpu_client},
         transfer::{read_buffers, upload},
     };
+
+    #[test]
+    fn selection_preserves_column_order_across_sparse_ranges_and_budget_cutoff()
+    -> Result<(), GpuError> {
+        let client = gpu_client()?;
+        let (columns, rows) = (31usize, 33usize);
+        let cells = columns * rows;
+        let mut keys = vec![NO_CELL_WINNER; cells];
+        for (x, y) in [(0, 32), (1, 1), (15, 32), (30, 0), (30, 31), (30, 32)] {
+            keys[y * columns + x] = (y as u32) << KEY_ROW_SHIFT | x as u32;
+        }
+        let mut track = [0.0f32; FUSED_RUNS];
+        track[RUN_VALID] = 1.0;
+        track[RUN_TARGET_X] = 1.0;
+        track[RUN_TARGET_Y] = 1.0;
+        let temporal = upload(&client, f32::as_bytes(&track))?;
+        let keys = upload(&client, u32::as_bytes(&keys))?;
+        let params = upload(&client, f32::as_bytes(&[0., 0., 0., 5., 0.]))?;
+        let selected = upload(&client, f32::as_bytes(&vec![-1.; 1 + 2 * cells]))?;
+        // SAFETY: One complete track, one key and output pair per cell, and a valid grid.
+        unsafe {
+            occupancy_and_select::launch_unchecked::<kornia_staging_gpu::GpuRuntime>(
+                &client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(64),
+                BufferArg::from_raw_parts(temporal, FUSED_RUNS),
+                BufferArg::from_raw_parts(keys, cells),
+                BufferArg::from_raw_parts(params, 5),
+                BufferArg::from_raw_parts(selected.clone(), 1 + 2 * cells),
+                1,
+                columns,
+                rows,
+                0,
+                0,
+                1,
+            );
+        }
+        let read = read_buffers(&client, vec![selected], "sparse selection")?;
+        let values = f32::from_bytes(&read[0]);
+        assert_eq!(
+            &values[..10],
+            &[4., 0., 32., 15., 32., 30., 0., 30., 31., -1.]
+        );
+        Ok(())
+    }
 
     /// Run `stereo_inputs` for `pixels` into `destinations` cameras; one record per pixel and camera.
     fn launch(

@@ -313,22 +313,50 @@ fn write_slot(arr: &mut Array<f32>, slot: usize, val: f32, #[comptime] slots: us
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
+fn sample_slots(
+    image: &[u16],
+    base: usize,
+    width: usize,
+    xs: &Array<f32>,
+    ys: &Array<f32>,
+    sampled: &mut Array<f32>,
+    #[comptime] slots: usize,
+    #[comptime] packed: bool,
+) {
+    // Independent loads can overlap when every tap uses the same pyramid binding.
+    #[unroll]
+    for slot in 0..slots {
+        let x = xs[slot];
+        let y = ys[slot];
+        let v = if comptime!(packed) {
+            interp_packed_u8(image, base, width, x, y)
+        } else {
+            interp(image, base, width, x, y)
+        };
+        sampled[slot] = v;
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
 fn sample_pair(
     even: &[u16],
     odd: &[u16],
     base: usize,
     width: usize,
     parity: usize,
-    x: f32,
-    y: f32,
+    xs: &Array<f32>,
+    ys: &Array<f32>,
+    sampled: &mut Array<f32>,
+    #[comptime] slots: usize,
     #[comptime] packed_level0: bool,
-) -> f32 {
+) {
     if comptime!(packed_level0) && parity == 2usize {
-        interp_packed_u8(even, base, width, x, y)
+        sample_slots(even, base, width, xs, ys, sampled, slots, true);
     } else if parity == 0usize {
-        interp(even, base, width, x, y)
+        sample_slots(even, base, width, xs, ys, sampled, slots, false);
     } else {
-        interp(odd, base, width, x, y)
+        sample_slots(odd, base, width, xs, ys, sampled, slots, false);
     }
 }
 
@@ -730,23 +758,57 @@ fn fused_kernel(
                         let s3 = state[3usize];
                         let s4 = state[4usize];
                         let s5 = state[5usize];
+                        let mut xs = Array::<f32>::new(slots);
+                        let mut ys = Array::<f32>::new(slots);
+                        let mut valid = Array::<bool>::new(slots);
+                        #[unroll]
                         for slot in 0..slots {
                             let tap = slot * lanes + lane;
-                            if comptime!(exact_slots) || tap < taps {
-                                let tx = pat_x[tap];
-                                let ty = pat_y[tap];
-                                let x = s0 * tx + s1 * ty + s4;
-                                let y = s2 * tx + s3 * ty + s5;
-                                if in_bounds(x, y, PATCH_BORDER, dw, dh) {
-                                    let v = if pass == 0usize {
-                                        sample_pair(next_a, next_b, db, dw, dp, x, y, packed_level0)
-                                    } else {
-                                        sample_pair(prev_a, prev_b, db, dw, dp, x, y, packed_level0)
-                                    };
-                                    write_slot(&mut sampled, slot, v, slots);
-                                    sum_t += v;
-                                    pts_t += 1.0f32;
-                                }
+                            let safe = min(tap, taps - 1usize);
+                            let tx = pat_x[safe];
+                            let ty = pat_y[safe];
+                            let x = s0 * tx + s1 * ty + s4;
+                            let y = s2 * tx + s3 * ty + s5;
+                            let ok = tap < taps && in_bounds(x, y, PATCH_BORDER, dw, dh);
+                            valid[slot] = ok;
+                            xs[slot] = select(ok, x, 0.0f32);
+                            ys[slot] = select(ok, y, 0.0f32);
+                        }
+                        // Even the masked lanes need a readable 2x2 footprint at the origin.
+                        if dw >= 2usize && dh >= 2usize {
+                            if pass == 0usize {
+                                sample_pair(
+                                    next_a,
+                                    next_b,
+                                    db,
+                                    dw,
+                                    dp,
+                                    &xs,
+                                    &ys,
+                                    &mut sampled,
+                                    slots,
+                                    packed_level0,
+                                );
+                            } else {
+                                sample_pair(
+                                    prev_a,
+                                    prev_b,
+                                    db,
+                                    dw,
+                                    dp,
+                                    &xs,
+                                    &ys,
+                                    &mut sampled,
+                                    slots,
+                                    packed_level0,
+                                );
+                            }
+                            #[unroll]
+                            for slot in 0..slots {
+                                let v = sampled[slot];
+                                sampled[slot] = select(valid[slot], v, -1.0f32);
+                                sum_t += select(valid[slot], v, 0.0f32);
+                                pts_t += select(valid[slot], 1.0f32, 0.0f32);
                             }
                         }
                         let sum = reduce_16(sum_t, plane_is_16);
