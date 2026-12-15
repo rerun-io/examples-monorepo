@@ -1,6 +1,37 @@
 # K1 Real-Time Stereo Gaussian Splatting SLAM — Final Report
 
-**Branch:** `k1/stereo-splat-slam` (local commits only; zero pushes, zero PRs, zero upstream issues)
+> ## Morning Summary (One-Screen Brief for Pablo)
+>
+> **Bottom line:** Built `packages/k1-splat` — a **100% pure-Rust** (`wgpu`/Brush/CubeCL, zero CUDA/Python in runtime) real-time stereo Gaussian splat SLAM mapper driven by `slam-rs` VIO poses and K1 `LAS2-S` depth, with native `KB4`/`RT8` fisheye, PERF-GS fast training, online rigid loop-closure re-anchoring, real-K1 GPU-only thermal governance, and `5.92 MB` (`18.2×` smaller) canonical-viewer `SogSplats3D + AV1 VideoStream + 10-bit AV1 DepthVideoStream` live maps. **PR-ready local branch:** `k1/stereo-splat-pr` (`9f3f069f1`, 4 clean commits off `origin/main`) + optional stacked branch `k1/stereo-splat-pr-brush94` (`15ea346df`) + draft `pr/BODY.md` (no push/PR).
+>
+> **Headline 4-Machine Live Table (`k1-splat live`, `k1_daytime` 15 Hz, PERF-GS winner `25k SH0 + Morton/4 + STBN 25%` no-pyramid on Brush `94ee1d8f`, strict 20 holdouts, zero post-sequence training, ALL IDLE GPUs):**
+>
+> | Machine (Idle GPU) | Backend | Sustained Steps/s | Mean ms/step | Med / p95 Latency | Holdout PSNR / SSIM / LPIPS | Notes |
+> |---|---|---:|---:|---:|---:|---|
+> | **RTX 5090** (`pablo-dl-server`) | Vulkan | **564.9** | **1.63** | **4.8 / 39.1 ms** | **34.19 dB** / `0.9522` / `0.2947` | `-97.1%` med latency vs legacy |
+> | **GTX 1080 Ti** (`pablo-alienware`) | Vulkan | **229.1** | **3.83** | **12.4 / 41.8 ms** | **34.11 dB** / `0.9501` / `0.3029` | Loop closure: `+0.82 dB` in `2.65 ms` |
+> | **RTX 3060** (`pablo-ubuntu`) | Vulkan | **133.0** | **6.79** | **19.4 / 96.0 ms** | **33.63 dB** / `0.9462` / `0.3165` | **10.3× under 200 ms target** (`max 126.9 ms`) |
+> | **Apple M4** (`mac-mini`) | Metal (`#565`) | **100.5** *(156 turbo)* | **9.24** *(5.96)* | **30.4 / 52.5 ms** | **33.76 dB** / `0.9471` / `0.3154` | **`2.81×` Metal speedup**; `30.0 FPS` concurrent w/ `slam-rs` (`0%` loss) |
+> | **Booster K1 Adreno 740** *(est.)* | aarch64 Vulkan | **1.1–4.3** *(5–15% duty)* | **34.5–46.4** *(est.)* | ~2.5–5.0 s *(est.)* | ~32.5–33.5 dB *(est.)* | **NOT YET RUN ON K1** (hung at 22:48 under separate stereo run) |
+>
+> **What tomorrow's K1 run needs (after power-cycle):**
+> - **Probe binary (ready on `dgx-spark`, fits `<= 9 MiB` transfer limit uncompressed):** `/home/pablo/work/k1-splat-release/k1-splat-probe-aarch64-vulkan` (**`7,584,424 B` = `7.23 MiB`**, `.xz` `2.71 MiB`, `sha256: f2cf347b1ace5e4d68cdd34da1997920171a20cca736f898242b3cab713f36fe`, 0 CUDA libs, max `GLIBC_2.35`). Command: `./k1-splat-probe-aarch64-vulkan --gaussians 10000,15000,25000 --warmup 2 --steps 5 --max-gpu-temp-c 89.0`.
+> - **Thermal governor & budget:** reads **GPU zones ONLY** (`gpuss*`/`gpu*`, ignoring `92–95 °C` CPU idle): `<=86 °C` `<=15%` duty (`82 °C` idle under `slam-rs`), `86–88 °C` ramp `15%→5%`, `>=89 °C` hard defer (`<=85 °C` resume), never pinning cores `{4,5}`. Recommended K1 budget: **`10k–15k` splats** (`3.85–4.35 steps/s` at 15% duty).
+>
+> **Open decisions for Pablo:**
+> 1. **Brush `1388f74c → 94ee1d8f` + Burn `0.23.0-pre.2` coordinated bump** (`k1/stereo-splat-pr-brush94`): gives `-7.5%` Vulkan and **`2.81×` Apple M4 Metal**, but requires coordinated `Burn 0.23` + `CubeCL` bump in `packages/gsplat-rust-renderer` and `recipes/brush-src` (exact 5-item checklist in `pr/BODY.md`).
+> 2. **Defaults to confirm:** on Booster K1, default to X5 hardware-rectified `544×448` (`92.4%` HFOV, `2.04×` faster than `1280×1088` `RT8`) + `SH0 + Morton/4 + STBN 25%` (no pyramid) + low-latency live defaults (`min_batch=1`, `prep=0`, `post_seed=2`, `post_prune=0`).
+> 3. **Paper confirmation:** confirm "Stipple V2" = `arXiv:2608.00931v2` + `LAS2` and "PerfGS" = `electronicarts/perf-gs`; approve merging `k1/stereo-splat-pr` (`9f3f069f1`).
+>
+> **Known issues:**
+> 1. **Raw `GaussianSplats3D` one-frame blank in `rerun-canonical`:** scrubbing live raw `GaussianSplats3D` chunks can flash one blank frame in the canonical viewer. **Workaround verified:** log `SogSplats3D` (our `k1-splat live` default) — **zero blank frames** across all 18/33 temporal snapshots (`3.5–5.3 ms` subgroup decode).
+> 2. **K1 hardware untested tonight:** hung at 22:48 under another track's stereo run; all K1 Adreno 740 step times are proxy-calibrated estimates until tomorrow's probe.
+> 3. **No raw `1280×1088` K1 capture on disk:** `RT8` was verified end-to-end on real TUM-VI `KB4` + synthetic inverse-GDC `1280×1088` K1; capture a raw `1280×1088` K1 clip if raw-sensor K1 mapping is desired.
+> 4. **Covisibility & wave-register backward:** batch selection uses spatial keyframe spacing until `slam-rs` exports per-keyframe landmark IDs; PERF-GS wave-register checkpointed per-splat backward (`~1.5–2×` future upside) and Brush's private `AdamScaled` remain future work.
+
+---
+
+**Branch:** `k1/stereo-splat-slam` (local commits only; zero pushes, zero PRs, zero upstream issues) · **PR-ready branch:** `k1/stereo-splat-pr` (`9f3f069f1`) + optional `k1/stereo-splat-pr-brush94` (`15ea346df`) · **PR draft:** `pr/BODY.md`
 **Package:** `packages/k1-splat/` (`k1-splat-core`, `k1-splat-cli`, standalone `k1-splat-probe`, `k1_splat` offline Python tooling) + 3 audited patches in `recipes/brush-src/patches/` + staged Brush `94ee1d8f` patches in `packages/k1-splat/patches-94ee1d8f/`
 **Safety Audit:** Booster K1 was **100% OFF LIMITS** (zero SSH, zero copies, zero runs; K1 hung at 22:48 under a separate stereo run and cannot be power-cycled tonight — our minimal `7.23 MiB` aarch64 Vulkan probe is staged on `dgx-spark` for tomorrow). Zero robot control or ROS code. **All runtime code is pure Rust** (Brush/wgpu/CubeCL, `slam-rs` pose ingest, pure-Rust SOG v2 Rerun SDK; zero Python, zero PyTorch, zero CUDA in runtime).
 

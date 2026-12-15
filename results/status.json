@@ -1,6 +1,6 @@
 {
-  "updated_at": "2026-12-15T03:00:23-06:00",
-  "elapsed_minutes": 270.4,
+  "updated_at": "2026-12-15T03:04:36-06:00",
+  "elapsed_minutes": 274.6,
   "budget_minutes": 390,
   "phase": "FINAL COMPLETE \u2014 All 6 rounds verified: Brush 94ee1d8f PERF-GS winner live across 4 idle GPUs (4.8\u201330.4 ms median latency; RTX 3060 19.4 ms < 200 ms target), 2.81x Apple M4 Metal speedup (#565), same-clip M4 slam-rs+k1-splat concurrency (30.0 FPS + 81.7 steps/s zero loss; 555 FPS + 156 steps/s saturated), 2.4\u20132.7 ms online loop-closure rigid Gaussian re-anchoring (+0.82/+0.81 dB immediate recovery), 5.92 MB compact AV1 VideoStream + 10-bit AV1 DepthVideoStream + growing SogSplats3D live recording (18.2x smaller than raw, verified in rerun-canonical), and 7.23 MiB (<=9 MiB) aarch64 K1 Vulkan probe staged for tomorrow",
   "branch": "k1/stereo-splat-slam",
@@ -84,5 +84,14 @@
     "compact_live_rrd_50k_sh1_mb": 26.52,
     "compact_live_rrd_25k_sh0_headline_mb": 5.92,
     "compact_live_rrd_vs_raw_ratio": 18.22
+  },
+  "pr_ready": {
+    "pr_branch": "k1/stereo-splat-pr",
+    "pr_head": "9f3f069f1",
+    "pr_commits": 4,
+    "optional_brush94_branch": "k1/stereo-splat-pr-brush94",
+    "optional_brush94_head": "15ea346df",
+    "pr_body_draft": "pr/BODY.md",
+    "ci_gate_line": "PASS"
   }
 }
