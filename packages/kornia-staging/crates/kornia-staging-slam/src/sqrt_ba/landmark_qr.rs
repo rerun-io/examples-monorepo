@@ -206,7 +206,7 @@ impl<S: Scalar> LandmarkQr<S> {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         #[allow(unsafe_code)]
         if kornia_staging_algebra::linalg::simd::has_f32_simd::<S>()
-            && matches!(live, 4 | 6 | 8)
+            && matches!(live, 4 | 6 | 8 | 10 | 12 | 14)
             && cols >= 4
         {
             let stride = (cols + 1).next_multiple_of(8);
@@ -222,6 +222,9 @@ impl<S: Scalar> LandmarkQr<S> {
                     4 => reflect_tracks::<4>(ptr, cols, dst),
                     6 => reflect_tracks::<6>(ptr, cols, dst),
                     8 => reflect_tracks::<8>(ptr, cols, dst),
+                    10 => reflect_tracks::<10>(ptr, cols, dst),
+                    12 => reflect_tracks::<12>(ptr, cols, dst),
+                    14 => reflect_tracks::<14>(ptr, cols, dst),
                     _ => unreachable!(),
                 }
             };
@@ -548,14 +551,16 @@ unsafe fn reflect_tracks<const N: usize>(
         // then add the remaining products in increasing row order.
         let product = |r: usize| V::splat(axes[k][r]).mul(panel[r]);
         let mut dot = V::zero();
-        if N == 8 && k == 0 {
-            for j in 0..4 {
+        // At most one complete group for these track sizes.
+        let mut start = k;
+        if N - k >= 8 {
+            for j in k..k + 4 {
                 dot = dot.add(product(j).add(product(j + 4)));
             }
-        } else {
-            for r in k..N {
-                dot = dot.add(product(r));
-            }
+            start += 8;
+        }
+        for r in start..N {
+            dot = dot.add(product(r));
         }
         let factor = dot.mul(V::splat(-2.));
         for (v, &a) in panel[k..].iter_mut().zip(&axes[k][k..]) {
