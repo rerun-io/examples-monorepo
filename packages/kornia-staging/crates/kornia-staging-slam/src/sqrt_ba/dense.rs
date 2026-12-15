@@ -928,6 +928,9 @@ fn reduce_pose_panels(
             return false;
         }
         jobs.into_par_iter().for_each(|(panel, hp, bp)| {
+            // Adjacent six-entry RHS panels share a cache line. Keep writes
+            // local until all landmarks for this pose have been accumulated.
+            let mut local_b = [0.0; 6];
             for &(i, pi) in panel {
                 let (rows, stride) = if cached {
                     (blocks[i].packed, blocks[i].packed_stride())
@@ -943,11 +946,12 @@ fn reduce_pose_panels(
                         blocks[i].qr.active_columns(),
                         n,
                         hp,
-                        bp,
+                        &mut local_b,
                         pi,
                     );
                 }
             }
+            bp.copy_from_slice(&local_b);
         });
         true
     });
