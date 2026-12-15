@@ -396,22 +396,31 @@ impl<S: Scalar> BundleAdjustmentBase<S> {
     }
 
     /// Average scene depth for `last_state_t_ns` excluding landmarks about to be
-    /// removed by marginalization, preserving exact per-camera f64 summation order.
+    /// removed by marginalization (matching `remove_keyframes_and_landmarks`
+    /// including the `MIN_NUM_OBS` pruning rule), preserving exact per-camera
+    /// f64 summation order.
     pub(crate) fn avg_depth_guess_excluding(
         &self,
         last_state_t_ns: FrameId,
-        excluded_hosts: Option<&std::collections::BTreeSet<FrameId>>,
+        schedule: Option<&crate::marg::MarginalizeSchedule>,
         excluded_ids: Option<&std::collections::BTreeSet<LandmarkId>>,
         default_depth: f32,
     ) -> Result<f32, BaError> {
         let mut per_cam: Vec<Vec<f64>> = vec![Vec::new(); self.cameras.len()];
         let zero: Vector2<S> = Vector2::zeros();
+        let is_removed_target = |fid: FrameId| -> bool {
+            schedule.is_some_and(|s| {
+                s.poses_to_marg.contains(&fid)
+                    || s.states_to_marg_all.contains(&fid)
+                    || s.kfs_to_marg.contains(&fid)
+            })
+        };
         for (&tcid_h, targets) in self.lmdb.observations() {
-            if excluded_hosts.is_some_and(|hosts| hosts.contains(&tcid_h.frame_id)) {
+            if schedule.is_some_and(|s| s.kfs_to_marg.contains(&tcid_h.frame_id)) {
                 continue;
             }
             for (&tcid_t, ids) in targets {
-                if tcid_t.frame_id != last_state_t_ns {
+                if tcid_t.frame_id != last_state_t_ns || is_removed_target(tcid_t.frame_id) {
                     continue;
                 }
                 let t_t_h: Matrix4<S> = self.rel_pose_matrix(tcid_h, tcid_t)?;
@@ -432,6 +441,16 @@ impl<S: Scalar> BundleAdjustmentBase<S> {
                         .lmdb
                         .get_landmark(kpt_id)
                         .ok_or(BaError::InconsistentLandmark(kpt_id))?;
+                    if schedule.is_some() {
+                        let kept_obs = kpt_pos
+                            .obs
+                            .keys()
+                            .filter(|target| !is_removed_target(target.frame_id))
+                            .count();
+                        if kept_obs < crate::landmark::MIN_NUM_OBS {
+                            continue;
+                        }
+                    }
                     let mut res: Vector2<S> = Vector2::zeros();
                     let mut proj: Vector4<S> = Vector4::zeros();
                     linearize_point(

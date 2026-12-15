@@ -127,7 +127,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         on_scheduled: F,
     ) -> Result<MarginalizationOutcome, EstimatorError>
     where
-        F: FnOnce(&Self, Option<&BTreeSet<FrameId>>, Option<&BTreeSet<LandmarkId>>),
+        F: FnOnce(&Self, Option<&MarginalizeSchedule>, Option<&BTreeSet<LandmarkId>>),
     {
         if !self.opt_started {
             on_scheduled(self, None, None);
@@ -204,7 +204,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         // callers before running the square-root marginalization reduction.
         on_scheduled(
             self,
-            Some(&schedule.kfs_to_marg),
+            Some(&schedule),
             self.config
                 .vio_marg_lost_landmarks
                 .then_some(lost_landmarks),

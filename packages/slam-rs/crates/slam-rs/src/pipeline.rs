@@ -1188,11 +1188,7 @@ impl<S: Scalar> Vio<S> {
             });
             // Only the tail past measurement adds to the frame's wall time.
             self.frontend_timings.flow.track_ns += duration_ns(done);
-            let result = self.accept_outcome_with_depth(
-                t_ns,
-                outcome?,
-                presubmitted_depth.flatten(),
-            )?;
+            let result = self.accept_outcome(t_ns, outcome?)?;
             if presubmitted_depth.is_none() {
                 let mark = std::time::Instant::now();
                 self.presubmit_next(t_ns, next);
@@ -1278,15 +1274,6 @@ impl<S: Scalar> Vio<S> {
         t_ns: i64,
         outcome: estimator::FrameOutcome<S>,
     ) -> Result<VioResult, VioError> {
-        self.accept_outcome_with_depth(t_ns, outcome, None)
-    }
-
-    fn accept_outcome_with_depth(
-        &mut self,
-        t_ns: i64,
-        outcome: estimator::FrameOutcome<S>,
-        precomputed_depth: Option<f32>,
-    ) -> Result<VioResult, VioError> {
         #[cfg(feature = "backend")]
         self.hold_keyframe_images(t_ns, &outcome);
         self.step_map();
@@ -1303,7 +1290,6 @@ impl<S: Scalar> Vio<S> {
                 self.last_stats = Some(stats);
                 // Return the newest state, then the depth feedback.
                 self.publish_state();
-                let mut rescaled = false;
                 if self.camera_count == 1
                     && let Some(state) = self.latest_state
                     && let Some(scale) = self.scale.observe(
@@ -1315,33 +1301,8 @@ impl<S: Scalar> Vio<S> {
                 {
                     self.estimator.rescale(S::from_literal(scale));
                     self.publish_state();
-                    rescaled = true;
                 }
-                if !rescaled
-                    && let Some(depth) = precomputed_depth
-                {
-                    #[cfg(debug_assertions)]
-                    {
-                        let post = self
-                            .estimator
-                            .ba
-                            .avg_depth_guess_excluding(
-                                self.estimator.last_state_t_ns(),
-                                None,
-                                None,
-                                self.frontend.config().optical_flow_matching_default_depth,
-                            )
-                            .map_err(estimator::EstimatorError::from)?;
-                        debug_assert_eq!(
-                            depth.to_bits(),
-                            post.to_bits(),
-                            "pre-marginalization depth guess diverged from post-marginalization"
-                        );
-                    }
-                    self.frontend.set_depth_guess(depth);
-                } else {
-                    self.publish_depth_guess()?;
-                }
+                self.publish_depth_guess()?;
                 VioStatus::Tracking
             }
         };

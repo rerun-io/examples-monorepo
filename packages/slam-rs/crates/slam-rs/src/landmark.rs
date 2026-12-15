@@ -112,7 +112,7 @@ pub enum LandmarkError {
 }
 
 /// Minimum observations needed for a landmark to retain information.
-const MIN_NUM_OBS: usize = 2;
+pub(crate) const MIN_NUM_OBS: usize = 2;
 
 /// The landmark store and the host -> target -> landmark adjacency the
 /// linearizer iterates.

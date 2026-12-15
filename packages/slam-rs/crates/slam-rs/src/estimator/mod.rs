@@ -542,7 +542,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         on_post_optimize: F,
     ) -> Result<FrameOutcome<S>, EstimatorError>
     where
-        F: FnOnce(&Self, Option<&BTreeSet<FrameId>>, Option<&BTreeSet<LandmarkId>>),
+        F: FnOnce(&Self, Option<&crate::marg::MarginalizeSchedule>, Option<&BTreeSet<LandmarkId>>),
     {
         let num_cams: usize = self.ba.calib.t_i_c.len();
         if frame.cameras.len() != num_cams {
@@ -738,7 +738,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         on_post_optimize: F,
     ) -> Result<FrameStats<S>, EstimatorError>
     where
-        F: FnOnce(&Self, Option<&BTreeSet<FrameId>>, Option<&BTreeSet<LandmarkId>>),
+        F: FnOnce(&Self, Option<&crate::marg::MarginalizeSchedule>, Option<&BTreeSet<LandmarkId>>),
     {
         let started: std::time::Instant = std::time::Instant::now();
         let num_cams: usize = frame.cameras.len();
