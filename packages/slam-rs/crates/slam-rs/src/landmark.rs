@@ -73,6 +73,13 @@ pub struct Landmark<S: Scalar> {
     backup_inv_dist: S,
 }
 
+/// Whether a landmark survives a marginalization step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LandmarkFate {
+    Keep,
+    Drop,
+}
+
 impl<S: Scalar> Landmark<S> {
     /// A landmark with no observations yet.
     ///
@@ -101,17 +108,30 @@ impl<S: Scalar> Landmark<S> {
         self.inv_dist = self.backup_inv_dist;
     }
 
-    /// True if at least `MIN_NUM_OBS` observations survive `schedule`.
-    pub(crate) fn survives_marginalization(
+    /// Single survivor predicate shared by real marginalization and pre-marginalization depth
+    /// prediction: drops landmarks whose host keyframe is evicted, that are marked lost, or that
+    /// keep fewer than `MIN_NUM_OBS` observations after removed frames leave the window.
+    pub(crate) fn fate(
         &self,
         schedule: &crate::marg::MarginalizeSchedule,
-    ) -> bool {
-        self.obs
+        lost: Option<&BTreeSet<LandmarkId>>,
+    ) -> LandmarkFate {
+        if schedule.kfs_to_marg.contains(&self.host_kf_id.frame_id)
+            || lost.is_some_and(|set| set.contains(&self.id))
+        {
+            return LandmarkFate::Drop;
+        }
+        let surviving = self
+            .obs
             .keys()
             .filter(|target| !schedule.removes_frame(target.frame_id))
             .take(MIN_NUM_OBS)
-            .count()
-            >= MIN_NUM_OBS
+            .count();
+        if surviving >= MIN_NUM_OBS {
+            LandmarkFate::Keep
+        } else {
+            LandmarkFate::Drop
+        }
     }
 }
 
@@ -378,44 +398,54 @@ impl<S: Scalar> LandmarkDatabase<S> {
         poses_to_marg: &BTreeSet<FrameId>,
         states_to_marg_all: &BTreeSet<FrameId>,
     ) {
-        self.remove_keyframes_and_landmarks(kfs_to_marg, poses_to_marg, states_to_marg_all, None);
+        let schedule = crate::marg::MarginalizeSchedule {
+            last_state_to_marg: 0,
+            kfs_to_marg: kfs_to_marg.clone(),
+            poses_to_marg: poses_to_marg.clone(),
+            states_to_marg_all: states_to_marg_all.clone(),
+            states_to_marg_vel_bias: BTreeSet::new(),
+        };
+        self.remove_keyframes_and_landmarks(&schedule, None);
     }
 
     /// Single-pass marginalization sweep: drops marginalized hosts, observations in removed
     /// frames, under-observed landmarks, and any explicitly lost landmarks with one `retain_mut`
-    /// and one ordered pass over the index.
+    /// and one ordered pass over the index, using [`Landmark::fate`] as the single survivor rule.
     pub(crate) fn remove_keyframes_and_landmarks(
         &mut self,
-        kfs_to_marg: &BTreeSet<FrameId>,
-        poses_to_marg: &BTreeSet<FrameId>,
-        states_to_marg_all: &BTreeSet<FrameId>,
+        schedule: &crate::marg::MarginalizeSchedule,
         lost_landmarks: Option<&BTreeSet<LandmarkId>>,
     ) {
-        // Both lists are ordered, so each lost id is visited at most once.
-        let mut lost = lost_landmarks.into_iter().flatten().copied().peekable();
-        let single = if poses_to_marg.is_empty()
-            && kfs_to_marg.is_empty()
-            && states_to_marg_all.len() == 1
-        {
-            states_to_marg_all.first().copied()
-        } else {
-            None
-        };
-        self.retain_observations(
-            |target| {
-                let fid: FrameId = target.frame_id;
-                if let Some(only) = single {
-                    return fid != only;
+        let observations: &mut BTreeMap<TimeCamId, BTreeMap<TimeCamId, BTreeSet<LandmarkId>>> =
+            &mut self.observations;
+        // A removed target leaves every landmark. Drop its entire id set
+        // once instead of searching and erasing individual ids from it.
+        observations.retain(|_, targets| {
+            targets.retain(|&target, _| !schedule.removes_frame(target.frame_id));
+            !targets.is_empty()
+        });
+        let old_len = self.kpts.len();
+        self.kpts.retain_mut(|kpt| {
+            if kpt.fate(schedule, lost_landmarks) == LandmarkFate::Drop {
+                detach_landmark(observations, kpt.host_kf_id, &kpt.obs, kpt.id);
+                return false;
+            }
+            kpt.obs
+                .retain(|&target, _| !schedule.removes_frame(target.frame_id));
+            true
+        });
+        if self.kpts.len() != old_len {
+            let mut next = 0;
+            self.index.retain(|id, pos| {
+                if self.kpts.get(next).is_some_and(|lm| lm.id == *id) {
+                    *pos = next;
+                    next += 1;
+                    true
+                } else {
+                    false
                 }
-                !(poses_to_marg.contains(&fid)
-                    || states_to_marg_all.contains(&fid)
-                    || kfs_to_marg.contains(&fid))
-            },
-            |host, lm_id| {
-                while lost.next_if(|id| *id < lm_id).is_some() {}
-                lost.peek() == Some(&lm_id) || kfs_to_marg.contains(&host.frame_id)
-            },
-        );
+            });
+        }
     }
 
     /// Save every landmark's parameters, `backup`.
@@ -433,49 +463,6 @@ impl<S: Scalar> LandmarkDatabase<S> {
     }
 
     // ─── internals ────────────────────────────────────────────────────────
-
-    /// Remove selected hosts and observations, then delete under-observed landmarks.
-    /// Use one retain pass over the dense vector and update only the surviving indices.
-    fn retain_observations(
-        &mut self,
-        keep_obs: impl Fn(TimeCamId) -> bool,
-        mut drop_lm: impl FnMut(TimeCamId, LandmarkId) -> bool,
-    ) {
-        let observations: &mut BTreeMap<TimeCamId, BTreeMap<TimeCamId, BTreeSet<LandmarkId>>> =
-            &mut self.observations;
-        // A removed target leaves every landmark. Drop its entire id set
-        // once instead of searching and erasing individual ids from it.
-        observations.retain(|_, targets| {
-            targets.retain(|&target, _| keep_obs(target));
-            !targets.is_empty()
-        });
-        let old_len = self.kpts.len();
-        self.kpts.retain_mut(|kpt| {
-            let host: TimeCamId = kpt.host_kf_id;
-            if drop_lm(host, kpt.id) {
-                detach_landmark(observations, host, &kpt.obs, kpt.id);
-                return false;
-            }
-            kpt.obs.retain(|&target, _| keep_obs(target));
-            if kpt.obs.len() < MIN_NUM_OBS {
-                detach_landmark(observations, host, &kpt.obs, kpt.id);
-                return false;
-            }
-            true
-        });
-        if self.kpts.len() != old_len {
-            let mut next = 0;
-            self.index.retain(|id, pos| {
-                if self.kpts.get(next).is_some_and(|lm| lm.id == *id) {
-                    *pos = next;
-                    next += 1;
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-    }
 
     /// Erase the landmark at a known position and every adjacency entry it owns,
     /// `removeLandmarkHelper`.

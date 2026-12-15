@@ -491,12 +491,9 @@ pub(crate) fn marginalize_with_scratch<S: Scalar>(
     } else {
         None
     };
-    estimator.lmdb.remove_keyframes_and_landmarks(
-        &schedule.kfs_to_marg,
-        &schedule.poses_to_marg,
-        &schedule.states_to_marg_all,
-        lost,
-    );
+    estimator
+        .lmdb
+        .remove_keyframes_and_landmarks(schedule, lost);
 
     // The helper output width equals the kept-index count, already checked against ordering.
     marg_data.h = reduced.h;

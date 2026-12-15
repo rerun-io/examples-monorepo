@@ -374,15 +374,18 @@ impl<S: Scalar> BundleAdjustmentBase<S> {
                 }
                 let mut cursor: usize = 0;
                 for &kpt_id in ids {
-                    if excluded_ids.is_some_and(|lost| lost.contains(&kpt_id)) {
-                        continue;
-                    }
                     cursor += landmarks[cursor..].partition_point(|lm| lm.id < kpt_id);
                     let kpt_pos: &Landmark<S> = landmarks
                         .get(cursor)
                         .filter(|lm| lm.id == kpt_id)
                         .ok_or(BaError::InconsistentLandmark(kpt_id))?;
-                    if schedule.is_some_and(|s| !kpt_pos.survives_marginalization(s)) {
+                    let keep = match schedule {
+                        Some(s) => {
+                            kpt_pos.fate(s, excluded_ids) == crate::landmark::LandmarkFate::Keep
+                        }
+                        None => excluded_ids.is_none_or(|lost| !lost.contains(&kpt_id)),
+                    };
+                    if !keep {
                         continue;
                     }
                     let mut res: Vector2<S> = Vector2::zeros();
@@ -423,43 +426,38 @@ impl<S: Scalar> BundleAdjustmentBase<S> {
 
     /// Average scene depth for `last_state_t_ns`, optionally excluding landmarks
     /// about to be removed by marginalization, preserving exact per-camera f64
-    /// summation order (`cam 0`, then `cam 1`, ...).
-    pub(crate) fn avg_depth_guess_excluding(
+    /// summation order (`cam 0`, then `cam 1`, ...). Reuses `scratch` across frames
+    /// for cameras `>= 1`.
+    pub(crate) fn avg_depth_guess(
         &self,
         last_state_t_ns: FrameId,
         schedule: Option<&crate::marg::MarginalizeSchedule>,
         excluded_ids: Option<&std::collections::BTreeSet<LandmarkId>>,
         default_depth: f32,
+        scratch: &mut Vec<Vec<f64>>,
     ) -> Result<f32, BaError> {
         let mut avg_invdepth: f64 = 0.0;
         let mut num_features: f64 = 0.0;
-        let mut cam1: Vec<f64> = Vec::new();
-        let mut extra_cams: Vec<Vec<f64>> = if self.cameras.len() > 2 {
-            vec![Vec::new(); self.cameras.len() - 2]
-        } else {
-            Vec::new()
-        };
+        let extra_len = self.cameras.len().saturating_sub(1);
+        scratch.resize_with(extra_len, Vec::new);
+        for buf in &mut scratch[..extra_len] {
+            buf.clear();
+        }
         self.for_each_frame_projection(
             last_state_t_ns,
             schedule,
             excluded_ids,
             |cam_id, _, proj| {
                 let inv_d: f64 = proj[2].to_f64();
-                match cam_id {
-                    0 => {
-                        avg_invdepth += inv_d;
-                        num_features += 1.0;
-                    }
-                    1 => cam1.push(inv_d),
-                    _ => extra_cams[cam_id - 2].push(inv_d),
+                if cam_id == 0 {
+                    avg_invdepth += inv_d;
+                    num_features += 1.0;
+                } else {
+                    scratch[cam_id - 1].push(inv_d);
                 }
             },
         )?;
-        for &inv_d in &cam1 {
-            avg_invdepth += inv_d;
-        }
-        num_features += cam1.len() as f64;
-        for cam in &extra_cams {
+        for cam in &scratch[..extra_len] {
             for &inv_d in cam {
                 avg_invdepth += inv_d;
             }
@@ -1353,5 +1351,162 @@ mod tests {
                 size: 9
             })
         );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        /// Pre-marginalization depth prediction must match the post-marginalization depth
+        /// bit-for-bit across random windows, eviction schedules, and lost-landmark sets.
+        #[test]
+        fn pre_marg_depth_matches_post_marg_depth_in_bits(
+            seed in 1u64..10_000u64,
+            n_poses in 2usize..=4usize,
+            n_states in 3usize..=4usize,
+            n_landmarks in 8usize..=24usize,
+            marg_lost in proptest::bool::ANY,
+        ) {
+            use crate::marg::{
+                MarginalizeInputs, MarginalizeOptions, MarginalizeSchedule, marginalize,
+            };
+            use std::collections::{BTreeMap, BTreeSet};
+
+            let calibration: Calibration<f32> = calib(MSDMI).cast::<f32>();
+            let mut ba: BundleAdjustmentBase<f32> =
+                BundleAdjustmentBase::new(calibration, 1.0, 1.0).unwrap();
+            let total_frames = n_poses + n_states;
+
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+            let mut next_u64 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+
+            let last_state_t_ns = (total_frames - 1) as FrameId;
+            let last_state_to_marg = (n_poses + n_states - 2) as FrameId;
+            let mut marg_order = AbsOrderMap::new();
+            for f in 0..n_poses {
+                let fid = f as FrameId;
+                let mut pose: Se3<f32> = Se3::identity();
+                pose.translation = Vector3::new(0.15 * f as f32, 0.02 * (f as f32), 0.01);
+                ba.frame_poses
+                    .insert(fid, PoseStateWithLin::new(fid, pose, true));
+                marg_order.push(fid, POSE_SIZE).unwrap();
+            }
+            for s in 0..n_states {
+                let fid = (n_poses + s) as FrameId;
+                let mut pose: Se3<f32> = Se3::identity();
+                pose.translation = Vector3::new(0.15 * fid as f32, 0.02 * fid as f32, 0.01);
+                let state = PoseVelBiasState::new(
+                    fid,
+                    pose,
+                    Vector3::zeros(),
+                    Vector3::zeros(),
+                    Vector3::zeros(),
+                );
+                // Older states already anchored by the previous marginalization are frozen;
+                // `last_state_to_marg` and newer states are still free.
+                let linearized = fid < last_state_to_marg;
+                ba.frame_states
+                    .insert(fid, PoseVelBiasStateWithLin::new(state, linearized));
+                if linearized {
+                    marg_order.push(fid, POSE_VEL_BIAS_SIZE).unwrap();
+                }
+            }
+            let marg_dim = marg_order.total_size();
+            let mut marg_data = MargLinData {
+                order: marg_order,
+                h: DMatrix::identity(marg_dim, marg_dim),
+                b: DVector::zeros(marg_dim),
+            };
+
+            // Choose which poses are keyframes vs non-kf poses; only keyframes host landmarks.
+            let mut kfs_to_marg = BTreeSet::new();
+            let mut poses_to_marg = BTreeSet::new();
+            for f in 0..n_poses {
+                let fid = f as FrameId;
+                if (next_u64() % 3) == 0 {
+                    kfs_to_marg.insert(fid);
+                    poses_to_marg.insert(fid);
+                }
+            }
+
+            // Add landmarks hosted in keyframes with observations across random frames/cams.
+            let mut lost = BTreeSet::new();
+            for idx in 0..n_landmarks {
+                let host_f = (next_u64() as usize % n_poses) as FrameId;
+                let host_c = next_u64() as usize % 2;
+                let host = TimeCamId::new(host_f, host_c);
+                let u = ((next_u64() % 200) as f32 - 100.0) * 0.002;
+                let v = ((next_u64() % 200) as f32 - 100.0) * 0.002;
+                let inv_d = 0.2 + ((next_u64() % 100) as f32) * 0.01;
+                let lm_id = LandmarkId(idx as u64);
+                ba.lmdb.add_landmark(
+                    lm_id,
+                    &Landmark::new(lm_id, host, Vector2::new(u, v), inv_d),
+                );
+                // Always observe in host plus random target (frame, cam) pairs.
+                ba.lmdb
+                    .add_observation(host, lm_id, Vector2::new(320.0, 240.0))
+                    .unwrap();
+                for f in 0..total_frames {
+                    for c_id in 0..2 {
+                        let target = TimeCamId::new(f as FrameId, c_id);
+                        if target != host && (next_u64() % 3) != 0 {
+                            ba.lmdb
+                                .add_observation(target, lm_id, Vector2::new(320.0, 240.0))
+                                .unwrap();
+                        }
+                    }
+                }
+                if (next_u64() % 4) == 0 {
+                    lost.insert(lm_id);
+                }
+            }
+
+            let mut states_to_marg_all = BTreeSet::new();
+            let mut states_to_marg_vel_bias = BTreeSet::new();
+            for f in n_poses..(last_state_to_marg as usize) {
+                let fid = f as FrameId;
+                if (next_u64() % 2) == 0 {
+                    states_to_marg_all.insert(fid);
+                } else {
+                    states_to_marg_vel_bias.insert(fid);
+                }
+            }
+            let schedule = MarginalizeSchedule {
+                last_state_to_marg,
+                kfs_to_marg,
+                poses_to_marg,
+                states_to_marg_all,
+                states_to_marg_vel_bias,
+            };
+
+            let default_depth = 2.0f32;
+            let mut scratch = Vec::new();
+            let excluded = marg_lost.then_some(&lost);
+            let predicted = ba
+                .avg_depth_guess(last_state_t_ns, Some(&schedule), excluded, default_depth, &mut scratch)
+                .unwrap();
+
+            let mut imu_meas = BTreeMap::new();
+            let inputs = MarginalizeInputs {
+                schedule: &schedule,
+                imu_lin_data: None,
+                lost_landmarks: Some(&lost),
+                fixed_frames: None,
+                options: MarginalizeOptions {
+                    marg_lost_landmarks: marg_lost,
+                },
+            };
+            marginalize(&mut ba, &mut marg_data, &mut imu_meas, &inputs).unwrap();
+
+            let actual = ba
+                .avg_depth_guess(last_state_t_ns, None, None, default_depth, &mut scratch)
+                .unwrap();
+            proptest::prop_assert_eq!(predicted.to_bits(), actual.to_bits());
+        }
     }
 }

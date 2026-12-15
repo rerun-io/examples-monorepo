@@ -116,6 +116,14 @@ impl SpeculativeSlot {
     }
 }
 
+/// Whether the current frame consumes a presubmitted speculative KLT batch or runs fresh.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum FrameMode {
+    #[default]
+    Fresh,
+    Presubmitted,
+}
+
 /// Frame storage and scheduling stay here; the KLT tracker owns only point work.
 pub struct GpuStages<P: Pattern, R: Runtime> {
     client: ComputeClient<R>,
@@ -126,14 +134,14 @@ pub struct GpuStages<P: Pattern, R: Runtime> {
     patches: GpuPatchSources<P, R>,
     one_wait: Option<onewait::OneWait<P, R>>,
     speculative: SpeculativeSlot,
+    frame_mode: FrameMode,
     guard: Option<submission::FrameBatch>,
     launches: submission::LaunchList,
 }
 
 impl<P: Pattern, R: Runtime> Drop for GpuStages<P, R> {
     fn drop(&mut self) {
-        self.join_submission();
-        self.cancel_read();
+        self.abort_speculation();
     }
 }
 
@@ -163,6 +171,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             next: None,
             one_wait: None,
             speculative: SpeculativeSlot::idle(),
+            frame_mode: FrameMode::Fresh,
             guard: None,
             launches,
         })
@@ -189,9 +198,13 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         Ok(())
     }
 
-    // Join outside the CubeCL server. The worker itself needs exclusive access
-    // to that server, including when the caller cancels or replaces the hint.
+    // Join outside the CubeCL server and never from the overlap worker itself
+    // (receiving on a job queued behind the caller on a 1-thread pool would deadlock).
     fn join_submission(&mut self) {
+        debug_assert!(
+            std::thread::current().name() != Some("slam-rs-overlap"),
+            "join_submission must not run on the overlap worker thread"
+        );
         if let SpeculativeRead::Submitting(rx) =
             std::mem::replace(self.speculative.get_mut(), SpeculativeRead::Idle)
         {
@@ -210,6 +223,13 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             }
         }
     }
+
+    fn abort_speculation(&mut self) {
+        self.join_submission();
+        self.cancel_read();
+        self.frame_mode = FrameMode::Fresh;
+    }
+
     #[cfg(feature = "gpu-wgpu")]
     pub(crate) fn validate_prediction(
         &mut self,
@@ -236,8 +256,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         inputs: &[TrackInput],
         slots: &mut [usize],
     ) -> Result<(), FrontendError> {
-        self.join_submission();
-        self.cancel_read();
+        self.abort_speculation();
         let depth = context.depth;
         if !matches!(self.current.input, Some(FrameInput::Ready(_)))
             || !self.prepare_one_wait(context, selects)?
@@ -282,8 +301,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
     }
 
     pub(crate) fn discard_lookahead(&mut self) {
-        self.join_submission();
-        self.cancel_read();
+        self.abort_speculation();
         self.current.input = None;
         if let Some(next) = &mut self.next {
             next.input = None;
@@ -464,6 +482,7 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
     ) -> Result<(), FrontendError> {
         self.guard = Some(self.launches.begin()?);
         let mark = std::time::Instant::now();
+        self.frame_mode = FrameMode::Fresh;
         // A hint is reusable only for the exact retained byte input.
         if self.current.input == Some(FrameInput::Ready(t_ns))
             && matches!(images, FrameImages::Packed(images) if self.current.images.same_pixels(images))
@@ -487,11 +506,14 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         context: StereoContext<'_>,
         timings: &mut FlowTimings,
     ) -> Result<(), FrontendError> {
+        // Decide once per frame whether the presubmitted KLT+stereo batch is usable.
         if self.speculative.is_ready() && context.eligible && selects == self.current.selects {
             self.current.input = None;
+            self.frame_mode = FrameMode::Presubmitted;
             timings.gpu_presubmitted = true;
             return Ok(());
         }
+        self.frame_mode = FrameMode::Fresh;
         self.cancel_read();
         let one_wait = self.prepare_one_wait(context, selects)?;
         let mark = std::time::Instant::now();
@@ -520,7 +542,7 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         slots: &mut [usize],
         timings: &mut FlowTimings,
     ) -> Result<(), FrontendError> {
-        if !self.speculative.is_ready() {
+        if self.frame_mode != FrameMode::Presubmitted {
             self.submit_tracks(inputs, slots)?;
         }
         self.collect(timings, false)
@@ -577,6 +599,7 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         Ok(())
     }
     fn finish(&mut self) -> Result<(), FrontendError> {
+        self.frame_mode = FrameMode::Fresh;
         if let Some(guard) = self.guard.take() {
             guard.finish(&self.client)?;
         }
@@ -591,8 +614,7 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         Ok(())
     }
     fn discard(&mut self) {
-        self.join_submission();
-        self.speculative.take_ready();
+        self.abort_speculation();
         self.guard.take();
         self.tracker.discard();
         if let Some(state) = &mut self.one_wait {

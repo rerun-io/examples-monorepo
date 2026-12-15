@@ -70,6 +70,56 @@ impl FrontendLane {
         }
     }
 
+    /// Prebuild the next frameset's CPU pyramids in the background; no-op on GPU.
+    pub(super) fn prebuild_cpu_lookahead(
+        &mut self,
+        next: super::lookahead::Frameset<'_, '_>,
+        half: bool,
+    ) -> Result<(), frontend::flow::FrontendError> {
+        match self {
+            Self::Cpu(flow) => {
+                let levels = flow.config().optical_flow_levels as usize;
+                flow.cpu_stages()
+                    .prebuild(next.t_ns, next.views, half, next.owner, levels)?;
+            }
+            #[cfg(feature = "gpu-wgpu")]
+            Self::Gpu(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Claim a prebuilt CPU frameset into `frames` if it matches `current`; false on GPU.
+    pub(super) fn take_cpu_lookahead(
+        &mut self,
+        current: super::lookahead::Frameset<'_, '_>,
+        half: bool,
+        frames: &mut frontend::input::FrameStorage,
+    ) -> bool {
+        match self {
+            Self::Cpu(flow) => {
+                flow.cpu_stages()
+                    .take_prebuilt(current.t_ns, current.views, half, frames)
+            }
+            #[cfg(feature = "gpu-wgpu")]
+            Self::Gpu(_) => false,
+        }
+    }
+
+    /// Validate a presubmitted GPU KLT hint against the final pose prediction; no-op on CPU.
+    pub(super) fn validate_gpu_prediction(
+        &mut self,
+        prediction: &frontend::flow::PosePrediction,
+    ) -> u64 {
+        #[cfg(feature = "gpu-wgpu")]
+        if let Self::Gpu(flow) = self {
+            let mark = std::time::Instant::now();
+            flow.validate_prediction(prediction);
+            return crate::duration_ns(mark);
+        }
+        let _ = prediction;
+        0
+    }
+
     /// Share the already-packed lookahead buffer when it matches `views` at `t_ns`.
     pub(super) fn ready_lookahead_if_matches(
         &self,

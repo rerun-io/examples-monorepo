@@ -3,6 +3,9 @@ use crate::{ImageView, image};
 use kornia_image::{Image, ImageSize};
 use std::sync::Mutex;
 
+/// Retained slabs kept alive while current, lookahead, and lagged keyframe uploads may share them.
+const MAX_RETIRED_SLABS: usize = 3;
+
 /// Retained byte frames share one upload allocation. CPU storage is touched only
 /// when a detector needs host pixels.
 #[derive(Default)]
@@ -60,7 +63,7 @@ impl PackedImages {
                     .position(bytes::Bytes::is_unique)
                     .and_then(|index| self.retired.swap_remove(index).try_into_mut().ok());
                 if !held.is_empty() {
-                    if self.retired.len() == 3 {
+                    if self.retired.len() == MAX_RETIRED_SLABS {
                         self.retired.remove(0);
                     }
                     self.retired.push(held);

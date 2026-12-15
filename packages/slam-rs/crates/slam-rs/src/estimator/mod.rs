@@ -532,18 +532,21 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         frame: Arc<FlowObservations>,
         pool: Option<&WorkPool>,
     ) -> Result<FrameOutcome<S>, EstimatorError> {
-        self.process_frame_with_post_optimize(frame, pool, |_, _, _| {})
+        match self.optimize_frame(frame, pool)? {
+            FramePhase::Done(outcome) => Ok(outcome),
+            FramePhase::PendingMarg(pending) => self.finish_marginalization(pending, pool),
+        }
     }
 
-    pub(crate) fn process_frame_with_post_optimize<F>(
+    /// Phase 1 of frame processing: preintegrate IMU, file observations, triangulate if taking
+    /// a synchronous keyframe, solve optimization, and plan marginalization without yet running
+    /// the square-root reduction. Callers that overlap work with marginalization inspect the
+    /// finalized state and schedule on [`PendingMarg`], then call [`Self::finish_marginalization`].
+    pub(crate) fn optimize_frame(
         &mut self,
         frame: Arc<FlowObservations>,
         pool: Option<&WorkPool>,
-        on_post_optimize: F,
-    ) -> Result<FrameOutcome<S>, EstimatorError>
-    where
-        F: FnOnce(&Self, Option<&crate::marg::MarginalizeSchedule>, Option<&BTreeSet<LandmarkId>>),
-    {
+    ) -> Result<FramePhase<S>, EstimatorError> {
         let num_cams: usize = self.ba.calib.t_i_c.len();
         if frame.cameras.len() != num_cams {
             return Err(EstimatorError::CameraCountMismatch {
@@ -576,7 +579,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         // by the time a caller gets here through the driver this is the second
         // line, not the first.
         if !self.imu_covers_frame(frame.t_ns) {
-            return Ok(FrameOutcome::NeedMoreImu);
+            return Ok(FramePhase::Done(FrameOutcome::NeedMoreImu));
         }
 
         let predict_started: std::time::Instant = std::time::Instant::now();
@@ -625,7 +628,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                     if self.count_initial_landmarks(&frame, initial_pose)? < MIN_LANDMARK_SUPPORT {
                         self.frame_count += 1;
                         self.prev_frame = Some(frame);
-                        return Ok(FrameOutcome::NoVisualFeatures);
+                        return Ok(FramePhase::Done(FrameOutcome::NoVisualFeatures));
                     }
                     (initial_pose, Vector3::zeros())
                 }
@@ -689,19 +692,74 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         }
 
         let integration_ns: u64 = duration_ns(predict_started);
-        let mut stats: FrameStats<S> =
-            self.measure_with_hook(Arc::clone(&frame), meas, pool, on_post_optimize)?;
-        stats.timings.predict_ns += integration_ns;
-        if initializing {
+        let pending =
+            self.optimize_observations(frame, meas, pool, initializing, integration_ns)?;
+        Ok(FramePhase::PendingMarg(Box::new(pending)))
+    }
+
+    /// Phase 2 of frame processing: execute any planned marginalization, stamp the keyframe,
+    /// record `prev_frame`, and assemble the frame report.
+    pub(crate) fn finish_marginalization(
+        &mut self,
+        mut pending: Box<PendingMarg<S>>,
+        pool: Option<&WorkPool>,
+    ) -> Result<FrameOutcome<S>, EstimatorError> {
+        let mut marginalization: Option<MarginalizationStats> = None;
+        if let Some(planned) = pending.planned.take() {
+            let marg = self.run_marginalization(planned, &pending.lost_landmarks, pool)?;
+            pending.timings.marginalize_ns = marg.elapsed_ns;
+            marginalization = marg.marginalization;
+        }
+        if pending.took_keyframe && !pending.keyframe_deferred {
+            self.stamp_keyframe(pending.frame.t_ns);
+        }
+        pending.timings.measure_ns = duration_ns(pending.measure_started);
+        pending.timings.predict_ns += pending.integration_ns;
+
+        let stats = FrameStats {
+            t_ns: pending.frame.t_ns,
+            visually_supported: self.ba.lmdb.num_landmarks() >= MIN_LANDMARK_SUPPORT
+                && pending.connected.iter().sum::<usize>() >= MIN_LANDMARK_SUPPORT
+                && self.opt_started
+                && self.state().is_some_and(|state| {
+                    state.t_w_i.translation.iter().all(|v| v.is_finite())
+                        && state
+                            .t_w_i
+                            .rotation
+                            .quaternion()
+                            .coords
+                            .iter()
+                            .all(|v| v.is_finite())
+                }),
+            connected: pending.connected,
+            unconnected: pending.unconnected,
+            took_keyframe: pending.took_keyframe,
+            keyframe_vote: pending.keyframe_vote,
+            frames_after_kf: self.frames_after_kf,
+            num_points_added: pending.num_points_added,
+            kf_ids: self.kf_ids.iter().copied().collect(),
+            ltkfs: self.ltkfs.iter().copied().collect(),
+            num_landmarks: self.ba.lmdb.num_landmarks(),
+            num_observations: self.ba.lmdb.num_observations(),
+            num_lost_landmarks: pending.num_lost_landmarks,
+            opt_started: self.opt_started,
+            lm: pending.lm,
+            termination: pending.termination,
+            marginalization,
+            frame_update: pending.frame_update,
+            timings: pending.timings,
+            keyframe_deferred: pending.keyframe_deferred,
+        };
+        if pending.initializing {
             log::info!(
                 "slam-rs: world started at frameset {} (t_ns={}), landmarks={}",
                 self.frame_count - 1,
-                frame.t_ns,
+                pending.frame.t_ns,
                 stats.num_points_added
             );
         }
-        // and only on success.
-        self.prev_frame = Some(frame);
+        // Only on success.
+        self.prev_frame = Some(pending.frame);
         Ok(FrameOutcome::Measured(Box::new(stats)))
     }
 
@@ -730,16 +788,14 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     ///
     /// [`EstimatorError`] when an observation cannot be filed or when
     /// `optimize_and_marg` refuses.
-    fn measure_with_hook<F>(
+    fn optimize_observations(
         &mut self,
         frame: Arc<FlowObservations>,
         meas: Option<IntegratedImuMeasurement<S>>,
         pool: Option<&WorkPool>,
-        on_post_optimize: F,
-    ) -> Result<FrameStats<S>, EstimatorError>
-    where
-        F: FnOnce(&Self, Option<&crate::marg::MarginalizeSchedule>, Option<&BTreeSet<LandmarkId>>),
-    {
+        initializing: bool,
+        integration_ns: u64,
+    ) -> Result<PendingMarg<S>, EstimatorError> {
         let started: std::time::Instant = std::time::Instant::now();
         let num_cams: usize = frame.cameras.len();
         debug_assert_eq!(num_cams, self.ba.calib.t_i_c.len());
@@ -905,116 +961,92 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
         let num_lost_landmarks = lost_landmarks.len();
 
-        let mut tail: MeasureTail<S> = match deferred_update {
-            Some((lm, termination, mut timings)) => {
-                on_post_optimize(self, None, None);
-                self.deferred = Some(DeferredKeyframe {
-                    frame: Arc::clone(&frame),
-                    unconnected_obs,
-                    num_points_connected,
-                    lost_landmarks,
-                });
-                timings.keyframe_ns = duration_ns(keyframe_started);
-                MeasureTail {
-                    lm,
-                    termination,
-                    timings,
-                    frame_update: FrameUpdateOutcome::Taken,
-                    marginalization: None,
+        let (lm, termination, timings, frame_update, planned, lost_landmarks) =
+            match deferred_update {
+                Some((lm, termination, mut timings)) => {
+                    self.deferred = Some(DeferredKeyframe {
+                        frame: Arc::clone(&frame),
+                        unconnected_obs,
+                        num_points_connected,
+                        lost_landmarks,
+                    });
+                    timings.keyframe_ns = duration_ns(keyframe_started);
+                    (
+                        lm,
+                        termination,
+                        timings,
+                        FrameUpdateOutcome::Taken,
+                        None,
+                        BTreeSet::new(),
+                    )
                 }
-            }
-            None => {
-                // plus D76's gate: above zero, `port.frame_update_max_iterations`
-                // moves the joint solve to the framesets that took a keyframe and gives
-                // all non-keyframes the newest-state update. At zero (default), alternate
-                // the newest-state update on odd non-keyframes (`frames_after_kf % 2 == 1`)
-                // with full joint BA on keyframes and even non-keyframes, so every state in
-                // the 3-state window receives a converged joint BA before marginalization.
-                let optimize_started: std::time::Instant = std::time::Instant::now();
-                let frame_update_iters: Option<i32> = if !took_keyframe && self.opt_started {
-                    if self.config.port_frame_update_max_iterations > 0 {
-                        Some(self.config.port_frame_update_max_iterations)
-                    } else if self.frames_after_kf % 2 == 1 {
-                        Some(5)
+                None => {
+                    // plus D76's gate: above zero, `port.frame_update_max_iterations`
+                    // moves the joint solve to the framesets that took a keyframe and gives
+                    // all non-keyframes the newest-state update. At zero (default), alternate
+                    // the newest-state update on odd non-keyframes (`frames_after_kf % 2 == 1`)
+                    // with full joint BA on keyframes and even non-keyframes, so every state in
+                    // the 3-state window receives a converged joint BA before marginalization.
+                    let optimize_started: std::time::Instant = std::time::Instant::now();
+                    let frame_update_iters: Option<i32> = if !took_keyframe && self.opt_started {
+                        if self.config.port_frame_update_max_iterations > 0 {
+                            Some(self.config.port_frame_update_max_iterations)
+                        } else if self.frames_after_kf % 2 == 1 {
+                            Some(5)
+                        } else {
+                            None
+                        }
                     } else {
                         None
-                    }
-                } else {
-                    None
-                };
-                let updated: Option<FrameUpdateResult<S>> = match frame_update_iters {
-                    Some(max_iters) => {
-                        Some(self.frame_update_with_max_iterations(frame.t_ns, max_iters)?)
-                    }
-                    None => None,
-                };
-                let frame_update: FrameUpdateOutcome = match &updated {
-                    None => FrameUpdateOutcome::NotAttempted,
-                    Some(Ok(_)) => FrameUpdateOutcome::Taken,
-                    Some(Err(decline)) => FrameUpdateOutcome::Declined(*decline),
-                };
-                let (lm, termination, mut timings) = match updated {
-                    Some(Ok(outcome)) => outcome,
-                    Some(Err(_)) | None => self.optimize(frame.t_ns, pool)?,
-                };
-                timings.optimize_ns = duration_ns(optimize_started);
-                timings.predict_ns = predict_ns;
-                timings.keyframe_ns = keyframe_ns;
-                let marg: MarginalizationOutcome = self.marginalize_with_hook(
-                    &num_points_connected,
-                    &lost_landmarks,
-                    pool,
-                    on_post_optimize,
-                )?;
-                timings.marginalize_ns = marg.elapsed_ns;
-                if took_keyframe {
-                    self.stamp_keyframe(frame.t_ns);
+                    };
+                    let updated: Option<FrameUpdateResult<S>> = match frame_update_iters {
+                        Some(max_iters) => {
+                            Some(self.frame_update_with_max_iterations(frame.t_ns, max_iters)?)
+                        }
+                        None => None,
+                    };
+                    let frame_update: FrameUpdateOutcome = match &updated {
+                        None => FrameUpdateOutcome::NotAttempted,
+                        Some(Ok(_)) => FrameUpdateOutcome::Taken,
+                        Some(Err(decline)) => FrameUpdateOutcome::Declined(*decline),
+                    };
+                    let (lm, termination, mut timings) = match updated {
+                        Some(Ok(outcome)) => outcome,
+                        Some(Err(_)) | None => self.optimize(frame.t_ns, pool)?,
+                    };
+                    timings.optimize_ns = duration_ns(optimize_started);
+                    timings.predict_ns = predict_ns;
+                    timings.keyframe_ns = keyframe_ns;
+                    let planned = self.plan_marginalization(&num_points_connected)?;
+                    (
+                        lm,
+                        termination,
+                        timings,
+                        frame_update,
+                        planned,
+                        lost_landmarks,
+                    )
                 }
-                MeasureTail {
-                    lm,
-                    termination,
-                    timings,
-                    frame_update,
-                    marginalization: marg.marginalization,
-                }
-            }
-        };
-        tail.timings.measure_ns = duration_ns(started);
+            };
 
-        // read off the window the two stages above left behind.
-        Ok(FrameStats {
-            t_ns: frame.t_ns,
-            visually_supported: self.ba.lmdb.num_landmarks() >= MIN_LANDMARK_SUPPORT
-                && connected.iter().sum::<usize>() >= MIN_LANDMARK_SUPPORT
-                && self.opt_started
-                && self.state().is_some_and(|state| {
-                    state.t_w_i.translation.iter().all(|v| v.is_finite())
-                        && state
-                            .t_w_i
-                            .rotation
-                            .quaternion()
-                            .coords
-                            .iter()
-                            .all(|v| v.is_finite())
-                }),
+        Ok(PendingMarg {
+            frame,
+            initializing,
+            integration_ns,
+            measure_started: started,
             connected,
             unconnected,
             took_keyframe,
             keyframe_vote,
-            frames_after_kf: self.frames_after_kf,
-            num_points_added,
-            kf_ids: self.kf_ids.iter().copied().collect(),
-            ltkfs: self.ltkfs.iter().copied().collect(),
-            num_landmarks: self.ba.lmdb.num_landmarks(),
-            num_observations: self.ba.lmdb.num_observations(),
-            num_lost_landmarks,
-            opt_started: self.opt_started,
-            lm: tail.lm,
-            termination: tail.termination,
-            marginalization: tail.marginalization,
-            frame_update: tail.frame_update,
-            timings: tail.timings,
             keyframe_deferred,
+            num_points_added,
+            num_lost_landmarks,
+            lost_landmarks,
+            lm,
+            termination,
+            timings,
+            frame_update,
+            planned,
         })
     }
 
@@ -1028,14 +1060,45 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     }
 }
 
-/// What the two ends of `measure` (a deferred keyframe, or the solve and the
-/// marginalization now) hand its report.
-struct MeasureTail<S: Scalar> {
+/// Output of [`SqrtKeypointVio::optimize_frame`]: either complete (no measurement ran) or ready
+/// for [`SqrtKeypointVio::finish_marginalization`].
+pub(crate) enum FramePhase<S: Scalar> {
+    Done(FrameOutcome<S>),
+    PendingMarg(Box<PendingMarg<S>>),
+}
+
+/// State carried between [`SqrtKeypointVio::optimize_frame`] and
+/// [`SqrtKeypointVio::finish_marginalization`].
+pub(crate) struct PendingMarg<S: Scalar> {
+    frame: Arc<FlowObservations>,
+    initializing: bool,
+    integration_ns: u64,
+    measure_started: std::time::Instant,
+    connected: Vec<usize>,
+    unconnected: Vec<usize>,
+    took_keyframe: bool,
+    keyframe_vote: bool,
+    keyframe_deferred: bool,
+    num_points_added: usize,
+    num_lost_landmarks: usize,
+    lost_landmarks: BTreeSet<LandmarkId>,
     lm: Vec<LmIteration<S>>,
     termination: LmTermination,
     timings: StageTimings,
     frame_update: FrameUpdateOutcome,
-    marginalization: Option<MarginalizationStats>,
+    planned: Option<schedule::PlannedMarg>,
+}
+
+impl<S: Scalar> PendingMarg<S> {
+    #[cfg(feature = "gpu-wgpu")]
+    pub(crate) fn schedule(&self) -> Option<&crate::marg::MarginalizeSchedule> {
+        self.planned.as_ref().map(|p| &p.schedule)
+    }
+
+    #[cfg(feature = "gpu-wgpu")]
+    pub(crate) fn excluded_landmarks(&self, marg_lost: bool) -> Option<&BTreeSet<LandmarkId>> {
+        (self.planned.is_some() && marg_lost).then_some(&self.lost_landmarks)
+    }
 }
 
 /// Keyframes whose pose Jacobians are zeroed in both optimization and marginalization.

@@ -656,16 +656,18 @@ pub fn run_replay(
             .as_ref()
             .map(|bytes| slice_views(&clip.resolution_wh, bytes))
             .unwrap_or_default();
-        let lookahead =
-            (!next_views.is_empty()).then(|| (clip.frame_t_ns[frame + 1], next_views.as_slice()));
+        let lookahead = (!next_views.is_empty()).then(|| {
+            crate::pipeline::Frameset::with_owner(
+                clip.frame_t_ns[frame + 1],
+                next_views.as_slice(),
+                next_bytes.as_ref(),
+            )
+        });
         let call = Instant::now();
         let mut result: VioResult = vio
-            .track_with_storage(
-                t_ns,
-                &views,
+            .track_frameset(
+                crate::pipeline::Frameset::with_owner(t_ns, &views, Some(&cur_bytes)),
                 lookahead,
-                Some(&cur_bytes),
-                next_bytes.as_ref(),
             )
             .map_err(|error| format!("frameset {frame}: {error}"))?;
         if recovery
