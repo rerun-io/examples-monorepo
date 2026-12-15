@@ -50,6 +50,8 @@ struct Group<P: Pattern> {
     positions: PointsSoA,
     warps: [AffineCompact2f; 4],
     valid: [bool; 4],
+    // First candidate in each sorted cache for this four-point job.
+    cursors: [usize; 2],
 }
 
 impl<P: Pattern> CpuPatchTracker<P> {
@@ -263,6 +265,7 @@ impl<P: Pattern> PatchTracker for CpuPatchTracker<P> {
                         positions: PointsSoA::with_capacity(4),
                         warps: [AffineCompact2f::identity(); 4],
                         valid: [false; 4],
+                        cursors: [0; 2],
                     });
                 }
                 let reuse = buffers.generation == source.generation();
@@ -270,36 +273,61 @@ impl<P: Pattern> PatchTracker for CpuPatchTracker<P> {
                     .detections
                     .as_ref()
                     .filter(|cache| camera == 0 && cache.generation == source.generation());
+                // Merge both sorted id streams before the jobs fan out.
+                // Save only the starting offsets, not references across builds.
+                let previous = if reuse { buffers.ids.as_slice() } else { &[] };
+                let detected = detections.map_or(&[][..], |cache| cache.ids.as_slice());
+                let active = &mut buffers.current[..groups];
+                let mut cursors = [0; 2];
+                for (group, ids) in active.iter_mut().zip(input.ids.chunks(4)) {
+                    group.cursors = cursors;
+                    for (cursor, cache) in cursors.iter_mut().zip([previous, detected]) {
+                        while cache
+                            .get(*cursor)
+                            .is_some_and(|id| *id <= ids[ids.len() - 1])
+                        {
+                            *cursor += 1;
+                        }
+                    }
+                }
                 let process = |(index, group): (usize, &mut Group<P>)| -> Result<(), TrackerError> {
                     let start = index * 4;
                     let lanes = (count - start).min(4);
                     let mut cached = [None; 4];
-                    group.positions.clear();
+                    let [mut old, mut new] = group.cursors;
                     for (lane, slot) in cached[..lanes].iter_mut().enumerate() {
                         let point = start + lane;
                         let position = input.positions.get(point);
-                        group.positions.push(position);
                         let id = &input.ids[point];
                         let matches = |patches: &PatchSoA<P>, column: usize| {
                             patches.position(column).map(f32::to_bits) == position.map(f32::to_bits)
                         };
-                        if reuse {
-                            if let Ok(old) = buffers.ids.binary_search(id) {
-                                let prior = &buffers.previous[old / 4];
-                                let column = old % 4;
-                                if prior.valid[column] && matches(&prior.patches, column) {
-                                    *slot = Some((&prior.patches, column));
-                                    continue;
-                                }
+                        while previous.get(old).is_some_and(|key| key < id) {
+                            old += 1;
+                        }
+                        if previous.get(old) == Some(id) {
+                            let prior = &buffers.previous[old / 4];
+                            let column = old % 4;
+                            if prior.valid[column] && matches(&prior.patches, column) {
+                                *slot = Some((&prior.patches, column));
+                                continue;
                             }
                         }
-                        *slot = detections.and_then(|cache| {
-                            let column = cache.ids.binary_search(id).ok()?;
-                            matches(&cache.patches, column).then_some((&cache.patches, column))
-                        });
+                        while detected.get(new).is_some_and(|key| key < id) {
+                            new += 1;
+                        }
+                        if detected.get(new) == Some(id) {
+                            *slot = detections.and_then(|cache| {
+                                matches(&cache.patches, new).then_some((&cache.patches, new))
+                            });
+                        }
                     }
                     let missing = cached.map(|entry| entry.is_none());
                     if missing[..lanes].contains(&true) {
+                        group.positions.clear();
+                        for point in start..start + lanes {
+                            group.positions.push(input.positions.get(point));
+                        }
                         group
                             .patches
                             .build(source, &group.positions, Some(&missing))?;
@@ -322,6 +350,9 @@ impl<P: Pattern> PatchTracker for CpuPatchTracker<P> {
                             .patches
                             .build(destination, &group.positions, Some(&group.valid))?;
                         for lane in 0..lanes {
+                            if !group.valid[lane] {
+                                continue;
+                            }
                             let point = start + lane;
                             group.valid[lane] = steps
                                 .backward_slot_unchecked(
@@ -337,7 +368,6 @@ impl<P: Pattern> PatchTracker for CpuPatchTracker<P> {
                     }
                     Ok(())
                 };
-                let active = &mut buffers.current[..groups];
                 if pool.is_some() {
                     // try_for_each_mut already installed the caller's pool.
                     use rayon::prelude::*;

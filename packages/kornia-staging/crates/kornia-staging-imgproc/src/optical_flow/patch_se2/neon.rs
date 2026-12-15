@@ -41,6 +41,7 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
     transform: &AffineCompact2f,
     mut emit: impl FnMut(usize, [f32; 4]),
 ) -> bool {
+    let axes = &const { super::simd::axes::<P>() };
     let [a, b, c, d, x, y] = transform.coefficients();
     let mut sum = 0.;
     let mut out = [0.; 52];
@@ -52,10 +53,11 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
         let mut counts = vdupq_n_u32(0);
         for block in 0..13 {
             let base = 4 * block;
-            let taps = vld2q_f32(P::OFFSETS.as_ptr().add(base).cast());
+            let tx = vld1q_f32(axes[0].as_ptr().add(base));
+            let ty = vld1q_f32(axes[1].as_ptr().add(base));
             let project = |u, v, t| {
                 vaddq_f32(
-                    vaddq_f32(vmulq_n_f32(taps.0, u), vmulq_n_f32(taps.1, v)),
+                    vaddq_f32(vmulq_n_f32(tx, u), vmulq_n_f32(ty, v)),
                     vdupq_n_f32(t),
                 )
             };

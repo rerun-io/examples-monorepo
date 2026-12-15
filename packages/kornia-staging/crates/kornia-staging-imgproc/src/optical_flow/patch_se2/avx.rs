@@ -17,17 +17,7 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
     transform: &AffineCompact2f,
     mut emit: impl FnMut(usize, [f32; 4]),
 ) -> bool {
-    // Split the fixed pattern into contiguous vector loads at compile time.
-    let axes = &const {
-        let mut axes = [[0.; 52]; 2];
-        let mut i = 0;
-        while i < 52 {
-            axes[0][i] = P::OFFSETS[i][0];
-            axes[1][i] = P::OFFSETS[i][1];
-            i += 1;
-        }
-        axes
-    };
+    let axes = &const { super::simd::axes::<P>() };
     let warp = transform.coefficients().map(|v| _mm256_set1_ps(v));
     let zero = _mm256_setzero_ps();
     let one = _mm256_set1_ps(1.);
@@ -40,7 +30,10 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
     let mut count = 0;
     let mut sum = 0.;
     let starts = [0, 8, 16, 24, 32, 40, 44];
-    for (block, base) in starts.into_iter().enumerate() {
+    // Keep the overlapping tail out of the six full blocks. Constant
+    // offsets let the CPU issue later gathers during the ordered sum.
+    let mut sample = |block: usize| {
+        let base = starts[block];
         // SAFETY: each eight-tap window ends at or before tap 52.
         let (x, y) = unsafe {
             (
@@ -105,7 +98,14 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
         for &v in &lanes[4..] {
             sum += v;
         }
-    }
+    };
+    sample(0);
+    sample(1);
+    sample(2);
+    sample(3);
+    sample(4);
+    sample(5);
+    sample(6);
     if sum < f32::EPSILON {
         for i in (0..52).step_by(4) {
             emit(i, [0.; 4]);
@@ -113,7 +113,8 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
         return false;
     }
     let mut used = 0;
-    for (block, base) in starts.into_iter().enumerate() {
+    let mut normalize = |block: usize| {
+        let base = starts[block];
         // SAFETY: caller checked the 52-tap template, base+8 <= 52.
         let stored = unsafe { _mm256_loadu_ps(data.as_ptr().add(base)) };
         let raw = values[block];
@@ -137,7 +138,14 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
             emit(base, lo);
         }
         emit(base + 4, hi);
-    }
+    };
+    normalize(0);
+    normalize(1);
+    normalize(2);
+    normalize(3);
+    normalize(4);
+    normalize(5);
+    normalize(6);
     used > 26
 }
 

@@ -127,6 +127,13 @@ impl Keypoints {
 
     /// `transforms->keypoints[cam][id] = kp`: insert or overwrite.
     pub(super) fn set(&mut self, id: KeypointId, transform: &AffineCompact2f, response: f32) {
+        // Recovered tracks and fresh detections arrive in ascending order.
+        if self.ids.last().is_none_or(|last| *last < id) {
+            self.ids.push(id);
+            self.transforms.push(transform);
+            self.responses.push(response);
+            return;
+        }
         match self.ids.binary_search(&id) {
             Ok(index) => {
                 self.transforms.set(index, transform);

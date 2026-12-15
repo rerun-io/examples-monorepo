@@ -29,6 +29,8 @@ pub(crate) fn build_patch_group<P: Pattern>(
     data: &mut [f32],
     jacobian: &mut [f32],
 ) -> ([f32; 4], [bool; 4]) {
+    let data = &mut data[..4 * P::SIZE];
+    let jacobian = &mut jacobian[..12 * P::SIZE];
     let mut sum = F32x4::ZERO;
     let mut count = F32x4::ZERO;
     let mut grad_sum = [F32x4::ZERO; 3];
@@ -84,14 +86,13 @@ pub(crate) fn build_patch_group<P: Pattern>(
     for tap in 0..P::SIZE {
         let raw = F32x4::load(&data[4 * tap..]);
         let valid = raw.0.map(|value| value >= 0.0);
+        // Rejected taps already have zero gradients. Zero their intensity
+        // once for the product rule, keeping the stored -1 sentinel.
+        let intensity = F32x4::select(valid, raw, F32x4::ZERO);
         let mut rows = [F32x4::ZERO; 3];
         for row in 0..3 {
             let slot = &mut jacobian[row * row_stride + 4 * tap..];
-            rows[row] = F32x4::select(
-                valid,
-                (F32x4::load(slot) - grad_sum[row] * raw / safe_sum) * mean_inv,
-                F32x4::ZERO,
-            );
+            rows[row] = (F32x4::load(slot) - grad_sum[row] * intensity / safe_sum) * mean_inv;
             rows[row].store(slot);
         }
         F32x4::select(valid, raw * mean_inv, raw).store(&mut data[4 * tap..]);
