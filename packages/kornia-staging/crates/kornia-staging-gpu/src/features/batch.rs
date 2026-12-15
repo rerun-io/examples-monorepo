@@ -8,6 +8,7 @@ use super::{GpuCornerScan, PendingSelection, SelectionLayout};
 use crate::kernels;
 use kornia_image::ImageSize;
 use kornia_staging_imgproc::features::CellSelect;
+use kornia_staging_imgproc::pyramid::anneal_geom::cell_pixel_in_bounds;
 
 #[derive(Clone)]
 pub(super) struct BatchScanBuffers {
@@ -77,6 +78,22 @@ impl<R: Runtime> GpuCornerScan<R> {
         let image = sizes.clone().nth(first)?;
         let (width, height) = (image.width, image.height);
         let geometry = kernels::CellSelectGeometry::new(width, height, &select)?;
+        // Only batch complete cells. Custom grids with an overhanging
+        // rim use the immediate path, which pads that rim.
+        let cell = geometry.cell;
+        if !cell_pixel_in_bounds(
+            width.saturating_sub(geometry.x_start),
+            cell,
+            geometry.cells_x - 1,
+            cell - 1,
+        ) || !cell_pixel_in_bounds(
+            height.saturating_sub(geometry.y_start),
+            cell,
+            geometry.cells_y - 1,
+            cell - 1,
+        ) {
+            return None;
+        }
         let count = end - first;
         if count > kernels::MAX_CUBES_PER_DIM as usize
             || !kernels::uses_cell_kernel(select.grid.cell, &self.client)

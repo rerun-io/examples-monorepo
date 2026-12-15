@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use kornia_image::{Image, ImageSize};
 
+use super::anneal_geom::{pyramid_level_fits, pyramid_next_dim};
 use super::u16::pyrdown_floor_u16_with_scratch;
 
 /// Opaque identity of one complete pyramid build.
@@ -73,17 +74,12 @@ pub enum PyramidPlanError {
 /// Rejects reductions whose source is smaller than three pixels per side,
 /// and input dimensions that cannot fit in a u16 allocation.
 pub fn check_u16_geometry(size: ImageSize, max_level: usize) -> Result<(), PyramidPlanError> {
-    let (mut width, mut height) = (size.width, size.height);
-    for _ in 0..max_level {
-        if width < 3 || height < 3 {
-            return Err(PyramidPlanError::TooSmall {
-                width: size.width,
-                height: size.height,
-                max_level,
-            });
-        }
-        width /= 2;
-        height /= 2;
+    if !pyramid_level_fits(size.width, size.height, max_level) {
+        return Err(PyramidPlanError::TooSmall {
+            width: size.width,
+            height: size.height,
+            max_level,
+        });
     }
     let layout_error = || PyramidPlanError::LayoutOverflow {
         width: size.width,
@@ -140,8 +136,8 @@ impl PyramidPlanU16 {
             let level = Image::new(ImageSize { width, height }, vec![0u16; width * height])
                 .map_err(|_| PyramidPlanError::LayoutOverflow { width, height })?;
             levels.push(level);
-            width /= 2;
-            height /= 2;
+            width = pyramid_next_dim(width);
+            height = pyramid_next_dim(height);
         }
         Ok(Self {
             levels,

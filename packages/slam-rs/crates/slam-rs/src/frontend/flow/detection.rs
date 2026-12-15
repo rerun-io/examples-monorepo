@@ -12,6 +12,7 @@ use kornia_staging_imgproc::features::{
     detect_prepared_keypoints_with_cells,
 };
 use kornia_staging_imgproc::optical_flow::patch_se2::AffineCompact2f;
+use kornia_staging_imgproc::pyramid::anneal_geom::onewait_budget_safe;
 use kornia_staging_slam::tracking::optical_flow::PatchTracker;
 use nalgebra::{Matrix4, Vector2, Vector4};
 
@@ -105,9 +106,7 @@ impl<
                       out: &mut CenteredCellKeypoints| {
             out.corners.clear();
             out.responses.clear();
-            let budget = options
-                .max_keypoints
-                .saturating_sub(frame.cameras[camera].len());
+            let budget = onewait_budget_safe(options.max_keypoints, frame.cameras[camera].len());
             if budget == 0 {
                 return Ok(());
             }

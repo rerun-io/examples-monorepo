@@ -5,7 +5,7 @@ use super::{
 };
 use cubecl::prelude::*;
 use kornia_staging_imgproc::pyramid::anneal_geom::{
-    fast_cell_score_buf_rows, fast_cell_strip_rows,
+    fast_cell_score_buf_rows, fast_cell_score_slot, fast_cell_strip_rows,
 };
 
 const UNITS: usize = 128;
@@ -172,7 +172,11 @@ fn fast_cell_kernel(
     let num_strips = comptime!(side_ct.div_ceil(strip_rows));
     let score_buf_rows = comptime!(fast_cell_score_buf_rows(cell));
     let mut tile = Shared::<[u32]>::new_slice((tile_w * cell).div_ceil(4).max(UNITS));
-    let mut scores = Shared::<[u32]>::new_slice((score_buf_rows * score_w).div_ceil(4).max(UNITS));
+    let mut scores = Shared::<[u32]>::new_slice(
+        comptime!(fast_cell_score_slot(score_buf_rows - 1, score_w, score_w - 1) + 1)
+            .div_ceil(4)
+            .max(UNITS),
+    );
     for word in range_stepped(unit, (tile_w * cell).div_ceil(4), UNITS) {
         let i0 = word * 4usize;
         let col0 = i0 % tile_w;
@@ -377,7 +381,9 @@ pub(crate) fn cell_shared_bytes(cell: usize) -> usize {
     let side = cell - 2 * BORDER;
     let score_buf_rows = fast_cell_score_buf_rows(cell);
     (((cell + 2) * cell).div_ceil(4).max(UNITS)
-        + (score_buf_rows * (side + 2)).div_ceil(4).max(UNITS))
+        + (fast_cell_score_slot(score_buf_rows - 1, side + 2, side + 1) + 1)
+            .div_ceil(4)
+            .max(UNITS))
         * size_of::<u32>()
 }
 

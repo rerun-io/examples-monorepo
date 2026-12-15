@@ -15,9 +15,21 @@ use kornia_staging_gpu::optical_flow::{
 };
 use kornia_staging_gpu::runtime::GpuError;
 use kornia_staging_gpu::runtime::guarded;
+use kornia_staging_imgproc::anneal_scan::{
+    col_major_to_row_major, scan_chunk_size, scan_range_end, scan_range_start,
+    selected_xy_slots_in_bounds,
+};
 use kornia_staging_imgproc::features::{CellGrid, CellSelect};
 use kornia_staging_imgproc::optical_flow::patch_se2::Pattern;
+use kornia_staging_imgproc::pyramid::anneal_geom::onewait_budget_safe;
 use kornia_staging_slam::tracking::optical_flow::{PatchTracker, TrackPhase};
+
+// The last X slot, its Y partner and the exclusive end. The grid is
+// nonempty and bounded by FUSED_SELECT_MAX_CELLS before allocation.
+fn selected_len(cells: usize) -> usize {
+    let n = cells as u32;
+    selected_xy_slots_in_bounds(n - 1, n, n) as usize + 2
+}
 
 pub(super) enum Phase {
     Off,
@@ -102,7 +114,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         }
         let (columns, rows) = select.grid.dimensions();
         let cells = columns * rows;
-        if cells > kernels::onewait::FUSED_SELECT_MAX_CELLS {
+        if cells == 0 || cells > kernels::onewait::FUSED_SELECT_MAX_CELLS {
             return Ok(false);
         }
         let lanes = cameras.len() - 1;
@@ -137,7 +149,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
                             camera_params_start(model) + lanes * per_camera_params(model);
                         Ok::<_, FrontendError>(OneWait {
                             params: self.client.empty(param_len * size_of::<f32>()),
-                            selected: self.client.empty((1 + cells * 2) * size_of::<f32>()),
+                            selected: self.client.empty(selected_len(cells) * size_of::<f32>()),
                             io,
                             plan,
                             grid: select.grid,
@@ -223,6 +235,19 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             state.phase = Phase::Off;
             return Ok(());
         };
+        // Check the greatest key address reached by the 64 contiguous ranges
+        // before dispatching the unchecked kernel. Idle units clamp to n.
+        let (columns, rows) = state.grid.dimensions();
+        let n = state.cells as u32;
+        let chunk = scan_chunk_size(n);
+        let end = scan_range_end(scan_range_start(63, chunk), chunk, n);
+        let last = col_major_to_row_major(end - 1, rows as u32, columns as u32);
+        if end != n || last as usize >= keys[0].size_in_used() as usize / size_of::<u32>() {
+            return Err(GpuError::DeviceReadFailed {
+                what: "one-wait cell key buffer",
+            }
+            .into());
+        }
         let klt = match std::mem::replace(&mut state.phase, Phase::Submitted) {
             Phase::Prepared(klt) => klt,
             phase => {
@@ -280,10 +305,14 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             }
             .into());
         }
+        // Lane zero still holds camera zero's temporal results. Publishing
+        // stereo below replaces it, so capture the survivor count once.
+        let survivors = self.tracker.result(0).tracked().len();
+        let budget = onewait_budget_safe(self.tracker.capacity(), survivors);
         let values = f32::from_bytes(&bytes);
         for (lane, input) in inputs.iter().enumerate() {
             let count = input.positions.len();
-            if count > state.cells {
+            if count > state.cells.min(budget) {
                 return Err(GpuError::DeviceReadFailed {
                     what: "one-wait corner count",
                 }
@@ -352,7 +381,7 @@ impl StereoLaunch {
                 BufferArg::from_raw_parts(temporal_io, temporal_len),
                 BufferArg::from_raw_parts(keys.clone(), keys_len),
                 BufferArg::from_raw_parts(stereo_params.clone(), params_len),
-                BufferArg::from_raw_parts(selected.clone(), 1 + cells * 2),
+                BufferArg::from_raw_parts(selected.clone(), selected_len(cells)),
                 temporal_count,
                 columns,
                 rows,
@@ -371,7 +400,7 @@ impl StereoLaunch {
                 client,
                 CubeCount::Static(count.div_ceil(64) as u32, 1, 1),
                 CubeDim::new_1d(64),
-                BufferArg::from_raw_parts(selected.clone(), 1 + cells * 2),
+                BufferArg::from_raw_parts(selected.clone(), selected_len(cells)),
                 BufferArg::from_raw_parts(stereo_params.clone(), params_len),
                 BufferArg::from_raw_parts(io.clone(), FUSED_RUNS * count),
                 cells,

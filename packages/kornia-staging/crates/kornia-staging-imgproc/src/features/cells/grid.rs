@@ -1,5 +1,6 @@
 //! Detection-cell geometry, eligibility, masks, and private winner keys.
 use super::FAST_BORDER;
+use crate::pyramid::anneal_geom::{cell_grid_cells, cell_grid_x_start, cell_pixel_in_bounds};
 use kornia_image::ImageSize;
 
 /// Margin excluded from the final keypoint set, in pixels.
@@ -145,17 +146,17 @@ impl CellGrid {
     /// Rejects zero or oversized cells, unrepresentable dimensions and occupancy
     /// above [`MAX_CELLS`]. No allocation is performed.
     pub fn new(width: usize, height: usize, cell: usize) -> Result<Self, CellGridError> {
-        if cell == 0 || width < cell || height < cell {
+        if !cell_pixel_in_bounds(width, cell, 0, 0) || !cell_pixel_in_bounds(height, cell, 0, 0) {
             return Err(CellGridError::InvalidGeometry {
                 width,
                 height,
                 cell,
             });
         }
-        let columns = (width / cell)
+        let columns = cell_grid_cells(width, cell)
             .checked_add(1)
             .ok_or(CellGridError::ShapeOverflow)?;
-        let rows = (height / cell)
+        let rows = cell_grid_cells(height, cell)
             .checked_add(1)
             .ok_or(CellGridError::ShapeOverflow)?;
         if rows.saturating_mul(columns) > MAX_CELLS {
@@ -165,14 +166,14 @@ impl CellGrid {
                 ceiling: MAX_CELLS,
             });
         }
-        let x_start: usize = (width % cell) / 2;
-        let y_start: usize = (height % cell) / 2;
+        let x_start: usize = cell_grid_x_start(width, cell);
+        let y_start: usize = cell_grid_x_start(height, cell);
         Ok(Self {
             cell,
             x_start,
-            x_stop: x_start + cell * (width / cell - 1),
+            x_stop: x_start + cell * (columns - 2),
             y_start,
-            y_stop: y_start + cell * (height / cell - 1),
+            y_stop: y_start + cell * (rows - 2),
             columns,
             rows,
         })
@@ -392,6 +393,7 @@ pub enum SelectionStatus {
 }
 
 /// Decode one packed winner, retaining the sentinel as absence.
+#[inline]
 pub fn decode_cell_key(key: u32) -> Option<kornia_imgproc::features::FastCorner> {
     if key == NO_CELL_WINNER {
         return None;
@@ -401,8 +403,7 @@ pub fn decode_cell_key(key: u32) -> Option<kornia_imgproc::features::FastCorner>
             super::anneal_core::unpack_cell_key_x(key) as f32,
             super::anneal_core::unpack_cell_key_y(key) as f32,
         ],
-        response: super::opencv_corner_score(
-            super::anneal_core::unpack_cell_key_score(key) as f32 / 255.0,
-        ),
+        // Packed keys already carry the unnormalized first rejecting score.
+        response: super::anneal_core::unpack_cell_key_score(key) as f32 - 1.0,
     })
 }

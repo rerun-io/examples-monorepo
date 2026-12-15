@@ -6,6 +6,7 @@ use crate::config::VioConfig;
 use crate::frontend::flow::FrontendOptions;
 use crate::{Backend, Divergence, ImageView, MonoRecovery, Vio, VioResult};
 use bytes::{Bytes, BytesMut};
+use kornia_staging_imgproc::pyramid::anneal_geom::ring_next_index;
 use nalgebra::Vector3;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -285,14 +286,17 @@ impl PixelSource {
             loaded[slot] = Some(f);
             *next_frame += 1;
         }
-        let slot = |f: usize| -> Result<&Bytes, String> {
-            (loaded[f % STREAM_SLOTS] == Some(f))
-                .then(|| &bufs[f % STREAM_SLOTS])
+        let slot = |f: usize, index: usize| -> Result<&Bytes, String> {
+            (loaded[index] == Some(f))
+                .then(|| &bufs[index])
                 .ok_or_else(|| format!("stream buffer missed frameset {f}"))
         };
+        let current = frame % STREAM_SLOTS;
         Ok((
-            slot(frame)?,
-            need_next.then(|| slot(frame + 1)).transpose()?,
+            slot(frame, current)?,
+            need_next
+                .then(|| slot(frame + 1, ring_next_index(current, STREAM_SLOTS)))
+                .transpose()?,
         ))
     }
 }

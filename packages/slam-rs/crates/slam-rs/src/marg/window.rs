@@ -7,6 +7,7 @@
 //! `H * delta` (trap 8); omitting either step causes silent drift.
 
 use kornia_staging_algebra::Scalar;
+use kornia_staging_imgproc::anneal_scan::{marg_split_conservation, window_block_end};
 use kornia_staging_sensors::imu::IntegratedImuMeasurement;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -252,31 +253,62 @@ fn split_indices(
 ) -> Result<(BTreeSet<usize>, BTreeSet<usize>), MargError> {
     let mut idx_to_keep: BTreeSet<usize> = BTreeSet::new();
     let mut idx_to_marg: BTreeSet<usize> = BTreeSet::new();
+    // AbsOrderMap also accepts arbitrary usize widths. Only narrow when
+    // every block end is representable by the proven u32 operations.
+    let bounded = u32::try_from(aom.total_size()).is_ok();
+    let mut poses_keep = 0;
+    let mut poses_drop = 0;
+    let mut states_keep = 0;
+    let mut states_vel_only = 0;
+    let mut states_drop_all = 0;
     for (frame_id, start_idx, size) in aom.iter() {
+        let end = if bounded {
+            window_block_end(start_idx as u32, size as u32) as usize
+        } else {
+            start_idx + size
+        };
         match size {
             POSE_SIZE => {
                 let target: &mut BTreeSet<usize> = if schedule.poses_to_marg.contains(&frame_id) {
+                    poses_drop += 1;
                     &mut idx_to_marg
                 } else {
+                    poses_keep += 1;
                     &mut idx_to_keep
                 };
-                target.extend(start_idx..start_idx + POSE_SIZE);
+                target.extend(start_idx..end);
             }
             POSE_VEL_BIAS_SIZE => {
                 if schedule.states_to_marg_all.contains(&frame_id) {
-                    idx_to_marg.extend(start_idx..start_idx + POSE_VEL_BIAS_SIZE);
+                    states_drop_all += 1;
+                    idx_to_marg.extend(start_idx..end);
                 } else if schedule.states_to_marg_vel_bias.contains(&frame_id) {
+                    states_vel_only += 1;
                     idx_to_keep.extend(start_idx..start_idx + POSE_SIZE);
-                    idx_to_marg.extend(start_idx + POSE_SIZE..start_idx + POSE_VEL_BIAS_SIZE);
+                    idx_to_marg.extend(start_idx + POSE_SIZE..end);
                 } else {
                     if frame_id != schedule.last_state_to_marg {
                         return Err(MargError::UnscheduledState { frame_id });
                     }
-                    idx_to_keep.extend(start_idx..start_idx + POSE_VEL_BIAS_SIZE);
+                    states_keep += 1;
+                    idx_to_keep.extend(start_idx..end);
                 }
             }
             // Only pose and full-state block sizes are valid.
             size => return Err(MargError::UnexpectedBlockSize { frame_id, size }),
+        }
+    }
+    if bounded {
+        let total_size = marg_split_conservation(
+            poses_keep,
+            poses_drop,
+            states_keep,
+            states_vel_only,
+            states_drop_all,
+        ) as usize;
+        let cols = idx_to_keep.len() + idx_to_marg.len();
+        if cols != total_size {
+            return Err(MargError::PriorWidthMismatch { cols, total_size });
         }
     }
     Ok((idx_to_keep, idx_to_marg))

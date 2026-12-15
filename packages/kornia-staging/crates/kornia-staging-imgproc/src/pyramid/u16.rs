@@ -1,4 +1,5 @@
 //! Exact integer Gaussian downsampling with reusable row scratch.
+use super::anneal_geom::{pyramid_next_dim, reflect101_composed, reflect101_high, reflect101_low};
 use kornia_image::{Image, ImageError};
 
 const KERNEL: [i32; 5] = [1, 4, 6, 4, 1];
@@ -34,12 +35,14 @@ pub fn pyrdown_floor_u16(src: &Image<u16, 1>, dst: &mut Image<u16, 1>) -> Result
             3,
         ));
     }
-    if dst.width() != src.width() / 2 || dst.height() != src.height() / 2 {
+    if dst.width() != pyramid_next_dim(src.width())
+        || dst.height() != pyramid_next_dim(src.height())
+    {
         return Err(ImageError::InvalidImageSize(
             dst.width(),
             dst.height(),
-            src.width() / 2,
-            src.height() / 2,
+            pyramid_next_dim(src.width()),
+            pyramid_next_dim(src.height()),
         ));
     }
     let mut scratch = vec![0; src.width()];
@@ -112,6 +115,7 @@ unsafe fn filter_row(rows: [&[u16]; 5], band: &mut [i32], out: &mut [u16]) -> (u
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 unsafe fn filter_row(rows: [&[u16]; 5], band: &mut [i32], out: &mut [u16]) -> (usize, usize) {
+    use crate::anneal_scan::{neon_pyr_next_load_end, neon_pyr_out_end};
     use core::arch::aarch64::*;
     let mut x = 0;
     let mut c = 1;
@@ -134,9 +138,11 @@ unsafe fn filter_row(rows: [&[u16]; 5], band: &mut [i32], out: &mut [u16]) -> (u
         }
         // Adjacent windows share eight inputs. Keep even and odd columns
         // in registers so only one new deinterleaving load is needed.
-        if x >= 16 {
+        if x >= 16 && x <= (u32::MAX - 8) as usize {
             let mut current = vld2q_s32(band.as_ptr());
-            while 2 * c + 14 <= x {
+            while neon_pyr_next_load_end(c as u32) as usize <= x
+                && neon_pyr_out_end(c as u32) as usize <= out.len()
+            {
                 let next = vld2q_s32(band.as_ptr().add(2 * c + 6));
                 let sum = kernel(
                     current.0,
@@ -181,14 +187,13 @@ pub(super) fn pyrdown_floor_u16_with_scratch(
 
     // Vertical convolution, one accumulator row per destination row.
     for (r, out_row) in output.chunks_exact_mut(dst_width).enumerate() {
-        let row2: i64 = 2 * r as i64;
-        // `std::abs(2 * r - 2)` and `std::abs(2 * r - 1)`, not `border101`.
-        let rows: [usize; 5] = [
-            (row2 - 2).unsigned_abs() as usize,
-            (row2 - 1).unsigned_abs() as usize,
-            row2 as usize,
-            border101(row2 + 1, src_height as i64) as usize,
-            border101(row2 + 2, src_height as i64) as usize,
+        let row2 = 2 * r;
+        let rows = [
+            reflect101_low(row2, 2),
+            reflect101_low(row2, 1),
+            row2,
+            reflect101_high(row2 + 1, src_height),
+            reflect101_high(row2 + 2, src_height),
         ];
         let [row_m2, row_m1, row_0, row_p1, row_p2] =
             rows.map(|row| &pixels[row * src_width..][..src_width]);
@@ -236,14 +241,9 @@ pub(super) fn pyrdown_floor_u16_with_scratch(
                         + KERNEL[4] * window[4]
                 }
                 None => {
-                    let col2: i64 = 2 * c as i64;
-                    let columns: [usize; 5] = [
-                        (col2 - 2).unsigned_abs() as usize,
-                        (col2 - 1).unsigned_abs() as usize,
-                        col2 as usize,
-                        border101(col2 + 1, src_width as i64) as usize,
-                        border101(col2 + 2, src_width as i64) as usize,
-                    ];
+                    // Floor halving puts the last tap at most one past the edge.
+                    let columns =
+                        [0, 1, 2, 3, 4].map(|k| reflect101_composed(2 * c + k, src_width));
                     KERNEL[0] * band[columns[0]]
                         + KERNEL[1] * band[columns[1]]
                         + KERNEL[2] * band[columns[2]]
@@ -258,14 +258,6 @@ pub(super) fn pyrdown_floor_u16_with_scratch(
         }
     }
 }
-/// High-end reflect-101: `h - 1 - |h - 1 - x|` for non-negative x.
-/// Negative indices instead reflect with absolute value; the formulas are not
-/// interchangeable outside their domains.
-#[inline]
-fn border101(x: i64, h: i64) -> i64 {
-    h - 1 - (h - 1 - x).abs()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,17 +326,16 @@ mod tests {
             // zero against the independent implementation.
             for x in 0..=2 * (n - 1) {
                 assert_eq!(
-                    border101(x, n),
+                    reflect101_high(x as usize, n as usize) as i64,
                     reflect101_naive(x, n),
                     "border101({x}, {n})"
                 );
             }
             for x in -(n - 1)..0 {
-                assert_eq!(x.abs(), reflect101_naive(x, n), "abs({x}) for n = {n}");
-                assert_ne!(
-                    border101(x, n),
+                assert_eq!(
+                    reflect101_low(0, (-x) as usize) as i64,
                     reflect101_naive(x, n),
-                    "border101({x}, {n})"
+                    "abs({x}) for n = {n}"
                 );
             }
         }

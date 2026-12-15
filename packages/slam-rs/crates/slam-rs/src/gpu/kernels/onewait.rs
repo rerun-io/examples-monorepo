@@ -33,11 +33,24 @@ pub(crate) const fn camera_params_start(model: u32) -> usize {
 
 use cubecl::prelude::*;
 use kornia_staging_gpu::kernels::finite::is_finite;
+use kornia_staging_imgproc::anneal_scan::{ping_pong_dst, ping_pong_src};
 
 // 1024 cells = 4 KiB shared mem (<= 16 KiB WebGPU minimum), covering up to 1920x1080/50 and 1920x1920/64.
 pub(crate) const FUSED_SELECT_MAX_CELLS: usize = 1024;
 const WINNER_BITS: usize = FUSED_SELECT_MAX_CELLS.ilog2() as usize + 1;
 const WINNER_MASK: usize = (1 << WINNER_BITS) - 1;
+
+// Runtime device values cannot call the Rust const fn. Keep this in sync
+// with anneal_geom::onewait_budget_safe (compared in gpu_kernels).
+#[cube]
+#[allow(clippy::implicit_saturating_sub)]
+fn onewait_budget_safe_cube(capacity: usize, survivors: usize) -> usize {
+    if survivors < capacity {
+        capacity - survivors
+    } else {
+        0usize
+    }
+}
 
 /// Fused 64-thread workgroup occupancy + selection for grids up to 1024 cells.
 /// Replaces O(cells * count) global reads + 1-thread select + inter-dispatch barrier with one dispatch.
@@ -117,20 +130,21 @@ pub(crate) fn occupancy_and_select(
     // Scan both counts together. At most 1024 winners fit in the low 11 bits,
     // so no prefix carries into the survivor count (at most 262140 KLT tracks).
     // Keep the anneal_scan ping-pong indexing and a single rolled barrier loop.
-    let mut prefix = Shared::<[usize]>::new_slice(128usize);
+    let half = comptime!(ping_pong_src(1, 0) as usize);
+    let mut prefix = Shared::<[usize]>::new_slice(comptime!(ping_pong_dst(0, 63) as usize + 1));
     prefix[unit] = (local_survivors << WINNER_BITS) | count_local;
     sync_cube();
     for step in 0..6usize {
         let offset = 1usize << step;
-        let src = step % 2usize * 64usize;
+        let src = step % 2usize * half;
         let mut sum = prefix[src + unit];
         if unit >= offset {
             sum += prefix[src + unit - offset];
         }
-        prefix[64usize - src + unit] = sum;
+        prefix[half - src + unit] = sum;
         sync_cube();
     }
-    let total = prefix[63usize];
+    let total = prefix[comptime!(ping_pong_dst(5, 63) as usize)];
     let survivors = total >> WINNER_BITS;
     let ratio = params[1usize];
     let skip = is_finite(ratio)
@@ -138,7 +152,7 @@ pub(crate) fn occupancy_and_select(
         && params[2usize] != 0.0f32
         && f32::cast_from(survivors) >= ratio * params[2usize];
     let cap = usize::cast_from(params[3usize]);
-    let budget = select(skip || survivors >= cap, 0usize, cap - survivors);
+    let budget = select(skip, 0usize, onewait_budget_safe_cube(cap, survivors));
     if unit == 0usize {
         selected[0usize] = f32::cast_from(min(total & WINNER_MASK, budget));
     }

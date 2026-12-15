@@ -1,7 +1,7 @@
 //! CPU band scans, candidate caching, and host suppression.
 use super::{
-    BandRequest, CellSelect, CenteredCellError, CornerScan, FastCorner, Occupancy, SelectionStatus,
-    EDGE_THRESHOLD,
+    anneal_core, decode_cell_key, BandRequest, CellSelect, CenteredCellError, CornerScan,
+    FastCorner, Occupancy, SelectionStatus, EDGE_THRESHOLD, NO_CELL_WINNER,
 };
 use kornia_image::{Image, ImageSize};
 use kornia_imgproc::features::{fast_detect_rect_u8, Rect as KorniaRect};
@@ -227,22 +227,32 @@ fn scalar_row(pixels: &[u8], stride: usize, out: &mut [u8], threshold: u8, masks
             pixels
                 [(3 + FAST_RING_ROW[k]) as usize * stride + x + (3 + FAST_RING_COLUMN[k]) as usize]
         };
-        let bright = ring(0).max(ring(8)).min(ring(4).max(ring(12)));
-        let dark = ring(0).min(ring(8)).max(ring(4).min(ring(12)));
         *dst = 0;
-        if bright.saturating_sub(c).max(c.saturating_sub(dark)) <= threshold {
+        if !anneal_core::fast9_cardinal_prefilter(c, ring(0), ring(4), ring(8), ring(12), threshold)
+        {
             continue;
         }
-        for i in 0..16 {
-            let (mut lo, mut hi) = (255, 0);
-            for j in i..i + 9 {
-                let v = ring(j % 16);
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-            *dst = (*dst).max(lo.saturating_sub(c)).max(c.saturating_sub(hi));
-        }
-        if *dst > threshold {
+        *dst = anneal_core::fast9_score_scalar(
+            c,
+            ring(0),
+            ring(1),
+            ring(2),
+            ring(3),
+            ring(4),
+            ring(5),
+            ring(6),
+            ring(7),
+            ring(8),
+            ring(9),
+            ring(10),
+            ring(11),
+            ring(12),
+            ring(13),
+            ring(14),
+            ring(15),
+            threshold,
+        );
+        if *dst != 0 {
             masks[x / 32] |= 1 << (x % 32);
         }
     }
@@ -258,7 +268,7 @@ impl Tile {
         filter_end: usize,
         threshold: u8,
         simd: bool,
-    ) -> Option<FastCorner> {
+    ) -> u32 {
         let [width, height] = size;
         let [x, y] = origin;
         let n = select.grid.cell - 6;
@@ -299,7 +309,15 @@ impl Tile {
                     let px = x + col + 3;
                     if px < filter_end {
                         let lane = (px - 3) % 16;
-                        if (lane != 0 && s <= raw[col]) || (lane != 15 && s <= raw[col + 2]) {
+                        if anneal_core::kept_score_lane(
+                            s.into(),
+                            raw[col].into(),
+                            raw[col + 2].into(),
+                            lane as u32,
+                            true,
+                            true,
+                        ) == 0
+                        {
                             continue;
                         }
                     }
@@ -309,21 +327,30 @@ impl Tile {
             }
         }
         let mut best = threshold;
-        let mut winner = None;
+        let mut winner = NO_CELL_WINNER;
         let scores = &self.scores;
         for &i in &self.candidates {
             let s = scores[i];
-            if s <= best || s <= scores[i - 1] || s <= scores[i + 1] {
+            if s <= best {
                 continue;
             }
-            if [i - pitch, i + pitch]
-                .into_iter()
-                .any(|j| s <= scores[j - 1].max(scores[j]).max(scores[j + 1]))
-            {
+            let (above, below) = (i - pitch, i + pitch);
+            if !anneal_core::nms_3x3_strict(
+                s.into(),
+                scores[above - 1].into(),
+                scores[above].into(),
+                scores[above + 1].into(),
+                scores[i - 1].into(),
+                scores[i + 1].into(),
+                scores[below - 1].into(),
+                scores[below].into(),
+                scores[below + 1].into(),
+            ) {
                 continue;
             }
-            let px = (x + i % pitch + 2) as f32;
-            let py = (y + i / pitch + 2) as f32;
+            let column = x + i % pitch + 2;
+            let row = y + i / pitch + 2;
+            let (px, py) = (column as f32, row as f32);
             if px < EDGE_THRESHOLD
                 || py < EDGE_THRESHOLD
                 || px >= width as f32 - EDGE_THRESHOLD - 1.
@@ -337,10 +364,7 @@ impl Tile {
                 continue;
             }
             best = s;
-            winner = Some(FastCorner {
-                xy: [px, py],
-                response: f32::from(s - 1),
-            });
+            winner = anneal_core::pack_cell_key(column as u32, row as u32, s.into());
         }
         winner
     }
@@ -499,14 +523,20 @@ impl CpuCornerScan {
                     }
                 }
                 // Lower scores cannot suppress a survivor of the high pass.
-                let mut pass = threshold.max(FAST_PASS1_THRESHOLD);
-                loop {
-                    *slot = tile.winner([x, y], size, select, filter_end, pass, simd);
-                    if slot.is_some() || pass == threshold {
-                        break;
-                    }
-                    pass = threshold;
+                let cutoff = threshold.max(FAST_PASS1_THRESHOLD);
+                let mut key = tile.winner([x, y], size, select, filter_end, cutoff, simd);
+                // The sentinel decodes to score zero. The strongest omitted lane
+                // can score at most the cutoff, including a tie at the cutoff.
+                if threshold < cutoff
+                    && !anneal_core::two_tier_dominance(
+                        anneal_core::unpack_cell_key_score(key),
+                        cutoff.into(),
+                        cutoff.into(),
+                    )
+                {
+                    key = tile.winner([x, y], size, select, filter_end, threshold, simd);
                 }
+                *slot = decode_cell_key(key);
             }
         };
         if bands > 1 {
@@ -625,6 +655,28 @@ impl CornerScan for CpuCornerScan {
 #[inline]
 pub fn opencv_corner_score(normalized: f32) -> f32 {
     (normalized * 255.0).round() - 1.0
+}
+
+#[test]
+fn cutoff_ties_use_row_order_and_a_stronger_late_peak_wins() {
+    let select = CellSelect {
+        grid: super::CellGrid::new(64, 64, 64).unwrap(),
+        threshold: 5,
+        safe_radius: 0.,
+    };
+    let mut pixels = vec![0; 64 * 64];
+    // Isolated bright pixels have a FAST score equal to their intensity.
+    pixels[24 * 64 + 38] = 32;
+    let mut cpu = CpuCornerScan::default();
+    let mut winners = Vec::new();
+    for (intensity, xy) in [(32, [38., 24.]), (33, [24., 38.])] {
+        pixels[38 * 64 + 24] = intensity;
+        cpu.select_cells_u8(&pixels, 64, 64, &select, None, &mut winners)
+            .unwrap();
+        let corner = winners[0].unwrap();
+        assert_eq!(corner.xy, xy);
+        assert_eq!(corner.response, f32::from(intensity - 1));
+    }
 }
 
 #[test]
