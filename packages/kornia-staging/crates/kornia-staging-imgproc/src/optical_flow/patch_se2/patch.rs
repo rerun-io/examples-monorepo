@@ -6,9 +6,7 @@
 //! Jacobian column. The product-rule correction is required for the right warp.
 //!
 //! Builds write into caller-owned structure-of-arrays storage.
-//! The largest temporary is a 3x3 matrix plus a 3-vector, avoiding a full patch
-//! Jacobian in temporary storage. Residual sampling warps one tap at a time,
-//! avoiding a transient transformed-pattern matrix.
+//! Dense Pattern51 templates share a small interpolation grid between gradients.
 
 use nalgebra::Matrix3;
 
@@ -37,18 +35,44 @@ pub(crate) fn build_patch_group<P: Pattern>(
     let row_stride = 4 * P::SIZE;
     let pos_x = F32x4(positions.map(|p| p[0]));
     let pos_y = F32x4(positions.map(|p| p[1]));
-    for (tap, &[x, y]) in P::OFFSETS.iter().take(P::SIZE).enumerate() {
-        let (raw, [gx, gy], valid) =
-            sample_group::<true>(source, pos_x + F32x4::splat(x), pos_y + F32x4::splat(y));
-        let rows = [gx, gy, gx * F32x4::splat(-y) + gy * F32x4::splat(x)];
-        raw.store(&mut data[4 * tap..]);
-        sum = sum + F32x4::select(valid, raw, F32x4::ZERO);
-        count = count + F32x4(valid.map(|ok| if ok { 1.0 } else { 0.0 }));
-        for row in 0..3 {
-            let values = F32x4::select(valid, rows[row], F32x4::ZERO);
-            values.store(&mut jacobian[row * row_stride + 4 * tap..]);
-            // A masked tap must leave even a negative-zero accumulator unchanged.
-            grad_sum[row] = F32x4::select(valid, grad_sum[row] + values, grad_sum[row]);
+    let mut accumulate =
+        |tap: usize, [x, y]: [f32; 2], raw: F32x4, gx: F32x4, gy: F32x4, valid: [bool; 4]| {
+            let rows = [gx, gy, gx * F32x4::splat(-y) + gy * F32x4::splat(x)];
+            raw.store(&mut data[4 * tap..]);
+            sum = sum + F32x4::select(valid, raw, F32x4::ZERO);
+            count = count + F32x4(valid.map(|ok| if ok { 1.0 } else { 0.0 }));
+            for row in 0..3 {
+                let values = F32x4::select(valid, rows[row], F32x4::ZERO);
+                values.store(&mut jacobian[row * row_stride + 4 * tap..]);
+                // A masked tap must leave even a negative-zero accumulator unchanged.
+                grad_sum[row] = F32x4::select(valid, grad_sum[row] + values, grad_sum[row]);
+            }
+        };
+    // Pattern51 has unit spacing. Each gradient uses the same interpolated
+    // values as its neighbours. Sample the 8x8 box plus a one-pixel halo
+    // once instead of interpolating five times at each of the 52 taps.
+    if let Some(grid) = template_grid::<P>(source, positions) {
+        let indices = &const {
+            let mut indices = [0usize; 52];
+            let mut i = 0;
+            while i < 52 {
+                let [x, y] = super::Pattern51::OFFSETS[i];
+                indices[i] = (y + 4.5) as usize * 10 + (x + 4.5) as usize;
+                i += 1;
+            }
+            indices
+        };
+        for (tap, &[x, y]) in P::OFFSETS.iter().enumerate() {
+            let i = indices[tap];
+            let gx = F32x4::splat(0.5) * (grid[i + 1] - grid[i - 1]);
+            let gy = F32x4::splat(0.5) * (grid[i + 10] - grid[i - 10]);
+            accumulate(tap, [x, y], grid[i], gx, gy, [true; 4]);
+        }
+    } else {
+        for (tap, &[x, y]) in P::OFFSETS.iter().take(P::SIZE).enumerate() {
+            let (raw, [gx, gy], valid) =
+                sample_group::<true>(source, pos_x + F32x4::splat(x), pos_y + F32x4::splat(y));
+            accumulate(tap, [x, y], raw, gx, gy, valid);
         }
     }
     let positive = std::array::from_fn(|lane| sum.0[lane] > 0.0 && count.0[lane] > 0.0);
@@ -72,7 +96,8 @@ pub(crate) fn build_patch_group<P: Pattern>(
         }
         F32x4::select(valid, raw * mean_inv, raw).store(&mut data[4 * tap..]);
         for col in 0..3 {
-            for row in 0..3 {
+            // LDLT reads only the lower triangle.
+            for row in col..3 {
                 h[row][col] = h[row][col] + rows[col] * rows[row];
             }
         }
@@ -106,11 +131,70 @@ pub(crate) fn build_patch_group<P: Pattern>(
     )
 }
 
+// The largest coordinate has the coarsest f32 spacing. If adding
+// 3.5 is exact there, every smaller half-integer offset is exact too.
+// This matters near powers of two where a rounded tap can change weights.
+#[inline]
+fn interior_axis(p: f32, limit: usize) -> bool {
+    p >= 5.5
+        && limit <= 1 << 23
+        && p + 3.5 < limit as f32 - 3.
+        && f64::from(p + 3.5) == f64::from(p) + 3.5
+}
+
+#[inline]
+fn template_grid<P: Pattern>(image: U16View<'_>, positions: [[f32; 2]; 4]) -> Option<[F32x4; 100]> {
+    if std::any::TypeId::of::<P>() != std::any::TypeId::of::<super::Pattern51>()
+        || !positions
+            .iter()
+            .all(|&[x, y]| interior_axis(x, image.width) && interior_axis(y, image.height))
+    {
+        return None;
+    }
+    let x = F32x4(positions.map(|p| p[0]));
+    let y = F32x4(positions.map(|p| p[1]));
+    let (starts, dx, dy, _) = stencil(image, x - F32x4::splat(3.5), y - F32x4::splat(3.5));
+    let wx = F32x4::splat(1.) - dx;
+    let wy = F32x4::splat(1.) - dy;
+    let (a, b, c, d) = (wx * wy, wx * dy, dx * wy, dx * dy);
+    let row = |r: usize| {
+        let load = |col: usize| {
+            let offset = r * image.width + col;
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            // SAFETY: interior_axis bounds the 11x11 footprint. The last
+            // four-pixel load starts at column seven of row ten.
+            #[allow(unsafe_code)]
+            unsafe {
+                super::vector::template_row(image.pixels.as_ptr().add(offset), starts)
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            std::array::from_fn::<_, 4, _>(|k| {
+                F32x4(starts.map(|i| f32::from(image.pixels[i + offset + k])))
+            })
+        };
+        let [p0, p1, p2, p3] = load(0);
+        let [p4, p5, p6, p7] = load(4);
+        let [_, p8, p9, p10] = load(7);
+        [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10]
+    };
+    let mut grid = [F32x4::ZERO; 100];
+    let mut top = row(0);
+    for (r, out) in grid.as_chunks_mut::<10>().0.iter_mut().enumerate() {
+        let bottom = row(r + 1);
+        for i in 0..10 {
+            out[i] = a * top[i] + b * bottom[i] + c * top[i + 1] + d * bottom[i + 1];
+        }
+        top = bottom;
+    }
+    Some(grid)
+}
+
 /// Two-pixel patch border, keeping taps and their gradient stencils inside the image.
 pub const PATCH_BORDER: f32 = 2.0;
 
 /// Compact one SIMD lane once per pyramid level. Each KLT iteration then
 /// reads consecutive template values and one vector per Jacobian column.
+#[derive(Debug, Clone)]
 pub(crate) struct LevelPatch {
     data: [f32; super::MAX_PATTERN_SIZE],
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -119,16 +203,18 @@ pub(crate) struct LevelPatch {
 }
 
 impl LevelPatch {
+    pub const EMPTY: Self = Self {
+        data: [0.; super::MAX_PATTERN_SIZE],
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        complete: true,
+        columns: [F32x4::ZERO; super::MAX_PATTERN_SIZE],
+    };
+
     pub fn new<P: Pattern>(data: &[f32], factor: &[f32]) -> Self {
         let n = P::SIZE;
         let data = &data[..4 * n - 3];
         let factor = &factor[..12 * n - 3];
-        let mut patch = Self {
-            data: [0.; super::MAX_PATTERN_SIZE],
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            complete: true,
-            columns: [F32x4::ZERO; super::MAX_PATTERN_SIZE],
-        };
+        let mut patch = Self::EMPTY;
         for tap in 0..n {
             patch.data[tap] = data[4 * tap];
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -143,6 +229,63 @@ impl LevelPatch {
             ]);
         }
         patch
+    }
+
+    /// Feed each normalized vector straight into the three ordered dot products.
+    pub fn step<P: Pattern>(
+        &self,
+        source: U16View<'_>,
+        transform: &AffineCompact2<f32>,
+    ) -> Option<[f32; 3]> {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if P::SIZE == 52
+            && source.width >= 2
+            && source.height >= 2
+            && source.width.max(source.height) <= 1 << 24
+            && source.pixels.len() <= i32::MAX as usize
+            && super::vector::available()
+        {
+            // The extrema of each affine coordinate over the pattern box
+            // occur at its corners. Bound them in the same f32 operation order
+            // as the vector projection, including the final translation.
+            let radius = const {
+                let mut r = 0f32;
+                let mut i = 0;
+                while i < P::SIZE {
+                    r = r.max(P::OFFSETS[i][0].abs()).max(P::OFFSETS[i][1].abs());
+                    i += 1;
+                }
+                r
+            };
+            let inside = |a: f32, b: f32, t: f32, limit: usize| {
+                let span = a.abs() * radius + b.abs() * radius;
+                t - span >= 2. && t + span < limit as f32 - 3.
+            };
+            let [a, b, c, d, x, y] = transform.coefficients();
+            let mut sum = F32x4::ZERO;
+            let emit = |base: usize, r: [f32; 4]| {
+                for (i, v) in r.into_iter().enumerate() {
+                    sum = sum + self.columns[base + i] * F32x4::splat(v);
+                }
+            };
+            #[allow(unsafe_code)]
+            // SAFETY: NEON baseline or AVX2 detected, dense image fits signed offsets, dimensions
+            // are exact and all 52 taps are present. Only a fully bounded box
+            // can omit lane checks. NaN and infinite extrema fail the bounds.
+            let ok = unsafe {
+                if self.complete && inside(a, b, x, source.width) && inside(c, d, y, source.height)
+                {
+                    super::vector::residual::<P, true>(&self.data, source, transform, emit)
+                } else {
+                    super::vector::residual::<P, false>(&self.data, source, transform, emit)
+                }
+            };
+            return ok.then_some([sum.0[0], sum.0[1], sum.0[2]]);
+        }
+
+        let mut residual = [0.; super::MAX_PATTERN_SIZE];
+        super::patch_residual_taps::<P>(self, source, transform, &mut residual)
+            .then(|| self.increment::<P>(&residual))
     }
 
     /// Use independent lanes for the three rows to preserve tap order.
@@ -173,44 +316,6 @@ pub(crate) fn patch_residual_taps<P: Pattern>(
     residual: &mut [f32],
 ) -> bool {
     let data = &patch.data;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if P::SIZE == 52
-        && source.width >= 2
-        && source.height >= 2
-        && source.width.max(source.height) <= 1 << 24
-        && source.pixels.len() <= i32::MAX as usize
-        && super::vector::available()
-    {
-        // The extrema of each affine coordinate over the pattern box
-        // occur at its corners. Bound them in the same f32 operation order
-        // as the vector projection, including the final translation.
-        let radius = const {
-            let mut r = 0f32;
-            let mut i = 0;
-            while i < P::SIZE {
-                r = r.max(P::OFFSETS[i][0].abs()).max(P::OFFSETS[i][1].abs());
-                i += 1;
-            }
-            r
-        };
-        let inside = |a: f32, b: f32, t: f32, limit: usize| {
-            let span = a.abs() * radius + b.abs() * radius;
-            t - span >= 2. && t + span < limit as f32 - 3.
-        };
-        let [a, b, c, d, x, y] = transform.coefficients();
-        // SAFETY: NEON baseline or AVX2 detected, dense image fits signed offsets, dimensions
-        // are exact and all 52 taps are present. Only a fully bounded box
-        // can omit lane checks. NaN and infinite extrema fail the bounds.
-        #[allow(unsafe_code)]
-        return unsafe {
-            let out = &mut residual[..52];
-            if patch.complete && inside(a, b, x, source.width) && inside(c, d, y, source.height) {
-                super::vector::residual::<P, true>(data, source, transform, out)
-            } else {
-                super::vector::residual::<P, false>(data, source, transform, out)
-            }
-        };
-    }
     let warp = transform.coefficients().map(F32x4::splat);
     let mut sum = 0.0;
     let mut count = 0;
@@ -293,14 +398,14 @@ pub(crate) fn sample_group<const GRAD: bool>(
     let weights = [ddx * ddy, ddx * dy, dx * ddy, dx * dy];
     // Borrow dense pixels once for the whole stencil.
     let pixels = image.pixels;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let rows: [_; 4] = std::array::from_fn(|y| {
         // SAFETY: stencil() provides a full 4x4 window even for rejected lanes.
-        unsafe { super::neon::template_row(pixels.as_ptr().add(y * image.width), starts) }
+        unsafe { super::vector::template_row(pixels.as_ptr().add(y * image.width), starts) }
     });
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let pixel = |ox: usize, oy: usize| rows[oy][ox];
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let pixel = |ox: usize, oy: usize| {
         F32x4(std::array::from_fn(|lane| {
             let offset = starts[lane] + oy * image.width + ox;
@@ -470,17 +575,33 @@ mod tests {
                 template[..missing].fill(-1.);
                 let mut expected = [1.; 52];
                 let ok = patch_residual::<P, _>(&template, 1, &image, &warp, &mut expected);
+                let patch = LevelPatch {
+                    data: template,
+                    complete: missing == 0,
+                    columns: std::array::from_fn(|i| {
+                        F32x4([i as f32, 1., (i as f32 - 17.) * 0.25, 0.])
+                    }),
+                };
+                assert_eq!(
+                    patch.step::<P>(image, &warp).map(|v| v.map(f32::to_bits)),
+                    ok.then(|| patch.increment::<P>(&expected).map(f32::to_bits))
+                );
                 let mut actual = [f32::NAN; 52];
                 // SAFETY: dense 79x61 image, full buffers and baseline NEON or detected AVX2.
-                let result =
-                    unsafe { vector::residual::<P, false>(&template, image, &warp, &mut actual) };
+                let result = unsafe {
+                    vector::residual::<P, false>(&template, image, &warp, |base, r| {
+                        actual[base..base + 4].copy_from_slice(&r)
+                    })
+                };
                 assert_eq!(result, ok);
                 assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
                 if translation == [38.71, 29.13] && missing == 0 {
                     actual.fill(f32::NAN);
                     // SAFETY: same buffers, complete template and all taps within 12 px of centre.
                     let result = unsafe {
-                        vector::residual::<P, true>(&template, image, &warp, &mut actual)
+                        vector::residual::<P, true>(&template, image, &warp, |base, r| {
+                            actual[base..base + 4].copy_from_slice(&r)
+                        })
                     };
                     assert_eq!(result, ok);
                     assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));

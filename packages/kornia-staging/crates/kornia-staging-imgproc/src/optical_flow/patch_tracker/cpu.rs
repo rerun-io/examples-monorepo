@@ -1,9 +1,7 @@
 //! Reusable memory for one forward/backward pass.
 use super::*;
 use crate::interpolation::U16View;
-use crate::optical_flow::patch_se2::{
-    patch_residual_taps, se2_exp, LevelPatch, Pattern, MAX_PATTERN_SIZE,
-};
+use crate::optical_flow::patch_se2::{se2_exp, Pattern};
 use crate::pyramid::PyramidPlanU16;
 use nalgebra::{Matrix2, Vector3};
 use rayon::ThreadPool;
@@ -439,58 +437,39 @@ fn track_point_at_level<P: Pattern>(
     transform: &mut AffineCompact2f,
     steps: &TrackingSteps,
 ) -> bool {
-    let mut residual: [f32; MAX_PATTERN_SIZE] = [0.0; MAX_PATTERN_SIZE];
-    let data_offset: usize = patches.data_offset(level, index);
-    let jacobian_offset: usize = patches.jacobian_offset(level, index);
-    let patch = LevelPatch::new::<P>(
-        &patches.data[data_offset..],
-        &patches.h_inv_jt[jacobian_offset..],
-    );
-    let mut patch_valid: bool = true;
+    let patch = patches.patch(level, index);
 
     for _ in 0..steps.max_iterations {
-        if !patch_valid {
-            // `for (iteration = 0; patch_valid &&...)`, as a no-op.
-            continue;
+        let Some(delta) = patch.step::<P>(image, transform) else {
+            return false;
+        };
+        let increment: Vector3<f32> = -Vector3::from(delta);
+
+        if !increment
+            .iter()
+            .all(|v| v.abs() < MAX_INCREMENT_INFINITY_NORM)
+        {
+            return false;
         }
-
-        patch_valid &= patch_residual_taps::<P>(&patch, image, transform, &mut residual);
-
-        if patch_valid {
-            let increment: Vector3<f32> = -Vector3::from(patch.increment::<P>(&residual));
-
-            patch_valid &= increment.iter().all(|value| value.is_finite());
-            // Fold absolute coefficients from element zero, retaining a left-hand NaN.
-            let mut infinity_norm: f32 = increment[0].abs();
-            for row in 1..3 {
-                let candidate: f32 = increment[row].abs();
-                if infinity_norm < candidate {
-                    infinity_norm = candidate;
-                }
-            }
-            patch_valid &= infinity_norm < MAX_INCREMENT_INFINITY_NORM;
-
-            if patch_valid {
-                *transform = transform.compose(&steps.warp(increment.as_ref()));
-                patch_valid &= image.in_bounds(
-                    transform.translation[0],
-                    transform.translation[1],
-                    FILTER_MARGIN,
-                );
-                // Keep the accepted update and all existing validity checks.
-                // SIMD samples taps of this point, so no other point waits for it.
-                if steps.exit_step_px.is_some_and(|threshold| {
-                    increment[0] * increment[0] + increment[1] * increment[1]
-                        < threshold * threshold
-                        && increment[2].abs() * 4.0 < threshold
-                }) {
-                    break;
-                }
-            }
+        *transform = transform.compose(&steps.warp(increment.as_ref()));
+        if !image.in_bounds(
+            transform.translation[0],
+            transform.translation[1],
+            FILTER_MARGIN,
+        ) {
+            return false;
+        }
+        // Keep the accepted update and all existing validity checks.
+        // SIMD samples taps of this point, so no other point waits for it.
+        if steps.exit_step_px.is_some_and(|threshold| {
+            increment[0] * increment[0] + increment[1] * increment[1] < threshold * threshold
+                && increment[2].abs() * 4.0 < threshold
+        }) {
+            break;
         }
     }
 
-    patch_valid
+    true
 }
 
 #[test]

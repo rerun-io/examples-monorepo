@@ -39,10 +39,11 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
     data: &[f32],
     image: U16View<'_>,
     transform: &AffineCompact2f,
-    out: &mut [f32],
+    mut emit: impl FnMut(usize, [f32; 4]),
 ) -> bool {
     let [a, b, c, d, x, y] = transform.coefficients();
     let mut sum = 0.;
+    let mut out = [0.; 52];
     // SAFETY: baseline NEON. Each of the 13 blocks has four offsets, template
     // values and output slots. The caller bounds the image and interior box.
     unsafe {
@@ -103,7 +104,9 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
             sum += vgetq_lane_f32::<3>(raw);
         }
         if sum < f32::EPSILON {
-            out[..52].fill(0.);
+            for i in (0..52).step_by(4) {
+                emit(i, [0.; 4]);
+            }
             return false;
         }
         let count = if INTERIOR { 52 } else { vaddvq_u32(counts) };
@@ -121,7 +124,10 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
                 used = vsubq_u32(used, valid);
                 vbslq_f32(valid, norm, zero)
             };
-            vst1q_f32(dst, residual);
+            emit(
+                4 * block,
+                core::mem::transmute::<float32x4_t, [f32; 4]>(residual),
+            );
         }
         INTERIOR || vaddvq_u32(used) > 26
     }

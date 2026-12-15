@@ -1,6 +1,6 @@
 //! Eight warped taps per gather pair. Each 32-bit read holds adjacent u16 pixels.
 #![allow(unsafe_code)]
-use super::{AffineCompact2f, Pattern};
+use super::{simd::F32x4, AffineCompact2f, Pattern};
 use crate::interpolation::U16View;
 use core::arch::x86_64::*;
 #[inline]
@@ -15,7 +15,7 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
     data: &[f32],
     image: U16View<'_>,
     transform: &AffineCompact2f,
-    out: &mut [f32],
+    mut emit: impl FnMut(usize, [f32; 4]),
 ) -> bool {
     // Split the fixed pattern into contiguous vector loads at compile time.
     let axes = &const {
@@ -35,9 +35,10 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
     let limit_x = _mm256_set1_ps(image.width as f32 - 3.);
     let limit_y = _mm256_set1_ps(image.height as f32 - 3.);
     let pitch = _mm256_set1_epi32(image.width as i32);
-    let mut values = [0f32; 52];
+    let mut values = [zero; 7];
     let mut masks = [zero; 7];
     let mut count = 0;
+    let mut sum = 0.;
     let starts = [0, 8, 16, 24, 32, 40, 44];
     for (block, base) in starts.into_iter().enumerate() {
         // SAFETY: each eight-tap window ends at or before tap 52.
@@ -91,22 +92,31 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
         let term = |u, v, p| _mm256_mul_ps(_mm256_mul_ps(u, v), p);
         let top = _mm256_add_ps(term(wx, wy, a), term(wx, dy, b));
         let value = _mm256_add_ps(_mm256_add_ps(top, term(dx, wy, c)), term(dx, dy, d));
-        // SAFETY: largest base is 44, leaving eight f32s.
-        unsafe {
-            _mm256_storeu_ps(values.as_mut_ptr().add(base), _mm256_and_ps(valid, value));
+        let raw = _mm256_and_ps(valid, value);
+        values[block] = raw;
+        // Start the ordered sum while later gathers are still in flight.
+        // SAFETY: the register holds exactly eight f32 lanes.
+        let lanes = unsafe { core::mem::transmute::<__m256, [f32; 8]>(raw) };
+        if base != 44 {
+            for &v in &lanes[..4] {
+                sum += v;
+            }
+        }
+        for &v in &lanes[4..] {
+            sum += v;
         }
     }
-    let sum = values.iter().copied().sum::<f32>();
     if sum < f32::EPSILON {
-        out[..52].fill(0.);
+        for i in (0..52).step_by(4) {
+            emit(i, [0.; 4]);
+        }
         return false;
     }
     let mut used = 0;
     for (block, base) in starts.into_iter().enumerate() {
         // SAFETY: caller checked the 52-tap template, base+8 <= 52.
         let stored = unsafe { _mm256_loadu_ps(data.as_ptr().add(base)) };
-        // SAFETY: base+8 <= 52.
-        let raw = unsafe { _mm256_loadu_ps(values.as_ptr().add(base)) };
+        let raw = values[block];
         let norm = _mm256_sub_ps(
             _mm256_div_ps(
                 _mm256_mul_ps(_mm256_set1_ps(count as f32), raw),
@@ -120,10 +130,39 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
             _mm256_and_ps(masks[block], _mm256_cmp_ps::<_CMP_GE_OQ>(stored, zero))
         };
         used += (_mm256_movemask_ps(valid) & if base == 44 { 0xf0 } else { 0xff }).count_ones();
-        // SAFETY: output covers all 52 taps.
-        unsafe {
-            _mm256_storeu_ps(out.as_mut_ptr().add(base), _mm256_and_ps(valid, norm));
+        // SAFETY: the register holds two blocks of four f32 lanes.
+        let [lo, hi] =
+            unsafe { core::mem::transmute::<__m256, [[f32; 4]; 2]>(_mm256_and_ps(valid, norm)) };
+        if base != 44 {
+            emit(base, lo);
         }
+        emit(base + 4, hi);
     }
     used > 26
+}
+
+// Four independent points. SSE2 is baseline even without AVX2.
+#[inline]
+pub(super) unsafe fn template_row(pixels: *const u16, starts: [usize; 4]) -> [F32x4; 4] {
+    // SAFETY: each start admits four consecutive u16 pixels. Unpack
+    // the 4x4 tile before zero extension to keep point order.
+    unsafe {
+        let [a, b, c, d] = starts.map(|i| _mm_loadl_epi64(pixels.add(i).cast()));
+        let ab = _mm_unpacklo_epi16(a, b);
+        let cd = _mm_unpacklo_epi16(c, d);
+        let left = _mm_unpacklo_epi32(ab, cd);
+        let right = _mm_unpackhi_epi32(ab, cd);
+        let zero = _mm_setzero_si128();
+        [
+            _mm_unpacklo_epi16(left, zero),
+            _mm_unpackhi_epi16(left, zero),
+            _mm_unpacklo_epi16(right, zero),
+            _mm_unpackhi_epi16(right, zero),
+        ]
+        .map(|column| {
+            F32x4(core::mem::transmute::<__m128, [f32; 4]>(_mm_cvtepi32_ps(
+                column,
+            )))
+        })
+    }
 }

@@ -168,12 +168,26 @@ impl PyramidPlanU16 {
             });
         }
         self.generation = BuildGeneration::next();
-        self.levels[0]
-            .as_slice_mut()
-            .copy_from_slice(source.as_slice());
-        for level in 1..self.levels.len() {
-            let (lower, upper) = self.levels.split_at_mut(level);
-            pyrdown_floor_u16_with_scratch(&lower[level - 1], &mut upper[0], &mut self.scratch);
+        let (base, reduced) = self.levels.split_at_mut(1);
+        let mut copy = || base[0].as_slice_mut().copy_from_slice(source.as_slice());
+        // Read the first reduction directly from the source. In the caller's
+        // pool a second worker can copy level zero while the levels build.
+        let parallel = !self.scratch.is_empty()
+            && source.as_slice().len() >= 256 * 1024
+            && rayon::current_thread_index().is_some()
+            && rayon::current_num_threads() > 1;
+        let reduce = || {
+            let mut input = source;
+            for output in reduced {
+                pyrdown_floor_u16_with_scratch(input, output, &mut self.scratch);
+                input = output;
+            }
+        };
+        if parallel {
+            rayon::join(reduce, copy);
+        } else {
+            copy();
+            reduce();
         }
         Ok(())
     }

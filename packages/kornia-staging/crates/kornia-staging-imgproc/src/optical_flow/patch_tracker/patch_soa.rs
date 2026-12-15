@@ -1,16 +1,15 @@
-//! Source patches in groups of four: `[group][level][row][tap][lane]`.
+//! Source patches in groups of four: `[group][level][lane]`.
 
 use super::{check_patch_inputs, checked_patch_shape, PointsSoA, TrackerError, MAX_LEVELS};
 use crate::interpolation::U16View;
-use crate::optical_flow::patch_se2::build_patch_group;
-use crate::optical_flow::patch_se2::Pattern;
+use crate::optical_flow::patch_se2::{build_patch_group, LevelPatch, Pattern, MAX_PATTERN_SIZE};
 use crate::pyramid::PyramidPlanU16;
 use rayon::ThreadPool;
 use std::sync::Arc;
 
 /// One camera's source patches for every pyramid level, in structure-of-arrays form.
 ///
-/// Four adjacent patches share contiguous taps. All levels of a group are
+/// Four adjacent patches are built together. All levels of a group are
 /// contiguous, so builds split over point groups and tracking reuses nearby
 /// cache lines. Capacity is fixed; the per-frame path never allocates.
 #[derive(Debug, Clone)]
@@ -20,10 +19,8 @@ pub struct PatchSoA<P: Pattern> {
     len: usize,
     /// Source position at level 0, one per patch.
     positions: PointsSoA,
-    /// `data[((group * num_levels + level) * P::SIZE + tap) * 4 + lane]`.
-    pub(super) data: Vec<f32>,
-    /// `h_inv_jt[(((group * num_levels + level) * 3 + row) * P::SIZE + tap) * 4 + lane]`.
-    pub(super) h_inv_jt: Vec<f32>,
+    /// Compact once at build time for both backward tracking and the next forward pass.
+    patches: Vec<LevelPatch>,
     /// `valid[(group * num_levels + level) * 4 + lane]`.
     valid: Vec<bool>,
     /// Workers [`PatchSoA::build`] spreads the groups over; `None` builds
@@ -58,14 +55,14 @@ impl<P: Pattern> PatchSoA<P> {
     pub fn new(capacity: usize, num_levels: usize) -> Result<Self, TrackerError> {
         checked_patch_shape(capacity, num_levels, P::SIZE)?;
         let padded_capacity = capacity.div_ceil(4) * 4;
-        let (flags, taps) = checked_patch_shape(padded_capacity, num_levels, P::SIZE)?;
-        let jacobians: usize = taps
-            .checked_mul(3)
-            .ok_or(TrackerError::BufferShapeOverflow {
+        let (flags, _) = checked_patch_shape(padded_capacity, num_levels, P::SIZE)?;
+        std::alloc::Layout::array::<LevelPatch>(flags).map_err(|_| {
+            TrackerError::BufferShapeOverflow {
                 capacity,
                 num_levels,
                 taps: P::SIZE,
-            })?;
+            }
+        })?;
         let mut positions: PointsSoA = PointsSoA::with_capacity(capacity);
         positions.resize(capacity);
         Ok(Self {
@@ -73,8 +70,7 @@ impl<P: Pattern> PatchSoA<P> {
             num_levels,
             len: 0,
             positions,
-            data: vec![0.0; taps],
-            h_inv_jt: vec![0.0; jacobians],
+            patches: vec![LevelPatch::EMPTY; flags],
             valid: vec![false; flags],
             pool: None,
             pattern: std::marker::PhantomData,
@@ -100,17 +96,9 @@ impl<P: Pattern> PatchSoA<P> {
         self.valid[(patch / 4 * self.num_levels + level) * 4 + patch % 4]
     }
 
-    /// Offset of tap 0 of one patch's data; taps are four floats apart.
     #[inline]
-    pub(super) fn data_offset(&self, level: usize, patch: usize) -> usize {
-        (patch / 4 * self.num_levels + level) * P::SIZE * 4 + patch % 4
-    }
-
-    /// Offset of row 0, tap 0 of one patch's `H^-1 J^T`; rows are
-    /// `P::SIZE * 4` apart and taps four floats apart.
-    #[inline]
-    pub(super) fn jacobian_offset(&self, level: usize, patch: usize) -> usize {
-        (patch / 4 * self.num_levels + level) * 3 * P::SIZE * 4 + patch % 4
+    pub(super) fn patch(&self, level: usize, index: usize) -> &LevelPatch {
+        &self.patches[(index / 4 * self.num_levels + level) * 4 + index % 4]
     }
 }
 
@@ -119,7 +107,7 @@ impl<P: Pattern> PatchSoA<P> {
     ///
     /// One patch per entry of `positions`, at `position / (1 << level)` — the
     /// Source position divided by the pyramid scale.
-    /// [`build_patch_group`] writes directly into these arrays. With a pool,
+    /// [`build_patch_group`] fills four lanes before compaction. With a pool,
     /// groups are built in parallel; otherwise the caller builds them.
     pub fn build(
         &mut self,
@@ -150,66 +138,56 @@ impl<P: Pattern> PatchSoA<P> {
             return Ok(());
         }
         let levels: usize = self.num_levels;
-        let build_group =
-            |group: usize, data: &mut [f32], h_inv_jt: &mut [f32], valid: &mut [bool]| {
-                let active: [bool; 4] = std::array::from_fn(|lane| {
-                    let index = group * 4 + lane;
-                    index < count && selected.is_none_or(|flags| flags[index])
-                });
-                if !active.iter().any(|flag| *flag) {
-                    valid.fill(false);
-                    return;
-                }
-                for level in 0..levels {
-                    let Some(image) = images[level] else { continue };
-                    let scale = (1u32 << level) as f32;
-                    let points = std::array::from_fn(|lane| {
-                        if active[lane] {
-                            {
-                                let [x, y] = positions.get(group * 4 + lane);
-                                [x / scale, y / scale]
-                            }
-                        } else {
-                            [-100.0, -100.0]
-                        }
-                    });
-                    let (_, ok) = build_patch_group::<P>(
-                        image,
-                        points,
-                        &mut data[level * 4 * P::SIZE..],
-                        &mut h_inv_jt[level * 12 * P::SIZE..],
-                    );
-                    for lane in 0..4 {
-                        valid[level * 4 + lane] = active[lane] && ok[lane];
+        let build_group = |group: usize, patches: &mut [LevelPatch], valid: &mut [bool]| {
+            let active: [bool; 4] = std::array::from_fn(|lane| {
+                let index = group * 4 + lane;
+                index < count && selected.is_none_or(|flags| flags[index])
+            });
+            let Some(first) = active.iter().position(|&flag| flag) else {
+                valid.fill(false);
+                return;
+            };
+            let mut data = [0.; 4 * MAX_PATTERN_SIZE];
+            let mut h_inv_jt = [0.; 12 * MAX_PATTERN_SIZE];
+            // A dummy border point would force all active lanes off the
+            // interior grid. Duplicate a real centre in unused SIMD lanes.
+            let centres = std::array::from_fn::<_, 4, _>(|lane| {
+                positions.get(group * 4 + if active[lane] { lane } else { first })
+            });
+            for (level, &image) in images[..levels].iter().enumerate() {
+                let Some(image) = image else { continue };
+                let scale = (1u32 << level) as f32;
+                let points = centres.map(|[x, y]| [x / scale, y / scale]);
+                let (_, ok) = build_patch_group::<P>(image, points, &mut data, &mut h_inv_jt);
+                for lane in 0..4 {
+                    let slot = level * 4 + lane;
+                    valid[slot] = active[lane] && ok[lane];
+                    if valid[slot] {
+                        patches[slot] = LevelPatch::new::<P>(&data[lane..], &h_inv_jt[lane..]);
                     }
                 }
-            };
-        let (data_block, jacobian_block): (usize, usize) =
-            (levels * P::SIZE * 4, levels * 3 * P::SIZE * 4);
-        let groups = count.div_ceil(4);
-        let data = &mut self.data[..groups * data_block];
-        let h_inv_jt = &mut self.h_inv_jt[..groups * jacobian_block];
-        let valid = &mut self.valid[..groups * levels * 4];
-        let parallel: Option<()> = self.pool.as_ref().map(|pool| {
+            }
+        };
+        let block = levels * 4;
+        let len = count.div_ceil(4) * block;
+        let patches = &mut self.patches[..len];
+        let valid = &mut self.valid[..len];
+        if let Some(pool) = &self.pool {
             pool.install(|| {
                 use rayon::prelude::*;
-                data.par_chunks_mut(data_block)
-                    .zip(h_inv_jt.par_chunks_mut(jacobian_block))
-                    .zip(valid.par_chunks_mut(levels * 4))
+                patches
+                    .par_chunks_mut(block)
+                    .zip(valid.par_chunks_mut(block))
                     .enumerate()
-                    .for_each(|(group, ((data, h_inv_jt), valid))| {
-                        build_group(group, data, h_inv_jt, valid)
-                    });
-            })
-        });
-        if parallel.is_none() {
-            for (group, ((data, h_inv_jt), valid)) in data
-                .chunks_mut(data_block)
-                .zip(h_inv_jt.chunks_mut(jacobian_block))
-                .zip(valid.chunks_mut(levels * 4))
+                    .for_each(|(group, (patches, valid))| build_group(group, patches, valid));
+            });
+        } else {
+            for (group, (patches, valid)) in patches
+                .chunks_mut(block)
+                .zip(valid.chunks_mut(block))
                 .enumerate()
             {
-                build_group(group, data, h_inv_jt, valid);
+                build_group(group, patches, valid);
             }
         }
 

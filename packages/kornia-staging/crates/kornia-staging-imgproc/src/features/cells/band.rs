@@ -352,7 +352,7 @@ pub struct CpuCornerScan {
     width: usize,
     height: usize,
     bands: BandCache,
-    tile: Tile,
+    tiles: Vec<Tile>,
     select_by_cell: bool,
 }
 
@@ -376,7 +376,7 @@ impl CpuCornerScan {
             width: 0,
             height: 0,
             bands: BandCache::default(),
-            tile: Tile::default(),
+            tiles: Vec::new(),
             select_by_cell,
         }
     }
@@ -410,11 +410,11 @@ impl CpuCornerScan {
         Ok(())
     }
 
-    fn select_tiles<T: Copy>(
+    fn select_tiles<T: Copy + Sync>(
         &mut self,
         pixels: &[T],
         size: [usize; 2],
-        narrow: impl Fn(T) -> u8,
+        narrow: impl Fn(T) -> u8 + Sync,
         select: &CellSelect,
         eligibility: Option<(&Occupancy<'_>, &[bool])>,
         out: &mut Vec<Option<FastCorner>>,
@@ -432,7 +432,6 @@ impl CpuCornerScan {
         let simd = kornia_uses_simd();
         let (end, filter) = block_filter_end(width);
         let filter_end = if filter { end } else { 0 };
-        let tile = &mut self.tile;
         // Centre lanes start at offset one to allow one horizontal filter
         // neighbour on each side. Padding is never eligible for selection.
         let block = if cfg!(target_arch = "aarch64") && simd {
@@ -443,60 +442,86 @@ impl CpuCornerScan {
         // A 50px cell needs 46 scores including neighbours, or three NEON blocks.
         let lanes = (cell - 4).next_multiple_of(block);
         let stride = lanes + 6;
-        tile.pixels.resize(cell * stride, 0);
-        tile.raw.resize(lanes, 0);
-        tile.masks.resize(lanes / block, 0);
-        tile.scores.resize((cell - 4) * (cell - 4), 0);
-        for (idx, slot) in out.iter_mut().enumerate() {
-            let (row, col) = (idx / cols, idx % cols);
-            if eligibility.is_some_and(|(occ, mask)| {
-                mask[idx]
-                    || row >= occ.rows
-                    || col >= occ.columns
-                    || occ.counts[row * occ.columns + col] >= 1
-            }) {
-                continue;
-            }
-            let x = grid.x_start + col * cell;
-            let y = grid.y_start + row * cell;
-            let copy_w = width.saturating_sub(x).min(cell);
-            let copy_h = height.saturating_sub(y).min(cell);
-            if copy_w <= 2 * FAST_BORDER || copy_h <= 2 * FAST_BORDER {
-                continue;
-            }
-            if select.safe_radius != 0. {
-                let dx = (width / 2).abs_diff((width / 2).clamp(x + 3, x + cell - 4)) as f32;
-                let dy = (height / 2).abs_diff((height / 2).clamp(y + 3, y + cell - 4)) as f32;
-                if (dx * dx + dy * dy).sqrt() >= select.safe_radius {
+        // Split only inside the caller's pool. Keep the output in grid order
+        // and give each band its own reusable FAST and suppression buffers.
+        let bands = if out.len() >= 32 && rayon::current_thread_index().is_some() {
+            (2 * rayon::current_num_threads()).min(rows)
+        } else {
+            1
+        };
+        let chunk = out.len().div_ceil(bands).max(1);
+        self.tiles.resize_with(bands, Tile::default);
+        let scan = |(band, (tile, slots)): (usize, (&mut Tile, &mut [Option<FastCorner>]))| {
+            tile.pixels.resize(cell * stride, 0);
+            tile.raw.resize(lanes, 0);
+            tile.masks.resize(lanes / block, 0);
+            tile.scores.resize((cell - 4) * (cell - 4), 0);
+            for (i, slot) in slots.iter_mut().enumerate() {
+                let idx = band * chunk + i;
+                let (row, col) = (idx / cols, idx % cols);
+                if eligibility.is_some_and(|(occ, mask)| {
+                    mask[idx]
+                        || row >= occ.rows
+                        || col >= occ.columns
+                        || occ.counts[row * occ.columns + col] >= 1
+                }) {
                     continue;
                 }
-            }
-            let left = usize::from(filter && x > 0);
-            let right = usize::from(filter && x + copy_w < width);
-            let len = copy_w + left + right;
-            // Zero-pad overhanging cells so their out-of-frame rim matches GPU fast_cell.
-            if copy_w < cell || copy_h < cell {
-                tile.pixels.fill(0);
-            }
-            for (src, dst) in pixels[y * width..]
-                .chunks_exact(width)
-                .take(copy_h)
-                .zip(tile.pixels.chunks_exact_mut(stride))
-            {
-                let src = &src[x - left..][..len];
-                for (d, &s) in dst[1 - left..][..len].iter_mut().zip(src) {
-                    *d = narrow(s);
+                let x = grid.x_start + col * cell;
+                let y = grid.y_start + row * cell;
+                let copy_w = width.saturating_sub(x).min(cell);
+                let copy_h = height.saturating_sub(y).min(cell);
+                if copy_w <= 2 * FAST_BORDER || copy_h <= 2 * FAST_BORDER {
+                    continue;
+                }
+                if select.safe_radius != 0. {
+                    let dx = (width / 2).abs_diff((width / 2).clamp(x + 3, x + cell - 4)) as f32;
+                    let dy = (height / 2).abs_diff((height / 2).clamp(y + 3, y + cell - 4)) as f32;
+                    if (dx * dx + dy * dy).sqrt() >= select.safe_radius {
+                        continue;
+                    }
+                }
+                let left = usize::from(filter && x > 0);
+                let right = usize::from(filter && x + copy_w < width);
+                let len = copy_w + left + right;
+                // Zero-pad overhanging cells so their out-of-frame rim matches GPU fast_cell.
+                if copy_w < cell || copy_h < cell {
+                    tile.pixels.fill(0);
+                }
+                for (src, dst) in pixels[y * width..]
+                    .chunks_exact(width)
+                    .take(copy_h)
+                    .zip(tile.pixels.chunks_exact_mut(stride))
+                {
+                    let src = &src[x - left..][..len];
+                    for (d, &s) in dst[1 - left..][..len].iter_mut().zip(src) {
+                        *d = narrow(s);
+                    }
+                }
+                // Lower scores cannot suppress a survivor of the high pass.
+                let mut pass = threshold.max(FAST_PASS1_THRESHOLD);
+                loop {
+                    *slot = tile.winner([x, y], size, select, filter_end, pass, simd);
+                    if slot.is_some() || pass == threshold {
+                        break;
+                    }
+                    pass = threshold;
                 }
             }
-            // Lower scores cannot suppress a survivor of the high pass.
-            let mut pass = threshold.max(FAST_PASS1_THRESHOLD);
-            loop {
-                *slot = tile.winner([x, y], size, select, filter_end, pass, simd);
-                if slot.is_some() || pass == threshold {
-                    break;
-                }
-                pass = threshold;
-            }
+        };
+        if bands > 1 {
+            use rayon::prelude::*;
+            self.tiles
+                .par_iter_mut()
+                .zip(out.par_chunks_mut(chunk))
+                .enumerate()
+                .for_each(scan);
+        } else {
+            self.tiles
+                .iter_mut()
+                .zip(out.chunks_mut(chunk))
+                .enumerate()
+                .for_each(scan);
         }
     }
 
@@ -608,6 +633,10 @@ fn default_selector_matches_band_winners() {
         detect_keypoints_with_cells, CellGrid, CellMasks, CenteredCellConfig,
         CenteredCellKeypoints, DetectorScratch,
     };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
     let height = 150;
     let centered =
         |width, cell, contrast| (width, CellGrid::new(width, height, cell).unwrap(), contrast);
@@ -654,7 +683,7 @@ fn default_selector_matches_band_winners() {
         )
         .unwrap();
         let mut wide = Vec::new();
-        cpu.select_cells(0, &image, &select, None, &mut wide)
+        pool.install(|| cpu.select_cells(0, &image, &select, None, &mut wide))
             .unwrap();
         let flatten = |v: &[Option<FastCorner>]| {
             grid.cells()

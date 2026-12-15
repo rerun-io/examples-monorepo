@@ -403,6 +403,18 @@ mod tests {
 
     #[test]
     fn full_range_rows_match_naive_across_vector_tails() {
+        let large = random_image(515, 519, 71);
+        let mut pyramid = crate::pyramid::PyramidPlanU16::new(large.size(), 1).unwrap();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap()
+            .install(|| pyramid.run(&large))
+            .unwrap();
+        assert_eq!(
+            pyramid.levels()[1].as_slice(),
+            subsample_naive(&large).as_slice()
+        );
         for width in 63..98 {
             let image = random_image(width, 13, width as u64);
             let mut got = zeros(width / 2, 6);
