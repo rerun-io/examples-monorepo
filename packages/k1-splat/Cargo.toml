@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/*"]
-exclude = ["target/brush-src"]
+exclude = ["target/brush-src", "crates/k1-splat-probe"]
 resolver = "3"
 
 [workspace.dependencies]
