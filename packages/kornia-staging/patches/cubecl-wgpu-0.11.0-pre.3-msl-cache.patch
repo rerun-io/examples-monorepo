@@ -1,0 +1,322 @@
+diff --git a/src/backend/base.rs b/src/backend/base.rs
+--- a/src/backend/base.rs
++++ b/src/backend/base.rs
+@@ -39,6 +39,34 @@
+         Option<Result<(Arc<ComputePipeline>, CompilerInfo), (u64, KernelCacheKey)>>,
+         CompilationError,
+     > {
++        #[cfg(all(feature = "msl", target_vendor = "apple", not(target_family = "wasm")))]
++        if let Some(cache) = self.msl_cache.as_ref()
++            && let Some(entry) = cache.get(self.utilities.properties_hash, kernel_id)
++        {
++            let cube_dim: CubeDim = kernel_id.cube_dim.into();
++            // SAFETY: cached MSL was produced and validated by this exact binary (Mach-O LC_UUID).
++            let module = unsafe {
++                self.device.create_shader_module_passthrough(
++                    wgpu::ShaderModuleDescriptorPassthrough {
++                        label: Some(&entry.entrypoint_name),
++                        msl: Some(Cow::Borrowed(&entry.source)),
++                        entry_points: Cow::Borrowed(&[wgpu::PassthroughShaderEntryPoint {
++                            name: entry.entrypoint_name.as_str().into(),
++                            workgroup_size: cube_dim.into(),
++                        }]),
++                        ..Default::default()
++                    },
++                )
++            };
++            let bindings_info = metal::bindings_from_visibilities(&entry.buffers, bindings);
++            let pipeline = self.create_pipeline_with_bindings(
++                &entry.entrypoint_name,
++                Some(bindings_info),
++                module,
++            );
++            return Ok(Some(Ok((pipeline, CompilerInfo::Metal))));
++        }
++
+         #[cfg(not(feature = "spirv"))]
+         let res = Ok(None);
+         #[cfg(feature = "spirv")]
+@@ -204,6 +232,15 @@
+             Some(AutoRepresentationRef::SpirV(repr)) => Some(vulkan::bindings(repr, bindings)),
+             _ => None,
+         };
++        self.create_pipeline_with_bindings(entrypoint_name, bindings_info, module)
++    }
++
++    fn create_pipeline_with_bindings(
++        &self,
++        entrypoint_name: &str,
++        bindings_info: Option<(Vec<Visibility>, usize)>,
++        module: ShaderModule,
++    ) -> Arc<ComputePipeline> {
+ 
+         let layout = bindings_info.map(|(bindings, immediate_size)| {
+             if !bindings.is_empty() {
+diff --git a/src/backend/metal.rs b/src/backend/metal.rs
+--- a/src/backend/metal.rs
++++ b/src/backend/metal.rs
+@@ -18,7 +18,14 @@
+ };
+ 
+ pub fn bindings(repr: &MslComputeKernel, args: &KernelArguments) -> (Vec<Visibility>, usize) {
+-    let buffers = repr.buffers.iter().map(|it| {
++    bindings_from_visibilities(&repr.buffers, args)
++}
++
++pub fn bindings_from_visibilities(
++    visibilities: &[Visibility],
++    args: &KernelArguments,
++) -> (Vec<Visibility>, usize) {
++    let buffers = visibilities.iter().map(|it| {
+         // When slices are shared, it needs to be read-write if ANY of the slices is read-write,
+         // and since we can't be sure, we'll assume everything is read-write.
+         if cfg!(exclusive_memory_only) {
+diff --git a/src/compute/pipeline_cache.rs b/src/compute/pipeline_cache.rs
+--- a/src/compute/pipeline_cache.rs
++++ b/src/compute/pipeline_cache.rs
+@@ -22,16 +22,12 @@
+     ) -> Option<Self> {
+         if backend != wgpu::Backend::Vulkan
+             || !device.features().contains(wgpu::Features::PIPELINE_CACHE)
+-            || std::env::var("CUBECL_WGPU_PIPELINE_CACHE")
+-                .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "False"))
++            || cache_disabled()
+         {
+             return None;
+         }
+         let filename = wgpu::util::pipeline_cache_key(adapter_info)?;
+-        let dir = std::env::var_os("CUBECL_WGPU_PIPELINE_CACHE_DIR")
+-            .filter(|d| !d.is_empty())
+-            .map(PathBuf::from)
+-            .unwrap_or_else(default_cache_dir);
++        let dir = cache_root_dir();
+         let path = dir.join(format!("{filename}.bin"));
+         let initial = std::fs::read(&path).ok().filter(|b| !b.is_empty());
+         let (cache, saved_len) = match initial.as_deref() {
+@@ -127,6 +123,147 @@
+     std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })
+ }
+ 
++fn cache_disabled() -> bool {
++    std::env::var("CUBECL_WGPU_PIPELINE_CACHE")
++        .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "False"))
++}
++
++fn cache_root_dir() -> PathBuf {
++    std::env::var_os("CUBECL_WGPU_PIPELINE_CACHE_DIR")
++        .filter(|d| !d.is_empty())
++        .map(PathBuf::from)
++        .unwrap_or_else(default_cache_dir)
++}
++
++#[cfg(any(test, all(feature = "msl", target_vendor = "apple")))]
++const MSL_CACHE_MAGIC: &[u8; 8] = b"CMSL\x01\x00\x00\x00";
++
++/// Cached MSL shader source and buffer visibilities for one compiled kernel.
++/// Persisting the emitted MSL skips CubeCL IR→MSL compilation and keeps the MSL text
++/// byte-identical across runs so Apple's `MTLCompilerService` disk cache hits.
++#[cfg(any(test, all(feature = "msl", target_vendor = "apple")))]
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) struct MslCacheEntry {
++    pub entrypoint_name: String,
++    pub source: String,
++    pub buffers: Vec<cubecl_core::prelude::Visibility>,
++}
++
++#[cfg(any(test, all(feature = "msl", target_vendor = "apple")))]
++fn encode_msl_entry(
++    entrypoint_name: &str,
++    source: &str,
++    buffers: &[cubecl_core::prelude::Visibility],
++) -> Option<Vec<u8>> {
++    use cubecl_core::prelude::Visibility;
++    let ep_len = u32::try_from(entrypoint_name.len()).ok()?;
++    let buf_len = u32::try_from(buffers.len()).ok()?;
++    let src_len = u32::try_from(source.len()).ok()?;
++    let mut out = Vec::with_capacity(8 + 12 + entrypoint_name.len() + buffers.len() + source.len());
++    out.extend_from_slice(MSL_CACHE_MAGIC);
++    out.extend_from_slice(&ep_len.to_le_bytes());
++    out.extend_from_slice(entrypoint_name.as_bytes());
++    out.extend_from_slice(&buf_len.to_le_bytes());
++    for vis in buffers {
++        out.push(match vis {
++            Visibility::Read => 0,
++            Visibility::ReadWrite => 1,
++            Visibility::Uniform => 2,
++        });
++    }
++    out.extend_from_slice(&src_len.to_le_bytes());
++    out.extend_from_slice(source.as_bytes());
++    Some(out)
++}
++
++#[cfg(any(test, all(feature = "msl", target_vendor = "apple")))]
++fn decode_msl_entry(bytes: &[u8]) -> Option<MslCacheEntry> {
++    use cubecl_core::prelude::Visibility;
++    let rest = bytes.strip_prefix(MSL_CACHE_MAGIC)?;
++    let (ep_len_bytes, rest) = rest.split_at_checked(4)?;
++    let ep_len = u32::from_le_bytes(ep_len_bytes.try_into().ok()?) as usize;
++    let (ep_bytes, rest) = rest.split_at_checked(ep_len)?;
++    let entrypoint_name = std::str::from_utf8(ep_bytes).ok()?.to_owned();
++
++    let (buf_len_bytes, rest) = rest.split_at_checked(4)?;
++    let buf_len = u32::from_le_bytes(buf_len_bytes.try_into().ok()?) as usize;
++    let (buf_bytes, rest) = rest.split_at_checked(buf_len)?;
++    let mut buffers = Vec::with_capacity(buf_len);
++    for &b in buf_bytes {
++        buffers.push(match b {
++            0 => Visibility::Read,
++            1 => Visibility::ReadWrite,
++            2 => Visibility::Uniform,
++            _ => return None,
++        });
++    }
++
++    let (src_len_bytes, rest) = rest.split_at_checked(4)?;
++    let src_len = u32::from_le_bytes(src_len_bytes.try_into().ok()?) as usize;
++    if rest.len() != src_len {
++        return None;
++    }
++    let source = std::str::from_utf8(rest).ok()?.to_owned();
++    Some(MslCacheEntry { entrypoint_name, source, buffers })
++}
++
++#[cfg(all(feature = "msl", target_vendor = "apple"))]
++#[derive(Debug)]
++pub(crate) struct PersistentMslCache {
++    dir: PathBuf,
++}
++
++#[cfg(all(feature = "msl", target_vendor = "apple"))]
++impl PersistentMslCache {
++    pub(crate) fn open(backend: wgpu::Backend, adapter_info: &wgpu::AdapterInfo) -> Option<Self> {
++        if backend != wgpu::Backend::Metal || cache_disabled() {
++            return None;
++        }
++        let build_id = cubecl_runtime::compiler::build_id_hash();
++        // Without a Mach-O LC_UUID build-id an edited kernel would be served stale.
++        if build_id == cubecl_common::hash::StableHasher::hash_one(&None::<&[u8]>) {
++            log::warn!("cubecl-wgpu: executable has no build-id; persistent MSL cache disabled");
++            return None;
++        }
++        let dir = cache_root_dir().join(format!(
++            "msl_{}_{}_{build_id:032x}",
++            adapter_info.vendor, adapter_info.device
++        ));
++        Some(Self { dir })
++    }
++
++    fn entry_path(&self, properties_hash: u64, kernel_id: &cubecl_runtime::id::KernelId) -> PathBuf {
++        self.dir
++            .join(format!("{properties_hash:016x}_{:032x}.mslcache", kernel_id.stable_hash()))
++    }
++
++    pub(crate) fn get(
++        &self,
++        properties_hash: u64,
++        kernel_id: &cubecl_runtime::id::KernelId,
++    ) -> Option<MslCacheEntry> {
++        let bytes = std::fs::read(self.entry_path(properties_hash, kernel_id)).ok()?;
++        decode_msl_entry(&bytes)
++    }
++
++    pub(crate) fn put(
++        &self,
++        properties_hash: u64,
++        kernel_id: &cubecl_runtime::id::KernelId,
++        entrypoint_name: &str,
++        source: &str,
++        buffers: &[cubecl_core::prelude::Visibility],
++    ) {
++        let Some(bytes) = encode_msl_entry(entrypoint_name, source, buffers) else {
++            return;
++        };
++        let path = self.entry_path(properties_hash, kernel_id);
++        if let Err(err) = atomic_write(&path, &bytes) {
++            log::warn!("wgpu: failed to save MSL cache entry to {} ({err})", path.display());
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -144,6 +281,29 @@
+         assert_eq!(entries, vec![std::ffi::OsString::from("driver.v1.2.cache")]);
+         let _ = std::fs::remove_dir_all(&dir);
+     }
++
++    #[test]
++    fn msl_entry_roundtrips_and_rejects_corrupt_data() {
++        use cubecl_core::prelude::Visibility;
++        let vis = vec![Visibility::Read, Visibility::ReadWrite, Visibility::Uniform];
++        let encoded = encode_msl_entry("fused_kernel", "kernel void fused_kernel() {}", &vis).unwrap();
++        let decoded = decode_msl_entry(&encoded).unwrap();
++        assert_eq!(
++            decoded,
++            MslCacheEntry {
++                entrypoint_name: "fused_kernel".into(),
++                source: "kernel void fused_kernel() {}".into(),
++                buffers: vis,
++            }
++        );
++        assert!(decode_msl_entry(&encoded[..encoded.len() - 1]).is_none());
++        let mut bad_magic = encoded.clone();
++        bad_magic[0] ^= 0xff;
++        assert!(decode_msl_entry(&bad_magic).is_none());
++        let mut extra = encoded;
++        extra.push(0);
++        assert!(decode_msl_entry(&extra).is_none());
++    }
+ }
+ 
+ /// cubecl-environment compiles its cache root only on desktop OSes and Android; an iOS app may write only inside
+diff --git a/src/compute/server.rs b/src/compute/server.rs
+--- a/src/compute/server.rs
++++ b/src/compute/server.rs
+@@ -82,6 +82,8 @@
+     pub(crate) build_id: cubecl_common::hash::StableHash,
+     #[cfg(not(target_family = "wasm"))]
+     pub(crate) pipeline_cache: Option<super::pipeline_cache::PersistentPipelineCache>,
++    #[cfg(all(feature = "msl", target_vendor = "apple", not(target_family = "wasm")))]
++    pub(crate) msl_cache: Option<super::pipeline_cache::PersistentMslCache>,
+     pub compilation_options: WgpuCompilationOptions,
+     pub(crate) backend: wgpu::Backend,
+     pub(crate) utilities: Arc<ServerUtilities<Self>>,
+@@ -141,6 +143,8 @@
+             backend,
+             &adapter_info,
+         );
++        #[cfg(all(feature = "msl", target_vendor = "apple", not(target_family = "wasm")))]
++        let msl_cache = super::pipeline_cache::PersistentMslCache::open(backend, &adapter_info);
+         #[cfg(all(feature = "spirv", not(target_family = "wasm")))]
+         let spirv_cache = super::pipeline_cache::open_spirv_fallback(
+             spirv_cache,
+@@ -175,6 +179,8 @@
+             build_id: cubecl_runtime::compiler::build_id_hash(),
+             #[cfg(not(target_family = "wasm"))]
+             pipeline_cache,
++            #[cfg(all(feature = "msl", target_vendor = "apple", not(target_family = "wasm")))]
++            msl_cache,
+             backend,
+             utilities: Arc::new(utilities),
+             shared_bindings_pool: LeasePool::with_capacity(tasks_max * max_streams as usize),
+@@ -287,6 +293,18 @@
+         if let Some(vk_cache) = self.pipeline_cache.as_ref() {
+             vk_cache.save_if_grown(false);
+         }
++        #[cfg(all(feature = "msl", target_vendor = "apple", not(target_family = "wasm")))]
++        if let Some(msl_cache) = self.msl_cache.as_ref()
++            && let Some(crate::AutoRepresentation::Msl(kernel)) = &auto_repr
++        {
++            msl_cache.put(
++                self.utilities.properties_hash,
++                &kernel_id,
++                &compiled.entrypoint_name,
++                &compiled.source,
++                &kernel.buffers,
++            );
++        }
+         self.pipelines
+             .insert(kernel_id.clone(), (pipeline.clone(), compiler_info));
+ 

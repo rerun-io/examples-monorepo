@@ -93,6 +93,8 @@ PATCHED_CRATES: tuple[PatchedCrate, ...] = (
             'patches/cubecl-wgpu-0.11.0-pre.3-targeted-poll.patch',
             # iOS/iPadOS: the Metal (MSL) backend and default graphics API on every Apple OS, not only macOS.
             'patches/cubecl-wgpu-0.11.0-pre.3-ios-metal.patch',
+            # Persist compiled MSL source across restarts so CubeCL IR->MSL is skipped and Apple's Metal cache hits.
+            'patches/cubecl-wgpu-0.11.0-pre.3-msl-cache.patch',
         ),
     ),
 )
