@@ -5,7 +5,7 @@ use crate::camera::RigCamera;
 use crate::config::VioConfig;
 use crate::duration_ns;
 use crate::frontend::detect::FrameCornerScan;
-use crate::frontend::input::FrameImages;
+use crate::frontend::input::{DenseFrames, FrameImages, FrameStorage, PackedImages, fill_camera};
 use crate::frontend::parallel::WorkPool;
 use crate::pyramid::{CpuPyramidBuilder, PyramidBuilder, ensure_pyramid_sizes};
 use kornia_staging_imgproc::features::{CellSelect, DetectorScratch};
@@ -90,6 +90,12 @@ pub struct CpuStages<
     builder: CpuPyramidBuilder,
     previous: Vec<PyramidPlanU16>,
     current: Vec<PyramidPlanU16>,
+    // next_t_ns marks a complete speculative build. Only a pixel match
+    // promotes it to prebuilt, consumed once by prepare.
+    next_pixels: PackedImages,
+    next_dense: DenseFrames,
+    next_t_ns: Option<i64>,
+    prebuilt: bool,
     detector: DetectorScratch<S>,
     tracker: T,
     patches: T::Patches,
@@ -109,10 +115,73 @@ where
             builder,
             previous: Vec::new(),
             current: Vec::new(),
+            next_pixels: PackedImages::default(),
+            next_dense: DenseFrames::default(),
+            next_t_ns: None,
+            prebuilt: false,
             detector,
             tracker,
             patches,
         })
+    }
+
+    /// After commit, current is the spare pyramid bank. It is safe to rebuild
+    /// while the estimator reads observations from the committed frame.
+    pub(crate) fn prebuild(
+        &mut self,
+        t_ns: i64,
+        views: &[crate::ImageView<'_>],
+        half: bool,
+        owner: Option<&bytes::Bytes>,
+        levels: usize,
+    ) -> Result<(), FrontendError> {
+        use rayon::prelude::*;
+
+        self.next_pixels.fill_shared(views, half, owner);
+        self.next_dense.prepare(views, half, owner);
+        ensure_pyramid_sizes(
+            &self.builder,
+            &mut self.current,
+            FrameImages::Packed(&self.next_pixels)
+                .iter()
+                .map(|image| image.size()),
+            levels,
+        )?;
+        // Already inside the estimator pool. Keep each camera on one worker
+        // through both passes, without a barrier after widening.
+        self.next_dense
+            .images
+            .par_iter_mut()
+            .zip(views)
+            .zip(&mut self.current)
+            .enumerate()
+            .try_for_each(
+                |(camera, ((image, view), plan))| -> Result<(), FrontendError> {
+                    fill_camera(image, view, half)?;
+                    CpuPyramidBuilder::new().build(camera, image, plan)?;
+                    Ok(())
+                },
+            )?;
+        self.next_t_ns = Some(t_ns);
+        Ok(())
+    }
+
+    pub(crate) fn take_prebuilt(
+        &mut self,
+        t_ns: i64,
+        views: &[crate::ImageView<'_>],
+        half: bool,
+        frames: &mut FrameStorage,
+    ) -> bool {
+        self.prebuilt =
+            self.next_t_ns.take() == Some(t_ns) && self.next_pixels.matches_views(views, half);
+        if self.prebuilt {
+            let FrameStorage::Dense(dense) = frames else {
+                unreachable!("CPU stage receives dense frames")
+            };
+            std::mem::swap(dense, &mut self.next_dense);
+        }
+        self.prebuilt
     }
 }
 
@@ -152,16 +221,18 @@ where
         timings: &mut FlowTimings,
     ) -> Result<(), FrontendError> {
         let mark = std::time::Instant::now();
-        let FrameImages::Dense(images) = images else {
-            unreachable!("CPU stage receives dense frames")
-        };
-        ensure_pyramid_sizes(
-            &self.builder,
-            &mut self.current,
-            images.iter().map(kornia_image::Image::size),
-            levels,
-        )?;
-        self.builder.build_frames(images, &mut self.current, pool)?;
+        if !std::mem::take(&mut self.prebuilt) {
+            let FrameImages::Dense(images) = images else {
+                unreachable!("CPU stage receives dense frames")
+            };
+            ensure_pyramid_sizes(
+                &self.builder,
+                &mut self.current,
+                images.iter().map(kornia_image::Image::size),
+                levels,
+            )?;
+            self.builder.build_frames(images, &mut self.current, pool)?;
+        }
         timings.pyramid_ns = duration_ns(mark);
         Ok(())
     }

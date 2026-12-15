@@ -232,7 +232,7 @@ impl PixelSource {
         }
     }
 
-    /// Ensure `frame` (and optionally `frame + 1` for GPU lookahead) are loaded, then return slices.
+    /// Ensure `frame` (and optionally `frame + 1` for lookahead) are loaded, then return slices.
     pub fn pair(
         &mut self,
         frame: usize,
@@ -588,13 +588,13 @@ pub fn run_replay(
         let lookahead_ready = pace_period_s.is_none_or(|p| {
             Instant::now() >= started + Duration::from_secs_f64((frame + 1) as f64 * p)
         });
-        let need_next = options.backend == Backend::Gpu && frame + 1 < framesets && lookahead_ready;
+        let gpu_hint = options.backend == Backend::Gpu && frame + 1 < framesets && lookahead_ready;
         feed_imu_through(
             &imu,
             &mut cursor,
             // A mono recovery reset would lose the next interval. Only the
             // synchronous multi-camera path can consume speculative stereo.
-            if need_next && recovery.is_none() && !vio.frontend().config().port_frontend_lag {
+            if gpu_hint && recovery.is_none() && !vio.frontend().config().port_frontend_lag {
                 clip.frame_t_ns[frame + 1]
             } else {
                 t_ns
@@ -608,6 +608,13 @@ pub fn run_replay(
                     .map_err(|error| format!("imu: {error}"))
             },
         )?;
+        // CPU hints need only pixels. Keep IMU delivery on the current frame.
+        let need_next = gpu_hint
+            || (options.backend == Backend::Cpu
+                && options.threads > 1
+                && !vio.frontend().config().port_frontend_lag
+                && frame + 1 < framesets
+                && lookahead_ready);
         let (cur_bytes, next_bytes) = if let Some(data) = &memory {
             let slice = |f: usize| data.slice(f * frameset_bytes..(f + 1) * frameset_bytes);
             (slice(frame), need_next.then(|| slice(frame + 1)))

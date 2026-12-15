@@ -120,7 +120,6 @@ impl PackedImages {
     }
 
     /// True when `views` carry the exact pixels already packed into `self`, without copying.
-    #[cfg(feature = "gpu-core")]
     pub(crate) fn matches_views(&self, views: &[ImageView<'_>], half: bool) -> bool {
         self.half == half
             && self.frames.len() == views.len()
@@ -134,7 +133,7 @@ impl PackedImages {
                         && size.height == view.height
                         && self.bytes.get(offset..offset + len).is_some_and(|packed| {
                             if view.stride == view.width {
-                                packed == &view.data[..len]
+                                packed.as_ptr() == view.data.as_ptr() || packed == &view.data[..len]
                             } else {
                                 packed
                                     .chunks_exact(size.width)
@@ -285,10 +284,85 @@ impl<'a> FrameImage<'a> {
 }
 
 /// Dense CPU images plus optional zero-copy reference to the original packed 8-bit frame slab.
+#[derive(Default)]
 pub struct DenseFrames {
     pub(crate) images: Vec<Image<u16, 1>>,
     #[cfg(feature = "backend")]
     packed_u8: Option<(bytes::Bytes, Vec<(ImageSize, usize)>)>,
+}
+
+impl std::fmt::Debug for DenseFrames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(
+                self.images
+                    .iter()
+                    .map(|image| (image.size(), image.as_slice())),
+            )
+            .finish()
+    }
+}
+
+impl DenseFrames {
+    pub(super) fn prepare(
+        &mut self,
+        views: &[ImageView<'_>],
+        half: bool,
+        owner: Option<&bytes::Bytes>,
+    ) {
+        self.images.resize_with(views.len(), image::empty);
+        #[cfg(feature = "backend")]
+        {
+            self.packed_u8 = if !half && !views.is_empty() {
+                owner.and_then(|bytes| {
+                    let mut layout = self
+                        .packed_u8
+                        .take()
+                        .map(|(_, layout)| layout)
+                        .unwrap_or_default();
+                    layout.clear();
+                    let mut total = 0usize;
+                    for view in views {
+                        if view.stride != view.width {
+                            return None;
+                        }
+                        let len = view.width * view.height;
+                        if bytes.len() < total + len
+                            || view.data.as_ptr() != bytes[total..].as_ptr()
+                        {
+                            return None;
+                        }
+                        layout.push((
+                            ImageSize {
+                                width: view.width,
+                                height: view.height,
+                            },
+                            total,
+                        ));
+                        total += len;
+                    }
+                    (bytes.len() == total).then(|| (bytes.clone(), layout))
+                })
+            } else {
+                None
+            };
+        }
+        #[cfg(not(feature = "backend"))]
+        let _ = (owner, half);
+    }
+}
+
+pub(super) fn fill_camera(
+    image: &mut Image<u16, 1>,
+    view: &ImageView<'_>,
+    half: bool,
+) -> Result<(), image::IngestError> {
+    let fill = if half {
+        image::fill_half_from_u8_strided_unchecked
+    } else {
+        image::fill_from_u8_strided_unchecked
+    };
+    fill(image, view.data, view.width, view.height, view.stride)
 }
 
 /// Pipeline-owned input retained across prepare/finish.
@@ -299,15 +373,7 @@ pub enum FrameStorage {
 impl std::fmt::Debug for FrameStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Dense(dense) => f
-                .debug_list()
-                .entries(
-                    dense
-                        .images
-                        .iter()
-                        .map(|image| (image.size(), image.as_slice())),
-                )
-                .finish(),
+            Self::Dense(dense) => dense.fmt(f),
             Self::Packed(images) => images.fmt(f),
         }
     }
@@ -317,11 +383,7 @@ impl FrameStorage {
         if gpu {
             Self::Packed(PackedImages::default())
         } else {
-            Self::Dense(DenseFrames {
-                images: Vec::new(),
-                #[cfg(feature = "backend")]
-                packed_u8: None,
-            })
+            Self::Dense(DenseFrames::default())
         }
     }
     /// Retain a frameset; with `half` the frontend sees every view reduced by two.
@@ -345,46 +407,8 @@ impl FrameStorage {
     ) -> Result<(), image::IngestError> {
         match self {
             Self::Dense(dense) => {
-                #[cfg(feature = "backend")]
-                {
-                    dense.packed_u8 = if !half && !views.is_empty() {
-                        owner.and_then(|bytes| {
-                            let mut layout = Vec::with_capacity(views.len());
-                            let mut total = 0usize;
-                            for view in views {
-                                if view.stride != view.width {
-                                    return None;
-                                }
-                                let len = view.width * view.height;
-                                if bytes.len() < total + len
-                                    || view.data.as_ptr() != bytes[total..].as_ptr()
-                                {
-                                    return None;
-                                }
-                                layout.push((
-                                    ImageSize {
-                                        width: view.width,
-                                        height: view.height,
-                                    },
-                                    total,
-                                ));
-                                total += len;
-                            }
-                            (bytes.len() == total).then(|| (bytes.clone(), layout))
-                        })
-                    } else {
-                        None
-                    };
-                }
-                #[cfg(not(feature = "backend"))]
-                let _ = owner;
+                dense.prepare(views, half, owner);
                 let images = &mut dense.images;
-                images.resize_with(views.len(), image::empty);
-                let fill = if half {
-                    image::fill_half_from_u8_strided_unchecked
-                } else {
-                    image::fill_from_u8_strided_unchecked
-                };
                 if views.len() >= 2
                     && let Some(tp) =
                         pool.and_then(crate::frontend::parallel::WorkPool::thread_pool)
@@ -394,13 +418,11 @@ impl FrameStorage {
                         images
                             .par_iter_mut()
                             .zip(views.par_iter())
-                            .try_for_each(|(image, view)| {
-                                fill(image, view.data, view.width, view.height, view.stride)
-                            })
+                            .try_for_each(|(image, view)| fill_camera(image, view, half))
                     })?;
                 } else {
                     for (image, view) in images.iter_mut().zip(views) {
-                        fill(image, view.data, view.width, view.height, view.stride)?;
+                        fill_camera(image, view, half)?;
                     }
                 }
             }

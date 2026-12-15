@@ -224,6 +224,10 @@ impl<P: crate::frontend::patterns::ConfiguredPattern>
 }
 
 impl<P: crate::frontend::patterns::ConfiguredPattern> FrameToFrameOpticalFlow<P> {
+    pub(crate) fn cpu_stages(&mut self) -> &mut CpuStages<CpuPatchTracker<P>> {
+        &mut self.stages
+    }
+
     /// Workers shared by the CPU stages and the synchronous estimator.
     pub(crate) fn pool(&self) -> &WorkPool {
         &self.host_pool

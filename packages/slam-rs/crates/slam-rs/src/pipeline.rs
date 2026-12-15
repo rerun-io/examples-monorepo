@@ -147,10 +147,22 @@ impl<S: Scalar> PreparedTrack<'_, S> {
     ///
     /// The frontend or estimator errors returned by [`Vio::track`].
     pub fn finish(self) -> Result<VioResult, VioError> {
+        self.finish_with_hint(None, None)
+    }
+
+    fn finish_with_hint(
+        self,
+        lookahead: Option<(i64, &[ImageView<'_>])>,
+        next_owner: Option<&bytes::Bytes>,
+    ) -> Result<VioResult, VioError> {
         match self.prediction {
-            Some(prediction) => self
-                .vio
-                .finish_track(self.t_ns, &prediction, self.klt_hint_ns),
+            Some(prediction) => self.vio.finish_track(
+                self.t_ns,
+                &prediction,
+                self.klt_hint_ns,
+                lookahead,
+                next_owner,
+            ),
             None => Ok(self.vio.result(VioStatus::NeedMoreImu, self.t_ns)),
         }
     }
@@ -825,12 +837,11 @@ impl<S: Scalar> Vio<S> {
         self.prepare_track(t_ns, images)?.finish()
     }
 
-    /// Track this frame and prepare the next frame on the GPU. With IMU coverage
-    /// through the hint, KLT uses the updated state and scene depth for this frame.
-    /// CPU tracking ignores the hint.
+    /// Track this frame and prepare the next frame's pixels. With IMU coverage
+    /// through the hint, GPU KLT also uses the updated state and scene depth.
     ///
     /// The next call still supplies its images normally. A skipped timestamp or
-    /// changed image discards cached work, as do plain `track` and `prepare_track`.
+    /// changed image discards cached work.
     /// A hint without IMU coverage only prepares images. The synchronous result
     /// still belongs to this frame.
     ///
@@ -885,7 +896,7 @@ impl<S: Scalar> Vio<S> {
                     .queue_lookahead(next_t_ns, &mut vio.next_frames)?;
             }
         }
-        prepared.finish()
+        prepared.finish_with_hint(lookahead, next_owner)
     }
 
     /// Validate and widen borrowed pixels before releasing their owner.
@@ -1004,6 +1015,14 @@ impl<S: Scalar> Vio<S> {
             std::mem::swap(&mut self.frames, &mut spare);
             self.lagged_frames = Some((previous_t_ns, spare));
         }
+        let cpu_ready = match &mut self.frontend {
+            FrontendLane::Cpu(flow) => {
+                flow.cpu_stages()
+                    .take_prebuilt(t_ns, images, self.half, &mut self.frames)
+            }
+            #[cfg(feature = "gpu-wgpu")]
+            _ => false,
+        };
         if let (Some(bytes), frontend::input::FrameStorage::Packed(packed)) =
             (owner, &mut self.frames)
         {
@@ -1014,7 +1033,7 @@ impl<S: Scalar> Vio<S> {
             .ready_lookahead_if_matches(t_ns, images, self.half)
         {
             self.frames = frontend::input::FrameStorage::Packed(packed);
-        } else {
+        } else if !cpu_ready {
             self.frames
                 .fill_with_pool(images, self.half, self.estimator_pool.as_ref(), owner)?;
         }
@@ -1031,6 +1050,8 @@ impl<S: Scalar> Vio<S> {
         t_ns: i64,
         prediction: &frontend::flow::PosePrediction,
         _klt_hint_ns: Option<i64>,
+        lookahead: Option<(i64, &[ImageView<'_>])>,
+        next_owner: Option<&bytes::Bytes>,
     ) -> Result<VioResult, VioError> {
         self.last_deferred = None;
         #[cfg(feature = "gpu-wgpu")]
@@ -1099,6 +1120,22 @@ impl<S: Scalar> Vio<S> {
             completed
         } else if self.bootstrap.is_running() {
             return self.bootstrap_track(observations);
+        } else if let Some((next, views)) = lookahead
+            && let Some(pool) = self.estimator_pool.as_ref()
+            && let Some(tp) = pool.thread_pool()
+            && let FrontendLane::Cpu(flow) = &mut self.frontend
+        {
+            let levels = flow.config().optical_flow_levels as usize;
+            let outcome = tp.in_place_scope(|scope| {
+                scope.spawn(|_| {
+                    // A speculative failure leaves the next frame on its normal path.
+                    let _ = flow
+                        .cpu_stages()
+                        .prebuild(next, views, self.half, next_owner, levels);
+                });
+                self.estimator.process_frame(observations, Some(pool))
+            });
+            (t_ns, outcome?)
         } else {
             (
                 t_ns,
@@ -1461,6 +1498,63 @@ fn pose_to_array(pose: &Isometry3<f64>) -> [f64; 7] {
         rotation.k,
         rotation.w,
     ]
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn cpu_synchronous_hint_cancellation() {
+    let make = |threads| {
+        Vio::<f32>::with_backend(
+            config::VioConfig::from_json_str(include_str!("../../../configs/msdmi_config.json"))
+                .unwrap(),
+            calib::Calibration::from_json_str(include_str!("../tests/fixtures/msdmi_calib.json"))
+                .unwrap(),
+            frontend::flow::FrontendOptions {
+                threads,
+                ..Default::default()
+            },
+            Backend::Cpu,
+        )
+        .unwrap()
+    };
+    let mut plain = make(1);
+    let mut hinted = make(4);
+    let images = [0, 1].map(|camera| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../../kornia-staging/fixtures/frames/frame_000_cam{camera}.pgm"
+        ));
+        kornia_staging_imgproc::test_fixtures::read_pgm(&path)
+    });
+    let views = images.each_ref().map(|image| ImageView {
+        width: image.width,
+        height: image.height,
+        stride: image.width,
+        data: &image.pixels,
+    });
+    let changed = [views[1], views[0]];
+    let mut tick = 0;
+    for frame in 1..=7 {
+        let t = frame * 33_000_000;
+        while tick <= t + 5_000_000 {
+            for vio in [&mut plain, &mut hinted] {
+                vio.push_imu(tick, [0.0; 3], [0.0, 0.0, 9.81]).unwrap();
+            }
+            tick += 5_000_000;
+        }
+        let expected = plain.track(t, &views).unwrap();
+        let next = if frame == 2 { &changed } else { &views };
+        let next_t = t + if frame == 4 { 30_000_000 } else { 33_000_000 };
+        let result = if frame == 6 {
+            hinted.track(t, &views)
+        } else {
+            hinted.track_with_lookahead(t, &views, Some((next_t, next)))
+        }
+        .unwrap();
+        assert!(result.pose.is_some());
+        assert_eq!(result, expected);
+        assert_eq!(plain.frontend().frame(), hinted.frontend().frame());
+    }
 }
 
 #[cfg(all(test, feature = "gpu-wgpu"))]
