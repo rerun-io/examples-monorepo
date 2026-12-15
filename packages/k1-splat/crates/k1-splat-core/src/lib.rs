@@ -3,6 +3,7 @@
 pub mod camera;
 pub mod dataset;
 pub mod fast_train;
+pub mod fisheye_eval;
 pub mod incremental;
 pub mod metrics;
 pub mod photometric;

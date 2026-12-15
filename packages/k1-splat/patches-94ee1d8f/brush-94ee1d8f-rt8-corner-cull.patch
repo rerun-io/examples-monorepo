@@ -1,0 +1,33 @@
+Subject: [PATCH 1/2] Keep front-facing RT8 corners through projection
+
+Apply both diffs with patch -p1 in a private Brush source tree.
+In brush_projection_and_backward, the 1280x1088 Booster X5 camera
+has a 78.538 degree cutoff in render.rs. The rays at (1272.8, 7.7)
+and (1272.8, 1080.3) lie at 80.310 and 80.375 degrees. Both are
+visible but project_forward.rs discards them before projection.
+The 5x5 test grid loses two of 25 splats. Use the RT8 front
+hemisphere and the existing projected bounding box test.
+
+diff --git a/crates/brush-render/src/kernels/project_forward.rs b/crates/brush-render/src/kernels/project_forward.rs
+index 86bcb789..1de735b0 100644
+--- a/crates/brush-render/src/kernels/project_forward.rs
++++ b/crates/brush-render/src/kernels/project_forward.rs
+@@ -62,9 +62,15 @@ pub fn project_forward_kernel(
+                 terminate!();
+             }
+         }
+-        CameraModel::KannalaBrandt4(_)
+-        | CameraModel::RadialTangential8(_)
+-        | CameraModel::ThinPrismFisheye(_) => {
++        // RT8 uses x/z and y/z. Its distorted sensor corners can extend
++        // beyond hypot(hfov, vfov) / 2 even with the diagonal margin.
++        // Reject the rear hemisphere, then use the projected screen bounds.
++        CameraModel::RadialTangential8(_) => {
++            if mean_c.z() <= 0.0f32 {
++                terminate!();
++            }
++        }
++        CameraModel::KannalaBrandt4(_) | CameraModel::ThinPrismFisheye(_) => {
+             let r = f32::sqrt(mean_c.x() * mean_c.x() + mean_c.y() * mean_c.y());
+             let theta = r.atan2(mean_c.z());
+             if theta > u.half_max_render_fov {
