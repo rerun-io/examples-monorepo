@@ -1,4 +1,14 @@
-//! Scalar indexing contracts. The proof captures this file without the device kernels.
+//! Budget and 64-way workgroup scan indexing shared by host and device selection.
+
+/// Remaining keypoint budget, saturating at zero when survivors meet or exceed capacity.
+#[allow(clippy::implicit_saturating_sub)]
+pub const fn onewait_budget_safe(capacity: usize, survivors: usize) -> usize {
+    if survivors < capacity {
+        capacity - survivors
+    } else {
+        0
+    }
+}
 
 /// Ranks per unit for a grid of at most 1024 cells.
 #[allow(clippy::manual_div_ceil)]
@@ -14,11 +24,7 @@ pub const fn scan_range_start(unit: u32, chunk: u32) -> u32 {
 /// Exclusive stop for a scan range.
 pub const fn scan_range_end(start: u32, chunk: u32, cells: u32) -> u32 {
     let stop = start + chunk;
-    if stop < cells {
-        stop
-    } else {
-        cells
-    }
+    if stop < cells { stop } else { cells }
 }
 
 /// Row-major cell for a column-major rank in a nonempty grid of at most 1024 cells.
@@ -46,39 +52,15 @@ pub const fn selected_xy_slots_in_bounds(added: u32, _budget: u32, _cells: u32) 
     1 + added * 2
 }
 
-/// Exclusive end of the next eight-input deinterleaving load.
-pub const fn neon_pyr_next_load_end(c: u32) -> u32 {
-    2 * c + 14
-}
-
-/// Exclusive end of the four-output pyramid store.
-pub const fn neon_pyr_out_end(c: u32) -> u32 {
-    c + 4
-}
-
-/// Exclusive end of a block whose cumulative width fits in u32.
-pub const fn window_block_end(offset: u32, block_size: u32) -> u32 {
-    offset + block_size
-}
-
-/// Combined width of the kept and removed columns. The total must fit in u32.
-pub const fn marg_split_conservation(
-    poses_keep: u32,
-    poses_drop: u32,
-    states_keep: u32,
-    states_vel_only: u32,
-    states_drop_all: u32,
-) -> u32 {
-    6 * (poses_keep + states_vel_only)
-        + 15 * states_keep
-        + 6 * poses_drop
-        + 9 * states_vel_only
-        + 15 * states_drop_all
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overfull_selection_is_closed() {
+        assert_eq!(onewait_budget_safe(1, 2), 0);
+        assert_eq!(onewait_budget_safe(3, 1), 2);
+    }
 
     #[test]
     fn scan_visits_each_rank_once_in_order() {
@@ -147,24 +129,5 @@ mod tests {
                 assert!(x < 2 * cells);
             }
         }
-    }
-
-    #[test]
-    fn pyramid_load_and_store_fit_at_the_guard() {
-        for c in 1..=32761 {
-            let x = 2 * c + 14;
-            assert_eq!(neon_pyr_next_load_end(c), x);
-            assert_eq!(neon_pyr_out_end(c), x / 2 - 3);
-        }
-    }
-
-    #[test]
-    fn marginalization_accounts_for_every_column() {
-        assert_eq!(window_block_end(0, 0), 0);
-        assert_eq!(window_block_end(u32::MAX - 15, 15), u32::MAX);
-        assert_eq!(marg_split_conservation(0, 0, 0, 0, 0), 0);
-        assert_eq!(marg_split_conservation(0, 0, 0, 1, 0), 15);
-        assert_eq!(marg_split_conservation(1, 2, 3, 4, 5), 198);
-        assert_eq!(marg_split_conservation(0, 0, 0, u32::MAX / 15, 0), u32::MAX);
     }
 }

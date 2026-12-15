@@ -776,7 +776,7 @@ fn unrepresentable_grid_shape_is_a_typed_error() {
 
 #[test]
 fn raw_key_order_and_decode() {
-    use super::anneal_core::*;
+    use super::keys::*;
     let mut previous = None;
     for score in [255, 254, 33, 32, 1, 0] {
         for y in [0, 4095] {
@@ -800,7 +800,7 @@ fn raw_key_order_and_decode() {
 
 #[test]
 fn strict_neighbours_and_lane_edges() {
-    use super::anneal_core::*;
+    use super::nms::*;
     for c in [0, 1, 32, 33, 254, 255] {
         for i in 0..8 {
             for other in [0, c, c + 1] {
@@ -828,7 +828,7 @@ fn strict_neighbours_and_lane_edges() {
 
 #[test]
 fn cyclic_nine_point_arcs() {
-    use super::anneal_core::*;
+    use super::fast::*;
     for start in 0..16 {
         for (center, pixel) in [
             (0u8, 255u8),
@@ -868,7 +868,7 @@ fn cyclic_nine_point_arcs() {
 proptest::proptest! {
     #[test]
     fn uneven_rings_match_signed_contrasts(center: u8, ring: [u8; 16], threshold: u8) {
-        use super::anneal_core::*;
+        use super::fast::*;
 
         // Independent oracle: test each cyclic window in both polarities.
         let mut best = 0i16;
@@ -889,4 +889,23 @@ proptest::proptest! {
         proptest::prop_assert_eq!(i16::from(score), expected);
         proptest::prop_assert!(expected == 0 || pass);
     }
+}
+
+#[test]
+fn centered_last_pixel() {
+    use super::geometry::*;
+    assert_eq!(cell_grid_cells(27, 8), 3);
+    assert_eq!(cell_grid_x_start(27, 8), 1);
+    assert!(cell_pixel_in_bounds(27, 8, 2, 7));
+    assert!(!cell_pixel_in_bounds(27, 8, 3, 0));
+    assert!(!cell_pixel_in_bounds(27, 0, 0, 0));
+}
+
+#[test]
+fn odd_strip_with_filter_halo() {
+    use super::geometry::*;
+    assert_eq!(fast_cell_strip_rows(48), 42);
+    assert_eq!(fast_cell_strip_rows(49), 22);
+    assert_eq!(fast_cell_score_buf_rows(49), 23);
+    assert_eq!(fast_cell_score_slot(22, 45, 44), 1034);
 }

@@ -1,8 +1,6 @@
 //! Image processing extensions prepared for kornia-imgproc.
 #![deny(missing_docs)]
 
-pub mod anneal_scan;
-
 /// Image resizing and pooling.
 pub mod resize;
 

@@ -1,64 +1,5 @@
-//! Scalar contracts for the FAST cell kernels. Scores here are raw contrasts,
-//! before conversion to an OpenCV corner response.
-
-/// Encode 12-bit coordinates and a positive byte score for minimum reduction.
-pub const fn pack_cell_key(x: u32, y: u32, score: u32) -> u32 {
-    (255 - score) * 16_777_216 + y * 4096 + x
-}
-
-/// Column of a packed cell key.
-pub const fn unpack_cell_key_x(key: u32) -> u32 {
-    key & 4095
-}
-
-/// Row of a packed cell key.
-pub const fn unpack_cell_key_y(key: u32) -> u32 {
-    (key >> 12u32) & 4095
-}
-
-/// Raw contrast of a packed cell key.
-pub const fn unpack_cell_key_score(key: u32) -> u32 {
-    255 - (key >> 24u32)
-}
-
-/// Whether the two scores lie on opposite sides of the first-pass cutoff.
-pub const fn two_tier_dominance(hi_score: u32, lo_score: u32, cutoff: u32) -> bool {
-    (hi_score > cutoff) & (lo_score <= cutoff)
-}
-
-/// Strict maximum after replacing out-of-cell neighbors with zero.
-#[allow(clippy::too_many_arguments)]
-pub const fn nms_3x3_strict(
-    c: u32,
-    n0: u32,
-    n1: u32,
-    n2: u32,
-    n3: u32,
-    n4: u32,
-    n5: u32,
-    n6: u32,
-    n7: u32,
-) -> bool {
-    (c > n0) & (c > n1) & (c > n2) & (c > n3) & (c > n4) & (c > n5) & (c > n6) & (c > n7)
-}
-
-/// Horizontal suppression within a complete block. Lane is relative to the FAST border.
-pub const fn kept_score_lane(
-    score: u32,
-    left: u32,
-    right: u32,
-    lane: u32,
-    use_filter: bool,
-    in_filtered: bool,
-) -> u32 {
-    let keep = !(use_filter & in_filtered)
-        | (((lane == 0) | (score > left)) & ((lane == 15) | (score > right)));
-    if keep {
-        score
-    } else {
-        0
-    }
-}
+//! Scalar FAST-9 cardinal prefilter and raw contrast scoring.
+//! Scores here are raw contrasts, before conversion to an OpenCV corner response.
 
 /// A nine-sample arc intersects both diameters. Both hits need the same polarity.
 pub const fn fast9_cardinal_prefilter(
@@ -85,6 +26,7 @@ const fn lower(a: u8, b: u8) -> u8 {
         a
     }
 }
+
 const fn higher(a: u8, b: u8) -> u8 {
     if a > b {
         a
@@ -92,6 +34,7 @@ const fn higher(a: u8, b: u8) -> u8 {
         b
     }
 }
+
 #[allow(clippy::implicit_saturating_sub)]
 const fn excess(a: u8, b: u8) -> u8 {
     if a > b {

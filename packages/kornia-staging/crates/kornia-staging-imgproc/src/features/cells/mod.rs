@@ -14,10 +14,16 @@
 //! neighbors, with zero for non-candidates. Equal-score plateaus yield no corners.
 //! Stable sorting retains scan order among tied scores.
 
-/// Scalar FAST scoring, suppression and winner keys shared with Anneal.
-pub mod anneal_core;
 mod band;
+/// Scalar FAST-9 prefilter and scoring.
+pub mod fast;
+/// Cell grid and shared-memory strip indexing.
+pub mod geometry;
 mod grid;
+/// Packed cell-winner keys and two-tier dominance.
+pub mod keys;
+/// Scalar 3x3 non-maximum suppression and horizontal lane filtering.
+pub mod nms;
 use self::grid::cell_masks;
 pub use self::grid::{
     cell_select, decode_cell_key, threshold_rungs, CellGrid, CellGridError, CellMasks, CellSelect,

@@ -31,11 +31,9 @@ pub(crate) const fn camera_params_start(model: u32) -> usize {
     PARAM_HEADER + parameter_count(model)
 }
 
+use crate::frontend::selection::{ping_pong_dst, ping_pong_src, selected_xy_slots_in_bounds};
 use cubecl::prelude::*;
 use kornia_staging_gpu::kernels::finite::is_finite;
-use kornia_staging_imgproc::anneal_scan::{
-    ping_pong_dst, ping_pong_src, selected_xy_slots_in_bounds,
-};
 
 // 1024 cells = 4 KiB shared mem (<= 16 KiB WebGPU minimum), covering up to 1920x1080/50 and 1920x1920/64.
 pub(crate) const FUSED_SELECT_MAX_CELLS: usize = 1024;
@@ -43,7 +41,7 @@ const WINNER_BITS: usize = FUSED_SELECT_MAX_CELLS.ilog2() as usize + 1;
 const WINNER_MASK: usize = (1 << WINNER_BITS) - 1;
 
 // Runtime device values cannot call the Rust const fn. Keep this in sync
-// with anneal_geom::onewait_budget_safe (compared in gpu_kernels).
+// with frontend::selection::onewait_budget_safe (compared in gpu_kernels).
 #[cube]
 #[allow(clippy::implicit_saturating_sub)]
 fn onewait_budget_safe_cube(capacity: usize, survivors: usize) -> usize {
@@ -131,7 +129,7 @@ pub(crate) fn occupancy_and_select(
     }
     // Scan both counts together. At most 1024 winners fit in the low 11 bits,
     // so no prefix carries into the survivor count (at most 262140 KLT tracks).
-    // Keep the anneal_scan ping-pong indexing and a single rolled barrier loop.
+    // Keep the shared ping-pong indexing and a single rolled barrier loop.
     let half = comptime!(ping_pong_src(1, 0) as usize);
     let mut prefix = Shared::<[usize]>::new_slice(comptime!(ping_pong_dst(0, 63) as usize + 1));
     prefix[unit] = (local_survivors << WINNER_BITS) | count_local;
@@ -363,7 +361,7 @@ mod tests {
         let read = read_buffers(&client, vec![io], "sparse selection")?;
         let values = f32::from_bytes(&read[0]);
         let expected = [[0., 32.], [15., 32.], [30., 0.], [30., 31.]];
-        for (i, point) in values.chunks_exact(FUSED_RUNS).enumerate() {
+        for (i, point) in values.as_chunks::<FUSED_RUNS>().0.iter().enumerate() {
             assert_eq!(point[RUN_CAMERA], (i / cells) as f32);
             if let Some(&xy) = expected.get(i % cells) {
                 assert_eq!(point[RUN_VALID], 1.);

@@ -1,5 +1,5 @@
 //! Exact integer Gaussian downsampling with reusable row scratch.
-use super::anneal_geom::{pyramid_next_dim, reflect101_composed, reflect101_high, reflect101_low};
+use super::geometry::{pyramid_next_dim, reflect101_composed, reflect101_high, reflect101_low};
 use kornia_image::{Image, ImageError};
 
 const KERNEL: [i32; 5] = [1, 4, 6, 4, 1];
@@ -115,7 +115,7 @@ unsafe fn filter_row(rows: [&[u16]; 5], band: &mut [i32], out: &mut [u16]) -> (u
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 unsafe fn filter_row(rows: [&[u16]; 5], band: &mut [i32], out: &mut [u16]) -> (usize, usize) {
-    use crate::anneal_scan::{neon_pyr_next_load_end, neon_pyr_out_end};
+    use super::geometry::{neon_pyr_next_load_end, neon_pyr_out_end};
     use core::arch::aarch64::*;
     let mut x = 0;
     let mut c = 1;

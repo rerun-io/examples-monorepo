@@ -399,6 +399,7 @@ impl<S: Scalar> BundleAdjustmentBase<S> {
     /// removed by marginalization (matching `remove_keyframes_and_landmarks`
     /// including the `MIN_NUM_OBS` pruning rule), preserving exact per-camera
     /// f64 summation order.
+    #[cfg(feature = "gpu-core")]
     pub(crate) fn avg_depth_guess_excluding(
         &self,
         last_state_t_ns: FrameId,

@@ -1,6 +1,6 @@
 //! CPU band scans, candidate caching, and host suppression.
 use super::{
-    anneal_core, decode_cell_key, BandRequest, CellSelect, CenteredCellError, CornerScan,
+    decode_cell_key, fast, keys, nms, BandRequest, CellSelect, CenteredCellError, CornerScan,
     FastCorner, Occupancy, SelectionStatus, EDGE_THRESHOLD, NO_CELL_WINNER,
 };
 use kornia_image::{Image, ImageSize};
@@ -228,11 +228,10 @@ fn scalar_row(pixels: &[u8], stride: usize, out: &mut [u8], threshold: u8, masks
                 [(3 + FAST_RING_ROW[k]) as usize * stride + x + (3 + FAST_RING_COLUMN[k]) as usize]
         };
         *dst = 0;
-        if !anneal_core::fast9_cardinal_prefilter(c, ring(0), ring(4), ring(8), ring(12), threshold)
-        {
+        if !fast::fast9_cardinal_prefilter(c, ring(0), ring(4), ring(8), ring(12), threshold) {
             continue;
         }
-        *dst = anneal_core::fast9_score_scalar(
+        *dst = fast::fast9_score_scalar(
             c,
             ring(0),
             ring(1),
@@ -309,7 +308,7 @@ impl Tile {
                     let px = x + col + 3;
                     if px < filter_end {
                         let lane = (px - 3) % 16;
-                        if anneal_core::kept_score_lane(
+                        if nms::kept_score_lane(
                             s.into(),
                             raw[col].into(),
                             raw[col + 2].into(),
@@ -335,7 +334,7 @@ impl Tile {
                 continue;
             }
             let (above, below) = (i - pitch, i + pitch);
-            if !anneal_core::nms_3x3_strict(
+            if !nms::nms_3x3_strict(
                 s.into(),
                 scores[above - 1].into(),
                 scores[above].into(),
@@ -364,7 +363,7 @@ impl Tile {
                 continue;
             }
             best = s;
-            winner = anneal_core::pack_cell_key(column as u32, row as u32, s.into());
+            winner = keys::pack_cell_key(column as u32, row as u32, s.into());
         }
         winner
     }
@@ -528,8 +527,8 @@ impl CpuCornerScan {
                 // The sentinel decodes to score zero. The strongest omitted lane
                 // can score at most the cutoff, including a tie at the cutoff.
                 if threshold < cutoff
-                    && !anneal_core::two_tier_dominance(
-                        anneal_core::unpack_cell_key_score(key),
+                    && !keys::two_tier_dominance(
+                        keys::unpack_cell_key_score(key),
                         cutoff.into(),
                         cutoff.into(),
                     )

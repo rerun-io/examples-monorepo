@@ -4,7 +4,7 @@ use super::{
     layout::Buffer,
 };
 use cubecl::prelude::*;
-use kornia_staging_imgproc::pyramid::anneal_geom::{
+use kornia_staging_imgproc::features::backend::{
     fast_cell_score_buf_rows, fast_cell_score_slot, fast_cell_strip_rows,
 };
 

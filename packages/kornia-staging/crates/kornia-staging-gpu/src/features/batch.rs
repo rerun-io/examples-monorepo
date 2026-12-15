@@ -7,8 +7,8 @@ use cubecl::prelude::*;
 use super::{GpuCornerScan, PendingSelection, SelectionLayout};
 use crate::kernels;
 use kornia_image::ImageSize;
+use kornia_staging_imgproc::features::backend::cell_pixel_in_bounds;
 use kornia_staging_imgproc::features::CellSelect;
-use kornia_staging_imgproc::pyramid::anneal_geom::cell_pixel_in_bounds;
 
 #[derive(Clone)]
 pub(super) struct BatchScanBuffers {

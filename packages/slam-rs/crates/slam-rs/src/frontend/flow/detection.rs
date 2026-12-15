@@ -5,6 +5,7 @@ use crate::duration_ns;
 use crate::frontend::detect::FrameCornerScan;
 use crate::frontend::input::FrameImages;
 use crate::frontend::parallel::WorkPool;
+use crate::frontend::selection::onewait_budget_safe;
 use crate::frontend::stages::FrameStages;
 use crate::types::KeypointId;
 use kornia_staging_imgproc::features::{
@@ -12,7 +13,6 @@ use kornia_staging_imgproc::features::{
     detect_prepared_keypoints_with_cells,
 };
 use kornia_staging_imgproc::optical_flow::patch_se2::AffineCompact2f;
-use kornia_staging_imgproc::pyramid::anneal_geom::onewait_budget_safe;
 use kornia_staging_slam::tracking::optical_flow::PatchTracker;
 use nalgebra::{Matrix4, Vector2, Vector4};
 

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use kornia_image::{Image, ImageSize};
 
-use super::anneal_geom::{pyramid_level_fits, pyramid_next_dim};
+use super::geometry::{pyramid_level_fits, pyramid_next_dim};
 use super::u16::pyrdown_floor_u16_with_scratch;
 
 /// Opaque identity of one complete pyramid build.

@@ -330,13 +330,13 @@ fn onewait_saturates_the_budget_when_survivors_exceed_capacity() {
         optical_flow::{FUSED_RUNS, RUN_VALID},
         transfer::{read_buffers, upload},
     };
-    use kornia_staging_imgproc::pyramid::anneal_geom::onewait_budget_safe;
+    use slam_rs::frontend::selection::onewait_budget_safe;
 
     let client = gpu_client().unwrap();
     // Cross a workgroup stride. All survivors occupy cell zero, leaving cell one free.
     let survivors = 65;
     let mut tracks = vec![0.0f32; survivors * FUSED_RUNS];
-    for track in tracks.chunks_exact_mut(FUSED_RUNS) {
+    for track in tracks.as_chunks_mut::<FUSED_RUNS>().0 {
         track[RUN_VALID] = 1.0;
     }
     let temporal = upload(&client, f32::as_bytes(&tracks)).unwrap();

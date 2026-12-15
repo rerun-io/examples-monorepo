@@ -1,6 +1,6 @@
 //! Detection-cell geometry, eligibility, masks, and private winner keys.
+use super::geometry::{cell_grid_cells, cell_grid_x_start, cell_pixel_in_bounds};
 use super::FAST_BORDER;
-use crate::pyramid::anneal_geom::{cell_grid_cells, cell_grid_x_start, cell_pixel_in_bounds};
 use kornia_image::ImageSize;
 
 /// Margin excluded from the final keypoint set, in pixels.
@@ -400,10 +400,10 @@ pub fn decode_cell_key(key: u32) -> Option<kornia_imgproc::features::FastCorner>
     }
     Some(kornia_imgproc::features::FastCorner {
         xy: [
-            super::anneal_core::unpack_cell_key_x(key) as f32,
-            super::anneal_core::unpack_cell_key_y(key) as f32,
+            super::keys::unpack_cell_key_x(key) as f32,
+            super::keys::unpack_cell_key_y(key) as f32,
         ],
         // Packed keys already carry the unnormalized first rejecting score.
-        response: super::anneal_core::unpack_cell_key_score(key) as f32 - 1.0,
+        response: super::keys::unpack_cell_key_score(key) as f32 - 1.0,
     })
 }

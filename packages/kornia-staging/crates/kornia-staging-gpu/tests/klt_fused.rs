@@ -134,10 +134,7 @@ fn packed_temporal_and_stereo_warps_match_cpu() {
                             let a = result.transform(i).coefficients();
                             let b = packed.transform(i).coefficients();
                             for (u, v) in a.into_iter().zip(b) {
-                                assert!(
-                                    (u - v).abs() <= 1e-5,
-                                    "dx={dx} point={i}: {a:?} vs {b:?}"
-                                );
+                                assert!((u - v).abs() <= 1e-5, "dx={dx} point={i}: {a:?} vs {b:?}");
                             }
                         } else {
                             assert_eq!(

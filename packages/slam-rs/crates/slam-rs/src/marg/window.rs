@@ -7,7 +7,6 @@
 //! `H * delta` (trap 8); omitting either step causes silent drift.
 
 use kornia_staging_algebra::Scalar;
-use kornia_staging_imgproc::anneal_scan::{marg_split_conservation, window_block_end};
 use kornia_staging_sensors::imu::IntegratedImuMeasurement;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -257,7 +256,7 @@ fn split_indices(
     let mut idx_to_keep = Vec::new();
     let mut idx_to_marg = Vec::new();
     // AbsOrderMap also accepts arbitrary usize widths. Only narrow when
-    // every block end is representable by the proven u32 operations.
+    // every block end fits in u32.
     let bounded = u32::try_from(aom.total_size()).is_ok();
     let mut poses_keep = 0;
     let mut poses_drop = 0;
@@ -598,5 +597,40 @@ fn subtract_h_delta<S: Scalar>(
     }
     for (bi, ai) in b.as_mut_slice().iter_mut().zip(acc.iter()) {
         *bi -= *ai;
+    }
+}
+
+/// Exclusive end of a block whose cumulative width fits in u32.
+const fn window_block_end(offset: u32, block_size: u32) -> u32 {
+    offset + block_size
+}
+
+/// Combined width of the kept and removed columns. The total must fit in u32.
+const fn marg_split_conservation(
+    poses_keep: u32,
+    poses_drop: u32,
+    states_keep: u32,
+    states_vel_only: u32,
+    states_drop_all: u32,
+) -> u32 {
+    6 * (poses_keep + states_vel_only)
+        + 15 * states_keep
+        + 6 * poses_drop
+        + 9 * states_vel_only
+        + 15 * states_drop_all
+}
+
+#[cfg(test)]
+mod window_index_tests {
+    use super::{marg_split_conservation, window_block_end};
+
+    #[test]
+    fn marginalization_accounts_for_every_column() {
+        assert_eq!(window_block_end(0, 0), 0);
+        assert_eq!(window_block_end(u32::MAX - 15, 15), u32::MAX);
+        assert_eq!(marg_split_conservation(0, 0, 0, 0, 0), 0);
+        assert_eq!(marg_split_conservation(0, 0, 0, 1, 0), 15);
+        assert_eq!(marg_split_conservation(1, 2, 3, 4, 5), 198);
+        assert_eq!(marg_split_conservation(0, 0, 0, u32::MAX / 15, 0), u32::MAX);
     }
 }

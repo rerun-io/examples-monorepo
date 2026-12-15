@@ -1,5 +1,5 @@
 //! Gaussian image pyramids.
-pub mod anneal_geom;
+pub mod geometry;
 mod plan;
 mod u16;
 pub use plan::{check_u16_geometry, BuildGeneration, PyramidPlanError, PyramidPlanU16};
@@ -7,30 +7,7 @@ pub use u16::pyrdown_floor_u16;
 
 #[cfg(test)]
 mod geometry_tests {
-    use super::anneal_geom::*;
-
-    #[test]
-    fn centered_last_pixel() {
-        assert_eq!(cell_grid_cells(27, 8), 3);
-        assert_eq!(cell_grid_x_start(27, 8), 1);
-        assert!(cell_pixel_in_bounds(27, 8, 2, 7));
-        assert!(!cell_pixel_in_bounds(27, 8, 3, 0));
-        assert!(!cell_pixel_in_bounds(27, 0, 0, 0));
-    }
-
-    #[test]
-    fn odd_strip_with_filter_halo() {
-        assert_eq!(fast_cell_strip_rows(48), 42);
-        assert_eq!(fast_cell_strip_rows(49), 22);
-        assert_eq!(fast_cell_score_buf_rows(49), 23);
-        assert_eq!(fast_cell_score_slot(22, 45, 44), 1034);
-    }
-
-    #[test]
-    fn overfull_selection_is_closed() {
-        assert_eq!(onewait_budget_safe(1, 2), 0);
-        assert_eq!(onewait_budget_safe(3, 1), 2);
-    }
+    use super::geometry::*;
 
     #[test]
     fn last_source_must_fit() {
@@ -55,9 +32,11 @@ mod geometry_tests {
     }
 
     #[test]
-    fn ring_wraps_before_overflow() {
-        assert_eq!(ring_next_index(0, 2), 1);
-        assert_eq!(ring_next_index(1, 2), 0);
-        assert_eq!(ring_next_index(usize::MAX, usize::MAX), 0);
+    fn pyramid_load_and_store_fit_at_the_guard() {
+        for c in 1..=32761 {
+            let x = 2 * c + 14;
+            assert_eq!(neon_pyr_next_load_end(c), x);
+            assert_eq!(neon_pyr_out_end(c), x / 2 - 3);
+        }
     }
 }

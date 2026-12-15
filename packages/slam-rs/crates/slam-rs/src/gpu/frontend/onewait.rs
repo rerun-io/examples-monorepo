@@ -7,6 +7,9 @@ use cubecl::prelude::*;
 use super::GpuStages;
 use crate::config::MatchingGuessType;
 use crate::frontend::flow::FrontendError;
+use crate::frontend::selection::{
+    col_major_to_row_major, onewait_budget_safe, scan_chunk_size, scan_range_end, scan_range_start,
+};
 use crate::frontend::stages::StereoContext;
 use crate::gpu::{kernels, pyramid::GpuPyramid, submission};
 use kornia_staging_gpu::camera::{DeviceCamera, MODEL_BROWN8};
@@ -15,12 +18,8 @@ use kornia_staging_gpu::optical_flow::{
 };
 use kornia_staging_gpu::runtime::GpuError;
 use kornia_staging_gpu::runtime::guarded;
-use kornia_staging_imgproc::anneal_scan::{
-    col_major_to_row_major, scan_chunk_size, scan_range_end, scan_range_start,
-};
 use kornia_staging_imgproc::features::{CellGrid, CellSelect};
 use kornia_staging_imgproc::optical_flow::patch_se2::Pattern;
-use kornia_staging_imgproc::pyramid::anneal_geom::onewait_budget_safe;
 use kornia_staging_slam::tracking::optical_flow::{PatchTracker, TrackPhase};
 
 pub(super) enum Phase {

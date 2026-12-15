@@ -13,17 +13,13 @@ use kornia_staging_gpu::{
 use kornia_staging_imgproc::{
     features::{
         backend::{
-            block_filter_end, decode_cell_key, FAST_RING_COLUMN, FAST_RING_ROW, NO_CELL_WINNER,
+            self as scalar, block_filter_end, decode_cell_key, FAST_RING_COLUMN, FAST_RING_ROW,
+            NO_CELL_WINNER,
         },
         CellGrid, CellSelect, CornerScan, CpuCornerScan, SelectionStatus, FAST_BORDER,
     },
-    pyramid::{anneal_geom as geom, PyramidPlanU16},
+    pyramid::{geometry as pyr_geom, PyramidPlanU16},
 };
-
-// The proof input is standalone Rust under imgproc's private cells module.
-#[path = "../../kornia-staging-imgproc/src/features/cells/anneal_core.rs"]
-mod anneal_core;
-use anneal_core as scalar;
 
 fn blank(width: usize, height: usize, gray: u8) -> Image<u16, 1> {
     Image::from_size_val(ImageSize { width, height }, u16::from(gray) << 8).unwrap()
@@ -143,7 +139,7 @@ fn strict_nms_across_strips_and_at_window_edges() {
         let first = cell + FAST_BORDER;
         let last = 2 * cell - FAST_BORDER - 1;
         let mid = cell + cell / 2;
-        let split = first + geom::fast_cell_strip_rows(cell);
+        let split = first + scalar::fast_cell_strip_rows(cell);
         let mut rows = vec![first, mid, last];
         if split <= last {
             rows.extend([split - 1, split]);
@@ -247,15 +243,15 @@ fn packed_keys_break_ties_in_row_major_order() {
     assert_eq!(scalar::unpack_cell_key_score(earlier), 255);
 }
 
-// Recompute the four extreme outputs with the proof's reflection functions.
+// Recompute the four extreme outputs with the shared reflection helpers.
 // The full-image reference below uses PyramidPlanU16's separable filter.
 fn reflected_corner(src: &Image<u16, 1>, x: usize, y: usize) -> u16 {
     let weights = [1u32, 4, 6, 4, 1];
     let mut sum = 0;
     for (j, wy) in weights.iter().enumerate() {
-        let sy = geom::reflect101_composed(2 * y + j, src.height());
+        let sy = pyr_geom::reflect101_composed(2 * y + j, src.height());
         for (i, wx) in weights.iter().enumerate() {
-            let sx = geom::reflect101_high(geom::reflect101_low(2 * x + i, 2), src.width());
+            let sx = pyr_geom::reflect101_high(pyr_geom::reflect101_low(2 * x + i, 2), src.width());
             sum += wx * wy * u32::from(src.as_slice()[sy * src.width() + sx]);
         }
     }
@@ -278,7 +274,7 @@ fn ingest_and_subsample_match_every_pyramid_pixel() {
     ] {
         let reductions = (1..=4)
             .rev()
-            .find(|&n| geom::pyramid_level_fits(width, height, n))
+            .find(|&n| pyr_geom::pyramid_level_fits(width, height, n))
             .unwrap();
         let size = ImageSize { width, height };
         let mut bytes = vec![0; width * height];
