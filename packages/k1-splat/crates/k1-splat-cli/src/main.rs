@@ -5,6 +5,7 @@ use k1_splat_core::{
     dataset::DatasetManifest,
     fast_train::FastTrainPreset,
     incremental::{IncrementalConfig, IncrementalTrainer, bench_step, load_map, save_map},
+    live::{LiveConfig, live, load_manifest},
     metrics::evaluate,
     rerun_log,
 };
@@ -22,7 +23,7 @@ struct Cli {
 struct Output {
     #[arg(long)]
     dataset: PathBuf,
-    #[arg(long)]
+    #[arg(long, default_value = "summary.json")]
     output_json: PathBuf,
     /// Save side-by-side holdout RGB and predicted RGB.
     #[arg(long)]
@@ -33,18 +34,19 @@ struct Output {
 struct TrainOptions {
     #[arg(long, value_enum)]
     preset: Option<FastTrainPreset>,
-    #[arg(long)]
+    #[arg(long,value_parser=clap::value_parser!(u32).range(0..=3))]
     sh_degree: Option<u32>,
     #[arg(long)]
     ssim_weight: Option<f32>,
-    #[arg(long)]
+    /// Supported sampling densities are 0.25, 0.5 and 1.0.
+    #[arg(long = "stbn-ratio", visible_alias = "pixel-density")]
     pixel_density: Option<f32>,
-    #[arg(long, num_args=0..=1, default_missing_value="true", require_equals=true)]
+    #[arg(long, num_args=0..=1, default_missing_value="true")]
     morton: Option<bool>,
-    #[arg(long, num_args=0..=1, default_missing_value="true", require_equals=true)]
+    #[arg(long, num_args=0..=1, default_missing_value="true")]
     pyramid: Option<bool>,
-    #[arg(long)]
-    photometric: bool,
+    #[arg(long,num_args=0..=1,default_missing_value="true")]
+    prune: Option<bool>,
     #[arg(long)]
     thermal_duty: Option<f32>,
     #[arg(long, default_value_t=IncrementalConfig::default().prep_steps)]
@@ -57,7 +59,7 @@ struct TrainOptions {
     batch_size: usize,
     #[arg(long, default_value_t=IncrementalConfig::default().anchors_per_batch)]
     anchors_per_batch: usize,
-    #[arg(long, default_value_t=IncrementalConfig::default().max_gaussians)]
+    #[arg(long,visible_alias="budget", default_value_t=IncrementalConfig::default().max_gaussians)]
     max_gaussians: usize,
     #[arg(long, default_value_t=IncrementalConfig::default().voxel_size)]
     voxel_size: f32,
@@ -74,7 +76,7 @@ impl TrainOptions {
             ssim_weight: self.ssim_weight.unwrap_or(defaults.ssim_weight),
             use_morton: self.morton.unwrap_or(defaults.use_morton),
             use_pyramid: self.pyramid.unwrap_or(defaults.use_pyramid),
-            photometric: self.photometric,
+            prune: self.prune.unwrap_or(defaults.prune),
             thermal_duty: self.thermal_duty,
             prep_steps: self.prep_steps,
             post_seed_steps: self.post_seed_steps,
@@ -96,6 +98,30 @@ enum Command {
         #[arg(long)]
         dataset: PathBuf,
     },
+    /// Stream training frames at capture pace and score the live map.
+    Live {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long, default_value = "live_summary.json")]
+        output_json: PathBuf,
+        #[command(flatten)]
+        options: TrainOptions,
+        /// Explicit Hz overrides timestamps. Default is 15 Hz.
+        #[arg(long)]
+        rate_hz: Option<f64>,
+        #[arg(long)]
+        use_timestamps: bool,
+        #[arg(long, default_value_t = 4)]
+        min_batch_frames: usize,
+        #[arg(long, default_value_t = 500)]
+        max_wait_ms: u64,
+        #[arg(long, default_value_t = 2.)]
+        checkpoint_every_secs: f64,
+        #[arg(long)]
+        thermal_guard: bool,
+        #[arg(long)]
+        out_ply: Option<PathBuf>,
+    },
     /// Map training frames in order, then evaluate every holdout.
     Train {
         #[command(flatten)]
@@ -112,6 +138,14 @@ enum Command {
         /// Limit training records only.
         #[arg(long)]
         max_frames: Option<usize>,
+        #[arg(long)]
+        max_steps: Option<usize>,
+        #[arg(long,num_args=0..=1,default_missing_value="true")]
+        photometric: Option<bool>,
+        #[arg(long, default_value_t = 0)]
+        eval_every_steps: usize,
+        #[arg(long, value_delimiter = ',')]
+        target_psnr: Vec<f64>,
     },
     /// Time full-resolution training steps at fixed Gaussian counts.
     BenchStep {
@@ -143,9 +177,46 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let start = Instant::now();
     let command = Cli::parse().command;
     let output = match &command {
+        Command::Live {
+            dataset,
+            output_json,
+            options,
+            rate_hz,
+            use_timestamps,
+            min_batch_frames,
+            max_wait_ms,
+            checkpoint_every_secs,
+            thermal_guard,
+            out_ply,
+        } => {
+            let m = load_manifest(dataset)?;
+            let mut cfg = options.config();
+            if *thermal_guard {
+                cfg.thermal_duty.get_or_insert(0.15);
+            }
+            let device = brush_process::burn_init_setup().await;
+            let summary = live(
+                &m,
+                dataset,
+                device,
+                cfg,
+                LiveConfig {
+                    rate_hz: *rate_hz,
+                    use_timestamps: *use_timestamps,
+                    min_batch_frames: *min_batch_frames,
+                    max_wait_ms: *max_wait_ms,
+                    checkpoint_every_secs: *checkpoint_every_secs,
+                    out_ply: out_ply.clone(),
+                },
+            )
+            .await?;
+            let text = serde_json::to_string_pretty(&summary)?;
+            std::fs::write(output_json, format!("{text}\n"))?;
+            println!("{text}");
+            return Ok(());
+        }
         Command::BenchStep {
             dataset,
             gaussians,
@@ -182,6 +253,9 @@ async fn main() -> Result<()> {
     };
     let m = DatasetManifest::load(&output.dataset)?;
     let device = brush_process::burn_init_setup().await;
+    device.sync()?;
+    let start = Instant::now();
+    let mut progress = k1_splat_core::incremental::Progress::default();
     let mut log = None;
     let (splats, training, config, photometric) = match &command {
         Command::Train {
@@ -190,9 +264,17 @@ async fn main() -> Result<()> {
             save_map: ply,
             use_htp_depth,
             max_frames,
+            max_steps,
+            photometric,
+            eval_every_steps,
+            target_psnr,
             ..
         } => {
-            let cfg = options.config();
+            let mut cfg = options.config();
+            cfg.max_steps = *max_steps;
+            cfg.photometric = photometric.unwrap_or(cfg.photometric);
+            cfg.eval_every_steps = *eval_every_steps;
+            cfg.target_psnr = target_psnr.clone();
             log = save_rrd.as_deref().map(rerun_log::start).transpose()?;
             let result = IncrementalTrainer::new(cfg.clone(), device)?
                 .train(
@@ -203,6 +285,7 @@ async fn main() -> Result<()> {
                     log.as_ref(),
                 )
                 .await?;
+            progress = result.progress;
             if let Some(path) = ply {
                 save_map(path, result.splats.clone()).await?;
             }
@@ -214,8 +297,11 @@ async fn main() -> Result<()> {
             )
         }
         Command::Eval { map, .. } => (load_map(map, &device).await?, None, None, None),
-        Command::Inspect { .. } | Command::BenchStep { .. } => unreachable!(),
+        Command::Live { .. } | Command::Inspect { .. } | Command::BenchStep { .. } => {
+            unreachable!()
+        }
     };
+    splats.device().sync()?;
     let holdout = evaluate(
         &m,
         &output.dataset,
@@ -225,11 +311,23 @@ async fn main() -> Result<()> {
         log.as_ref(),
     )
     .await?;
+    splats.device().sync()?;
+    if let Some(stats) = &training {
+        progress.record(
+            stats.train_steps,
+            stats.wall_seconds,
+            stats.final_gaussians,
+            &holdout,
+        );
+    }
     if let Some(rec) = log {
         rec.flush_blocking()?;
     }
     #[derive(serde::Serialize)]
     struct Report {
+        mode: &'static str,
+        #[serde(flatten)]
+        progress: k1_splat_core::incremental::Progress,
         dataset: String,
         config: Option<IncrementalConfig>,
         training: Option<k1_splat_core::incremental::TrainingStats>,
@@ -238,6 +336,12 @@ async fn main() -> Result<()> {
         total_wall_seconds: f64,
     }
     let text = serde_json::to_string_pretty(&Report {
+        mode: if training.is_some() {
+            "offline_incremental"
+        } else {
+            "eval"
+        },
+        progress,
         dataset: m.dataset,
         config,
         training,

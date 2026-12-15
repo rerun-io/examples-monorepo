@@ -4,6 +4,7 @@ pub mod camera;
 pub mod dataset;
 pub mod fast_train;
 pub mod incremental;
+pub mod live;
 pub mod metrics;
 pub mod photometric;
 pub mod rerun_log;

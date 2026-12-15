@@ -1,0 +1,543 @@
+//! Camera-paced ingestion. Eval pauses both the producer and the latency clock.
+use crate::{
+    dataset::{DatasetManifest, FrameRecord, FrameSplit, LoadedFrame, load_frame},
+    incremental::{IncrementalConfig, IncrementalTrainer, Run, save_map},
+    metrics::Evaluation,
+};
+use anyhow::{Context, Result, ensure};
+use brush_render::gaussian_splats::Splats;
+use burn::tensor::Device;
+use serde::Serialize;
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+/// Older captures omit timestamps. Fall back to fixed cadence for the whole sequence.
+pub fn load_manifest(root: &Path) -> Result<DatasetManifest> {
+    let path = if root.join("dataset.json").is_file() {
+        root.join("dataset.json")
+    } else {
+        root.join("manifest.json")
+    };
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).with_context(|| path.display().to_string())?)?;
+    let frames = doc["frames"].as_array_mut().context("missing frames")?;
+    if frames.iter().any(|f| f["timestamp_ns"].is_null()) {
+        for f in frames {
+            f.as_object_mut()
+                .context("invalid frame")?
+                .insert("timestamp_ns".into(), 0.into());
+        }
+    }
+    Ok(serde_json::from_value(doc)?)
+}
+
+fn check_split(split: FrameSplit) -> Result<()> {
+    ensure!(
+        split == FrameSplit::Holdout,
+        "checkpoint requires holdout frames"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_holdout(m: &DatasetManifest) -> Result<()> {
+    let train = m.train_records();
+    let paths: HashSet<_> = train.iter().map(|f| &f.image_path).collect();
+    let ids: HashSet<_> = train.iter().map(|f| f.frame_id).collect();
+    let holdout = m.holdout_records();
+    ensure!(
+        !holdout.is_empty() && holdout.len() == m.num_holdout,
+        "invalid holdout count"
+    );
+    for f in holdout {
+        check_split(f.split)?;
+        ensure!(
+            !paths.contains(&f.image_path) && !ids.contains(&f.frame_id),
+            "training frame {} in holdout",
+            f.frame_id
+        );
+    }
+    Ok(())
+}
+
+pub struct LiveConfig {
+    pub rate_hz: Option<f64>,
+    pub use_timestamps: bool,
+    pub min_batch_frames: usize,
+    pub max_wait_ms: u64,
+    pub checkpoint_every_secs: f64,
+    pub out_ply: Option<PathBuf>,
+}
+
+struct Arrival {
+    arrival_instant: Instant,
+    eval_at_arrival: Duration,
+    frame: LoadedFrame,
+}
+
+#[derive(Default)]
+struct WaitingPool {
+    pending: Vec<Arrival>,
+    end: Option<Instant>,
+    error: Option<anyhow::Error>,
+    paused: bool,
+    eval: Duration,
+    cancel: bool,
+}
+impl WaitingPool {
+    // Updates and the last arrival are serialized by the same mutex.
+    fn publish<T>(&self, snapshot: &mut Option<T>, value: T) {
+        if self.end.is_none() {
+            *snapshot = Some(value);
+        }
+    }
+}
+type Shared = Arc<(Mutex<WaitingPool>, Condvar)>;
+
+fn ready(n: usize, min: usize, since_batch: Duration, max_wait: Duration, finished: bool) -> bool {
+    n > 0 && (finished || n >= min || since_batch >= max_wait)
+}
+
+fn wait_for_capture(
+    shared: &Shared,
+    start: Instant,
+    offset: Duration,
+) -> MutexGuard<'_, WaitingPool> {
+    let (mutex, wake) = &**shared;
+    let mut pool = mutex.lock().unwrap();
+    while !pool.cancel {
+        if pool.paused {
+            pool = wake.wait(pool).unwrap();
+        } else {
+            let remaining = (offset + pool.eval).saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            pool = wake.wait_timeout(pool, remaining).unwrap().0;
+        }
+    }
+    pool
+}
+
+fn produce(shared: Shared, root: PathBuf, records: Vec<(Duration, FrameRecord)>, start: Instant) {
+    let n = records.len();
+    for (i, (offset, record)) in records.into_iter().enumerate() {
+        // Decode one frame ahead. Only the capture deadline makes it available.
+        let frame = match load_frame(&root, &record, false) {
+            Ok(f) => f,
+            Err(error) => {
+                let mut pool = shared.0.lock().unwrap();
+                pool.error = Some(error);
+                pool.end = Some(Instant::now());
+                shared.1.notify_all();
+                return;
+            }
+        };
+        let mut pool = wait_for_capture(&shared, start, offset);
+        if pool.cancel {
+            return;
+        }
+        let arrival_instant = Instant::now();
+        let eval_at_arrival = pool.eval;
+        pool.pending.push(Arrival {
+            arrival_instant,
+            eval_at_arrival,
+            frame,
+        });
+        if i + 1 == n {
+            pool.end = Some(arrival_instant);
+        }
+        shared.1.notify_all();
+    }
+}
+
+#[derive(Serialize)]
+struct Checkpoint {
+    elapsed_s: f64,
+    keyframes_admitted: usize,
+    steps: usize,
+    gaussians: u32,
+    holdout_psnr: f64,
+    holdout_ssim: f64,
+}
+
+struct Snapshot {
+    splats: Splats,
+    admitted: usize,
+    steps: usize,
+}
+
+pub(crate) struct Stream {
+    budget: usize,
+    published: Option<Snapshot>,
+    shared: Shared,
+    producer: Option<JoinHandle<()>>,
+    next: Duration,
+    interval: Duration,
+    checkpoints: Vec<Checkpoint>,
+    admitted: usize,
+    first_visible: Option<(Instant, Duration)>,
+    completed_steps: usize,
+    step_seconds: f64,
+}
+
+impl Stream {
+    pub fn seeded(&mut self, count: usize) {
+        self.admitted = count;
+        self.first_visible = None;
+    }
+
+    pub fn publish(&mut self, trainer: &IncrementalTrainer) -> Result<()> {
+        let splats = trainer.splats()?;
+        splats.device().sync()?;
+        let pool = self.shared.0.lock().unwrap();
+        if pool.end.is_none() {
+            self.completed_steps = trainer.steps;
+            self.step_seconds = trainer.step_seconds;
+        }
+        // Extra candidates are private until the batch passes its budget prune.
+        if splats.num_splats() as usize > self.budget {
+            return Ok(());
+        }
+        self.first_visible
+            .get_or_insert((Instant::now(), pool.eval));
+        pool.publish(
+            &mut self.published,
+            Snapshot {
+                splats: splats.clone(),
+                admitted: self.admitted,
+                steps: trainer.steps,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn finished(&self) -> bool {
+        self.shared.0.lock().unwrap().end.is_some()
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.shared.0.lock().unwrap().cancel = true;
+        self.shared.1.notify_all();
+        if let Some(handle) = self.producer.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+async fn checkpoint(run: &mut Run<'_>, terminal: bool) -> Result<Option<Evaluation>> {
+    let stream = run.stream.as_mut().unwrap();
+    let snapshot = stream
+        .published
+        .as_ref()
+        .context("stream ended before the first synchronized map")?;
+    let splats = &snapshot.splats;
+    splats.device().sync()?;
+    let (before, elapsed) = {
+        let mut pool = stream.shared.0.lock().unwrap();
+        if !terminal && pool.end.is_some() {
+            return Ok(None);
+        }
+        pool.paused = true;
+        let before = Instant::now();
+        (before, pool.end.unwrap_or(before) - run.start - run.eval)
+    };
+    let score = crate::metrics::evaluate(run.manifest, run.root, splats, None, None, None).await?;
+    splats.device().sync()?;
+    stream.checkpoints.push(Checkpoint {
+        elapsed_s: elapsed.as_secs_f64(),
+        keyframes_admitted: snapshot.admitted,
+        steps: snapshot.steps,
+        gaussians: splats.num_splats(),
+        holdout_psnr: score.mean_psnr_db,
+        holdout_ssim: score.mean_ssim,
+    });
+    let mut pool = stream.shared.0.lock().unwrap();
+    run.eval += before.elapsed();
+    pool.eval = run.eval;
+    pool.paused = false;
+    stream.shared.1.notify_all();
+    stream.next += stream.interval;
+    if stream.next <= elapsed {
+        stream.next = elapsed + stream.interval;
+    }
+    Ok(Some(score))
+}
+
+pub(crate) async fn checkpoint_if_due(run: &mut Run<'_>) -> Result<()> {
+    let stream = run.stream.as_ref().unwrap();
+    if run.elapsed() >= stream.next && stream.published.is_some() && !stream.finished() {
+        checkpoint(run, false).await?;
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct FinalHoldout {
+    psnr: f64,
+    ssim: f64,
+    lpips: Option<f32>,
+    holdout_frames: usize,
+    gaussians: u32,
+}
+
+#[derive(Serialize)]
+pub struct LiveSummary {
+    mode: &'static str,
+    rate_hz: f64,
+    use_timestamps: bool,
+    stream_duration_s: f64,
+    warmup_secs: f64,
+    train_wall_secs: f64,
+    drain_secs: f64,
+    eval_secs: f64,
+    total_train_steps: usize,
+    sustained_steps_per_sec: f64,
+    mean_step_ms: f64,
+    keyframe_latency_ms: LatencyStats,
+    checkpoints: Vec<Checkpoint>,
+    final_holdout: FinalHoldout,
+}
+
+pub async fn live(
+    m: &DatasetManifest,
+    root: &Path,
+    device: Device,
+    cfg: IncrementalConfig,
+    opts: LiveConfig,
+) -> Result<LiveSummary> {
+    ensure!(
+        opts.min_batch_frames > 0
+            && !cfg.photometric
+            && cfg.max_steps.is_none()
+            && cfg.eval_every_steps == 0,
+        "invalid live configuration"
+    );
+    let interval = Duration::try_from_secs_f64(opts.checkpoint_every_secs)?;
+    ensure!(!interval.is_zero(), "positive checkpoint interval required");
+    let max_wait = Duration::from_millis(opts.max_wait_ms);
+    let budget = cfg.max_gaussians;
+    let mut trainer = IncrementalTrainer::new(cfg, device)?;
+    trainer.init(m)?;
+    let records = m.train_records();
+    let first = records[0].timestamp_ns;
+    let use_timestamps = opts.use_timestamps
+        && opts.rate_hz.is_none()
+        && records
+            .windows(2)
+            .all(|p| p[1].timestamp_ns > p[0].timestamp_ns)
+        && records.len() > 1;
+    let rate_hz = if use_timestamps {
+        (records.len() - 1) as f64 * 1e9
+            / records.last().unwrap().timestamp_ns.abs_diff(first) as f64
+    } else {
+        opts.rate_hz.unwrap_or(15.)
+    };
+    ensure!(
+        rate_hz.is_finite() && rate_hz > 0.,
+        "positive finite rate required"
+    );
+    let schedule = records
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let offset = if use_timestamps {
+                Duration::from_nanos(f.timestamp_ns.abs_diff(first))
+            } else {
+                Duration::try_from_secs_f64(i as f64 / rate_hz)?
+            };
+            Ok((offset, (*f).clone()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let warmup_secs = trainer.warmup(m).await?;
+    let shared = Shared::default();
+    let tx = shared.clone();
+    let dir = root.to_owned();
+    let start = Instant::now();
+    let producer = thread::Builder::new()
+        .name("capture".into())
+        .spawn(move || produce(tx, dir, schedule, start))?;
+    let mut run = Run {
+        manifest: m,
+        root,
+        start,
+        eval: Duration::ZERO,
+        progress: Default::default(),
+        stream: Some(Stream {
+            budget,
+            published: None,
+            shared: shared.clone(),
+            producer: Some(producer),
+            next: interval,
+            interval,
+            checkpoints: vec![],
+            admitted: 0,
+            first_visible: None,
+            completed_steps: 0,
+            step_seconds: 0.,
+        }),
+    };
+    let mut last_batch = Duration::ZERO;
+    let mut latencies = Vec::new();
+    let stream_duration_s = loop {
+        checkpoint_if_due(&mut run).await?;
+        let batch = {
+            let mut pool = shared.0.lock().unwrap();
+            if let Some(error) = pool.error.take() {
+                return Err(error);
+            }
+            if pool.pending.is_empty()
+                && let Some(end) = pool.end
+            {
+                break (end - start - run.eval).as_secs_f64();
+            }
+            let age = run.elapsed() - last_batch;
+            if ready(
+                pool.pending.len(),
+                opts.min_batch_frames,
+                age,
+                max_wait,
+                pool.end.is_some(),
+            ) {
+                last_batch = run.elapsed();
+                std::mem::take(&mut pool.pending)
+            } else if trainer.splats().is_err() {
+                let wait = if pool.pending.is_empty() {
+                    Duration::from_secs(1)
+                } else {
+                    max_wait.saturating_sub(age)
+                };
+                drop(shared.1.wait_timeout(pool, wait).unwrap());
+                continue;
+            } else {
+                vec![]
+            }
+        };
+        if batch.is_empty() {
+            trainer.refine(&mut run, 1).await?;
+            continue;
+        }
+        let (arrivals, frames): (Vec<_>, Vec<_>) = batch
+            .into_iter()
+            .map(|a| ((a.arrival_instant, a.eval_at_arrival), a.frame))
+            .unzip();
+        trainer.admit(&mut run, &frames).await?;
+        let (visible, eval_at_visibility) = run
+            .stream
+            .as_ref()
+            .unwrap()
+            .first_visible
+            .context("batch did not produce a visible map")?;
+        latencies.extend(arrivals.into_iter().map(|(arrival, eval)| {
+            (visible - arrival - (eval_at_visibility - eval)).as_secs_f64() * 1000.
+        }));
+    };
+    // Pending insertions contribute latency only. Final scoring and PLY use
+    // the immutable map published at the last capture, even if a step straddled it.
+    let drain_secs = run.elapsed().as_secs_f64() - stream_duration_s;
+    let score = checkpoint(&mut run, true).await?.unwrap();
+    let stream = run.stream.as_mut().unwrap();
+    let snapshot = stream.published.take().unwrap();
+    let gaussians = snapshot.splats.num_splats();
+    if let Some(path) = opts.out_ply {
+        save_map(&path, snapshot.splats).await?;
+    }
+    Ok(LiveSummary {
+        mode: "live_stream",
+        rate_hz,
+        use_timestamps,
+        stream_duration_s,
+        train_wall_secs: stream_duration_s,
+        warmup_secs,
+        drain_secs,
+        eval_secs: run.eval.as_secs_f64(),
+        total_train_steps: stream.completed_steps,
+        sustained_steps_per_sec: stream.completed_steps as f64 / stream_duration_s,
+        mean_step_ms: stream.step_seconds * 1000. / stream.completed_steps.max(1) as f64,
+        keyframe_latency_ms: latency_stats(latencies),
+        checkpoints: std::mem::take(&mut stream.checkpoints),
+        final_holdout: FinalHoldout {
+            psnr: score.mean_psnr_db,
+            ssim: score.mean_ssim,
+            lpips: score.mean_lpips,
+            holdout_frames: score.frames.len(),
+            gaussians,
+        },
+    })
+}
+
+#[derive(Serialize)]
+pub struct LatencyStats {
+    count: usize,
+    mean: f64,
+    median: f64,
+    p95: f64,
+    max: f64,
+}
+
+fn latency_stats(mut values: Vec<f64>) -> LatencyStats {
+    values.sort_unstable_by(f64::total_cmp);
+    let n = values.len();
+    LatencyStats {
+        count: n,
+        mean: values.iter().sum::<f64>() / n as f64,
+        median: (values[(n - 1) / 2] + values[n / 2]) / 2.,
+        p95: values[(95 * n).div_ceil(100) - 1],
+        max: values[n - 1],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latency_uses_nearest_rank_and_midpoint() {
+        let stats = latency_stats((1..=20).rev().map(f64::from).collect());
+        assert_eq!(
+            (stats.count, stats.mean, stats.median, stats.p95, stats.max),
+            (20, 10.5, 10.5, 19., 20.)
+        );
+    }
+    #[test]
+    fn batch_triggers() {
+        let timeout = Duration::from_millis(500);
+        assert!(!ready(0, 4, timeout, timeout, true));
+        assert!(!ready(3, 4, Duration::ZERO, timeout, false));
+        assert!(ready(4, 4, Duration::ZERO, timeout, false));
+        assert!(ready(1, 4, timeout, timeout, false));
+        assert!(ready(1, 4, Duration::ZERO, timeout, true));
+    }
+
+    #[test]
+    fn checkpoint_rejects_training_frame() {
+        assert!(check_split(FrameSplit::Train).is_err());
+        assert!(check_split(FrameSplit::Holdout).is_ok());
+    }
+
+    #[test]
+    fn producer_waits_for_capture_deadline() {
+        let shared = Shared::default();
+        let start = Instant::now();
+        let deadline = Duration::from_millis(20);
+        let guard = wait_for_capture(&shared, start, deadline);
+        assert!(start.elapsed() >= deadline);
+        assert!(!guard.cancel);
+    }
+
+    #[test]
+    fn last_capture_locks_the_score() {
+        let mut pool = WaitingPool::default();
+        let mut snapshot = None;
+        pool.publish(&mut snapshot, 42);
+        pool.end = Some(Instant::now());
+        pool.publish(&mut snapshot, 43);
+        assert_eq!(snapshot, Some(42));
+    }
+}

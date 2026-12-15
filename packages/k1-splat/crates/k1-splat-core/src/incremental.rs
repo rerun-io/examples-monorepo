@@ -29,6 +29,10 @@ use std::{
 
 #[derive(Clone, Serialize)]
 pub struct IncrementalConfig {
+    pub prune: bool,
+    pub max_steps: Option<usize>,
+    pub eval_every_steps: usize,
+    pub target_psnr: Vec<f64>,
     pub preset: Option<FastTrainPreset>,
     pub pixel_density: f32,
     pub ssim_weight: f32,
@@ -50,6 +54,10 @@ pub struct IncrementalConfig {
 impl Default for IncrementalConfig {
     fn default() -> Self {
         Self {
+            prune: true,
+            max_steps: None,
+            eval_every_steps: 0,
+            target_psnr: vec![],
             preset: None,
             pixel_density: 1.,
             ssim_weight: 0.2,
@@ -101,6 +109,94 @@ pub struct TrainingStats {
     pub peak_gaussians: usize,
     pub final_gaussians: usize,
 }
+
+#[derive(Serialize)]
+pub struct Checkpoint {
+    step: usize,
+    train_elapsed_s: f64,
+    gaussians: usize,
+    holdout_psnr: f64,
+    holdout_ssim: f64,
+}
+
+#[derive(Serialize)]
+pub struct Target {
+    target_psnr: f64,
+    reached: bool,
+    step: Option<usize>,
+    train_elapsed_s: Option<f64>,
+}
+
+fn targets(values: &[f64]) -> Vec<Target> {
+    values
+        .iter()
+        .map(|&target_psnr| Target {
+            target_psnr,
+            reached: false,
+            step: None,
+            train_elapsed_s: None,
+        })
+        .collect()
+}
+
+fn record_targets(targets: &mut [Target], step: usize, elapsed: f64, psnr: f64) {
+    for target in targets {
+        if !target.reached && psnr >= target.target_psnr {
+            target.reached = true;
+            target.step = Some(step);
+            target.train_elapsed_s = Some(elapsed);
+        }
+    }
+}
+
+#[derive(Serialize, Default)]
+pub struct Progress {
+    pub checkpoints: Vec<Checkpoint>,
+    pub time_to_target_psnr: Vec<Target>,
+}
+
+impl Progress {
+    pub fn record(
+        &mut self,
+        step: usize,
+        train_elapsed_s: f64,
+        gaussians: usize,
+        score: &crate::metrics::Evaluation,
+    ) {
+        if self.checkpoints.last().is_some_and(|c| c.step == step) {
+            return;
+        }
+        record_targets(
+            &mut self.time_to_target_psnr,
+            step,
+            train_elapsed_s,
+            score.mean_psnr_db,
+        );
+        self.checkpoints.push(Checkpoint {
+            step,
+            train_elapsed_s,
+            gaussians,
+            holdout_psnr: score.mean_psnr_db,
+            holdout_ssim: score.mean_ssim,
+        });
+    }
+}
+
+pub(crate) struct Run<'a> {
+    pub manifest: &'a DatasetManifest,
+    pub root: &'a Path,
+    pub start: Instant,
+    pub eval: Duration,
+    pub progress: Progress,
+    pub stream: Option<crate::live::Stream>,
+}
+
+impl Run<'_> {
+    pub fn elapsed(&self) -> Duration {
+        self.start.elapsed() - self.eval
+    }
+}
+
 struct View {
     camera: Camera,
     size: UVec2,
@@ -153,6 +249,7 @@ impl View {
 
 struct ThermalSchedule {
     governor: ThermalGovernor,
+    accounted_until: Instant,
     last_step_ms: f64,
     pauses: usize,
     slept: Duration,
@@ -167,27 +264,38 @@ impl ThermalSchedule {
         std::thread::sleep(duration);
         let idle = start.elapsed();
         self.governor.record_idle(idle);
+        self.accounted_until = Instant::now();
         self.pauses += 1;
         self.slept += idle;
     }
 
-    fn before_step(&mut self) {
-        loop {
-            let band = self.governor.update(read_gpu_temp_c(&[]).unwrap_or(84.));
-            if band == ThermalBand::Deferred {
-                self.pause(Duration::from_millis(250));
-            } else if self.governor.allowed_steps_in_burst(self.last_step_ms) == 0 {
-                let cooldown = self.governor.cooldown_duration();
-                // Even a single step can exceed a fresh window. Pay its debt afterwards.
-                if cooldown.is_zero() {
-                    self.governor.record_idle(Duration::ZERO);
-                    break;
-                }
-                self.pause(cooldown);
+    fn ready(&mut self) -> Result<bool> {
+        // Age the rolling window across loading, seeding and evaluation gaps.
+        self.governor.advance(self.accounted_until.elapsed());
+        self.accounted_until = Instant::now();
+        let band = self
+            .governor
+            .update(read_gpu_temp_c(&[]).context("thermal guard requires a readable GPU zone")?);
+        if band == ThermalBand::Deferred {
+            self.pause(Duration::from_millis(100));
+        } else if self.governor.allowed_steps_in_burst(self.last_step_ms) > 0 {
+            return Ok(true);
+        } else {
+            let cooldown = self.governor.cooldown_duration();
+            if cooldown.is_zero() {
+                // A colder previous burst may still occupy the rolling window.
+                // Do not spin indefinitely if one step exceeds even a fresh window.
+                ensure!(
+                    self.governor.added_gpu_duty() > 0.
+                        || self.last_step_ms <= self.governor.allowed_duty_at_temp() * 1000.,
+                    "measured step exceeds GPU duty budget"
+                );
+                self.pause(Duration::from_millis(10));
             } else {
-                break;
+                self.pause(cooldown.min(Duration::from_millis(100)));
             }
         }
+        Ok(false)
     }
 }
 
@@ -313,18 +421,24 @@ impl Map {
             });
         }
     }
-    async fn prune(&mut self, budget: usize, morton: bool) -> Result<()> {
-        let alpha = self
-            .splats
-            .opacities()
-            .into_data_async()
-            .await?
-            .try_into_vec::<f32>()?;
-        let mut indices: Vec<_> = (0..alpha.len()).filter(|&i| alpha[i] >= 0.01).collect();
-        ensure!(!indices.is_empty(), "all splats transparent");
-        if indices.len() > budget {
-            indices.select_nth_unstable_by(budget, |&a, &b| alpha[b].total_cmp(&alpha[a]));
-            indices.truncate(budget);
+    async fn prune(&mut self, budget: usize, morton: bool, prune: bool) -> Result<()> {
+        if !prune && !morton {
+            return Ok(());
+        }
+        let mut indices: Vec<_> = (0..self.ids.len()).collect();
+        if prune {
+            let alpha = self
+                .splats
+                .opacities()
+                .into_data_async()
+                .await?
+                .try_into_vec::<f32>()?;
+            indices.retain(|&i| alpha[i] >= 0.01);
+            ensure!(!indices.is_empty(), "all splats transparent");
+            if indices.len() > budget {
+                indices.select_nth_unstable_by(budget, |&a, &b| alpha[b].total_cmp(&alpha[a]));
+                indices.truncate(budget);
+            }
         }
         if morton {
             // Compose pruning and Morton ordering before gathering any GPU rows.
@@ -374,15 +488,18 @@ pub struct IncrementalTrainer {
     photometric: Option<PhotometricModel>,
     thermal: Option<ThermalSchedule>,
     rng: StdRng,
-    steps: usize,
-    step_seconds: f64,
+    pub(crate) steps: usize,
+    pub(crate) step_seconds: f64,
+    peak: usize,
 }
 impl IncrementalTrainer {
     pub fn new(config: IncrementalConfig, device: Device) -> Result<Self> {
         ensure!(
             config.max_gaussians > 0
                 && config.max_gaussians <= i32::MAX as usize
-                && config.sh_degree <= 4
+                && config.sh_degree <= 3
+                && config.max_steps != Some(0)
+                && config.target_psnr.iter().all(|x| x.is_finite())
                 && matches!(config.pixel_density, 0.25 | 0.5 | 1.)
                 && (0.0..=1.0).contains(&config.ssim_weight)
                 && config
@@ -409,6 +526,7 @@ impl IncrementalTrainer {
             }),
             pauses: 0,
             slept: Duration::ZERO,
+            accounted_until: Instant::now(),
             last_step_ms: 1.,
         });
         Ok(Self {
@@ -424,6 +542,7 @@ impl IncrementalTrainer {
             rng: StdRng::seed_from_u64(42),
             steps: 0,
             step_seconds: 0.,
+            peak: 0,
         })
     }
     fn init_masks(&mut self, size: UVec2) {
@@ -438,25 +557,66 @@ impl IncrementalTrainer {
         }
     }
 
-    async fn burst(&mut self, indices: &[usize], steps: usize, half: bool) -> Result<()> {
+    async fn burst(
+        &mut self,
+        run: &mut Run<'_>,
+        indices: &[usize],
+        steps: usize,
+        half: bool,
+    ) -> Result<()> {
         if self.map.is_none() || steps == 0 {
             return Ok(());
         }
         self.device.sync()?;
         for &index in indices.iter().cycle().take(steps) {
-            if let Some(t) = &mut self.thermal {
-                t.before_step();
+            if self.config.max_steps == Some(self.steps) {
+                break;
+            }
+            loop {
+                if run.stream.is_some() {
+                    crate::live::checkpoint_if_due(run).await?;
+                    if run.stream.as_ref().unwrap().finished() {
+                        return Ok(());
+                    }
+                }
+                if let Some(t) = &mut self.thermal
+                    && !t.ready()?
+                {
+                    continue;
+                }
+                break;
             }
             let elapsed = self.step(index, half).await?;
+            if let Some(stream) = &mut run.stream {
+                stream.publish(self)?;
+            }
             if let Some(t) = &mut self.thermal {
                 t.governor.record_step(elapsed);
+                t.accounted_until = Instant::now();
                 t.last_step_ms = elapsed.as_secs_f64() * 1000.;
+            }
+            let interval = self.config.eval_every_steps;
+            if interval > 0
+                && self.steps.is_multiple_of(interval)
+                && self.config.max_steps != Some(self.steps)
+            {
+                let elapsed = run.elapsed().as_secs_f64();
+                let before = Instant::now();
+                let score = self.evaluate(run.manifest, run.root).await?;
+                run.eval += before.elapsed();
+                run.progress.record(
+                    self.steps,
+                    elapsed,
+                    self.splats()?.num_splats() as usize,
+                    &score,
+                );
             }
         }
         Ok(())
     }
 
     async fn step(&mut self, index: usize, half: bool) -> Result<Duration> {
+        self.device.sync()?;
         let start = Instant::now();
         let map = self.map.as_mut().context("missing training map")?;
         let view = &self.views[index];
@@ -511,6 +671,201 @@ impl IncrementalTrainer {
         Ok(elapsed)
     }
 
+    pub(crate) fn init(&mut self, m: &DatasetManifest) -> Result<()> {
+        let count = m.train_records().len();
+        ensure!(count > 0, "no training records");
+        crate::live::validate_holdout(m)?;
+        if let Some(t) = &mut self.thermal {
+            while !t.ready()? {}
+        }
+        self.init_masks(uvec2(m.width, m.height));
+        if self.config.photometric {
+            self.photometric = Some(PhotometricModel::new(count, &self.device));
+        }
+        self.device.sync()?;
+        Ok(())
+    }
+
+    /// Compile the forward/backward pipelines with an isolated synthetic scene.
+    /// No captured pixels, frame poses, optimizer moments or steps carry over.
+    pub(crate) async fn warmup(&mut self, m: &DatasetManifest) -> Result<f64> {
+        if self.thermal.is_some() {
+            return Ok(0.);
+        }
+        self.device.sync()?;
+        let start = Instant::now();
+        let size = uvec2(m.width, m.height);
+        let black =
+            |size: UVec2| Tensor::full([size.y as usize, size.x as usize], -16777216, &self.device);
+        self.views.push(View {
+            camera: build_brush_camera(m, Vec3::ZERO, glam::Quat::IDENTITY),
+            size,
+            gt: black(size),
+            half: self.config.use_pyramid.then(|| black(size / 2)),
+        });
+        let seeds = (0..256)
+            .map(|i| Seed {
+                mean: Vec3::new((i % 16) as f32 / 16. - 0.5, (i / 16) as f32 / 16. - 0.5, 2.),
+                log_scale: -4.,
+                dc: Vec3::ZERO,
+                anchor_id: 0,
+            })
+            .collect();
+        Map::append(&mut self.map, seeds, self.config.sh_degree, &self.device);
+        self.step(0, false).await?;
+        if self.config.use_pyramid {
+            self.step(0, true).await?;
+        }
+        self.views.clear();
+        self.map = None;
+        self.steps = 0;
+        self.step_seconds = 0.;
+        self.device.sync()?;
+        Ok(start.elapsed().as_secs_f64())
+    }
+
+    pub(crate) fn splats(&self) -> Result<&Splats> {
+        Ok(&self
+            .map
+            .as_ref()
+            .context("no training depth seeded a map")?
+            .splats)
+    }
+
+    pub(crate) async fn evaluate(
+        &self,
+        m: &DatasetManifest,
+        root: &Path,
+    ) -> Result<crate::metrics::Evaluation> {
+        self.device.sync()?;
+        let score = crate::metrics::evaluate(
+            m,
+            root,
+            self.splats()?,
+            self.photometric.as_ref(),
+            None,
+            None,
+        )
+        .await?;
+        self.device.sync()?;
+        Ok(score)
+    }
+
+    pub(crate) async fn refine(&mut self, run: &mut Run<'_>, steps: usize) -> Result<()> {
+        if steps == 1 {
+            return self
+                .burst(run, &[self.steps % self.views.len()], 1, false)
+                .await;
+        }
+        let indices: Vec<_> = (0..self.views.len())
+            .map(|i| (i + self.steps) % self.views.len())
+            .collect();
+        self.burst(run, &indices, steps, false).await
+    }
+
+    pub(crate) async fn admit(&mut self, run: &mut Run<'_>, pool: &[LoadedFrame]) -> Result<()> {
+        let cfg = self.config.clone();
+        let m = run.manifest;
+        let budget = if cfg.prune {
+            cfg.max_gaussians + cfg.max_gaussians / 20
+        } else {
+            cfg.max_gaussians
+        };
+        let base = self.views.len();
+        for frame in pool {
+            ensure!(
+                frame.record.split == crate::dataset::FrameSplit::Train,
+                "holdout in training pool"
+            );
+            self.views
+                .push(View::new(m, frame, cfg.use_pyramid, &self.device)?);
+        }
+        let positions: Vec<_> = pool.iter().map(|f| f.position).collect();
+        let selected: Vec<_> = anchors(&positions, cfg.anchors_per_batch)
+            .into_iter()
+            .map(|i| i + base)
+            .collect();
+        self.burst(run, &selected, cfg.prep_steps, cfg.use_pyramid)
+            .await?;
+        if cfg.max_steps == Some(self.steps) {
+            return Ok(());
+        }
+        for view in &mut self.views[base..] {
+            view.half = None;
+        }
+        // Rebuild after optimization so pruned and displaced rows leave no stale cells.
+        let mut grid = Occupancy::new(cfg.voxel_size);
+        if let Some(map) = &self.map {
+            let means = map
+                .splats
+                .means()
+                .into_data_async()
+                .await?
+                .try_into_vec::<f32>()?;
+            for p in means.chunks_exact(3) {
+                grid.insert(Vec3::from_slice(p));
+            }
+        }
+        for (j, &i) in selected.iter().enumerate() {
+            let view = &self.views[i];
+            let mut limit = cfg.max_seed_per_anchor;
+            let rgba = if let Some(map) = &self.map {
+                limit = limit.min((budget - map.ids.len()).div_ceil(selected.len() - j));
+                if limit == 0 {
+                    break;
+                }
+                let (img, _) = render_splats(
+                    map.splats.clone(),
+                    &view.camera,
+                    view.size,
+                    Vec3::ZERO,
+                    None,
+                    TextureMode::Float,
+                )
+                .await;
+                Some(img.into_data_async().await?.try_into_vec::<f32>()?)
+            } else {
+                limit = limit.min(budget);
+                None
+            };
+            let added = seed(
+                m,
+                &pool[i - base],
+                rgba.as_deref(),
+                &mut grid,
+                limit,
+                &mut self.rng,
+            );
+            Map::append(&mut self.map, added, cfg.sh_degree, &self.device);
+        }
+        if let Some(stream) = run.stream.as_mut() {
+            stream.seeded(self.views.len());
+            if self.map.is_some() {
+                stream.publish(self)?;
+            }
+        }
+        self.burst(run, &selected, cfg.post_seed_steps, false)
+            .await?;
+        let Some(map) = self.map.as_mut() else {
+            return Ok(());
+        };
+        self.peak = self.peak.max(map.ids.len());
+        map.prune(cfg.max_gaussians, cfg.use_morton, cfg.prune)
+            .await?;
+        if let Some(stream) = &mut run.stream {
+            stream.publish(self)?;
+        }
+        // Every new view supervises the map, then replay older keyframes.
+        let mut replay: Vec<_> = (0..base).collect();
+        replay.shuffle(&mut self.rng);
+        let active: Vec<_> = (base..self.views.len()).chain(replay).collect();
+        self.burst(run, &active, cfg.post_prune_steps, false)
+            .await?;
+
+        self.device.sync()?;
+        Ok(())
+    }
+
     pub async fn train(
         mut self,
         m: &DatasetManifest,
@@ -519,92 +874,30 @@ impl IncrementalTrainer {
         max_frames: Option<usize>,
         log: Option<&rerun::RecordingStream>,
     ) -> Result<TrainingResult> {
-        let start = Instant::now();
+        self.init(m)?;
         let cfg = self.config.clone();
         let mut records = m.train_records();
-        ensure!(!records.is_empty(), "no training records");
-        self.init_masks(uvec2(m.width, m.height));
-        if cfg.photometric {
-            self.photometric = Some(PhotometricModel::new(records.len(), &self.device));
-        }
         records.truncate(max_frames.unwrap_or(usize::MAX));
-        let mut peak = 0;
-        let budget = cfg.max_gaussians + cfg.max_gaussians / 20;
+        let mut run = Run {
+            manifest: m,
+            root,
+            start: Instant::now(),
+            eval: Duration::ZERO,
+            stream: None,
+            progress: Progress {
+                time_to_target_psnr: targets(&cfg.target_psnr),
+                ..Default::default()
+            },
+        };
         for batch in records.chunks(cfg.batch_size) {
-            let base = self.views.len();
-            let mut pool = Vec::new();
-            for record in batch {
-                let frame = load_frame(root, record, htp)?;
-                self.views
-                    .push(View::new(m, &frame, cfg.use_pyramid, &self.device)?);
-                pool.push(frame);
-            }
-            let positions: Vec<_> = pool.iter().map(|f| f.position).collect();
-            let selected: Vec<_> = anchors(&positions, cfg.anchors_per_batch)
-                .into_iter()
-                .map(|i| i + base)
-                .collect();
-            self.burst(&selected, cfg.prep_steps, cfg.use_pyramid)
-                .await?;
-            for view in &mut self.views[base..] {
-                view.half = None;
-            }
-            // Rebuild after optimization so pruned and displaced rows leave no stale cells.
-            let mut grid = Occupancy::new(cfg.voxel_size);
-            if let Some(map) = &self.map {
-                let means = map
-                    .splats
-                    .means()
-                    .into_data_async()
-                    .await?
-                    .try_into_vec::<f32>()?;
-                for p in means.chunks_exact(3) {
-                    grid.insert(Vec3::from_slice(p));
-                }
-            }
-            for (j, &i) in selected.iter().enumerate() {
-                let view = &self.views[i];
-                let mut limit = cfg.max_seed_per_anchor;
-                let rgba = if let Some(map) = &self.map {
-                    limit = limit.min((budget - map.ids.len()).div_ceil(selected.len() - j));
-                    if limit == 0 {
-                        break;
-                    }
-                    let (img, _) = render_splats(
-                        map.splats.clone(),
-                        &view.camera,
-                        view.size,
-                        Vec3::ZERO,
-                        None,
-                        TextureMode::Float,
-                    )
-                    .await;
-                    Some(img.into_data_async().await?.try_into_vec::<f32>()?)
-                } else {
-                    limit = limit.min(budget);
-                    None
-                };
-                let added = seed(
-                    m,
-                    &pool[i - base],
-                    rgba.as_deref(),
-                    &mut grid,
-                    limit,
-                    &mut self.rng,
-                );
-                Map::append(&mut self.map, added, cfg.sh_degree, &self.device);
-            }
-            self.burst(&selected, cfg.post_seed_steps, false).await?;
-            let Some(map) = self.map.as_mut() else {
+            let pool = batch
+                .iter()
+                .map(|f| load_frame(root, f, htp))
+                .collect::<Result<Vec<_>>>()?;
+            self.admit(&mut run, &pool).await?;
+            if self.map.is_none() {
                 continue;
-            };
-            peak = peak.max(map.ids.len());
-            map.prune(cfg.max_gaussians, cfg.use_morton).await?;
-            // Every new view supervises the map, then replay older keyframes.
-            let mut replay: Vec<_> = (0..base).collect();
-            replay.shuffle(&mut self.rng);
-            let active: Vec<_> = (base..self.views.len()).chain(replay).collect();
-            self.burst(&active, cfg.post_prune_steps, false).await?;
+            }
             if let Some(rec) = log {
                 crate::rerun_log::snapshot(
                     rec,
@@ -615,13 +908,20 @@ impl IncrementalTrainer {
                 )
                 .await?;
             }
+
+            if cfg.max_steps == Some(self.steps) {
+                break;
+            }
+        }
+        if let Some(limit) = cfg.max_steps
+            && self.map.is_some()
+        {
+            let remaining = limit - self.steps;
+            self.refine(&mut run, remaining).await?;
         }
         self.device.sync()?;
-        if let Some(t) = &mut self.thermal {
-            t.pause(t.governor.cooldown_duration());
-        }
         let map = self.map.context("no training depth seeded a map")?;
-        let wall_seconds = start.elapsed().as_secs_f64();
+        let wall_seconds = run.elapsed().as_secs_f64();
         let train_frames = self.views.len();
         use clap::ValueEnum;
         let stats = TrainingStats {
@@ -643,10 +943,11 @@ impl IncrementalTrainer {
             train_ms_per_step: self.step_seconds * 1000. / self.steps.max(1) as f64,
             wall_seconds,
             map_fps: train_frames as f64 / wall_seconds,
-            peak_gaussians: peak,
+            peak_gaussians: self.peak,
             final_gaussians: map.ids.len(),
         };
         Ok(TrainingResult {
+            progress: run.progress,
             photometric: self.photometric,
             splats: map.splats,
             anchor_ids: map.ids,
@@ -713,7 +1014,7 @@ pub async fn bench_step(
         Map::append(&mut trainer.map, exact, cfg.sh_degree, &trainer.device);
         let map = trainer.map.as_mut().unwrap();
         if cfg.use_morton {
-            map.prune(n, true).await?;
+            map.prune(n, true, true).await?;
         }
         ensure!(
             map.splats.num_splats() as usize == n,
@@ -760,6 +1061,7 @@ pub async fn bench_step(
 }
 
 pub struct TrainingResult {
+    pub progress: Progress,
     pub photometric: Option<PhotometricModel>,
     pub splats: Splats,
     pub anchor_ids: Vec<u32>,
@@ -832,7 +1134,7 @@ async fn morton_keeps_splats_moments_and_anchors_aligned() {
         ]
     };
     let before = snapshot(&map);
-    map.prune(3, true).await.unwrap();
+    map.prune(3, true, true).await.unwrap();
     assert_eq!(map.ids, [1, 2, 3]);
     for (mut expected, actual) in before
         .into_iter()
@@ -843,4 +1145,17 @@ async fn morton_keeps_splats_moments_and_anchors_aligned() {
         expected.rotate_left(width);
         assert_eq!(expected, actual);
     }
+}
+
+#[test]
+fn targets_record_only_the_first_crossing() {
+    let mut targets = targets(&[30., 32.]);
+    for (step, psnr) in [(100, 29.), (200, 30.), (300, 31.)] {
+        record_targets(&mut targets, step, step as f64 / 100., psnr);
+    }
+    assert_eq!(targets[0].step, Some(200));
+    assert_eq!(targets[0].train_elapsed_s, Some(2.));
+    assert!(targets[0].reached);
+    assert!(!targets[1].reached);
+    assert_eq!(targets[1].step, None);
 }

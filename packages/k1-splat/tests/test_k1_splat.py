@@ -96,19 +96,21 @@ def test_x5_binary_and_json(tmp_path: Path) -> None:
 
 
 def test_governor_bands_and_window() -> None:
-    from k1_splat.budget import ThermalBand, ThermalGovernor
+    from k1_splat.thermal import ThermalBand, ThermalGovernor
 
     governor: ThermalGovernor = ThermalGovernor()
     assert governor.allowed_steps_in_burst(10.0) == 0
     for temp, band, steps in [
-        (87.2, ThermalBand.NORMAL, 20),
-        (87.5, ThermalBand.THROTTLED, 8),
-        (89.5, ThermalBand.DEFERRED, 0),
+        (82.0, ThermalBand.NORMAL, 15),
+        (86.5, ThermalBand.THROTTLED, 12),
+        (89.2, ThermalBand.DEFERRED, 0),
         (87.0, ThermalBand.DEFERRED, 0),
-        (86.99, ThermalBand.NORMAL, 20),
+        (85.0, ThermalBand.NORMAL, 15),
     ]:
         assert governor.update(temp) == band
         assert governor.allowed_steps_in_burst(10.0) == steps
+    governor = ThermalGovernor(ThermalBudgetSpec(max_duty_cycle=0.2))
+    governor.update(82.0)
     governor.record_step(175.0)
     assert governor.allowed_steps_in_burst(12.5) == 2
     governor.record_step(30.0)
@@ -121,10 +123,10 @@ def test_governor_bands_and_window() -> None:
 
 
 def test_throttled_burst_requires_sleep_even_if_temperatures_drop() -> None:
-    from k1_splat.budget import ThermalGovernor
+    from k1_splat.thermal import ThermalGovernor
 
     governor: ThermalGovernor = ThermalGovernor(ThermalBudgetSpec(max_duty_cycle=0.1))
-    governor.update(89.4)
+    governor.update(88.4)
     assert governor.allowed_steps_in_burst(10.0) == 5
     governor.record_step(50.0)
     governor.update(83.0)
@@ -183,13 +185,34 @@ def test_cli_validates_reports_and_propagates_failure(tmp_path: Path, capsys: py
 
 
 def test_band_change_reprices_active_burst() -> None:
-    from k1_splat.budget import ThermalGovernor
+    from k1_splat.thermal import ThermalGovernor
 
     governor: ThermalGovernor = ThermalGovernor()
     governor.update(86.0)
     governor.record_step(100.0)
     governor.update(88.0)
     assert governor.allowed_steps_in_burst(1.0) == 0
-    assert governor.cooldown_ms() == 1150.0
+    assert governor.cooldown_ms() == 1900.0
     governor.update(86.0)
     assert governor.allowed_steps_in_burst(1.0) == 0
+
+
+def test_gpu_only_and_rolling_duty(tmp_path: Path) -> None:
+    from k1_splat.thermal import ThermalBand, ThermalGovernor, read_gpu_temp_c
+
+    for index, (kind, value) in enumerate([("cpuss", 94000), ("cpu-gpu", 95000), ("soc-GPUSS-1", 82000)]):
+        zone: Path = tmp_path / f"thermal_zone{index}"
+        zone.mkdir()
+        (zone / "type").write_text(kind)
+        (zone / "temp").write_text(str(value))
+    governor: ThermalGovernor = ThermalGovernor()
+    assert governor.update(read_gpu_temp_c(tmp_path)) == ThermalBand.NORMAL
+    governor.record_step(150.0)
+    governor.record_idle(850.0)
+    assert governor.added_gpu_duty == 0.15
+    governor.update(88.0)
+    assert governor.allowed_steps_in_burst(10.0) == 0
+    governor.record_idle(100.0)
+    assert governor.allowed_steps_in_burst(10.0) == 5
+    governor.record_step(50.0)
+    assert governor.added_gpu_duty <= governor.allowed_duty_at_temp
