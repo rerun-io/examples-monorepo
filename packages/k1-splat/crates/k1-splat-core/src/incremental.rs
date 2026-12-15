@@ -19,9 +19,10 @@ use burn::{
     optim::{Adam, AdamConfig, AdamState, Optimizer},
     tensor::{Device, Gradients, Int, Tensor, TensorData, s},
 };
-use glam::{UVec2, Vec3, uvec2};
+use glam::{Mat4, Quat, UVec2, Vec3, uvec2};
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -37,6 +38,7 @@ pub struct IncrementalConfig {
     pub pixel_density: f32,
     pub ssim_weight: f32,
     pub use_morton: bool,
+    pub morton_every_batches: usize,
     pub use_pyramid: bool,
     pub photometric: bool,
     pub thermal_duty: Option<f32>,
@@ -62,6 +64,7 @@ impl Default for IncrementalConfig {
             pixel_density: 1.,
             ssim_weight: 0.2,
             use_morton: false,
+            morton_every_batches: 1,
             use_pyramid: false,
             photometric: false,
             thermal_duty: None,
@@ -182,22 +185,42 @@ impl Progress {
     }
 }
 
-pub(crate) struct Run<'a> {
+#[derive(Serialize)]
+pub struct PoseRevisionStats {
+    pub frames_revised: usize,
+    pub gaussians_reanchored: usize,
+    pub apply_ms: f64,
+}
+
+pub struct Run<'a> {
     pub manifest: &'a DatasetManifest,
     pub root: &'a Path,
     pub start: Instant,
     pub eval: Duration,
     pub progress: Progress,
-    pub stream: Option<crate::live::Stream>,
+    pub(crate) stream: Option<crate::live::Stream>,
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
+    pub fn new(manifest: &'a DatasetManifest, root: &'a Path) -> Self {
+        Self {
+            manifest,
+            root,
+            start: Instant::now(),
+            eval: Duration::ZERO,
+            progress: Progress::default(),
+            stream: None,
+        }
+    }
     pub fn elapsed(&self) -> Duration {
         self.start.elapsed() - self.eval
     }
 }
 
 struct View {
+    frame_id: u32,
+    position: Vec3,
+    rotation: Quat,
     camera: Camera,
     size: UVec2,
     gt: Tensor<2, Int>,
@@ -239,6 +262,9 @@ impl View {
             ))
         });
         Ok(Self {
+            frame_id: frame.record.frame_id,
+            position: frame.position,
+            rotation: frame.rotation,
             camera: build_brush_camera(m, frame.position, frame.rotation),
             size: uvec2(m.width, m.height),
             gt: pack(rgb),
@@ -477,7 +503,41 @@ impl Map {
     }
 }
 
+/// Stage boundaries on the synchronized stream clock, excluding evaluation.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Admission {
+    pub start: Duration,
+    pub uploaded: Duration,
+    pub prepared: Duration,
+    pub seeded: Duration,
+    pub trained: Duration,
+    pub pruned: Duration,
+    pub visible: Duration,
+}
+
+#[test]
+fn short_live_replay_spans_the_trajectory() {
+    // At 15 Hz there may be only a handful of idle steps between arrivals.
+    for start in [0, 37, 110, 1500] {
+        let mut quarters = [false; 4];
+        for step in start..start + 8 {
+            let index = live_replay_index(step, 120);
+            quarters[index / 30] = true;
+        }
+        assert_eq!(quarters, [true; 4]);
+    }
+}
+
+fn live_replay_index(step: usize, views: usize) -> usize {
+    // A golden-ratio sequence spreads even a short burst across the current
+    // trajectory. New admissions change its length without resetting the phase.
+    let phase = (step as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((phase as u128 * views as u128) >> 64) as usize
+}
+
 pub struct IncrementalTrainer {
+    batches: usize,
+    live_replays: usize,
     config: IncrementalConfig,
     device: Device,
     adam: Adam,
@@ -506,6 +566,7 @@ impl IncrementalTrainer {
                     .thermal_duty
                     .is_none_or(|d| (d as f64 * 1e6).floor() >= 1. && d <= 1.)
                 && config.batch_size > 0
+                && config.morton_every_batches > 0
                 && config.anchors_per_batch > 0
                 && config.voxel_size > 0.
                 && config.voxel_size.is_finite()
@@ -530,6 +591,8 @@ impl IncrementalTrainer {
             last_step_ms: 1.,
         });
         Ok(Self {
+            batches: 0,
+            live_replays: 0,
             thermal,
             masks: [None, None],
             photometric: None,
@@ -698,6 +761,9 @@ impl IncrementalTrainer {
         let black =
             |size: UVec2| Tensor::full([size.y as usize, size.x as usize], -16777216, &self.device);
         self.views.push(View {
+            frame_id: 0,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
             camera: build_brush_camera(m, Vec3::ZERO, glam::Quat::IDENTITY),
             size,
             gt: black(size),
@@ -752,11 +818,81 @@ impl IncrementalTrainer {
         Ok(score)
     }
 
+    /// Revise admitted cameras and, optionally, their anchored rows. Duplicate IDs
+    /// resolve to the last pose. No row permutation or Adam reset is needed.
+    pub async fn apply_pose_revisions(
+        &mut self,
+        m: &DatasetManifest,
+        revisions: &[(u32, Vec3, Quat)],
+        reanchor_gaussians: bool,
+        repair_steps: usize,
+        run: &mut Run<'_>,
+    ) -> Result<PoseRevisionStats> {
+        self.device.sync()?;
+        let start = Instant::now();
+        let eval = run.eval;
+        let poses: HashMap<_, _> = revisions.iter().map(|&(id, p, q)| (id, (p, q))).collect();
+        let mut deltas = HashMap::new();
+        let mut revised = Vec::new();
+        for (index, v) in self.views.iter_mut().enumerate() {
+            let Some(&(p, q)) = poses.get(&v.frame_id) else {
+                continue;
+            };
+            let old = Mat4::from_rotation_translation(v.rotation, v.position);
+            let new = Mat4::from_rotation_translation(q, p);
+            let delta = new * old.inverse();
+            deltas.insert(v.frame_id, (delta, Quat::from_mat4(&delta)));
+            revised.push(index);
+            v.position = p;
+            v.rotation = q;
+            v.camera = build_brush_camera(m, p, q);
+        }
+        let mut gaussians_reanchored = 0;
+        if reanchor_gaussians
+            && !deltas.is_empty()
+            && let Some(map) = self.map.as_mut()
+        {
+            let param = &mut map.splats.transforms;
+            let mut data = param.val().into_data_async().await?.try_into_vec::<f32>()?;
+            // Brush stores [xyz, wxyz, log_scale_xyz]. Leave the last three columns intact.
+            for (row, id) in data.chunks_exact_mut(10).zip(&map.ids) {
+                let Some(&(delta, r)) = deltas.get(id) else {
+                    continue;
+                };
+                let mean = delta.transform_point3(Vec3::from_slice(row));
+                let q = (r * Quat::from_xyzw(row[4], row[5], row[6], row[3])).normalize();
+                row[..3].copy_from_slice(&mean.to_array());
+                row[3..7].copy_from_slice(&[q.w, q.x, q.y, q.z]);
+                gaussians_reanchored += 1;
+            }
+            let data = TensorData::new(data, [map.ids.len(), 10]);
+            // The map is on the plain device. Brush enables autodiff on train().
+            *param = param
+                .clone()
+                .map(|_| Tensor::from_data(data, &self.device))
+                .set_require_grad(true);
+        }
+        if !revised.is_empty() && repair_steps > 0 {
+            self.burst(run, &revised, repair_steps, false).await?;
+        }
+        self.device.sync()?;
+        Ok(PoseRevisionStats {
+            frames_revised: revised.len(),
+            gaussians_reanchored,
+            apply_ms: (start.elapsed() - (run.eval - eval)).as_secs_f64() * 1000.,
+        })
+    }
+
     pub(crate) async fn refine(&mut self, run: &mut Run<'_>, steps: usize) -> Result<()> {
         if steps == 1 {
-            return self
-                .burst(run, &[self.steps % self.views.len()], 1, false)
-                .await;
+            let index = if run.stream.is_some() {
+                let index = live_replay_index(self.live_replays, self.views.len());
+                self.live_replays += 1;
+                index
+            } else {
+                self.steps % self.views.len()
+            };
+            return self.burst(run, &[index], 1, false).await;
         }
         let indices: Vec<_> = (0..self.views.len())
             .map(|i| (i + self.steps) % self.views.len())
@@ -764,7 +900,22 @@ impl IncrementalTrainer {
         self.burst(run, &indices, steps, false).await
     }
 
-    pub(crate) async fn admit(&mut self, run: &mut Run<'_>, pool: &[LoadedFrame]) -> Result<()> {
+    pub(crate) async fn admit(
+        &mut self,
+        run: &mut Run<'_>,
+        pool: &[LoadedFrame],
+    ) -> Result<Admission> {
+        let boundary = |run: &Run<'_>, device: &Device| -> Result<Duration> {
+            if run.stream.is_some() {
+                device.sync()?;
+            }
+            Ok(run.elapsed())
+        };
+        let mut timing = Admission {
+            start: boundary(run, &self.device)?,
+            ..Default::default()
+        };
+        self.batches += 1;
         let cfg = self.config.clone();
         let m = run.manifest;
         let budget = if cfg.prune {
@@ -781,6 +932,7 @@ impl IncrementalTrainer {
             self.views
                 .push(View::new(m, frame, cfg.use_pyramid, &self.device)?);
         }
+        timing.uploaded = boundary(run, &self.device)?;
         let positions: Vec<_> = pool.iter().map(|f| f.position).collect();
         let selected: Vec<_> = anchors(&positions, cfg.anchors_per_batch)
             .into_iter()
@@ -789,72 +941,88 @@ impl IncrementalTrainer {
         self.burst(run, &selected, cfg.prep_steps, cfg.use_pyramid)
             .await?;
         if cfg.max_steps == Some(self.steps) {
-            return Ok(());
+            return Ok(timing);
         }
+        timing.prepared = boundary(run, &self.device)?;
         for view in &mut self.views[base..] {
             view.half = None;
         }
-        // Rebuild after optimization so pruned and displaced rows leave no stale cells.
-        let mut grid = Occupancy::new(cfg.voxel_size);
-        if let Some(map) = &self.map {
-            let means = map
-                .splats
-                .means()
-                .into_data_async()
-                .await?
-                .try_into_vec::<f32>()?;
-            for p in means.chunks_exact(3) {
-                grid.insert(Vec3::from_slice(p));
-            }
-        }
-        for (j, &i) in selected.iter().enumerate() {
-            let view = &self.views[i];
-            let mut limit = cfg.max_seed_per_anchor;
-            let rgba = if let Some(map) = &self.map {
-                limit = limit.min((budget - map.ids.len()).div_ceil(selected.len() - j));
-                if limit == 0 {
-                    break;
+        if self.map.as_ref().is_none_or(|map| map.ids.len() < budget) {
+            // Rebuild after optimization so pruned and displaced rows leave no stale cells.
+            let mut grid = Occupancy::new(cfg.voxel_size);
+            if let Some(map) = &self.map {
+                let means = map
+                    .splats
+                    .means()
+                    .into_data_async()
+                    .await?
+                    .try_into_vec::<f32>()?;
+                for p in means.chunks_exact(3) {
+                    grid.insert(Vec3::from_slice(p));
                 }
-                let (img, _) = render_splats(
-                    map.splats.clone(),
-                    &view.camera,
-                    view.size,
-                    Vec3::ZERO,
-                    None,
-                    TextureMode::Float,
-                )
-                .await;
-                Some(img.into_data_async().await?.try_into_vec::<f32>()?)
-            } else {
-                limit = limit.min(budget);
-                None
-            };
-            let added = seed(
-                m,
-                &pool[i - base],
-                rgba.as_deref(),
-                &mut grid,
-                limit,
-                &mut self.rng,
-            );
-            Map::append(&mut self.map, added, cfg.sh_degree, &self.device);
-        }
-        if let Some(stream) = run.stream.as_mut() {
-            stream.seeded(self.views.len());
-            if self.map.is_some() {
-                stream.publish(self)?;
             }
+            for (j, &i) in selected.iter().enumerate() {
+                let view = &self.views[i];
+                let mut limit = cfg.max_seed_per_anchor;
+                let rgba = if let Some(map) = &self.map {
+                    limit = limit.min((budget - map.ids.len()).div_ceil(selected.len() - j));
+                    if limit == 0 {
+                        break;
+                    }
+                    let (img, _) = render_splats(
+                        map.splats.clone(),
+                        &view.camera,
+                        view.size,
+                        Vec3::ZERO,
+                        None,
+                        TextureMode::Float,
+                    )
+                    .await;
+                    Some(img.into_data_async().await?.try_into_vec::<f32>()?)
+                } else {
+                    limit = limit.min(budget);
+                    None
+                };
+                let added = seed(
+                    m,
+                    &pool[i - base],
+                    rgba.as_deref(),
+                    &mut grid,
+                    limit,
+                    &mut self.rng,
+                );
+                Map::append(&mut self.map, added, cfg.sh_degree, &self.device);
+            }
+        }
+        timing.seeded = boundary(run, &self.device)?;
+        // Candidates stay private until the requested steps and budget pass finish.
+        if let Some(stream) = &mut run.stream {
+            stream.inserting = true;
         }
         self.burst(run, &selected, cfg.post_seed_steps, false)
             .await?;
+        timing.trained = boundary(run, &self.device)?;
         let Some(map) = self.map.as_mut() else {
-            return Ok(());
+            ensure!(run.stream.is_none(), "batch did not seed a visible map");
+            return Ok(timing);
         };
         self.peak = self.peak.max(map.ids.len());
-        map.prune(cfg.max_gaussians, cfg.use_morton, cfg.prune)
-            .await?;
+        let morton = cfg.use_morton && self.batches.is_multiple_of(cfg.morton_every_batches);
+        let prune = cfg.prune && map.ids.len() > cfg.max_gaussians;
+        if morton || prune {
+            map.prune(cfg.max_gaussians, morton, prune).await?;
+            timing.pruned = boundary(run, &self.device)?;
+        } else {
+            timing.pruned = timing.trained;
+        }
         if let Some(stream) = &mut run.stream {
+            stream.inserting = false;
+            stream.admitted = self.views.len();
             stream.publish(self)?;
+            timing.visible = run.elapsed();
+        }
+        if cfg.post_prune_steps == 0 {
+            return Ok(timing);
         }
         // Every new view supervises the map, then replay older keyframes.
         let mut replay: Vec<_> = (0..base).collect();
@@ -864,7 +1032,7 @@ impl IncrementalTrainer {
             .await?;
 
         self.device.sync()?;
-        Ok(())
+        Ok(timing)
     }
 
     pub async fn train(
@@ -880,15 +1048,11 @@ impl IncrementalTrainer {
         let mut records = m.train_records();
         records.truncate(max_frames.unwrap_or(usize::MAX));
         let mut run = Run {
-            manifest: m,
-            root,
-            start: Instant::now(),
-            eval: Duration::ZERO,
-            stream: None,
             progress: Progress {
                 time_to_target_psnr: targets(&cfg.target_psnr),
                 ..Default::default()
             },
+            ..Run::new(m, root)
         };
         for batch in records.chunks(cfg.batch_size) {
             let pool = batch
@@ -1159,4 +1323,121 @@ fn targets_record_only_the_first_crossing() {
     assert!(targets[0].reached);
     assert!(!targets[1].reached);
     assert_eq!(targets[1].step, None);
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    fn scene() -> (DatasetManifest, IncrementalTrainer) {
+        let m: DatasetManifest = serde_json::from_value(serde_json::json!({
+            "dataset":"synthetic","camera_model":"pinhole","width":64,"height":64,
+            "fx":52,"fy":52,"cx":32,"cy":32,"baseline_m":0.1,
+            "depth_source":"","pose_source":"","num_train":0,"num_holdout":0,"frames":[]
+        }))
+        .unwrap();
+        let device: Device = burn::backend::wgpu::WgpuDevice::default().into();
+        let mut t = IncrementalTrainer::new(IncrementalConfig::default(), device.clone()).unwrap();
+        t.views.push(View {
+            frame_id: 7,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            camera: build_brush_camera(&m, Vec3::ZERO, Quat::IDENTITY),
+            size: uvec2(64, 64),
+            gt: Tensor::full([64, 64], -16777216, &device),
+            half: None,
+        });
+        let splats = Splats::from_raw(
+            vec![0.12, -0.1, 2.],
+            vec![0.8, 0., 0., 0.6],
+            vec![-1.8, -3., -2.3],
+            vec![0.4, -0.2, 0.1],
+            vec![1.],
+            SplatRenderMode::Default,
+            &device,
+        );
+        t.map = Some(Map {
+            splats,
+            ids: vec![7],
+            transforms: Slots::default(),
+            sh: Slots::default(),
+            opacity: Slots::default(),
+        });
+        (m, t)
+    }
+
+    async fn revise(m: &DatasetManifest, t: &mut IncrementalTrainer) {
+        let mut run = Run::new(m, Path::new("."));
+        let q = Quat::from_rotation_y(0.41) * Quat::from_rotation_x(-0.32);
+        let stats = t
+            .apply_pose_revisions(
+                m,
+                &[
+                    (7, Vec3::new(0.4, 0.1, -0.2), q),
+                    (42, Vec3::ZERO, Quat::IDENTITY),
+                ],
+                true,
+                0,
+                &mut run,
+            )
+            .await
+            .unwrap();
+        assert_eq!((stats.frames_revised, stats.gaussians_reanchored), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn rigid_revision_preserves_render() {
+        async fn pixels(t: &IncrementalTrainer) -> Vec<f32> {
+            let v = &t.views[0];
+            let (img, _) = render_splats(
+                t.splats().unwrap().clone(),
+                &v.camera,
+                v.size,
+                Vec3::ZERO,
+                None,
+                TextureMode::Float,
+            )
+            .await;
+            img.into_data_async().await.unwrap().try_into_vec().unwrap()
+        }
+        let (m, mut t) = scene();
+        let a = pixels(&t).await;
+        assert!(a.iter().any(|&v| v > 0.2));
+        revise(&m, &mut t).await;
+        let b = pixels(&t).await;
+        assert_eq!(a.len(), b.len());
+        let mut max_diff = 0f32;
+        for (x, y) in a.into_iter().zip(b) {
+            assert!(x.is_finite() && y.is_finite());
+            max_diff = max_diff.max((x - y).abs());
+        }
+        println!("max_abs_pixel_diff={max_diff}");
+        assert!(max_diff < 1e-4, "{max_diff}");
+    }
+
+    #[tokio::test]
+    async fn revision_keeps_adam_moments() {
+        fn moments<const D: usize>(slots: &Slots<D>, param: &Param<Tensor<D>>) -> [Vec<f32>; 2] {
+            let m = &slots.0.as_ref().unwrap().momentum;
+            [m.moment_1.clone(), m.moment_2.clone()].map(|x| {
+                assert_eq!(x.dims(), param.val().dims());
+                let data = x.into_data().try_into_vec::<f32>().unwrap();
+                assert!(data.iter().all(|v| v.is_finite()));
+                data
+            })
+        }
+        let (m, mut t) = scene();
+        t.step(0, false).await.unwrap();
+        let snapshot = |map: &Map| {
+            [
+                moments(&map.transforms, &map.splats.transforms),
+                moments(&map.sh, &map.splats.sh_coeffs),
+                moments(&map.opacity, &map.splats.raw_opacities),
+            ]
+        };
+        let before = snapshot(t.map.as_ref().unwrap());
+        revise(&m, &mut t).await;
+        assert_eq!(before, snapshot(t.map.as_ref().unwrap()));
+        t.step(0, false).await.unwrap();
+    }
 }

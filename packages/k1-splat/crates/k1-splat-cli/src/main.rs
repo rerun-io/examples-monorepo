@@ -5,7 +5,7 @@ use k1_splat_core::{
     dataset::DatasetManifest,
     fast_train::FastTrainPreset,
     incremental::{IncrementalConfig, IncrementalTrainer, bench_step, load_map, save_map},
-    live::{LiveConfig, live, load_manifest},
+    live::{LiveConfig, LoopClosureMode, SyntheticDrift, live, load_manifest},
     metrics::evaluate,
     rerun_log,
 };
@@ -31,7 +31,7 @@ struct Output {
 }
 
 #[derive(Args)]
-struct TrainOptions {
+struct TrainOptions<const LIVE: bool> {
     #[arg(long, value_enum)]
     preset: Option<FastTrainPreset>,
     #[arg(long,value_parser=clap::value_parser!(u32).range(0..=3))]
@@ -43,21 +43,23 @@ struct TrainOptions {
     pixel_density: Option<f32>,
     #[arg(long, num_args=0..=1, default_missing_value="true")]
     morton: Option<bool>,
+    #[arg(long,default_value = if LIVE { "4" } else { "1" })]
+    morton_every_batches: usize,
     #[arg(long, num_args=0..=1, default_missing_value="true")]
     pyramid: Option<bool>,
     #[arg(long,num_args=0..=1,default_missing_value="true")]
     prune: Option<bool>,
     #[arg(long)]
     thermal_duty: Option<f32>,
-    #[arg(long, default_value_t=IncrementalConfig::default().prep_steps)]
+    #[arg(long, default_value = if LIVE { "0" } else { "6" })]
     prep_steps: usize,
-    #[arg(long, default_value_t=IncrementalConfig::default().post_seed_steps)]
+    #[arg(long, default_value = if LIVE { "2" } else { "12" })]
     post_seed_steps: usize,
-    #[arg(long, default_value_t=IncrementalConfig::default().post_prune_steps)]
+    #[arg(long, default_value = if LIVE { "0" } else { "24" })]
     post_prune_steps: usize,
     #[arg(long, default_value_t=IncrementalConfig::default().batch_size)]
     batch_size: usize,
-    #[arg(long, default_value_t=IncrementalConfig::default().anchors_per_batch)]
+    #[arg(long, default_value = if LIVE { "1" } else { "4" })]
     anchors_per_batch: usize,
     #[arg(long,visible_alias="budget", default_value_t=IncrementalConfig::default().max_gaussians)]
     max_gaussians: usize,
@@ -67,13 +69,14 @@ struct TrainOptions {
     max_seed_per_anchor: usize,
 }
 
-impl TrainOptions {
+impl<const LIVE: bool> TrainOptions<LIVE> {
     fn config(&self) -> IncrementalConfig {
         let defaults = IncrementalConfig::for_preset(self.preset);
         IncrementalConfig {
             sh_degree: self.sh_degree.unwrap_or(defaults.sh_degree),
             pixel_density: self.pixel_density.unwrap_or(defaults.pixel_density),
             ssim_weight: self.ssim_weight.unwrap_or(defaults.ssim_weight),
+            morton_every_batches: self.morton_every_batches,
             use_morton: self.morton.unwrap_or(defaults.use_morton),
             use_pyramid: self.pyramid.unwrap_or(defaults.use_pyramid),
             prune: self.prune.unwrap_or(defaults.prune),
@@ -105,16 +108,21 @@ enum Command {
         #[arg(long, default_value = "live_summary.json")]
         output_json: PathBuf,
         #[command(flatten)]
-        options: TrainOptions,
+        options: TrainOptions<true>,
         /// Explicit Hz overrides timestamps. Default is 15 Hz.
         #[arg(long)]
         rate_hz: Option<f64>,
         #[arg(long)]
         use_timestamps: bool,
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 1)]
         min_batch_frames: usize,
-        #[arg(long, default_value_t = 500)]
+        #[arg(long, default_value_t = 80)]
         max_wait_ms: u64,
+        /// Ramp training poses to a diagonal XZ offset and world-Y yaw.
+        #[arg(long, value_name = "TRANS_M,YAW_DEG,LOOP_FRAME")]
+        synthetic_drift: Option<SyntheticDrift>,
+        #[arg(long, value_enum, default_value = "reanchor")]
+        loop_closure_mode: LoopClosureMode,
         #[arg(long, default_value_t = 2.)]
         checkpoint_every_secs: f64,
         #[arg(long)]
@@ -132,7 +140,7 @@ enum Command {
         #[command(flatten)]
         output: Output,
         #[command(flatten)]
-        options: TrainOptions,
+        options: TrainOptions<false>,
         #[arg(long)]
         save_rrd: Option<PathBuf>,
         /// Export a PLY for a separate eval run.
@@ -192,6 +200,8 @@ async fn main() -> Result<()> {
             use_timestamps,
             min_batch_frames,
             max_wait_ms,
+            synthetic_drift,
+            loop_closure_mode,
             checkpoint_every_secs,
             thermal_guard,
             out_ply,
@@ -214,6 +224,8 @@ async fn main() -> Result<()> {
                     use_timestamps: *use_timestamps,
                     min_batch_frames: *min_batch_frames,
                     max_wait_ms: *max_wait_ms,
+                    synthetic_drift: *synthetic_drift,
+                    loop_closure_mode: *loop_closure_mode,
                     checkpoint_every_secs: *checkpoint_every_secs,
                     out_ply: out_ply.clone(),
                     out_rrd: out_rrd.clone(),
@@ -361,4 +373,67 @@ async fn main() -> Result<()> {
     std::fs::write(&output.output_json, format!("{text}\n"))?;
     println!("{text}");
     Ok(())
+}
+
+#[test]
+fn live_and_train_defaults_and_overrides() {
+    let Command::Live {
+        options,
+        min_batch_frames,
+        max_wait_ms,
+        ..
+    } = Cli::parse_from(["k1-splat", "live", "--dataset", "."]).command
+    else {
+        panic!()
+    };
+    let c = options.config();
+    assert_eq!(
+        (
+            min_batch_frames,
+            max_wait_ms,
+            c.anchors_per_batch,
+            c.prep_steps,
+            c.post_seed_steps,
+            c.post_prune_steps,
+            c.morton_every_batches
+        ),
+        (1, 80, 1, 0, 2, 0, 4)
+    );
+    let Command::Train { options, .. } =
+        Cli::parse_from(["k1-splat", "train", "--dataset", "."]).command
+    else {
+        panic!()
+    };
+    let c = options.config();
+    assert_eq!(
+        (
+            c.anchors_per_batch,
+            c.prep_steps,
+            c.post_seed_steps,
+            c.post_prune_steps,
+            c.morton_every_batches
+        ),
+        (4, 6, 12, 24, 1)
+    );
+    let Command::Live { options, .. } = Cli::parse_from([
+        "k1-splat",
+        "live",
+        "--dataset",
+        ".",
+        "--morton-every-batches",
+        "7",
+        "--post-prune-steps",
+        "13",
+    ])
+    .command
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (
+            options.config().morton_every_batches,
+            options.config().post_prune_steps
+        ),
+        (7, 13)
+    );
 }

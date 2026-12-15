@@ -1,12 +1,15 @@
 //! Camera-paced ingestion. Eval pauses both the producer and the latency clock.
 use crate::{
     dataset::{DatasetManifest, FrameRecord, FrameSplit, LoadedFrame, load_frame},
-    incremental::{IncrementalConfig, IncrementalTrainer, Run, save_map},
+    incremental::{
+        Admission, IncrementalConfig, IncrementalTrainer, PoseRevisionStats, Run, save_map,
+    },
     metrics::Evaluation,
 };
 use anyhow::{Context, Result, ensure};
 use brush_render::gaussian_splats::Splats;
 use burn::tensor::Device;
+use glam::{Quat, Vec3};
 use serde::Serialize;
 use std::{
     collections::HashSet,
@@ -64,7 +67,52 @@ pub(crate) fn validate_holdout(m: &DatasetManifest) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Serialize, clap::ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum LoopClosureMode {
+    None,
+    PosesOnly,
+    Reanchor,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SyntheticDrift {
+    trans_m: f32,
+    yaw_deg: f32,
+    loop_frame: usize,
+}
+
+impl std::str::FromStr for SyntheticDrift {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        let mut fields = s.split(',');
+        let trans_m: f32 = fields.next().context("missing translation")?.parse()?;
+        let yaw_deg: f32 = fields.next().context("missing yaw")?.parse()?;
+        let loop_frame = fields.next().context("missing loop frame")?.parse()?;
+        ensure!(
+            fields.next().is_none()
+                && trans_m.is_finite()
+                && yaw_deg.is_finite()
+                && loop_frame >= 2,
+            "expected finite TRANS_M,YAW_DEG,LOOP_FRAME with LOOP_FRAME >= 2"
+        );
+        Ok(Self {
+            trans_m,
+            yaw_deg,
+            loop_frame,
+        })
+    }
+}
+
+impl SyntheticDrift {
+    fn fraction(self, index: usize) -> f32 {
+        (index as f32 / (self.loop_frame - 1) as f32).min(1.)
+    }
+}
+
 pub struct LiveConfig {
+    pub synthetic_drift: Option<SyntheticDrift>,
+    pub loop_closure_mode: LoopClosureMode,
     pub rate_hz: Option<f64>,
     pub use_timestamps: bool,
     pub min_batch_frames: usize,
@@ -87,6 +135,7 @@ struct WaitingPool {
     end: Option<Instant>,
     error: Option<anyhow::Error>,
     paused: bool,
+    at_loop: bool,
     eval: Duration,
     cancel: bool,
 }
@@ -125,7 +174,13 @@ fn wait_for_capture(
     pool
 }
 
-fn produce(shared: Shared, root: PathBuf, records: Vec<(Duration, FrameRecord)>, start: Instant) {
+fn produce(
+    shared: Shared,
+    root: PathBuf,
+    records: Vec<(Duration, FrameRecord)>,
+    start: Instant,
+    loop_frame: Option<usize>,
+) {
     let n = records.len();
     for (i, (offset, record)) in records.into_iter().enumerate() {
         // Decode one frame ahead. Only the capture deadline makes it available.
@@ -140,6 +195,15 @@ fn produce(shared: Shared, root: PathBuf, records: Vec<(Duration, FrameRecord)>,
             }
         };
         let mut pool = wait_for_capture(&shared, start, offset);
+        // Fence the first post-loop arrival until all earlier batches are
+        // admitted and both holdout evaluations have completed.
+        if Some(i) == loop_frame {
+            pool.at_loop = true;
+            shared.1.notify_all();
+            while pool.at_loop && !pool.cancel {
+                pool = shared.1.wait(pool).unwrap();
+            }
+        }
         if pool.cancel {
             return;
         }
@@ -181,18 +245,13 @@ pub(crate) struct Stream {
     next: Duration,
     interval: Duration,
     checkpoints: Vec<Checkpoint>,
-    admitted: usize,
-    first_visible: Option<(Instant, Duration)>,
+    pub(crate) admitted: usize,
+    pub(crate) inserting: bool,
     completed_steps: usize,
     step_seconds: f64,
 }
 
 impl Stream {
-    pub fn seeded(&mut self, count: usize) {
-        self.admitted = count;
-        self.first_visible = None;
-    }
-
     pub fn publish(&mut self, trainer: &IncrementalTrainer) -> Result<()> {
         let splats = trainer.splats()?;
         splats.device().sync()?;
@@ -201,12 +260,14 @@ impl Stream {
             self.completed_steps = trainer.steps;
             self.step_seconds = trainer.step_seconds;
         }
+        if self.inserting {
+            return Ok(());
+        }
         // Extra candidates are private until the batch passes its budget prune.
         if splats.num_splats() as usize > self.budget {
             return Ok(());
         }
-        self.first_visible
-            .get_or_insert((Instant::now(), pool.eval));
+
         pool.publish(
             &mut self.published,
             Snapshot {
@@ -250,9 +311,16 @@ async fn checkpoint(run: &mut Run<'_>, terminal: bool) -> Result<Option<Evaluati
         let before = Instant::now();
         (before, pool.end.unwrap_or(before) - run.start - run.eval)
     };
-    let score =
-        crate::metrics::evaluate_with_lpips(run.manifest, run.root, splats, None, None, None, terminal)
-            .await?;
+    let score = crate::metrics::evaluate_with_lpips(
+        run.manifest,
+        run.root,
+        splats,
+        None,
+        None,
+        None,
+        terminal,
+    )
+    .await?;
     splats.device().sync()?;
     stream.checkpoints.push(Checkpoint {
         elapsed_s: elapsed.as_secs_f64(),
@@ -292,6 +360,101 @@ struct FinalHoldout {
 }
 
 #[derive(Serialize)]
+struct LoopClosureReport {
+    mode: LoopClosureMode,
+    trans_m: f32,
+    yaw_deg: f32,
+    loop_frame: usize,
+    frames_revised: usize,
+    gaussians_reanchored: usize,
+    apply_ms: f64,
+    holdout_psnr_before: f64,
+    holdout_ssim_before: f64,
+    holdout_psnr_after_reanchor: f64,
+    holdout_ssim_after_reanchor: f64,
+}
+
+async fn close_loop(
+    trainer: &mut IncrementalTrainer,
+    run: &mut Run<'_>,
+    drift: SyntheticDrift,
+    mode: LoopClosureMode,
+    revisions: &[(u32, Vec3, Quat)],
+) -> Result<LoopClosureReport> {
+    let m = run.manifest;
+    trainer.splats()?.device().sync()?;
+    let start = Instant::now();
+    let before = trainer.evaluate(m, run.root).await?;
+    let stats = if mode == LoopClosureMode::None {
+        PoseRevisionStats {
+            frames_revised: 0,
+            gaussians_reanchored: 0,
+            apply_ms: 0.,
+        }
+    } else {
+        trainer
+            .apply_pose_revisions(m, revisions, mode == LoopClosureMode::Reanchor, 0, run)
+            .await?
+    };
+    let stream = run.stream.as_mut().unwrap();
+    stream.publish(trainer)?;
+    let after = trainer.evaluate(m, run.root).await?;
+    let mut pool = stream.shared.0.lock().unwrap();
+    run.eval += start.elapsed();
+    pool.eval = run.eval;
+    pool.at_loop = false;
+    stream.shared.1.notify_all();
+    Ok(LoopClosureReport {
+        mode,
+        trans_m: drift.trans_m,
+        yaw_deg: drift.yaw_deg,
+        loop_frame: drift.loop_frame,
+        frames_revised: stats.frames_revised,
+        gaussians_reanchored: stats.gaussians_reanchored,
+        apply_ms: stats.apply_ms,
+        holdout_psnr_before: before.mean_psnr_db,
+        holdout_ssim_before: before.mean_ssim,
+        holdout_psnr_after_reanchor: after.mean_psnr_db,
+        holdout_ssim_after_reanchor: after.mean_ssim,
+    })
+}
+
+#[derive(Serialize)]
+struct LatencyBreakdown {
+    pool_wait_ms: LatencyStats,
+    upload_ms: LatencyStats,
+    prep_ms: LatencyStats,
+    seed_ms: LatencyStats,
+    post_seed_ms: LatencyStats,
+    prune_ms: LatencyStats,
+    publish_sync_ms: LatencyStats,
+    total_insert_to_visible_ms: LatencyStats,
+}
+
+impl LatencyBreakdown {
+    fn summarize(samples: &[(Duration, Admission)]) -> Self {
+        let stats = |stage: fn(Duration, Admission) -> Duration| {
+            latency_stats(
+                samples
+                    .iter()
+                    .map(|&(arrival, t)| stage(arrival, t).as_secs_f64() * 1000.)
+                    .collect(),
+            )
+        };
+        Self {
+            pool_wait_ms: stats(|a, t| t.start - a),
+            upload_ms: stats(|_, t| t.uploaded - t.start),
+            prep_ms: stats(|_, t| t.prepared - t.uploaded),
+            seed_ms: stats(|_, t| t.seeded - t.prepared),
+            post_seed_ms: stats(|_, t| t.trained - t.seeded),
+            prune_ms: stats(|_, t| t.pruned - t.trained),
+            publish_sync_ms: stats(|_, t| t.visible - t.pruned),
+            total_insert_to_visible_ms: stats(|a, t| t.visible - a),
+        }
+    }
+}
+
+#[derive(Serialize)]
 pub struct LiveSummary {
     mode: &'static str,
     rate_hz: f64,
@@ -305,6 +468,8 @@ pub struct LiveSummary {
     sustained_steps_per_sec: f64,
     mean_step_ms: f64,
     keyframe_latency_ms: LatencyStats,
+    latency_breakdown_ms: LatencyBreakdown,
+    loop_closure: Option<LoopClosureReport>,
     checkpoints: Vec<Checkpoint>,
     final_holdout: FinalHoldout,
 }
@@ -330,6 +495,11 @@ pub async fn live(
     let mut trainer = IncrementalTrainer::new(cfg, device)?;
     trainer.init(m)?;
     let records = m.train_records();
+    let loop_frame = opts.synthetic_drift.map(|d| d.loop_frame);
+    ensure!(
+        loop_frame.is_none_or(|i| i < records.len()),
+        "loop frame must be a training index within the stream"
+    );
     let first = records[0].timestamp_ns;
     let use_timestamps = opts.use_timestamps
         && opts.rate_hz.is_none()
@@ -366,7 +536,7 @@ pub async fn live(
     let start = Instant::now();
     let producer = thread::Builder::new()
         .name("capture".into())
-        .spawn(move || produce(tx, dir, schedule, start))?;
+        .spawn(move || produce(tx, dir, schedule, start, loop_frame))?;
     let mut run = Run {
         manifest: m,
         root,
@@ -382,7 +552,7 @@ pub async fn live(
             interval,
             checkpoints: vec![],
             admitted: 0,
-            first_visible: None,
+            inserting: false,
             completed_steps: 0,
             step_seconds: 0.,
         }),
@@ -394,6 +564,8 @@ pub async fn live(
         .transpose()?;
     let mut last_batch = Duration::ZERO;
     let mut latencies = Vec::new();
+    let mut revisions = Vec::new();
+    let mut loop_closure = None;
     let stream_duration_s = loop {
         checkpoint_if_due(&mut run).await?;
         let batch = {
@@ -406,13 +578,27 @@ pub async fn live(
             {
                 break (end - start - run.eval).as_secs_f64();
             }
+            if pool.at_loop && pool.pending.is_empty() {
+                drop(pool);
+                loop_closure = Some(
+                    close_loop(
+                        &mut trainer,
+                        &mut run,
+                        opts.synthetic_drift.unwrap(),
+                        opts.loop_closure_mode,
+                        &revisions,
+                    )
+                    .await?,
+                );
+                continue;
+            }
             let age = run.elapsed() - last_batch;
             if ready(
                 pool.pending.len(),
                 opts.min_batch_frames,
                 age,
                 max_wait,
-                pool.end.is_some(),
+                pool.end.is_some() || pool.at_loop,
             ) {
                 last_batch = run.elapsed();
                 std::mem::take(&mut pool.pending)
@@ -432,20 +618,27 @@ pub async fn live(
             trainer.refine(&mut run, 1).await?;
             continue;
         }
-        let (arrivals, frames): (Vec<_>, Vec<_>) = batch
+        let (arrivals, mut frames): (Vec<_>, Vec<_>) = batch
             .into_iter()
-            .map(|a| ((a.arrival_instant, a.eval_at_arrival), a.frame))
+            .map(|a| (a.arrival_instant - start - a.eval_at_arrival, a.frame))
             .unzip();
-        trainer.admit(&mut run, &frames).await?;
-        let (visible, eval_at_visibility) = run
-            .stream
-            .as_ref()
-            .unwrap()
-            .first_visible
-            .context("batch did not produce a visible map")?;
-        latencies.extend(arrivals.into_iter().map(|(arrival, eval)| {
-            (visible - arrival - (eval_at_visibility - eval)).as_secs_f64() * 1000.
-        }));
+        if let Some(d) = opts.synthetic_drift {
+            for (j, f) in frames.iter_mut().enumerate() {
+                let i = latencies.len() + j;
+                if i < d.loop_frame {
+                    revisions.push((f.record.frame_id, f.position, f.rotation));
+                }
+                if i < d.loop_frame || opts.loop_closure_mode == LoopClosureMode::None {
+                    let ramp = d.fraction(i);
+                    f.position += (Vec3::X + Vec3::Z).normalize() * (d.trans_m * ramp);
+                    f.rotation = (Quat::from_rotation_y(d.yaw_deg.to_radians() * ramp)
+                        * f.rotation)
+                        .normalize();
+                }
+            }
+        }
+        let timing = trainer.admit(&mut run, &frames).await?;
+        latencies.extend(arrivals.into_iter().map(|arrival| (arrival, timing)));
         if let (Some(stream_rec), Some(last_frame), Ok(splats)) =
             (rec.as_ref(), frames.last(), trainer.splats())
         {
@@ -484,6 +677,7 @@ pub async fn live(
     if let Some(stream_rec) = rec {
         stream_rec.flush_blocking()?;
     }
+    let latency_breakdown_ms = LatencyBreakdown::summarize(&latencies);
     Ok(LiveSummary {
         mode: "live_stream",
         rate_hz,
@@ -496,7 +690,9 @@ pub async fn live(
         total_train_steps: stream.completed_steps,
         sustained_steps_per_sec: stream.completed_steps as f64 / stream_duration_s,
         mean_step_ms: stream.step_seconds * 1000. / stream.completed_steps.max(1) as f64,
-        keyframe_latency_ms: latency_stats(latencies),
+        keyframe_latency_ms: latency_breakdown_ms.total_insert_to_visible_ms,
+        latency_breakdown_ms,
+        loop_closure,
         checkpoints: std::mem::take(&mut stream.checkpoints),
         final_holdout: FinalHoldout {
             psnr: score.mean_psnr_db,
@@ -508,7 +704,7 @@ pub async fn live(
     })
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone, Copy)]
 pub struct LatencyStats {
     count: usize,
     mean: f64,
@@ -575,5 +771,46 @@ mod tests {
         pool.end = Some(Instant::now());
         pool.publish(&mut snapshot, 43);
         assert_eq!(snapshot, Some(42));
+    }
+
+    #[test]
+    fn batch_latency_weights_each_arrival_and_uses_shared_stages() {
+        let ms = Duration::from_millis;
+        let t = Admission {
+            start: ms(30),
+            uploaded: ms(31),
+            prepared: ms(33),
+            seeded: ms(36),
+            trained: ms(40),
+            pruned: ms(40),
+            visible: ms(45),
+        };
+        let b = LatencyBreakdown::summarize(&[(ms(0), t), (ms(20), t)]);
+        assert_eq!(b.pool_wait_ms.mean, 20.);
+        assert_eq!(b.upload_ms.count, 2);
+        assert_eq!(b.upload_ms.mean, 1.);
+        assert_eq!(b.prep_ms.mean, 2.);
+        assert_eq!(b.seed_ms.mean, 3.);
+        assert_eq!(b.post_seed_ms.mean, 4.);
+        assert_eq!(b.prune_ms.mean, 0.);
+        assert_eq!(b.publish_sync_ms.mean, 5.);
+        assert_eq!(b.total_insert_to_visible_ms.median, 35.);
+        assert_eq!(b.total_insert_to_visible_ms.max, 45.);
+    }
+    #[test]
+    fn drift_ramps_and_clamps() {
+        use clap::ValueEnum;
+        let drift = "0.15,4.0,3".parse::<SyntheticDrift>().unwrap();
+        assert_eq!(drift.fraction(0), 0.);
+        assert_eq!(drift.fraction(1), 0.5);
+        assert_eq!(drift.fraction(2), 1.);
+        assert_eq!(drift.fraction(3), 1.);
+        for s in ["none", "poses-only", "reanchor"] {
+            assert!(LoopClosureMode::from_str(s, false).is_ok());
+        }
+        assert!(LoopClosureMode::from_str("poses", false).is_err());
+        for s in ["0,4", "NaN,3,4", "1,2,1", "1,2,3,4"] {
+            assert!(s.parse::<SyntheticDrift>().is_err());
+        }
     }
 }
