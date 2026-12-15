@@ -1,0 +1,50 @@
+{
+  "utility": "/home/pablo/work/k1-stereo/qirp-sdk/bin/x86_64-linux-clang/qnn-context-binary-utility",
+  "buildId": "v2.28.0.241029232508_102474",
+  "contexts": [
+    {
+      "path": "/home/pablo/work/k1-stereo/qnn_builds/las2_m_htp_544x448_d192_w8a8/las2_m_htp_544x448_d192_w8a8.htp_ctx.bin",
+      "bytes": 13986560,
+      "sha256": "699d7a4da8b92ec27418779be61ec3524582b74d371bae66366be651bb3e8387",
+      "spillFillBufferSize": 0,
+      "optimizationLevel": 3,
+      "vtcmSize": 8,
+      "htpDlbc": 0,
+      "numHvxThreads": 4,
+      "contextBlobSize": 13985624,
+      "graphBlobInfoSize": 40,
+      "converter_tensors": 1215,
+      "converter_nodes": 651,
+      "output": "QNN_DATATYPE_UFIXED_POINT_8",
+      "numTensors": null,
+      "graphBlobSize": null,
+      "numContextTensors": 0,
+      "numGraphInputs": 2,
+      "numGraphOutputs": 1,
+      "numUpdateableTensors": 0
+    },
+    {
+      "path": "/home/pablo/work/k1-stereo/qnn_builds/las2_s_544x448_w8a8_pct9995_cle_out16/las2_s_544x448_w8a8_pct9995_cle_out16.htp_ctx.bin",
+      "bytes": 8944840,
+      "sha256": "cbb02a4fc814ed2ba81de34ab8ff2496dccf79f0ed698ae10e065e3379f7dcab",
+      "spillFillBufferSize": 0,
+      "optimizationLevel": 3,
+      "vtcmSize": 8,
+      "htpDlbc": 0,
+      "numHvxThreads": 4,
+      "contextBlobSize": 8943896,
+      "graphBlobInfoSize": 40,
+      "converter_tensors": 951,
+      "converter_nodes": 538,
+      "output": "QNN_DATATYPE_UFIXED_POINT_16",
+      "numTensors": null,
+      "graphBlobSize": null,
+      "numContextTensors": 0,
+      "numGraphInputs": 2,
+      "numGraphOutputs": 1,
+      "numUpdateableTensors": 0
+    }
+  ],
+  "missing_fields": "This QNN v3 schema exposes neither numTensors nor graphBlobSize. Null denotes absent. Converter counts come from graph.tensors and graph.nodes in each sibling *_net.json. contextBlobSize is the entire context payload. graphBlobInfoSize measures metadata only. See qirp-sdk/include/QNN/System/QnnSystemContext.h.",
+  "conclusion": "Both contexts reserve the same VTCM and request zero spill. M has a larger payload and more converter nodes. Static metadata cannot establish runtime memory pressure or explain the hang. REPORT.md section 6 records a hot CPU (~95 C), an unthrottled transfer and immediate execution. Thermal and transfer or runtime pressure remain hypotheses. No kernel trace establishes causation. Keep M off K1."
+}

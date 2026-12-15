@@ -1,0 +1,34 @@
+{
+  "pytorch_fp32_ref": {
+    "mean_abs_diff_vs_fp32_m": 0.0,
+    "max_abs_diff_vs_fp32_m": 0.0,
+    "vs_5090_ffs_abs_rel": 0.09,
+    "vs_5090_ffs_d125": 0.9151,
+    "vio_med_err_cm": 15.9,
+    "vio_scale_med": 0.9195
+  },
+  "v1_orig_59ms": {
+    "mean_abs_diff_vs_fp32_m": 0.02066,
+    "max_abs_diff_vs_fp32_m": 0.62409,
+    "vs_5090_ffs_abs_rel": 0.0904,
+    "vs_5090_ffs_d125": 0.9135,
+    "vio_med_err_cm": 16.28,
+    "vio_scale_med": 0.9199
+  },
+  "v2_noslice_nonorm_11ms": {
+    "mean_abs_diff_vs_fp32_m": 0.02152,
+    "max_abs_diff_vs_fp32_m": 0.62538,
+    "vs_5090_ffs_abs_rel": 0.0899,
+    "vs_5090_ffs_d125": 0.9134,
+    "vio_med_err_cm": 15.95,
+    "vio_scale_med": 0.921
+  },
+  "v3_nosigmoid_9ms": {
+    "mean_abs_diff_vs_fp32_m": 0.02153,
+    "max_abs_diff_vs_fp32_m": 0.62529,
+    "vs_5090_ffs_abs_rel": 0.0899,
+    "vs_5090_ffs_d125": 0.9134,
+    "vio_med_err_cm": 15.95,
+    "vio_scale_med": 0.921
+  }
+}

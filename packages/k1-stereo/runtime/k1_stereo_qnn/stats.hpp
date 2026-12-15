@@ -30,32 +30,51 @@ inline void save(const std::string &path, const void *data, size_t n) {
     require(close(fd) == 0 && !n, "write failed");
 }
 struct Sample {
-    double pre, infer, post, total, camera;
+    double pre, infer, post, total, camera, stage1, bridge, stage2;
 };
 struct Frame {
     int slot = 0;
-    int64_t start = 0, camera = 0, pre = 0, infer = 0;
+    int64_t start = 0, camera = 0, pre = 0, infer = 0, stage1 = 0, bridge = 0, stage2 = 0;
 };
 struct Stats {
     const Options &opt;
-    Engine &e;
+    Engine &first, &e;
+    std::optional<Prompt> bridge;
     std::vector<Sample> samples;
     // Count exact output codes up to 16 bits. For f32 keep 12 mantissa bits.
+    // Prompted outputs change scale each frame, so accumulate their metric float bins.
+    bool floatBins;
     std::vector<uint64_t> hist;
     uint64_t valid = 0;
     size_t received = 0;
     bool estimated = false;
     double wall = 0;
-    Stats(const Options &options, Engine &engine, size_t capacity)
-        : opt(options), e(engine),
-          hist(engine.lookup.empty() ? 1 << 20 : engine.lookup.size() * omp_get_max_threads()) {
+    Stats(const Options &options, Engine &engine, Engine &output, size_t capacity)
+        : opt(options), first(engine), e(output), floatBins(output.prompted || output.lookup.empty()),
+          hist(floatBins ? 1 << 20 : output.lookup.size() * omp_get_max_threads()) {
         samples.reserve(capacity);
+        if (&first != &e) {
+            auto l = first.tensors[2]->shape;
+            bridge.emplace(l.w, l.h);
+        } else if (e.prompted) {
+            std::ifstream in(opt.promptFile, std::ios::binary);
+            std::vector<float> values(Prompt::width * Prompt::height);
+            require(in.read((char *)values.data(), values.size() * sizeof(float)) && in.peek() == EOF,
+                    "--prompt-file requires exactly 256x192 float32 metres");
+            Prompt prompt(Prompt::width, Prompt::height);
+            auto &t = *e.tensors[1];
+            e.ranges[0] = prompt.pack(values, t.codec, t.data[0]);
+            if (opt.pipeline) {
+                e.ranges[1] = e.ranges[0];
+                std::copy(t.data[0].begin(), t.data[0].end(), t.data[1].begin());
+            }
+        }
     }
     void finish(const Frame &frame) {
         auto post = now();
         e.postprocess(frame.slot, hist.data());
         auto depthTime = now();
-        if (e.lookup.empty()) {
+        if (floatBins) {
             for (float f : e.depth) {
                 if (f > 0) {
                     uint32_t b;
@@ -71,7 +90,8 @@ struct Stats {
         require(samples.size() < samples.capacity(), "frame capacity exceeded");
         auto end = now();
         samples.push_back({frame.pre / 1e6, frame.infer / 1e6, (end - post) / 1e6, (end - frame.start) / 1e6,
-                           (depthTime - frame.camera) / 1e6});
+                           (depthTime - frame.camera) / 1e6, frame.stage1 / 1e6, frame.bridge / 1e6,
+                           frame.stage2 / 1e6});
     }
     std::string summary() {
         const size_t n = samples.size();
@@ -83,7 +103,7 @@ struct Stats {
         };
         float median = 0;
         uint64_t sum = 0;
-        if (!e.lookup.empty()) {
+        if (!floatBins) {
             auto nCodes = e.lookup.size();
             for (size_t i = nCodes; i < hist.size(); i++) {
                 hist[i % nCodes] += hist[i];
@@ -129,6 +149,11 @@ struct Stats {
           << "," << t[1]->dimensions << "]"
           << R"(,"output_dims":)" << t[2]->dimensions << R"(,"depth_valid_pct":)"
           << 100. * valid / n / e.depth.size() << R"(,"depth_median_m":)" << median;
+        s << R"(,"perf_profile":")" << opt.perf << R"(","target_fps":)" << opt.targetFps;
+        if (bridge) {
+            s << R"(,"stage1_p50_ms":)" << pct(&Sample::stage1, .5) << R"(,"bridge_p50_ms":)"
+              << pct(&Sample::bridge, .5) << R"(,"stage2_p50_ms":)" << pct(&Sample::stage2, .5);
+        }
         if (opt.mode == "live") {
             s << R"(,"pairs_received":)" << received << R"(,"pairs_processed":)" << n
               << R"(,"pairs_dropped":)" << received - n << R"(,"achieved_fps":)" << n / wall

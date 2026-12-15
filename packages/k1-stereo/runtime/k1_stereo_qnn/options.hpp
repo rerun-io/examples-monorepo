@@ -1,4 +1,5 @@
 #pragma once
+#include "power.hpp"
 #include "pixels.hpp"
 #include <charconv>
 #include <map>
@@ -7,7 +8,7 @@
 #include <string>
 
 inline int integer(const std::string &s) {
-    int i;
+    int i = 0;
     auto end = s.data() + s.size();
     auto r = std::from_chars(s.data(), end, i);
     require(r.ec == std::errc() && r.ptr == end && i >= 0, "expected nonnegative integer");
@@ -26,10 +27,12 @@ inline std::vector<int> indices(const std::string &s) {
     }
 }
 struct Options {
+    std::string perf, profileJson, refineBin, refineLib, promptFile;
+    double targetFps = 0;
     std::string mode, kind, bin, lib, clip, x5, tee, json, dir;
     int warmup, limit, duration;
-    bool depth, color, pipeline;
-    Norm norm;
+    bool depth, color, pipeline, logits;
+    Norm norm, refineNorm;
     std::map<int, std::string> dumps;
     Options(int argc, char **argv) {
         require(argc >= 2, "usage: k1_stereo_qnn replay|live --backend htp|gpu|cpu (--context FILE | "
@@ -51,19 +54,38 @@ struct Options {
             auto v = args.extract(k);
             return v.empty() ? def : v.mapped();
         };
+        perf = get("--perf-profile", "burst");
+        powerConfig(perf, 0);
         kind = get("--backend");
         require(kind == "htp" || kind == "gpu" || kind == "cpu", "invalid --backend");
         bin = get("--context");
         lib = get("--model-lib");
         require(bin.empty() != lib.empty(), "specify exactly one --context or --model-lib");
         json = get("--json-out");
+        profileJson = get("--profile-json");
+        require(profileJson.empty() || profileJson != json, "profile and summary need different paths");
         pipeline = !get("--pipeline").empty();
         auto out = get("--output-mode", "disparity");
         depth = out == "depth";
-        require(depth || out == "disparity", "invalid output mode");
-        auto in = get("--input-norm", "raw255");
-        require(in == "raw255" || in == "unit01" || in == "imagenet", "bad input normalization");
-        norm = in == "raw255" ? Norm::Raw : in == "unit01" ? Norm::Unit : Norm::ImageNet;
+        require(depth || out == "disparity" || out == "logits_sigmoid", "invalid output mode");
+        refineBin = get("--refine-context");
+        refineLib = get("--refine-model-lib");
+        promptFile = get("--prompt-file");
+        auto refineOut = get("--refine-output-mode");
+        bool chain = !refineBin.empty() || !refineLib.empty();
+        require(refineOut.empty() || (chain && refineOut == "logits_sigmoid"),
+                "--refine-output-mode logits_sigmoid requires a refinement graph");
+        logits = out == "logits_sigmoid" || refineOut == "logits_sigmoid";
+        require(!logits || chain || !promptFile.empty(), "logits_sigmoid requires a prompt graph");
+        require(refineBin.empty() || refineLib.empty(), "specify only one refinement graph");
+        require(promptFile.empty() || (refineBin.empty() && refineLib.empty()),
+                "cannot combine prompt file and refinement");
+        auto parseNorm = [](const std::string &in) {
+            require(in == "raw255" || in == "unit01" || in == "imagenet", "bad input normalization");
+            return in == "raw255" ? Norm::Raw : in == "unit01" ? Norm::Unit : Norm::ImageNet;
+        };
+        norm = parseNorm(get("--input-norm", "raw255"));
+        refineNorm = parseNorm(get("--refine-input-norm", "raw255"));
         warmup = limit = duration = 0;
         color = false;
         if (mode == "live") {
@@ -75,6 +97,12 @@ struct Options {
             color = get("--luma-only").empty();
         } else {
             clip = get("--clip");
+            auto rate = get("--target-fps", "0");
+            size_t used;
+            targetFps = std::stod(rate, &used);
+            require(used == rate.size() && std::isfinite(targetFps) && targetFps >= 0 &&
+                        (!targetFps || 1e9 / targetFps < 9e18),
+                    "invalid --target-fps");
             require(!clip.empty(), "replay requires --clip");
             warmup = integer(get("--warmup", "10"));
             limit = integer(get("--max-frames", "0"));

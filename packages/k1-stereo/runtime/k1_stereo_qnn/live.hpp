@@ -102,7 +102,7 @@ struct ClockMap {
     }
 };
 
-inline std::string live(const Options &o, Engine &e) {
+inline std::string live(const Options &o, Engine &first, Engine &e) {
     Socket source, listener, tee;
     if (!o.tee.empty()) {
         listener.open(o.tee, true);
@@ -114,10 +114,11 @@ inline std::string live(const Options &o, Engine &e) {
     Bytes calib(calib_size(head));
     require(source.read(calib.data(), calib.size(), timeout), "X5 calibration timeout");
     auto c = parse_calib(calib);
-    e.prepare(c, o.depth, o.norm, o.pipeline);
+    first.prepare(c, o.depth, o.norm, o.pipeline, first.prompted && o.logits);
+    if (&first != &e) e.prepare(c, true, o.refineNorm, o.pipeline, o.logits);
     StereoPairer pairer(c);
     Pair incoming(pairer.size), pending(pairer.size), current(pairer.size);
-    Stats s(o, e, o.duration * 240 + 64);
+    Stats s(o, first, e, o.duration * 240 + 64);
     ClockMap clock;
     Pipeline pipeline(s);
     auto &lock = pipeline.lock;

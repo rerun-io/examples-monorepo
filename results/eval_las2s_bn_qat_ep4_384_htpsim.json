@@ -1,0 +1,17 @@
+{
+  "label": "LAS2-S BN-QAT ep4 (384x320 W8A8, x86 HTP sim)",
+  "dump_shape": [
+    544,
+    448
+  ],
+  "n_frames": 10,
+  "vs_5090_ffs_abs_rel": 0.1299,
+  "vs_5090_ffs_d125": 0.9065,
+  "vs_5090_las2s_abs_rel": 0.1918,
+  "vs_5090_las2s_d125": 0.8974,
+  "vio_n": 653,
+  "vio_scale_med": 0.8888,
+  "vio_med_err_cm": 20.46,
+  "vio_abs_rel": 0.2075,
+  "vio_d125": 0.7902
+}

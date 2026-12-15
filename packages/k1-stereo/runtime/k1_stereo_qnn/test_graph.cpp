@@ -6,7 +6,11 @@ extern "C" int QnnModel_composeGraphs(Qnn_BackendHandle_t, QNN_INTERFACE_VER_TYP
                                       Qnn_ContextHandle_t context, const void **, uint32_t,
                                       GraphInfo ***result, uint32_t *count, bool, QnnLog_Callback_t,
                                       QnnLog_Level_t) {
+#ifdef COARSE
+    static uint32_t dims[] = {1, 256, 320, 1};
+#else
     static uint32_t dims[] = {1, 448, 544, 1};
+#endif
     static Qnn_Tensor_t tensors[3] = {QNN_TENSOR_INIT, QNN_TENSOR_INIT, QNN_TENSOR_INIT};
     static GraphInfo info{nullptr, "subtract", tensors, 2, tensors + 2, 1};
     static GraphInfo *graph = &info;

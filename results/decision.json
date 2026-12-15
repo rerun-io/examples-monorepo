@@ -3,9 +3,9 @@
     "verdict": "chosen",
     "evidence": [
       "Hexagon HTP v73 runs 6.04M-param LiteAnyStereo V2 S at 67.72 fps standalone / 60.62 fps concurrent replay / 59.97 fps LIVE X5 camera (902/902 frames, 0 drops) at full 544x448 alongside k1-slam-rs GPU lane (125-229 Hz, 2.52 mm drift).",
-      "Highest-quality full-res config (544x448 W8A8 pct9995+CLE+out16) hits 63.11 fps standalone / 60.44 fps concurrent replay with 96.1% d<1.25 vs RTX 5090 FP32 and 8.21 cm median error vs 653 VIO landmarks.",
-      "Zero-quantization native HTP FP16 at 320x256 hits 77.57 fps (12.22 ms infer p50, 93.5% d<1.25 vs 5090 FFS).",
-      "Separate silicon from Adreno 740 (nspss thermal zones idle at 76-80 C); full concurrent SLAM+Depth peaks at 95.4-96.2 C CPU and 86.8-87.2 C GPU (well under 97 C / 92 C limits)."
+      "Highest-quality full-res stock config (544x448 W8A8 pct9995+CLE+out16) hits 63.11 fps standalone / 60.44 fps concurrent replay with 96.1% d<1.25 vs RTX 5090 FP32 and 8.21 cm median error vs 653 VIO landmarks.",
+      "Branch B ZipDepth-style QARepBlock stereo on K1 HTP v73 hits 256.66 fps standalone / 236.69 fps concurrent (ZipStereo-S, 3.35 ms) and 173 fps HTP / 103.84 fps concurrent (ZipStereo-M, 5.77 ms), and runs at 60 fps paced in power_saver SVS at only 46%-59% NPU duty cycle (nspss 76-80 C) alongside SLAM at 256-289 Hz.",
+      "Graph-level HTP profiling sped up Pablo's ZipDepthPrompt 6.49x (59.33 ms -> 9.15 ms = 109.3 fps raw HTP, equivalence proven 0.0215 m vs FP32), while zero-leakage TartanAir FFS QAT lifted LAS2-S BN-QAT to 95.29% FFS d<1.25 / 6.89 cm VIO on daytime_k1 (cross-clip invariant IN-QAT now training on Spark)."
     ]
   },
   "rust": {
@@ -21,7 +21,7 @@
     "evidence": [
       "Studied modular/skills (96224e5), modular/modular main (014cd48d Target/lib/DriverPlugin), and slam-rs/speed10x-mojo-cap-b (mojo2vk.py SPIR-V route): Modular DriverPlugin ships CPU/CUDA/HIP/Metal only with NO Hexagon HTP/QNN backend or compiler target.",
       "While Pablo's mojo2vk.py -> LLVM 23 SPIR-V 1.6 -> Vulkan runner works on mobile Vulkan GPUs (proven on Mali-G610), targeting K1's Adreno 740 Vulkan GPU suffers the exact same hardware blocker proven by k1_stereo_wgpu and QNN GPU: Adreno 740 dense stereo trips the 92.3 C GPU thermal ceiling in <1.3 s and contends directly with slam-rs.",
-      "Mojo ARM64 NEON static libs could accelerate CPU pre/post-processing, but audited C++17 NEON k1_stereo_qnn already runs pre_p50=0.98 ms and post_p50=1.13 ms completely hidden behind HTP execution."
+      "Mojo ARM64 NEON static libs could accelerate CPU pre/post-processing, but audited C++17 NEON k1_stereo_qnn V4.1 already runs pre_p50=0.98 ms (0.14 ms ImageNet LUT on host) and post_p50=1.13 ms completely hidden behind HTP execution."
     ]
   }
 }

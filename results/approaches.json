@@ -18,8 +18,8 @@
     "vs_fp32_d125": 0.9439,
     "peak_cpu_c": 95.8,
     "peak_gpu_c": 87.2,
-    "verdict": "chosen (live 60 fps lock)",
-    "note": "Full 544x448; 902/902 live X5 frames (0 drops) at 59.97 fps alongside k1-slam-rs GPU (125-229 Hz, 2.52 mm drift)."
+    "verdict": "chosen (live 60 fps lock on K1 hardware)",
+    "note": "Full 544x448; 902/902 live X5 frames (0 drops) at 59.97 fps alongside k1-slam-rs GPU (125-229 Hz, 2.52 mm drift). Real K1 logs: logs/task-569, logs/task-578."
   },
   {
     "approach": "LiteAnyStereo V2 S (544x448 W8A8 pct9995+CLE+out16)",
@@ -40,8 +40,93 @@
     "vs_fp32_d125": 0.961,
     "peak_cpu_c": 96.2,
     "peak_gpu_c": 86.8,
-    "verdict": "chosen (highest full-res quality >=60 fps replay)",
-    "note": "16-bit disparity output removes 8-bit staircase (96.1% d<1.25 vs 5090 FP32); 60.44 fps concurrent replay, 57.24 fps live (0 drops)."
+    "verdict": "chosen (highest full-res quality >=60 fps replay on K1 hardware)",
+    "note": "16-bit disparity output removes 8-bit staircase (96.1% d<1.25 vs 5090 FP32); 60.44 fps concurrent replay, 57.24 fps live (0 drops). Real K1 logs: logs/task-546, logs/task-553."
+  },
+  {
+    "approach": "LAS2-S BN-QAT ep4 Batched+NoNorm (544x448 W8A8, x86 HTP sim)",
+    "runtime": "QNN v2.28 HTP v73 x86 bit-accurate simulator",
+    "unit": "Hexagon NPU (x86 sim)",
+    "input": "rectified",
+    "resolution": "544x448",
+    "abs_rel_vs_vio": 0.1188,
+    "vio_med_err_cm": 6.89,
+    "vs_ffs_d125": 0.9529,
+    "vs_fp32_d125": 0.9564,
+    "verdict": "partial (beats 5090 FP32 on daytime_k1, but BN loses cross-clip invariance)",
+    "note": "Zero-leakage TartanAir FFS distillation + W8A8 QAT (8.76 MB ctx, 0 spill, 0 InstanceNorm2d). Beats 5090 FP32 LAS2-S on daytime_k1 FFS d<1.25 (95.29% vs 94.21%, 6.89 cm VIO), but cross-clip check on unseen stand75 lighting dropped to 86.5% (vs 93.3% w/ InstanceNorm2d) and 384x320 shifted to 0.889x scale -> LAS2-S IN-QAT (keeping InstanceNorm2d) queued on Spark. K1 FPS not separately measured (K1 stopped 22:47)."
+  },
+  {
+    "approach": "ZipStereo-S (544x448 W8A8, QARepBlock + D=32, burst & power_saver)",
+    "runtime": "QNN v2.28 HTP (C++17 V4 + pipeline)",
+    "unit": "Hexagon NPU",
+    "input": "rectified",
+    "resolution": "544x448",
+    "fps": 256.66,
+    "fps_with_slam": 236.69,
+    "p50_ms": 3.35,
+    "p95_ms": 3.8,
+    "p50_ms_with_slam": 3.52,
+    "p95_ms_with_slam": 4.27,
+    "peak_cpu_c": 95.4,
+    "peak_gpu_c": 86.0,
+    "verdict": "Branch B speed/power winner (237 fps concurrent; 46% duty in power_saver); distillation queued",
+    "note": "0.15M params, 580 KB W8A8 ctx, 0 spill. Real K1 hardware: 256.66 fps alone, 236.69 fps concurrent w/ SLAM (215.7 Hz, 2.518 mm drift); in power_saver SVS @ 60 fps paced, infer_p50=7.74 ms (46% NPU duty) w/ SLAM 256-289 Hz and nspss 76-80 C. Logs: logs/task-1070, logs/task-1082. Training on Spark queued [3/5]."
+  },
+  {
+    "approach": "ZipStereo-S (544x448 Native FP16, QARepBlock + D=32)",
+    "runtime": "QNN v2.28 HTP (C++17 V4 + pipeline)",
+    "unit": "Hexagon NPU",
+    "input": "rectified",
+    "resolution": "544x448",
+    "fps": 79.12,
+    "p50_ms": 11.96,
+    "p95_ms": 12.61,
+    "verdict": "Branch B zero-quant FP16 speed proof (79 fps full-res); distillation queued",
+    "note": "949 KB FP16 ctx, 0 spill; 79.12 fps standalone at full 544x448 with zero quantization on real K1 HTP v73 (logs/task-1070)."
+  },
+  {
+    "approach": "ZipStereo-M (544x448 W8A8, pretrained ZipDepth encoder + D=32+16)",
+    "runtime": "QNN v2.28 HTP (C++17 V4 + pipeline)",
+    "unit": "Hexagon NPU",
+    "input": "rectified",
+    "resolution": "544x448",
+    "fps": 118.76,
+    "fps_with_slam": 103.84,
+    "p50_ms": 5.77,
+    "p95_ms": 6.77,
+    "p50_ms_with_slam": 5.83,
+    "p95_ms_with_slam": 7.08,
+    "peak_cpu_c": 95.4,
+    "peak_gpu_c": 86.8,
+    "verdict": "Branch B 104-173 fps HTP architecture proven; Spark distillation ep20/25",
+    "note": "1.46M params (72 pretrained ZipDepth-base encoder tensors), 1.98 MB W8A8 ctx, 0 spill. Real K1 hardware: 5.77 ms HTP (173 fps raw HTP; V4.1 LUT removes V4's 6.8 ms scalar norm bottleneck), 103.84 fps concurrent w/ SLAM (154-272 Hz, 2.518 mm drift), 9.93 ms in power_saver @ 60 fps. Logs: logs/task-1108. Zero-shot Spark training at ep19: 15.35 cm VIO, 1.022x scale, 49.8% FFS d<1.25 (QAT running ep20-25)."
+  },
+  {
+    "approach": "ZipStereo-M (768x640 W8A8, 2x pixels probe)",
+    "runtime": "QNN v2.28 HTP (C++17 V4, 10-frame probe only)",
+    "unit": "Hexagon NPU",
+    "input": "rectified",
+    "resolution": "768x640",
+    "p50_ms": 11.72,
+    "verdict": "partial (85.3 fps raw HTP at 2x pixels; K1 dropped during chained concurrent run)",
+    "note": "2.30 MB W8A8 ctx, 0 spill. Real K1 10-frame probe measured infer_p50=11.72 ms (85.3 fps HTP), pre_p50=18.84 ms (old V4 scalar resize). K1 dropped off LAN during immediately chained concurrent burst run (logs/task-1135); K1 work stopped permanently at 22:47 CST."
+  },
+  {
+    "approach": "ZipDepthPrompt v3 K1-Adapted (544x448 W8A8, HTP 320 stereo prompt)",
+    "runtime": "QNN v2.28 HTP v3 (zero-Slice + CPU Norm/Sigmoid LUT)",
+    "unit": "Hexagon NPU",
+    "input": "rectified",
+    "resolution": "544x448",
+    "fps": 109.3,
+    "p50_ms": 9.15,
+    "abs_rel_vs_vio": 0.1793,
+    "vio_med_err_cm": 14.14,
+    "vs_ffs_d125": 0.9256,
+    "peak_cpu_c": 95.4,
+    "peak_gpu_c": 82.0,
+    "verdict": "partial (6.49x HTP speedup 59.3->9.15 ms; 2x worse VIO than true stereo LAS2-S)",
+    "note": "Real K1 HTP v3 latency: 9.145 ms (109.3 fps raw HTP, 6.96 MB, 0 spill, logs/task-1041) after removing strided Slice(step=4) (75.6% cycles), ImageNet norm & Sigmoid (equivalence proven 0.0215 m vs FP32 across 10 frames). K1-adapted ep10 (x86 HTP sim): 14.14 cm VIO / 92.56% FFS d<1.25 with HTP 320 stereo prompt (18.35 cm / 68.7% with sparse VIO alone)."
   },
   {
     "approach": "K1 Built-In StereoNet-V1 (Booster stock, hobot_stereonet)",
@@ -77,7 +162,7 @@
     "peak_cpu_c": 95.4,
     "peak_gpu_c": 86.0,
     "verdict": "pass (zero-quantization 78 fps option)",
-    "note": "Zero quantization loss via decomposed InstanceNorm2d; 77.57 fps end-to-end on HTP v73."
+    "note": "Zero quantization loss via decomposed InstanceNorm2d; 77.57 fps end-to-end on HTP v73 (logs/task-484)."
   },
   {
     "approach": "LiteAnyStereo V2 S (352x288 Native FP16)",
@@ -95,7 +180,7 @@
     "peak_cpu_c": 95.4,
     "peak_gpu_c": 85.6,
     "verdict": "too slow (<60 fps; dominated by 544x448 W8A8+out16)",
-    "note": "Zero quantization loss via decomposed InstanceNorm2d, but 56.48 fps standalone (below 60 fps) and strictly dominated on both speed and full-res quality by 544x448 W8A8 pct9995+CLE+out16."
+    "note": "Zero quantization loss via decomposed InstanceNorm2d, but 56.48 fps standalone (below 60 fps) and strictly dominated on both speed and full-res quality by 544x448 W8A8 pct9995+CLE+out16 (logs/task-717)."
   },
   {
     "approach": "LiteAnyStereo V2 S (384x320 Native FP16)",
@@ -113,7 +198,7 @@
     "peak_cpu_c": 95.4,
     "peak_gpu_c": 86.0,
     "verdict": "too slow (<60 fps)",
-    "note": "Matches 5090 FP32 at 384x320 within 0.05 cm (7.15 vs 7.10 cm), but 46.6 fps."
+    "note": "Matches 5090 FP32 at 384x320 within 0.05 cm (7.15 vs 7.10 cm), but 46.6 fps (logs/task-470)."
   },
   {
     "approach": "LiteAnyStereo V2 S (384x320 W8A16)",
@@ -244,10 +329,10 @@
     "fps": 232.6,
     "p50_ms": 4.3,
     "abs_rel_vs_vio": 0.088,
-    "vio_med_err_cm": 4.7,
-    "vs_ffs_d125": 0.942,
+    "vio_med_err_cm": 4.71,
+    "vs_ffs_d125": 0.9421,
     "verdict": "reference (teacher/baseline)",
-    "note": "6.04M params, pure 2D FasterNet, 1.000x VIO scale, 4.7 cm VIO median error."
+    "note": "6.04M params, pure 2D FasterNet, 0.9996x VIO scale, 4.71 cm VIO median error on daytime_k1; 93.7% FFS d<1.25 on k1_stand_75s."
   },
   {
     "approach": "Fast-FoundationStereo FP32 (RTX 5090 ref)",
@@ -261,6 +346,6 @@
     "vio_med_err_cm": 5.1,
     "vs_ffs_d125": 1.0,
     "verdict": "reference (25 Conv3d ops, unsuited for K1)",
-    "note": "25 Conv3d + 3 ConvTranspose3d; 256 ms ONNX on 5090."
+    "note": "25 Conv3d + 3 ConvTranspose3d; 256 ms ONNX on 5090. Used as zero-leakage distillation teacher on 2,216 TartanAir-v2 scenes."
   }
 ]

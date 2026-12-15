@@ -1,18 +1,13 @@
 #pragma once
-#include "model.hpp"
-#include "pixels.hpp"
-#include <HTP/QnnHtpDevice.h>
+#include "profile.hpp"
+#include "prompt.hpp"
+#include "power.hpp"
 #include <System/QnnSystemInterface.h>
 #include <cctype>
 #include <dlfcn.h>
 #include <optional>
 #include <sstream>
 
-inline void check(uint64_t error, const char *operation) {
-    if (error) {
-        throw std::runtime_error(std::string(operation) + " failed, QNN status " + std::to_string(error));
-    }
-}
 struct Library {
     void *handle = nullptr;
     void open(const char *path) {
@@ -75,7 +70,9 @@ struct Engine {
     Qnn_GraphHandle_t graph = nullptr;
     QnnDevice_Infrastructure_t infra = nullptr;
     uint32_t power = 0;
-    bool configured = false;
+    bool configured = false, borrowed = false;
+    bool prompted = false;
+    DepthRange ranges[2];
     Bytes binary;
     GraphInfo **graphs = nullptr;
     uint32_t count = 0;
@@ -87,7 +84,7 @@ struct Engine {
     std::optional<Packer> packers[2];
     std::optional<Tensor> tensors[3];
     int left = 0;
-    bool outputIsDepth = false;
+    bool outputIsDepth = false, logits = false;
     std::optional<Resize> resize;
     std::vector<float> depth;
     std::vector<float> lookup;
@@ -105,14 +102,14 @@ struct Engine {
         if (configured) {
             infra->perfInfra.destroyPowerConfigId(power);
         }
-        if (dev) {
+        if (dev && !borrowed) {
             api.deviceFree(dev);
         }
-        if (be) {
+        if (be && !borrowed) {
             api.backendFree(be);
         }
     }
-    void boost() {
+    void boost(const std::string &name) {
         require(api.deviceGetInfrastructure, "missing HTP infrastructure");
         check(api.deviceGetInfrastructure(&infra), "deviceGetInfrastructure");
         require(infra && infra->infraType == QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF,
@@ -120,21 +117,7 @@ struct Engine {
         auto &perf = infra->perfInfra;
         check(perf.createPowerConfigId(0, 0, &power), "createPowerConfigId");
         configured = true;
-        QnnHtpPerfInfrastructure_PowerConfig_t cfg{};
-        cfg.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
-        auto &d = cfg.dcvsV3Config;
-        d.contextId = power;
-        d.setDcvsEnable = 1;
-        d.dcvsEnable = 0;
-        // SDK 2.28 expresses burst through PERFORMANCE_MODE with fixed maximum corners.
-        d.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
-        d.setSleepLatency = 1;
-        d.sleepLatency = 40;
-        d.setBusParams = d.setCoreParams = 1;
-        d.busVoltageCornerMin = d.busVoltageCornerTarget = d.busVoltageCornerMax =
-            DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-        d.coreVoltageCornerMin = d.coreVoltageCornerTarget = d.coreVoltageCornerMax =
-            DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+        auto cfg = powerConfig(name, power);
         const QnnHtpPerfInfrastructure_PowerConfig_t *configs[] = {&cfg, nullptr};
         check(perf.setPowerConfig(power, configs), "setPowerConfig");
     }
@@ -155,8 +138,12 @@ struct Engine {
             }
         }
         auto a = tensors[0]->shape, b = tensors[1]->shape, o = tensors[2]->shape;
-        require(a.w == b.w && a.h == b.h && o.c == 1, "incompatible stereo shapes");
+        prompted = a.c == 3 && b.c == 1 && b.w == Prompt::width && b.h == Prompt::height;
+        require(o.c == 1 && (prompted ? (a.w == o.w && a.h == o.h) : (a.w == b.w && a.h == b.h)),
+                "incompatible graph shapes");
         depth.resize(o.w * o.h);
+        if (prompted)
+            return;
         auto names = [](std::string name) {
             for (char &c : name) {
                 c = std::tolower(static_cast<unsigned char>(c));
@@ -212,7 +199,8 @@ struct Engine {
             throw std::runtime_error("binary info version");
         }
     }
-    void load(const std::string &kind, const std::string &bin, const std::string &lib) {
+    void load(const std::string &kind, const std::string &bin, const std::string &lib,
+              const std::string &perf = "burst") {
         system.open("libQnnSystem.so");
         backend.open(kind == "htp" ? "libQnnHtp.so" : kind == "gpu" ? "libQnnGpu.so" : "libQnnCpu.so");
         const QnnInterface_t **providers = nullptr;
@@ -247,8 +235,20 @@ struct Engine {
             }
         }
         if (kind == "htp") {
-            boost();
+            boost(perf);
         }
+        loadGraph(bin, lib);
+    }
+    // Both contexts use one backend, device and power vote. The owner outlives this graph.
+    void share(Engine &owner, const std::string &bin, const std::string &lib) {
+        borrowed = true;
+        api = owner.api;
+        sys = owner.sys;
+        be = owner.be;
+        dev = owner.dev;
+        loadGraph(bin, lib);
+    }
+    void loadGraph(const std::string &bin, const std::string &lib) {
         if (!bin.empty()) {
             return loadBinary(bin.c_str());
         }
@@ -264,11 +264,16 @@ struct Engine {
         check(api.graphFinalize(graph, nullptr, nullptr), "graphFinalize");
         bind(g.inputs, g.nInputs, g.outputs, g.nOutputs);
     }
-    void prepare(Calib c, bool isDepth, Norm norm = Norm::Raw, bool pipeline = false) {
+    float promptValue(float value) const {
+        return logits && std::isfinite(value) ? 1.f / (1.f + std::exp(-value)) : value;
+    }
+    void prepare(Calib c, bool isDepth, Norm norm = Norm::Raw, bool pipeline = false, bool sigmoid = false) {
+        require(!sigmoid || prompted, "sigmoid requires normalized prompt output");
+        logits = sigmoid;
         outputIsDepth = isDepth;
         auto l = tensors[0]->shape;
         resize.emplace(c, l.w, l.h);
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < (prompted ? 1 : 2); i++) {
             packers[i].emplace(tensors[i]->shape, tensors[i]->codec, *resize, norm);
         }
         if (pipeline) {
@@ -285,22 +290,35 @@ struct Engine {
         if (out.codec.bytes() <= 2) {
             lookup.resize(1u << (8 * out.codec.bytes()));
             for (uint32_t b = 0; b < lookup.size(); b++) {
-                lookup[b] = metric(out.codec.decode(b), c, out.shape.w, isDepth);
+                float value = out.codec.decode(b);
+                lookup[b] = prompted ? promptValue(value) : metric(value, c, out.shape.w, isDepth);
             }
         }
     }
     void preprocess(const Pair &p, bool color, int slot = 0) {
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < (prompted ? 1 : 2); i++) {
             packers[i]->pack(tensors[i]->data[slot].data(), p.eye[i ^ left].data(), color);
         }
     }
-    void execute(int slot = 0) {
+    void execute(int slot = 0, Profile *profile = nullptr, int stage = 1) {
         auto &s = slots[slot];
-        check(api.graphExecute(graph, s.inputs, 2, &s.output, 1, nullptr, nullptr), "graphExecute");
+        auto run = [&](Qnn_ProfileHandle_t handle) {
+            return api.graphExecute(graph, s.inputs, 2, &s.output, 1, handle, nullptr);
+        };
+        if (profile)
+            return profile->execute(api, be, stage, run);
+        check(run(nullptr), "graphExecute");
     }
     // Fuse depth lookup and exact code counts. Each CPU worker owns its histogram.
     template <class T> void unpack(int slot, uint64_t *histogram) {
         auto src = reinterpret_cast<const T *>(tensors[2]->data[slot].data());
+        if (prompted) {
+            auto range = ranges[slot];
+#pragma omp parallel for schedule(static)
+            for (size_t i = 0; i < depth.size(); ++i)
+                depth[i] = range.metric(lookup[src[i]]);
+            return;
+        }
         const size_t bins = lookup.size();
 #pragma omp parallel
         {
@@ -325,7 +343,9 @@ struct Engine {
         }
         auto src = reinterpret_cast<const uint32_t *>(t.data[slot].data());
         for (size_t i = 0; i < depth.size(); i++) {
-            depth[i] = metric(t.codec.decode(src[i]), resize->src, t.shape.w, outputIsDepth);
+            float value = t.codec.decode(src[i]);
+            depth[i] = prompted ? ranges[slot].metric(promptValue(value))
+                                : metric(value, resize->src, t.shape.w, outputIsDepth);
         }
     }
 };

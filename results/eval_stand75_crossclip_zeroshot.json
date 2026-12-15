@@ -1,0 +1,28 @@
+{
+  "clip": "k1_stand_75s.k1clip",
+  "n_frames": 10,
+  "frames": [
+    0,
+    300,
+    600,
+    900,
+    1200,
+    1500,
+    1800,
+    2100,
+    2400,
+    2700
+  ],
+  "las2s_stock_fp32_5090": {
+    "vs_5090_ffs_abs_rel": 0.0592,
+    "vs_5090_ffs_d125": 0.937
+  },
+  "las2s_stock_nonorm_w8a8_htpsim": {
+    "vs_5090_ffs_abs_rel": 0.0734,
+    "vs_5090_ffs_d125": 0.933
+  },
+  "las2s_bn_qat_ep4_w8a8_htpsim": {
+    "vs_5090_ffs_abs_rel": 0.0911,
+    "vs_5090_ffs_d125": 0.865
+  }
+}

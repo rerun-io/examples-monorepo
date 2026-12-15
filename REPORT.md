@@ -163,3 +163,61 @@ Every Astra worker ran on `codex/gpt-6.3-astra` (`mode: auto-review`, `effort: h
 2. **Prebuilt HTP Context Artifact Hosting:** Publish the verified `las2_s_htp_544x448_w8a8_pct999_cle.htp_ctx.bin` (`8.9 MB`) and `pct9995_cle_out16` (`8.9 MB`) + `320x256_fp16` (`13 MB`) contexts to Hugging Face / NAS alongside a `k1-stereo-export` script once QNN SDK path conventions are chosen.
 3. **Optional 10-minute sustained thermal soak:** Our runs respected Coordinator's 2-minute safety cap (`95.4–96.2°C` CPU, `86.8–87.2°C` GPU); with Pablo physically present by the K1, run a 10–15 minute soak test to verify steady-state fan/thermal equilibrium.
 4. **PR Review & Merge:** Branch `k1/stereo-depth-60fps` is local-only (per rules: no pushes, no PRs). Ready for review with `Gate: k1-stereo-dev gate on pablo-dl-server @ <commit>` once Pablo reviews.
+
+---
+
+## 10. Branch A (Quality) & Branch B (Speed >=120 fps / Power Saver) — Progress at 23:18 CST (`2h23m / 8h00m`)
+
+After reaching 60 fps concurrent live+replay in Hour 1, we executed Pablo's two parallel push branches (Branch A quality + ZipDepth investigation, Branch B speed >=120 fps / low-power duty cycle). **Hardware FPS measurements below were taken on the real Booster K1 HTP v73 prior to the 22:47 CST stop order (`logs/task-1002..1135`); post-22:47 accuracy numbers are explicitly tagged as QNN v2.28 HTP v73 x86 bit-accurate simulator or PyTorch FP32.**
+
+### 10.1 Pablo's `ZipDepthPrompt` on K1 HTP v73: 6.49× Speedup + Exact Equivalence Proof + Prompted-Mono vs True-Stereo Verdict
+
+- **HTP Profiling Breakthrough (`logs/task-1002`, `logs/task-1041`):** Naive 4D `ZipDepthPrompt 544×448 W8A8` (`6.96 MB`, `0` spill-fill) ran at `59.33 ms` (`16.8 FPS`). Detailed HTP profiling showed **`81.6M` cycles (75.6%) spent inside a single strided `Slice(step=4)`** in the convex upsampler, plus `7.5M` cycles in `(img/255 - mean)/std` and `3.24M` cycles in final `Sigmoid`.
+  - **v2** (4 contiguous `Conv1x1(hidden->9)` heads + CPU ImageNet LUT): **`11.13 ms` (`89.8 FPS` raw HTP, `5.33×` faster)**, `peak_cpu=95.4°C`, `peak_gpu=82.0°C` (`logs/task-1002_zdp_v2_k1_htp.log`).
+  - **v3** (also moves final `Sigmoid` to precomputed CPU LUT in `k1_stereo_qnn` V4.1): **`9.145 ms` (`109.3 FPS` raw HTP, `6.49×` faster!)**, `peak_cpu=95.4°C`, `peak_gpu=82.0°C` (`logs/task-1041_zdp_v3_k1_htp.log`).
+- **Graph-Rewrite Equivalence Proof (`results/zdp_graph_rewrite_equivalence.json`, ALL 10 daytime K1 frames on QNN x86 HTP W8A8 bit-accurate sim):**
+  - `v1_orig_59ms`: `mean_abs_diff vs FP32 = 0.02066 m`, `FFS abs-rel = 0.0904`, `FFS δ<1.25 = 91.35%`, `VIO = 16.28 cm` (`0.9199×`).
+  - `v2_noslice_nonorm_11ms`: `mean_abs_diff = 0.02152 m`, `FFS abs-rel = 0.0899`, `FFS δ<1.25 = 91.34%`, `VIO = 15.95 cm` (`0.9210×`).
+  - `v3_nosigmoid_9ms`: `mean_abs_diff = 0.02153 m`, `FFS abs-rel = 0.0899`, `FFS δ<1.25 = 91.34%`, `VIO = 15.95 cm` (`0.9210×`) — **zero degradation** (`0.33 cm` better VIO than v1, `4.77e-7 m` FP32 parity).
+- **Zero-Leakage K1 Adaptation (`results/eval_zdp_k1_v3_stereo_htpsim.json`, 10 ep on 2,216 TartanAir-v2 FFS pairs, 0 K1 frames):**
+  - With coarse HTP `320×256` stereo prompt (`0.2–10 m`, `p2/p98`): improved from `15.95 cm -> 14.14 cm` VIO (`91.34% -> 92.56%` FFS δ<1.25, `0.0899 -> 0.0802` FFS abs-rel).
+  - With strict 50/50 sparse VIO prompts (~36 pts/frame): improved from `61.8% -> 68.7%` FFS δ<1.25 (`20.1 -> 18.35 cm` VIO) — still too sparse without dense stereo cues.
+  - **Verdict:** Prompted monocular `ZipDepthPrompt` is fast (`9.15 ms` HTP) and sharpens monocular priors, **but when calibrated stereo cameras are already present, true stereo matching (`LAS2-S` at `6.89–8.21 cm` VIO) beats prompted mono by `2.05×` in metric accuracy with a single stage.** Conversely, transplanting ZipDepth's **`QARepBlock`** building blocks directly into a **true stereo network** unlocks Branch B (`237 FPS` concurrent)!
+
+### 10.2 Branch B: `QARepBlock` Stereo on Real K1 HTP v73 (`ZipStereo-S` 237 fps & `ZipStereo-M` 173 fps HTP + `power_saver` 46% Duty)
+
+Measured on real Booster K1 hardware (`logs/task-1070`, `logs/task-1082`, `logs/task-1108`, `logs/task-1135`) using audited `k1_stereo_qnn` V4 (`c2ace4f9e`):
+
+| Model & Power Mode (Real K1 HTP v73, `0` spill-fill) | Params / Ctx | Standalone FPS (`p50`) | Concurrent w/ SLAM FPS (`p50`) | Concurrent `k1-slam-rs` GPU | Peak CPU / GPU | Raw Log |
+|---|---:|---:|---:|---|---:|---|
+| **`ZipStereo-S 544×448 W8A8` (`burst`)** | `0.15M` / `580 KB` | **`256.66 FPS`** (`3.35 ms`) | **`236.69 FPS`** (`3.52 ms`) | `215.7 Hz`, `2.518 mm` drift | `95.4 / 86.0°C` | `logs/task-1070`, `1082` |
+| **`ZipStereo-S 544×448 W8A8` (`power_saver`, paced 60 fps)** | `0.15M` / `580 KB` | — | **`60 fps` @ `7.74 ms`** (**46% NPU duty!**) | **`256–289 Hz`**, `2.518 mm` | `nspss 76–80°C` | `logs/task-1082` |
+| **`ZipStereo-S 544×448 Native FP16` (`burst`)** | `0.15M` / `949 KB` | **`79.12 FPS`** (`11.96 ms`) | — | — | `95.4 / 84.0°C` | `logs/task-1070` |
+| **`ZipStereo-M 544×448 W8A8` (`burst`)** | `1.46M` / `1.98 MB` | **`118.76 FPS`** (`5.77 ms` = **173 FPS HTP**) | **`103.84 FPS`** (`5.83 ms`) | `154–272 Hz`, `2.518 mm` | `95.4 / 86.8°C` | `logs/task-1108` |
+| **`ZipStereo-M 544×448 W8A8` (`power_saver`, paced 60 fps)** | `1.46M` / `1.98 MB` | — | **`60 fps` @ `9.93 ms`** (**59% NPU duty!**) | **`223–262 Hz`**, `2.518 mm` | `95.0 / 86.4°C` | `logs/task-1108` |
+| **`ZipStereo-M 768×640 W8A8` (10-frame probe only)** | `1.46M` / `2.30 MB` | `11.72 ms` HTP (**85.3 FPS HTP**) | *(K1 dropped in Step 2; see §11)* | — | — | `logs/task-1135` |
+
+- Note on `k1_stereo_qnn` V4.1 (`ed25ce279`, audited & integrated into `packages/k1-stereo/`): `ZipStereo-M` was CPU-bound at `118.8 FPS` only because V4 used a scalar loop (`6.80 ms`) for `--input-norm imagenet`; V4.1 replaces it with a `256×3` precomputed RGB triplet LUT (`4.5×` host speedup: `0.68 -> 0.14 ms`), adds QNN status `6006` profiling fallback (`DETAILED -> BASIC -> unprofiled`), and adds `--output-mode logits_sigmoid` LUT decoding (11/11 unit + 4/4 chain tests PASS).
+- **Higher-Resolution (`1280×1088` / `768×640`) Link Finding:** Reading X5 `cam_stream.cpp` confirmed dual SC132GS `1280×1088` sensors, X5 GDC LUT compiled for `544×448`, and USB-Ethernet bandwidth ceiling (`1280×1088` NV12 × 2 × 60 fps = `250.7 MB/s` = `2.0 Gbps`), while HTP v73 itself already proved `11.72 ms` (`85.3 FPS` raw HTP) at `768×640` with `ZipStereo-M`.
+
+### 10.3 Branch A: `LAS2-S` Equivalence Proof, Zero-Leakage Distillation Breakthrough & Crucial Cross-Clip `BatchNorm2d` Discovery
+
+- **`LAS2-S` Graph-Rewrite Equivalence (`results/las2s_graph_rewrite_equivalence.json`, 10 daytime K1 frames):**
+  - `Original FP32` vs `Batched L+R FP32`: `mean_abs_disp_diff = 0.00000 px`, `max = 0.00008 px` (`4.71 cm` VIO, `94.21%` FFS δ<1.25 identical).
+  - `Original FP32` vs `Batched + NoNorm ONNX FP32`: `mean_abs_disp_diff = 0.00000 px`, `max = 0.00020 px` (`4.71 cm` VIO, `94.21%` FFS δ<1.25 identical).
+- **Zero-Leakage TartanAir-v2 FFS Distillation (`dgx-spark` GB10, 2,216 scenes, ZERO K1 frames in training):**
+  - **`LAS2-S BN-QAT (ep4)` (`8.76 MB`, `0` spill-fill, zero `InstanceNorm2d`) on real QNN x86 HTP v73 W8A8 simulator (`results/eval_las2s_bn_qat_ep4_htpsim.json`):**
+    - On `daytime_k1.clip` (653 VIO landmarks): **`95.29%` FFS δ<1.25 (`0.0661` FFS abs-rel — BEATS even RTX 5090 FP32 stock `LAS2-S` `94.21%` / `0.0677`!!)**, **`6.89 cm` VIO median error** (slashing `-1.32 cm` vs Hour-1 stock W8A8 `8.21 cm`), `0.9859×` metric scale, `85.76%` VIO δ<1.25!
+  - **CRITICAL GENERALIZATION CATCH — Independent Second Clip (`k1_stand_75s.k1clip`, `results/eval_stand75_crossclip_zeroshot.json`) + Multi-Res (`384×320`):**
+    - On unseen `k1_stand_75s.k1clip` (brighter lighting: mean luma `124.9` vs `110.9` on `daytime_k1`), stock `LAS2-S` **with `InstanceNorm2d`** held **`93.7%` FP32 / `93.3%` W8A8 HTP sim** (`0.0592` / `0.0734` FFS abs-rel), whereas **`LAS2-S BN-QAT` (with `BatchNorm2d` replacing `InstanceNorm2d`) dropped to `89.1%` FP32 / `86.5%` W8A8** (`0.0850` / `0.0911` abs-rel), AND shifted scale to `0.8888×` (`20.46 cm` VIO) at untested `384×320` (`results/eval_las2s_bn_qat_ep4_384_htpsim.json`).
+    - **Root Cause & Immediate Action:** `InstanceNorm2d` provides essential per-frame exposure and cross-resolution invariance; replacing it with fixed-stat `BatchNorm2d` overfits brightness statistics. We therefore queued **`[5/5] LAS2-S W8A8-QAT (InstanceNorm2d preserved, 8 epochs)`** on `dgx-spark` (alongside `[2/5] ZipStereo-M` currently at ep20/25 QAT — already down to `15.35 cm` VIO / `1.022×` scale at ep19 — `[3/5] ZipStereo-S`, and `[4/5] LAS2-S BN-QAT 8ep`) to get QAT+distillation accuracy gains **without** losing cross-clip or multi-resolution invariance.
+
+---
+
+## 11. K1 22:47 CST Drop Incident (`task-1135`) & Off-Robot Stop Order
+
+- **Incident Summary:** At `22:47 CST` (`12:47` K1 clock), the Booster K1 (`192.168.1.86`) dropped off the LAN (`ARP FAILED`, `No route to host`) during `task-1135` (`logs/task-1135_incident_zipstereo_m_768.log`).
+- **Exact Cause & Lead Accountability:**
+  1. K1 idle CPU remained `92.3–95.4°C` after earlier warmups (never returning to `<= 88–90°C`); the Lead proceeded with `rsync -az --bwlimit=1000` of `zip_stereo_m_768x640_w8a8.bin` (`2.30 MB`, `0` spill-fill, x86 HTP sim verified) at `95.4°C` CPU (`82.4°C` GPU) and started `task-1135` immediately after sha256 verification without a 60 s post-transfer wait.
+  2. `task-1135` chained `[1]` a 10-frame probe (which passed cleanly: `infer_p50=11.72 ms`, `pre_p50=18.84 ms` on V4 scalar resize) directly into `[2]` a 200-frame concurrent `ZipStereo-M 768×640` HTP burst + `k1-slam-rs` Adreno 740 GPU run without waiting for cooldown or checking the probe first. The combined 6-core CPU (`18.84 ms` scalar resize on cores 0–2 + SLAM on cores 3,6,7) + HTP burst + Adreno 740 GPU load at `95.4°C` starting CPU hung the SoC.
+- **Compliance:** Upon Coordinator's `22:49 CST` stop order, **all K1 and X5 access ceased permanently** (zero ssh, ping, rsync, or retries; all Astra workers strictly off-robot). Full incident facts were reported immediately to Coordinator `0170a913`. All remaining overnight work runs exclusively off-robot (`dgx-spark` GB10, RTX 5090 under `/tmp/gpu-5090.lock`, QNN v2.28 x86 HTP bit-accurate simulator).

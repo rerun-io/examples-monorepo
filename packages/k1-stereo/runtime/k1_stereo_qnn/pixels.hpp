@@ -154,6 +154,7 @@ struct Packer {
     const Resize &resize;
     Norm norm;
     uint32_t lut[3][256];
+    uint8_t lut3[256][3];
     bool identity = true;
     std::vector<Rows> scratch;
     // A pair of 8-lane table lookups gathers adjacent samples from a single 16-byte window.
@@ -175,6 +176,7 @@ struct Packer {
         for (int k = 0; k < 3; k++) {
             for (int i = 0; i < 256; i++) {
                 lut[k][i] = codec.encode(normalize(i, k));
+                lut3[i][k] = uint8_t(lut[k][i]);
                 // A near-unit scale can still map every byte to itself.
                 identity &= lut[k][i] == unsigned(i);
             }
@@ -261,6 +263,14 @@ struct Packer {
     template <class T> void bytes(T *dst, const uint8_t *p, int y, bool color) const {
         int x = 0;
         if constexpr (sizeof(T) == 1) {
+            // Look up all three normalized channels at once. Keep NEON replication for identity codes.
+            if (!color && !l.planar && l.c == 3 && norm != Norm::Raw && !identity) {
+                auto d = dst + 3 * y * l.w;
+#pragma GCC unroll 8
+                for (int i = 0; i < l.w; ++i)
+                    memcpy(d + 3 * i, lut3[p[i]], 3);
+                return;
+            }
             if (color && !l.planar && l.c == 3) {
                 auto d = dst + 3 * y * l.w;
                 int n = 3 * l.w;

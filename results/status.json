@@ -1,18 +1,22 @@
 {
-  "updated_cst": "2026-12-14 22:15 CST",
-  "elapsed_min": 80,
+  "updated_cst": "2026-12-14 23:18 CST",
+  "elapsed_min": 143,
   "budget_min": 480,
-  "phase": "COMPLETE — 60 fps Concurrent Live+Replay Proven, K1 Built-In Measured, packages/k1-stereo/ Gate-Verified",
-  "k1_health": "online, k1diag active (rxerr=0, txerr=0), CPU idle ~94-95 C, GPU idle ~82 C, 3.2 GB free (<1 MB ours), 0 sudo on K1, cam_stream untouched at 60.00 fps",
+  "phase": "Branch A (Quality) & Branch B (Speed >=120 fps / Power Saver) — Strictly Off-Robot After 22:47 CST K1 Stop",
+  "k1_health": "STOPPED OFF-ROBOT AT 22:47 CST (unreachable during task-1135 ZipStereo-M 768x640 concurrent run; zero K1 access since 22:49 CST per Coordinator stop order)",
   "gate": {
-    "k1_stereo_dev_gate": "PASS (lint, pyrefly 0 errors, vulture, 23/23 pytest-beartype, tests-integration)",
+    "k1_stereo_dev_gate": "PASS (lint, pyrefly 0 errors, vulture, 24/24 pytest-beartype incl. ZipStereo, tests-integration)",
     "monorepo_ci": "PASS (repo ruff, 493/493 ci/tests, pixi lock --check)",
-    "cpp_k1_stereo_qnn_tests": "PASS (7/7 C++17 unit + NEON parity tests)"
+    "cpp_k1_stereo_qnn_tests": "PASS (V4.1: 11/11 C++17 unit + NEON/ImageNet-LUT/logits_sigmoid + 4/4 chain tests)"
   },
   "current_best": {
-    "live_60fps_concurrent": "LAS2-S 544x448 W8A8 pct999+CLE on HTP v73: 59.97 fps LIVE X5 (902/902, 0 drops) + k1-slam-rs GPU @ 125-229 Hz (2.52 mm drift)",
-    "replay_60fps_concurrent_max_quality": "LAS2-S 544x448 W8A8 pct9995+CLE+out16 on HTP v73: 60.44 fps concurrent replay, 96.1% d<1.25 vs 5090 FP32, 8.21 cm VIO",
-    "zero_quant_fp16": "LAS2-S 320x256 Native HTP FP16: 77.57 fps standalone (12.22 ms infer p50, 93.5% d<1.25 vs FFS)",
+    "live_60fps_concurrent_k1_hw": "LAS2-S 544x448 W8A8 pct999+CLE on HTP v73: 59.97 fps LIVE X5 (902/902, 0 drops) + k1-slam-rs GPU @ 125-229 Hz (2.52 mm drift) [logs/task-569]",
+    "replay_60fps_concurrent_max_quality_k1_hw": "LAS2-S 544x448 W8A8 pct9995+CLE+out16 on HTP v73: 60.44 fps concurrent replay, 96.1% d<1.25 vs 5090 FP32, 8.21 cm VIO [logs/task-546]",
+    "branch_a_quality_htpsim": "LAS2-S BN-QAT ep4 (544x448 W8A8, zero-leakage TartanAir FFS distill, x86 HTP sim): 95.29% FFS d<1.25 (beats 5090 FP32 94.21%!), 6.89 cm VIO, 0.9859x scale on daytime_k1 (caveat: BN drops to 86.5% on unseen stand75 lighting -> LAS2-S IN-QAT queued on Spark)",
+    "branch_b_speed_k1_hw": "ZipStereo-S 544x448 W8A8 on K1 HTP v73: 256.66 fps standalone (3.35 ms), 236.69 fps concurrent w/ SLAM (215.7 Hz), 7.74 ms (46% NPU duty) in power_saver @ 60 fps paced w/ SLAM 256-289 Hz [logs/task-1070,1082]",
+    "branch_b_medium_k1_hw": "ZipStereo-M 544x448 W8A8 on K1 HTP v73: 118.76 fps standalone (5.77 ms = 173 fps HTP), 103.84 fps concurrent w/ SLAM, 9.93 ms in power_saver @ 60 fps [logs/task-1108]",
+    "zipdepth_prompt_v3_k1_hw": "ZipDepthPrompt v3 544x448 W8A8 (zero-Slice + CPU Norm/Sigmoid): 9.15 ms = 109.3 fps raw HTP (6.49x speedup over naive 59.3 ms!) [logs/task-1041]; K1-adapted ep10 x86 HTP sim: 14.14 cm VIO, 92.56% FFS d<1.25",
     "k1_builtin_baseline": "X5 StereoNet-V1.bin (hobot_stereonet): 19.0 fps / 158 ms p50 e2e (48.25 ms raw BPU), 7.40 cm VIO / 0.1513 VIO abs-rel, blocks 60 fps cam_stream"
-  }
+  },
+  "spark_training_queue": "PID 2240893 + watcher 2342700 on dgx-spark GB10 (494 GB free): [1/5] ZipDepthPrompt K1 DONE; [2/5] ZipStereo-M ep20/25 (QAT active); [3/5] ZipStereo-S queued; [4/5] LAS2-S BN-QAT 8ep queued; [5/5] LAS2-S IN-QAT 8ep (cross-clip invariant) queued"
 }

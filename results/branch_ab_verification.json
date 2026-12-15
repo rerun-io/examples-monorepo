@@ -1,0 +1,308 @@
+{
+  "target": "QNN HTP v73 SoC 43, x86_64-linux-clang qnn-net-run --backend libQnnHtp.so --retrieve_context. No device runs.",
+  "precision": "W8A8 per-channel, bias 8, percentile 99.95, CLE and out16 except ZipStereo FP16.",
+  "frames": [
+    0,
+    50,
+    100,
+    150,
+    200,
+    250,
+    300,
+    400,
+    500,
+    600
+  ],
+  "calibration": "Daytime PNG pairs, bilinear RGB resize, NHWC float32. Same ten frames for evaluation and W8A8 calibration. In-sample only.",
+  "evaluation": "eval_dump.py with fx scaled by width/544, baseline 0.06982421265041054 m, threshold 0.5 px, cap 20 m. Reference agreement and sparse VIO are proxies.",
+  "parity": "Daytime frame 150, float32 CPU, opset 17, ORT CPU. Reference is stock LAS2-S d192 or unfused ZipStereo seed 0. Errors in pixels.",
+  "student": "Untrained. Execution test only. Direct regression, 32 stride-four correlation planes.",
+  "height_stack_rejection": {
+    "max_abs_px": 4.822732448577881,
+    "mean_abs_px": 0.11788120865821838,
+    "reason": "A 896-row encoder input split at each pyramid midpoint changed boundary features and instance statistics. Failed stock comparison before compilation."
+  },
+  "graphs": {
+    "las2_s_batched_544x448": {
+      "torch_vs_reference_max_abs": 3.337860107421875e-05,
+      "ort_vs_reference_max_abs": 6.866455078125e-05,
+      "ort_vs_export_torch_max_abs": 9.250640869140625e-05,
+      "nodes": 985,
+      "conv": 155,
+      "instance_norm": 0
+    },
+    "las2_s_448x352": {
+      "torch_vs_reference_max_abs": 1.3828277587890625e-05,
+      "ort_vs_reference_max_abs": 8.726119995117188e-05,
+      "ort_vs_export_torch_max_abs": 9.250640869140625e-05,
+      "nodes": 1235,
+      "conv": 202,
+      "instance_norm": 0
+    },
+    "las2_s_384x320": {
+      "torch_vs_reference_max_abs": 1.3828277587890625e-05,
+      "ort_vs_reference_max_abs": 4.3392181396484375e-05,
+      "ort_vs_export_torch_max_abs": 3.3855438232421875e-05,
+      "nodes": 1235,
+      "conv": 202,
+      "instance_norm": 0
+    },
+    "las2_s_320x256": {
+      "torch_vs_reference_max_abs": 1.0251998901367188e-05,
+      "ort_vs_reference_max_abs": 2.288818359375e-05,
+      "ort_vs_export_torch_max_abs": 2.47955322265625e-05,
+      "nodes": 1235,
+      "conv": 202,
+      "instance_norm": 0
+    },
+    "las2_s_256x192": {
+      "torch_vs_reference_max_abs": 1.0251998901367188e-05,
+      "ort_vs_reference_max_abs": 2.5510787963867188e-05,
+      "ort_vs_export_torch_max_abs": 2.2411346435546875e-05,
+      "nodes": 1235,
+      "conv": 202,
+      "instance_norm": 0
+    },
+    "zip_stereo_544x448": {
+      "torch_vs_reference_max_abs": 1.430511474609375e-06,
+      "ort_vs_reference_max_abs": 1.6689300537109375e-06,
+      "ort_vs_export_torch_max_abs": 1.430511474609375e-06,
+      "nodes": 297,
+      "conv": 48,
+      "instance_norm": 0
+    }
+  },
+  "contexts": [
+    {
+      "path": "/home/pablo/work/k1-stereo/branch_a_arch/las2_s_256x192_w8a8_pct9995_cle_out16/las2_s_256x192_w8a8_pct9995_cle_out16.htp_ctx.bin",
+      "bytes": 8327312,
+      "sha256": "18bb0c6a1c39fd4faffd28ee9436ccd5119b0211c954dd848b2f18fd8274be66",
+      "spillFillBufferSize": 0,
+      "optimizationLevel": 3,
+      "vtcmSize": 8,
+      "htpDlbc": 0,
+      "numHvxThreads": 4,
+      "contextBlobSize": 8326368,
+      "graphBlobInfoSize": 40,
+      "converter_tensors": 951,
+      "converter_nodes": 538,
+      "output": "QNN_DATATYPE_UFIXED_POINT_16",
+      "trained": true,
+      "onnx": "las2_s_256x192",
+      "eval_dump": {
+        "dump_shape": [
+          256,
+          192
+        ],
+        "n_frames": 10,
+        "vs_5090_ffs_abs_rel": 0.1035,
+        "vs_5090_ffs_d125": 0.8944,
+        "vs_5090_las2s_abs_rel": 0.12,
+        "vs_5090_las2s_d125": 0.9031,
+        "vio_n": 653,
+        "vio_scale_med": 0.9656,
+        "vio_med_err_cm": 12.52,
+        "vio_abs_rel": 0.163,
+        "vio_d125": 0.7749
+      }
+    },
+    {
+      "path": "/home/pablo/work/k1-stereo/branch_a_arch/las2_s_320x256_w8a8_pct9995_cle_out16/las2_s_320x256_w8a8_pct9995_cle_out16.htp_ctx.bin",
+      "bytes": 8437904,
+      "sha256": "0dda281cfa59c3bc089d648fd4fc6e72d4bb91a1dbf55abf3703194c48b20349",
+      "spillFillBufferSize": 0,
+      "optimizationLevel": 3,
+      "vtcmSize": 8,
+      "htpDlbc": 0,
+      "numHvxThreads": 4,
+      "contextBlobSize": 8436960,
+      "graphBlobInfoSize": 40,
+      "converter_tensors": 951,
+      "converter_nodes": 538,
+      "output": "QNN_DATATYPE_UFIXED_POINT_16",
+      "trained": true,
+      "onnx": "las2_s_320x256",
+      "eval_dump": {
+        "dump_shape": [
+          320,
+          256
+        ],
+        "n_frames": 10,
+        "vs_5090_ffs_abs_rel": 0.0795,
+        "vs_5090_ffs_d125": 0.9233,
+        "vs_5090_las2s_abs_rel": 0.1024,
+        "vs_5090_las2s_d125": 0.936,
+        "vio_n": 653,
+        "vio_scale_med": 0.9545,
+        "vio_med_err_cm": 11.4,
+        "vio_abs_rel": 0.1495,
+        "vio_d125": 0.7887
+      }
+    },
+    {
+      "path": "/home/pablo/work/k1-stereo/branch_a_arch/las2_s_384x320_w8a8_pct9995_cle_out16/las2_s_384x320_w8a8_pct9995_cle_out16.htp_ctx.bin",
+      "bytes": 8585360,
+      "sha256": "7c5c8a231cea9b001786512e284a56801ec9dcab93dbc9adf5f3f02ebd4830e7",
+      "spillFillBufferSize": 0,
+      "optimizationLevel": 3,
+      "vtcmSize": 8,
+      "htpDlbc": 0,
+      "numHvxThreads": 4,
+      "contextBlobSize": 8584416,
+      "graphBlobInfoSize": 40,
+      "converter_tensors": 951,
+      "converter_nodes": 538,
+      "output": "QNN_DATATYPE_UFIXED_POINT_16",
+      "trained": true,
+      "onnx": "las2_s_384x320",
+      "eval_dump": {
+        "dump_shape": [
+          384,
+          320
+        ],
+        "n_frames": 10,
+        "vs_5090_ffs_abs_rel": 0.0849,
+        "vs_5090_ffs_d125": 0.9167,
+        "vs_5090_las2s_abs_rel": 0.0797,
+        "vs_5090_las2s_d125": 0.9397,
+        "vio_n": 653,
+        "vio_scale_med": 0.955,
+        "vio_med_err_cm": 9.83,
+        "vio_abs_rel": 0.1458,
+        "vio_d125": 0.7795
+      }
+    },
+    {
+      "path": "/home/pablo/work/k1-stereo/branch_a_arch/las2_s_448x352_w8a8_pct9995_cle_out16/las2_s_448x352_w8a8_pct9995_cle_out16.htp_ctx.bin",
+      "bytes": 8704144,
+      "sha256": "b5c74786d6d68238bcbc7e3aa081af9fe3c3d4280a439f8bde15f2bc0094df8e",
+      "spillFillBufferSize": 0,
+      "optimizationLevel": 3,
+      "vtcmSize": 8,
+      "htpDlbc": 0,
+      "numHvxThreads": 4,
+      "contextBlobSize": 8703200,
+      "graphBlobInfoSize": 40,
+      "converter_tensors": 951,
+      "converter_nodes": 538,
+      "output": "QNN_DATATYPE_UFIXED_POINT_16",
+      "trained": true,
+      "onnx": "las2_s_448x352",
+      "eval_dump": {
+        "dump_shape": [
+          448,
+          352
+        ],
+        "n_frames": 10,
+        "vs_5090_ffs_abs_rel": 0.0872,
+        "vs_5090_ffs_d125": 0.9115,
+        "vs_5090_las2s_abs_rel": 0.0763,
+        "vs_5090_las2s_d125": 0.9343,
+        "vio_n": 653,
+        "vio_scale_med": 0.9658,
+        "vio_med_err_cm": 8.86,
+        "vio_abs_rel": 0.1362,
+        "vio_d125": 0.8162
+      }
+    },
+    {
+      "path": "/home/pablo/work/k1-stereo/branch_a_arch/las2_s_batched_544x448_w8a8_pct9995_cle_out16/las2_s_batched_544x448_w8a8_pct9995_cle_out16.htp_ctx.bin",
+      "bytes": 8883848,
+      "sha256": "43b80f3aa3e79c3e2f8ea49a044df42d2ff9fc973f8a362ca1c7db60450050cd",
+      "spillFillBufferSize": 0,
+      "optimizationLevel": 3,
+      "vtcmSize": 8,
+      "htpDlbc": 0,
+      "numHvxThreads": 4,
+      "contextBlobSize": 8882896,
+      "graphBlobInfoSize": 40,
+      "converter_tensors": 742,
+      "converter_nodes": 422,
+      "output": "QNN_DATATYPE_UFIXED_POINT_16",
+      "trained": true,
+      "onnx": "las2_s_batched_544x448",
+      "eval_dump": {
+        "dump_shape": [
+          544,
+          448
+        ],
+        "n_frames": 10,
+        "vs_5090_ffs_abs_rel": 0.0713,
+        "vs_5090_ffs_d125": 0.9286,
+        "vs_5090_las2s_abs_rel": 0.0542,
+        "vs_5090_las2s_d125": 0.9669,
+        "vio_n": 653,
+        "vio_scale_med": 0.9748,
+        "vio_med_err_cm": 7.55,
+        "vio_abs_rel": 0.1141,
+        "vio_d125": 0.8515
+      }
+    },
+    {
+      "path": "/home/pablo/work/k1-stereo/branch_a_arch/zip_stereo_544x448_fp16/zip_stereo_544x448_fp16.htp_ctx.bin",
+      "bytes": 948936,
+      "sha256": "07e3ee75dbecb9a4e089bd257706431ebb71b770cd4a6d973efb55e77d4711ba",
+      "spillFillBufferSize": 0,
+      "optimizationLevel": 3,
+      "vtcmSize": 8,
+      "htpDlbc": 0,
+      "numHvxThreads": 4,
+      "contextBlobSize": 948024,
+      "graphBlobInfoSize": 40,
+      "converter_tensors": 204,
+      "converter_nodes": 140,
+      "output": "QNN_DATATYPE_FLOAT_16",
+      "trained": false,
+      "onnx": "zip_stereo_544x448",
+      "eval_dump": {
+        "dump_shape": [
+          544,
+          448
+        ],
+        "n_frames": 10,
+        "vs_5090_ffs_abs_rel": 1.6426,
+        "vs_5090_ffs_d125": 0.0393,
+        "vs_5090_las2s_abs_rel": 1.712,
+        "vs_5090_las2s_d125": 0.0219,
+        "vio_n": 653,
+        "vio_scale_med": 0.4047,
+        "vio_med_err_cm": 223.79,
+        "vio_abs_rel": 1.5759,
+        "vio_d125": 0.0291
+      }
+    },
+    {
+      "path": "/home/pablo/work/k1-stereo/branch_a_arch/zip_stereo_544x448_w8a8_pct9995_cle_out16/zip_stereo_544x448_w8a8_pct9995_cle_out16.htp_ctx.bin",
+      "bytes": 579840,
+      "sha256": "be833e24dc802d77dea15c94f455eee31e094b6c80d20d0aaf753ed7fee1c8cd",
+      "spillFillBufferSize": 0,
+      "optimizationLevel": 3,
+      "vtcmSize": 8,
+      "htpDlbc": 0,
+      "numHvxThreads": 4,
+      "contextBlobSize": 578888,
+      "graphBlobInfoSize": 40,
+      "converter_tensors": 191,
+      "converter_nodes": 127,
+      "output": "QNN_DATATYPE_UFIXED_POINT_16",
+      "trained": false,
+      "onnx": "zip_stereo_544x448",
+      "eval_dump": {
+        "dump_shape": [
+          544,
+          448
+        ],
+        "n_frames": 10,
+        "vs_5090_ffs_abs_rel": 1.6416,
+        "vs_5090_ffs_d125": 0.0391,
+        "vs_5090_las2s_abs_rel": 1.7109,
+        "vs_5090_las2s_d125": 0.0219,
+        "vio_n": 653,
+        "vio_scale_med": 0.4046,
+        "vio_med_err_cm": 224.12,
+        "vio_abs_rel": 1.576,
+        "vio_d125": 0.0291
+      }
+    }
+  ]
+}

@@ -1,3 +1,6 @@
+#include "profile.hpp"
+#include "prompt.hpp"
+#include "options.hpp"
 #include "pixels.hpp"
 
 #include <cassert>
@@ -7,6 +10,68 @@ static void pack(void *d, Layout l, Codec c, const Resize &r, const uint8_t *src
     Packer(l, c, r, n).pack(d, src, color);
 }
 int main() {
+    {
+        Profile profile;
+        for (int i = 0; i < 40; ++i)
+            profile.ops.push_back({"node\"\\\n", double(i), 1});
+        std::string json = profile.json();
+        assert(std::count(json.begin(), json.end(), '{') == 31);
+        assert(json.find(R"("identifier":"node\"\\\u000a")") != std::string::npos);
+        size_t pos = 0;
+        for (int i = 39; i >= 10; --i) {
+            pos = json.find("\"value_us\":" + std::to_string(i) + ",", pos);
+            assert(pos != std::string::npos);
+        }
+        puts("PASS profile JSON escaping and top 30 in descending order");
+    }
+    {
+        std::vector<float> values(256 * 192, 0);
+        for (int i = 0; i <= 100; ++i)
+            values[i] = 1.f + i * .05f;
+        values[101] = NAN;
+        values[102] = .15f;
+        values[103] = 10.f;
+        Codec q{QNN_DATATYPE_UFIXED_POINT_8, 1.f / 255};
+        Bytes packed(values.size());
+        Prompt prompt(256, 192);
+        auto range = prompt.pack(values, q, packed);
+        assert(std::abs(range.low - 1.1f) < 1e-5 && std::abs(range.high - 5.9f) < 1e-5);
+        assert(!packed[0] && packed[100] == 255 && !packed[101] && !packed[103]);
+        for (int i = 2; i <= 98; ++i)
+            assert(std::abs(range.metric(q.decode(packed[i])) - values[i]) < .01f);
+        values.assign(values.size(), 3);
+        assert(prompt.pack(values, q, packed).metric(.5f) == 3);
+        values.assign(values.size(), 0);
+        assert(prompt.pack(values, q, packed).metric(.5f) == 0);
+        puts("PASS prompt p2/p98, quantized metric round trip, constant and invalid frames");
+    }
+    for (std::string name : {"burst", "high", "balanced", "power_saver", "invalid"}) {
+        std::string args[] = {"runner",    "replay", "--clip",       "test",  "--backend",      "htp",
+                              "--context", "ctx",    "--target-fps", "59.94", "--perf-profile", name};
+        char *argv[12];
+        for (int i = 0; i < 12; ++i)
+            argv[i] = args[i].data();
+        assert(Options(8, argv).perf == "burst");
+        try {
+            Options opt(12, argv);
+            assert(name != "invalid" && opt.targetFps == 59.94);
+            auto d = powerConfig(opt.perf, 17).dcvsV3Config;
+            assert(d.contextId == 17 && d.setDcvsEnable && d.setBusParams && d.setCoreParams);
+            assert(d.dcvsEnable == (name == "balanced" || name == "power_saver"));
+            auto corner = name == "burst"      ? DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER
+                          : name == "high"     ? DCVS_VOLTAGE_VCORNER_TURBO
+                          : name == "balanced" ? DCVS_VOLTAGE_VCORNER_NOM
+                                               : DCVS_VOLTAGE_VCORNER_SVS;
+            assert(d.coreVoltageCornerTarget == corner && d.busVoltageCornerMax == corner);
+            assert(d.powerMode == (name == "balanced" ? QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN
+                                   : name == "power_saver"
+                                       ? QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE
+                                       : QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE));
+        } catch (const std::runtime_error &) {
+            assert(name == "invalid");
+        }
+    }
+    puts("PASS power profile parsing, DCVS modes and voltage corners, fractional FPS");
     Clip clip("/mnt/nas/ssd-8tb/datasets/k1-slam-clips/daytime_k1.clip");
     auto check = [](Calib c) {
         assert(c.w == 544 && c.h == 448 && std::abs(c.fx - 207.543) < .0001 &&
@@ -158,6 +223,12 @@ int main() {
     assert(checkBytes(544, 448, {QNN_DATATYPE_UFIXED_POINT_8, .998047f}, true) == 0);
     assert(checkBytes(544, 448, {QNN_DATATYPE_UFIXED_POINT_8, .99f, -2}, true) == 0);
     assert(checkBytes(544, 448, {QNN_DATATYPE_SFIXED_POINT_8, .03f, 4}, true, Norm::ImageNet) == 0);
+    for (auto norm : {Norm::ImageNet, Norm::Unit}) {
+        assert(checkBytes(544, 448, {QNN_DATATYPE_UFIXED_POINT_8, .0185f, -113}, false, norm) == 0);
+        assert(checkBytes(544, 448, {QNN_DATATYPE_SFIXED_POINT_8, .0185f, 15}, false, norm) == 0);
+        assert(checkBytes(544, 448, {QNN_DATATYPE_UFIXED_POINT_8, 1.f / 255}, false, norm) == 0);
+    }
+    puts("PASS exact native 544x448 luma RGB parity, ImageNet/unit01 x U8/S8");
     for (bool color : {false, true}) {
         assert(checkBytes(448, 352, {QNN_DATATYPE_UFIXED_POINT_8, .998055f}, color) <= 1);
         assert(checkBytes(448, 352, {QNN_DATATYPE_SFIXED_POINT_8, .998055f, 128}, color) <= 1);

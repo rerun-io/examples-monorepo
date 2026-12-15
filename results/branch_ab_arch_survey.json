@@ -1,0 +1,118 @@
+{
+  "scope": "2025\u201326 local candidates. Counts measured from cached ONNX files. 3D counts are subsets of the corresponding convolution totals.",
+  "sources": [
+    "/home/pablo/work/k1-stereo/onnx/{graph}.onnx",
+    "/home/pablo/work/k1-stereo/onnx/onnx_survey.json",
+    "REPORT.md sections 3 and 6",
+    "results/ref_5090_comparison.json"
+  ],
+  "timing": "The cache reports RTX 5090 latency without a common timing protocol. The separate predictor benchmark reports 21.446 ms median for Fast-FoundationStereo. Neither measures HTP latency.",
+  "graphs": [
+    {
+      "graph": "banet_2d_544x448",
+      "onnx_nodes": 1092,
+      "conv": 320,
+      "conv_transpose": 12,
+      "conv3d": 0,
+      "conv_transpose3d": 0,
+      "cached_rtx5090_ms": 10.335
+    },
+    {
+      "graph": "las2_s_544x448",
+      "onnx_nodes": 623,
+      "conv": 152,
+      "conv_transpose": 10,
+      "conv3d": 0,
+      "conv_transpose3d": 0,
+      "cached_rtx5090_ms": 8.365
+    },
+    {
+      "graph": "las2_m_544x448",
+      "onnx_nodes": 854,
+      "conv": 215,
+      "conv_transpose": 10,
+      "conv3d": 0,
+      "conv_transpose3d": 0,
+      "cached_rtx5090_ms": 10.809
+    },
+    {
+      "graph": "xlens_vits_2v_546x448",
+      "onnx_nodes": 975,
+      "conv": 31,
+      "conv_transpose": 2,
+      "conv3d": 0,
+      "conv_transpose3d": 0,
+      "cached_rtx5090_ms": 24.576
+    },
+    {
+      "graph": "ffs_4_544x448",
+      "onnx_nodes": 1635,
+      "conv": 149,
+      "conv_transpose": 8,
+      "conv3d": 25,
+      "conv_transpose3d": 3,
+      "cached_rtx5090_ms": 256.005
+    },
+    {
+      "graph": "ffs_8_544x448",
+      "onnx_nodes": 2139,
+      "conv": 217,
+      "conv_transpose": 8,
+      "conv3d": 25,
+      "conv_transpose3d": 3,
+      "cached_rtx5090_ms": 276.408
+    }
+  ],
+  "htp_v73": {
+    "banet_2d": "Plausible 2D candidate. Check Gather, Pad and Resize on QNN. Prior 17.4 cm VIO median limits its appeal.",
+    "las2_s": "Verified after 4D rewrites and normalization decomposition. See branch_ab_verification.json.",
+    "las2_m": "Existing v73 context compiles. Keep off K1 per REPORT.md section 6.",
+    "xlens_vits_2v": "Two-view rig model. Prior QNN 2.28 LayerNorm error and 38.6 cm rectified VIO median. Low priority.",
+    "ffs": "Both iteration counts use 5D cost aggregation, 3D convolutions and GridSample. Requires redesign for this rank-four route."
+  },
+  "branch_timing_method": "RTX 5090, torch 2.12.1, eager FP32, HTP-oriented PyTorch modules before quantization. CUDA events, 10 warmups then 50 forwards on resident daytime frame 150. GPU locked. Repeated after simulators exited because the concurrent run had high timing variance. These timings do not predict K1 speed.",
+  "branch_timings": [
+    {
+      "model": "LAS2-S separate",
+      "size": "544x448",
+      "p50_ms": 3.709,
+      "p95_ms": 3.8914
+    },
+    {
+      "model": "LAS2-S batch",
+      "size": "544x448",
+      "p50_ms": 2.905,
+      "p95_ms": 3.2041
+    },
+    {
+      "model": "ZipStereo untrained",
+      "size": "544x448",
+      "p50_ms": 0.6672,
+      "p95_ms": 0.7699
+    },
+    {
+      "model": "LAS2-S separate",
+      "size": "448x352",
+      "p50_ms": 3.8339,
+      "p95_ms": 4.0761
+    },
+    {
+      "model": "LAS2-S separate",
+      "size": "384x320",
+      "p50_ms": 3.876,
+      "p95_ms": 4.3879
+    },
+    {
+      "model": "LAS2-S separate",
+      "size": "320x256",
+      "p50_ms": 3.898,
+      "p95_ms": 5.0091
+    },
+    {
+      "model": "LAS2-S separate",
+      "size": "256x192",
+      "p50_ms": 4.293,
+      "p95_ms": 5.5166
+    }
+  ]
+}
