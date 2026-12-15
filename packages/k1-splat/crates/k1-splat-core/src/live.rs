@@ -248,7 +248,9 @@ async fn checkpoint(run: &mut Run<'_>, terminal: bool) -> Result<Option<Evaluati
         let before = Instant::now();
         (before, pool.end.unwrap_or(before) - run.start - run.eval)
     };
-    let score = crate::metrics::evaluate(run.manifest, run.root, splats, None, None, None).await?;
+    let score =
+        crate::metrics::evaluate_with_lpips(run.manifest, run.root, splats, None, None, None, terminal)
+            .await?;
     splats.device().sync()?;
     stream.checkpoints.push(Checkpoint {
         elapsed_s: elapsed.as_secs_f64(),

@@ -89,8 +89,20 @@ pub async fn evaluate(
     save: Option<&Path>,
     log: Option<&rerun::RecordingStream>,
 ) -> Result<Evaluation> {
+    evaluate_with_lpips(m, root, splats, photometric, save, log, true).await
+}
+
+pub async fn evaluate_with_lpips(
+    m: &DatasetManifest,
+    root: &Path,
+    splats: &Splats,
+    photometric: Option<&PhotometricModel>,
+    save: Option<&Path>,
+    log: Option<&rerun::RecordingStream>,
+    with_lpips: bool,
+) -> Result<Evaluation> {
     let device = splats.device();
-    let model = lpips::load_vgg_lpips(&device);
+    let model = with_lpips.then(|| lpips::load_vgg_lpips(&device));
     let mut frames = vec![];
     if let Some(dir) = save {
         std::fs::create_dir_all(dir)?;
@@ -119,16 +131,21 @@ pub async fn evaluate(
             None => rgb.clamp(0., 1.),
         };
         let gt: Vec<_> = frame.rgb.iter().map(|&v| v as f32 / 255.).collect();
-        let reference = Tensor::<4>::from_data(
-            TensorData::new(gt.clone(), [1, h as usize, w as usize, 3]),
-            &device,
-        );
-        let distance = model
-            .lpips(pred.clone().unsqueeze_dim(0), reference)
-            .into_data_async()
-            .await?
-            .try_into_vec::<f32>()?[0];
-        ensure!(distance.is_finite(), "invalid LPIPS");
+        let lpips_val = if let Some(ref vgg) = model {
+            let reference = Tensor::<4>::from_data(
+                TensorData::new(gt.clone(), [1, h as usize, w as usize, 3]),
+                &device,
+            );
+            let distance = vgg
+                .lpips(pred.clone().unsqueeze_dim(0), reference)
+                .into_data_async()
+                .await?
+                .try_into_vec::<f32>()?[0];
+            ensure!(distance.is_finite(), "invalid LPIPS");
+            Some(distance)
+        } else {
+            None
+        };
         let pixels = pred.into_data_async().await?.try_into_vec::<f32>()?;
         let (psnr_db, ssim) = quality(frame.record.split, &pixels, &gt, w as usize, h as usize);
         ensure!(
@@ -164,7 +181,7 @@ pub async fn evaluate(
             frame_id,
             psnr_db,
             ssim,
-            lpips: Some(distance),
+            lpips: lpips_val,
         });
     }
     ensure!(!frames.is_empty(), "no holdout frames");

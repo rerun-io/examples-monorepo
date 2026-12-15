@@ -738,13 +738,14 @@ impl IncrementalTrainer {
         root: &Path,
     ) -> Result<crate::metrics::Evaluation> {
         self.device.sync()?;
-        let score = crate::metrics::evaluate(
+        let score = crate::metrics::evaluate_with_lpips(
             m,
             root,
             self.splats()?,
             self.photometric.as_ref(),
             None,
             None,
+            false,
         )
         .await?;
         self.device.sync()?;
