@@ -59,6 +59,28 @@ pub fn stbn_weights(height: usize, width: usize, step: usize, density: Density) 
         .collect()
 }
 
+/// Cache one complete 64-step cycle on the training device.
+pub struct StbnMask(Vec<Tensor<3>>);
+
+impl StbnMask {
+    pub fn new(size: glam::UVec2, density: Density, device: &burn::tensor::Device) -> Self {
+        let (w, h) = (size.x as usize, size.y as usize);
+        let masks = (0..64)
+            .map(|phase| {
+                Tensor::from_data(
+                    TensorData::new(stbn_weights(h, w, phase, density), [h, w, 1]),
+                    device,
+                )
+            })
+            .collect();
+        Self(masks)
+    }
+
+    pub fn at(&self, step: usize) -> Tensor<3> {
+        self.0[step % self.0.len()].clone()
+    }
+}
+
 /// Stable new-row -> old-row indices. Flat axes quantize to zero.
 pub fn morton_sort_permutation(means: &[[f32; 3]]) -> Vec<u32> {
     let mut lo = [f32::INFINITY; 3];
@@ -154,7 +176,8 @@ pub fn masked_image_loss(
     sampled + (dense.clone() - dense.detach())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
 pub enum FastTrainPreset {
     Ultrafast,
     Balanced,

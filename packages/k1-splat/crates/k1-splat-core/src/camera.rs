@@ -222,7 +222,7 @@ pub fn backproject_depth_to_world(
             d.cx,
             d.cy,
             CameraModel::Pinhole,
-            mat4_from_row_major(&d.cam_T_depth_cam),
+            mat4_from_row_major(&d.cam_t_depth_cam),
         )
     } else {
         (

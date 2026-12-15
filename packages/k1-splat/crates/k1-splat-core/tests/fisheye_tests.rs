@@ -129,7 +129,7 @@ fn depth_alignment_samples_native_color_and_world_pose() {
             cx: 0.,
             cy: 0.,
             camera_model: CameraModelKind::Pinhole,
-            cam_T_depth_cam: extrinsics,
+            cam_t_depth_cam: extrinsics,
         });
         frame.depth_width = 5;
         frame.depth_height = 1;

@@ -1,9 +1,9 @@
 //! Full-resolution, held-out RGB scores.
-use crate::dataset::FrameSplit;
 use crate::{
     camera::build_brush_camera,
     dataset::{DatasetManifest, load_frame},
 };
+use crate::{dataset::FrameSplit, photometric::PhotometricModel};
 use anyhow::{Result, ensure};
 use brush_render::{TextureMode, gaussian_splats::Splats, render_splats};
 use burn::tensor::{Tensor, TensorData, s};
@@ -85,6 +85,7 @@ pub async fn evaluate(
     m: &DatasetManifest,
     root: &Path,
     splats: &Splats,
+    photometric: Option<&PhotometricModel>,
     save: Option<&Path>,
     log: Option<&rerun::RecordingStream>,
 ) -> Result<Evaluation> {
@@ -112,7 +113,11 @@ pub async fn evaluate(
             TextureMode::Float,
         )
         .await;
-        let pred = image.slice(s![.., .., 0..3]).clamp(0., 1.);
+        let rgb = image.slice(s![.., .., 0..3]);
+        let pred = match photometric {
+            Some(sensor) => sensor.eval_render_aligned(rgb),
+            None => rgb.clamp(0., 1.),
+        };
         let gt: Vec<_> = frame.rgb.iter().map(|&v| v as f32 / 255.).collect();
         let reference = Tensor::<4>::from_data(
             TensorData::new(gt.clone(), [1, h as usize, w as usize, 3]),

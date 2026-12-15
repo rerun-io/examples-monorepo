@@ -30,7 +30,8 @@ pub struct DepthCameraSpec {
     pub cx: f64,
     pub cy: f64,
     /// Row-major 4x4 transform mapping points in depth-camera frame into RGB camera frame.
-    pub cam_T_depth_cam: [f64; 16],
+    #[serde(rename = "cam_T_depth_cam")]
+    pub cam_t_depth_cam: [f64; 16],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

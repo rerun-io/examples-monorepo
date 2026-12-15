@@ -36,7 +36,7 @@ pub async fn snapshot(
         &rerun::Image::from_rgb24(f.rgb.clone(), [f.width, f.height]),
     )?;
     let (fx, fy, cx, cy) = if let Some(d) = &m.depth_camera {
-        let (_, q, t) = mat4_from_row_major(&d.cam_T_depth_cam).to_scale_rotation_translation();
+        let (_, q, t) = mat4_from_row_major(&d.cam_t_depth_cam).to_scale_rotation_translation();
         rec.log(
             "world/camera/stereo",
             &Transform3D::from_translation_rotation(

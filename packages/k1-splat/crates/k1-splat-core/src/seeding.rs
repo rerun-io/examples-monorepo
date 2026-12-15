@@ -96,6 +96,7 @@ impl Lens {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Seed {
     pub mean: Vec3,
     pub dc: Vec3,
@@ -126,7 +127,7 @@ pub(crate) fn seed(
                 center: Vec2::new(d.cx as f32, d.cy as f32),
                 model: build_brush_camera(&spec, f.position, f.rotation).camera_model,
             },
-            mat4_from_row_major(&d.cam_T_depth_cam),
+            mat4_from_row_major(&d.cam_t_depth_cam),
         )
     } else {
         (rgb, Mat4::IDENTITY)

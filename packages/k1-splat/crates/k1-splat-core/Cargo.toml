@@ -12,6 +12,7 @@ brush-render.workspace = true
 brush-serde.workspace = true
 brush-train.workspace = true
 burn.workspace = true
+clap.workspace = true
 glam.workspace = true
 image.workspace = true
 lpips.workspace = true

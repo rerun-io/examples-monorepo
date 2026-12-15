@@ -2,8 +2,34 @@
 
 The Rust core contains an Adreno 740 burst governor. Python provides a matching
 budget calculator, camera references, and a Tyro wrapper for the Rust CLI.
-The current binary supports `inspect`. The trainer must call the governor to
-enforce the budget. Inspection alone does not schedule GPU work.
+The Rust CLI supports `inspect`, `train`, `eval`, and `bench-step`.
+
+## Train and benchmark
+
+```sh
+k1-splat train --dataset /path/to/dataset --preset balanced --photometric \
+  --thermal-duty 0.2 --output-json training.json
+k1-splat bench-step --dataset /path/to/dataset --gaussians 10000,25000 \
+  --steps 20 --warmup 5 --preset ultrafast --output-json steps.json
+```
+
+| Preset | SH degree | Pixel density | Half-resolution prep | Morton order |
+| --- | --- | --- | --- | --- |
+| No preset | 1 | 1 | Off | Off |
+| `quality` | 3 | 1 | Off | Off |
+| `balanced` | 1 | 0.5 | On | On |
+| `ultrafast` or `k1-mobile` | 0 | 0.25 | On | On |
+
+Training defaults to an SSIM loss weight of 0.2. Explicit training options
+override the preset, including `--morton=false` and `--pyramid=false`.
+Only holdout frames contribute to quality scores. With `--photometric`,
+training fits per-view exposure and a shared vignette. Holdout evaluation
+uses only the vignette. A PLY exports only the splats, so standalone
+`eval` renders without calibration.
+
+The benchmark uses training views at full resolution. Each count starts
+with fresh Adam state. Timings exclude warmup and include GPU synchronization.
+The intersection count averages five renders after the timed steps.
 
 ## Inspect a dataset
 
@@ -33,6 +59,10 @@ This package sets no CPU affinity.
 | Below 87.5°C | Normal | 200 ms, up to 25,000 Gaussians |
 | 87.5°C to below 89.5°C | Throttled | Half the normal budget, capped at 80 ms |
 | 89.5°C or above, missing or nonfinite | Deferred | Zero steps until below 87.0°C |
+
+The CLI enables scheduling with `--thermal-duty`. On a host without a readable
+GPU zone it simulates 84°C for duty accounting. This fallback cannot detect
+overheating. The following instructions describe the governor API.
 
 1. Keep one `ThermalGovernor` across keyframes. Call
    `governor.update(read_gpu_temp_c(&[]))` before each step. The reader
