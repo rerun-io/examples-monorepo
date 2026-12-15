@@ -362,3 +362,55 @@ def test_a_rerun_takes_only_the_episodes_no_manifest_of_their_unit_has_ok() -> N
 def test_a_rerun_never_replaces() -> None:
     with pytest.raises(ValueError, match="retry-quarantined"):
         Config(retry_quarantined=True, worker=WorkerConfig(overwrite=True))
+
+
+def points_layer(path: Path, value: float, run: str) -> None:
+    """A pose-like layer: one point, and a run record whose text changes the bytes but not the content."""
+    recording = rr.RecordingStream("dataforge", recording_id="ep_a", send_properties=False)
+    recording.save(path)
+    rr.log("/world/x", rr.Points3D([[value, value, value]]), static=True, recording=recording)
+    recording.send_property("run_pose", rr.AnyValues(started_at=run))
+    recording.flush()
+    recording.disconnect()
+
+
+def test_an_existing_object_counts_when_its_content_is_this_runs_and_is_kept_as_a_conflict_when_not(tmp_path: Path) -> None:
+    fake, writer = fake_writer()
+    for episode, held in (("ep_a", 0.0), ("ep_b", 9.0)):
+        points_layer(tmp_path / f"held-{episode}.rrd", held, "an earlier attempt")
+        writer.put(f"{ROOT}/pose/{episode}.rrd", (tmp_path / f"held-{episode}.rrd").read_bytes())
+    publisher: BucketPublisher = BucketPublisher(writer, WorkerConfig(layers=("pose",)))
+    for episode in ("ep_a", "ep_b"):
+        files: dict[str, Path] = layer_files(tmp_path / episode, episode)
+        points_layer(files["pose"], 0.0, "this run")
+        publisher.publish_episode(episode, files)
+    same, other = publisher.published["ep_a"], publisher.published["ep_b"]
+    assert same.complete and same.conflicts == [] and not same.objects[0].created, "same content, other bytes: the bucket's object is the episode's"
+    assert other.conflicts == ["pose"] and fake.objects[f"{ROOT}/pose/ep_b.rrd"][0] == (tmp_path / "held-ep_b.rrd").read_bytes(), (
+        "a conflict is never overwritten"
+    )
+    unit: Unit = Unit(0, (row("ep_a", 1), row("ep_b", 1)), "etag")
+    done: IngestRecord = IngestRecord("gsi-robocap", "ep_a", 1, {}, "host")
+    assert outcome(unit, unit.rows[0], done, None, same).status == "ok"
+    assert (outcome(unit, unit.rows[1], done, None, other).failed_stage, outcome(unit, unit.rows[1], done, None, other).objects[0].key) == (
+        "conflict",
+        f"{ROOT}/pose/ep_b.rrd",
+    )
+
+
+def test_a_register_failure_after_an_episodes_puts_leaves_it_ok_with_its_objects() -> None:
+    unit: Unit = Unit(0, (row("ep_a", 1),), "etag")
+    failed: IngestRecord = IngestRecord("gsi-robocap", "ep_a", 1, {}, "host", error="RuntimeError: can't start new thread", failed_stage="register")
+    objects: list[LayerObject] = [LayerObject("base", f"{ROOT}/rig/ep_a.rrd", 1, "a" * 64, True)]
+    assert outcome(unit, unit.rows[0], failed, None, Published(objects=objects, complete=True)).status == "ok"
+    partial: EpisodeOutcome = outcome(unit, unit.rows[0], failed, None, Published(objects=objects))
+    assert (partial.status, partial.objects) == ("quarantined", objects), "a half-published episode keeps its objects in the record"
+
+
+def test_a_failed_fit_error_read_puts_nothing(tmp_path: Path) -> None:
+    fake, writer = fake_writer()
+    files: dict[str, Path] = layer_files(tmp_path, "ep_a")
+    files["hand_mesh"].write_bytes(b"not an rrd")
+    publisher: BucketPublisher = BucketPublisher(writer, WorkerConfig())
+    publisher.publish_episode("ep_a", files)
+    assert publisher.published["ep_a"].error is not None and fake.objects == {}

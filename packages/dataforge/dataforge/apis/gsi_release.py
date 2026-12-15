@@ -184,8 +184,30 @@ class Published:
     """What the bucket took of one episode."""
 
     objects: list[LayerObject] = field(default_factory=list)
+    """Every object the bucket holds for the episode, recorded as each put returns (before any later step can fail)."""
     fit_errors: list[FitError] = field(default_factory=list)
+    conflicts: list[str] = field(default_factory=list)
+    """Layers already in the bucket whose content differs from this run's: kept, never overwritten."""
+    complete: bool = False
+    """Every requested layer's put returned."""
     error: str | None = None
+
+
+LAYER_TOLERANCE_M: dict[str, float] = {paths.HAND_MESH_LAYER: 1e-4}
+"""Float tolerance of the content check of an object already in the bucket: hand_mesh within 0.1 mm (a fit is not bit-stable
+across GPUs); every other layer to ``compare_layers``' default 1e-6."""
+
+
+def same_content(existing: bytes, fresh: Path, layer: str) -> bool:
+    """Whether an object already in the bucket holds the same layer as ``fresh``, apart from the run record. A second conversion
+    is never byte-equal to the first (its run record and chunk row ids differ), so a sha256 cannot tell."""
+    from dataforge.apis.compare_layers import compare_layers
+
+    with tempfile.TemporaryDirectory() as scratch:
+        held: Path = Path(scratch) / fresh.name
+        held.write_bytes(existing)
+        mismatches: list[str] = compare_layers(held, fresh, atol=LAYER_TOLERANCE_M.get(layer, 1e-6)).mismatches
+    return not [mismatch for mismatch in mismatches if not mismatch.startswith(f"('/__properties/run_{layer}'")]
 
 
 @dataclass
@@ -207,12 +229,23 @@ class BucketPublisher:
                 pool.submit(self.publish_episode, episode, files)
 
     def publish_episode(self, episode: str, files: dict[str, Path]) -> None:
+        """Read the fit errors, then put each layer, recording each object as its put returns: after the first put no step
+        but the next put can fail, so an object in the bucket is always in the record. An object already there (a 412) is
+        checked by content (``same_content``): equal, it is the episode's; different, a conflict, kept as it is."""
         outcome: Published = Published()
         try:
-            for layer in self.config.layers:
-                put: Put = self.writer.put(layer_key(self.config.root, layer, episode), files[layer].read_bytes(), replace=self.config.overwrite)
-                outcome.objects.append(LayerObject(layer, put.key, put.size, put.sha256, put.created))
             outcome.fit_errors = fit_errors(files[paths.HAND_MESH_LAYER])
+            for layer in self.config.layers:
+                body: bytes = files[layer].read_bytes()
+                put: Put = self.writer.put(layer_key(self.config.root, layer, episode), body, replace=self.config.overwrite)
+                outcome.objects.append(LayerObject(layer, put.key, put.size, put.sha256, put.created))
+                if (
+                    not put.created
+                    and put.sha256 != hashlib.sha256(body).hexdigest()
+                    and not same_content(self.writer.get(put.key), files[layer], layer)
+                ):
+                    outcome.conflicts.append(layer)
+            outcome.complete = True
         except BeartypeException:
             raise
         except Exception as error:  # one episode's failure is its own: recorded in the unit's manifest
@@ -246,8 +279,12 @@ def outcome(
     }
     if record is None:
         return EpisodeOutcome(status="quarantined", failed_stage="pipeline", error="the pipeline kept no record of it", **common)  # pyrefly: ignore[bad-argument-type]
-    if record.error is not None:
+    handed_over: bool = published is not None and published.complete
+    if record.error is not None and not (record.failed_stage == "register" and handed_over):  # a batch-level failure after its puts
         return EpisodeOutcome(status="quarantined", failed_stage=record.failed_stage, error=record.error, **common)  # pyrefly: ignore[bad-argument-type]
+    if published is not None and published.conflicts:
+        conflict: str = f"{', '.join(published.conflicts)} already in the bucket with other content; kept"
+        return EpisodeOutcome(status="quarantined", failed_stage="conflict", error=conflict, **common)  # pyrefly: ignore[bad-argument-type]
     if published is None or published.error is not None:
         error: str = "no layer reached the bucket" if published is None else published.error or ""
         return EpisodeOutcome(status="quarantined", failed_stage="upload", error=error, **common)  # pyrefly: ignore[bad-argument-type]
