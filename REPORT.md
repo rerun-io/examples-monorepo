@@ -466,3 +466,13 @@ Two boot-time kernel messages are worth knowing (both from this boot, before any
 > Questions: (1) Does firmware 1.9 (or a newer system image) update the kernel, KGSL, Adreno user driver or cDSP/FastRPC firmware? (2) Is this hang known, and is there a fix? (3) How can we collect the ramdump or pstore from such a hang? (4) Is HTP (cDSP) inference with the burst power vote, alone or next to GPU compute, supported on the K1 while the motion stack runs? We can send the full kernel and 2 s telemetry logs.
 >
 > Thank you.
+
+---
+
+## Hang-3 kernel log (read 2026-12-15 12:42 US Central, after Pablo's power cycle)
+
+Pulled read-only to `logs/k1diag_hang3_2026-12-15/{kmsg,state}.log` (sha256 checked on both ends). On the K1 they are kept as `~/k1diag/*.hang3-2026-12-15.log`; the logger runs again for the new session.
+
+- **The kernel printed nothing before the freeze.** There are no `kgsl`, `adsprpc`, `fastrpc`, `cdsp`, `smmu`, Oops, BUG or watchdog lines in the whole session (23:01–23:22 K1), including the five clean HTP runs. The last kernel lines are routine: a Wi-Fi scan (`wlan: SCAN COMPLETED` at 23:22:14.889) and the periodic IRQ-count dump at 23:22:11.1.
+- The last `state.log` sample was at 23:22:15 K1: CPU 84.0 °C, GPU 72.5 °C, memavail 8.72 GB, load 2.07, rx/tx errors 0. The next 2–4 s sample was never written. The item-2 replay started at about 23:22:18–20 K1 (the K1 clock reads about 2 s ahead of the dl-server). The SoC therefore froze at, or within a few seconds of, the start of HTP execution. It froze so fast that neither the 1 Hz monitor nor the 2–4 s logger got another line to disk.
+- This rules out a slow failure, such as a thermal ramp, a memory leak or an error storm. It fits an instant hard lockup in the HTP/FastRPC start path, or a kernel panic whose message never reached the disk (`dload_mode` full sends the SoC to download mode without syncing). It does not tell these two apart; that needs a serial console, a ramdump, or Booster's help.
