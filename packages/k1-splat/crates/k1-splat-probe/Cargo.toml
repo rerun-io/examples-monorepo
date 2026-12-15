@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "k1-splat-probe"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+brush-render = { path = "../../target/brush-src/crates/brush-render", default-features = false }
+burn = { git = "https://github.com/tracel-ai/burn", branch = "main", version = "=0.22.0-pre.3", default-features = false, features = ["std", "wgpu"] }
+glam = "0.30"
+pollster = "0.4"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.small]
+inherits = "release"
+opt-level = "s"
