@@ -1,0 +1,4 @@
+Pinned to CPUs: [3, 6, 7]
+Replay /home/booster/k1-adreno-check/daytime_k1.clip at 30 fps: ClipHeader { calib: X5Calib { width: 544, height: 448, fx: 207.5430145263672, fy: 207.5430145263672, cx: 232.8936309814453, cy: 228.9287872314453, baseline_m: 0.06982421289278241 }, head_yaw_pitch: (-0.4014955461025238, 0.14451326429843903) }
+[2026-12-15T19:06:07Z WARN  cubecl_wgpu::compute::pipeline_cache] cubecl-wgpu: executable has no GNU build-id; persistent SPIR-V cache disabled
+slam-rs frontend=gpu gba=cpu grid=35 marg_lost=false lag=true g=9.794 gyro_n=1.0e-4 acc_n=3.0e-3 div_guard=true

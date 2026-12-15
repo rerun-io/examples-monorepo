@@ -1,0 +1,50 @@
+[safe] start cpu=83.7 gpu=66.2 nsp=62.9 free_gb=2.87 mode=gpu max_s=120.0
+[trace] t=  1.0 cpu=84.0 gpu=70.5 nsp=64.1
+[trace] t=  2.0 cpu=85.6 gpu=71.7 nsp=65.3
+{
+  "backend": "gpu",
+  "estimator": {
+    "grid": 35,
+    "threads": 2,
+    "frontend_lag": true,
+    "marg_lost_landmarks": false,
+    "divergence_guard": true,
+    "imu": {
+      "gyro_noise_std": 0.0001,
+      "accel_noise_std": 0.003,
+      "gyro_bias_std": 0.00005,
+      "accel_bias_std": 0.0004,
+      "gravity_ms2": 9.794
+    }
+  },
+  "fps": 30,
+  "wall_s": 1.63512525,
+  "imu_samples": 5253,
+  "frames_without_imu": 22,
+  "max_achievable_hz": 505.0158728354853,
+  "frames_in": 646,
+  "tracked": 645,
+  "buffered": 1,
+  "initializing": 0,
+  "no_features": 0,
+  "errors": 0,
+  "resets": 0,
+  "track_mean_ms": 1.9801357814465397,
+  "track_p50_ms": 1.498923,
+  "track_p95_ms": 3.872304,
+  "track_p99_ms": 4.644108,
+  "track_max_ms": 7.446749,
+  "mean_left_kpts": 126.02631578947368,
+  "mean_landmarks": 75.8250773993808,
+  "max_landmarks": 100,
+  "segment_duration_s": 21.800076544,
+  "pose_drift_mm": 2.775866851114659,
+  "pose_std_mm": 1.0063422018574202,
+  "max_excursion_mm": 4.186254928956365,
+  "drift_m_per_min": 0.007639973682235505,
+  "yaw_drift_deg": 0.03434402822600191,
+  "yaw_deg_per_min": 0.09452451643465729,
+  "hevc": []
+}
+[trace] t=  3.0 cpu=77.8 gpu=67.7 nsp=64.9
+[safe] {"cmd": ["/home/booster/k1-slamrs-2x/k1-slam-rs-after", "replay", "--clip", "/home/booster/k1-adreno-check/daytime_k1.clip", "--backend", "gpu", "--cpus", "3,6,7", "--no-video"], "rc": 0, "wall_s": 3.01, "aborted": null, "start": {"cpu": 83.7, "gpu": 66.2, "nsp": 62.9}, "peak": {"cpu": 85.6, "gpu": 71.7, "nsp": 65.3}, "end_3s": {"cpu": 77.0, "gpu": 66.2, "nsp": 63.3}, "kernel_error_lines": []}

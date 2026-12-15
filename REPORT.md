@@ -476,3 +476,33 @@ Pulled read-only to `logs/k1diag_hang3_2026-12-15/{kmsg,state}.log` (sha256 chec
 - **The kernel printed nothing before the freeze.** There are no `kgsl`, `adsprpc`, `fastrpc`, `cdsp`, `smmu`, Oops, BUG or watchdog lines in the whole session (23:01–23:22 K1), including the five clean HTP runs. The last kernel lines are routine: a Wi-Fi scan (`wlan: SCAN COMPLETED` at 23:22:14.889) and the periodic IRQ-count dump at 23:22:11.1.
 - The last `state.log` sample was at 23:22:15 K1: CPU 84.0 °C, GPU 72.5 °C, memavail 8.72 GB, load 2.07, rx/tx errors 0. The next 2–4 s sample was never written. The item-2 replay started at about 23:22:18–20 K1 (the K1 clock reads about 2 s ahead of the dl-server). The SoC therefore froze at, or within a few seconds of, the start of HTP execution. It froze so fast that neither the 1 Hz monitor nor the 2–4 s logger got another line to disk.
 - This rules out a slow failure, such as a thermal ramp, a memory leak or an error storm. It fits an instant hard lockup in the HTP/FastRPC start path, or a kernel panic whose message never reached the disk (`dload_mode` full sends the SoC to download mode without syncing). It does not tell these two apart; that needs a serial console, a ramdump, or Booster's help.
+
+---
+
+## slam-rs 2x on the K1: before/after timing (2026-12-15, Pablo's GO 12:45 US Central)
+
+**Result.** On the K1 (QCS8550) the 2x branch keeps the trajectory bit-identical in both lanes and is **1.43× faster on the CPU lane** (514 → 736 Hz, mean track 1.950 → 1.358 ms) and **1.12× faster on the Adreno 740 GPU lane** (456 → 511 Hz, 2.194 → 1.959 ms). All 12 runs: 645/646 frames tracked, 0 resets, 0 errors, no thermal abort, no driver-error lines. slam-rs only: no HTP/NPU/QNN/FastRPC use, nothing that moves the robot.
+
+**Builds** (dgx-spark, scratch `~/work/k1-slam-2x-bench/`, nothing committed in other worktrees):
+- "before" = `b6e116c7a` (main base), "after" = `9d03cc962` (`slam-rs/2x-simplify`). `packages/slam-rs` and `packages/kornia-staging` were exported with `git archive`, and each export's patched dependencies (CubeCL ×3, kornia-rs `4414701`) were prepared by its own `prepare_patched_deps.py`. The patch sets and manifests are identical in both commits.
+- App: the K1 app `k1-slam-rs` (working tree of `2bbaa89b/k1-slamrs-equiv`, HEAD `2940601` + uncommitted changes, copied), with path dependencies and the monorepo's `[patch]` tables pointed at each export. Five lines had to change in both copies, identically: main removed the GPU global BA, so `Backends`/`GbaRequest`/`Vio::with_backends` became `select_backend(req) -> Backend` + `Vio::with_backend`, with a local `Backends { frontend, gba: Cpu }` kept for logging. The global BA was on the CPU before too.
+- Toolchain: Rust 1.98.1 + conda gcc 15.3 with the glibc 2.34 sysroot (`logs/k1_slamrs_2x_2026-12-15/scripts/toolchain-pixi.toml`, the native-aarch64 twin of the `cross` env). A first native build against the Spark's glibc 2.39 needed `GLIBC_2.39` (non-weak version need) and would not have loaded on the K1 (glibc 2.35). Final floor GLIBC_2.34; release, `gpu-wgpu`, stripped. sha256: before `d7b36d49…f1a7`, after `38ef6f61…4e0e`. Each was transferred as xz (8.95 / 9.10 MB) with `rsync --bwlimit=1000`, one at a time, with sha256 checked on both ends, and removed from the K1 afterwards.
+
+**Runs.** Clip `~/k1-adreno-check/daytime_k1.clip` (646 framesets at 30 fps). `k1-slam-rs-{before,after} replay --backend {cpu,gpu} --cpus 3,6,7 --no-video`, `SLAM_RS_RESERVED_CPUS=4,5`; the GPU lane runs with `libadreno_headless_shim.so` + `adreno_icd.json` + `NODEVICE_SELECT=1`, as in `run-adreno-check.sh`. Order per rep: cpu-before, cpu-after, gpu-before, gpu-after; 3 reps (ABAB per lane), 60 s cool-down between runs. Gate CPU ≤ 95 / GPU ≤ 85 °C; 1 Hz monitor with abort at CPU 97 / GPU 92 / NSP 94 °C and on driver-error lines. CPU-lane runs aborted on any `kgsl` line; GPU-lane runs allowed only the known `CP: AHB bus error` quirk (60 such lines this session, all in GPU-lane runs; 0 other driver lines). Log: `logs/k1_slamrs_2x_2026-12-15/` (`session.log`, per-run `.out`/`.err`, `summary.md`, scripts).
+
+| Lane | Build | Hz (1000 / mean track, mean of 3) | mean track ms | p50 ms (median) | p95 ms (median) | Tracked / resets | Peak CPU / GPU / NSP °C |
+|---|---|---:|---:|---:|---:|---|---|
+| CPU (cores 3,6,7) | before `b6e116c7a` | 513.9 | 1.950 | 1.451 | 3.934 | 645/646, 0 | **95.0** / 72.9 / 66.9 |
+| CPU | after `9d03cc962` | **736.4** | **1.358** | **1.005** | **2.879** | 645/646, 0 | 90.7 / 73.7 / 67.7 |
+| Adreno 740 GPU | before | 456.0 | 2.194 | 1.794 | 4.361 | 645/646, 0 | 88.0 / 74.5 / 68.0 |
+| Adreno 740 GPU | after | **510.7** | **1.959** | **1.499** | **3.844** | 645/646, 0 | 87.2 / 74.1 / 67.7 |
+
+Speed-up after/before: **CPU 1.435×** (mean track ms; p50 1.444×, p95 1.367×); **GPU 1.120×** (p50 1.197×, p95 1.134×). The individual runs are consistent (CPU after 719–747 Hz vs before 488–543 Hz; GPU after 503–524 vs before 446–471). On the K1, the CPU lane is now clearly faster than the Adreno lane, as on the Apple M4.
+
+**Trajectory identity.** The replay writes only a summary, so identity is checked on the summary's full-precision floats (`pose_drift_mm`, `pose_std_mm`, `max_excursion_mm`, `drift_m_per_min`, `yaw_drift_deg`). This is a strong proxy, not a `poses.csv` sha256. In each lane, all 6 runs (3 before, 3 after) give the same bits:
+- CPU: drift 2.7332854323667197 mm, std 0.995513929489032, excursion 4.1218631677120054 mm, yaw 0.033856634080592585°.
+- GPU: drift 2.775866851114659 mm, std 1.0063422018574202, excursion 4.186254928956365 mm, yaw 0.03434402822600191°.
+
+That matches the other machines' expectation (identical trajectory before/after, per lane). The same two drift values were also produced on the K1 on 2026-12-13 by an older build (`~/slam-rs-speedup-test/{cpu,gpu}.json`: CPU 2.7332854323667197, GPU 2.775866851114659; 505 / 464 Hz). CPU and GPU lanes differ from each other (2.733 vs 2.776 mm), as on the other machines. The 2.518 mm / 645 of 646 of the 2026-12-11 Adreno check and the concurrent runs came from the earlier app/estimator build (`55a9bd775`-era, GPU global BA), not from this change. Tracked frames (645/646) are unchanged. daytime_k1 has no ground truth (the robot stands still), so drift is the accuracy measure; there is no ATE.
+
+**Notes.** One CPU-lane "before" run peaked at 95.0 °C for one 1 s sample (abort 97 °C); the "after" CPU runs peaked at 85.6–90.7 °C because they finish in 0.95 s instead of 1.3–1.6 s. The K1 stayed up throughout (uptime 51 min at the end, load 2.4, 3.0 GB free).

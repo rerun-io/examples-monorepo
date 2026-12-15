@@ -1,0 +1,18 @@
+[workspace]
+name = "k1-slam-2x-bench-toolchain"
+channels = ["https://prefix.dev/conda-forge"]
+platforms = ["linux-aarch64"]
+
+# Same toolchain as k1-slamrs-equiv [feature.cross], native on aarch64: glibc 2.34 sysroot so the K1 (glibc 2.35) can load the binary.
+[dependencies]
+python = ">=3.12,<3.13"
+rust = "1.98.*"
+gcc_linux-aarch64 = "15.*"
+gxx_linux-aarch64 = "15.*"
+sysroot_linux-aarch64 = "2.34.*"
+pkg-config = "*"
+
+[activation.env]
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "aarch64-conda-linux-gnu-gcc"
+CC_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-gcc"
+CXX_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-g++"
