@@ -28,6 +28,7 @@ impl std::fmt::Debug for PackedImages {
 impl PackedImages {
     /// Copy validated visible rows directly into the reusable upload buffer. With `half`, the frontend sees each
     /// view reduced by two; the bytes stay full size and the device or the host reduces them.
+    #[cfg(test)]
     pub(crate) fn fill(&mut self, views: &[ImageView<'_>], half: bool) {
         self.fill_shared(views, half, None);
     }
@@ -283,17 +284,29 @@ impl<'a> FrameImage<'a> {
     }
 }
 
+/// Dense CPU images plus optional zero-copy reference to the original packed 8-bit frame slab.
+pub struct DenseFrames {
+    pub(crate) images: Vec<Image<u16, 1>>,
+    #[cfg(feature = "backend")]
+    packed_u8: Option<(bytes::Bytes, Vec<(ImageSize, usize)>)>,
+}
+
 /// Pipeline-owned input retained across prepare/finish.
 pub enum FrameStorage {
-    Dense(Vec<Image<u16, 1>>),
+    Dense(DenseFrames),
     Packed(PackedImages),
 }
 impl std::fmt::Debug for FrameStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Dense(images) => f
+            Self::Dense(dense) => f
                 .debug_list()
-                .entries(images.iter().map(|image| (image.size(), image.as_slice())))
+                .entries(
+                    dense
+                        .images
+                        .iter()
+                        .map(|image| (image.size(), image.as_slice())),
+                )
                 .finish(),
             Self::Packed(images) => images.fmt(f),
         }
@@ -304,7 +317,11 @@ impl FrameStorage {
         if gpu {
             Self::Packed(PackedImages::default())
         } else {
-            Self::Dense(Vec::new())
+            Self::Dense(DenseFrames {
+                images: Vec::new(),
+                #[cfg(feature = "backend")]
+                packed_u8: None,
+            })
         }
     }
     /// Retain a frameset; with `half` the frontend sees every view reduced by two.
@@ -314,18 +331,54 @@ impl FrameStorage {
         views: &[ImageView<'_>],
         half: bool,
     ) -> Result<(), image::IngestError> {
-        self.fill_with_pool(views, half, None)
+        self.fill_with_pool(views, half, None, None)
     }
 
-    /// Dense inputs can use the pool to widen or downsample cameras in parallel.
+    /// Dense inputs can use the pool to widen or downsample cameras in parallel,
+    /// while retaining a zero-copy 8-bit owner slice for keyframe loop-closing.
     pub(crate) fn fill_with_pool(
         &mut self,
         views: &[ImageView<'_>],
         half: bool,
         pool: Option<&crate::frontend::parallel::WorkPool>,
+        owner: Option<&bytes::Bytes>,
     ) -> Result<(), image::IngestError> {
         match self {
-            Self::Dense(images) => {
+            Self::Dense(dense) => {
+                #[cfg(feature = "backend")]
+                {
+                    dense.packed_u8 = if !half && !views.is_empty() {
+                        owner.and_then(|bytes| {
+                            let mut layout = Vec::with_capacity(views.len());
+                            let mut total = 0usize;
+                            for view in views {
+                                if view.stride != view.width {
+                                    return None;
+                                }
+                                let len = view.width * view.height;
+                                if bytes.len() < total + len
+                                    || view.data.as_ptr() != bytes[total..].as_ptr()
+                                {
+                                    return None;
+                                }
+                                layout.push((
+                                    ImageSize {
+                                        width: view.width,
+                                        height: view.height,
+                                    },
+                                    total,
+                                ));
+                                total += len;
+                            }
+                            (bytes.len() == total).then(|| (bytes.clone(), layout))
+                        })
+                    } else {
+                        None
+                    };
+                }
+                #[cfg(not(feature = "backend"))]
+                let _ = owner;
+                let images = &mut dense.images;
                 images.resize_with(views.len(), image::empty);
                 let fill = if half {
                     image::fill_half_from_u8_strided_unchecked
@@ -351,13 +404,23 @@ impl FrameStorage {
                     }
                 }
             }
-            Self::Packed(images) => images.fill(views, half),
+            Self::Packed(images) => images.fill_shared(views, half, owner),
         }
         Ok(())
     }
+
+    /// Share the packed 8-bit frame bytes for zero-copy keyframe retention when full-resolution.
+    #[cfg(feature = "backend")]
+    pub(crate) fn packed_u8_frames(&self) -> Option<(bytes::Bytes, Vec<(ImageSize, usize)>)> {
+        match self {
+            Self::Packed(packed) => packed.packed_u8_frames(),
+            Self::Dense(dense) => dense.packed_u8.clone(),
+        }
+    }
+
     pub(crate) fn view(&self) -> FrameImages<'_> {
         match self {
-            Self::Dense(images) => FrameImages::Dense(images),
+            Self::Dense(dense) => FrameImages::Dense(&dense.images),
             Self::Packed(images) => FrameImages::Packed(images),
         }
     }

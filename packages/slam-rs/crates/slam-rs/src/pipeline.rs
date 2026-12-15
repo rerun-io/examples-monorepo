@@ -600,12 +600,17 @@ impl<S: Scalar> Vio<S> {
                 _ => return,
             }
         };
-        if let frontend::input::FrameStorage::Packed(packed) = frames
-            && let Some((bytes, frame_layout)) = packed.packed_u8_frames()
-        {
+        if let Some((bytes, frame_layout)) = frames.packed_u8_frames() {
             self.keyframe_images.insert(
                 t_ns,
                 crate::estimator::KeyframeImages::packed(bytes, frame_layout),
+            );
+            return;
+        }
+        if let frontend::input::FrameStorage::Dense(dense) = frames {
+            self.keyframe_images.insert(
+                t_ns,
+                crate::estimator::KeyframeImages::from_u16_images(&dense.images),
             );
             return;
         }
@@ -1011,7 +1016,7 @@ impl<S: Scalar> Vio<S> {
             self.frames = frontend::input::FrameStorage::Packed(packed);
         } else {
             self.frames
-                .fill_with_pool(images, self.half, self.estimator_pool.as_ref())?;
+                .fill_with_pool(images, self.half, self.estimator_pool.as_ref(), owner)?;
         }
         Ok(PreparedTrack {
             vio: self,
