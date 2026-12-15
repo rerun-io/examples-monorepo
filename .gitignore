@@ -144,6 +144,10 @@ packages/gsplat-rust-renderer/target/
 packages/gsplat-rust-renderer/.brush/
 packages/gsplat-rust-renderer/examples/*.ply
 
+# k1-splat
+packages/k1-splat/data/
+packages/k1-splat/target/
+
 # slam-rs (the in-place PyO3 extension is also covered by the global *.so)
 packages/slam-rs/target/
 packages/kornia-staging/target/
