@@ -2,7 +2,9 @@
 #![cfg(feature = "wgpu")]
 
 use kornia_staging_gpu::{
-    optical_flow::FusedKltPlan, pyramid::GpuPyramidBuilder, runtime::gpu_client,
+    optical_flow::FusedKltPlan,
+    pyramid::GpuPyramidBuilder,
+    runtime::{default_adapter_name, gpu_client},
 };
 use kornia_staging_imgproc::{
     optical_flow::{
@@ -14,6 +16,34 @@ use kornia_staging_imgproc::{
         grid_positions, guesses_at, textured_image, LEVELS, MAX_ITERATIONS, MAX_RECOVERED_DIST2,
     },
 };
+
+fn hash_flow_result(result: &FlowResult, n: usize) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |word: u32| {
+        for b in word.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for i in 0..n {
+        let valid = result.is_valid(i);
+        feed(u32::from(valid));
+        if valid {
+            let t = result.transform(i);
+            for v in [
+                t.linear[0][0],
+                t.linear[0][1],
+                t.linear[1][0],
+                t.linear[1][1],
+                t.translation[0],
+                t.translation[1],
+            ] {
+                feed(v.to_bits());
+            }
+        }
+    }
+    h
+}
 
 #[test]
 fn packed_temporal_and_stereo_warps_match_cpu() {
@@ -43,9 +73,13 @@ fn packed_temporal_and_stereo_warps_match_cpu() {
     )
     .unwrap();
 
+    let mut case_hashes: [u64; 2] = [0; 2];
     // Temporal motion starts at zero displacement. Stereo starts with an
     // approximate disparity and reads camera one at a nonzero arena offset.
-    for (dx, dy, disparity) in [(2.75, -1.5, 0.0), (-6.75, 0.0, -6.0)] {
+    for (case_idx, (dx, dy, disparity)) in [(2.75, -1.5, 0.0), (-6.75, 0.0, -6.0)]
+        .into_iter()
+        .enumerate()
+    {
         let mut images = [
             textured_image(SIDE, SIDE, 0.0, 0.0),
             textured_image(SIDE, SIDE, dx, dy),
@@ -122,5 +156,31 @@ fn packed_temporal_and_stereo_warps_match_cpu() {
                 );
             }
         }
+        case_hashes[case_idx] = hash_flow_result(&result, n);
+    }
+    // Pin exact raw f32 result bits per validated GPU backend so even a 1-ULP
+    // shader compiler or FMA contraction change (like BUG-005 on Metal) fails here.
+    let adapter = default_adapter_name().unwrap_or("unknown");
+    let expected_golden: Option<(&str, [u64; 2])> =
+        if adapter.contains("(metal)") && adapter.contains("Apple") {
+            Some((
+                "Apple Metal",
+                [0xad1a_e6d9_c47f_5a46, 0xadf6_8200_982d_62f3],
+            ))
+        } else if adapter.contains("(vulkan)") && adapter.contains("NVIDIA") {
+            Some((
+                "Vulkan-NVIDIA",
+                [0xddd5_56c3_56fd_eb99, 0xa7a7_2f3d_2be3_817c],
+            ))
+        } else {
+            None
+        };
+    if let Some((backend_label, expected_hashes)) = expected_golden {
+        assert_eq!(
+            case_hashes, expected_hashes,
+            "{backend_label} ({adapter}) bit-exact KLT golden mismatch: \
+             expected temporal={:#018x} stereo={:#018x}, got temporal={:#018x} stereo={:#018x}",
+            expected_hashes[0], expected_hashes[1], case_hashes[0], case_hashes[1]
+        );
     }
 }
