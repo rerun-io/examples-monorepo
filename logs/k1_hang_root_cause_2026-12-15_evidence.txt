@@ -1,0 +1,59 @@
+# K1 hang evidence, collected 2026-12-15 09:00-09:10 US Central (K1 clock 23:00-23:10 UTC+8). Read-only.
+
+## K1 clock
+local: Tue Dec 15 09:01:09 AM CST 2026 / 15:01:09 UTC; K1: Tue Dec 15 23:01:11 CST 2026 / 15:01:11 UTC  => K1 = UTC+8 (China), local = UTC-6 (US Central): K1 = local + 14 h
+
+## last -x (wtmp, dirty ends: no shutdown records between boots)
+runlevel (to lvl 3) Tue Dec 15 22:55 still running   <- this morning's power cycle (08:55 US Central)
+runlevel (to lvl 3) Tue Dec 15 11:24 - 22:55 (11:30) <- boot after hang 1; hung from 12:47 to 22:55, never rebooted itself
+runlevel (to lvl 3) Tue Dec 15 07:19 - 11:24 (04:05) <- boot that hung at 11:18:59 (hang 1)
+
+## /var/log/booster/booster_shell/service_status.log (root, stamp every 30 s, local disk: independent of Wi-Fi)
+465180:[2026-12-15 11:18:29]
+465227:[2026-12-15 11:18:59]   <- last stamp before hang 1
+472945:[2026-12-15 12:46:05]
+472992:[2026-12-15 12:46:35]
+473039:[2026-12-15 12:47:05]   <- last stamp before hang 2
+473127:[2026-12-15 22:55:46]   <- first stamp after this morning's power cycle
+
+## kernel settings
+panic=-1 panic_on_oops=1 softlockup_panic=1 hung_task_panic=0 panic_on_warn=0; cmdline kernel.panic_on_rcu_stall=1; /sys/kernel/dload/dload_mode='DLOAD dump type: full'; no /dev/watchdog visible; /sys/fs/pstore: Permission denied; journal holds only the current boot
+
+## state.log, last 6 samples before hang 2 (logs/k1diag_night_2026-12-14/state.log)
+2026-12-15 12:46:53 up=4975.08 cpu=96200 gpu=82400 memavail_kb=8697756 load=3.23 3.78 3.37 rx=192500866 rxerr=0 rxdrop=0 tx=89333477 txerr=0 txdrop=0
+2026-12-15 12:46:57 up=4979.10 cpu=94300 gpu=82400 memavail_kb=8697384 load=3.05 3.73 3.36 rx=192527602 rxerr=0 rxdrop=0 tx=89334545 txerr=0 txdrop=0
+2026-12-15 12:47:01 up=4983.08 cpu=95400 gpu=82000 memavail_kb=8697228 load=2.96 3.70 3.35 rx=192529140 rxerr=0 rxdrop=0 tx=89336031 txerr=0 txdrop=0
+2026-12-15 12:47:05 up=4986.98 cpu=94300 gpu=82400 memavail_kb=8689652 load=2.96 3.70 3.35 rx=193767063 rxerr=0 rxdrop=0 tx=89353903 txerr=0 txdrop=0
+2026-12-15 12:47:09 up=4991.04 cpu=94700 gpu=84400 memavail_kb=8562384 load=3.45 3.79 3.39 rx=193857023 rxerr=0 rxdrop=0 tx=89364483 txerr=0 txdrop=0
+2026-12-15 12:47:13 up=4994.91 cpu=94700 gpu=84400 memavail_kb=8561628 load=3.65 3.83 3.40 rx=193865150 rxerr=0 rxdrop=0 tx=89366501 txerr=0 txdrop=0
+
+## kmsg.log, kgsl CP AHB bus errors per minute (all 390 have CP_RL_ERROR_DETAILS_0:0x10008e79)
+     20 11:45
+     70 11:49
+     50 11:50
+     50 11:51
+     40 11:52
+     40 11:53
+     50 12:39
+     20 12:43
+     40 12:44
+     10 12:47
+
+## kmsg.log, last non-irq-count lines before hang 2
+Dec 15 12:45:43.887423 robot kernel: wlan: wfd0 START SCAN
+Dec 15 12:45:49.408423 robot kernel: wlan: SCAN COMPLETED: scanned AP count=86
+Dec 15 12:47:10.255730 robot kernel: gen7_err_callback: 478 callbacks suppressed
+Dec 15 12:47:10.256223 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:10.257608 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:10.326464 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:10.331478 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:10.334435 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:10.335887 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:10.337167 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:10.573379 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:10.579481 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:11.163250 robot kernel: kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79 CP_RL_ERROR_DETAILS_1:0x12144
+Dec 15 12:47:14.899215 robot kernel: wlan: uap0 START SCAN
+
+## thermal trip points (enabled zones; all passive, none critical below 115 C)
+cpu-1-*: 108/110/115/125 C; cpu-0-*: 110/112/115/125 C; gpuss-*, nspss-*: 95/115/125 C; ddr: 90/115 C; pm8550 PMIC zones disabled; BCL zones read 0 now

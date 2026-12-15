@@ -342,3 +342,39 @@ Comparing `las2s_nonorm` (`93.3%` on unseen `stand75`) against our `ta20_head16`
 | 3 | `las2s_perchan_sqnr_suite/build_stock_448x352_pc_sqnr_head16_ta20/ctx/stock_448x352_pc_sqnr_head16_ta20.bin` (`8.66 MB`) | **Branch B ~95 fps tier:** `5.98 cm` VIO (`95.52%` vs FP32) | Same as #1 + test `--power-profile balanced` @ `--target-fps 60` | ~12 s run + 90 s cool |
 | 4 | `las2s_perchan_sqnr_suite/build_stock_384x320_pc_sqnr_head16_ta20/ctx/stock_384x320_pc_sqnr_head16_ta20.bin` (`8.57 MB`) | **Branch B ~120 fps tier:** `7.07 cm` VIO (`94.64%` vs FP32) | Same as #1 + test `--power-profile power_saver` @ `--target-fps 60` | ~10 s run + 90 s cool |
 | 5 | `zip_stereo_s_trained/ctx/zip_stereo_s_fp16.bin` (`0.93 MB`) & `zip_stereo_m_trained/ctx/zip_stereo_m_qat.bin` (`1.98 MB`) | **Branch B Ultra-Fast / SVS:** `79.1 fps` FP16 (`11.85 cm`) / `103.8–236.7 fps` W8A8 | Already timed on K1 HW (`logs/task-1070,1082,1108`); verify trained dumps only | ~10 s run |
+
+---
+
+## K1 hang root cause (2026-12-15)
+
+Read-only diagnosis after Pablo's power cycle this morning. No sudo, no robot services touched. Evidence lines: `logs/k1_hang_root_cause_2026-12-15_evidence.txt`. Night logs: `logs/k1diag_night_2026-12-14/{state,kmsg}.log` (sha256 checked on both ends).
+
+**Clock correction.** The K1 clock is correct: it runs China Standard Time (UTC+8). Our "CST" is US Central (UTC−6). The K1 is therefore **14 h ahead** (the clock face reads 10 h earlier, on the next date). Hang 1 at 21:18 Central on Dec 14 = 11:18 K1 on Dec 15; hang 2 at 22:47 Central = 12:47 K1.
+
+**Verdict: a SoC-level hang in the kernel or accelerator drivers, at the start of the heaviest new accelerator load. It was not a thermal trip, not memory, and not a Wi-Fi drop.** I cannot see the last instant (no pstore access, journal keeps one boot), so the exact driver stays open.
+
+| Candidate | Verdict | Evidence |
+|---|---|---|
+| Wi-Fi drop that only looked like a hang | **Ruled out** (sure) | The root-written `service_status.log` (local disk, stamp every 30 s) stops at `11:18:59` and at `12:47:05` K1. The kernel log stops at `12:47:14.9`. `rxerr=0 txerr=0`, signal −47 dBm up to the last sample. |
+| Thermal trip / thermal shutdown | **Ruled out as the direct cause** (sure) | The last sample before hang 2 is CPU 94.7 °C, GPU 84.4 °C. The first passive trips are 108 °C (CPU), 95 °C (GPU, NSP) and 90 °C (DDR); nothing critical is below 115 °C. A thermal shutdown would log and power off or reboot. Instead the K1 stayed powered and hung for 10 h. About 15 runs succeeded last night at the same 92–95 °C. Temperature did not separate the failing runs from the successful ones. |
+| Memory / OOM | **Ruled out** (sure) | `memavail` 8.56 GB at the last sample (it fell 130 MB when the run started). No OOM lines. |
+| Self-recovering panic or watchdog reset | **Did not happen** | `last -x` has no boot between `12:47` and `22:55` K1. The SoC stayed hung for 10 h until the power cycle. |
+| Kernel/driver hang (KGSL Adreno and/or FastRPC/cDSP HTP) | **Most likely** (about 80 %) | See below. |
+| Power transient (rail droop when HTP burst, GPU and CPU start together) | Cannot exclude (about 20 %) | Both hangs came at the moment of the largest new load. There are no BCL lines in the kernel log, but those zones log little; PMIC logs need root. |
+
+**What happened at hang 2 (K1 clock):**
+- `12:47:01–05`: the 10-frame ZipStereo-M 768×640 probe finished (rc 0). `task-1135` step 2 started at once: `k1-slam-rs` on the Adreno GPU, then the HTP burst at 0.6 s, plus CPU preprocessing (18.8 ms scalar resize).
+- `12:47:09`: `memavail` −130 MB, GPU 82.4 → 84.4 °C (the run is loading).
+- `12:47:10.256–12:47:11.163`: 10 × `kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e79` (the Adreno command processor failed a register-bus access).
+- `12:47:13`: last `state.log` sample. `12:47:14.9`: last kernel line (`wlan: uap0 START SCAN`). The `12:47:35` status stamp is missing. No further output.
+
+**Why "driver hang" and not "the GPU error itself":** the same `CP: AHB bus error` (same detail word `0x10008e79`, 390 lines over the night) appears in every `k1-slam-rs` GPU session. That includes the sessions at 11:45–11:53 and 12:39–12:44 K1 (tasks 1082 and 1108), which all completed. The error is a marker of slam-rs GPU work, not proof of the fault. What was new at hang 2 was the combination: GPU start, HTP burst at the largest resolution so far (768×640) and heavy CPU, all within one second. Hang 1 used only the HTP: the first execution of the largest context (14 MB LAS2-M) right after an unthrottled transfer. The common factor of both hangs is a **new peak of concurrent accelerator work, started without a pause**. With `panic_on_oops=1`, `softlockup_panic=1`, `panic_on_rcu_stall=1` and `dload_mode = full`, a kernel panic probably goes into Qualcomm download (ramdump) mode and waits there. From outside, this is the same as a hard bus lockup: no ping, power cycle needed. Today we cannot tell these two apart.
+
+**Thermal state today:** after a 10 h hang and a cold power cycle, the K1 idles much cooler than last night: CPU 75 °C / GPU 64 °C at 6 min of uptime, 77.8 / 67.7 °C at 11 min (it rises slowly; the robot's own services use about one core). Last night it was 89 °C at 90 s of uptime, because it had been heat-soaked before that power cycle.
+
+**Consequences for phase 2 (stricter than the overnight protocol):**
+1. **No HTP + GPU concurrency** in the first pass. Run each depth context HTP-only (10-frame probe, cool-down, then the standalone 668-frame replay as a separate run). Run the concurrent `k1-slam-rs` steps (`*b_concurrent`) only after a separate go, only at 544×448 or smaller (that combination survived 6 times), and never in the first run of a new context.
+2. **Watch the kernel log.** Abort and stop the session on any new `kgsl`, `adsprpc`, `fastrpc`, `cdsp`, `smmu`, `Oops`, `BUG` or `watchdog` line in `~/k1diag/kmsg.log` during an HTP-only run. On GPU runs, `CP: AHB bus error` is expected; stop escalating if it appears with anything else.
+3. **Start gate:** CPU max ≤ 88 °C **and** GPU ≤ 80 °C (both reachable today), plus the existing load ≤ 0.5 rule. Abort at 97 °C CPU / 92 °C GPU as before.
+4. Keep the transfer rules (one file, ≤ 9.5 MB, `--bwlimit=1000`, sha256 on both ends, ≥ 60 s idle), ≥ 90 s between runs, ≤ 120 s per run, never chain, one process from us at a time.
+5. Keep the `k1diag` logger running for the whole session (restarted today: PID 22191, logs in `~/k1diag/`; the night's files were renamed to `*.night-2026-12-14.log`).
