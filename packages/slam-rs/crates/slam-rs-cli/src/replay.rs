@@ -5,7 +5,7 @@ use slam_rs::backend::{BackendCounters, LoopCounts, MapResult};
 use slam_rs::config::VioConfig;
 use slam_rs::live::Quantiles;
 use slam_rs::replay::{
-    DriftStats, ReplayInput, ReplayOptions, read_text, run_replay, trajectory_csv,
+    DriftStats, ReplayAnchor, ReplayInput, ReplayOptions, read_text, run_replay, trajectory_csv,
 };
 use slam_rs::{Backend, BackendRequest, select_backend};
 use std::path::Path;
@@ -177,7 +177,7 @@ pub(super) fn replay(
                 .ok_or_else(|| format!("--out-camera {index} is outside the calibrated rig"))
         })
         .transpose()?;
-    write_outputs(outputs, &run.raw, report, camera, || {
+    write_outputs(outputs, &run.raw, &run.anchor, report, camera, || {
         run.vio.finish_map(run_gba)
     })?;
     let q = track_q.unwrap_or(Quantiles {
@@ -207,6 +207,7 @@ pub(super) fn replay(
 fn write_outputs(
     outputs: &ReplayOutputs,
     raw: &[(i64, [f64; 7])],
+    anchor: &ReplayAnchor,
     mut report: serde_json::Value,
     camera: Option<slam_rs::lie::Se3<f64>>,
     finish_map: impl FnOnce() -> Option<MapResult>,
@@ -236,8 +237,8 @@ fn write_outputs(
         );
     }
     let mut final_poses: Vec<[f64; 7]> = match &map {
-        Some(map) => map
-            .reanchor(raw)
+        Some(map) => anchor
+            .reanchor(raw, map)
             .map_err(|error| format!("re-anchoring: {error}"))?,
         None => raw.iter().map(|&(_, pose)| pose).collect(),
     };
@@ -278,6 +279,7 @@ mod tests {
     use super::{ReplayOutputs, trajectory_csv, write_outputs};
     use slam_rs::backend::{GbaDriverError, MapResult};
     use slam_rs::lie::Se3;
+    use slam_rs::replay::ReplayAnchor;
     use std::path::{Path, PathBuf};
 
     const RAW: [(i64, [f64; 7]); 2] = [
@@ -322,7 +324,15 @@ mod tests {
         let mut camera = Se3::<f64>::identity();
         camera.translation.x = 0.07;
         let rig = [(10, [1., 0., 0., 0., 0., 1., 0.])];
-        write_outputs(&outputs, &rig, serde_json::json!({}), Some(camera), || None).unwrap();
+        write_outputs(
+            &outputs,
+            &rig,
+            &ReplayAnchor::default(),
+            serde_json::json!({}),
+            Some(camera),
+            || None,
+        )
+        .unwrap();
         let expected = [(10, [1. - 0.07, 0., 0., 0., 0., 1., 0.])];
         assert_eq!(
             std::fs::read_to_string(&outputs.out).unwrap(),
@@ -344,6 +354,7 @@ mod tests {
         write_outputs(
             &outputs,
             &RAW,
+            &ReplayAnchor::default(),
             serde_json::json!({"tracked": 2}),
             None,
             || Some(failed),
@@ -383,6 +394,7 @@ mod tests {
         let error = write_outputs(
             &outputs,
             &RAW,
+            &ReplayAnchor::default(),
             serde_json::json!({"tracked": 2}),
             None,
             || Some(stray),
@@ -400,9 +412,14 @@ mod tests {
     #[test]
     fn without_the_gba_the_summary_says_none() {
         let outputs = outputs("no-gba");
-        write_outputs(&outputs, &RAW, serde_json::json!({}), None, || {
-            Some(lc_map())
-        })
+        write_outputs(
+            &outputs,
+            &RAW,
+            &ReplayAnchor::default(),
+            serde_json::json!({}),
+            None,
+            || Some(lc_map()),
+        )
         .unwrap();
         assert!(summary(&outputs.summary)["gba"].is_null());
     }
