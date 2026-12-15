@@ -67,6 +67,14 @@ struct TrainOptions<const LIVE: bool> {
     voxel_size: f32,
     #[arg(long, default_value_t=IncrementalConfig::default().max_seed_per_anchor)]
     max_seed_per_anchor: usize,
+    #[arg(long, default_value_t=IncrementalConfig::default().seed)]
+    seed: u64,
+    #[arg(long, default_value_t=IncrementalConfig::default().seed_stride)]
+    seed_stride: usize,
+    #[arg(long, num_args=0..=1, default_missing_value="true")]
+    protect_fresh: Option<bool>,
+    #[arg(long, num_args=0..=1, default_missing_value="true")]
+    lr_schedule: Option<bool>,
 }
 
 impl<const LIVE: bool> TrainOptions<LIVE> {
@@ -89,6 +97,10 @@ impl<const LIVE: bool> TrainOptions<LIVE> {
             max_gaussians: self.max_gaussians,
             voxel_size: self.voxel_size,
             max_seed_per_anchor: self.max_seed_per_anchor,
+            seed: self.seed,
+            seed_stride: self.seed_stride,
+            protect_fresh_batches: self.protect_fresh.unwrap_or(defaults.protect_fresh_batches),
+            lr_schedule: self.lr_schedule.unwrap_or(defaults.lr_schedule),
             ..defaults
         }
     }
@@ -123,8 +135,20 @@ enum Command {
         synthetic_drift: Option<SyntheticDrift>,
         #[arg(long, value_enum, default_value = "reanchor")]
         loop_closure_mode: LoopClosureMode,
+        /// Optional JSON schedule of causal slam-rs PGO/GBA pose revisions applied live.
+        #[arg(long)]
+        pose_revisions: Option<PathBuf>,
+        /// Enable online radial vignette + per-frame affine exposure calibration during live training.
+        #[arg(long, num_args=0..=1, default_missing_value="true")]
+        photometric: Option<bool>,
+        /// Apply learned shared radial vignette (never per-image exposure) at holdout evaluation.
+        #[arg(long, num_args=0..=1, default_missing_value="true")]
+        eval_vignette: Option<bool>,
         #[arg(long, default_value_t = 2.)]
         checkpoint_every_secs: f64,
+        /// Optional post-sequence refinement duration (s) for Stipple Table 7 (+60 s).
+        #[arg(long, default_value_t = 0.)]
+        extra_train_secs: f64,
         #[arg(long)]
         thermal_guard: bool,
         #[arg(long)]
@@ -202,7 +226,11 @@ async fn main() -> Result<()> {
             max_wait_ms,
             synthetic_drift,
             loop_closure_mode,
+            pose_revisions,
+            photometric,
+            eval_vignette,
             checkpoint_every_secs,
+            extra_train_secs,
             thermal_guard,
             out_ply,
             out_rrd,
@@ -210,6 +238,9 @@ async fn main() -> Result<()> {
         } => {
             let m = load_manifest(dataset)?;
             let mut cfg = options.config();
+            cfg.photometric = photometric.unwrap_or(false);
+            let eval_vig = eval_vignette.unwrap_or(cfg.photometric);
+            cfg.eval_vignette = eval_vig;
             if *thermal_guard {
                 cfg.thermal_duty.get_or_insert(0.15);
             }
@@ -226,7 +257,10 @@ async fn main() -> Result<()> {
                     max_wait_ms: *max_wait_ms,
                     synthetic_drift: *synthetic_drift,
                     loop_closure_mode: *loop_closure_mode,
+                    pose_revisions_path: pose_revisions.clone(),
+                    eval_vignette: eval_vig,
                     checkpoint_every_secs: *checkpoint_every_secs,
+                    extra_train_secs: *extra_train_secs,
                     out_ply: out_ply.clone(),
                     out_rrd: out_rrd.clone(),
                     sog_rrd: !*raw_rrd,

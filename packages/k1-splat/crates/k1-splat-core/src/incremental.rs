@@ -4,7 +4,7 @@ use crate::{
     dataset::{DatasetManifest, LoadedFrame, load_frame},
     fast_train::{Density, FastTrainPreset, StbnMask, masked_image_loss, morton_sort_permutation},
     photometric::PhotometricModel,
-    seeding::{Occupancy, Seed, seed},
+    seeding::{Occupancy, Seed, seed, seed_with_stride},
     thermal::{ThermalBand, ThermalBudgetConfig, ThermalGovernor, read_gpu_temp_c},
 };
 use anyhow::{Context, Result, ensure};
@@ -41,11 +41,16 @@ pub struct IncrementalConfig {
     pub morton_every_batches: usize,
     pub use_pyramid: bool,
     pub photometric: bool,
+    pub eval_vignette: bool,
+    pub seed_stride: usize,
+    pub protect_fresh_batches: bool,
+    pub lr_schedule: bool,
     pub thermal_duty: Option<f32>,
     pub max_gaussians: usize,
     pub sh_degree: u32,
     pub voxel_size: f32,
     pub max_seed_per_anchor: usize,
+    pub seed: u64,
     pub batch_size: usize,
     pub anchors_per_batch: usize,
     pub prep_steps: usize,
@@ -67,11 +72,16 @@ impl Default for IncrementalConfig {
             morton_every_batches: 1,
             use_pyramid: false,
             photometric: false,
+            eval_vignette: true,
+            seed_stride: 1,
+            protect_fresh_batches: false,
+            lr_schedule: false,
             thermal_duty: None,
             max_gaussians: 50000,
             sh_degree: 1,
             voxel_size: 0.05,
             max_seed_per_anchor: 3000,
+            seed: 42,
             batch_size: 8,
             anchors_per_batch: 4,
             prep_steps: 6,
@@ -407,12 +417,19 @@ impl<const D: usize> Slots<D> {
 struct Map {
     splats: Splats,
     ids: Vec<u32>,
+    born_batch: Vec<usize>,
     transforms: Slots<2>,
     sh: Slots<3>,
     opacity: Slots<1>,
 }
 impl Map {
-    fn append(map: &mut Option<Self>, seeds: Vec<Seed>, degree: u32, device: &Device) {
+    fn append(
+        map: &mut Option<Self>,
+        seeds: Vec<Seed>,
+        batch: usize,
+        degree: u32,
+        device: &Device,
+    ) {
         let n = seeds.len();
         if n == 0 {
             return;
@@ -428,6 +445,7 @@ impl Map {
         )
         .with_sh_degree(degree);
         let ids = seeds.into_iter().map(|s| s.anchor_id);
+        let born = std::iter::repeat_n(batch, n);
         if let Some(m) = map {
             m.transforms
                 .resize(&mut m.splats.transforms, Rows::Append(new.transforms.val()));
@@ -437,17 +455,25 @@ impl Map {
                 Rows::Append(new.raw_opacities.val()),
             );
             m.ids.extend(ids);
+            m.born_batch.extend(born);
         } else {
             *map = Some(Self {
                 splats: new,
                 ids: ids.collect(),
+                born_batch: born.collect(),
                 transforms: Slots::default(),
                 sh: Slots::default(),
                 opacity: Slots::default(),
             });
         }
     }
-    async fn prune(&mut self, budget: usize, morton: bool, prune: bool) -> Result<()> {
+    async fn prune(
+        &mut self,
+        budget: usize,
+        morton: bool,
+        prune: bool,
+        protect_since_batch: Option<usize>,
+    ) -> Result<()> {
         if !prune && !morton {
             return Ok(());
         }
@@ -459,11 +485,32 @@ impl Map {
                 .into_data_async()
                 .await?
                 .try_into_vec::<f32>()?;
-            indices.retain(|&i| alpha[i] >= 0.01);
+            indices.retain(|&i| {
+                alpha[i] >= 0.01
+                    || protect_since_batch.is_some_and(|b| self.born_batch[i] >= b)
+            });
             ensure!(!indices.is_empty(), "all splats transparent");
             if indices.len() > budget {
-                indices.select_nth_unstable_by(budget, |&a, &b| alpha[b].total_cmp(&alpha[a]));
-                indices.truncate(budget);
+                if let Some(b_min) = protect_since_batch {
+                    let (mut fresh, mut old): (Vec<_>, Vec<_>) =
+                        indices.into_iter().partition(|&i| self.born_batch[i] >= b_min);
+                    if fresh.len() >= budget {
+                        fresh.select_nth_unstable_by(budget, |&a, &b| alpha[b].total_cmp(&alpha[a]));
+                        fresh.truncate(budget);
+                        indices = fresh;
+                    } else {
+                        let rem = budget - fresh.len();
+                        if old.len() > rem {
+                            old.select_nth_unstable_by(rem, |&a, &b| alpha[b].total_cmp(&alpha[a]));
+                            old.truncate(rem);
+                        }
+                        fresh.extend(old);
+                        indices = fresh;
+                    }
+                } else {
+                    indices.select_nth_unstable_by(budget, |&a, &b| alpha[b].total_cmp(&alpha[a]));
+                    indices.truncate(budget);
+                }
             }
         }
         if morton {
@@ -488,6 +535,7 @@ impl Map {
             return Ok(());
         }
         self.ids = indices.iter().map(|&i| self.ids[i]).collect();
+        self.born_batch = indices.iter().map(|&i| self.born_batch[i]).collect();
         let data = TensorData::new(
             indices.into_iter().map(|i| i as i32).collect(),
             [self.ids.len()],
@@ -590,6 +638,7 @@ impl IncrementalTrainer {
             accounted_until: Instant::now(),
             last_step_ms: 1.,
         });
+        let seed = config.seed;
         Ok(Self {
             batches: 0,
             live_replays: 0,
@@ -602,7 +651,7 @@ impl IncrementalTrainer {
             lr,
             map: None,
             views: vec![],
-            rng: StdRng::seed_from_u64(42),
+            rng: StdRng::seed_from_u64(seed),
             steps: 0,
             step_seconds: 0.,
             peak: 0,
@@ -704,7 +753,7 @@ impl IncrementalTrainer {
         };
         let mut loss = masked_image_loss(pred, gt.clone(), mask, self.config.ssim_weight);
         if let Some(model) = &self.photometric {
-            loss = loss + model.regularization_loss();
+            loss = loss + model.regularization_loss_active(self.views.len(), true);
         }
         if self.config.lambda_aniso > 0. {
             let logs = diff.log_scales();
@@ -715,17 +764,39 @@ impl IncrementalTrainer {
         if let Some(model) = &mut self.photometric {
             model.step_optimizer(&mut grads, 0.003);
         }
+        let (transform_lr, sh_lr, opacity_lr) = if self.config.lr_schedule {
+            let frac = (self.steps as f32 / 15_000.0).min(1.0);
+            let mean_lr = 0.0006 * 0.12_f32.powf(frac);
+            (
+                Tensor::from_floats(
+                    [[
+                        mean_lr, mean_lr, mean_lr, 0.0015, 0.0015, 0.0015, 0.0015, 0.005, 0.005,
+                        0.005,
+                    ]],
+                    &self.device,
+                ),
+                0.003,
+                0.025,
+            )
+        } else {
+            (self.lr.clone(), 0.008, 0.05)
+        };
         map.transforms.step(
             &mut diff.transforms,
             &self.adam,
             &mut grads,
             1.,
-            Some(self.lr.clone()),
+            Some(transform_lr),
         );
         map.sh
-            .step(&mut diff.sh_coeffs, &self.adam, &mut grads, 0.008, None);
-        map.opacity
-            .step(&mut diff.raw_opacities, &self.adam, &mut grads, 0.05, None);
+            .step(&mut diff.sh_coeffs, &self.adam, &mut grads, sh_lr, None);
+        map.opacity.step(
+            &mut diff.raw_opacities,
+            &self.adam,
+            &mut grads,
+            opacity_lr,
+            None,
+        );
         map.splats = diff.valid();
         self.device.sync()?;
         let elapsed = start.elapsed();
@@ -784,7 +855,7 @@ impl IncrementalTrainer {
                 anchor_id: 0,
             })
             .collect();
-        Map::append(&mut self.map, seeds, self.config.sh_degree, &self.device);
+        Map::append(&mut self.map, seeds, 0, self.config.sh_degree, &self.device);
         self.step(0, false).await?;
         if self.config.use_pyramid {
             self.step(0, true).await?;
@@ -793,6 +864,9 @@ impl IncrementalTrainer {
         self.map = None;
         self.steps = 0;
         self.step_seconds = 0.;
+        if self.config.photometric {
+            self.photometric = Some(PhotometricModel::new(m.train_records().len(), &self.device));
+        }
         self.device.sync()?;
         Ok(start.elapsed().as_secs_f64())
     }
@@ -803,6 +877,10 @@ impl IncrementalTrainer {
             .as_ref()
             .context("no training depth seeded a map")?
             .splats)
+    }
+
+    pub(crate) fn photometric(&self) -> Option<&PhotometricModel> {
+        self.photometric.as_ref()
     }
 
     pub(crate) async fn evaluate(
@@ -990,15 +1068,22 @@ impl IncrementalTrainer {
                     limit = limit.min(budget);
                     None
                 };
-                let added = seed(
+                let added = seed_with_stride(
                     m,
                     &pool[i - base],
                     rgba.as_deref(),
                     &mut grid,
                     limit,
+                    cfg.seed_stride,
                     &mut self.rng,
                 );
-                Map::append(&mut self.map, added, cfg.sh_degree, &self.device);
+                Map::append(
+                    &mut self.map,
+                    added,
+                    self.batches,
+                    cfg.sh_degree,
+                    &self.device,
+                );
             }
         }
         timing.seeded = boundary(run, &self.device)?;
@@ -1016,8 +1101,12 @@ impl IncrementalTrainer {
         self.peak = self.peak.max(map.ids.len());
         let morton = cfg.use_morton && self.batches.is_multiple_of(cfg.morton_every_batches);
         let prune = cfg.prune && map.ids.len() > cfg.max_gaussians;
+        let protect_since = cfg
+            .protect_fresh_batches
+            .then(|| self.batches.saturating_sub(3));
         if morton || prune {
-            map.prune(cfg.max_gaussians, morton, prune).await?;
+            map.prune(cfg.max_gaussians, morton, prune, protect_since)
+                .await?;
             timing.pruned = boundary(run, &self.device)?;
         } else {
             timing.pruned = timing.trained;
@@ -1183,10 +1272,10 @@ pub async fn bench_step(
         trainer.steps = 0;
         trainer.step_seconds = 0.;
         let exact = seeds.iter().copied().cycle().take(n).collect();
-        Map::append(&mut trainer.map, exact, cfg.sh_degree, &trainer.device);
+        Map::append(&mut trainer.map, exact, 0, cfg.sh_degree, &trainer.device);
         let map = trainer.map.as_mut().unwrap();
         if cfg.use_morton {
-            map.prune(n, true, true).await?;
+            map.prune(n, true, true, None).await?;
         }
         ensure!(
             map.splats.num_splats() as usize == n,
@@ -1289,7 +1378,7 @@ async fn morton_keeps_splats_moments_and_anchors_aligned() {
         anchor_id: id,
     });
     let mut map = None;
-    Map::append(&mut map, seeds.into(), 1, &device);
+    Map::append(&mut map, seeds.into(), 0, 1, &device);
     let mut map = map.unwrap();
     map.splats.raw_opacities = map
         .splats
@@ -1306,7 +1395,7 @@ async fn morton_keeps_splats_moments_and_anchors_aligned() {
         ]
     };
     let before = snapshot(&map);
-    map.prune(3, true, true).await.unwrap();
+    map.prune(3, true, true, None).await.unwrap();
     assert_eq!(map.ids, [1, 2, 3]);
     for (mut expected, actual) in before
         .into_iter()
@@ -1366,6 +1455,7 @@ mod revision_tests {
         t.map = Some(Map {
             splats,
             ids: vec![7],
+            born_batch: vec![0],
             transforms: Slots::default(),
             sh: Slots::default(),
             opacity: Slots::default(),

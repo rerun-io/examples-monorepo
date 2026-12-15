@@ -1,8 +1,8 @@
 {
-  "updated_at": "2026-12-15T03:04:36-06:00",
+  "updated_at": "2026-12-15T12:23:33.042608-06:00",
   "elapsed_minutes": 274.6,
   "budget_minutes": 390,
-  "phase": "FINAL COMPLETE \u2014 All 6 rounds verified: Brush 94ee1d8f PERF-GS winner live across 4 idle GPUs (4.8\u201330.4 ms median latency; RTX 3060 19.4 ms < 200 ms target), 2.81x Apple M4 Metal speedup (#565), same-clip M4 slam-rs+k1-splat concurrency (30.0 FPS + 81.7 steps/s zero loss; 555 FPS + 156 steps/s saturated), 2.4\u20132.7 ms online loop-closure rigid Gaussian re-anchoring (+0.82/+0.81 dB immediate recovery), 5.92 MB compact AV1 VideoStream + 10-bit AV1 DepthVideoStream + growing SogSplats3D live recording (18.2x smaller than raw, verified in rerun-canonical), and 7.23 MiB (<=9 MiB) aarch64 K1 Vulkan probe staged for tomorrow",
+  "phase": "STIPPLE COMPARISON COMPLETE \u2014 TR2 1-by-1 ablation beat Stipple Table 2 (24.82 dB RTX 5060 Ti) on idle RTX 3060 (25.44 \u00b1 0.08 dB, 0.881 SSIM, 2.27 GB VRAM = 39% lower) and RTX 5090 (26.26 \u00b1 0.04 dB, 0.892 SSIM; 26.52 dB w/ SH1+STBN50); 54 final runs (6 Table-10 seqs x 5 runs on RTX 3060 + 3x LAS2-S & 1x FFS on RTX 5090) saved to results/stipple_compare.json and REPORT.md \u00a79",
   "branch": "k1/stereo-splat-slam",
   "runtime_language": "pure_rust_wgpu_no_python_no_cuda",
   "papers": {
@@ -93,5 +93,22 @@
     "optional_brush94_head": "15ea346df",
     "pr_body_draft": "pr/BODY.md",
     "ci_gate_line": "PASS"
+  },
+  "stipple_comparison": {
+    "results_json": "results/stipple_compare.json",
+    "figure": "media/stipple_compare_6groups.png",
+    "total_final_runs": 54,
+    "tr2_rtx3060_5run_psnr_db": 25.44,
+    "tr2_rtx3060_5run_ssim": 0.881,
+    "tr2_rtx3060_5run_vram_gb": 2.27,
+    "tr2_rtx5090_3run_psnr_db": 26.26,
+    "tr2_stipple_table2_psnr_db": 24.82,
+    "emh02_rtx3060_5run_psnr_db": 17.94,
+    "emh02_rtx5090_3run_psnr_db": 18.19,
+    "ev201_rtx3060_5run_psnr_db": 16.73,
+    "mgo07_rtx3060_5run_psnr_db": 18.77,
+    "mio07_rtx3060_5run_psnr_db": 22.01,
+    "mio07_rtx5090_3run_psnr_db": 25.84,
+    "moo07_rtx3060_5run_psnr_db": 19.83
   }
 }

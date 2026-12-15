@@ -76,6 +76,9 @@ impl Lens {
     }
     fn unproject(self, uv: Vec2, z: f32) -> Option<Vec3> {
         let target = (uv - self.center) / self.focal;
+        if matches!(self.model, CameraModel::Pinhole) {
+            return Some(target.extend(1.) * z);
+        }
         let mut p = target;
         // Invert the calibrated projection by Newton iteration. Reject rays outside
         // the invertible domain instead of using unconverged corner estimates.
@@ -112,6 +115,19 @@ pub(crate) fn seed(
     limit: usize,
     rng: &mut impl Rng,
 ) -> Vec<Seed> {
+    seed_with_stride(m, f, render, grid, limit, 1, rng)
+}
+
+pub(crate) fn seed_with_stride(
+    m: &DatasetManifest,
+    f: &LoadedFrame,
+    render: Option<&[f32]>,
+    grid: &mut Occupancy,
+    limit: usize,
+    stride: usize,
+    rng: &mut impl Rng,
+) -> Vec<Seed> {
+    let stride = stride.max(1);
     let rgb = Lens {
         focal: Vec2::new(m.fx as f32, m.fy as f32),
         center: Vec2::new(m.cx as f32, m.cy as f32),
@@ -133,14 +149,17 @@ pub(crate) fn seed(
         (rgb, Mat4::IDENTITY)
     };
     let mut candidates = Vec::new();
-    for (i, &z) in f.depth_m.iter().enumerate() {
-        if !(z > 0. && z.is_finite()) {
-            continue;
-        }
-        let uv = Vec2::new(
-            (i as u32 % f.depth_width) as f32,
-            (i as u32 / f.depth_width) as f32,
-        );
+    let dw = f.depth_width as usize;
+    let dh = f.depth_height as usize;
+    for y in (0..dh).step_by(stride) {
+        let row_off = y * dw;
+        for x in (0..dw).step_by(stride) {
+            let i = row_off + x;
+            let z = f.depth_m[i];
+            if !(z > 0. && z.is_finite()) {
+                continue;
+            }
+            let uv = Vec2::new(x as f32, y as f32);
         let Some(point) = depth.unproject(uv, z) else {
             continue;
         };
@@ -176,15 +195,16 @@ pub(crate) fn seed(
         }
         // Exponential races sample without replacement proportional to error.
         let rank = -rng.random::<f32>().ln() / weight;
-        candidates.push((
-            rank,
-            Seed {
-                mean: f.rotation * cam + f.position,
-                dc: rgb_to_sh(color),
-                log_scale: (1.5 * z / depth.focal.x).clamp(0.005, 0.25).ln(),
-                anchor_id: f.record.frame_id,
-            },
-        ));
+            candidates.push((
+                rank,
+                Seed {
+                    mean: f.rotation * cam + f.position,
+                    dc: rgb_to_sh(color),
+                    log_scale: (1.5 * z / depth.focal.x).clamp(0.005, 0.25).ln(),
+                    anchor_id: f.record.frame_id,
+                },
+            ));
+        }
     }
     candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     candidates

@@ -86,16 +86,35 @@ impl<B: AutodiffBackend> PhotometricModel<B> {
         (render_rgb.without_autodiff() * v).clamp(0., 1.)
     }
 
+    /// Detached snapshot copy for frozen live-stream evaluation.
+    pub fn clone_detached(&self) -> Self {
+        Self {
+            params: self.params.clone().without_autodiff(),
+            views: self.views,
+            first: self.first.clone(),
+            second: self.second.clone(),
+            step: self.step,
+            backend: PhantomData,
+        }
+    }
+
     pub fn regularization_loss(&self) -> Tensor<1> {
+        self.regularization_loss_active(self.views, false)
+    }
+
+    /// Huber mean anchor over active training views `0..active_views`, with optional L2 drift damping.
+    pub fn regularization_loss_active(&self, active_views: usize, l2_anchor: bool) -> Tensor<1> {
+        let n = active_views.clamp(1, self.views);
         let huber = |start: usize| {
-            let abs = self
-                .params
-                .clone()
-                .slice([start..start + self.views])
-                .mean()
-                .abs();
+            let slice = self.params.clone().slice([start..start + n]);
+            let abs = slice.clone().mean().abs();
             let q = abs.clone().clamp_max(0.1);
-            q.clone().square() * 0.5 + (abs - q) * 0.1
+            let h = q.clone().square() * 0.5 + (abs - q) * 0.1;
+            if l2_anchor {
+                h + slice.square().mean() * 0.002
+            } else {
+                h
+            }
         };
         huber(5) + huber(5 + self.views)
     }
