@@ -59,8 +59,9 @@ def release_image(commit: str) -> modal.Image:
         .run_commands(
             f"mkdir -p {IMAGE_REPO} && tar -xf /tmp/repo.tar -C {IMAGE_REPO} && rm /tmp/repo.tar",
             f"cd {IMAGE_REPO} && CONDA_OVERRIDE_CUDA=13.0 pixi install --frozen -e {PIXI_ENVIRONMENT}",
-            f"cd {IMAGE_REPO} && CONDA_OVERRIDE_CUDA=13.0 pixi run --frozen -e {PIXI_ENVIRONMENT} _somafit-build",
         )
+        # Mojo takes its GPU target from the device it finds: without one the build stops ("target 'unknown'").
+        .run_commands(f"cd {IMAGE_REPO} && pixi run --frozen -e {PIXI_ENVIRONMENT} _somafit-build", gpu=GPU)
         .env(
             {
                 "PATH": f"{environment_bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
