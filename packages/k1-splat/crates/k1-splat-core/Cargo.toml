@@ -1,0 +1,25 @@
+[package]
+name = "k1-splat-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+brush-dataset.workspace = true
+brush-loss.workspace = true
+brush-process.workspace = true
+brush-render.workspace = true
+brush-serde.workspace = true
+brush-train.workspace = true
+burn.workspace = true
+clap.workspace = true
+glam.workspace = true
+image.workspace = true
+lpips.workspace = true
+rand.workspace = true
+rerun = { workspace = true, features = ["sdk", "glam", "image"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+wgpu.workspace = true
