@@ -455,7 +455,9 @@ impl CpuCornerScan {
             }
             let x = grid.x_start + col * cell;
             let y = grid.y_start + row * cell;
-            if x > width - cell || y > height - cell {
+            let copy_w = width.saturating_sub(x).min(cell);
+            let copy_h = height.saturating_sub(y).min(cell);
+            if copy_w <= 2 * FAST_BORDER || copy_h <= 2 * FAST_BORDER {
                 continue;
             }
             if select.safe_radius != 0. {
@@ -466,10 +468,15 @@ impl CpuCornerScan {
                 }
             }
             let left = usize::from(filter && x > 0);
-            let right = usize::from(filter && x + cell < width);
-            let len = cell + left + right;
+            let right = usize::from(filter && x + copy_w < width);
+            let len = copy_w + left + right;
+            // Zero-pad overhanging cells so their out-of-frame rim matches GPU fast_cell.
+            if copy_w < cell || copy_h < cell {
+                tile.pixels.fill(0);
+            }
             for (src, dst) in pixels[y * width..]
                 .chunks_exact(width)
+                .take(copy_h)
                 .zip(tile.pixels.chunks_exact_mut(stride))
             {
                 let src = &src[x - left..][..len];
