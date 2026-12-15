@@ -127,6 +127,20 @@ pub(crate) fn seed_with_stride(
     stride: usize,
     rng: &mut impl Rng,
 ) -> Vec<Seed> {
+    seed_with_stride_and_mask(m, f, render, None, grid, limit, stride, rng)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn seed_with_stride_and_mask(
+    m: &DatasetManifest,
+    f: &LoadedFrame,
+    render: Option<&[f32]>,
+    lens_mask: Option<&[u8]>,
+    grid: &mut Occupancy,
+    limit: usize,
+    stride: usize,
+    rng: &mut impl Rng,
+) -> Vec<Seed> {
     let stride = stride.max(1);
     let rgb = Lens {
         focal: Vec2::new(m.fx as f32, m.fy as f32),
@@ -180,6 +194,11 @@ pub(crate) fn seed_with_stride(
             }
             (xy.y as u32 * f.width + xy.x as u32) as usize
         };
+        if let Some(mask) = lens_mask
+            && mask[index] == 0
+        {
+            continue;
+        }
         let color = Vec3::new(
             f.rgb[3 * index] as f32,
             f.rgb[3 * index + 1] as f32,
@@ -213,6 +232,79 @@ pub(crate) fn seed_with_stride(
         .filter(|s| grid.insert(s.mean))
         .take(limit)
         .collect()
+}
+
+/// Warp rectified stereo depth into a raw-camera `[H * W]` inverse-depth (`1 / z`) map.
+/// Invalid or masked pixels carry `0.0`.
+pub(crate) fn warp_depth_to_raw_inv_depth(
+    m: &DatasetManifest,
+    f: &LoadedFrame,
+    lens_mask: Option<&[u8]>,
+) -> Vec<f32> {
+    let w = m.width as usize;
+    let h = m.height as usize;
+    let mut inv_depth = vec![0.0_f32; w * h];
+    let rgb = Lens {
+        focal: Vec2::new(m.fx as f32, m.fy as f32),
+        center: Vec2::new(m.cx as f32, m.cy as f32),
+        model: build_brush_camera(m, f.position, f.rotation).camera_model,
+    };
+    let (depth, extrinsics) = if let Some(d) = &m.depth_camera {
+        let mut spec = m.clone();
+        spec.camera_model = d.camera_model;
+        (
+            Lens {
+                focal: Vec2::new(d.fx as f32, d.fy as f32),
+                center: Vec2::new(d.cx as f32, d.cy as f32),
+                model: build_brush_camera(&spec, f.position, f.rotation).camera_model,
+            },
+            mat4_from_row_major(&d.cam_t_depth_cam),
+        )
+    } else {
+        (rgb, Mat4::IDENTITY)
+    };
+    let dw = f.depth_width as usize;
+    let dh = f.depth_height as usize;
+    for y in 0..dh {
+        let row_off = y * dw;
+        for x in 0..dw {
+            let z = f.depth_m[row_off + x];
+            if !(z > 0.1 && z.is_finite()) {
+                continue;
+            }
+            let Some(point) = depth.unproject(Vec2::new(x as f32, y as f32), z) else {
+                continue;
+            };
+            let cam = extrinsics.transform_point3(point);
+            if !cam.is_finite() || cam.z <= 0.1 {
+                continue;
+            }
+            let index = if m.depth_camera.is_none() {
+                row_off + x
+            } else {
+                let xy = (rgb.center + rgb.focal * rgb.distort(cam.truncate() / cam.z)).round();
+                if !xy.is_finite()
+                    || xy.min_element() < 0.
+                    || xy.x >= m.width as f32
+                    || xy.y >= m.height as f32
+                {
+                    continue;
+                }
+                xy.y as usize * w + xy.x as usize
+            };
+            if let Some(mask) = lens_mask
+                && mask[index] == 0
+            {
+                continue;
+            }
+            let inv_z = 1.0 / cam.z;
+            // Keep nearest surface when multiple depth pixels project to the same raw pixel.
+            if inv_z > inv_depth[index] {
+                inv_depth[index] = inv_z;
+            }
+        }
+    }
+    inv_depth
 }
 #[cfg(test)]
 mod tests {

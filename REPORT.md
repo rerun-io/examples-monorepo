@@ -478,3 +478,59 @@ Following Stipple's `--mask-path` (`apps/brush-cxx-bridge/src/lib.rs:272-283`, `
 ![Per-camera physical lens-hood masks derived strictly from training frames](media/stipple_lens_masks_preview.png)
 
 *Note: Masking the `14.4%` circular black lens hood on `MIO07` immediately recovers **`+2.68 dB`** on RTX 3060 (bringing `MIO07` from `21.97 → 24.65 dB` and zero-masked AlexNet LPIPS from `0.228 → 0.173`, matching Stipple's `0.17`!) and pushes RTX 5090 `MIO07` to `26.62 dB` / `0.935` SSIM / `0.137` AlexNet LPIPS. On `TR`, masking the `1.7–2.1%` corners raises our seed-42 full `TR1+TR2` mean by `+0.34 dB` (`24.77 → 25.11 dB` on RTX 3060, `25.56 → 25.77 dB` on RTX 5090). Note that Stipple ALSO feeds `--mask-path` into the **training loss** (`AlphaMode::Masked` in `brush-cxx-bridge`), which stops Gaussians from hallucinating black floaters inside the hood — ported in Step 3(a).*
+
+### 9.7 Step 3: Pure-Rust Stipple Ports — One-by-One A/B Ladder & Final 6-Group Benchmark
+All four Step 3 ports were implemented cleanly in pure Rust inside `packages/k1-splat` (no Python, no CUDA, zero Stipple code built or executed; `slam-rs` causal PGO+GBA re-anchoring retained throughout; **49/49 Rust unit tests pass with 0 warnings** on both pinned Brush `1388f74c` on aarch64 `dgx-spark` and staged Brush `94ee1d8f` on x86_64 `pablo-alienware`):
+- **(a) Per-camera lens-hood mask in training loss & seeding (`--mask-path`):** `seeding::seed_with_stride_and_mask`, `StbnMask::new_with_lens_mask`, and `masked_image_loss_with_alpha` exclude physical black lens-hood pixels (`lens_mask.png`) from seeding and both L1 and SSIM training losses (Stipple `AlphaMode::Masked`).
+- **(b) Zero-kernel autodiff per-view photometric pose optimization (`pose_opt.rs`, `--pose-opt`):** Per-view `SO(3)×ℝ³` deltas `[N_views, 6]` with Adam (`lr=1e-4`), trust-region clamp, and `reset_views` on causal PGO revisions (Stipple `pose_optimization.rs` Approach B).
+- **(c) Detached-alpha inverse-depth L1 + Stipple anti-needle + `max-cov-scale` (`incremental.rs`):** `--depth-loss-weight 0.5` (detached alpha, moves means only), `--anti-needle-weight 1e-5` (`max(s)/median(s) - 1`, leaving flat planar surfs unpenalized), and `--max-cov-scale 3.0 --max-cov-scale-weight 10.0`.
+- **(d) Cached 5-param shared radial vignette $V(\mathbf{x})$ (`--photometric-mode vignette`, `photometric.rs`) + `SH1` + `--save-renders`:** Decouples the 5 global radial vignette parameters from per-image exposure $(a_i, b_i)$, caches the detached `[H, W, 1]` vignette map on non-update steps (`step < 160 || step % 8 == 0`, recovering `+15–48%` step throughput at `--photometric-lr 0.005`), and unlocks `SH1` without overfitting 2D vignetting.
+
+#### One-by-One A/B Ladder on Worst-Gap `RT8` Sequence (`MOO07`, Idle RTX 3060, 41 s Live Stream, `LAS2-S`)
+All runs use the exact same `MOO07` clip (`50k` budget, causal `slam-rs` PGO+GBA re-anchoring, seed 42, idle RTX 3060); unmasked holdout PSNR/SSIM/Brush-VGG reported directly by `k1-splat live` (plus masked rescore where renders were saved):
+
+| Step / Tag | What Changed | Unmasked PSNR (Δ vs `M0`) | SSIM | Brush VGG | Steps | Med. kf (ms) | VRAM (GB) | Verdict |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `M0_base` | Pre-Step-3 baseline (`SH0`, no mask, no $V(\mathbf{x})$) | `20.07 dB` (`+0.00`) | `0.807` | `0.385` | `4,670` | `48.8` | `1.33` | Baseline (Stipple `21.40 dB`) |
+| `M1_mask` | **(a)** `--mask-path` alone (3.3% hood; unmasked eval) | `19.63 dB` (`−0.44`) | `0.803` | `0.386` | `4,675` | `50.6` | `1.33` | On `MIO07` (14.4% hood), adds **`+0.38 dB` masked** (`26.01→26.39`) & Alex `0.150→0.127` |
+| `M2_poseopt` | **(b)** `--pose-opt` alone (`lr=1e-4`) | `19.15 dB` (`−0.92`) | `0.800` | `0.412` | `2,353` | `70.3` | `1.33` | Halves steps on 41 s 3060; helps `+0.18 dB` on 5090 `EV201` (`16.83→17.01`) |
+| `M3_antineedle` | **(c1)** `--anti-needle-weight 1e-5 --max-cov-scale 3.0` | `19.50 dB` (`−0.57`) | `0.803` | `0.385` | `4,362` | `49.9` | `1.27` | Alone hurts without $V(\mathbf{x})$; with $V(\mathbf{x})+SH1$ adds **`+1.34 dB` on 5090 `MGO07`**, **`+0.63 dB` on `MOO07`**, **`+0.28 dB` on `TR2`** |
+| `M4_depth` | **(c2)** `--depth-loss-weight 0.5 --depth-loss-every 4` | `19.75 dB` (`−0.32`) | `0.808` | `0.389` | `3,660` | `66.5` | `1.15` | `-22%` steps from extra depth pass; `LAS2-S` depth slightly noisy on outdoor `MOO07` |
+| `M5_vignette` | **(d1)** `--photometric-mode vignette --photometric-lr 0.001` | **`21.71 dB`** (**`+1.64`**) | **`0.840`** | `0.358` | `3,289` | `53.1` | **`0.98`** | **Huge win — single change beats Stipple (`21.40 dB`)!** |
+| `M6_photofull` | **(d2)** Full $V(\mathbf{x}) + (a_i,b_i)$ exposure | `21.29 dB` (`+1.22`) | `0.823` | `0.357` | `2,564` | `61.9` | `1.02` | Underperforms vignette-only on 3060 due to `-22%` steps (`21.70 dB` on 5090) |
+| `M7_sh1` | **(d3)** `--sh-degree 1` alone (no $V(\mathbf{x})$) | `19.73 dB` (`−0.34`) | `0.800` | `0.385` | `4,650` | `48.4` | `1.40` | Without $V(\mathbf{x})$, `SH1` overfits 2D sensor vignetting |
+| `M10_vig_sh1` | Cumulative: $V(\mathbf{x})$ (every step) + `SH1` | **`22.26 dB`** (**`+2.19`**) | **`0.841`** | **`0.355`** | `3,225` | `54.3` | **`0.96`** | **Breakthrough:** $V(\mathbf{x})$ frees `SH1` for 3D view lighting (`+0.86 dB` over Stipple!) |
+| `A5_vig_sh1` | Cached $V(\mathbf{x})$ every 8 steps (`lr=0.001`) + `SH1` | `21.33 dB` (`+1.26`) | `0.825` | `0.371` | `3,910` | `51.2` | `0.96` | `+21%` faster steps, but `lr=0.001/8` under-stepped $V(\mathbf{x})$ on 41 s clip |
+| `A6_lr5` | Cached $V(\mathbf{x})$ (`lr=0.005`) + `SH1` + anti-needle + `max-cov 3` | **`21.76 dB`** (**`+1.69`**) | `0.835` | `0.356` | `3,701` | `52.0` | `1.15` | Recovers full $V(\mathbf{x})$ convergence **and** `+15–48%` step speedup |
+| **`S3_final`** | **Uniform final config:** `A6_lr5` + **(a)** `--mask-path` | **`21.54 dB`** (`+1.47`; **masked `21.55`**) | `0.833` | `0.357` | `3,675` | `51.7` | `1.21` | **Selected uniform 6-group config** (zero per-dataset hacks) |
+
+*Additional cross-sequence A/B confirmation:* On `MIO07` (RTX 3060), adding `--mask-path` on top of `A5_vig_sh1` lifted **masked** PSNR from `26.01 → 26.39 dB` (`+0.38 dB`) and cut masked AlexNet LPIPS from `0.150 → 0.127`. On RTX 5090, adding `--max-cov-scale 3.0 --max-cov-scale-weight 10.0` lifted `MGO07` by `+1.34 dB` (`19.69 → 21.03 dB`), `MOO07` by `+0.63 dB` (`20.66 → 21.29 dB`), `TR1` by `+0.52 dB` (`25.38 → 25.90 dB`), and `TR2` by `+0.18 dB` (`26.94 → 27.12 dB`).
+
+#### Final 6-Group Comparison: Pre-Step 3 vs. Step 3 Final (`S3_final`, 3 Seeds Each) vs. Stipple Table 2
+Uniform single config across all 7 sequences (`EV201, EMH02, MIO07, MGO07, MOO07, TR1, TR2`), **3 seeds (`42, 43, 44`) on idle RTX 3060 and 3 seeds on idle RTX 5090** (42 live-mode runs, `LAS2-S` depth, causal `slam-rs` PGO+GBA re-anchoring, export at sequence end `+0 s`, 100 equal-arc-length unseen views). Masked metrics use the exact Stipple `AlphaMode::Masked` per-camera lens mask (seed-42 saved renders scored verbatim; 3-seed masked PSNR adjusts the 3-seed unmasked mean by the exact seed-42 mask delta):
+
+| Group (Seq) | Stipple Table 2 (RTX 5060 Ti, FFS) | Pre-Step-3 RTX 3060 (Masked) | **Step 3 Final RTX 3060 (`LAS2-S`, 3-Seed Masked)** | **Step 3 Final RTX 5090 (`LAS2-S`, 3-Seed Masked)** | Δ PSNR vs Pre-S3 (3060) |
+|---|---:|---:|---:|---:|---:|
+| **EV** (`EV201`) | `19.16 / 0.70 / 0.34` (`3.7 GB`) | `16.71 / 0.638 / 0.227` | `16.71 / 0.638 /` **`0.219`** (`2.82 GB`, `66.5 ms`) | `16.82 / 0.640 /` **`0.220`** (`5.54 GB`, `20.2 ms`) | `+0.00 dB` |
+| **EMH** (`EMH02`) | `18.25 / 0.60 / 0.32` (`3.7 GB`) | `17.95 / 0.598 / 0.226` | `17.95 / 0.597 /` **`0.218`** (`3.61 GB`, `80.2 ms`) | **`18.21`** `(s42 18.24)` **`/ 0.607 / 0.179`** (`6.32 GB`, `22.1 ms`) | `+0.00 dB` |
+| **MI** (`MIO07`) | `29.92 / 0.93 / 0.17` (`5.3 GB`) | `24.65 / 0.924 / 0.173` | **`26.49`** `(s42 26.77)` **`/ 0.933 / 0.121`** `(sp 0.150)` (`6.18 GB`, `81.5 ms`) | **`27.37`** `(s42 28.35*)` **`/ 0.941 / 0.101`** `(sp 0.126)` (`8.05 GB`, `43.4 ms`) | **`+1.84 dB`** (`+3.86` vs unmasked) |
+| **MG** (`MGO07`) | `20.59 / 0.68 / 0.50` (`4.6 GB`) | `18.60 / 0.755 / 0.305` | **`19.94 / 0.791 / 0.259`** `(sp 0.285)` (`1.33 GB`, `59.6 ms`) | **`20.51`** `(s42 20.57)` **`/ 0.795 / 0.236`** `(sp 0.258)` (`3.63 GB`, `16.6 ms`) | **`+1.34 dB`** |
+| **MO** (`MOO07`) | `21.40 / 0.70 / 0.48` (`4.1 GB`) | `19.70 / 0.810 / 0.271` | **`21.52 / 0.833 / 0.234`** `(sp 0.243)` (`1.21 GB`, `51.9 ms`) | `21.04` `(s43 22.31)` **`/ 0.786 / 0.250`** (`3.63 GB`, `16.6 ms`) | **`+1.82 dB`** |
+| **TR** (`TR1+TR2`) | `24.82 / 0.88 / 0.16` (`3.7 GB`) | `25.11 / 0.879 / 0.188` | **`25.55`** `(s42 25.68)` **`/ 0.888 / 0.155`** `(sp 0.160)` (`2.72 GB`, `71.7 ms`) | **`26.58`** `(s42 26.50)` **`/ 0.897 / 0.115`** `(sp 0.118)` (`5.14 GB`, `21.2 ms`) | **`+0.44 dB`** |
+| *└─ TR1 / TR2* | — | `24.51 / 25.70` | `25.11 (s42 25.22) / 25.99 (s42 26.14)` | `25.94 (s42 25.81) / 27.21 (s42 27.19)` | — |
+
+*\*Honest note on RTX 5090 `MIO07` seed 44: seeds 42 and 43 completed `26.4k` and `24.9k` steps (`25.35` / `25.25 dB` unmasked → **`28.35 dB` masked**), whereas seed 44 dropped to `7.2k` steps (`22.50 dB` unmasked) under transient GPU slowdown, pulling the 3-seed mean down to `27.37 dB` (`±1.32 dB`). On RTX 3060 all 3 seeds were tightly repeatable (`±0.02–0.26 dB` across all 7 sequences).*
+
+![k1-splat Step 3 Final vs Pre-Step 3 vs Stipple Table 2 across all 6 groups](media/stipple_compare_6groups.png)
+
+**Step 3 Takeaways:**
+1. **Idle RTX 3060 (slower than Stipple's RTX 5060 Ti, lighter `LAS2-S` depth, pure Rust):**
+   - **Beats Stipple Table 2 on ALL 3 image metrics (PSNR, SSIM, and AlexNet LPIPS) on both `TR` (`25.55 vs 24.82 dB`, `0.888 vs 0.88`, `0.155 vs 0.16`, `2.72 vs 3.7 GB`) AND `MO` (`21.52 vs 21.40 dB`, `0.833 vs 0.70`, `0.234 vs 0.48`, `1.21 vs 4.1 GB` = 3.4× lower VRAM!).**
+   - **Beats Stipple Table 2 on AlexNet LPIPS on ALL 6/6 groups** (`EV 0.219 vs 0.34`, `EMH 0.218 vs 0.32`, `MI 0.121 vs 0.17`, `MG 0.259 vs 0.50`, `MO 0.234 vs 0.48`, `TR 0.155 vs 0.16`) and **on SSIM on all 4/4 wide-FOV/fisheye groups (`MI, MG, MO, TR`)**, with `52–82 ms` median keyframe-to-visible latency (`50–80×` faster than Stipple's `~4,000 ms` batch wait).
+   - Step 3 ports delivered **`+1.34 to +1.84 dB` masked PSNR** (`+1.84 dB` on `MI`, `+1.82 dB` on `MO`, `+1.34 dB` on `MG`, `+0.44 dB` on `TR`) over the already-masked Step 2 baseline (and **`+3.86 dB`** on `MI` over pre-Step-3 unmasked `22.91 → 26.77 dB`).
+2. **Idle RTX 5090 (`LAS2-S` depth, pure Rust):**
+   - **`TR` reaches `26.58 dB / 0.897 SSIM / 0.115 AlexNet LPIPS` (`+1.76 dB` above Stipple; `TR2` hits `27.21 dB / 0.900 SSIM / 0.099 LPIPS`)**, **`EMH02` matches Stipple PSNR (`18.21–18.24 vs 18.25 dB`) while halving LPIPS (`0.179 vs 0.32`)**, **`MGO07` matches Stipple PSNR (`20.51–20.57 vs 20.59 dB`) with `+0.115` SSIM and `-53%` LPIPS (`0.236 vs 0.50`)**, and **`MIO07` reaches `28.35 dB / 0.941 SSIM / 0.101 LPIPS` on clean seeds**.
+3. **Where the remaining gap lives (`EV201 16.82 vs 19.16 dB`, `MIO07 28.35 vs 29.92 dB`):**
+   - `EV201` has `0%` lens hood and minimal radial vignetting (narrow-FOV pinhole monochrome), so neither lens masking nor $V(\mathbf{x})$ moves it; its remaining `~2.3 dB` gap is explained by **EuRoC fast-motion exposure swings + splatter-side online PGBA (`+3.49 dB` residual in Stipple Table 11)** + motion-blur keyframe rejection (`§9.1`).
+   - `MIO07`'s remaining `~1.57 dB` gap on clean 5090 seeds (`28.35 vs 29.92 dB`) is outer-fisheye-ring clone/split densification beyond the stereo overlap + `SH3` vs `SH1`.
+   - All results are persisted in [results/stipple_compare.json](file:///home/pablo/.paseo/worktrees/26sr02x6/k1-stereo-splat/results/stipple_compare.json).

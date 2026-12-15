@@ -147,6 +147,7 @@ pub struct LiveConfig {
     pub extra_train_secs: f64,
     pub out_ply: Option<PathBuf>,
     pub out_rrd: Option<PathBuf>,
+    pub save_renders: Option<PathBuf>,
     pub sog_rrd: bool,
 }
 
@@ -268,6 +269,7 @@ struct Snapshot {
 pub(crate) struct Stream {
     budget: usize,
     eval_vignette: bool,
+    save_renders: Option<PathBuf>,
     published: Option<Snapshot>,
     shared: Shared,
     producer: Option<JoinHandle<()>>,
@@ -345,12 +347,15 @@ async fn checkpoint(run: &mut Run<'_>, terminal: bool) -> Result<Option<Evaluati
         .photometric
         .as_ref()
         .filter(|_| stream.eval_vignette);
+    let save_dir = terminal
+        .then_some(stream.save_renders.as_deref())
+        .flatten();
     let score = crate::metrics::evaluate_with_lpips(
         run.manifest,
         run.root,
         splats,
         eval_photo,
-        None,
+        save_dir,
         None,
         terminal,
     )
@@ -597,6 +602,7 @@ pub async fn live(
         stream: Some(Stream {
             budget,
             eval_vignette: opts.eval_vignette,
+            save_renders: opts.save_renders.clone(),
             published: None,
             shared: shared.clone(),
             producer: Some(producer),

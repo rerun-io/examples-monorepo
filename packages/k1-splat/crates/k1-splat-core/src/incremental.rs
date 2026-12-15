@@ -2,9 +2,12 @@
 use crate::{
     camera::build_brush_camera,
     dataset::{DatasetManifest, LoadedFrame, load_frame},
-    fast_train::{Density, FastTrainPreset, StbnMask, masked_image_loss, morton_sort_permutation},
-    photometric::PhotometricModel,
-    seeding::{Occupancy, Seed, seed, seed_with_stride},
+    fast_train::{
+        Density, FastTrainPreset, StbnMask, masked_image_loss_with_alpha, morton_sort_permutation,
+    },
+    photometric::{PhotometricMode, PhotometricModel},
+    pose_opt::PoseRefiner,
+    seeding::{Occupancy, Seed, seed, seed_with_stride_and_mask, warp_depth_to_raw_inv_depth},
     thermal::{ThermalBand, ThermalBudgetConfig, ThermalGovernor, read_gpu_temp_c},
 };
 use anyhow::{Context, Result, ensure};
@@ -13,9 +16,10 @@ use brush_render::{
     camera::Camera,
     gaussian_splats::{SplatRenderMode, Splats},
     render_splats,
+    shaders::SH_C0,
 };
 use burn::{
-    module::{Module, Param},
+    module::{Module, Param, ParamId},
     optim::{Adam, AdamConfig, AdamState, Optimizer},
     tensor::{Device, Gradients, Int, Tensor, TensorData, s},
 };
@@ -41,7 +45,17 @@ pub struct IncrementalConfig {
     pub morton_every_batches: usize,
     pub use_pyramid: bool,
     pub photometric: bool,
+    pub photometric_mode: PhotometricMode,
+    pub photometric_lr: f32,
     pub eval_vignette: bool,
+    pub mask_path: Option<std::path::PathBuf>,
+    pub pose_opt: bool,
+    pub lr_pose_opt: f32,
+    pub depth_loss_weight: f32,
+    pub depth_loss_every: usize,
+    pub anti_needle_weight: f32,
+    pub max_cov_scale: f32,
+    pub max_cov_scale_weight: f32,
     pub seed_stride: usize,
     pub protect_fresh_batches: bool,
     pub lr_schedule: bool,
@@ -72,7 +86,17 @@ impl Default for IncrementalConfig {
             morton_every_batches: 1,
             use_pyramid: false,
             photometric: false,
+            photometric_mode: PhotometricMode::Off,
+            photometric_lr: 0.001,
             eval_vignette: true,
+            mask_path: None,
+            pose_opt: false,
+            lr_pose_opt: 1e-4,
+            depth_loss_weight: 0.0,
+            depth_loss_every: 4,
+            anti_needle_weight: 0.0,
+            max_cov_scale: 0.0,
+            max_cov_scale_weight: 0.0,
             seed_stride: 1,
             protect_fresh_batches: false,
             lr_schedule: false,
@@ -235,6 +259,7 @@ struct View {
     size: UVec2,
     gt: Tensor<2, Int>,
     half: Option<Tensor<2, Int>>,
+    inv_depth: Option<Tensor<2>>,
 }
 
 impl View {
@@ -242,6 +267,8 @@ impl View {
         m: &DatasetManifest,
         frame: &LoadedFrame,
         pyramid: bool,
+        lens_mask: Option<&[u8]>,
+        want_depth: bool,
         device: &Device,
     ) -> Result<Self> {
         ensure!(
@@ -256,29 +283,72 @@ impl View {
             (frame.depth_width, frame.depth_height) == depth_size,
             "depth dimensions inconsistent with calibration"
         );
-        let rgb = image::RgbImage::from_raw(m.width, m.height, frame.rgb.clone())
-            .context("invalid RGB buffer")?;
-        let pack = |img: image::RgbImage| {
+        let pack_rgb_or_rgba = |rgb_buf: &[u8], w: u32, h: u32, mask: Option<&[u8]>| -> Result<Tensor<2, Int>> {
+            let dyn_img: image::DynamicImage = if let Some(mask) = mask {
+                let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                for (px, &a) in rgb_buf.chunks_exact(3).zip(mask.iter()) {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], a]);
+                }
+                image::RgbaImage::from_raw(w, h, rgba)
+                    .context("invalid RGBA buffer")?
+                    .into()
+            } else {
+                image::RgbImage::from_raw(w, h, rgb_buf.to_vec())
+                    .context("invalid RGB buffer")?
+                    .into()
+            };
             let (packed, _) =
-                brush_dataset::scene::view_to_packed_data(img.into(), AlphaMode::Masked);
-            Tensor::from_data(packed, device)
+                brush_dataset::scene::view_to_packed_data(dyn_img, AlphaMode::Masked);
+            Ok(Tensor::from_data(packed, device))
         };
-        let half = pyramid.then(|| {
-            pack(image::imageops::resize(
+        let gt = pack_rgb_or_rgba(&frame.rgb, m.width, m.height, lens_mask)?;
+        let half = if pyramid {
+            let rgb = image::RgbImage::from_raw(m.width, m.height, frame.rgb.clone())
+                .context("invalid RGB buffer")?;
+            let resized = image::imageops::resize(
                 &rgb,
                 m.width / 2,
                 m.height / 2,
                 image::imageops::FilterType::Triangle,
+            );
+            let half_mask = lens_mask.map(|lm| {
+                let mask_img = image::GrayImage::from_raw(m.width, m.height, lm.to_vec())
+                    .expect("valid mask");
+                image::imageops::resize(
+                    &mask_img,
+                    m.width / 2,
+                    m.height / 2,
+                    image::imageops::FilterType::Nearest,
+                )
+                .into_raw()
+            });
+            Some(pack_rgb_or_rgba(
+                resized.as_raw(),
+                m.width / 2,
+                m.height / 2,
+                half_mask.as_deref(),
+            )?)
+        } else {
+            None
+        };
+        let inv_depth = if want_depth {
+            let inv = warp_depth_to_raw_inv_depth(m, frame, lens_mask);
+            Some(Tensor::<2>::from_data(
+                TensorData::new(inv, [m.height as usize, m.width as usize]),
+                device,
             ))
-        });
+        } else {
+            None
+        };
         Ok(Self {
             frame_id: frame.record.frame_id,
             position: frame.position,
             rotation: frame.rotation,
             camera: build_brush_camera(m, frame.position, frame.rotation),
             size: uvec2(m.width, m.height),
-            gt: pack(rgb),
+            gt,
             half,
+            inv_depth,
         })
     }
 }
@@ -593,7 +663,10 @@ pub struct IncrementalTrainer {
     map: Option<Map>,
     views: Vec<View>,
     masks: [Option<StbnMask>; 2],
+    dense_lens_mask: Option<Tensor<3>>,
+    lens_mask: Option<Vec<u8>>,
     photometric: Option<PhotometricModel>,
+    pose_refiner: Option<PoseRefiner>,
     thermal: Option<ThermalSchedule>,
     rng: StdRng,
     pub(crate) steps: usize,
@@ -644,7 +717,10 @@ impl IncrementalTrainer {
             live_replays: 0,
             thermal,
             masks: [None, None],
+            dense_lens_mask: None,
+            lens_mask: None,
             photometric: None,
+            pose_refiner: None,
             config,
             device,
             adam: AdamConfig::new().with_epsilon(1e-10).build(),
@@ -661,11 +737,47 @@ impl IncrementalTrainer {
         let density = match self.config.pixel_density {
             0.25 => Density::Quarter,
             0.5 => Density::Half,
-            _ => return,
+            _ => {
+                if let Some(lm) = &self.lens_mask {
+                    let (w, h) = (size.x as usize, size.y as usize);
+                    let valid = lm.iter().filter(|&&v| v > 0).count().max(1);
+                    let scale = (w * h) as f32 / valid as f32;
+                    let weights: Vec<f32> = lm
+                        .iter()
+                        .map(|&v| if v > 0 { scale } else { 0.0 })
+                        .collect();
+                    self.dense_lens_mask = Some(Tensor::from_data(
+                        TensorData::new(weights, [h, w, 1]),
+                        &self.device,
+                    ));
+                }
+                return;
+            }
         };
-        self.masks[0] = Some(StbnMask::new(size, density, &self.device));
+        self.masks[0] = Some(StbnMask::new_with_lens_mask(
+            size,
+            density,
+            self.lens_mask.as_deref(),
+            &self.device,
+        ));
         if self.config.use_pyramid {
-            self.masks[1] = Some(StbnMask::new(size / 2, density, &self.device));
+            let half_mask = self.lens_mask.as_ref().map(|lm| {
+                let img = image::GrayImage::from_raw(size.x, size.y, lm.clone())
+                    .expect("valid lens mask");
+                image::imageops::resize(
+                    &img,
+                    size.x / 2,
+                    size.y / 2,
+                    image::imageops::FilterType::Nearest,
+                )
+                .into_raw()
+            });
+            self.masks[1] = Some(StbnMask::new_with_lens_mask(
+                size / 2,
+                density,
+                half_mask.as_deref(),
+                &self.device,
+            ));
         }
     }
 
@@ -741,28 +853,125 @@ impl IncrementalTrainer {
         } else {
             (view.size, &view.gt)
         };
-        let mask = self.masks[half as usize].as_ref().map(|m| m.at(self.steps));
+        let mask = self.masks[half as usize]
+            .as_ref()
+            .map(|m| m.at(self.steps))
+            .or_else(|| (!half).then(|| self.dense_lens_mask.clone()).flatten());
         let mut diff = map.splats.clone().train();
-        let out =
-            brush_render::bwd::render_splats(diff.clone(), &view.camera, size, Vec3::ZERO).await;
-        let pred = if let Some(model) = &self.photometric {
-            let rgb = model.apply_to_render(out.img.clone().slice(s![.., .., 0..3]), index);
-            Tensor::cat(vec![rgb, out.img.slice(s![.., .., 3..4])], 2)
+        let mut render_splat = diff.clone();
+        if let Some(refiner) = &self.pose_refiner {
+            let corrected = refiner.apply(diff.transforms.val(), index, view.position);
+            render_splat.transforms = Param::initialized(ParamId::new(), corrected);
+        }
+        let out = brush_render::bwd::render_splats(render_splat, &view.camera, size, Vec3::ZERO)
+            .await;
+        let pred = if let Some(model) = &mut self.photometric {
+            let update_vig = model.mode() == PhotometricMode::Full
+                || (self.steps >= 40 && (self.steps < 160 || self.steps.is_multiple_of(8)));
+            let rgb = model.apply_to_render_cached(
+                out.img.clone().slice(s![.., .., 0..3]),
+                index,
+                update_vig,
+            );
+            Tensor::cat(vec![rgb, out.img.clone().slice(s![.., .., 3..4])], 2)
         } else {
-            out.img
+            out.img.clone()
         };
-        let mut loss = masked_image_loss(pred, gt.clone(), mask, self.config.ssim_weight);
-        if let Some(model) = &self.photometric {
+        let mut loss = masked_image_loss_with_alpha(
+            pred,
+            gt.clone(),
+            mask,
+            self.config.ssim_weight,
+            self.lens_mask.is_some(),
+        );
+        if let Some(model) = &self.photometric
+            && model.mode() == PhotometricMode::Full
+        {
             loss = loss + model.regularization_loss_active(self.views.len(), true);
         }
-        if self.config.lambda_aniso > 0. {
+        if let Some(refiner) = &self.pose_refiner {
+            loss = loss + refiner.prior_loss(self.views.len(), 1e-3);
+        }
+        // Zero-kernel detached-alpha inverse-depth L1 loss (Stipple Eq. 3, moves means only).
+        if !half
+            && self.config.depth_loss_weight > 0.0
+            && self.config.depth_loss_every > 0
+            && self.steps.is_multiple_of(self.config.depth_loss_every)
+            && let Some(gt_inv_d) = &view.inv_depth
+        {
+            let ad = diff.transforms.val().device();
+            let means = diff.transforms.val().slice(s![.., 0..3]);
+            let cam_pos = Tensor::<1>::from_floats(view.position.to_array(), &ad).reshape([1, 3]);
+            let fwd_v = view.rotation * Vec3::Z;
+            let cam_fwd = Tensor::<1>::from_floats(fwd_v.to_array(), &ad).reshape([1, 3]);
+            let z = ((means - cam_pos) * cam_fwd).sum_dim(1).clamp_min(0.1); // [N, 1]
+            // Scale 0.1 / z into (0, 1] so Brush's SH0 clamp never saturates for z >= 0.1 m.
+            let scaled_inv_z = z.recip().mul_scalar(0.1);
+            let dc = ((scaled_inv_z - 0.5) / SH_C0)
+                .unsqueeze_dim::<3>(2)
+                .repeat_dim(2, 3);
+            let mut depth_splats = diff.clone();
+            depth_splats.transforms = Param::initialized(
+                ParamId::new(),
+                diff.transforms.val().detach(),
+            );
+            depth_splats.raw_opacities = Param::initialized(
+                ParamId::new(),
+                diff.raw_opacities.val().detach(),
+            );
+            depth_splats.sh_coeffs = Param::initialized(ParamId::new(), dc);
+            let d_out =
+                brush_render::bwd::render_splats(depth_splats, &view.camera, size, Vec3::ZERO)
+                    .await;
+            let alpha_det = d_out
+                .img
+                .clone()
+                .slice(s![.., .., 3..4])
+                .detach()
+                .clamp_min(0.05);
+            let pred_inv_d = (d_out.img.slice(s![.., .., 0..1]) / alpha_det)
+                .mul_scalar(10.0)
+                .reshape([size.y as usize, size.x as usize]);
+            let gt_d = gt_inv_d.clone().autodiff();
+            let valid = gt_inv_d.clone().greater_elem(0.0).float().autodiff();
+            let valid_sum = valid.clone().sum().clamp_min(1.0);
+            let depth_l1 = ((pred_inv_d - gt_d).abs() * valid).sum() / valid_sum;
+            loss = loss + depth_l1 * self.config.depth_loss_weight;
+        }
+        if self.config.anti_needle_weight > 0.0 {
+            // Stipple anti-needle regularizer: max/median - 1 leaves flat planar surfs unpenalized.
+            let logs = diff.log_scales();
+            let log_max = logs.clone().max_dim(1);
+            let log_min = logs.clone().min_dim(1);
+            let log_med = logs.sum_dim(1) - log_max.clone() - log_min;
+            let ratio = (log_max - log_med).exp();
+            loss = loss + (ratio - 1.).clamp_min(0.0).mean() * self.config.anti_needle_weight;
+        } else if self.config.lambda_aniso > 0. {
             let logs = diff.log_scales();
             let ratio = (logs.clone().max_dim(1) - logs.min_dim(1)).exp();
             loss = loss + (ratio - 1.).mean() * self.config.lambda_aniso;
         }
+        if self.config.max_cov_scale > 0.0 && self.config.max_cov_scale_weight > 0.0 {
+            let max_s = diff.log_scales().max_dim(1).exp();
+            loss = loss
+                + (max_s - self.config.max_cov_scale).clamp_min(0.0).mean()
+                    * self.config.max_cov_scale_weight;
+        }
         let mut grads = diff.bwd_validate(loss).await;
         if let Some(model) = &mut self.photometric {
-            model.step_optimizer(&mut grads, 0.003);
+            let warmup = if self.config.photometric_mode == PhotometricMode::Vignette {
+                40
+            } else {
+                80
+            };
+            if self.steps >= warmup {
+                model.step_optimizer(&mut grads, self.config.photometric_lr);
+            }
+        }
+        if let Some(refiner) = &mut self.pose_refiner
+            && self.steps >= 40
+        {
+            refiner.step_optimizer(&mut grads, self.config.lr_pose_opt);
         }
         let (transform_lr, sh_lr, opacity_lr) = if self.config.lr_schedule {
             let frac = (self.steps as f32 / 15_000.0).min(1.0);
@@ -812,9 +1021,40 @@ impl IncrementalTrainer {
         if let Some(t) = &mut self.thermal {
             while !t.ready()? {}
         }
+        if let Some(path) = &self.config.mask_path {
+            let mask_img = image::open(path)
+                .with_context(|| format!("failed to open mask {}", path.display()))?
+                .to_luma8();
+            ensure!(
+                (mask_img.width(), mask_img.height()) == (m.width, m.height),
+                "mask dimensions {}x{} do not match camera {}x{}",
+                mask_img.width(),
+                mask_img.height(),
+                m.width,
+                m.height
+            );
+            self.lens_mask = Some(mask_img.into_raw());
+        }
         self.init_masks(uvec2(m.width, m.height));
-        if self.config.photometric {
-            self.photometric = Some(PhotometricModel::new(count, &self.device));
+        let pmode = if self.config.photometric_mode != PhotometricMode::Off {
+            self.config.photometric_mode
+        } else if self.config.photometric {
+            PhotometricMode::Full
+        } else {
+            PhotometricMode::Off
+        };
+        self.config.photometric_mode = pmode;
+        self.config.photometric = pmode != PhotometricMode::Off;
+        if pmode != PhotometricMode::Off {
+            self.photometric = Some(PhotometricModel::with_mode(
+                count,
+                pmode,
+                Some((m.height as usize, m.width as usize)),
+                &self.device,
+            ));
+        }
+        if self.config.pose_opt {
+            self.pose_refiner = Some(PoseRefiner::new(count, &self.device));
         }
         self.device.sync()?;
         Ok(())
@@ -839,6 +1079,9 @@ impl IncrementalTrainer {
             size,
             gt: black(size),
             half: self.config.use_pyramid.then(|| black(size / 2)),
+            inv_depth: (self.config.depth_loss_weight > 0.0).then(|| {
+                Tensor::<2>::full([size.y as usize, size.x as usize], 0.5, &self.device)
+            }),
         });
         // Warm multi-block radix-sort and tile-prefix-sum shaders before frame 0 arrives.
         let warmup_n = self.config.max_gaussians.min(4096).max(256);
@@ -864,8 +1107,16 @@ impl IncrementalTrainer {
         self.map = None;
         self.steps = 0;
         self.step_seconds = 0.;
-        if self.config.photometric {
-            self.photometric = Some(PhotometricModel::new(m.train_records().len(), &self.device));
+        if self.config.photometric_mode != PhotometricMode::Off {
+            self.photometric = Some(PhotometricModel::with_mode(
+                m.train_records().len(),
+                self.config.photometric_mode,
+                Some((m.height as usize, m.width as usize)),
+                &self.device,
+            ));
+        }
+        if self.config.pose_opt {
+            self.pose_refiner = Some(PoseRefiner::new(m.train_records().len(), &self.device));
         }
         self.device.sync()?;
         Ok(start.elapsed().as_secs_f64())
@@ -957,6 +1208,9 @@ impl IncrementalTrainer {
                 .map(|_| Tensor::from_data(data, &self.device))
                 .set_require_grad(true);
         }
+        if let Some(refiner) = &mut self.pose_refiner {
+            refiner.reset_views(&revised);
+        }
         if !revised.is_empty() && repair_steps > 0 {
             self.burst(run, &revised, repair_steps, false).await?;
         }
@@ -1014,8 +1268,14 @@ impl IncrementalTrainer {
                 frame.record.split == crate::dataset::FrameSplit::Train,
                 "holdout in training pool"
             );
-            self.views
-                .push(View::new(m, frame, cfg.use_pyramid, &self.device)?);
+            self.views.push(View::new(
+                m,
+                frame,
+                cfg.use_pyramid,
+                self.lens_mask.as_deref(),
+                cfg.depth_loss_weight > 0.0,
+                &self.device,
+            )?);
         }
         timing.uploaded = boundary(run, &self.device)?;
         let positions: Vec<_> = pool.iter().map(|f| f.position).collect();
@@ -1068,10 +1328,11 @@ impl IncrementalTrainer {
                     limit = limit.min(budget);
                     None
                 };
-                let added = seed_with_stride(
+                let added = seed_with_stride_and_mask(
                     m,
                     &pool[i - base],
                     rgba.as_deref(),
+                    self.lens_mask.as_deref(),
                     &mut grid,
                     limit,
                     cfg.seed_stride,
@@ -1254,7 +1515,7 @@ pub async fn bench_step(
         let frame = load_frame(root, record, false)?;
         trainer
             .views
-            .push(View::new(m, &frame, false, &trainer.device)?);
+            .push(View::new(m, &frame, false, None, false, &trainer.device)?);
         seeds.extend(seed(
             m,
             &frame,
@@ -1442,6 +1703,7 @@ mod revision_tests {
             size: uvec2(64, 64),
             gt: Tensor::full([64, 64], -16777216, &device),
             half: None,
+            inv_depth: None,
         });
         let splats = Splats::from_raw(
             vec![0.12, -0.1, 2.],

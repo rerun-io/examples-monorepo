@@ -8,6 +8,7 @@ pub mod incremental;
 pub mod live;
 pub mod metrics;
 pub mod photometric;
+pub mod pose_opt;
 pub mod rerun_log;
 pub mod seeding;
 pub mod sog;
