@@ -4,6 +4,9 @@ use super::{
     layout::Buffer,
 };
 use cubecl::prelude::*;
+use kornia_staging_imgproc::pyramid::anneal_geom::{
+    fast_cell_score_buf_rows, fast_cell_strip_rows,
+};
 
 const UNITS: usize = 128;
 const BORDER: usize = kornia_staging_imgproc::features::FAST_BORDER;
@@ -164,17 +167,9 @@ fn fast_cell_kernel(
     let score_w = comptime!(cell - 2 * BORDER + 2 * halo);
     // Split score tile into two strips for cell > 48 to stay <= 4 KiB on Mali-G610.
     let side_ct = comptime!(cell - 2 * BORDER);
-    let strip_rows = comptime!(if cell <= 48 {
-        side_ct
-    } else {
-        side_ct.div_ceil(2)
-    });
+    let strip_rows = comptime!(fast_cell_strip_rows(cell));
     let num_strips = comptime!(side_ct.div_ceil(strip_rows));
-    let score_buf_rows = comptime!(if num_strips == 1 {
-        side_ct
-    } else {
-        strip_rows + 1
-    });
+    let score_buf_rows = comptime!(fast_cell_score_buf_rows(cell));
     let mut tile = Shared::<[u32]>::new_slice((tile_w * cell).div_ceil(4).max(UNITS));
     let mut scores = Shared::<[u32]>::new_slice((score_buf_rows * score_w).div_ceil(4).max(UNITS));
     for word in range_stepped(unit, (tile_w * cell).div_ceil(4), UNITS) {
@@ -380,12 +375,7 @@ fn fast_cell_kernel(
 /// block-filter halo and stripped score tile for cell > 48).
 pub(crate) fn cell_shared_bytes(cell: usize) -> usize {
     let side = cell - 2 * BORDER;
-    let strip_rows = if cell <= 48 { side } else { side.div_ceil(2) };
-    let score_buf_rows = if side.div_ceil(strip_rows) == 1 {
-        side
-    } else {
-        strip_rows + 1
-    };
+    let score_buf_rows = fast_cell_score_buf_rows(cell);
     (((cell + 2) * cell).div_ceil(4).max(UNITS)
         + (score_buf_rows * (side + 2)).div_ceil(4).max(UNITS))
         * size_of::<u32>()

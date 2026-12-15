@@ -311,3 +311,68 @@ fn fused_temporal_batch_matches_cpu() {
 }
 
 use kornia_staging_imgproc::test_fixtures::packed_texture;
+
+// Compile the private launch entry point here without exposing an unchecked
+// dispatch in slam-rs's public API. Its model tests use these crate paths.
+#[cfg(feature = "gpu-wgpu")]
+use slam_rs::{calib, camera, frontend};
+#[cfg(feature = "gpu-wgpu")]
+#[path = "../src/gpu/kernels/onewait.rs"]
+mod onewait;
+
+#[cfg(feature = "gpu-wgpu")]
+#[test]
+#[allow(unsafe_code)]
+fn onewait_saturates_the_budget_when_survivors_exceed_capacity() {
+    use cubecl::prelude::*;
+    use kornia_staging_gpu::{
+        GpuRuntime,
+        optical_flow::{FUSED_RUNS, RUN_VALID},
+        transfer::{read_buffers, upload},
+    };
+    use kornia_staging_imgproc::pyramid::anneal_geom::onewait_budget_safe;
+
+    let client = gpu_client().unwrap();
+    // Cross a workgroup stride. All survivors occupy cell zero, leaving cell one free.
+    let survivors = 65;
+    let mut tracks = vec![0.0f32; survivors * FUSED_RUNS];
+    for track in tracks.chunks_exact_mut(FUSED_RUNS) {
+        track[RUN_VALID] = 1.0;
+    }
+    let temporal = upload(&client, f32::as_bytes(&tracks)).unwrap();
+    let oversized = onewait::FUSED_SELECT_MAX_CELLS + 1;
+    for (capacity, cells) in [(64, 2), (65, 2), (66, 2), (66, oversized)] {
+        let mut keys = vec![50; cells];
+        keys[0] = 1;
+        let keys = upload(&client, u32::as_bytes(&keys)).unwrap();
+        let params = upload(&client, f32::as_bytes(&[0., 0., 0., capacity as f32, 0.])).unwrap();
+        let selected = upload(&client, f32::as_bytes(&vec![-1.; 1 + 2 * cells])).unwrap();
+        // SAFETY: One 64-thread group, full tracks and header, one key and output pair per cell.
+        unsafe {
+            onewait::occupancy_and_select::launch_unchecked::<GpuRuntime>(
+                &client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(64),
+                BufferArg::from_raw_parts(temporal.clone(), tracks.len()),
+                BufferArg::from_raw_parts(keys, cells),
+                BufferArg::from_raw_parts(params, 5),
+                BufferArg::from_raw_parts(selected.clone(), 1 + 2 * cells),
+                survivors,
+                cells,
+                1,
+                0,
+                0,
+                50,
+            );
+        }
+        let read = read_buffers(&client, vec![selected], "one-wait budget").unwrap();
+        let actual = f32::from_bytes(&read[0]);
+        let budget = if cells == oversized {
+            0
+        } else {
+            onewait_budget_safe(capacity, survivors)
+        };
+        assert_eq!(actual[0], budget as f32, "capacity {capacity}");
+        assert_eq!(actual[1], if budget == 0 { -1. } else { 50. });
+    }
+}

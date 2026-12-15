@@ -37,7 +37,7 @@ use kornia_staging_gpu::kernels::finite::is_finite;
 // 1024 cells = 4 KiB shared mem (<= 16 KiB WebGPU minimum), covering up to 1920x1080/50 and 1920x1920/64.
 pub(crate) const FUSED_SELECT_MAX_CELLS: usize = 1024;
 
-/// Fused 64-thread workgroup occupancy + selection for grids up to 512 cells (2 KiB shared mem).
+/// Fused 64-thread workgroup occupancy + selection for grids up to 1024 cells.
 /// Replaces O(cells * count) global reads + 1-thread select + inter-dispatch barrier with one dispatch.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -54,12 +54,25 @@ pub(crate) fn occupancy_and_select(
     cell: usize,
 ) {
     let unit = usize::cast_from(UNIT_POS_X);
+    // Uniform exit before the first barrier. Check the product by division
+    // so even an invalid grid cannot wrap the device index or overrun occ.
+    if cell == 0usize
+        || columns == 0usize
+        || rows == 0usize
+        || columns > FUSED_SELECT_MAX_CELLS / max(rows, 1usize)
+    {
+        if unit == 0usize {
+            selected[0usize] = 0.0f32;
+        }
+        terminate!();
+    }
     let cells = columns * rows;
-    let mut occ = Shared::<[u32]>::new_slice(FUSED_SELECT_MAX_CELLS);
+    // Several tracks can land in the same cell on different threads.
+    let occ = Shared::<[Atomic<u32>]>::new_slice(FUSED_SELECT_MAX_CELLS);
     let mut surv = Shared::<[u32]>::new_slice(64usize);
 
     for i in range_stepped(unit, cells, 64usize) {
-        occ[i] = 0u32;
+        occ[i].store(0u32);
     }
     sync_cube();
 
@@ -79,7 +92,7 @@ pub(crate) fn occupancy_and_select(
                 let px = usize::cast_from(x - x_lo) / cell;
                 let py = usize::cast_from(y - y_lo) / cell;
                 if px < columns && py < rows {
-                    occ[py * columns + px] = 1u32;
+                    occ[py * columns + px].store(1u32);
                 }
             }
         }
@@ -105,11 +118,13 @@ pub(crate) fn occupancy_and_select(
             && params[2usize] != 0.0f32
             && f32::cast_from(survivors) >= ratio * params[2usize])
         {
-            let budget = usize::cast_from(params[3usize]) - usize::cast_from(survivors);
+            let cap = usize::cast_from(params[3usize]);
+            let surv_u = usize::cast_from(survivors);
+            let budget = select(cap > surv_u, cap - surv_u, 0usize);
             let mut added = 0usize;
             for column in 0..columns {
                 for row in 0..rows {
-                    if added < budget && occ[row * columns + column] == 0u32 {
+                    if added < budget && occ[row * columns + column].load() == 0u32 {
                         let key = keys[row * columns + column];
                         if key != NO_CELL_WINNER {
                             selected[1usize + added * 2usize] =
@@ -136,7 +151,7 @@ pub(crate) fn stereo_inputs(
     #[comptime] model: u32,
 ) {
     let point = usize::cast_from(ABSOLUTE_POS);
-    if point >= capacity {
+    if point >= capacity || cells == 0usize {
         terminate!();
     }
     let camera = point / cells;
