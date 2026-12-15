@@ -7,8 +7,8 @@ extension built in place, and the environment's ``bin`` first on ``PATH`` (Modal
 private assets (somafit's tables, the MANO pickles) are on the Modal Volume ``ASSETS_VOLUME``; the bucket's keys are a per-run
 secret from the launcher's environment (``bucket_secret``). Neither is in the image.
 
-Worker: ``UnitWorker`` keeps one ``UnitRunner`` per container, so the convert and fit processes start once and serve every
-unit the container takes (a unit is ~1 minute of work, a cold start up to ~30 s).
+Worker: ``UnitWorker`` keeps one ``UnitRunner`` per container for up to ``UNITS_PER_CONTAINER`` units; each unit runs on
+fresh convert and fit processes (``UnitRunner``), forked from the container's forkserver.
 """
 
 import os
@@ -39,6 +39,9 @@ MEMORY_MB: int = 40960
 TIMEOUT_S: int = 1800
 """A unit is ~1 minute; 30 minutes cover the largest episodes and a slow bucket."""
 RETRIES: modal.Retries = modal.Retries(max_retries=2, initial_delay=10.0, backoff_coefficient=2.0)
+UNITS_PER_CONTAINER: int = 4
+"""Units a container takes before Modal replaces it: a bound on anything a process keeps across units (``UnitRunner`` already
+starts fresh worker processes per unit for rerun-sdk's thread leak)."""
 
 
 def release_image(commit: str) -> modal.Image:
@@ -71,6 +74,8 @@ def release_image(commit: str) -> modal.Image:
                 "HF_HUB_OFFLINE": "1",
                 "OMP_NUM_THREADS": "2",
                 "MKL_NUM_THREADS": "2",
+                # rerun-sdk's query runtime starts a thread per core in every process; 16 processes on a large host add up.
+                "TOKIO_WORKER_THREADS": "4",
                 "RERUN_ANALYTICS": "0",
             }
         )
@@ -98,6 +103,7 @@ def bucket_secret() -> modal.Secret:
     memory=MEMORY_MB,
     timeout=TIMEOUT_S,
     retries=RETRIES,
+    max_inputs=UNITS_PER_CONTAINER,
     volumes={ASSETS: modal.Volume.from_name(ASSETS_VOLUME)},
     secrets=[bucket_secret()],
     include_source=False,

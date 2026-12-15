@@ -53,8 +53,10 @@ from dataforge.gsi.release import (
     Unit,
     cut_units,
     finite_or_none,
+    manifest_unit_and_retry,
     outcomes_table,
     parquet_bytes,
+    read_outcomes,
     read_parquet,
     read_units,
     unit_manifest_key,
@@ -276,36 +278,47 @@ class UnitSummary:
 
 
 class UnitRunner:
-    """One worker container: its convert and fit processes, started once, run every unit it is given."""
+    """One worker container: it runs every unit it is given, each on fresh convert and fit processes.
+
+    The processes live for one unit, not for the container: rerun-sdk 0.46.1 keeps two OS threads for every
+    ``RecordingStream`` a process has opened (its batcher pair; neither ``disconnect`` nor dropping the stream ends them),
+    and a worker writes four layer recordings per episode. Warm processes across units ran the container out of threads
+    (the full run's quarantines: "can't start new thread", os error 11). The forkserver writes no recording, so it stays.
+    """
 
     def __init__(self, config: WorkerConfig, writer: BucketWriter, run: RunStart) -> None:
         self.config: WorkerConfig = config
         self.writer: BucketWriter = writer
+        self.run_start: RunStart = run
         self.staging: Path = config.staging_root / "unit"
         """The running unit's tree: ``raw/`` (sparse episodes), ``rrd/`` (staged layers), ``out/`` (layers before their put)."""
         config.staging_root.mkdir(parents=True, exist_ok=True)
-        dataset_config: GsiRobocapConfig = GsiRobocapConfig(root=self.staging / "raw", url=config.source_url)
-        self.pools: ingest.Pools = ingest.start_pools(config.pipeline_config(), dataset_config, run)
+        self.pools: ingest.Pools | None = None
+        """The running unit's processes."""
 
     def run(self, unit: Unit) -> UnitSummary:
-        """Convert, fit and publish every episode of ``unit``, then commit its manifest. Its tree starts empty and ends removed."""
+        """Convert, fit and publish every episode of ``unit``, then commit its manifest. Its tree starts empty and ends removed,
+        and its processes end with it."""
         started: float = perf_counter()
         staging: Path = self.staging
         shutil.rmtree(staging, ignore_errors=True)
         staging.mkdir()
+        dataset_config: GsiRobocapConfig = GsiRobocapConfig(root=staging / "raw", url=self.config.source_url)
+        pools: ingest.Pools = ingest.start_pools(self.config.pipeline_config(), dataset_config, self.run_start)
+        self.pools = pools
         try:
             download: RangeDownload = RangeDownload(self.config.source_url, streams=self.config.read_streams)
             publisher: BucketPublisher = BucketPublisher(self.writer, self.config)
             pipeline: ingest.Pipeline = ingest.Pipeline(
                 self.config.pipeline_config(),
                 download=download,
-                convert_pool=self.pools.convert,
+                convert_pool=pools.convert,
                 fit=self.fit,
                 registrar=publisher,
                 output_root=staging / "out",
                 staging=staging,
                 clock=lambda: perf_counter() - started,
-                startup=self.pools.startup,
+                startup=pools.startup,
             )
             (staging / "raw").mkdir()
             pipeline.run(list(unit.rows))
@@ -315,20 +328,25 @@ class UnitRunner:
                 for row in unit.rows
             ]
         finally:
+            self.close()
             shutil.rmtree(staging, ignore_errors=True)
         manifest: Put = self.writer.put(
-            f"{self.writer.root}/{unit_manifest_key(unit.number)}", parquet_bytes(outcomes_table(outcomes)), replace=self.config.overwrite
+            f"{self.writer.root}/{unit_manifest_key(unit.number, unit.retry)}", parquet_bytes(outcomes_table(outcomes)), replace=self.config.overwrite
         )
         ok: int = sum(row.status == "ok" for row in outcomes)
         return UnitSummary(unit.number, len(outcomes), ok, len(outcomes) - ok, manifest.created, perf_counter() - started)
 
     def fit(self, identity: SequenceIdentity, pose: Path, target: Path) -> Future[ConvertRecord]:
-        """Queue one segment's fit on the warm fit processes (``ingest.FitSubmit``), against this unit's staged layers."""
+        """Queue one segment's fit on the unit's fit processes (``ingest.FitSubmit``), against its staged layers."""
+        assert self.pools is not None  # run() starts them before the pipeline queues a fit
         return self.pools.fit.submit(forkserver.call, "dataforge.apis.gsi_release:fit_staged", str(self.staging / "rrd"), identity, pose, target)
 
     def close(self) -> None:
-        for pool in (self.pools.convert, self.pools.fit):
-            pool.shutdown(cancel_futures=True)
+        """End the running unit's processes (their threads with them)."""
+        if self.pools is not None:
+            for pool in (self.pools.convert, self.pools.fit):
+                pool.shutdown(wait=True, cancel_futures=True)
+            self.pools = None
 
 
 @dataclass
@@ -350,6 +368,9 @@ class Config:
     """Write under this bucket prefix instead of ``worker.root`` (the pilot: ``_pilot/RoboCap-10k``, outside the release)."""
     episodes_file: Path | None = None
     """Episode ids, one per line, run as one pilot unit (unit 0) instead of the frozen units; only with ``prefix``."""
+    retry_quarantined: bool = False
+    """Rerun, per committed unit, the episodes no manifest of it has ``ok``, as ``unit_<n>.retry<k>.parquet``; conditional puts
+    only, so an object already in the bucket is kept and described, never rewritten."""
     upload_assets: bool = False
     """Put the fit's private assets (somafit's tables, the MANO pickles) on the workers' Modal volume from this machine, and exit."""
     blueprints_from: str | None = None
@@ -364,6 +385,8 @@ class Config:
             raise ValueError("limit must be >= 0, max_containers >= 1 and unit_gb > 0")
         if self.prefix is not None:
             self.worker = replace(self.worker, root=self.prefix.strip("/"))
+        if self.retry_quarantined and (self.worker.overwrite or self.episodes_file is not None):
+            raise ValueError("--retry-quarantined reruns quarantined episodes of committed units: no --overwrite, no --episodes-file")
         if self.episodes_file is not None and self.prefix is None:
             raise ValueError("--episodes-file runs a pilot unit: give it a --prefix outside the release")
         if self.blueprints_from is not None and not self.hub_dataset:
@@ -443,9 +466,35 @@ def pending_units(config: Config, writer: BucketWriter, units: list[Unit], confi
     return pending
 
 
+def quarantined_units(writer: BucketWriter, units: list[Unit]) -> list[Unit]:
+    """Each committed unit's episodes that none of its manifests has ``ok``, as that unit's next retry; units with none are left out."""
+    retries: dict[int, list[int]] = {}
+    for key in writer.list_keys(UNIT_MANIFESTS):
+        named: tuple[int, int] | None = manifest_unit_and_retry(key)
+        if named is not None:
+            retries.setdefault(named[0], []).append(named[1])
+    reruns: list[Unit] = []
+    for unit in units:
+        if 0 not in retries.get(unit.number, []):
+            continue  # not committed: a normal launch runs it whole
+        ok: set[str] = set()
+        quarantined: set[str] = set()
+        for retry in retries[unit.number]:
+            for row in read_outcomes(read_parquet(writer.get(f"{writer.root}/{unit_manifest_key(unit.number, retry)}"))):
+                (ok if row.status == "ok" else quarantined).add(row.episode_id)
+        todo: set[str] = quarantined - ok
+        if todo:
+            rows: tuple[ManifestRow, ...] = tuple(row for row in unit.rows if row.episode_id in todo)
+            reruns.append(Unit(unit.number, rows, unit.manifest_etag, retry=max(retries[unit.number]) + 1))
+    return reruns
+
+
 def describe(units: list[Unit], layers: tuple[str, ...]) -> str:
     """One line per unit and a total, with the layer bytes it should write (``LAYER_BYTES``)."""
-    lines: list[str] = [f"unit {unit.number:05d}: {len(unit.rows)} episodes, {unit.rrd_bytes / 1e9:.1f} GB" for unit in units]
+    lines: list[str] = [
+        f"unit {unit.number:05d}{f' retry {unit.retry}' if unit.retry else ''}: {len(unit.rows)} episodes, {unit.rrd_bytes / 1e9:.1f} GB"
+        for unit in units
+    ]
     episodes: int = sum(len(unit.rows) for unit in units)
     written: int = episodes * sum(LAYER_BYTES[layer] for layer in layers)
     return "\n".join(
@@ -500,7 +549,11 @@ def main(config: Config, *, writer: BucketWriter | None = None, launch: Callable
         if config.episodes_file is not None
         else frozen_units(config, writer, lambda: manifest_rows_and_etag(config.worker.source_url))
     )
-    pending: list[Unit] = pending_units(config, writer, units, input)
+    if config.retry_quarantined:
+        reruns: list[Unit] = quarantined_units(writer, units)
+        pending: list[Unit] = reruns if config.limit == 0 else reruns[: config.limit]
+    else:
+        pending = pending_units(config, writer, units, input)
     print(describe(pending, config.worker.layers))
     if config.dry_run or not pending:
         return pending

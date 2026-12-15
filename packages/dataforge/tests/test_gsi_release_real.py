@@ -236,3 +236,55 @@ def test_a_unit_converts_and_fits_in_its_own_tree_with_no_dataforge_tree(tmp_pat
     assert result.status == "ok", result.error
     assert summary.ok == 1 and f"_pilot/RoboCap-10k/hand_mesh/{EPISODE}.rrd" in fake.objects and len(result.fit_errors) == 2
     assert not default_base.exists() and not (tmp_path / "missing").exists() and not (tmp_path / "staging/unit").exists()
+
+
+def process_tree_threads() -> int:
+    """OS threads of this process and all its descendants (``/proc/<pid>/stat``: ppid is field 4, num_threads field 20)."""
+    parents: dict[int, int] = {}
+    counts: dict[int, int] = {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields: list[str] = stat.read_text().rsplit(")", 1)[1].split()
+        except OSError:  # the process ended meanwhile
+            continue
+        parents[int(stat.parent.name)], counts[int(stat.parent.name)] = int(fields[1]), int(fields[17])
+    tree: set[int] = {os.getpid()}
+    grown: bool = True
+    while grown:
+        children: set[int] = {pid for pid, parent in parents.items() if parent in tree} - tree
+        tree |= children
+        grown = bool(children)
+    return sum(counts.get(pid, 0) for pid in tree)
+
+
+def test_units_in_one_process_leave_a_flat_thread_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Several units through one runner, as a warm container runs them: the threads of the whole process tree stay flat
+    (rerun-sdk keeps two threads per RecordingStream a process opened; the full run's warm workers ran out of threads)."""
+    monkeypatch.setenv(COMMIT_ENVIRONMENT, "0123456789abcdef0123456789abcdef01234567")
+    data: bytes = episode_rrd()
+    (tmp_path / "bucket" / EPISODE_KEY).parent.mkdir(parents=True)
+    (tmp_path / "bucket" / EPISODE_KEY).write_bytes(data)
+    (tmp_path / "pixi.lock").write_text("lock")
+    fake: FakeR2 = FakeR2()
+    after: list[int] = []
+    with serve_ranges(tmp_path / "bucket") as bucket:
+        config: WorkerConfig = WorkerConfig(
+            bucket="bucket",
+            root="_pilot/RoboCap-10k",
+            source_url=bucket.url,
+            processes=2,
+            fit_processes=1,
+            staging_root=tmp_path / "staging",
+            device="cpu",
+        )
+        run = pinned_run(
+            replace(start_run(config, source=Path("/nonexistent/x.py")), git_commit="", git_dirty_sha256=""), lock=tmp_path / "pixi.lock"
+        )
+        runner: UnitRunner = UnitRunner(config, BucketWriter(fake, "bucket", "_pilot/RoboCap-10k"), run)
+        try:
+            for number in range(5):
+                assert runner.run(Unit(number, (row_of(data),), "etag")).ok == 1
+                after.append(process_tree_threads())
+        finally:
+            runner.close()
+    assert max(after[1:]) - min(after[1:]) <= 4, f"threads after each unit: {after}"

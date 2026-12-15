@@ -25,6 +25,7 @@ from dataforge.apis.gsi_release import (
     pending_units,
     pinned_run,
     publish_blueprints,
+    quarantined_units,
 )
 from dataforge.datasets.gsi_robocap_source import ManifestRow
 from dataforge.gsi.bucket import ENVIRONMENT, BucketWriter
@@ -37,6 +38,7 @@ from dataforge.gsi.release import (
     LayerObject,
     Unit,
     cut_units,
+    manifest_unit_and_retry,
     outcomes_table,
     parquet_bytes,
     read_outcomes,
@@ -320,3 +322,43 @@ def test_a_pilot_unit_needs_a_prefix_outside_the_release(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="prefix"):
         Config(episodes_file=tmp_path / "pilot.txt")
     assert Config(prefix="_pilot/RoboCap-10k/", episodes_file=tmp_path / "pilot.txt").worker.root == "_pilot/RoboCap-10k"
+
+
+def test_a_retry_manifest_is_named_beside_its_unit() -> None:
+    assert unit_manifest_key(7) == "_run/units/unit_00007.parquet"
+    assert unit_manifest_key(7, 2) == "_run/units/unit_00007.retry2.parquet"
+    assert manifest_unit_and_retry(f"{ROOT}/{unit_manifest_key(7, 2)}") == (7, 2)
+    assert manifest_unit_and_retry(f"{ROOT}/{unit_manifest_key(7)}") == (7, 0)
+    assert manifest_unit_and_retry(f"{ROOT}/_run/units.parquet") is None
+
+
+def manifest(unit: int, statuses: dict[str, str]) -> bytes:
+    rows: list[EpisodeOutcome] = [
+        EpisodeOutcome(unit, episode, "ok", '"e"', 1, 1, 0, 0)
+        if status == "ok"
+        else EpisodeOutcome(unit, episode, "quarantined", None, 0, 0, 0, 0, failed_stage="convert", error="x")
+        for episode, status in statuses.items()
+    ]
+    return parquet_bytes(outcomes_table(rows))
+
+
+def test_a_rerun_takes_only_the_episodes_no_manifest_of_their_unit_has_ok() -> None:
+    fake, writer = fake_writer()
+    units: list[Unit] = [
+        Unit(0, (row("ep_a", 1), row("ep_b", 1), row("ep_c", 1)), "etag"),
+        Unit(1, (row("ep_d", 1),), "etag"),
+        Unit(2, (row("ep_e", 1),), "etag"),
+    ]
+    writer.put(f"{ROOT}/{unit_manifest_key(0)}", manifest(0, {"ep_a": "ok", "ep_b": "quarantined", "ep_c": "quarantined"}))
+    writer.put(f"{ROOT}/{unit_manifest_key(0, 1)}", manifest(0, {"ep_b": "ok", "ep_c": "quarantined"}))
+    writer.put(f"{ROOT}/{unit_manifest_key(1)}", manifest(1, {"ep_d": "ok"}))
+    reruns: list[Unit] = quarantined_units(writer, units)
+    assert [(unit.number, unit.retry, [r.episode_id for r in unit.rows]) for unit in reruns] == [(0, 2, ["ep_c"])], (
+        "unit 2 is not committed: a normal launch runs it"
+    )
+    assert "unit 00000 retry 2: 1 episodes" in describe(reruns, ("base",))
+
+
+def test_a_rerun_never_replaces() -> None:
+    with pytest.raises(ValueError, match="retry-quarantined"):
+        Config(retry_quarantined=True, worker=WorkerConfig(overwrite=True))

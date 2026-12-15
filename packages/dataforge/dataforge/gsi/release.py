@@ -10,6 +10,7 @@
 
 import io
 import math
+import re
 from dataclasses import dataclass
 from typing import Literal, TypeAlias
 
@@ -45,9 +46,20 @@ all (preview: the 20k browse subset only, card meshes included)."""
 Status: TypeAlias = Literal["ok", "quarantined"]
 
 
-def unit_manifest_key(unit: int) -> str:
-    """A unit's manifest, under the release root."""
-    return f"{UNIT_MANIFESTS}unit_{unit:05d}.parquet"
+MANIFEST_NAME_RE: re.Pattern[str] = re.compile(r"unit_(\d{5})(?:\.retry(\d+))?\.parquet")
+"""A unit manifest's file name: ``unit_<n>.parquet``, or ``unit_<n>.retry<k>.parquet`` for its k-th rerun of quarantined episodes."""
+
+
+def unit_manifest_key(unit: int, retry: int = 0) -> str:
+    """A unit's manifest under the release root; ``retry`` > 0 names a rerun of its quarantined episodes (a supplementary
+    manifest: readers take an episode's latest ``ok`` row over all of its unit's manifests)."""
+    return f"{UNIT_MANIFESTS}unit_{unit:05d}{'' if retry == 0 else f'.retry{retry}'}.parquet"
+
+
+def manifest_unit_and_retry(key: str) -> tuple[int, int] | None:
+    """The unit and retry a manifest key names; None for any other key."""
+    found: re.Match[str] | None = MANIFEST_NAME_RE.fullmatch(key.rsplit("/", 1)[-1])
+    return None if found is None else (int(found.group(1)), int(found.group(2) or 0))
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +69,8 @@ class Unit:
     number: int
     rows: tuple[ManifestRow, ...]
     manifest_etag: str
+    retry: int = 0
+    """0: the unit itself; k > 0: its k-th rerun of quarantined episodes, committed as ``unit_<n>.retry<k>.parquet``."""
 
     @property
     def rrd_bytes(self) -> int:
