@@ -74,7 +74,6 @@ impl<R: Runtime> GpuFrame<R> {
 
 struct PreSubmitted {
     read: super::track::PendingRead,
-    motion: crate::lie::Se3<f32>,
     depth: f32,
 }
 
@@ -87,6 +86,7 @@ pub struct GpuStages<P: Pattern, R: Runtime> {
     tracker: GpuPatchTracker<P, R>,
     patches: GpuPatchSources<P, R>,
     one_wait: Option<onewait::OneWait<P, R>>,
+    submitting: Option<std::sync::mpsc::Receiver<Result<PreSubmitted, FrontendError>>>,
     pending: Option<PreSubmitted>,
     guard: Option<submission::FrameBatch>,
     launches: submission::LaunchList,
@@ -117,6 +117,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             previous: Vec::new(),
             next: None,
             one_wait: None,
+            submitting: None,
             pending: None,
             guard: None,
             launches,
@@ -144,32 +145,48 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         Ok(())
     }
 
+    // Join outside the CubeCL server. The worker itself needs exclusive access
+    // to that server, including when the caller cancels or replaces the hint.
+    fn join_submission(&mut self) {
+        if let Some(rx) = self.submitting.take() {
+            match rx.recv().unwrap_or_else(|_| {
+                Err(GpuError::DeviceReadFailed {
+                    what: "KLT submission",
+                }
+                .into())
+            }) {
+                Ok(seed) => self.pending = Some(seed),
+                Err(error) => {
+                    self.tracker.discard();
+                    self.current.input = None;
+                    log::warn!("discarding failed GPU submission: {error}");
+                }
+            }
+        }
+    }
+
     pub(crate) fn validate_prediction(
         &mut self,
-        motion: crate::lie::Se3<f32>,
         depth: f32,
-        focal: f32,
-        baseline: f32,
-        temporal_limit: f32,
-        stereo_limit: f32,
+        temporal_matches: impl FnOnce() -> bool,
     ) {
-        if let Some(seed) = &self.pending {
-            let translation = seed.motion.translation / seed.depth - motion.translation / depth;
-            let rotation = (seed.motion.rotation.inverse() * motion.rotation).log();
-            let stereo = baseline * (seed.depth.recip() - depth.recip()).abs();
-            // A correction that moves the coarsest KLT seed beyond its
-            // recovery radius warrants a fresh pass with the updated state.
-            let temporal = (translation.norm() + rotation.norm()) * focal;
-            if temporal > temporal_limit || stereo * focal > stereo_limit {
-                self.cancel_read();
-            }
+        let valid = self.submitting.is_some() && temporal_matches();
+        self.join_submission();
+        // The device generates stereo guesses from the common depth. Even
+        // subpixel changes can flip the backward recovery decision.
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|seed| seed.depth != depth || !valid)
+        {
+            self.cancel_read();
         }
     }
 
     pub(crate) fn presubmit(
         &mut self,
         context: StereoContext<'_>,
-        motion: crate::lie::Se3<f32>,
+        worker: &rayon::ThreadPool,
         selects: &[Option<CellSelect>],
         inputs: &[TrackInput],
         slots: &mut [usize],
@@ -195,12 +212,16 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         if let Some(keys) = self.current.detector.scanner_mut().inner.staged_handles() {
             reads.extend_from_slice(keys);
         }
-        self.pending = Some(PreSubmitted {
-            read: self.tracker.start_read(reads)?,
-            motion,
-            depth,
+        let read = self.tracker.prepare_read(reads, guard)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = self.client.clone();
+        worker.spawn(move || {
+            let result =
+                kornia_staging_gpu::transfer::execute_exclusive(&client, "KLT submission", read);
+            let _ = tx.send(result.map(|read| PreSubmitted { read, depth }));
         });
-        guard.finish(&self.client)
+        self.submitting = Some(rx);
+        Ok(())
     }
 
     fn cancel_read(&mut self) {
@@ -210,6 +231,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
     }
 
     pub(crate) fn discard_lookahead(&mut self) {
+        self.join_submission();
         self.cancel_read();
         self.current.input = None;
         if let Some(next) = &mut self.next {
@@ -230,6 +252,26 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             Some(self.current.images.clone_packed())
         } else {
             None
+        }
+    }
+
+    pub(crate) fn promote_lookahead(&mut self) -> Result<(), FrontendError> {
+        Self::submit_lookahead(
+            &mut self.next,
+            self.tracker.num_levels() - 1,
+            &self.client,
+            &self.launches,
+        )?;
+        self.activate_next();
+        Ok(())
+    }
+
+    fn activate_next(&mut self) {
+        // Keep the completed hint in current while the next call queues its successor.
+        if let Some(next) = &mut self.next
+            && matches!(next.input, Some(FrameInput::Ready(_)))
+        {
+            std::mem::swap(&mut self.current, next);
         }
     }
 
@@ -495,12 +537,7 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
             &self.launches,
         )?;
         std::mem::swap(&mut self.previous, &mut self.current.pyramids);
-        // Keep the completed hint in current while the next call queues its successor.
-        if let Some(next) = &mut self.next
-            && matches!(next.input, Some(FrameInput::Ready(_)))
-        {
-            std::mem::swap(&mut self.current, next);
-        }
+        self.activate_next();
         Ok(())
     }
     fn discard(&mut self) {

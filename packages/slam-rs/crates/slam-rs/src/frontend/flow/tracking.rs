@@ -14,32 +14,61 @@ use nalgebra::{Matrix4, Vector2, Vector3, Vector4};
 /// image, so the tracker never finds it.
 const UNTRACKABLE: [f32; 2] = [-1.0e6; 2];
 
+fn temporal_transform(prediction: &PosePrediction, t_i_c: Se3<f32>) -> Se3<f32> {
+    let previous = prediction.t_w_i_previous * t_i_c;
+    let current = prediction.t_w_i_current * t_i_c;
+    (previous.inverse() * current).inverse()
+}
+
+fn projected_seed(
+    cameras: &[RigCamera<f32>],
+    position: &Vector2<f32>,
+    depth: f32,
+    pose_inv: &Se3<f32>,
+    source: usize,
+    destination: usize,
+) -> [f32; 2] {
+    let (valid, pixel) =
+        project_between_cams_inv(cameras, position, depth, pose_inv, source, destination);
+    if valid { pixel.into() } else { UNTRACKABLE }
+}
+
 #[cfg(feature = "gpu-wgpu")]
 impl<P: crate::frontend::patterns::ConfiguredPattern>
     FrameToFrameOpticalFlow<P, crate::gpu::GpuStages<P, kornia_staging_gpu::GpuRuntime>>
 {
     pub(crate) fn validate_prediction(&mut self, prediction: &PosePrediction) {
-        if self.cameras.len() < 2 {
-            return;
-        }
-        let focal = self.cameras[0].model.focal_and_principal_point()[0];
-        let baseline = (self.calib.t_i_c[1].translation - self.calib.t_i_c[0].translation).norm();
-        let temporal_limit = self.config.optical_flow_max_recovered_dist2.sqrt()
-            * 2.0_f32.powi(self.config.optical_flow_levels);
-        // A common depth error affects every stereo lane. Use the first
-        // pair's disparity change as a proxy and split two pixels across the rig.
-        let stereo_limit = 2.0 / self.cameras.len() as f32;
-        self.stages.validate_prediction(
-            prediction.t_w_i_previous.inverse() * prediction.t_w_i_current,
-            self.depth_guess,
-            focal,
-            baseline,
-            temporal_limit,
-            stereo_limit,
-        );
+        // Validate each actual level-zero KLT seed. A rig-wide motion norm
+        // cannot bound projection error near a fisheye image boundary.
+        self.stages.validate_prediction(self.depth_guess, || {
+            self.passes.iter().enumerate().all(|(camera, pass)| {
+                let pose_inv = temporal_transform(prediction, self.calib.t_i_c[camera]);
+                (0..pass.positions.len()).all(|i| {
+                    let expected = projected_seed(
+                        &self.cameras,
+                        &Vector2::from(pass.positions.get(i)),
+                        self.depth_guess,
+                        &pose_inv,
+                        camera,
+                        camera,
+                    );
+                    pass.guesses.translation(i) == expected
+                })
+            })
+        });
     }
 
-    pub(crate) fn presubmit(&mut self, prediction: &PosePrediction) {
+    pub(crate) fn upload_lookahead(&mut self) {
+        use crate::frontend::stages::FrameExecutor;
+        if let Some(executor) = self.stages.executor()
+            && let Err(error) = executor.run(|| self.stages.promote_lookahead())
+        {
+            self.discard_lookahead();
+            log::warn!("discarding GPU lookahead: {error}");
+        }
+    }
+
+    pub(crate) fn presubmit(&mut self, prediction: &PosePrediction, worker: &rayon::ThreadPool) {
         use crate::frontend::stages::{FrameExecutor, StereoContext};
         // Side detection appended camera-overlap masks. The caller has
         // checked that the next temporal pass has no external masks.
@@ -63,7 +92,7 @@ impl<P: crate::frontend::patterns::ConfiguredPattern>
                     last_detect_count: self.last_detect_count,
                     eligible: true,
                 },
-                prediction.t_w_i_previous.inverse() * prediction.t_w_i_current,
+                worker,
                 &self.cell_selects,
                 &self.passes,
                 &mut self.result_slots,
@@ -114,32 +143,25 @@ impl<
                        pose_inv: &Se3<f32>,
                        use_depth: bool| {
             let translation = if use_depth {
-                let (valid, pixel) = project_between_cams_inv(
+                projected_seed(
                     cameras,
                     &position,
                     *depth_guess,
                     pose_inv,
                     source_camera,
                     camera,
-                );
-                if valid {
-                    pixel
-                } else {
-                    Vector2::from(UNTRACKABLE)
-                }
+                )
             } else {
-                position
+                position.into()
             };
             AffineCompact2f {
                 linear: transform.linear,
-                translation: translation.into(),
+                translation,
             }
         };
         if let Some(prediction) = prediction {
             let prepare = |(camera, pass): (usize, &mut TrackInput)| {
-                let previous = prediction.t_w_i_previous * calib.t_i_c[camera];
-                let current = prediction.t_w_i_current * calib.t_i_c[camera];
-                let pose_inv = (previous.inverse() * current).inverse();
+                let pose_inv = temporal_transform(prediction, calib.t_i_c[camera]);
                 pass.ids.clear();
                 pass.positions.clear();
                 pass.guesses.clear();

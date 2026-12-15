@@ -206,24 +206,33 @@ impl<P: Pattern, R: Runtime> PatchTracker for GpuPatchTracker<P, R> {
 }
 
 impl<P: Pattern, R: Runtime> GpuPatchTracker<P, R> {
-    pub(super) fn start_read(&mut self, extra: Vec<cubecl::server::Handle>) -> Result<PendingRead, FrontendError> {
+    // Move only owned device handles and the launch guard to the worker.
+    pub(super) fn prepare_read(
+        &mut self,
+        extra: Vec<cubecl::server::Handle>,
+        guard: super::submission::FrameBatch,
+    ) -> Result<impl FnOnce() -> Result<PendingRead, FrontendError> + Send + use<P, R>, FrontendError> {
         let mut handles = self.read_handles()?;
         let lanes = handles.len();
         handles.extend(extra);
         let expected = handles.len();
-        let client = self.client.clone();
-        let mut read: ReadFuture = Box::pin(async move {
-            client.read_async(handles).await.map_err(|error| super::submission::read_failed("speculative KLT", &error))
-        });
-        // The opaque CubeCL future borrows its client. Poll the owning wrapper
-        // now so the copy is submitted before the CPU enters the estimator.
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        if let std::task::Poll::Ready(result) = read.as_mut().poll(&mut context) {
-            read = Box::pin(std::future::ready(result));
-        }
-        let pending = PendingRead { read: Some(read), lanes, expected };
-        self.client.flush().map_err(|error| super::submission::read_failed("speculative KLT", &error))?;
-        Ok(pending)
+        let submit = self.client.clone();
+        Ok(move || {
+            guard.finish(&submit)?;
+            let client = submit.clone();
+            let mut read: ReadFuture = Box::pin(async move {
+                client.read_async(handles).await.map_err(|error| super::submission::read_failed("speculative KLT", &error))
+            });
+            // The opaque CubeCL future borrows its client. Poll the owning wrapper
+            // now so the copy can run while the caller supplies the next frame.
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            if let std::task::Poll::Ready(result) = read.as_mut().poll(&mut context) {
+                read = Box::pin(std::future::ready(result));
+            }
+            let pending = PendingRead { read: Some(read), lanes, expected };
+            submit.flush().map_err(|error| super::submission::read_failed("speculative KLT", &error))?;
+            Ok(pending)
+        })
     }
 
     pub(super) fn finish_read(&mut self, mut pending: PendingRead) -> Result<Vec<cubecl::bytes::Bytes>, FrontendError> {
@@ -247,6 +256,7 @@ impl<P: Pattern, R: Runtime> GpuPatchTracker<P, R> {
         after_copy: impl FnOnce() -> Result<(), kornia_staging_gpu::runtime::GpuError>,
     ) -> Result<Vec<cubecl::bytes::Bytes>, FrontendError> {
         let outcome = (|| {
+            self.launches.flush(&self.client)?;
             let mut reads = self.read_handles()?;
             let lanes = reads.len();
             reads.extend(extra);
@@ -325,8 +335,6 @@ impl<P: Pattern, R: Runtime> GpuPatchTracker<P, R> {
     /// The batch's one wait: every submitted lane's packed result downloaded
     /// together, then decoded into the batch slots in submission order.
     fn read_handles(&mut self) -> Result<Vec<cubecl::server::Handle>, FrontendError> {
-        self.launches.flush(&self.client)?;
-
         for (lane, count) in self.pending.iter().enumerate() {
             self.batch.result_mut(lane).reset(*count);
         }
