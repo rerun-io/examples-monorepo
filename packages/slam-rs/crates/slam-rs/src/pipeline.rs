@@ -989,23 +989,24 @@ impl<S: Scalar> Vio<S> {
         self.last_frame_t_ns = Some(t_ns);
 
         // The estimator reads only the ids and the observed pixels
-        let mut observations: estimator::FlowObservations =
-            estimator::FlowObservations::new(t_ns, self.camera_count);
-        debug_assert_eq!(
-            observations.cameras.len(),
-            self.frontend.frame().cameras.len()
-        );
-        for (slot, keypoints) in observations
-            .cameras
-            .iter_mut()
-            .zip(self.frontend.frame().cameras.iter())
-        {
-            for (index, id) in keypoints.ids.iter().enumerate() {
-                let warp: kornia_staging_imgproc::optical_flow::patch_se2::AffineCompact2f =
-                    keypoints.transform(index);
-                slot.insert(*id, warp.translation.into());
-            }
-        }
+        // Frontend ids are sorted. Bulk-load each tree and read just the two
+        // translation arrays, leaving the affine coefficients untouched.
+        let cameras = &self.frontend.frame().cameras;
+        debug_assert_eq!(self.camera_count, cameras.len());
+        let mut observations = estimator::FlowObservations {
+            t_ns,
+            cameras: cameras
+                .iter()
+                .map(|keypoints| {
+                    keypoints
+                        .ids
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &id)| (id, keypoints.transforms.translation(i).into()))
+                        .collect()
+                })
+                .collect(),
+        };
         if let Some(rolling_shutter) = &mut self.rolling_shutter {
             rolling_shutter.correct(
                 &mut observations,

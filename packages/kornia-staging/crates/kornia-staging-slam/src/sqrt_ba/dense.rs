@@ -10,6 +10,7 @@ pub struct DenseBlock<'a, S: Scalar> {
     qr: &'a LandmarkQr<S>,
     storage: &'a [S],
     compact: bool,
+    undamped: bool,
 }
 impl<'a, S: Scalar> DenseBlock<'a, S> {
     /// Borrow storage belonging to this validated landmark layout.
@@ -17,11 +18,12 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
     /// The packed storage length must match the layout.
     #[inline]
     pub fn new(qr: &'a LandmarkQr<S>, storage: &'a [S]) -> Self {
-        debug_assert_eq!(storage.len(), qr.rows() * qr.columns());
+        assert_eq!(storage.len(), qr.rows() * qr.columns());
         Self {
             qr,
             storage,
             compact: false,
+            undamped: false,
         }
     }
     /// Borrow compact `[active_cols | J_l(3) | r(1)]` storage belonging to this landmark layout.
@@ -29,12 +31,21 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
     /// The compact storage length must match `qr.rows() * qr.compact_columns()`.
     #[inline]
     pub fn new_compact(qr: &'a LandmarkQr<S>, storage: &'a [S]) -> Self {
-        debug_assert_eq!(storage.len(), qr.rows() * qr.compact_columns());
+        assert_eq!(storage.len(), qr.rows() * qr.compact_columns());
         Self {
             qr,
             storage,
             compact: true,
+            undamped: false,
         }
+    }
+    /// Omit the final three rows from normal-equation assembly when
+    /// the caller guarantees that landmark damping is zero. Stacked QR
+    /// export retains them to preserve its row alignment.
+    #[must_use]
+    pub fn undamped(mut self) -> Self {
+        self.undamped = true;
+        self
     }
     #[inline]
     fn q2(&self, row: usize, column: usize) -> S {
@@ -83,7 +94,11 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
             return Some(self.fill_rows(columns.iter().copied(), rows));
         }
         let live = columns.len();
-        let nrows = self.rows();
+        let nrows = if self.undamped {
+            self.rows().saturating_sub(3)
+        } else {
+            self.rows()
+        };
         let stride = (live + 1).div_ceil(LANES) * LANES;
         let col_stride = self.qr.rows();
         let total = nrows * stride;
@@ -546,7 +561,6 @@ unsafe fn accum_offdiag_simd<const TILES: usize>(
     stride: usize,
     columns: &[usize],
     off_i: usize,
-    base_i: usize,
     pj: usize,
     n: usize,
     h_ptr: *mut f32,
@@ -571,7 +585,7 @@ unsafe fn accum_offdiag_simd<const TILES: usize>(
     }
     for k in 0..6 {
         for t in 0..TILES {
-            add_f32x8_6(h_ptr.add((base_i + k) * n + bases[t]), acc[t][k]);
+            add_f32x8_6(h_ptr.add(k * n + bases[t]), acc[t][k]);
         }
     }
 }
@@ -586,38 +600,37 @@ unsafe fn accumulate_pose6_simd_f32(
     n: usize,
     h: &mut [f32],
     b: &mut [f32],
+    pi: usize,
 ) {
     use kornia_staging_algebra::linalg::simd::F32x8;
     let (live, num_poses) = (columns.len(), columns.len() / 6);
     let (h_ptr, b_ptr) = (h.as_mut_ptr(), b.as_mut_ptr());
-    for pi in 0..num_poses {
-        let (base_i, off_i) = (*columns.get_unchecked(pi * 6), pi * 6);
-        debug_assert!(off_i + 8 <= stride);
-        let (mut ab, mut diag) = (F32x8::zero(), [F32x8::zero(); 6]);
-        for row in rows.chunks_exact(stride) {
-            let rp = row.as_ptr();
-            let vi = F32x8::load(rp.add(off_i));
-            ab = F32x8::splat(*rp.add(live)).mul_add(vi, ab);
-            for (k, dk) in diag.iter_mut().enumerate() {
-                *dk = F32x8::splat(*rp.add(off_i + k)).mul_add(vi, *dk);
-            }
+    let (base_i, off_i) = (*columns.get_unchecked(pi * 6), pi * 6);
+    debug_assert!(off_i + 8 <= stride);
+    let (mut ab, mut diag) = (F32x8::zero(), [F32x8::zero(); 6]);
+    for row in rows.chunks_exact(stride) {
+        let rp = row.as_ptr();
+        let vi = F32x8::load(rp.add(off_i));
+        ab = F32x8::splat(*rp.add(live)).mul_add(vi, ab);
+        for (k, dk) in diag.iter_mut().enumerate() {
+            *dk = F32x8::splat(*rp.add(off_i + k)).mul_add(vi, *dk);
         }
-        add_f32x8_6(b_ptr.add(base_i), ab);
-        for (k, &dk) in diag.iter().enumerate() {
-            let tmp = dk.to_array();
-            let hp = h_ptr.add((base_i + k) * n + base_i);
-            for (l, &val) in tmp.iter().enumerate().take(6).skip(k) {
-                *hp.add(l) += val;
-            }
+    }
+    add_f32x8_6(b_ptr, ab);
+    for (k, &dk) in diag.iter().enumerate() {
+        let tmp = dk.to_array();
+        let hp = h_ptr.add(k * n + base_i);
+        for (l, &val) in tmp.iter().enumerate().take(6).skip(k) {
+            *hp.add(l) += val;
         }
-        let mut pj = pi + 1;
-        while pj + 2 <= num_poses {
-            accum_offdiag_simd::<2>(rows, stride, columns, off_i, base_i, pj, n, h_ptr);
-            pj += 2;
-        }
-        if pj < num_poses {
-            accum_offdiag_simd::<1>(rows, stride, columns, off_i, base_i, pj, n, h_ptr);
-        }
+    }
+    let mut pj = pi + 1;
+    while pj + 2 <= num_poses {
+        accum_offdiag_simd::<2>(rows, stride, columns, off_i, pj, n, h_ptr);
+        pj += 2;
+    }
+    if pj < num_poses {
+        accum_offdiag_simd::<1>(rows, stride, columns, off_i, pj, n, h_ptr);
     }
 }
 
@@ -637,7 +650,17 @@ unsafe fn accumulate_chunk_simd_f32(
             return false;
         };
         if is_pose6_blocked(columns) {
-            accumulate_pose6_simd_f32(rows, stride, columns, n, h, b);
+            for (pi, pose) in columns.chunks_exact(6).enumerate() {
+                accumulate_pose6_simd_f32(
+                    rows,
+                    stride,
+                    columns,
+                    n,
+                    &mut h[pose[0] * n..],
+                    &mut b[pose[0]..],
+                    pi,
+                );
+            }
         } else {
             accumulate_chunk_body(std::slice::from_ref(block), n, rows, h, b);
         }
@@ -678,17 +701,111 @@ fn accumulate_chunk<S: Scalar>(
         !accumulate_chunk_body(chunk, n, &mut scratch.rows, &mut scratch.h, &mut scratch.b);
 }
 
+// A column panel owns all six columns of one global pose. Each panel visits
+// landmarks in input order, even when Rayon steals work between panels.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+fn reduce_pose_panels(
+    blocks: &[DenseBlock<'_, f32>],
+    transposed: &mut Vec<(Vec<f32>, usize)>,
+    panels: &mut Vec<Vec<(usize, usize)>>,
+    h: &mut [f32],
+    b: &mut [f32],
+    pool: &rayon::ThreadPool,
+) -> bool {
+    let n = b.len();
+    panels.resize_with(n, Vec::new);
+    for panel in panels.iter_mut() {
+        panel.clear();
+    }
+    for (i, block) in blocks.iter().enumerate() {
+        let columns = block.qr.active_columns();
+        if !is_pose6_blocked(columns) {
+            return false;
+        }
+        for (pi, pose) in columns.chunks_exact(6).enumerate() {
+            panels[pose[0]].push((i, pi));
+        }
+    }
+    let mut jobs = Vec::with_capacity(n / 6);
+    h.fill(0.0);
+    b.fill(0.0);
+    let (mut ht, mut bt) = (&mut *h, &mut *b);
+    let mut end = 0;
+    for (base, panel) in panels.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
+        if base < end {
+            return false;
+        }
+        let (hp, rest_h) = ht[(base - end) * n..].split_at_mut(6 * n);
+        let (bp, rest_b) = bt[base - end..].split_at_mut(6);
+        jobs.push((panel, hp, bp));
+        ht = rest_h;
+        bt = rest_b;
+        end = base + 6;
+    }
+    if transposed.len() < blocks.len() {
+        transposed.resize_with(blocks.len(), Default::default);
+    }
+    let ok = pool.install(|| {
+        if !blocks
+            .par_iter()
+            .zip(transposed.par_iter_mut())
+            .with_min_len(8)
+            .all(|(block, (rows, stride))| {
+                let Some(s) = block.fill_rows_checked(block.qr.active_columns(), rows) else {
+                    return false;
+                };
+                *stride = s;
+                true
+            })
+        {
+            return false;
+        }
+        jobs.into_par_iter().for_each(|(panel, hp, bp)| {
+            for &(i, pi) in panel {
+                let (rows, stride) = &transposed[i];
+                // SAFETY: SIMD checked by caller. Each panel spans six disjoint
+                // columns, and every active row belongs to a validated pose.
+                unsafe {
+                    accumulate_pose6_simd_f32(
+                        rows,
+                        *stride,
+                        blocks[i].qr.active_columns(),
+                        n,
+                        hp,
+                        bp,
+                        pi,
+                    );
+                }
+            }
+        });
+        true
+    });
+    if ok {
+        mirror_lower_to_upper(h, n);
+    }
+    ok
+}
+
 /// Reusable row-transpose scratch. Output buffers remain owned by the caller.
 #[derive(Debug, Clone)]
 pub struct DenseHbWorkspace<S: Scalar> {
     rows: Vec<S>,
     chunks: Vec<ChunkScratch<S>>,
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    transposed: Vec<(Vec<f32>, usize)>,
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    panels: Vec<Vec<(usize, usize)>>,
 }
 impl<S: Scalar> Default for DenseHbWorkspace<S> {
     fn default() -> Self {
         Self {
             rows: Vec::new(),
             chunks: Vec::new(),
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            transposed: Vec::new(),
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            panels: Vec::new(),
         }
     }
 }
@@ -704,8 +821,9 @@ fn mirror_lower_to_upper<S: Copy>(h: &mut [S], n: usize) {
 
 impl<S: Scalar> DenseHbWorkspace<S> {
     /// Accumulate a slice of dense blocks into `h` and `b`, optionally parallelizing across `pool`.
-    /// Splits blocks into a fixed number of chunks, accumulates each chunk into a local `n x n`
-    /// lower-triangle buffer, and merges chunks in fixed order so results are bit-for-bit identical
+    /// Small windows partition by output pose to preserve the serial sum.
+    /// Larger ones split blocks into fixed chunks, accumulate each chunk into a local `n x n`
+    /// lower-triangle buffer, and merge chunks in fixed order so results are bit-for-bit identical
     /// across worker thread counts (D31) without an intermediate per-block scatter buffer.
     pub fn reduce_blocks_into(
         &mut self,
@@ -718,7 +836,7 @@ impl<S: Scalar> DenseHbWorkspace<S> {
         if h.shape() != (n, n) {
             return Err(SqrtBaError::Shape);
         }
-        if blocks.len() < 32 {
+        if blocks.is_empty() {
             return self.reduce_into(blocks.iter().copied(), h, b);
         }
         for block in blocks {
@@ -729,6 +847,28 @@ impl<S: Scalar> DenseHbWorkspace<S> {
                 });
             }
         }
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        #[allow(unsafe_code)]
+        if let Some(tp) = pool.filter(|tp| {
+            (32..200).contains(&blocks.len())
+                && tp.current_num_threads() > 1
+                && kornia_staging_algebra::linalg::simd::has_f32_simd::<S>()
+        }) {
+            // SAFETY: the runtime check verifies S == f32 and SIMD availability.
+            let ok = unsafe {
+                reduce_pose_panels(
+                    std::mem::transmute::<&[DenseBlock<'_, S>], &[DenseBlock<'_, f32>]>(blocks),
+                    &mut self.transposed,
+                    &mut self.panels,
+                    std::slice::from_raw_parts_mut(h.as_mut_ptr().cast(), n * n),
+                    std::slice::from_raw_parts_mut(b.as_mut_ptr().cast(), n),
+                    tp,
+                )
+            };
+            if ok {
+                return Ok(());
+            }
+        }
         let n_chunks = if blocks.len() < 200 { 1 } else { FIXED_CHUNKS };
         let chunk_size = blocks.len().div_ceil(n_chunks);
         let actual_chunks = blocks.len().div_ceil(chunk_size);
@@ -737,7 +877,7 @@ impl<S: Scalar> DenseHbWorkspace<S> {
                 .resize_with(actual_chunks, ChunkScratch::default);
         }
         let active_chunks = &mut self.chunks[..actual_chunks];
-        if let Some(tp) = pool.filter(|tp| tp.current_num_threads() > 1) {
+        if let Some(tp) = pool.filter(|tp| actual_chunks > 1 && tp.current_num_threads() > 1) {
             tp.install(|| {
                 blocks
                     .par_chunks(chunk_size)
@@ -1056,5 +1196,29 @@ mod tests {
             .map(|(q, d)| DenseBlock::new_compact(q, d))
             .collect();
         check_reduce_blocks(width, &blocks);
+        // Windows below the four-chunk boundary must preserve the single left fold.
+        let repeated: Vec<_> = blocks.iter().copied().cycle().take(199).collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for size in [17, 31, 32, 199] {
+            let (mut h, mut b) = (DMatrix::zeros(width, width), DVector::zeros(width));
+            let (mut expected_h, mut expected_b) = (h.clone(), b.clone());
+            let mut workspace = DenseHbWorkspace::default();
+            workspace
+                .reduce_into(
+                    repeated[..size].iter().copied(),
+                    &mut expected_h,
+                    &mut expected_b,
+                )
+                .unwrap();
+            workspace
+                .reduce_blocks_into(&repeated[..size], &mut h, &mut b, Some(&pool))
+                .unwrap();
+            for (v, expected) in h.iter().chain(&b).zip(expected_h.iter().chain(&expected_b)) {
+                assert_eq!(v.to_bits(), expected.to_bits());
+            }
+        }
     }
 }

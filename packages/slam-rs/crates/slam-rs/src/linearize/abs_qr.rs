@@ -113,7 +113,7 @@ pub struct LinearizationAbsQR<S: Scalar> {
     /// index rather than a pointer. The `(host, target)` -> slot map that
     /// builds it is a local in [`Self::new`]: nothing needs it once the blocks
     /// have their indices.
-    rel_pose_pairs: Vec<(TimeCamId, TimeCamId)>,
+    rel_pose_pairs: Vec<(TimeCamId, TimeCamId, usize, usize)>,
     rel_pose_lin: Vec<RelPoseLin<S>>,
     /// True once `d_rel_d_h` and `d_rel_d_t` have been computed at a frozen linearization point.
     rel_pose_jac_cached: Vec<bool>,
@@ -147,7 +147,7 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         let n_tcids = n_frames * n_cams;
         // Flat O(1) `(host_tcid, target_tcid) -> rel_pose_idx` table replaces per-obs BTreeMap walks.
         let mut rel_pose_table: Vec<u32> = vec![u32::MAX; n_tcids * n_tcids];
-        let mut rel_pose_pairs: Vec<(TimeCamId, TimeCamId)> = Vec::new();
+        let mut rel_pose_pairs: Vec<(TimeCamId, TimeCamId, usize, usize)> = Vec::new();
         let tcid_slot = |tcid: TimeCamId| -> Option<usize> {
             let f = aom.slot(tcid.frame_id)?;
             (tcid.cam_id < n_cams).then_some(f * n_cams + tcid.cam_id)
@@ -172,7 +172,12 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                             let entry = &mut rel_pose_table[row_off + t_slot];
                             if *entry == u32::MAX {
                                 *entry = rel_pose_pairs.len() as u32;
-                                rel_pose_pairs.push((lm.host_kf_id, tcid_t));
+                                rel_pose_pairs.push((
+                                    lm.host_kf_id,
+                                    tcid_t,
+                                    h_slot / n_cams,
+                                    t_slot / n_cams,
+                                ));
                             }
                         }
                     }
@@ -335,20 +340,16 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         // 1. Relative poses; resolve each frame state once into a dense array by aom slot.
         let mut frame_states_cache: Vec<Option<crate::types::PoseStateWithLin<S>>> =
             vec![None; self.aom.items()];
-        let mut get_state =
-            |frame_id: FrameId| -> Result<crate::types::PoseStateWithLin<S>, LinearizeError> {
-                match self.aom.slot(frame_id) {
-                    Some(s) => match frame_states_cache[s] {
-                        Some(st) => Ok(st),
-                        None => {
-                            let st = estimator.get_pose_state_with_lin(frame_id)?;
-                            frame_states_cache[s] = Some(st);
-                            Ok(st)
-                        }
-                    },
-                    None => Ok(estimator.get_pose_state_with_lin(frame_id)?),
-                }
-            };
+        let mut get_state = |frame_id: FrameId,
+                             slot: usize|
+         -> Result<crate::types::PoseStateWithLin<S>, LinearizeError> {
+            if let Some(state) = frame_states_cache[slot] {
+                return Ok(state);
+            }
+            let state = estimator.get_pose_state_with_lin(frame_id)?;
+            frame_states_cache[slot] = Some(state);
+            Ok(state)
+        };
         let get_cam = |cam_id: usize| -> Result<&Se3<S>, LinearizeError> {
             estimator
                 .calib
@@ -359,7 +360,7 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                     camera_count: estimator.calib.t_i_c.len(),
                 })
         };
-        for (i, ((tcid_h, tcid_t), rpl)) in self
+        for (i, ((tcid_h, tcid_t, h_slot, t_slot), rpl)) in self
             .rel_pose_pairs
             .iter()
             .zip(self.rel_pose_lin.iter_mut())
@@ -371,8 +372,8 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                 rpl.d_rel_d_t = Matrix6::zeros();
                 continue;
             }
-            let state_h = get_state(tcid_h.frame_id)?;
-            let state_t = get_state(tcid_t.frame_id)?;
+            let state_h = get_state(tcid_h.frame_id, *h_slot)?;
+            let state_t = get_state(tcid_t.frame_id, *t_slot)?;
             let t_i_c_h = get_cam(tcid_h.cam_id)?;
             let t_i_c_t = get_cam(tcid_t.cam_id)?;
 
@@ -603,7 +604,18 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         estimator: &BundleAdjustmentBase<S>,
         pool: Option<&WorkPool>,
     ) -> Result<(S, usize), BaError> {
-        let landmarks = estimator.lmdb.landmarks();
+        // Every target sees the same updated landmark. Unproject it once
+        // per trial and keep only the four coefficients used by projection.
+        let points: Vec<[S; 4]> = estimator
+            .lmdb
+            .landmarks()
+            .iter()
+            .map(|lm| {
+                let [x, y, z, _] =
+                    kornia_staging_3d::pose::stereographic_unproject(lm.direction.into());
+                [x, y, z, lm.inv_dist]
+            })
+            .collect();
         let cameras = estimator.cameras();
         let huber = estimator.huber_thresh;
         let obs_std = estimator.obs_std_dev;
@@ -614,15 +626,12 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                 let t_t_h = estimator.rel_pose_matrix(host.tcid_h, *tcid_t)?;
                 let cam = &cameras[tcid_t.cam_id];
                 for &(slot, pixel) in obs_list {
-                    let kpt_pos = &landmarks[slot];
-                    let point =
-                        kornia_staging_3d::pose::stereographic_unproject(kpt_pos.direction.into());
-                    let idist = kpt_pos.inv_dist;
+                    let point = points[slot];
                     let p3 = std::array::from_fn(|r| {
                         t_t_h[(r, 0)] * point[0]
                             + t_t_h[(r, 1)] * point[1]
                             + t_t_h[(r, 2)] * point[2]
-                            + t_t_h[(r, 3)] * idist
+                            + t_t_h[(r, 3)] * point[3]
                     });
                     if let Ok(proj) = cam.inner.project(p3) {
                         let res = Vector2::new(proj[0] - pixel[0], proj[1] - pixel[1]);
@@ -688,6 +697,7 @@ impl<S: Scalar> LinearizationAbsQR<S> {
             tp.install(|| {
                 blocks
                     .par_iter()
+                    .with_min_len(16)
                     .map(|block| block.compute_back_substitute(pose_inc, pose_inc_is_finite))
                     .collect()
             })

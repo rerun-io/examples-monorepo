@@ -301,6 +301,7 @@ pub fn marginalize_with_pool<S: Scalar>(
     }
     let all_finite: bool = q2jp.iter().all(|v| v.is_finite());
 
+    let finite_system = all_finite && q2r.iter().all(|v| v.is_finite());
     let mut col_spans: Vec<(usize, usize)> = if all_finite && rows > 0 {
         q2jp.as_slice().chunks_exact(rows).map(nz_span).collect()
     } else {
@@ -320,8 +321,8 @@ pub fn marginalize_with_pool<S: Scalar>(
             if total_rank >= rows {
                 break;
             }
-            let (base, remaining_rows, remaining_cols) =
-                (total_rank, rows - total_rank, cols - k - 1);
+            let base = total_rank;
+            let remaining_cols = cols - k - 1;
 
             if all_finite && col_spans[k].1 <= base {
                 if k + 1 == marg_size {
@@ -330,8 +331,17 @@ pub fn marginalize_with_pool<S: Scalar>(
                 continue;
             }
 
+            // A zero suffix contributes nothing to the axis norm or residual
+            // dot. Keep complete eight-lane groups so the reduction order
+            // matches the full column, including its scalar remainder.
+            let end = if finite_system {
+                align8(base, col_spans[k].1, base, rows).1
+            } else {
+                rows
+            };
+            let remaining_rows = end - base;
             let (h_coeff, beta) = make_householder_unchecked(
-                &q2jp.as_slice()[k * rows + base..(k + 1) * rows],
+                &q2jp.as_slice()[k * rows + base..k * rows + end],
                 &mut essential,
             );
 
@@ -406,17 +416,16 @@ pub fn marginalize_with_pool<S: Scalar>(
     let keep_valid_rows: usize = (total_rank - marg_rank).max(1);
     let mut h: DMatrix<S> = DMatrix::zeros(keep_valid_rows, keep_size);
     let mut b: DVector<S> = DVector::zeros(keep_valid_rows);
-    for i in 0..keep_valid_rows {
-        let row: usize = marg_rank + i;
-        // If marginalized variables exhaust the rank, leave the minimum output row zero:
-        // no remaining constraint acts on kept variables.
-        if row >= rows {
-            break;
-        }
+    // Copy contiguous column slices. If marginalization consumed all
+    // rows, the minimum output row stays zero.
+    let count = keep_valid_rows.min(rows - marg_rank);
+    if count != 0 {
         for j in 0..keep_size {
-            h[(i, j)] = q2jp[(row, marg_size + j)];
+            let start = (marg_size + j) * rows + marg_rank;
+            h.column_mut(j).as_mut_slice()[..count]
+                .copy_from_slice(&q2jp.as_slice()[start..start + count]);
         }
-        b[i] = q2r[row];
+        b.as_mut_slice()[..count].copy_from_slice(&q2r.as_slice()[marg_rank..marg_rank + count]);
     }
 
     Ok(ReducedSystem { h, b })

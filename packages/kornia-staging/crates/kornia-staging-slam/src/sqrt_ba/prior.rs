@@ -214,6 +214,24 @@ impl<'a, S: Scalar> PriorLinearization<'a, S> {
             self.error_from_displacement(h_delta)
         })
     }
+    /// Add Jᵀ(J delta + r) when the caller already holds the frozen JᵀJ.
+    /// The destination must cover the prior prefix.
+    pub fn add_rhs(&self, b: &mut DVector<S>) {
+        let rows = self.j.nrows();
+        with_zero_buf(rows, S::zero(), |rhs| {
+            self.displacement_into(rhs);
+            for (v, &r) in rhs.iter_mut().zip(self.residual.iter()) {
+                *v = r + *v;
+            }
+            for (dst, col) in b.as_mut_slice()[..self.j.ncols()]
+                .iter_mut()
+                .zip(self.j.column_iter())
+            {
+                *dst += dot(col.as_slice(), rhs);
+            }
+        });
+    }
+
     /// Add the prior normal equations into an already-validated destination and return its cost.
     /// The caller guarantees room for the prior columns in both matrix dimensions
     /// and the vector. The destination need not be square.
@@ -353,6 +371,9 @@ mod tests {
         assert!(PriorLinearization::new(&j, &DVector::zeros(1), &delta).is_err());
         let prior = PriorLinearization::new(&j, &r, &delta).unwrap();
         assert_eq!(prior.error(), 24.0);
+        let mut rhs = DVector::repeat(2, 1.0);
+        prior.add_rhs(&mut rhs);
+        assert_eq!(rhs.as_slice(), &[26.0, 1.0]);
         assert_eq!(prior.model_cost_change(&DVector::repeat(1, -1.0)), 18.5);
     }
 }

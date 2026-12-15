@@ -378,7 +378,10 @@ unsafe fn accumulate_compact_qj_simd_f32(
         a1.store(qp.add(r + 8));
         r += 16;
     }
-    if r + 8 <= m {
+    // Overlap the final vector with the previous one if necessary.
+    // Repeated lanes overwrite identical results in the same column order.
+    while r < m && m >= 8 {
+        r = r.min(m - 8);
         let (mut a0, mut col_ptr) = (F32x8::zero(), compact.add(r));
         for &x in xs {
             a0 = F32x8::load(col_ptr).mul_add(F32x8::splat(x), a0);
@@ -387,7 +390,8 @@ unsafe fn accumulate_compact_qj_simd_f32(
         a0.store(qp.add(r));
         r += 8;
     }
-    if r + 4 <= m {
+    while r < m && m >= 4 {
+        r = r.min(m - 4);
         let (mut a0, mut col_ptr) = (F32x4::zero(), compact.add(r));
         for &x in xs {
             a0 = F32x4::load(col_ptr).mul_add(F32x4::splat(x), a0);

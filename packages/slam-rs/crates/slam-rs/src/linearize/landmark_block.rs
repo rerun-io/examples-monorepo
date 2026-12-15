@@ -148,7 +148,6 @@ impl<S: Scalar> LandmarkBlock<S> {
             })?;
 
         let mut observations: Vec<BlockObservation<S>> = Vec::with_capacity(lm.obs.len());
-        let mut obs_abs_t: Vec<usize> = Vec::with_capacity(lm.obs.len());
         let mut active_poses: Vec<usize> = Vec::with_capacity(lm.obs.len() + 1);
         for (&tcid_t, &pixel) in &lm.obs {
             let (rel_pose, abs_t_idx): (Option<usize>, usize) = match aom.get(tcid_t.frame_id) {
@@ -161,19 +160,20 @@ impl<S: Scalar> LandmarkBlock<S> {
                             target_cam: tcid_t.cam_id,
                         },
                     )?;
-                    active_poses.push(abs_h_idx);
+                    if active_poses.is_empty() {
+                        active_poses.push(abs_h_idx);
+                    }
                     active_poses.push(idx);
                     (Some(rp), idx)
                 }
                 None => (None, 0),
             };
-            obs_abs_t.push(abs_t_idx);
             observations.push(BlockObservation {
                 tcid_t,
                 pixel,
                 rel_pose,
                 local_h_slot: 0,
-                local_t_slot: 0,
+                local_t_slot: abs_t_idx,
             });
         }
 
@@ -209,10 +209,11 @@ impl<S: Scalar> LandmarkBlock<S> {
             }
         };
         let local_h_slot = slot_of(abs_h_idx);
-        for (obs, &abs_t_idx) in observations.iter_mut().zip(&obs_abs_t) {
+        // Resolve the temporary absolute offsets in place.
+        for obs in &mut observations {
             if obs.rel_pose.is_some() {
                 obs.local_h_slot = local_h_slot;
-                obs.local_t_slot = slot_of(abs_t_idx);
+                obs.local_t_slot = slot_of(obs.local_t_slot);
             }
         }
 
@@ -535,7 +536,7 @@ impl<S: Scalar> LandmarkBlock<S> {
     pub(super) fn dense_block(&self) -> DenseBlock<'_, S> {
         match &self.full {
             Some(full) => DenseBlock::new(&self.qr, full.as_slice()),
-            None => DenseBlock::new_compact(&self.qr, &self.compact),
+            None => DenseBlock::new_compact(&self.qr, &self.compact).undamped(),
         }
     }
 

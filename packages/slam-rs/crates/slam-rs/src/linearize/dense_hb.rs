@@ -31,17 +31,9 @@ impl<S: Scalar> DenseSystem<S> {
             self.b = DVector::zeros(n);
         }
         let tp = pool.and_then(crate::frontend::parallel::WorkPool::thread_pool);
-        if blocks.len() >= 32 {
-            let dense_blocks: Vec<_> = blocks.iter().map(LandmarkBlock::dense_block).collect();
-            self.numerical
-                .reduce_blocks_into(&dense_blocks, &mut self.h, &mut self.b, tp)?;
-        } else {
-            self.numerical.reduce_into(
-                blocks.iter().map(LandmarkBlock::dense_block),
-                &mut self.h,
-                &mut self.b,
-            )?;
-        }
+        let dense_blocks: Vec<_> = blocks.iter().map(LandmarkBlock::dense_block).collect();
+        self.numerical
+            .reduce_blocks_into(&dense_blocks, &mut self.h, &mut self.b, tp)?;
         Ok((&mut self.h, &mut self.b))
     }
     pub(super) fn into_result(self) -> (DMatrix<S>, DVector<S>) {

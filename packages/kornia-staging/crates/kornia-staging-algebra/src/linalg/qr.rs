@@ -80,6 +80,31 @@ pub(crate) unsafe fn apply_householder_simd_f32(
     cols: usize,
     stride: usize,
 ) {
+    // The three landmark reflectors typically have 4..12 live rows.
+    // Constant lengths let LLVM unroll the SIMD remainder and fold.
+    macro_rules! specialize {
+        ($($n:literal),*) => {
+            match rows {
+                $($n => reflect_panel::<$n>(mat, ax, rows, cols, stride),)*
+                _ => reflect_panel::<0>(mat, ax, rows, cols, stride),
+            }
+        };
+    }
+    specialize!(4, 5, 6, 7, 8, 9, 10, 11, 12);
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+#[inline]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+unsafe fn reflect_panel<const N: usize>(
+    mat: *mut f32,
+    ax: *const f32,
+    rows: usize,
+    cols: usize,
+    stride: usize,
+) {
+    let rows = if N == 0 { rows } else { N };
     use super::simd::{F32x4, F32x8};
     let mut col = 0usize;
     while col + 4 <= cols {

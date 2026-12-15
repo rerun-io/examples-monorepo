@@ -14,6 +14,7 @@ use kornia_staging_algebra::Scalar;
 use kornia_staging_sensors::imu::CombinedImuSample;
 use kornia_staging_sensors::imu::IntegratedImuMeasurement;
 use std::collections::BTreeMap;
+use std::ops::AddAssign;
 
 use kornia_staging_algebra::optim::solvers::solve_scaled_damped;
 use nalgebra::{DMatrix, DVector, Vector3};
@@ -248,6 +249,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         let accel_bias_weight: Vector3<S> = imu_lin.accel_bias_weight_sqrt.map(|w| w * w);
 
         let mut it: i32 = 0;
+        let mut prior_h: Option<DMatrix<S>> = None;
         let mut termination: Option<LmTermination> = None;
 
         while it <= config.vio_max_iterations && termination.is_none() {
@@ -261,7 +263,24 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             // A rejected trial restores the state and leaves the factors unchanged.
             // Assemble once; retries change only damping and solve scratch.
             let mark: std::time::Instant = std::time::Instant::now();
-            let (h, b) = lqr.get_dense_h_b_into_with_pool(ba, &inputs, dense, pool)?;
+            // The prior Jacobian is frozen for this window. Keep its normal
+            // matrix separate so every iteration adds it after vision and IMU.
+            let without_prior = LinearizationInputs {
+                marg: None,
+                ..inputs
+            };
+            let (h, b) = lqr.get_dense_h_b_into_with_pool(ba, &without_prior, dense, pool)?;
+            let width = marg_data.order.total_size();
+            let frozen = if let Some(frozen) = &prior_h {
+                let delta = ba.compute_delta(&marg_data.order)?;
+                crate::ba_base::marg_prior(marg_data, &delta)?.add_rhs(b);
+                frozen
+            } else {
+                let mut frozen = DMatrix::zeros(width, width);
+                ba.linearize_marg_prior(marg_data, &aom, &mut frozen, b)?;
+                prior_h.insert(frozen)
+            };
+            h.view_mut((0, 0), (width, width)).add_assign(frozen);
             // The reduced system is the ordering's: every `(idx, size)` in
             // `aom` is a block of it, and every frame of the two maps has
             // an entry, because `aom` was built from those maps above and

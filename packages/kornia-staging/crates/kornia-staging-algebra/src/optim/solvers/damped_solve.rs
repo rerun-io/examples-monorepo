@@ -67,6 +67,45 @@ unsafe fn sub_rank4_simd(dst: *mut f64, s4: [*const f64; 4], l4: [f64; 4], rem: 
     i
 }
 
+// Apply all previous pivots to four adjacent columns at once. The first
+// few lanes above the diagonal are scratch. Each live entry still sees
+// the same k-ordered sequence of separate products and subtractions.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx512f")]
+unsafe fn update_panel(a: *mut f64, n: usize, j: usize) {
+    use std::arch::x86_64::*;
+    let mut row = j;
+    while row < n {
+        let mut acc = [[_mm512_setzero_pd(); 3]; 4];
+        let masks: [u8; 3] =
+            std::array::from_fn(|i| ((1u16 << n.saturating_sub(row + i * 8).min(8)) - 1) as u8);
+        for (t, col) in acc.iter_mut().enumerate() {
+            for (i, v) in col.iter_mut().enumerate() {
+                *v = _mm512_maskz_loadu_pd(masks[i], a.add((j + t) * n + row).wrapping_add(i * 8));
+            }
+        }
+        for k in 0..j {
+            let src = a.add(k * n);
+            // k < j <= n-4, so a full load may extend into the next
+            // column, but always remains inside this n by n allocation.
+            let x: [_; 3] = std::array::from_fn(|i| _mm512_loadu_pd(src.add(row + i * 8)));
+            for (t, col) in acc.iter_mut().enumerate() {
+                let c = _mm512_set1_pd(*src.add(j + t));
+                for (v, x) in col.iter_mut().zip(x) {
+                    *v = _mm512_sub_pd(*v, _mm512_mul_pd(c, x));
+                }
+            }
+        }
+        for (t, col) in acc.iter().enumerate() {
+            for (i, &v) in col.iter().enumerate() {
+                _mm512_mask_storeu_pd(a.add((j + t) * n + row).wrapping_add(i * 8), masks[i], v);
+            }
+        }
+        row += 24;
+    }
+}
+
 #[allow(unsafe_code)]
 #[inline(always)]
 fn cholesky_solve_body<const USE_SIMD: bool>(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
@@ -74,10 +113,25 @@ fn cholesky_solve_body<const USE_SIMD: bool>(a: &mut [f64], rhs: &mut [f64], n: 
     let (ap, rp) = (a.as_mut_ptr(), rhs.as_mut_ptr());
     // SAFETY: bounds `n * n` and `n` are asserted above; all offsets stay in `0..n*n` / `0..n`.
     unsafe {
+        #[cfg(target_arch = "x86_64")]
+        let mut first_pivot = 0;
+        #[cfg(not(target_arch = "x86_64"))]
+        let first_pivot = 0;
+        #[cfg(target_arch = "x86_64")]
+        let panels = USE_SIMD && n >= 32 && std::is_x86_feature_detected!("avx512f");
         for j in 0..n {
+            #[cfg(target_arch = "x86_64")]
+            if panels && j % 4 == 0 && j > 0 {
+                first_pivot = 0;
+                if j + 4 <= n {
+                    // SAFETY: AVX-512F detected above, n >= 32, j..j+4 in range.
+                    update_panel(ap, n, j);
+                    first_pivot = j;
+                }
+            }
             let col_j = j * n;
             let mut diag = *ap.add(col_j + j);
-            for k in 0..j {
+            for k in first_pivot..j {
                 let l_jk = *ap.add(k * n + j);
                 diag -= l_jk * l_jk;
             }
@@ -88,7 +142,7 @@ fn cholesky_solve_body<const USE_SIMD: bool>(a: &mut [f64], rhs: &mut [f64], n: 
             *ap.add(col_j + j) = l_jj;
             let inv_l_jj = 1.0 / l_jj;
             let (rem, dst) = (n - (j + 1), ap.add(col_j + j + 1));
-            let mut k = 0usize;
+            let mut k = first_pivot;
             while k + 4 <= j {
                 let l4 = std::array::from_fn::<_, 4, _>(|t| *ap.add((k + t) * n + j));
                 let s4 =
@@ -307,6 +361,31 @@ pub fn solve_scaled_damped<S: Scalar>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn panel_tails_match_scalar_cholesky() {
+        for n in [32, 33, 58, 75, 87, 96] {
+            // Unit diagonal and zero damping make scaling the identity.
+            let h = DMatrix::from_fn(n, n, |i, j| {
+                if i == j {
+                    1.0
+                } else {
+                    ((i + j) % 17) as f64 * 0.0005
+                }
+            });
+            let b = DVector::from_fn(n, |i, _| i as f64 - 3.0);
+            let mut expected = b.clone();
+            let mut lower = h.clone();
+            assert!(cholesky_solve_body::<false>(
+                lower.as_mut_slice(),
+                expected.as_mut_slice(),
+                n
+            ));
+            let mut actual = DVector::zeros(n);
+            assert_eq!(solve_scaled_damped(&h, &b, 0.0, 0.0, &mut actual), Ok(()));
+            assert_eq!(actual, expected);
+        }
+    }
+
     #[test]
     fn mismatched_shapes_preserve_the_output() {
         for (rows, cols, rhs, output) in [(0, 0, 0, 0), (2, 3, 2, 2), (2, 2, 3, 3), (2, 2, 2, 3)] {
