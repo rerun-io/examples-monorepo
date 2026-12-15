@@ -2743,9 +2743,11 @@ CORE_CDYLIB = "lib_core.so"
 # C dependencies compile with the env's gcc: see [feature.canonical-viewer.target.linux-64.activation.env].
 [feature.slam-rs.target.linux-64.activation.env]
 CC_x86_64_unknown_linux_gnu = "x86_64-conda-linux-gnu-cc"
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-Wl,--build-id=sha1"
 
 [feature.slam-rs.target.linux-aarch64.activation.env]
 CC_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-cc"
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-Wl,--build-id=sha1"
 
 # macOS writes the cdylib as `lib_core.dylib`; the import name keeps the `.so`
 # suffix, which is what CPython looks for on macOS as well as on Linux. A
@@ -2923,6 +2925,8 @@ sysroot_linux-aarch64 = "2.34.*"
 
 [feature.robocap-cross.activation.env]
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "aarch64-conda-linux-gnu-gcc"
+# CubeCL keys its kernel cache on the GNU build-id; robocap-recorder/scripts/build-arm.sh replaces it (CARGO_ENCODED_RUSTFLAGS, no GPU).
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-Wl,--build-id=sha1"
 CC_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-gcc"
 CXX_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-g++"
 
@@ -3814,6 +3818,12 @@ robocap-live = { path = "packages/robocap-live", editable = true }
 PACKAGE_DIR = "packages/robocap-live"
 PYREFLY_TARGET = "robocap_live tools/apps tests"
 
+[feature.robocap-live.target.linux-64.activation.env]
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-Wl,--build-id=sha1"
+
+[feature.robocap-live.target.linux-aarch64.activation.env]
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-Wl,--build-id=sha1"
+
 # cargo never runs during `pixi lock`/`pixi install`: the extension is built here and dropped beside the Python sources
 # (the slam-rs-build pattern). robocap-live path-depends on slam-rs, whose shared CubeCL patches kornia-staging-patch-deps
 # prepares.
@@ -3992,6 +4002,12 @@ tyro = ">=0.9.1,<0.10"
 [feature.kornia-staging.activation.env]
 PACKAGE_DIR = "packages/kornia-staging"
 PYREFLY_TARGET = "scripts tests"
+
+[feature.kornia-staging.target.linux-64.activation.env]
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-Wl,--build-id=sha1"
+
+[feature.kornia-staging.target.linux-aarch64.activation.env]
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-Wl,--build-id=sha1"
 
 [feature.kornia-staging.tasks.kornia-staging-patch-deps]
 cmd = "python -m scripts.prepare_patched_deps"
