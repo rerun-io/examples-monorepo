@@ -145,20 +145,32 @@ unsafe fn reflect_cols_simd_f32(
     let (end_row, len, ncols) = (start_row + axis.len(), axis.len(), data.len() / rows);
     let (base_ptr, ax_base) = (data.as_mut_ptr(), axis.as_ptr());
     let mut c = 0usize;
+    // A span reaching both edge groups already uses the entire aligned
+    // dot range. Include it in the panel even if a few edge entries are zero.
+    let first_end = (start_row + 8).min(end_row);
+    let last_start = start_row + ((len - 1) & !7);
     while c < ncols {
         // Dispatch once per contiguous run of dense panels. Sparse columns
         // still use their individually aligned dot ranges below.
         let mut stop = c;
         while stop + 4 <= ncols
             && spans.as_deref().is_none_or(|s| {
-                s[stop..stop + 4]
-                    .iter()
-                    .all(|&(lo, hi)| lo <= start_row && hi >= end_row)
+                s[stop..stop + 4].iter().fold(true, |ok, &(lo, hi)| {
+                    ok & (lo < first_end) & (hi > last_start)
+                })
             })
         {
             stop += 4;
         }
         if stop != c {
+            // Spans are conservative bounds. A zero dot can leave the
+            // newly included entries zero, but never changes their values.
+            if let Some(s) = spans.as_deref_mut() {
+                for (lo, hi) in &mut s[c..stop] {
+                    *lo = (*lo).min(start_row);
+                    *hi = (*hi).max(end_row);
+                }
+            }
             crate::linalg::qr::apply_householder_simd_f32(
                 base_ptr.add(c * rows + start_row),
                 ax_base,
@@ -560,6 +572,40 @@ mod tests {
         let prior = reduce(96);
         for rows in 97..=113 {
             assert_eq!(reduce(rows), prior);
+        }
+    }
+
+    #[test]
+    fn panel_updates_match_isolated_columns_at_span_edges() {
+        // Interleaved zero columns do not advance the rank. They prevent
+        // four live columns from sharing a panel, giving a single-column
+        // reference with exactly the same reflectors and residual.
+        for rows in 297..=305 {
+            let reduce = |spacing: usize| {
+                let cols = 1 + 8 * spacing;
+                let h = DMatrix::from_fn(rows, cols, |r, c| {
+                    let j = c / spacing;
+                    if !c.is_multiple_of(spacing) || r < j % 8 || r >= rows - (j * 3) % 8 {
+                        0.0f32
+                    } else {
+                        ((r * (13 + j) + j * 7) % 101) as f32 / 17. - 3.
+                    }
+                });
+                let b = DVector::from_fn(rows, |r, _| r as f32 / 11.);
+                marginalize(h, b, &(1..cols).collect(), &[0].into_iter().collect()).unwrap()
+            };
+            let dense = reduce(1);
+            let isolated = reduce(2);
+            assert_eq!(dense.h.shape(), (8, 8));
+            for c in 0..8 {
+                assert!(dense
+                    .h
+                    .column(c)
+                    .iter()
+                    .zip(isolated.h.column(c * 2 + 1).iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+            assert_eq!(dense.b.map(f32::to_bits), isolated.b.map(f32::to_bits));
         }
     }
 

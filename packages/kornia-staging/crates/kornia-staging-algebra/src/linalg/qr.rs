@@ -80,6 +80,15 @@ pub(crate) unsafe fn apply_householder_simd_f32(
     cols: usize,
     stride: usize,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if rows >= 64 && cols >= 4 && std::is_x86_feature_detected!("avx512f") {
+        let full = cols & !3;
+        reflect_wide(mat, ax, rows, full, stride);
+        if full < cols {
+            reflect_panel::<0>(mat.add(full * stride), ax, rows, cols - full, stride);
+        }
+        return;
+    }
     // The three landmark reflectors typically have 2..24 live rows.
     // Constant lengths let LLVM unroll the SIMD remainder and fold.
     macro_rules! specialize {
@@ -95,8 +104,67 @@ pub(crate) unsafe fn apply_householder_simd_f32(
     );
 }
 
+// Keep the dot and update in the same AVX-512 function for a whole run of
+// dense panels. Products may widen, but each eight-lane sum must consume
+// the low half first, then the high half (no reassociation or FMA).
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx512f")]
+unsafe fn reflect_wide(mat: *mut f32, ax: *const f32, rows: usize, cols: usize, stride: usize) {
+    use super::simd::{F32x4, F32x8};
+    use std::arch::x86_64::*;
+    for c in (0..cols).step_by(4) {
+        let cs: [_; 4] = std::array::from_fn(|j| mat.add((c + j) * stride));
+        let mut acc = [_mm256_setzero_ps(); 4];
+        let mut i = 0;
+        while i + 16 <= rows {
+            let x = _mm512_loadu_ps(ax.add(i));
+            for j in 0..4 {
+                let p = _mm512_mul_ps(x, _mm512_loadu_ps(cs[j].add(i)));
+                acc[j] = _mm256_add_ps(acc[j], _mm512_castps512_ps256(p));
+                acc[j] = _mm256_add_ps(
+                    acc[j],
+                    _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(p))),
+                );
+            }
+            i += 16;
+        }
+        if i + 8 <= rows {
+            let x = _mm256_loadu_ps(ax.add(i));
+            for j in 0..4 {
+                acc[j] = _mm256_add_ps(acc[j], _mm256_mul_ps(x, _mm256_loadu_ps(cs[j].add(i))));
+            }
+            i += 8;
+        }
+        let mut d = fold_four(
+            [0.; 4],
+            acc.map(|v| F32x8::load(&v as *const _ as *const f32).fold_sum_4()),
+        );
+        if i + 4 <= rows {
+            let x = F32x4::load(ax.add(i));
+            d = fold_four(d, cs.map(|p| x.mul(F32x4::load(p.add(i)))));
+            i += 4;
+        }
+        while i < rows {
+            for j in 0..4 {
+                d[j] += *ax.add(i) * *cs[j].add(i);
+            }
+            i += 1;
+        }
+        let f = d.map(|v| v * -2.);
+        if f.iter().all(|&v| v != 0.) {
+            update_panel_wide(cs, ax, f, rows);
+        } else {
+            for j in 0..4 {
+                if f[j] != 0. {
+                    axpy_simd_f32(cs[j], ax, f[j], rows);
+                }
+            }
+        }
+    }
+}
+
 // The trailing panel in marginalization can be hundreds of rows tall.
-// Only the update can widen to sixteen lanes without regrouping the dot.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx512f")]
@@ -132,37 +200,12 @@ unsafe fn update_panel_wide(cs: [*mut f32; 4], ax: *const f32, f: [f32; 4], rows
 #[allow(unsafe_code)]
 #[inline]
 unsafe fn fold_four(sums: [f32; 4], columns: [super::simd::F32x4; 4]) -> [f32; 4] {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::*;
-        let [mut a, mut b, mut c, mut d] = columns.map(|v| _mm_loadu_ps(v.to_array().as_ptr()));
-        _MM_TRANSPOSE4_PS(&mut a, &mut b, &mut c, &mut d);
-        let mut acc = _mm_loadu_ps(sums.as_ptr());
-        for row in [a, b, c, d] {
-            acc = _mm_add_ps(acc, row);
-        }
-        let mut out = [0.; 4];
-        _mm_storeu_ps(out.as_mut_ptr(), acc);
-        out
+    use super::simd::F32x4;
+    let mut acc = F32x4::load(sums.as_ptr());
+    for row in F32x4::transpose(columns) {
+        acc = acc.add(row);
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        use std::arch::aarch64::*;
-        let [a, b, c, d] = columns.map(|v| vld1q_f32(v.to_array().as_ptr()));
-        let (ac, bd) = (vzipq_f32(a, c), vzipq_f32(b, d));
-        let mut acc = vld1q_f32(sums.as_ptr());
-        for row in [
-            vzip1q_f32(ac.0, bd.0),
-            vzip2q_f32(ac.0, bd.0),
-            vzip1q_f32(ac.1, bd.1),
-            vzip2q_f32(ac.1, bd.1),
-        ] {
-            acc = vaddq_f32(acc, row);
-        }
-        let mut out = [0.; 4];
-        vst1q_f32(out.as_mut_ptr(), acc);
-        out
-    }
+    acc.to_array()
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -212,12 +255,6 @@ unsafe fn reflect_panel<const N: usize>(
         }
         let f = d.map(|v| v * -2.0f32);
         if f.iter().all(|&v| v != 0.0) {
-            #[cfg(target_arch = "x86_64")]
-            if N == 0 && rows >= 64 && std::is_x86_feature_detected!("avx512f") {
-                update_panel_wide(cs, ax, f, rows);
-                col += 4;
-                continue;
-            }
             let vf8 = [
                 F32x8::splat(f[0]),
                 F32x8::splat(f[1]),
@@ -376,7 +413,7 @@ mod tests {
         fn check<S: Scalar>() {
             use nalgebra::linalg::{givens::GivensRotation, householder::reflection_axis_mut};
             use nalgebra::{DMatrix, DVector, Reflection, Unit, Vector2};
-            for rows in 1..=72 {
+            for rows in (1..=72).chain(297..=313) {
                 let input = DVector::from_iterator(
                     rows,
                     (0..rows).map(|i| S::from_literal((i as f64 + 0.7).sin())),
@@ -387,7 +424,7 @@ mod tests {
                 let result = make_householder_unchecked(input.as_slice(), &mut axis);
                 assert_eq!(result, (active, beta));
                 assert_eq!(axis, reference_axis.as_slice());
-                let mut reference = DMatrix::from_fn(rows, 5, |r, c| {
+                let mut reference = DMatrix::from_fn(rows, 9, |r, c| {
                     S::from_literal((r as f64 + c as f64 * 0.3).cos())
                 });
                 let mut actual = reference.clone();
@@ -395,7 +432,7 @@ mod tests {
                     Reflection::new(Unit::new_unchecked(reference_axis), S::zero())
                         .reflect(&mut reference);
                 }
-                apply_householder_unchecked(actual.as_mut_slice(), rows, 5, rows, &axis, active);
+                apply_householder_unchecked(actual.as_mut_slice(), rows, 9, rows, &axis, active);
                 for (a, b) in actual.iter().zip(reference.iter()) {
                     assert_eq!(a.to_f64().to_bits(), b.to_f64().to_bits());
                 }

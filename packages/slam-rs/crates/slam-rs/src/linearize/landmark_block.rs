@@ -92,6 +92,26 @@ pub fn compute_error_weight<S: Scalar>(
     }
 }
 
+// Store the two Jacobians in the lane order used by the two residuals.
+// One image pair typically serves many landmarks. Its lower-left block is zero.
+pub(super) type PoseProducts<S> = [nalgebra::Vector4<S>; 27];
+
+#[inline]
+fn pose_term<S: Scalar>(rel: &RelPoseLin<S>, i: usize) -> nalgebra::Vector4<S> {
+    let (k, col) = if i < 9 {
+        (i % 3, i / 3)
+    } else {
+        ((i - 9) % 6, 3 + (i - 9) / 6)
+    };
+    let h = rel.d_rel_d_h[(k, col)];
+    let t = rel.d_rel_d_t[(k, col)];
+    nalgebra::Vector4::new(h, h, t, t)
+}
+
+pub(super) fn pose_products<S: Scalar>(rel: &RelPoseLin<S>) -> PoseProducts<S> {
+    std::array::from_fn(|i| pose_term(rel, i))
+}
+
 #[inline(always)]
 fn accum_pose_blocks<S: Scalar>(
     compact: &mut [S],
@@ -99,15 +119,18 @@ fn accum_pose_blocks<S: Scalar>(
     obs_idx: usize,
     obs: &BlockObservation<S>,
     d_res_d_xi: &Matrix2x6<S>,
-    rel: &RelPoseLin<S>,
+    coefficients: impl Fn(usize) -> nalgebra::Vector4<S>,
 ) {
     // Pair the two residual rows for host and target in one four-lane product.
     let term = |k: usize, col: usize| {
         let u = d_res_d_xi[(0, k)];
         let v = d_res_d_xi[(1, k)];
-        let h = rel.d_rel_d_h[(k, col)];
-        let t = rel.d_rel_d_t[(k, col)];
-        nalgebra::Vector4::new(u * h, v * h, u * t, v * t)
+        let i = if col < 3 {
+            col * 3 + k
+        } else {
+            9 + (col - 3) * 6 + k
+        };
+        nalgebra::Vector4::new(u, v, u, v).component_mul(&coefficients(i))
     };
     let columns: [_; POSE_SIZE] = std::array::from_fn(|col| {
         let mut d = term(0, col) + term(1, col) + term(2, col);
@@ -117,15 +140,13 @@ fn accum_pose_blocks<S: Scalar>(
         d
     });
     // Overlapping slots require every host addition to precede its target addition.
-    for (col, d) in columns.iter().enumerate() {
-        let h = (obs.local_h_slot + col) * stride + obs_idx;
-        compact[h] += d[0];
-        compact[h + 1] += d[1];
-    }
-    for (col, d) in columns.iter().enumerate() {
-        let t = (obs.local_t_slot + col) * stride + obs_idx;
-        compact[t] += d[2];
-        compact[t + 1] += d[3];
+    for (slot, lane) in [(obs.local_h_slot, 0), (obs.local_t_slot, 2)] {
+        let start = slot * stride + obs_idx;
+        let end = start + (POSE_SIZE - 1) * stride + 2;
+        for (dst, d) in compact[start..end].chunks_mut(stride).zip(&columns) {
+            dst[0] += d[lane];
+            dst[1] += d[lane + 1];
+        }
     }
 }
 
@@ -284,6 +305,19 @@ impl<S: Scalar> LandmarkBlock<S> {
         cameras: &[SlamCamera<S>],
         options: &LandmarkBlockOptions<S>,
     ) -> Result<S, LinearizeError> {
+        self.linearize_with_pairs(lm, rel_pose_lin, cameras, options, |slot, i| {
+            pose_term(&rel_pose_lin[slot], i)
+        })
+    }
+
+    pub(super) fn linearize_with_pairs(
+        &mut self,
+        lm: &Landmark<S>,
+        rel_pose_lin: &[RelPoseLin<S>],
+        cameras: &[SlamCamera<S>],
+        options: &LandmarkBlockOptions<S>,
+        coefficients: impl Fn(usize, usize) -> nalgebra::Vector4<S>,
+    ) -> Result<S, LinearizeError> {
         self.full = None;
         self.packed.clear();
         let stride = self.qr.rows();
@@ -414,7 +448,9 @@ impl<S: Scalar> LandmarkBlock<S> {
             if !same_image {
                 d_res_d_xi *= sqrt_weight;
                 // Both `d_rel_d_h` and `d_rel_d_t` are block upper-triangular (`rows 3..6, cols 0..3 == 0`).
-                accum_pose_blocks(&mut self.compact, stride, obs_idx, obs, &d_res_d_xi, rel);
+                accum_pose_blocks(&mut self.compact, stride, obs_idx, obs, &d_res_d_xi, |j| {
+                    coefficients(rel_idx, j)
+                });
             }
         }
 
@@ -439,6 +475,14 @@ impl<S: Scalar> LandmarkBlock<S> {
 
     /// `performQR` : eliminate the three landmark columns.
     pub fn perform_qr(&mut self, options: &LandmarkBlockOptions<S>) -> Result<(), LinearizeError> {
+        self.eliminate(options, false)
+    }
+
+    pub(super) fn eliminate(
+        &mut self,
+        options: &LandmarkBlockOptions<S>,
+        pack: bool,
+    ) -> Result<(), LinearizeError> {
         if self.state != LandmarkBlockState::Linearized {
             return Err(LinearizeError::WrongState {
                 expected: LandmarkBlockState::Linearized,
@@ -446,7 +490,13 @@ impl<S: Scalar> LandmarkBlock<S> {
             });
         }
         if options.use_householder {
-            if !self.qr.eliminate_householder_compact(&mut self.compact) {
+            let finite = if pack {
+                self.qr
+                    .eliminate_householder_packed(&mut self.compact, &mut self.packed)
+            } else {
+                self.qr.eliminate_householder_compact(&mut self.compact)
+            };
+            if !finite {
                 let mut full = self.expand_compact_to_full();
                 self.qr.eliminate_householder_unchecked(full.as_mut_slice());
                 self.full = Some(full);
@@ -577,14 +627,6 @@ impl<S: Scalar> LandmarkBlock<S> {
 
     pub fn pose_columns(&self) -> std::ops::Range<usize> {
         0..self.qr.pose_columns()
-    }
-
-    pub(super) fn pack_dense_rows(&mut self) {
-        if self.full.is_none() {
-            DenseBlock::new_compact(&self.qr, &self.compact)
-                .undamped()
-                .pack_rows(&mut self.packed);
-        }
     }
 
     pub(super) fn dense_block(&self) -> DenseBlock<'_, S> {

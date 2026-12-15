@@ -15,7 +15,9 @@ use crate::frontend::parallel::WorkPool;
 use crate::imu::{ImuBlock, ImuLinData};
 use crate::landmark::Landmark;
 use crate::lie::Se3;
-use crate::linearize::landmark_block::{LandmarkBlock, LandmarkBlockOptions};
+use crate::linearize::landmark_block::{
+    LandmarkBlock, LandmarkBlockOptions, PoseProducts, pose_products,
+};
 use crate::linearize::{DenseSystem, LinearizeError, RelPoseLin, linearize_relative_pose};
 use crate::types::{AbsOrderMap, FrameId, LandmarkId, MargLinData, POSE_VEL_BIAS_SIZE, TimeCamId};
 use kornia_staging_slam::factors::irls_huber_cost;
@@ -200,6 +202,7 @@ pub struct LinearizationAbsQR<S: Scalar> {
     /// have their indices.
     rel_pose_pairs: Vec<(TimeCamId, TimeCamId, usize, usize)>,
     rel_pose_lin: Vec<RelPoseLin<S>>,
+    pose_products: Vec<PoseProducts<S>>,
     /// True once `d_rel_d_h` and `d_rel_d_t` have been computed at a frozen linearization point.
     rel_pose_jac_cached: Vec<bool>,
     /// One per preintegrated interval.
@@ -256,6 +259,7 @@ impl<S: Scalar> LinearizationAbsQR<S> {
             landmark_rows: 0,
             rel_pose_pairs: Vec::new(),
             rel_pose_lin: Vec::new(),
+            pose_products: Vec::new(),
             rel_pose_jac_cached: Vec::new(),
             imu_meta: Vec::new(),
             imu_blocks: Vec::new(),
@@ -426,6 +430,8 @@ impl<S: Scalar> LinearizationAbsQR<S> {
             }
         }
         self.rel_pose_lin.clear();
+        self.pose_products
+            .resize(self.rel_pose_pairs.len(), [nalgebra::Vector4::zeros(); 27]);
         self.rel_pose_lin
             .resize(self.rel_pose_pairs.len(), RelPoseLin::default());
         self.rel_pose_jac_cached.clear();
@@ -579,6 +585,7 @@ impl<S: Scalar> LinearizationAbsQR<S> {
             rpl.t_t_h = t_t_h.matrix();
             rpl.d_rel_d_h = d_rel_d_h;
             rpl.d_rel_d_t = d_rel_d_t;
+            self.pose_products[i] = pose_products(rpl);
             if both_frozen {
                 self.rel_pose_jac_cached[i] = true;
             }
@@ -606,13 +613,12 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                     .ok_or(LinearizeError::UnknownLandmark(lm_id))?,
             };
             let contribution: S =
-                block.linearize_landmark(lm, rel_pose_lin, cameras, &lb_options)?;
+                block.linearize_with_pairs(lm, rel_pose_lin, cameras, &lb_options, |slot, j| {
+                    self.pose_products[slot][j]
+                })?;
             let valid = !block.is_numerical_failure();
             if also_qr {
-                block.perform_qr(&lb_options)?;
-                if pack {
-                    block.pack_dense_rows();
-                }
+                block.eliminate(&lb_options, pack)?;
             }
             Ok::<_, LinearizeError>((contribution, valid))
         };
@@ -660,11 +666,10 @@ impl<S: Scalar> LinearizationAbsQR<S> {
             &mut self.landmark_blocks,
             pool.and_then(WorkPool::thread_pool),
             |block| {
-                block.perform_qr(&options)?;
-                if kornia_staging_algebra::linalg::simd::has_f32_simd::<S>() {
-                    block.pack_dense_rows();
-                }
-                Ok(())
+                block.eliminate(
+                    &options,
+                    kornia_staging_algebra::linalg::simd::has_f32_simd::<S>(),
+                )
             },
         )
     }

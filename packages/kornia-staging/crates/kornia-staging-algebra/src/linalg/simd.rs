@@ -70,6 +70,7 @@ mod imp {
     simd_wrap!(F32x4, float32x4_t, f32, , vdupq_n_f32, vld1q_f32, vst1q_f32, vmulq_f32, vaddq_f32, mul_add);
     simd_wrap!(F64x2, float64x2_t, f64, , vdupq_n_f64, vld1q_f64, vst1q_f64, vmulq_f64, vsubq_f64, mul_sub);
     simd_f32_extra!(F32x4, 4, , vdupq_n_f32(0.0), |a, b, acc| Self(vfmaq_f32(acc.0, a.0, b.0)),
+        update_nonzero(x: Self, y: Self) -> Self { |s| Self(vbslq_f32(vceqzq_f32(s.0), y.0, s.mul_add(x,y).0)) },
         add(b: Self) -> Self { |s| Self(vaddq_f32(s.0, b.0)) },
         mul(b: Self) -> Self { |s| Self(vmulq_f32(s.0, b.0)) });
     macro_rules! pair_simd {
@@ -115,6 +116,8 @@ mod imp {
     simd_wrap!(F64x2, __m128d, f64, , _mm_set1_pd, _mm_loadu_pd, _mm_storeu_pd, _mm_mul_pd, _mm_sub_pd, mul_sub);
     simd_wrap!(F64x4, __m256d, f64, #[target_feature(enable = "avx2")], _mm256_set1_pd, _mm256_loadu_pd, _mm256_storeu_pd, _mm256_mul_pd, _mm256_sub_pd, mul_sub);
     simd_f32_extra!(F32x4, 4, , _mm_setzero_ps(), |a, b, acc| Self(_mm_fmadd_ps(a.0, b.0, acc.0)),
+        add(b: Self) -> Self { |s| Self(_mm_add_ps(s.0, b.0)) },
+        update_nonzero(x: Self, y: Self) -> Self { |s| { let mask = _mm_cmpeq_ps(s.0,_mm_setzero_ps()); Self(_mm_or_ps(_mm_and_ps(mask,y.0),_mm_andnot_ps(mask,s.mul_add(x,y).0))) } },
         mul(b: Self) -> Self { |s| Self(_mm_mul_ps(s.0, b.0)) });
     simd_f32_extra!(F32x8, 8, #[target_feature(enable = "avx2")], _mm256_setzero_ps(), |a, b, acc| Self(_mm256_fmadd_ps(a.0, b.0, acc.0)),
         #[target_feature(enable = "avx2")] add(b: Self) -> Self { |s| Self(_mm256_add_ps(s.0, b.0)) },
@@ -191,5 +194,31 @@ mod tests {
             }
         });
         assert_eq!(got, want);
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+impl F32x4 {
+    #[inline]
+    pub unsafe fn transpose(columns: [Self; 4]) -> [Self; 4] {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let [mut a, mut b, mut c, mut d] = columns.map(|v| v.0);
+            std::arch::x86_64::_MM_TRANSPOSE4_PS(&mut a, &mut b, &mut c, &mut d);
+            [a, b, c, d].map(Self)
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            let [a, b, c, d] = columns.map(|v| v.0);
+            let (ac, bd) = (vzipq_f32(a, c), vzipq_f32(b, d));
+            [
+                vzip1q_f32(ac.0, bd.0),
+                vzip2q_f32(ac.0, bd.0),
+                vzip1q_f32(ac.1, bd.1),
+                vzip2q_f32(ac.1, bd.1),
+            ]
+            .map(Self)
+        }
     }
 }
