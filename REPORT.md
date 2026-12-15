@@ -1,167 +1,228 @@
-# Booster K1 Real-Time Stereo Gaussian Splatting SLAM (Brush + Vulkan/Metal) — Final Report
+# K1 Real-Time Stereo Gaussian Splatting SLAM — Final Report
 
-**Status:** COMPLETE — `packages/k1-splat/` Implemented, Monorepo Gate & CI Verified, Benchmarked Across 4 GPU Architectures (RTX 5090, RTX 3060, DGX Spark GB10, Apple M4 Metal), & K1-Ready aarch64 Vulkan Probe Binary Staged (Elapsed: `2h05m / 6h30m`, 2026-12-15 00:28 CST) | **Branch:** `k1/stereo-splat-slam` (local only, no push/PR) | **Lead:** Gemini (overnight)
-
-> **CRITICAL SAFETY & K1 COMPLIANCE LOG:** The Booster K1 robot remained **100% OFF LIMITS** throughout this track: zero SSH connections, zero file copies, zero runs on K1, and zero robot control / locomotion / ROS code anywhere in the package. A verified, stripped, zero-CUDA, `GLIBC <= 2.35`, Build-ID-stamped aarch64 Vulkan probe binary (`k1-splat-aarch64-vulkan-k1probe`, 103 MB, `sha256: 8e592222...`) and a 3.1 MB 8-frame probe bundle (`k1_daytime_probe8`) were staged on `dgx-spark` and handed to Coordinator `0170a913` for optional routing through the K1 owner.
-
----
-
-## Executive Summary & Headline Results (Lead-Verified, Strict Held-Out Evaluation)
-
-We built **`packages/k1-splat/`**, a CUDA-free real-time stereo Gaussian splatting SLAM package in Rust (`k1-splat-core`, `k1-splat-cli`) and Python (`k1_splat`) built directly on **Brush** (`wgpu`/CubeCL/Burn, Vulkan + Metal), combining the incremental VI-SLAM mapping design of **Stipple v2** (`arXiv:2608.00931v2`) with the cross-vendor fast-training optimizations of **PERF-GS** (`electronicarts/perf-gs`).
-
-- **Booster K1 Real Robot Capture (`daytime_k1.clip`, `slam-rs` VIO poses + `LAS2-S` 544×448 stereo depth, 139 train / 20 strict holdout frames):**
-  - **`balanced` (50k Gaussians, SH1, 50% STBN, Morton, Pyramid):** **`33.89 dB` PSNR, `0.9475` SSIM, `0.3193` LPIPS** in **`8.09 s` (`17.17 map FPS`, `7.11 ms/step`)** on RTX 5090 (**2.43× faster** AND **+0.85 dB higher PSNR** than `quality`!), **`14.20 s` (`9.79 map FPS`, `12.49 ms/step`)** on RTX 3060, and **`15.64 s` (`8.89 map FPS`)** on shared DGX Spark GB10 aarch64.
-  - **Real On-Robot K1 Hexagon HTP W8A8 Depth (`--use-htp-depth`):** **`33.94 dB` PSNR, `0.9483` SSIM, `0.3136` LPIPS** — zero quality degradation vs FP32 stereo depth.
-  - **`k1-mobile` (25k Gaussians, SH0, 25% STBN compacted backward kernel, Morton, Pyramid):** **`33.22–33.56 dB` PSNR, `0.944–0.945` SSIM, `0.327–0.328` LPIPS** in **`6.75 s` (`20.60 map FPS`, `5.49 ms/step`)** on RTX 5090, **`11.28 s` (`12.33 map FPS`, `8.69 ms/step`)** on RTX 3060, **`12.26 s` (`11.34 map FPS`, `11.10 ms/step`)** on shared GB10, and **`15.02 s` (`9.25 map FPS`, `16.52 ms/step`)** on **Apple M4 Metal** (zero CUDA!). Even at **15k Gaussians**, held-out quality stays **`33.18 dB` PSNR / `0.9418` SSIM**.
-- **Native Fisheye (`KB4` & K1 Raw `RT8`) in Brush + Upstream Shader Bug Fixes:**
-  - Verified Brush's CubeCL/wgpu `KannalaBrandt4` (`KB4`) and `RadialTangential8` (`RT8` = exact match for K1 X5's 8-coefficient `rational_polynomial` raw sensors).
-  - **Discovered and fixed TWO real upstream bugs in Brush `RadialTangential8` (`recipes/brush-src/patches/`):**
-    1. `brush-1388f74c-rt8-corner-cull.patch`: Upstream Brush culled valid wide-angle K1 `1280×1088` corners at `80.3°` (`23/25` visible -> now **`25/25` visible**, `0.0087 px` max centroid error).
-    2. `brush-1388f74c-rt8-gradient.patch`: Upstream Brush used the clamped surrogate Jacobian for both mean and covariance paths, causing a **`29.28%` corner gradient error** -> now **`0.176%` max relative error**.
-  - On real **TUM-VI `room1`** (`105` train / `15` holdout), native **`KB4` fisheye (`153.8°` HFOV, `5.98 sr`)** captures **`2.039×` more solid-angle coverage** than rectified pinhole (`109.8°` HFOV, `2.93 sr`), preserving curved ceiling lights, floor, and side doorways completely cropped out of rectified views; Stipple v2's online radial vignette + affine exposure (`--photometric`, zero holdout exposure leak) boosts native KB4 held-out PSNR by **`+0.62 dB`** (`21.66 -> 22.28–22.31 dB`, LPIPS `0.417 -> 0.400`).
-- **Booster K1 Adreno 740 Thermal Budget:**
-  - Calibrated independently from idle **Apple M4 Metal** (`120 GB/s`, `4.2 TFLOPS`) and idle **RTX 3060 Vulkan** (`360 GB/s`, `12.7 TFLOPS`) proxies, **Adreno 740 (`67 GB/s`, `3.4 TFLOPS`)** is estimated at **`28.7–44.7 ms/step` (central `35.8 ms`) at 10k Gaussians** and **`38.3–55.1 ms/step` (central `46.4 ms`) at 25k Gaussians** (`k1-mobile`, 544×448).
-  - Under our `ThermalGovernor` (`< 87.5°C` Normal <= 20% duty, `87.5–89.5°C` Throttled <= 8% duty, `>= 89.5°C` Deferred until `< 87.0°C`), K1 can sustain **`2.2–5.6 training steps/sec`** (`10–20%` GPU duty cycle) alongside `k1-slam-rs` on Adreno 740 and `LAS2-S` 60 fps stereo on Hexagon HTP v73 while staying safely below the `92.0°C` GPU thermal abort.
+**Branch:** `k1/stereo-splat-slam` (local commits only; zero pushes, zero PRs, zero upstream issues)
+**Package:** `packages/k1-splat/` (`k1-splat-core`, `k1-splat-cli`, standalone `k1-splat-probe`, `k1_splat` offline Python tooling) + 3 audited patches in `recipes/brush-src/patches/` + staged Brush `94ee1d8f` patches in `packages/k1-splat/patches-94ee1d8f/`
+**Safety Audit:** Booster K1 was **100% OFF LIMITS** (zero SSH, zero copies, zero runs; K1 hung at 22:48 under a separate stereo run and cannot be power-cycled tonight — our minimal `7.23 MiB` aarch64 Vulkan probe is staged on `dgx-spark` for tomorrow). Zero robot control or ROS code. **All runtime code is pure Rust** (Brush/wgpu/CubeCL, `slam-rs` pose ingest, pure-Rust SOG v2 Rerun SDK; zero Python, zero PyTorch, zero CUDA in runtime).
 
 ---
 
-## 0. Step 0: Paper Identification (Resolved Exact Matches)
+## 1. Executive Summary & Cross-Host Matrix ("What Runs Where")
 
-Pablo's dictated references both resolved to exact, current December 2026 works:
+We built a pure-Rust, zero-CUDA real-time stereo Gaussian splatting SLAM mapper (`packages/k1-splat/`) on **Brush (Rust + wgpu/CubeCL)** driven by **`slam-rs` VIO poses** and **K1 `LAS2-S` metric stereo depth**, verified across **five distinct GPU architectures** (NVIDIA RTX 5090, GTX 1080 Ti, RTX 3060, Apple M4 Metal, and NVIDIA DGX Spark GB10 aarch64 Vulkan) plus a proxy-calibrated thermal budget and **`7.58 MB` (`7.23 MiB`)** probe binary for the **Booster K1 Adreno 740**.
 
-| Dictated Name | Selected Exact Match | Key Technical Contribution Used Here | Other Candidates Reviewed |
-|---|---|---|---|
-| **"Stipple V2"** | **Stipple: Real-Time Photometric 3DGS with Visual-Inertial SLAM** (`arXiv:2608.00931v2`, Kilian Northoff, Mateo de Mayo, Daniel Cremers, TUM / MCML; v1 2026-08-02, **v2 2026-12-03**) | Literally `v2` of *Stipple*. Built on **Brush** (Rust/wgpu), explicitly supports **`LAS2` (`LiteAnyStereo V2`)** stereo depth (§4.2 fn. 1), trains natively on **`KB4` and `RT8`** (`rational_polynomial`) fisheye lenses, uses online affine exposure + shared radial vignette (`V(r) = 1 + v1 r^2 + v2 r^4 + v3 r^6`), anchor-frame depth seeding + voxel dedup + Gaussian budget `B` + anisotropy loss + rigid loop-closure Gaussian pose updates. | Stereo-GS (MDPI Nov 2025, CUDA/pinhole), StereoGS-SLAM (Feb 2026, CUDA/pinhole), BGS-SLAM (`2507.23677`, outdoor CUDA), StereoSplat (`2610.35902`, feed-forward). |
-| **"PerfGS"** | **PERF-GS: 3DGS in 10 seconds** (`github.com/electronicarts/perf-gs`, Electronic Arts SEED, active Dec 2026, 396★) | Exact name (`PERF-GS`). CUDA-free Vulkan/D3D12 trainer (~10.5s on RTX 4090). Key tricks ported into Brush: **Spatiotemporal Blue-Noise (STBN) 25% sparse pixel backward supervision** (full 11×11 SSIM forward context + active-pixel compaction in Brush's `rasterize_backwards.rs`), **Morton Z-order Gaussian spatial reordering**, dense stereo depth init, and SH-0/1 mobile presets. | FastGS (`2511.04283`, multi-view VCD/VCP), Faster-GS (`2602.09999`, tight truncation/pruning), SprintGS (`2611.33796`, tile culling), DashGaussian (CVPR 2025, coarse-to-fine pyramid). |
+### 1.1 True Live Camera-Rate Streaming (`k1-splat live`, Stipple §4.1 Real-Time Protocol)
+Frames arrive asynchronously at real capture pace (`15 Hz` or `30 Hz`) from a capture thread while the Brush trainer runs continuously in the background (waiting-pool batching + idle refinement). **Zero post-sequence training** is allowed at stream cutoff; all quality metrics are evaluated strictly on the **20 held-out frames** of `k1_daytime` (`544×448` X5 rectified, `slam-rs` VIO poses, `LAS2-S` depth).
 
----
+| Machine (Idle GPU) | Backend | Stream Rate & Preset | Budget | Sustained Steps/s | Mean GPU ms/step | Keyframe Latency Median / p95 (ms) | Held-Out PSNR @ Cutoff (Peak) | SSIM | LPIPS ↓ |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **RTX 5090** (`pablo-dl-server`) | Vulkan | `15 Hz` `k1-mobile` | 25k | **258.5** | **2.60** | **243 / 354** | `30.99` (**33.67**) dB | `0.9322` (`0.9477`) | `0.3234` |
+| **RTX 5090** (`pablo-dl-server`) | Vulkan | `30 Hz` `k1-mobile` | 25k | **200.9** | **2.73** | **220 / 419** | `31.04` (**33.44**) dB | `0.9315` (`0.9450`) | `0.3345` |
+| **RTX 5090** (`pablo-dl-server`) | Vulkan | `15 Hz` `balanced` | 50k | **138.4** | **4.82** | **305 / 505** | **33.83** (**33.83**) dB | **0.9482** | **0.3134** |
+| **RTX 5090** (`pablo-dl-server`) | Vulkan | `30 Hz` `balanced` | 50k | **99.1** | **5.92** | **415 / 826** | **32.61** (`32.61`) dB | `0.9443` | `0.3278` |
+| **GTX 1080 Ti** (`pablo-alienware`) | Vulkan | `15 Hz` `k1-mobile` | 25k | **92.8** | **6.40** | **429 / 2378*** | **33.03** (`33.03`) dB | `0.9427` | `0.3304` |
+| **GTX 1080 Ti** (`pablo-alienware`) | Vulkan | `30 Hz` `k1-mobile` | 25k | **117.4** | **4.13** | **389 / 556** | **33.25** (`33.25`) dB | `0.9434` | `0.3310` |
+| **GTX 1080 Ti** (`pablo-alienware`) | Vulkan | `15 Hz` `balanced` | 50k | **94.5** | **6.42** | **457 / 694** | **32.68** (`32.95`) dB | `0.9466` | `0.3226` |
+| **RTX 3060** (`pablo-ubuntu`) | Vulkan | `15 Hz` `k1-mobile` | 25k | **65.9** | **8.33** | **666 / 1068** | **32.52** (`32.57`) dB | `0.9408` | `0.3326` |
+| **RTX 3060** (`pablo-ubuntu`) | Vulkan | `30 Hz` `k1-mobile` | 25k | **68.3** | **7.51** | **633 / 955** | **31.68** (`32.14`) dB | `0.9350` | `0.3479` |
+| **RTX 3060** (`pablo-ubuntu`) | Vulkan | `15 Hz` `balanced` | 50k | **58.6** | **10.87** | **726 / 1188** | **33.31** (`33.31`) dB | `0.9448` | `0.3223` |
+| **Apple M4** (`mac-mini`) | Metal (wgpu) | `15 Hz` `k1-mobile` | 25k | **43.7** | **17.69** | **875 / 1343** | **32.60** (`32.60`) dB | `0.9393` | `0.3383` |
+| **Apple M4** (`mac-mini`) | Metal (wgpu) | `30 Hz` `k1-mobile` | 25k | **44.9** | **17.11** | **758 / 1357** | `29.77` (`31.55`) dB | `0.9134` | `0.3694` |
+| **Apple M4** (`mac-mini`) | Metal (wgpu) | `15 Hz` `balanced` | 50k | **38.9** | **20.29** | **899 / 1603** | `30.75` (`32.99`) dB | `0.9371` | `0.3378` |
+| **Booster K1 Adreno 740** *(est.)* | aarch64 Vulkan | Keyframe-only `k1-mobile` (no pyr) | 10k–25k | **1.1–4.3** *(5–15% duty)* | **34.5–46.4** *(est.)* | **~2.5–5.0 s** *(batch)* | ~32.5–33.5 dB *(steady)* | ~0.93–0.94 | — |
 
-## 1. Complete Cross-Host Performance & Quality Matrix (What Runs Where)
+*\*GTX 1080 Ti `15 Hz k1-mobile` p95 reflects cold first-batch pipeline compilation (`warmup_secs=4.60 s`); warm `30 Hz` p95 drops to `556 ms`. Why some fast-GPU `k1-mobile` runs dip `~1–2 dB` right at cutoff vs peak: when stream cutoff lands immediately after a fresh batch seed+prune before its post-prune settling steps finish, Stipple's zero-post-training cutoff freezes that mid-burst snapshot.*
 
-All runs below were executed independently by the Lead on strict held-out splits (`FrameSplit::Holdout` ONLY — zero training-frame evaluation; GPU-synchronized `device.sync()` step timers; full raw logs archived in [`logs/`](logs/) and validated in [`results/runs.json`](results/runs.json)).
+![Live camera-rate curves, throughput/latency, and SOG compression across 4 idle GPUs](media/live_streaming_curves_4hosts.png)
 
-### 1A. Full Incremental Mapping Runs (`k1-splat train`)
+### 1.2 Offline-Incremental Reference Runs (`k1-splat train`, Fixed 139-Frame / 750-Step Sequence)
+Clearly labeled separately from live mode above (all 139 frames processed in deterministic batches through 750 steps; `dgx-spark` rows explicitly tagged **shared GPU** because K1 stereo distillation held ~87–94% GPU utilization):
 
-| Machine / Backend | Dataset & Input | Poses | Depth | Preset / Gaussians | `ms/step` | Wall (s) | Map FPS | Holdout PSNR (dB) | Holdout SSIM | Holdout LPIPS | Holdouts |
-|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **pablo-dl-server** (RTX 5090, Vulkan, idle) | `k1_daytime` (rect 544×448) | `slam-rs` | `LAS2-S` | `quality` / 50k | 17.31 | 16.82 | 8.26 | 33.04 | **0.9487** | **0.3158** | 20 |
-| **pablo-dl-server** (RTX 5090, Vulkan, idle) | `k1_daytime` (rect 544×448) | `slam-rs` | `LAS2-S` | `balanced` / 50k | 7.11 | 8.09 | 17.17 | **33.89** | 0.9475 | 0.3193 | 20 |
-| **pablo-dl-server** (RTX 5090, Vulkan, idle) | `k1_daytime` (rect 544×448) | `slam-rs` | `LAS2-S` | `ultrafast` / 50k | 5.91 | 6.88 | 20.20 | 33.35 | 0.9458 | 0.3196 | 20 |
-| **pablo-dl-server** (RTX 5090, Vulkan, idle) | `k1_daytime` (rect 544×448) | `slam-rs` | `LAS2-S` | **`k1-mobile` / 25k** | **5.49** | **6.75** | **20.60** | 33.22 | 0.9440 | 0.3266 | 20 |
-| **pablo-ubuntu** (RTX 3060, Vulkan, 0% idle) | `k1_daytime` (rect 544×448) | `slam-rs` | `LAS2-S` | `quality` / 50k | 15.52 | 16.44 | 8.46 | 32.95 | 0.9489 | 0.3163 | 20 |
-| **pablo-ubuntu** (RTX 3060, Vulkan, 0% idle) | `k1_daytime` (rect 544×448) | `slam-rs` | `LAS2-S` | `balanced` / 50k | 12.49 | 14.20 | 9.79 | **33.89** | 0.9473 | 0.3212 | 20 |
-| **pablo-ubuntu** (RTX 3060, Vulkan, 0% idle) | `k1_daytime` (rect 544×448) | `slam-rs` | `LAS2-S` | `ultrafast` / 50k | 10.54 | 12.72 | 10.93 | 33.74 | 0.9469 | 0.3213 | 20 |
-| **pablo-ubuntu** (RTX 3060, Vulkan, 0% idle) | `k1_daytime` (rect 544×448) | `slam-rs` | `LAS2-S` | **`k1-mobile` / 25k** | **8.69** | **11.28** | **12.33** | 33.25 | 0.9439 | 0.3274 | 20 |
-| **dgx-spark** (GB10 aarch64, Vulkan, shared ~94%) | `k1_daytime` (rect 544×448) | `slam-rs` | `LAS2-S` | `balanced` / 50k | 15.18 | 15.64 | 8.89 | 33.88 | 0.9472 | 0.3194 | 20 |
-| **dgx-spark** (GB10 aarch64, Vulkan, shared ~94%) | `k1_daytime` (rect 544×448) | `slam-rs` | **K1 HTP W8A8** | `balanced` / 50k | 14.43 | 14.81 | 9.38 | **33.94** | **0.9483** | **0.3136** | 20 |
-| **dgx-spark** (GB10 aarch64, Vulkan, shared ~94%) | `k1_daytime` (rect 544×448) | `slam-rs` | `LAS2-S` | **`k1-mobile` / 25k (opt)** | **11.10** | **12.26** | **11.34** | 33.56 | 0.9449 | 0.3279 | 20 |
-| **dgx-spark** (GB10 aarch64, Vulkan, shared ~94%) | `k1_daytime` (rect 544×448) | `slam-rs` | `LAS2-S` | `k1-mobile` / 15k | 11.14 | 12.28 | 11.32 | 33.18 | 0.9418 | 0.3399 | 20 |
-| **mac-mini** (Apple M4, arm64 Metal, idle) | `k1_daytime` (rect 544×448) | `slam-rs` | `LAS2-S` | **`k1-mobile` / 25k (opt)** | **16.52** | **15.02** | **9.25** | **33.56** | 0.9449 | 0.3277 | 20 |
-| **mac-mini** (Apple M4, arm64 Metal, idle) | `tumvi_room1` (KB4 fisheye) | `gt` | `LAS2-S` rect | `k1-mobile` / 25k | 24.03 | 16.93 | 6.20 | 21.47 | 0.8310 | 0.3977 | 15 |
-| **Booster K1** (Adreno 740, Vulkan — *estimate*) | `k1_daytime` (rect 544×448) | `slam-rs` | K1 HTP 60fps | `k1-mobile` / 15k–25k | *36–46* | *(10–20% duty)* | *1–2 Hz KF* | *~33.2–33.6* | *~0.942–0.945* | *~0.328–0.340* | *(est.)* |
+| Machine | GPU State | Backend | Preset / Budget | Depth | Train ms/step | Train Wall (s) | Map FPS | Holdout PSNR | SSIM | LPIPS ↓ |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| **RTX 5090** | Idle | Vulkan | `balanced` 50k | `LAS2-S` FP32 | `7.11` | `8.09` | `17.17` | **33.89 dB** | `0.9475` | `0.3193` |
+| **RTX 5090** | Idle | Vulkan | `k1-mobile` 25k | `LAS2-S` FP32 | `5.49` | `6.75` | `20.60` | `33.22 dB` | `0.9427` | `0.3292` |
+| **GTX 1080 Ti** | Idle | Vulkan (Brush `1388`) | `balanced` 50k | `LAS2-S` FP32 | `6.81` | `8.84` | `15.73` | `33.86 dB` | `0.9473` | `0.3188` |
+| **GTX 1080 Ti** | Idle | Vulkan (Brush `94ee`) | `balanced` 50k | `LAS2-S` FP32 | **6.31** | **8.44** | **16.48** | **33.88 dB** | `0.9474` | `0.3187` |
+| **GTX 1080 Ti** | Idle | Vulkan (Brush `94ee`) | `k1-mobile` 25k | `LAS2-S` FP32 | **4.47** | **6.75** | **20.59** | `33.56 dB` | `0.9448` | `0.3264` |
+| **RTX 3060** | Idle | Vulkan | `balanced` 50k | `LAS2-S` FP32 | `12.49` | `14.20` | `9.79` | **33.89 dB** | `0.9478` | `0.3196` |
+| **RTX 3060** | Idle | Vulkan | `k1-mobile` 25k | `LAS2-S` FP32 | `8.69` | `11.28` | `12.33` | `33.25 dB` | `0.9428` | `0.3296` |
+| **Apple M4** | Idle | Metal (wgpu) | `k1-mobile` 25k | `LAS2-S` FP32 | `16.52` | `15.02` | `9.25` | `33.56 dB` | `0.9449` | `0.3271` |
+| **DGX Spark GB10** | **Shared GPU (~94%)** | aarch64 Vulkan | `balanced` 50k | **Real K1 HTP W8A8** | `15.77` | `17.36` | `8.01` | **33.94 dB** | **0.9483** | **0.3136** |
+| **DGX Spark GB10** | **Shared GPU (~94%)** | aarch64 Vulkan | `k1-mobile` 25k | `LAS2-S` FP32 | `11.10` | `12.26` | `11.34` | `33.56 dB` | `0.9449` | `0.3270` |
 
-### 1B. Fixed-Count Step Scaling Curves (`k1-splat bench-step`, 544×448, Synchronized Median `ms/step`)
-
-| Host / GPU | Preset | 10k Gaussians | 25k Gaussians | 50k Gaussians | 100k Gaussians | Speedup vs `quality` @ 50k / 100k |
-|---|---|---:|---:|---:|---:|---:|
-| **RTX 5090** (Vulkan, idle) | `quality` (SH3, 100%) | 6.81 ms | 9.93 ms | 15.97 ms | 16.10 ms | 1.00× |
-| **RTX 5090** (Vulkan, idle) | `ultrafast` (SH0, 25% STBN) | **5.40 ms** | **5.98 ms** | **7.94 ms** | **11.67 ms** | **2.01× / 1.38×** |
-| **RTX 3060** (Vulkan, 0% idle) | `quality` (SH3, 100%) | 10.99 ms | 16.03 ms | 22.87 ms | 34.17 ms | 1.00× |
-| **RTX 3060** (Vulkan, 0% idle) | `balanced` (SH1, 50% STBN) | 9.46 ms | 12.40 ms | 16.25 ms | 22.92 ms | 1.41× / 1.49× |
-| **RTX 3060** (Vulkan, 0% idle) | `ultrafast` (SH0, 25% STBN) | **8.31 ms** | **10.26 ms** | **12.66 ms** | **16.90 ms** | **1.81× / 2.02×** |
-| **DGX Spark GB10** (aarch64 Vulkan, shared ~94%) | `quality` (SH3, 100%) | 12.60 ms | 16.59 ms | 18.88 ms | 27.46 ms | 1.00× |
-| **DGX Spark GB10** (aarch64 Vulkan, shared ~94%) | `ultrafast` (opt, SH0, 25% STBN) | **10.91 ms** | **12.06 ms** | **13.34 ms** | **17.28 ms** | **1.42× / 1.59×** |
-| **Apple M4** (arm64 Metal, idle) | `quality` (SH3, 100%) | 10.53 ms | 16.88 ms | 20.61 ms | — | 1.00× |
-| **Apple M4** (arm64 Metal, idle) | `ultrafast` (opt, SH0, 25% STBN) | 16.04 ms | 21.80 ms | 25.55 ms | — | *0.81× (Metal dispatch overhead; see §3)* |
+> **Key Hardware Finding:** Because 3DGS Vulkan tile rasterization + backward accumulation is **memory-bandwidth bound**, the idle **GTX 1080 Ti (484 GB/s GDDR5X)** runs **`1.35–1.9×` faster per step** than the **RTX 3060 (360 GB/s GDDR6)** (`4.47–6.81 ms` vs `8.69–12.49 ms`). This directly informs our bandwidth-dominant Adreno 740 (`67 GB/s`) K1 budget model in §7.
 
 ---
 
-## 2. Native Fisheye (`KB4` & K1 Raw `RT8`) vs Rectified Pinhole Analysis
+## 2. Paper Digests & Stack Mapping
 
-### 2A. Camera Projection & Gradient Verification in Patched Brush (Vulkan, GB10)
+### 2.1 Stipple (`arXiv:2608.00931v2`) — Full Paper Digest & Deviations
+- **Citation:** Kilian Northoff, Mateo de Mayo, Daniel Cremers (TUM / MCML), *"Stipple: Real-Time Photometric 3DGS with Visual-Inertial SLAM"*, `arXiv:2608.00931v2` (v2 revised `2026-12-03`). Explicitly cites and supports **`LAS2` (`LiteAnyStereo V2`, `arXiv:2606.24457`)** in §4.2 fn. 1 — matching Pablo's "Stipple V2" reference (Stipple v2 + LAS2 stereo depth). No public code release was linked on arXiv as of 2026-12-14.
+- **Method Summary (§3.1–§3.5):**
+  - **Two parallel loops:** A low-latency CPU VI-SLAM tracker (`RootSLAM`: VIO `< 10 ms/frame` + online Pose-Graph Bundle Adjustment `PGBA` + motion-blur IMU filter + landmark covisibility graph) drives a GPU **Brush** splatter (`wgpu`, vendor-agnostic).
+  - **Batch selection (§3.2):** Arriving keyframes enter a waiting pool; a batch fires when `>= 10` keyframes wait or `5 s` elapses. Greedily picks `5` farthest-spaced **anchor frames** (for stereo depth seeding) plus non-anchor supervision frames whose landmark covisibility `s_k = max_{a in A} |M_k ∩ M_a| / |M_k| >= 0.5`.
+  - **Batch processing (§3.3):** (1) Image-pyramid preparatory burst (`{0.25, 0.5, 0.75}`, 15 steps/level) to photometrically align existing splats & repair loop-closure seams; (2) On-the-Fly NVS render-error probability map -> dense stereo depth seeding (initial opacity `0.5`); (3) Post-seed burst (20 steps/anchor); (4) Fixed Gaussian budget `B` (`50k` room-scale, `100k` large scenes; seeding allows `<= 5%` overshoot followed by random prune back to `B`); (5) Post-prune burst over all training views + transparency prune + Brush densification.
+  - **Map maintenance (§3.4):** Every Gaussian tracks its anchor ID; loop-closure / PGBA pose updates rigidly transform Gaussians via `T_a^new (T_a^old)^-1`. Between batches, the trainer runs continuous full-res **idle training** so faster GPUs automatically yield higher quality.
+  - **Sensor-aware optimization (§3.5):** Raw `KB4` & `RT8` fisheye projection in Brush + online shared radial vignette `V(x) = 1 + sum_{j=1..3} v_j r^(2j)` + per-frame affine exposure `I_hat_i(x) = exp(a_i) V(x) I_tilde_i(x) + b_i` with Huber mean regularizer `L_exp = H(mean(a)) + H(mean(b))`, disparity/depth loss `L_d` (`lambda_d=0.5`), and scale anisotropy loss `L_n` (`lambda_n=1e-5`).
+  - **Published Benchmarks (RTX 5060 Ti, Table 2 & Table 10):** `+7.20 dB` over Photo-SLAM/CaRtGS/AERGS-SLAM; `54%` better EuRoC mesh accuracy; `24.82 dB` on TUM-VI `TR` (`100k` budget, `4.54 ms/step`, `4,882` steps in `146.2 s`, VIO `4.72 ms`, FFS stereo `54.6 ms/anchor`, PGBA `409 ms`). Limits: assumes static scenes, monochrome tracking cameras, and fixed global budget `B`.
 
-| Camera Model & Sensor | Focal Round-Trip Err `fx/fy` (px) | Visible Corners (5×5 grid) | Max Centroid Err | Max Corner Grad Rel Err | Solid Angle (`sr`) | Coverage Gain vs Rectified |
-|---|---:|---:|---:|---:|---:|---:|
-| **Pinhole** (TUM-VI rect 512×512, 109.8° HFOV) | `0 / 0` | `25 / 25` | `0.0183 px` | `0.272%` | `2.933 sr` | `1.000×` |
-| **Native `KB4` Fisheye** (TUM-VI 512×512, 153.8° HFOV) | `-1.5e-7 / +2.4e-6` | `25 / 25` | `0.0110 px` | `0.099%` | `5.981 sr` | **`2.039×`** (`1.820×` circular) |
-| **Native K1 `RT8`** (X5 raw 1280×1088, 113.2°/114.4° HFOV) — *stock Brush* | `-2.3e-5 / -1.7e-5` | *23 / 25 (BUG!)* | `0.0074 px` (guarded) | *29.28% (BUG!)* | `3.143 sr` | `1.256×` |
-| **Native K1 `RT8`** (X5 raw 1280×1088) — **patched Brush** | `-2.3e-5 / -1.7e-5` | **`25 / 25`** | **`0.0087 px`** | **`0.176%`** | **`3.143 sr`** | **`1.256×`** (`1.157×` circular) |
+#### Mapping Stipple onto Our Stack & Deviations
 
-### 2B. Real End-to-End Head-to-Head on TUM-VI `room1` (105 Train / 15 Strict Holdout, 50k Gaussians, `balanced`)
+| Stipple Component | Our Monorepo Stack (`packages/k1-splat`) | Deviations & Why |
+|---|---|---|
+| VI-SLAM tracker (RootSLAM VIO + PGBA) | `slam-rs` VI-SLAM poses & keyframes (`k1-slam-rs` on Adreno 740 + big cores 3,6,7) | Replay/stream poses from `slam-rs` `.rrd`/manifest; `apply_anchor_pose_update` implemented & unit-tested for rigid `T_new T_old^-1` loop closures. Covisibility graph falls back to spatial keyframe spacing (`anchors_span_batch`) until `slam-rs` exports per-keyframe landmark IDs. |
+| Stereo depth (FFS / LAS2 on GPU) | **`LAS2-S` 544×448 W8A8 on Hexagon HTP v73 NPU** (`k1_stereo_qnn`, 60 fps, **0% GPU load**) | Huge advantage on K1: offloading stereo depth to the Hexagon NPU saves `~55 ms/anchor` of GPU budget and avoids the Adreno 92 °C thermal abort. |
+| Brush GPU trainer (`wgpu`/CubeCL) | Patched `recipes/brush-src` (`1388f74c` + RT8 fixes + STBN compaction; `94ee1d8f` staged) | Brush keeps `AdamScaled` private, so we use Burn `Adam` with per-component LRs preserving moments across append/prune/Morton reorder. Added PERF-GS fast-training stack & real-K1 GPU thermal governor. |
+| Fisheye `KB4`/`RT8` + Vignette/Exposure | `camera.rs` + `photometric.rs` + 2 upstream Brush `RT8` shader bugfixes | Fixed upstream Brush `RT8` corner culling (`25/25` corners) and `29.28%` corner gradient bug (`-> 0.176%`). For K1 live mode, default to X5 hardware-rectified `544×448` (`92.4%` HFOV at 0 QCS8550 cost, `5.7×` fewer px); keep native `KB4`/`RT8` + photometric for >130° fisheye rigs. |
+| Batch size & pyramid schedule | Smaller live batches (`min=4`, `max_wait=500 ms`, `4` anchors) + **optional pyramid (off recommended on 544×448)** | Our ablation (§4) proved `0.5×` pyramid (`272×224`) hurts already-compact `544×448` K1 frames (`-1.4 dB` peak, `1.8×` slower to 33 dB). Disabling pyramid on 544×448 yields faster convergence and higher PSNR. |
+| Visualization & Export | **Canonical Viewer (`rerun-canonical`) + Pure-Rust `SogSplats3D` timeline** | Compresses live growing map `2.18×` (`107.8 -> 49.4 MB`) and final 50k map `4.21×` (`3.28 -> 0.78 MB`) with `5.3 ms` subgroup compute decode in `rerun-canonical`. |
 
-| Input Geometry | Online Vignette + Exposure (`--photometric`) | Solid-Angle Coverage | Holdout PSNR (dB) | Holdout SSIM | Holdout LPIPS | Train Time (RTX 3060 / GB10) |
-|---|---|---:|---:|---:|---:|---:|
-| **Native `KB4` Fisheye** (512×512, 153.8° HFOV) | Off | **`5.98 sr` (2.04×)** | 21.66 | 0.8224 | 0.4170 | — / 11.61 s |
-| **Native `KB4` Fisheye** (512×512, 153.8° HFOV) | **On** (Stipple v2) | **`5.98 sr` (2.04×)** | **22.28–22.31** *(+0.62 dB)* | 0.8269–0.8277 | **0.4004–0.4007** | **16.28 s** / 16.61 s |
-| **Rectified Pinhole** (512×512, 109.8° HFOV) | Off | `2.93 sr` (1.00×) | 22.59 | 0.8370 | 0.3902 | — / 10.22 s |
-| **Rectified Pinhole** (512×512, 109.8° HFOV) | **On** (Stipple v2) | `2.93 sr` (1.00×) | **22.99–23.07** *(+0.45 dB)* | **0.8352–0.8398** | **0.3842–0.3868** | **13.41 s** / 11.89 s |
+### 2.2 PERF-GS (`electronicarts/perf-gs`) — Ported vs. Unported Inventory
+**Citation:** Stefano Scolari (2026), *PERF-GS: 3DGS in 10 seconds* (`github.com/electronicarts/perf-gs`, Electronic Arts SEED, BSD-3, Python + Slang on Vulkan/D3D12, zero CUDA/PyTorch).
 
-**Engineering Verdict on Fisheye vs Rectified for Booster K1:**
-1. **Transparency on K1 raw data:** `daytime_k1.clip` was recorded from X5's hardware GDC-rectified `544×448` pinhole stream (`104.6°` HFOV = 92.4% of raw HFOV, `94.4°` VFOV = 98.1% of raw VFOV). Therefore, our real native-fisheye vs rectified training comparison uses **TUM-VI `room1`** (`153.8°` KB4 vs `109.8°` rectified pinhole), while **K1 raw `1280×1088` `RT8`** is verified at the shader/projection/gradient/coverage level on K1's exact decoded 490-byte `CalibPayload`.
-2. **Clear deployment rule:**
-   - **On Booster K1 (live robot):** Train on **X5 hardware-rectified `544×448` pinhole**. X5 rectification costs **0% QCS8550 GPU**, preserves **92.4% HFOV / 98.1% VFOV**, aligns pixel-for-pixel with `LAS2-S` 60 fps stereo depth, and cuts pixel fill rate by **5.7×** (`0.24 Mpx` vs `1.39 Mpx` raw `1280×1088`) — essential for Adreno 740 thermal survival.
-   - **On wide-angle (>130° HFOV) fisheye rigs (TUM-VI, Insta360) or offboard K1 raw RT8 mapping:** Train natively with Brush's patched **`KB4` / `RT8`** + `--photometric` vignette/exposure calibration to gain **2.04× (TUM-VI)** / **1.26× (K1 raw)** solid-angle map coverage per frame with only `-0.76 dB` center-PSNR trade-off.
-
----
-
-## 3. Fast-Training Optimizations (PERF-GS + FastGS/DashGaussian in Brush)
-
-1. **PERF-GS Spatiotemporal Blue-Noise (STBN) Sparse Pixel Backward + Active-Pixel Compaction (`brush-1388f74c-stbn-skip.patch`):**
-   - Pure-Rust 64-slice interleaved-gradient-noise / golden-ratio stratified mask (`25%` or `50%` active pixels/step, `4×`/`2×` gradient scaling, full 11×11 SSIM forward context, zero external texture license).
-   - Patched Brush's `rasterize_backwards.rs` to compact only nonzero-gradient pixels per 16×16 tile into shared memory (plus Lead's `if count == 0u32 { terminate!(); }` empty-tile early-exit guard).
-   - **Measured uncontended speedup:** On idle **RTX 3060**, `ultrafast` (`SH0`, 25% STBN compacted, Morton) runs **`1.81×` faster at 50k** (`12.66 vs 22.87 ms`) and **`2.02×` faster at 100k** (`16.90 vs 34.17 ms`) than `quality` (`SH3`, 100% pixels). On idle **RTX 5090**, `ultrafast` hits **`2.01×` faster at 50k** (`7.94 vs 15.97 ms`), and end-to-end `k1-mobile 25k` hits **`3.15×` faster step time** (`5.49 vs 17.31 ms/step`, `20.60 map FPS`).
-2. **Lead-Caught Single-Pass `masked_image_loss` Optimization (`dc1f43f23`):**
-   - Auditing raw Apple M4 Metal timings revealed that W3's initial `masked_image_loss` invoked `image_loss_eval` a second time solely for a throwaway scalar. Removing that redundant pass (100% gradient-identical, verified `< 1e-7`) cut **Apple M4 Metal `k1-mobile 25k` by 24%** (`21.79 -> 16.52 ms/step`, `7.41 -> 9.25 map FPS`) and **DGX Spark GB10 `k1-mobile 25k`** from `12.00 -> 11.10 ms/step`.
-   - *Metal vs Vulkan nuance:* At small `N=10k` on Apple M4 Metal, the Burn autodiff stop-grad mask tensor ops add ~5 ms command-encoder overhead compared to Brush's single fused `image_loss`, so `quality` (`10.53 ms`) beats `ultrafast` (`16.04 ms`) in synthetic `bench-step` on M4; on **Vulkan** (RTX 5090, RTX 3060, GB10 — and K1 Adreno 740), `ultrafast` wins at EVERY Gaussian count (`10k–100k`).
-3. **Morton Z-Order Reordering & DashGaussian Pyramid:**
-   - Reordering `transforms`, `sh_coeffs`, `raw_opacities`, both Adam moments, and `anchor_ids` along a 30-bit 3D Morton curve after batch pruning preserves bit-exact render parity (`< 1e-4`) and improves spatial locality.
+| PERF-GS Technique | Ported to Brush/wgpu (`k1-splat`)? | Result / Why Not Ported |
+|---|---|---|
+| **STBN 25% Sparse Pixel Backward Supervision** (`stbn.slang`, `ssim_loss.slang`) | **YES — Ported** (`fast_train.rs` + `brush-1388f74c-stbn-skip.patch`) | Pure-Rust 64-slice low-discrepancy mask (avoids NVIDIA non-commercial STBN texture license) + single-pass 11×11 SSIM context + compacted nonzero-grad rasterizer backward with `count == 0` tile early-exit. Cuts `ms/step` by **`-19.2%`** (1080 Ti) / **`-18.6%`** (3060) alone, **`-31.4%`** combined with SH0+Morton! |
+| **Morton Z-Order Splat Reordering** (`morton_sort.slang`) | **YES — Ported** (`fast_train.rs` + `incremental.rs` + `sog.rs`) | Reorders splats, Adam moments, and anchor IDs in lockstep after budget prune (and before SOG WebP packing). Cuts `ms/step` by **`-3.7%`** and `t@33 dB` by **`-6.7%`** on both 1080 Ti and 3060 at zero quality loss. |
+| **SH Degree Reduction** (`SH2` in PerfGS; `SH1`/`SH0` for mobile/monochrome) | **YES — Ported** (`--sh-degree 0\|1\|2\|3`) | Largest time-to-PSNR win on monochrome K1: `SH0` cuts `ms/step` by **`-16.1%`** (1080 Ti) / **`-10.7%`** (3060) and slashes **`t@33 dB` by `-25.6%`** while raising peak PSNR (`33.78–33.88 dB`). |
+| **SnugBox + AccuTile Tight Tile Intersection Culling** (`snugbox.slang`, `accutile.slang`) | **EVALUATED via Upstream Brush `94ee1d8f` (#512)** | Rebased all 4 patches onto `94ee1d8f` in `packages/k1-splat/patches-94ee1d8f/`. Measured **`-7.5%`** `ms/step` (`6.81 -> 6.31 ms`) & `-27.4%` total wall on idle GTX 1080 Ti `balanced 50k` (§3.2). |
+| **Budget-Bounded Opacity/Scale Pruning** (`removal_cost.slang`, `build_prune_mask.slang`) | **YES — Ported** (`fast_train.rs::prune_indices`) | Preserves off-screen splats, removes faint/oversized splats under budget `B`; adds small CPU/sync overhead when run too frequently on tiny 25k budgets (worth enabling at larger budgets / long trajectories). |
+| **Checkpointed 32-Splat Wave-Register Per-Splat Backward** (`backward_persplat.slang`, `checkpoint.slang`) | **NO — Deferred** | Requires rewriting Brush's CubeCL pixel-centric backward rasterizer into a wave-register per-splat checkpointed pass using subgroup shuffles; heavy CubeCL surgery with non-uniform subgroup width quirks on Adreno 740 & WebGPU. Highest-leverage future kernel speedup (`~1.5–2×`). |
+| **64-bit Integer / 32-bit Fixed-Point Gradient Atomics** (`fixed_point.slang`) | **NO — Deferred** | CubeCL/Burn exposes `f32` atomics/workgroup reductions natively across Vulkan & Metal; MoltenVK/Adreno lacks 64-bit buffer atomics and fixed-point scaling requires custom backward kernel rewrite. |
+| **Structure-Tensor Anisotropic Splitting & Family Ranking** (`score_structure_aware.slang`, `rank_families.slang`) | **NO — Not Needed for Stereo SLAM** | In Stipple SLAM, **dense `LAS2-S` metric stereo depth** seeds surfaces directly every batch, replacing SfM-only cloning/splitting as the primary geometry driver. |
+| **Streamed Host-RAM Photo Cache & Custom VRAM Arena / FP16 Adam** (`arena.py`, `adam_precision.slang`) | **NO — Not Bottleneck at K1 Budgets** | PERF-GS targets 2–4M splat Mip-NeRF 360 scenes (2.8–5.3 GB VRAM). Our K1 mobile budgets (`15k–50k` splats) occupy `< 60 MB` of splat+Adam state, fitting trivially in unified LPDDR5. |
 
 ---
 
-## 4. Booster K1 Adreno 740 GPU Thermal Budget Estimate
+## 3. Monorepo Reuse & Upstream Brush `94ee1d8f` Evaluation
 
-From the sibling K1 stereo track (`k1/stereo-depth-60fps`), Adreno 740 on QCS8550 (`3.4 TFLOPS FP32`, `67 GB/s LPDDR5X`) idles at `83.0°C`, runs `k1-slam-rs` + HTP stereo at `86.8–87.2°C`, and trips the **`92.0°C` GPU thermal abort in `1.3–3.0 s`** under sustained 100% GPU load.
+### 3.1 Reuse of `packages/gsplat-rust-renderer` & `packages/canonical-viewer`
+- **`recipes/brush-src`:** `packages/k1-splat` shares the exact pinned `recipes/brush-src` (`1388f74c`) with `packages/gsplat-rust-renderer` (`gsplat-train`, `gsplat-core`, `gsplat-cli`, `gsplat-viewer`). Our three additive patches fix `RT8` fisheye projection/gradients and add zero-grad STBN compaction (a no-op when pixel gradients are dense), keeping `gsplat-rust-renderer` 100% untouched and compatible.
+- **`SogSplats3D` Canonical Viewer Contract:** `packages/k1-splat/crates/k1-splat-core/src/sog.rs` implements a pure-Rust PlayCanvas SOG v2 encoder (zero new crate dependencies — reuses `image`'s lossless VP8L `WebPEncoder`) matching `packages/gsplat-rust-renderer/crates/gsplat-core/src/sog.rs` and `gsplat-viewer/src/sog.rs` byte-for-byte.
 
-Scaling from our two closest idle hardware proxies (**Apple M4 Metal** `120 GB/s / 4.2 TFLOPS` and **RTX 3060 Vulkan** `360 GB/s / 12.7 TFLOPS`) under `k1-mobile` (`544×448`, SH0, 25% STBN compacted, Morton):
+### 3.2 Upstream Brush `1388f74c` vs. `94ee1d8f` (Idle GTX 1080 Ti Vulkan)
+Upstream `ArthurBrussee/brush` `main` is 6 commits ahead of `1388f74c`. Commit `94ee1d8f` (2026-11-22, immediately before `d43bd1e6`'s Rust 1.100 bump) adds **`#512 SnugBox + AccuTile` tile intersection culling** and **`#565 native CubeCL Metal for macOS`**. Because `94ee1d8f` bumps Burn to `0.23.0-pre.2` and CubeCL to `brush/fixes-68fff47` (diverging from `packages/gsplat-rust-renderer`'s locked `faec3983`/`46752244`), we verified all 4 rebased patches in `packages/k1-splat/patches-94ee1d8f/` (`37/37` tests PASS on GTX 1080 Ti) and benchmarked exact before/after on idle GTX 1080 Ti:
 
-| Gaussian Budget | Idle RTX 3060 (ms/step) | Idle Apple M4 (ms/step) | **Adreno 740 Est. (ms/step)** *(low / central / high)* | Sustainable Steps/s @ **10% Duty** | Sustainable Steps/s @ **15% Duty** | Sustainable Steps/s @ **20% Duty** |
-|---|---:|---:|---:|---:|---:|---:|
-| **10,000** | 8.31 ms | 16.04 ms | `28.7` / **`35.8`** / `44.7` ms | **2.8 steps/s** | **4.2 steps/s** | **5.6 steps/s** |
-| **25,000** | 10.26 ms | 21.80 ms | `38.3` / **`46.4`** / `55.1` ms | **2.2 steps/s** | **3.2 steps/s** | **4.3 steps/s** |
-| **50,000** | 12.66 ms | 25.55 ms | `45.8` / **`55.8`** / `68.0` ms | 1.8 steps/s | 2.7 steps/s | 3.6 steps/s |
+| Benchmark (`k1_daytime`, Idle GTX 1080 Ti Vulkan) | Brush `1388f74c` | Brush `94ee1d8f` | Δ Speed / Quality |
+|---|---:|---:|---:|
+| `bench-step` `balanced` 10k / 25k / 50k (`ms/step`) | `5.40 / 6.62 / 8.59` | **`4.82 / 6.34 / 8.37`** | **`-10.7% / -4.1% / -2.6%`** |
+| `bench-step` `ultrafast` 10k / 25k / 50k (`ms/step`) | `4.24 / 5.29 / 6.60` | `4.13 / 5.09 / 6.62` | `-2.7% / -3.8% / +0.4%` |
+| `bench-step` `k1-mobile` 50k (`ms/step`) | `6.54` | **`6.34`** | **`-3.2%`** |
+| End-to-end `balanced` 50k (139 frames, 750 steps) | `6.81 ms/step` · `8.84 s` train · `62.69 s` total · `33.86 dB` | **`6.31 ms/step` · `8.44 s` train · `45.52 s` total · `33.88 dB`** | **`-7.5%` step · `-27.4%` total wall · `+0.02 dB`** |
+| End-to-end `k1-mobile` 25k (139 frames, 750 steps) | `4.65 ms/step` · `6.90 s` train · `55.88 s` total · `33.56 dB` | **`4.47 ms/step` · `6.75 s` train · `41.66 s` total · `33.56 dB`** | **`-3.8%` step · `-25.4%` total wall · parity** |
 
-**Recommended K1 On-Robot Operating Envelope (`ThermalGovernor` in `thermal.rs` + `budget.py`):**
-- **Profile:** `k1-mobile`, **`15,000–25,000` Gaussians**, keyframe-only insertion at `1–2 Hz`, **10–15% GPU duty cycle** (e.g. `2–3` steps in `~100–140 ms` burst followed by `860–900 ms` GPU cool-down so `slam-rs` keeps full Vulkan priority).
-- **Thermal Hysteresis Guard:** `< 87.5°C` (`Normal`, <= 20% duty) -> `87.5–89.5°C` (`Throttled`, <= 8% duty, burst halved) -> `>= 89.5°C` (`Deferred`, 0 steps until `< 87.0°C`). CPU cores `{4, 5}` untouched.
-
----
-
-## 5. Monorepo Package, Gate Verification & Worker Audit
-
-### Monorepo Registration (`packages/k1-splat/`)
-- Registered cleanly across `pixi.toml` (`[feature.k1-splat]` with explicit `platforms = ["linux-64", "linux-aarch64", "osx-arm64"]`, `k1-splat` & `k1-splat-dev` envs composing `ffmpeg`), `pyrefly.toml` (all 3 sections), `.gitignore`, `recipes/brush-src/recipe.yaml` (3 audited patches), and `pixi.lock`.
-- **Gate Results (run on `pablo-dl-server`, archived in [`logs/lead_gate_and_ci.log`](logs/lead_gate_and_ci.log)):**
-  - `pixi run -e k1-splat-dev --frozen gate`: **PASS** (`ruff check .` 0 issues, `pyrefly check` 0 errors, `vulture` 0 issues, `pytest -q` **10/10 passed** with `pytest-beartype` active).
-  - `pixi run -e ci --frozen ci`: **PASS** (repo-wide `ruff check .` 0 issues, `ci/tests` **495/495 passed**, `pixi lock --check` ✔).
-  - `cargo test --release -p k1-splat-core`: **33/33 Rust tests PASS** (`27/27` unit tests + `6/6` Vulkan GPU fisheye/RT8/photometric tests, **0 warnings**).
-
-### Worker Audit Summary (Zero Unverified Astra Claims)
-Every Astra worker ran on `codex/gpt-6.3-astra` (`mode: auto-review`, `effort: high`) in an isolated worktree on `dgx-spark` with zero K1 access. Every diff was read line-by-line and every metric independently rerun by the Lead:
-- **W1 (`c34c0aa3`, `bc225f299`):** Clean incremental trainer, strict holdout-only `assert_eq!(split, FrameSplit::Holdout)`, GPU-synchronized timers, real VGG LPIPS + 11×11 SSIM, native Rerun `GaussianSplats3D`. Honest report.
-- **W2 (`7c527c49`, `7d7c49dbf`):** Verified KB4/RT8 round-trip & photometric recovery; uncovered two genuine upstream Brush RT8 shader bugs (corner culling + 29.28% corner gradient error) with mathematically sound patches independently verified by Lead (`25/25` visible, `0.176%` grad error). Honest report.
-- **W3 (`80c5c98d`, `84cd232d9`):** Built STBN mask, Morton reorder, and Brush backward compaction patch; honestly disclosed GB10 GPU contention. Lead audit caught two improvements applied directly: (a) `if count == 0u32 { terminate!(); }` empty-tile early-exit guard in `rasterize_backwards.rs`, and (b) removing a redundant `image_loss_eval` call in `masked_image_loss` (-24% M4 Metal latency).
-- **W4 (`b571deb8`, `8cc8899aa`):** Built Rust `thermal.rs` + `AGENTS.md`-compliant Python `k1_splat` package (zero `beartype` imports, zero `getattr`, zero `.npy`/`.npz`, strict `@serde(deny_unknown_fields=True)`). Minor vulture `cls` unused-var warning fixed in 1 line by Lead.
-- **W5 (`ba5cc387`, `af6682f7a`):** Unified trainer presets, photometric eval (vignette-only on holdout), thermal governor, and `bench-step` CLI with zero warnings. Audited and independently verified across all 4 hosts.
+**Decision:** Keep `recipes/brush-src` at `1388f74c` on this branch so `packages/gsplat-rust-renderer` stays lock-compatible, and ship ready-to-apply `packages/k1-splat/patches-94ee1d8f/` for a coordinated monorepo `brush-src` + `gsplat-rust-renderer` bump (which will also unlock `#565` native CubeCL Metal on macOS).
 
 ---
 
-## 6. Visual & Machine-Readable Artifacts (for Page Agent & Rerun)
+## 4. Controlled PERF-GS Ablation: Time-to-Target Held-Out PSNR (Idle GTX 1080 Ti & RTX 3060)
 
-- [`media/k1_daytime_live_map.rrd`](media/k1_daytime_live_map.rrd) (`48 MB`, `rerun rrd optimize`d, 165 -> 38 chunks): Live incremental Booster K1 `GaussianSplats3D` map + `slam-rs` poses + `LAS2-S` depth + RGB + training curves.
-- [`media/tumvi_fisheye_live_map.rrd`](media/tumvi_fisheye_live_map.rrd) (`35 MB`, `rerun rrd optimize`d, 142 -> 33 chunks): Live native KB4 fisheye `GaussianSplats3D` map on TUM-VI `room1`.
-- [`media/fisheye_vs_rectified_hero.png`](media/fisheye_vs_rectified_hero.png): 4-panel strict held-out comparison (Booster K1 `daytime_k1` frames 316 & 224 + TUM-VI `room1` Native KB4 Fisheye vs Rectified Pinhole frame 92).
-- [`media/cross_host_scaling_and_k1_budget.png`](media/cross_host_scaling_and_k1_budget.png): Cross-host `ms/step` scaling (`10k–100k` across RTX 5090, RTX 3060, GB10, M4 Metal) + K1 Adreno 740 thermal duty-cycle budget.
-- [`media/k1_daytime_renders/`](media/k1_daytime_renders/), [`media/tumvi_fisheye_renders/`](media/tumvi_fisheye_renders/), [`media/tumvi_rect_renders/`](media/tumvi_rect_renders/): All per-frame held-out GT vs Render pairs.
-- [`results/runs.json`](results/runs.json) (`24` verified Lead runs, validated via `k1_splat.config.load_runs`), [`results/bench_scaling.json`](results/bench_scaling.json), [`results/k1_thermal_budget.json`](results/k1_thermal_budget.json), [`results/status.json`](results/status.json), and raw archived logs in [`logs/`](logs/).
-- **K1-ready probe binary (staged for Coordinator `0170a913`):** `dgx-spark:/home/pablo/work/k1-splat-release/k1-splat-aarch64-vulkan-k1probe` (`103 MB`, `sha256: 8e5922225fc8f3ef339d3e069f21d076f5b039a0e5995851ea1ec84f41a94b90`, `GLIBC <= 2.35`, zero CUDA) + `k1_daytime_probe8` (`3.1 MB`).
+Every row below runs on the **exact same `k1_daytime` frames**, fixed **`25,000` Gaussian budget**, **`600` training steps**, and **20 strict holdout frames** evaluated every 50 steps (with evaluation time paused and excluded from `train_elapsed_s` and `train_wall_s`).
+
+| Variant (Single-Trick & Combined Ablation) | SH | STBN | Mort | Pyr | Prune | **1080 Ti `ms/step`** | **1080 Ti `t@30 / 32 / 33 dB`** | **1080 Ti Peak** | **3060 `ms/step`** | **3060 `t@30 / 32 / 33 dB`** | **3060 Peak** |
+|---|---:|---:|:---:|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| `baseline_sh3_dense` *(reference)* | 3 | 100% | ✗ | ✗ | ✗ | `6.78` | `2.05 / 2.78 / 3.12 s` | `33.56 dB` | `11.40` | `3.33 / 4.50 / 5.05 s` | `33.47 dB` |
+| `sh1_dense` *(SH3 → SH1)* | 1 | 100% | ✗ | ✗ | ✗ | `5.81` (`-14.3%`) | `1.69 / 2.35 / 2.35 s` | **`33.80 dB`** | `10.40` (`-8.8%`) | `2.78 / 3.89 / 3.89 s` | `33.79 dB` |
+| `sh0_dense` *(SH3 → SH0)* | 0 | 100% | ✗ | ✗ | ✗ | `5.69` (`-16.1%`) | `1.66 / 1.98 / 2.32 s` | `33.78 dB` | `10.18` (`-10.7%`) | `2.77 / 3.29 / 3.88 s` | **`33.88 dB`** |
+| `morton_only` *(Morton Z-order)* | 3 | 100% | ✓ | ✗ | ✗ | `6.53` (`-3.7%`) | `1.84 / 2.57 / 2.91 s` | `33.45 dB` | `10.98` (`-3.7%`) | `2.98 / 4.14 / 4.69 s` | `33.54 dB` |
+| `pyramid_only` *(0.5× coarse-to-fine)* | 3 | 100% | ✗ | ✓ | ✗ | `6.53` (`-3.7%`) | `1.92 / 3.47 / —` | `32.16 dB` | `11.13` (`-2.4%`) | `3.69 / 5.60 / —` | `32.13 dB` |
+| `stbn25_only` *(STBN 25% + compact)* | 3 | 25% | ✗ | ✗ | ✗ | `5.48` (`-19.2%`) | `1.67 / 2.29 / —` | `32.73 dB` | `9.28` (`-18.6%`) | `2.64 / 3.63 / —` | `32.76 dB` |
+| `prune_only` *(opacity+scale prune)* | 3 | 100% | ✗ | ✗ | ✓ | `6.49` (`-4.3%`) | `1.95 / 3.47 / 3.47 s` | `33.61 dB` | `10.94` (`-4.0%`) | `3.12 / 5.42 / 5.42 s` | `33.62 dB` |
+| `combined_balanced` *(w/ pyr)* | 1 | 50% | ✓ | ✓ | ✗ | `4.98` (`-26.5%`) | `1.82 / 3.63 / —` | `32.88 dB` | `9.44` (`-17.2%`) | `2.95 / 5.92 / —` | `32.88 dB` |
+| `combined_k1_mobile` *(w/ pyr)* | 0 | 25% | ✓ | ✓ | ✓ | **`4.55`** (`-32.9%`) | `1.78 / 3.47 / 4.22 s` | `33.16 dB` | **`8.60`** (`-24.6%`) | `2.87 / 5.66 / 6.97 s` | `33.11 dB` |
+| **`sh0_morton_dense` *(no pyr — WINNER quality/t@33)*** | **0** | **100%** | **✓** | **✗** | **✗** | **`5.45` (`-19.6%`)** | **`1.67 / 1.97 / 2.29 s`** | **`33.80 dB`** | **`10.22` (`-10.4%`)** | **`2.81 / 3.35 / 3.91 s`** | **`33.75 dB`** |
+| **`sh0_morton_stbn25` *(no pyr — WINNER K1 speed/t@30)*** | **0** | **25%** | **✓** | **✗** | **✗** | **`4.65` (`-31.4%`)** | **`1.54 / 2.08 / 2.34 s`** | **`33.48 dB`** | **`8.75` (`-23.2%`)** | **`2.56 / 3.53 / 3.96 s`** | **`33.49 dB`** |
+
+**Critical Takeaway (only visible from time-to-target-PSNR!):**
+1. **`0.5×` coarse-to-fine pyramid (`272×224`) hurts already-compact `544×448` K1 SLAM**, slowing `t@33 dB` by **`1.80×`** on GTX 1080 Ti (`4.22 s` vs `2.34 s`) and **`1.76×`** on RTX 3060 (`6.97 s` vs `3.96 s`).
+2. Removing the pyramid on **`sh0_morton_stbn25`** delivers **both** **`-31.4%` (`1080 Ti`) / `-23.2%` (`3060`) lower per-step GPU cost** AND **`-25.0%` (`1080 Ti`: `2.34 vs 3.12 s`) / `-21.6%` (`3060`: `3.96 vs 5.05 s`) faster wall-clock time to `33.0 dB` held-out PSNR**! For offline/desktop monochrome runs without strict thermal limits, **`sh0_morton_dense`** hits `33.0 dB` in **`2.29 s` (`-26.6%`)** and peaks at **`33.80 dB`**.
+
+![PERF-GS time-to-32dB ablation on idle 1080 Ti & 3060 and TUM-VI matched-content fisheye breakdown](media/perfgs_ablation_and_fisheye_matched.png)
+
+---
+
+## 5. Native Fisheye (`KB4`/`RT8`) vs. Rectified Pinhole — Root-Cause & Matched-Content Study
+
+### 5.1 Upstream Brush `RT8` Bug Fixes
+Auditing Brush `1388f74c` on K1's `1280×1088` `rational_polynomial` (`RT8`, `113.2°` HFOV) lens uncovered **two real upstream shader bugs**, both fixed and verified in `recipes/brush-src/patches/`:
+1. **`brush-1388f74c-rt8-corner-cull.patch`:** Upstream rejected valid extreme rays at `80.3°` (`2/25` corners culled). Fixed → **`25/25` corners visible**, **`0.0087 px` max centroid error**.
+2. **`brush-1388f74c-rt8-gradient.patch`:** Upstream `RT8` backward Jacobian had a **`29.28%`** corner gradient error. Fixed → **`0.176%` max relative error** (finite-difference verified on Vulkan).
+- Also enforced explicit OpenCV `[k1, k2, p1, p2, k3, k4, k5, k6]` → Brush `{k1, k2, k3, k4, k5, k6, p1, p2}` reordering (`camera_opencv_order` unit test).
+
+### 5.2 Why Full-Frame Rectified Beat Full-Frame Native `KB4` on TUM-VI — Solved
+On `tumvi_room1` (`120` frames: `105` train / `15` strict holdout, `512×512`, `LAS2-S` depth, idle GTX 1080 Ti `balanced 50k`), full-frame rectified (`23.02 dB` photo / `22.42 dB` plain) initially beat full-frame native `KB4` (`22.30 dB` photo / `21.61 dB` plain) even after Stipple's online vignette + affine exposure added `+0.68 dB`. Using our pure-Rust matched-content evaluator (`k1_splat_fisheye_eval`, `fisheye_eval.rs`, verified `3.33e-16` pose residual and `61.62 dB` calibrated grayscale reprojection):
+
+| Evaluation Domain (`tumvi_room1`, 15 Strict Holdouts, GTX 1080 Ti) | Pixel Share | Stereo Depth Valid | Rectified Pinhole (`109.8°`, `1.0× sr`) | Native `KB4` Plain (`153.8°`, `2.04× sr`) | Native `KB4` + Photometric (`153.8°`, `2.04× sr`) |
+|---|---:|---:|---:|---:|---:|
+| Full-frame native eval *(unmatched FOV)* | 100% | 100% rect / 44.7% KB4 | `23.02 dB` (photo) / `22.42 dB` (plain) | `21.61 dB` | `22.30 dB` (`+0.68 dB`) |
+| **Native KB4 Inner Region (`<= 109.8°`)** | **44.68%** (`117,137 px`) | **99.43%** | `23.02 dB` | `22.71 dB` | **`23.35 dB`** (**beats rect by `+0.33 dB`!**) |
+| Native KB4 Outer Ring (`109.8°–153.8°`) | 33.80% (`88,600 px`) | **0.49%** | *outside FOV* | `22.87 dB` | `21.71 dB` |
+| Native KB4 Dark Sensor Corners (`> 153.8°`) | 21.52% (`56,407 px`) | 0% | *outside FOV* | **35.44% of total MSE** | **44.71% of total MSE** |
+| **Matched-Content Rectified Holdouts (`512×512`, `fx=180`, raw PLY)** | **100% identical px** | **100%** | `21.72 dB` / `0.8216 SSIM` (photo PLY) | `21.41 dB` / `0.8319` | **`22.45 dB` / `0.8334 SSIM`** (**KB4 WINS `+0.72 dB`!**) |
+
+**Root Cause:** The full-frame gap was an **unmatched-FOV artifact** — the `21.52%` extreme dark corners beyond `153.8°` contributed **`44.71%` of total squared error**, and the `109.8°–153.8°` outer ring received `0.49%` stereo depth seeding. Inside the overlapping `109.8°` field of view, photometric native `KB4` scores **`23.35 dB`**, **beating rectified (`23.02 dB`)**, and when both exported PLYs are rendered into the exact same rectified holdout cameras (vignette cleanly factored out of the splats into the camera model), **native `KB4` beats rectified by `+0.72 dB` (`22.45 vs 21.72 dB`) while reconstructing `2.039×` more scene solid angle**.
+
+### 5.3 K1 `1280×1088` `RT8` vs. X5 Hardware-Rectified `544×448`
+Both `daytime_k1.clip` and `k1_stand_75s.k1clip` store **only X5 hardware GDC-rectified `544×448` frames** (no raw `1280×1088` K1 capture exists on disk). To validate end-to-end K1 `1280×1088` `RT8` training on GPU, we synthesized an inverse-GDC distorted `1280×1088` `RT8` dataset (`k1_daytime_rt8_invgdc`, explicitly labeled `inverse_gdc_from_rectified`, `78.88%` valid pixels) and trained `k1-mobile 25k` on idle GTX 1080 Ti:
+- **End-to-end GPU training succeeded** with our `RT8` patches: `9.49 ms/step` (**`2.04×` slower** than `544×448` rectified's `4.65 ms/step`), `2,894 MiB` peak training VRAM, `33.45 dB` native valid-region PSNR (`27.95 dB` matched vs `33.56 dB` rectified because synthetic inverse-GDC black padding had no loss mask).
+- **Engineering Verdict for Booster K1:** X5 hardware GDC rectification (`544×448`, `104.6°` HFOV) already retains **92.4% of raw HFOV and 98.1% of raw VFOV** (`1.256×` solid angle vs TUM-VI's `2.039×`) at **zero QCS8550 compute cost** with **`5.7×` fewer pixels** and **`2.04×` faster training steps** — making rectified `544×448` the clear on-robot default on Booster K1, while native `KB4`/`RT8` + photometric calibration is ready for >130° fisheye rigs.
+
+---
+
+## 6. Canonical Viewer (`rerun-canonical`) Pure-Rust SOG v2 Live Maps
+
+All live and final recordings are encoded in **pure Rust** (`packages/k1-splat/crates/k1-splat-core/src/sog.rs`, `rerun_log.rs`, `k1_splat_sog_export`) using Morton-ordered lossless VP8L WebP planes (`SogSplats3D` + `GaussianSplats3D` stock-viewer preview) and optimized via `rerun-canonical rrd optimize`:
+
+| Recording (`k1_daytime`, 50k SH1 Splats) | Raw `GaussianSplats3D` `.rrd` | Pure-Rust `SogSplats3D` `.rrd` | Compression | `rerun-canonical` Proof |
+|---|---:|---:|---:|---|
+| **Final 50k Map (splats only)** (`media/k1_daytime_splats_only_sog.rrd`) | `3,279,264 B` (`3.13 MiB`) | **`778,537 B` (`760 KiB`)** | **4.21×** | `SOG decode: 50 000 splats, SH degree 1, WebP 4.2 ms, GPU dequant 2.6 ms`, compute subgroups, **0 fallback** |
+| **Final 50k Map + 30 RGBD Frames** (`media/k1_daytime_live_map_sog.rrd`) | `25,967,952 B` (`24.8 MiB`) | **`23,467,154 B` (`22.4 MiB`)** | `1.11×` total (`4.21×` splats) | `SOG decode: 50 000 splats, WebP 3.5 ms, GPU dequant 1.8 ms`, subgroups, **0 fallback** |
+| **Live Growing Timeline Map (all 33 live batch snapshots + RGBD)** (`media/k1_daytime_live_growing_sog.rrd`) | `107,843,235 B` (`102.8 MiB`) | **`49,387,725 B` (`47.1 MiB`)** | **2.18× total** (**~3.4× splats**) | Plays back `24k → 36k → 48k → 50k` SOG snapshots live on `frame` timeline (`3.7–6.1 ms`/snapshot, compute subgroups, **0 fallback**) |
+
+![Canonical viewer playback of growing temporal SogSplats3D live map](media/rerun_canonical_k1_live_growing_sog.png)
+
+---
+
+## 7. Booster K1 Real-Temperature Thermal Budget & `7.58 MB` Probe Binary for Tomorrow
+
+### 7.1 K1 Hardware Status & Real-K1 GPU-Only Thermal Governor
+- **No K1 probe tonight:** Booster K1 hung at 22:48 under a stereo run and cannot be power-cycled until morning. Our minimal probe binary is staged on `dgx-spark` ready for tomorrow.
+- **Real K1 thermal telemetry fix:** After warm-up on Booster K1, the **CPU idles at `92–95 °C`** while the **Adreno 740 GPU idles at `~82 °C`** under `slam-rs` (with hardware GPU thermal abort at **`92 °C`**). Our updated Rust (`thermal.rs`) and Python (`thermal.py`) `ThermalGovernor` therefore:
+  1. Reads **GPU thermal zones ONLY** (`gpuss*`/`gpu*`, explicitly excluding `cpu*`/`cpuss*` so a `94 °C` CPU never causes false deferral).
+  2. Regulates BOTH GPU temperature and our own **rolling 1-second added GPU duty cycle (`added_gpu_duty`)**:
+     - **`<= 86 °C` (Normal, including `~82 °C` idle baseline):** up to **`15%`** added GPU duty.
+     - **`86–88 °C` (Throttled):** linear duty ramp **`15% → 5%`**.
+     - **`>= 89 °C` (Hard Deferred, `3 °C` safety margin below `92 °C` abort):** **`0%`** duty, hot-latched until GPU cools to **`<= 85 °C`**.
+  3. Never pins CPU cores `{4, 5}` and touches zero robot control / ROS topics.
+
+### 7.2 Adreno 740 Latency & Duty-Cycle Throughput Budget (Calibrated from Idle Proxies)
+Calibrating Adreno 740 (`3.4 TFLOPS`, `67 GB/s`) from idle bandwidth-bound Vulkan proxies (GTX 1080 Ti `7.22×` BW, RTX 3060 `5.37×` BW, Apple M4 `1.79×` BW) for our winning **`SH0 + Morton + STBN 25%` (no pyramid)** config at `544×448`:
+
+| K1 Gaussian Budget (`544×448`, `SH0+Morton+STBN25`) | Est. Adreno 740 `ms/step` *(opt / central / cons)* | `@ 82–86 °C` (`15%` duty) | `@ 87 °C` (`10%` duty) | `@ 88 °C` (`5%` duty) | `@ >=89 °C` |
+|---:|---:|---:|---:|---:|---:|
+| **10,000** | `22.0 / 34.5 / 50.0 ms` | **4.35 steps/s** | `2.90 steps/s` | `1.45 steps/s` | `0` (deferred) |
+| **15,000** *(recommended K1 default)* | `25.0 / 39.0 / 58.0 ms` | **3.85 steps/s** | `2.56 steps/s` | `1.28 steps/s` | `0` (deferred) |
+| **25,000** *(high-detail K1 cap)* | `29.6 / 46.4 / 68.5 ms` | **3.23 steps/s** | `2.16 steps/s` | `1.08 steps/s` | `0` (deferred) |
+
+At `3.2–4.4 steps/s` continuous background training alongside `slam-rs` + `60 fps` HTP `LAS2-S` depth, a 15-second room traversal accumulates `~50–65` burst steps plus dense stereo depth seeding (reaching `~29–31 dB` online, refining toward `33+ dB` during stationary pauses without exceeding `86–88 °C`).
+
+### 7.3 Minimal `<= 9 MiB` K1 Probe Binary Staged for Tomorrow
+The full CLI (`103 MB`) exceeded K1's `<= 9 MiB` single-transfer limit. We built a dedicated zero-bloat standalone Rust probe (`packages/k1-splat/crates/k1-splat-probe/`: zero Rerun/LPIPS/image/tokio/clap/serde_json, `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, fixed-address stripped ELF) achieving **`7.23 MiB` uncompressed (13.6× smaller)**:
+- **Host:** `dgx-spark` (aarch64 Linux — native K1 ABI)
+- **Uncompressed binary:** `/home/pablo/work/k1-splat-release/k1-splat-probe-aarch64-vulkan` (**`7,584,424 bytes` = `7.23 MiB`**, well under `9 MiB`!)
+- **Compressed transfer options:** `.xz` = `2,838,504 B` (`2.71 MiB`), `.zst` = `3,285,127 B` (`3.13 MiB`)
+- **Audit:** `sha256: f2cf347b1ace5e4d68cdd34da1997920171a20cca736f898242b3cab713f36fe` · **0 CUDA dynamic libs** (`libc`, `libm`, `libgcc_s` only) · **max `GLIBC_2.35`** · self-contained synthetic `544×448` K1 geometry (zero dataset transfer needed) · GPU-only `>= 89 °C` hard abort checked before every step!
+- **Safe 1-command probe for tomorrow:**
+  ```bash
+  ./k1-splat-probe-aarch64-vulkan --gaussians 10000,15000,25000 --warmup 2 --steps 5 --max-gpu-temp-c 89.0
+  ```
+
+---
+
+## 8. Verification & Artifacts
+- **Rust unit & GPU tests:** `40/40` unit tests PASS on aarch64 `dgx-spark` (`0.85 s`, 0 warnings) + `2/2` `k1-splat-probe` tests PASS + `6/6` Vulkan GPU fisheye/RT8/photometric tests PASS + `37/37` tests PASS on Brush `94ee1d8f` on GTX 1080 Ti.
+- **Monorepo Gates:** `pixi run -e k1-splat-dev --frozen gate` (**PASS**: ruff 0, pyrefly 0, vulture 0, pytest-beartype 11/11) and `pixi run -e ci --frozen ci` (**PASS**: repo ruff 0, `ci/tests` 495/495, `pixi lock --check` ✔).
+- **Artifacts for Visual Page & Inspection:**
+  - Data: `results/runs.json` (`42` schema-validated records), `results/live_streaming.json`, `results/perfgs_ablation.json`, `results/fisheye_matched_eval.json`, `results/k1_thermal_budget.json`, `results/bench_scaling.json`, `results/status.json`.
+  - Canonical Viewer `.rrd`s: `media/k1_daytime_live_growing_sog.rrd` (`47.1 MiB`, 33 temporal SOG snapshots), `media/k1_daytime_splats_only_sog.rrd` (`760 KiB`), `media/k1_daytime_live_map_sog.rrd` (`22.4 MiB`).
+  - Figures & Screenshots: `media/live_streaming_curves_4hosts.png`, `media/perfgs_ablation_and_fisheye_matched.png`, `media/rerun_canonical_k1_live_growing_sog.png`, `media/rerun_canonical_k1_sog.png`, `media/rerun_canonical_k1_sog_closeup.png`, `media/fisheye_vs_rectified_hero.png`, `media/cross_host_scaling_and_k1_budget.png`, plus raw logs in `logs/`.

@@ -1,0 +1,1016 @@
+{
+  "dataset": "k1_daytime (139 train / 20 strict holdout, 544x448 rectified, slam-rs VIO poses, LAS2-S depth)",
+  "protocol": "Stipple \u00a74.1 real-time: camera-rate async stream, zero post-sequence training at stream cutoff",
+  "sog_rrd_comparison": {
+    "final_50k_splats_only_raw_bytes": 3279264,
+    "final_50k_splats_only_sog_bytes": 778537,
+    "final_50k_compression_ratio": 4.212,
+    "live_growing_33batches_raw_opt_bytes": 107843235,
+    "live_growing_33batches_sog_opt_bytes": 49387725,
+    "live_growing_total_compression_ratio": 2.184,
+    "canonical_viewer_decode_ms_50k": {
+      "webp_ms": 3.5,
+      "gpu_dequant_ms": 1.8,
+      "total_ms": 5.3,
+      "subgroups": true,
+      "fallback": false
+    }
+  },
+  "hosts": {
+    "rtx5090": {
+      "host": "pablo-dl-server",
+      "gpu": "NVIDIA RTX 5090 (Vulkan, idle)",
+      "15hz_k1mobile25k": {
+        "mode": "live_stream",
+        "rate_hz": 15.0,
+        "use_timestamps": false,
+        "stream_duration_s": 9.200058106,
+        "warmup_secs": 1.204232699,
+        "train_wall_secs": 9.200058106,
+        "drain_secs": 0.03013118700000028,
+        "eval_secs": 6.235763672,
+        "total_train_steps": 2378,
+        "sustained_steps_per_sec": 258.4766283648948,
+        "mean_step_ms": 2.598440137510515,
+        "keyframe_latency_ms": {
+          "count": 139,
+          "mean": 224.62159810791357,
+          "median": 243.153776,
+          "p95": 353.647897,
+          "max": 490.52468999999996
+        },
+        "checkpoints": [
+          {
+            "elapsed_s": 2.010038617,
+            "keyframes_admitted": 26,
+            "steps": 340,
+            "gaussians": 25000,
+            "holdout_psnr": 29.287125134862002,
+            "holdout_ssim": 0.9167683023676358
+          },
+          {
+            "elapsed_s": 4.000951907,
+            "keyframes_admitted": 58,
+            "steps": 920,
+            "gaussians": 25000,
+            "holdout_psnr": 33.575818216444105,
+            "holdout_ssim": 0.9458783988128385
+          },
+          {
+            "elapsed_s": 6.007947683,
+            "keyframes_admitted": 86,
+            "steps": 1490,
+            "gaussians": 25000,
+            "holdout_psnr": 29.90927994099125,
+            "holdout_ssim": 0.9261533321308028
+          },
+          {
+            "elapsed_s": 8.000481591,
+            "keyframes_admitted": 118,
+            "steps": 2058,
+            "gaussians": 25000,
+            "holdout_psnr": 33.66639340004142,
+            "holdout_ssim": 0.9476697788440556
+          },
+          {
+            "elapsed_s": 9.200058106,
+            "keyframes_admitted": 134,
+            "steps": 2378,
+            "gaussians": 25000,
+            "holdout_psnr": 30.991652277374385,
+            "holdout_ssim": 0.9321544293542747
+          }
+        ],
+        "final_holdout": {
+          "psnr": 30.991652277374385,
+          "ssim": 0.9321544293542747,
+          "lpips": 0.32339787,
+          "holdout_frames": 20,
+          "gaussians": 25000
+        }
+      },
+      "30hz_k1mobile25k": {
+        "mode": "live_stream",
+        "rate_hz": 30.0,
+        "use_timestamps": false,
+        "stream_duration_s": 4.600063453,
+        "warmup_secs": 0.922105523,
+        "train_wall_secs": 4.600063453,
+        "drain_secs": 0.04835580200000056,
+        "eval_secs": 5.92407011,
+        "total_train_steps": 924,
+        "sustained_steps_per_sec": 200.86679443462887,
+        "mean_step_ms": 2.7296194004329046,
+        "keyframe_latency_ms": {
+          "count": 139,
+          "mean": 229.39602105755404,
+          "median": 220.000959,
+          "p95": 419.35861400000005,
+          "max": 519.361892
+        },
+        "checkpoints": [
+          {
+            "elapsed_s": 1.500953051,
+            "keyframes_admitted": 39,
+            "steps": 205,
+            "gaussians": 25000,
+            "holdout_psnr": 31.223267180504383,
+            "holdout_ssim": 0.9294901400777151
+          },
+          {
+            "elapsed_s": 3.001403985,
+            "keyframes_admitted": 83,
+            "steps": 546,
+            "gaussians": 25000,
+            "holdout_psnr": 30.799263503760137,
+            "holdout_ssim": 0.9287029960159299
+          },
+          {
+            "elapsed_s": 4.502135676,
+            "keyframes_admitted": 131,
+            "steps": 910,
+            "gaussians": 25000,
+            "holdout_psnr": 33.435372171727245,
+            "holdout_ssim": 0.9450440908852
+          },
+          {
+            "elapsed_s": 4.600063453,
+            "keyframes_admitted": 131,
+            "steps": 924,
+            "gaussians": 25000,
+            "holdout_psnr": 31.04011568498644,
+            "holdout_ssim": 0.9315097596407351
+          }
+        ],
+        "final_holdout": {
+          "psnr": 31.04011568498644,
+          "ssim": 0.9315097596407351,
+          "lpips": 0.33449763,
+          "holdout_frames": 20,
+          "gaussians": 25000
+        }
+      },
+      "15hz_bal50k": {
+        "mode": "live_stream",
+        "rate_hz": 15.0,
+        "use_timestamps": false,
+        "stream_duration_s": 9.200061904,
+        "warmup_secs": 0.985843859,
+        "train_wall_secs": 9.200061904,
+        "drain_secs": 0.09709552700000046,
+        "eval_secs": 6.844476649,
+        "total_train_steps": 1273,
+        "sustained_steps_per_sec": 138.36863417696412,
+        "mean_step_ms": 4.824515650432049,
+        "keyframe_latency_ms": {
+          "count": 139,
+          "mean": 314.3415763021583,
+          "median": 305.064771,
+          "p95": 505.23002400000007,
+          "max": 529.31344
+        },
+        "checkpoints": [
+          {
+            "elapsed_s": 2.026766077,
+            "keyframes_admitted": 26,
+            "steps": 264,
+            "gaussians": 50000,
+            "holdout_psnr": 28.419893822667877,
+            "holdout_ssim": 0.9122216005805901
+          },
+          {
+            "elapsed_s": 4.002236438,
+            "keyframes_admitted": 58,
+            "steps": 600,
+            "gaussians": 50000,
+            "holdout_psnr": 32.00998344931663,
+            "holdout_ssim": 0.9440166923191313
+          },
+          {
+            "elapsed_s": 6.002180049,
+            "keyframes_admitted": 85,
+            "steps": 867,
+            "gaussians": 50000,
+            "holdout_psnr": 32.73991342186253,
+            "holdout_ssim": 0.942821524568512
+          },
+          {
+            "elapsed_s": 8.031330981,
+            "keyframes_admitted": 114,
+            "steps": 1122,
+            "gaussians": 50000,
+            "holdout_psnr": 29.84229463102856,
+            "holdout_ssim": 0.9296061770560193
+          },
+          {
+            "elapsed_s": 9.200061904,
+            "keyframes_admitted": 134,
+            "steps": 1273,
+            "gaussians": 50000,
+            "holdout_psnr": 33.82974559925911,
+            "holdout_ssim": 0.9481690117717761
+          }
+        ],
+        "final_holdout": {
+          "psnr": 33.82974559925911,
+          "ssim": 0.9481690117717761,
+          "lpips": 0.31335703,
+          "holdout_frames": 20,
+          "gaussians": 50000
+        }
+      },
+      "30hz_bal50k": {
+        "mode": "live_stream",
+        "rate_hz": 30.0,
+        "use_timestamps": false,
+        "stream_duration_s": 4.600059553,
+        "warmup_secs": 1.406360176,
+        "train_wall_secs": 4.600059553,
+        "drain_secs": 0.09446507799999981,
+        "eval_secs": 6.473114797,
+        "total_train_steps": 456,
+        "sustained_steps_per_sec": 99.12915142644458,
+        "mean_step_ms": 5.916252491228071,
+        "keyframe_latency_ms": {
+          "count": 139,
+          "mean": 450.70802161870495,
+          "median": 415.32676699999996,
+          "p95": 825.618133,
+          "max": 972.504496
+        },
+        "checkpoints": [
+          {
+            "elapsed_s": 1.526290245,
+            "keyframes_admitted": 42,
+            "steps": 126,
+            "gaussians": 48000,
+            "holdout_psnr": 27.83248622730424,
+            "holdout_ssim": 0.8800431713224229
+          },
+          {
+            "elapsed_s": 3.002722306,
+            "keyframes_admitted": 77,
+            "steps": 239,
+            "gaussians": 50000,
+            "holdout_psnr": 32.600133611124754,
+            "holdout_ssim": 0.9384216742951381
+          },
+          {
+            "elapsed_s": 4.502693907,
+            "keyframes_admitted": 130,
+            "steps": 438,
+            "gaussians": 50000,
+            "holdout_psnr": 32.56068195704166,
+            "holdout_ssim": 0.9414812027334077
+          },
+          {
+            "elapsed_s": 4.600059553,
+            "keyframes_admitted": 130,
+            "steps": 456,
+            "gaussians": 50000,
+            "holdout_psnr": 32.607266580315965,
+            "holdout_ssim": 0.944343290172543
+          }
+        ],
+        "final_holdout": {
+          "psnr": 32.607266580315965,
+          "ssim": 0.944343290172543,
+          "lpips": 0.32784244,
+          "holdout_frames": 20,
+          "gaussians": 50000
+        }
+      },
+      "15hz_bal50k_sog_rrd": {
+        "mode": "live_stream",
+        "rate_hz": 15.0,
+        "use_timestamps": false,
+        "stream_duration_s": 9.131544616,
+        "warmup_secs": 1.018050367,
+        "train_wall_secs": 9.131544616,
+        "drain_secs": 0.12487277399999996,
+        "eval_secs": 7.210291199,
+        "total_train_steps": 1327,
+        "sustained_steps_per_sec": 145.32043107744042,
+        "mean_step_ms": 4.657139644310468,
+        "keyframe_latency_ms": {
+          "count": 139,
+          "mean": 289.97995637410077,
+          "median": 291.189725,
+          "p95": 450.520009,
+          "max": 548.655385
+        },
+        "checkpoints": [
+          {
+            "elapsed_s": 3.003989684,
+            "keyframes_admitted": 40,
+            "steps": 382,
+            "gaussians": 50000,
+            "holdout_psnr": 29.740053914513208,
+            "holdout_ssim": 0.9207474206921875
+          },
+          {
+            "elapsed_s": 6.004312924,
+            "keyframes_admitted": 88,
+            "steps": 861,
+            "gaussians": 50000,
+            "holdout_psnr": 30.08296154509808,
+            "holdout_ssim": 0.9426581567890452
+          },
+          {
+            "elapsed_s": 9.003415775,
+            "keyframes_admitted": 132,
+            "steps": 1303,
+            "gaussians": 50000,
+            "holdout_psnr": 33.6072884977096,
+            "holdout_ssim": 0.948565470061402
+          },
+          {
+            "elapsed_s": 9.131544616,
+            "keyframes_admitted": 136,
+            "steps": 1327,
+            "gaussians": 50000,
+            "holdout_psnr": 33.64038880618068,
+            "holdout_ssim": 0.9467638614938976
+          }
+        ],
+        "final_holdout": {
+          "psnr": 33.64038880618068,
+          "ssim": 0.9467638614938976,
+          "lpips": 0.3164099,
+          "holdout_frames": 20,
+          "gaussians": 50000
+        }
+      },
+      "15hz_bal50k_raw_rrd": {
+        "mode": "live_stream",
+        "rate_hz": 15.0,
+        "use_timestamps": false,
+        "stream_duration_s": 9.192857967,
+        "warmup_secs": 1.032167212,
+        "train_wall_secs": 9.192857967,
+        "drain_secs": 0.07295837600000077,
+        "eval_secs": 6.07810301,
+        "total_train_steps": 1158,
+        "sustained_steps_per_sec": 125.96735467434857,
+        "mean_step_ms": 5.321269744386872,
+        "keyframe_latency_ms": {
+          "count": 139,
+          "mean": 379.959128352518,
+          "median": 292.16079299999996,
+          "p95": 1084.436286,
+          "max": 1487.084543
+        },
+        "checkpoints": [
+          {
+            "elapsed_s": 3.108488763,
+            "keyframes_admitted": 37,
+            "steps": 168,
+            "gaussians": 48000,
+            "holdout_psnr": 29.195691624185844,
+            "holdout_ssim": 0.9077760889001631
+          },
+          {
+            "elapsed_s": 6.000903459,
+            "keyframes_admitted": 87,
+            "steps": 627,
+            "gaussians": 50000,
+            "holdout_psnr": 32.82268554035049,
+            "holdout_ssim": 0.9460177462022334
+          },
+          {
+            "elapsed_s": 9.027062993,
+            "keyframes_admitted": 131,
+            "steps": 1122,
+            "gaussians": 50000,
+            "holdout_psnr": 30.7476515233395,
+            "holdout_ssim": 0.9325738366225595
+          },
+          {
+            "elapsed_s": 9.192857967,
+            "keyframes_admitted": 135,
+            "steps": 1158,
+            "gaussians": 50000,
+            "holdout_psnr": 33.93789292943466,
+            "holdout_ssim": 0.9487496889943976
+          }
+        ],
+        "final_holdout": {
+          "psnr": 33.93789292943466,
+          "ssim": 0.9487496889943976,
+          "lpips": 0.31655043,
+          "holdout_frames": 20,
+          "gaussians": 50000
+        }
+      }
+    },
+    "gtx1080ti": {
+      "host": "pablo-alienware",
+      "gpu": "NVIDIA GTX 1080 Ti (Vulkan, idle)",
+      "15hz_k1mobile25k": {
+        "mode": "live_stream",
+        "rate_hz": 15.0,
+        "use_timestamps": false,
+        "stream_duration_s": 9.200188511,
+        "warmup_secs": 4.599426723,
+        "train_wall_secs": 9.200188511,
+        "drain_secs": 0.1356585920000004,
+        "eval_secs": 56.184857733,
+        "total_train_steps": 854,
+        "sustained_steps_per_sec": 92.82418495870317,
+        "mean_step_ms": 6.404883163934418,
+        "keyframe_latency_ms": {
+          "count": 139,
+          "mean": 696.9027957194243,
+          "median": 428.753696,
+          "p95": 2378.182368,
+          "max": 2778.1569560000003
+        },
+        "checkpoints": [
+          {
+            "elapsed_s": 2.49185875,
+            "keyframes_admitted": 4,
+            "steps": 1,
+            "gaussians": 12000,
+            "holdout_psnr": 10.449263548133976,
+            "holdout_ssim": 0.21376473511060143
+          },
+          {
+            "elapsed_s": 4.004052177,
+            "keyframes_admitted": 55,
+            "steps": 164,
+            "gaussians": 25000,
+            "holdout_psnr": 31.47016297200334,
+            "holdout_ssim": 0.9254124316937338
+          },
+          {
+            "elapsed_s": 6.003589972,
+            "keyframes_admitted": 83,
+            "steps": 420,
+            "gaussians": 25000,
+            "holdout_psnr": 30.365352694940913,
+            "holdout_ssim": 0.9240527737736702
+          },
+          {
+            "elapsed_s": 8.002597839,
+            "keyframes_admitted": 116,
+            "steps": 700,
+            "gaussians": 25000,
+            "holdout_psnr": 31.821589245126923,
+            "holdout_ssim": 0.9414112675270611
+          },
+          {
+            "elapsed_s": 9.200188511,
+            "keyframes_admitted": 135,
+            "steps": 854,
+            "gaussians": 25000,
+            "holdout_psnr": 33.032320376629905,
+            "holdout_ssim": 0.9427151004514492
+          }
+        ],
+        "final_holdout": {
+          "psnr": 33.032320376629905,
+          "ssim": 0.9427151004514492,
+          "lpips": 0.33037478,
+          "holdout_frames": 20,
+          "gaussians": 25000
+        }
+      },
+      "30hz_k1mobile25k": {
+        "mode": "live_stream",
+        "rate_hz": 30.0,
+        "use_timestamps": false,
+        "stream_duration_s": 4.600086822,
+        "warmup_secs": 0.38419845,
+        "train_wall_secs": 4.600086822,
+        "drain_secs": 0.16171695700000033,
+        "eval_secs": 50.774444029,
+        "total_train_steps": 540,
+        "sustained_steps_per_sec": 117.38908870533488,
+        "mean_step_ms": 4.126890964814816,
+        "keyframe_latency_ms": {
+          "count": 139,
+          "mean": 385.61001781294976,
+          "median": 389.00586799999996,
+          "p95": 556.433549,
+          "max": 615.172271
+        },
+        "checkpoints": [
+          {
+            "elapsed_s": 1.5004082140000001,
+            "keyframes_admitted": 35,
+            "steps": 162,
+            "gaussians": 25000,
+            "holdout_psnr": 31.178470983054602,
+            "holdout_ssim": 0.9241173786522611
+          },
+          {
+            "elapsed_s": 3.013569103,
+            "keyframes_admitted": 76,
+            "steps": 336,
+            "gaussians": 25000,
+            "holdout_psnr": 30.60888857824896,
+            "holdout_ssim": 0.9245271067626227
+          },
+          {
+            "elapsed_s": 4.503351615,
+            "keyframes_admitted": 127,
+            "steps": 526,
+            "gaussians": 25000,
+            "holdout_psnr": 32.63133396110807,
+            "holdout_ssim": 0.9401061672874149
+          },
+          {
+            "elapsed_s": 4.600086822,
+            "keyframes_admitted": 127,
+            "steps": 540,
+            "gaussians": 25000,
+            "holdout_psnr": 33.248657698682536,
+            "holdout_ssim": 0.9434267950711905
+          }
+        ],
+        "final_holdout": {
+          "psnr": 33.248657698682536,
+          "ssim": 0.9434267950711905,
+          "lpips": 0.33103615,
+          "holdout_frames": 20,
+          "gaussians": 25000
+        }
+      },
+      "15hz_bal50k": {
+        "mode": "live_stream",
+        "rate_hz": 15.0,
+        "use_timestamps": false,
+        "stream_duration_s": 9.200148945,
+        "warmup_secs": 0.49300883,
+        "train_wall_secs": 9.200148945,
+        "drain_secs": 0.14761612199999874,
+        "eval_secs": 51.956983883,
+        "total_train_steps": 869,
+        "sustained_steps_per_sec": 94.45499254360169,
+        "mean_step_ms": 6.418833704257772,
+        "keyframe_latency_ms": {
+          "count": 139,
+          "mean": 464.9757602877698,
+          "median": 456.782607,
+          "p95": 693.9244799999999,
+          "max": 757.591027
+        },
+        "checkpoints": [
+          {
+            "elapsed_s": 2.002709307,
+            "keyframes_admitted": 20,
+            "steps": 168,
+            "gaussians": 48000,
+            "holdout_psnr": 27.68404550725005,
+            "holdout_ssim": 0.9045889157995735
+          },
+          {
+            "elapsed_s": 4.002486492,
+            "keyframes_admitted": 53,
+            "steps": 374,
+            "gaussians": 50000,
+            "holdout_psnr": 32.95093636387853,
+            "holdout_ssim": 0.9418138590634321
+          },
+          {
+            "elapsed_s": 6.002118346,
+            "keyframes_admitted": 80,
+            "steps": 546,
+            "gaussians": 50000,
+            "holdout_psnr": 30.445013486405724,
+            "holdout_ssim": 0.9275852378857665
+          },
+          {
+            "elapsed_s": 8.002733137,
+            "keyframes_admitted": 113,
+            "steps": 753,
+            "gaussians": 50000,
+            "holdout_psnr": 31.765125527177247,
+            "holdout_ssim": 0.9401492783463181
+          },
+          {
+            "elapsed_s": 9.200148945,
+            "keyframes_admitted": 133,
+            "steps": 869,
+            "gaussians": 50000,
+            "holdout_psnr": 32.6802130449535,
+            "holdout_ssim": 0.9465959406136042
+          }
+        ],
+        "final_holdout": {
+          "psnr": 32.6802130449535,
+          "ssim": 0.9465959406136042,
+          "lpips": 0.32262686,
+          "holdout_frames": 20,
+          "gaussians": 50000
+        }
+      }
+    },
+    "rtx3060": {
+      "host": "pablo-ubuntu",
+      "gpu": "NVIDIA RTX 3060 (Vulkan, idle)",
+      "15hz_k1mobile25k": {
+        "mode": "live_stream",
+        "rate_hz": 15.0,
+        "use_timestamps": false,
+        "stream_duration_s": 9.200060307,
+        "warmup_secs": 2.366353914,
+        "train_wall_secs": 9.200060307,
+        "drain_secs": 0.19790591699999993,
+        "eval_secs": 82.670386454,
+        "total_train_steps": 606,
+        "sustained_steps_per_sec": 65.86913343806194,
+        "mean_step_ms": 8.325690759075918,
+        "keyframe_latency_ms": {
+          "count": 139,
+          "mean": 672.7141862589931,
+          "median": 665.5710620000001,
+          "p95": 1067.74173,
+          "max": 1201.075002
+        },
+        "checkpoints": [
+          {
+            "elapsed_s": 2.153084612,
+            "keyframes_admitted": 17,
+            "steps": 84,
+            "gaussians": 24000,
+            "holdout_psnr": 28.091482472329734,
+            "holdout_ssim": 0.8899960052065884
+          },
+          {
+            "elapsed_s": 4.005295343,
+            "keyframes_admitted": 55,
+            "steps": 224,
+            "gaussians": 25000,
+            "holdout_psnr": 31.775701888840597,
+            "holdout_ssim": 0.9309387037062301
+          },
+          {
+            "elapsed_s": 6.004881994,
+            "keyframes_admitted": 83,
+            "steps": 363,
+            "gaussians": 25000,
+            "holdout_psnr": 32.5676540329109,
+            "holdout_ssim": 0.9383308778419275
+          },
+          {
+            "elapsed_s": 8.002111613,
+            "keyframes_admitted": 109,
+            "steps": 504,
+            "gaussians": 25000,
+            "holdout_psnr": 30.2166848640613,
+            "holdout_ssim": 0.925517494888183
+          },
+          {
+            "elapsed_s": 9.200060307,
+            "keyframes_admitted": 133,
+            "steps": 606,
+            "gaussians": 25000,
+            "holdout_psnr": 32.51647301718891,
+            "holdout_ssim": 0.9407531799699065
+          }
+        ],
+        "final_holdout": {
+          "psnr": 32.51647301718891,
+          "ssim": 0.9407531799699065,
+          "lpips": 0.3326128,
+          "holdout_frames": 20,
+          "gaussians": 25000
+        }
+      },
+      "30hz_k1mobile25k": {
+        "mode": "live_stream",
+        "rate_hz": 30.0,
+        "use_timestamps": false,
+        "stream_duration_s": 4.600057372,
+        "warmup_secs": 0.639733191,
+        "train_wall_secs": 4.600057372,
+        "drain_secs": 0.24727997099999932,
+        "eval_secs": 81.036033456,
+        "total_train_steps": 314,
+        "sustained_steps_per_sec": 68.26001821439891,
+        "mean_step_ms": 7.507962286624199,
+        "keyframe_latency_ms": {
+          "count": 139,
+          "mean": 639.2695150215826,
+          "median": 632.6397430000001,
+          "p95": 954.679529,
+          "max": 997.620242
+        },
+        "checkpoints": [
+          {
+            "elapsed_s": 1.5213686210000001,
+            "keyframes_admitted": 19,
+            "steps": 84,
+            "gaussians": 24000,
+            "holdout_psnr": 28.337955108781188,
+            "holdout_ssim": 0.8906787021181245
+          },
+          {
+            "elapsed_s": 3.086189886,
+            "keyframes_admitted": 73,
+            "steps": 204,
+            "gaussians": 25000,
+            "holdout_psnr": 32.141211118103264,
+            "holdout_ssim": 0.9332878766235033
+          },
+          {
+            "elapsed_s": 4.5067769680000005,
+            "keyframes_admitted": 108,
+            "steps": 294,
+            "gaussians": 25000,
+            "holdout_psnr": 29.86512526839082,
+            "holdout_ssim": 0.9197530849909457
+          },
+          {
+            "elapsed_s": 4.600057372,
+            "keyframes_admitted": 125,
+            "steps": 314,
+            "gaussians": 25000,
+            "holdout_psnr": 31.676282810796987,
+            "holdout_ssim": 0.9349813628303905
+          }
+        ],
+        "final_holdout": {
+          "psnr": 31.676282810796987,
+          "ssim": 0.9349813628303905,
+          "lpips": 0.34793353,
+          "holdout_frames": 20,
+          "gaussians": 25000
+        }
+      },
+      "15hz_bal50k": {
+        "mode": "live_stream",
+        "rate_hz": 15.0,
+        "use_timestamps": false,
+        "stream_duration_s": 9.200058542,
+        "warmup_secs": 0.835753272,
+        "train_wall_secs": 9.200058542,
+        "drain_secs": 0.23561929299999917,
+        "eval_secs": 82.087876319,
+        "total_train_steps": 539,
+        "sustained_steps_per_sec": 58.586583720023455,
+        "mean_step_ms": 10.86952861595549,
+        "keyframe_latency_ms": {
+          "count": 139,
+          "mean": 733.9095210071939,
+          "median": 725.556107,
+          "p95": 1125.555897,
+          "max": 1175.701854
+        },
+        "checkpoints": [
+          {
+            "elapsed_s": 2.01903628,
+            "keyframes_admitted": 20,
+            "steps": 120,
+            "gaussians": 36000,
+            "holdout_psnr": 28.208961111419637,
+            "holdout_ssim": 0.9128942414665244
+          },
+          {
+            "elapsed_s": 4.001843095,
+            "keyframes_admitted": 52,
+            "steps": 230,
+            "gaussians": 50000,
+            "holdout_psnr": 32.61907154541344,
+            "holdout_ssim": 0.9367216079949398
+          },
+          {
+            "elapsed_s": 6.003438246,
+            "keyframes_admitted": 74,
+            "steps": 336,
+            "gaussians": 50000,
+            "holdout_psnr": 29.906421558067755,
+            "holdout_ssim": 0.9228007905445537
+          },
+          {
+            "elapsed_s": 8.045206385,
+            "keyframes_admitted": 106,
+            "steps": 462,
+            "gaussians": 50000,
+            "holdout_psnr": 30.085289713450056,
+            "holdout_ssim": 0.9246476966449935
+          },
+          {
+            "elapsed_s": 9.200058542,
+            "keyframes_admitted": 128,
+            "steps": 539,
+            "gaussians": 50000,
+            "holdout_psnr": 33.31370966808846,
+            "holdout_ssim": 0.9448337796426148
+          }
+        ],
+        "final_holdout": {
+          "psnr": 33.31370966808846,
+          "ssim": 0.9448337796426148,
+          "lpips": 0.3223113,
+          "holdout_frames": 20,
+          "gaussians": 50000
+        }
+      }
+    },
+    "apple_m4": {
+      "host": "mac-mini",
+      "gpu": "Apple M4 (Metal via wgpu, idle)",
+      "15hz_k1mobile25k": {
+        "mode": "live_stream",
+        "rate_hz": 15.0,
+        "use_timestamps": false,
+        "stream_duration_s": 9.252543292,
+        "warmup_secs": 0.207352208,
+        "train_wall_secs": 9.252543292,
+        "drain_secs": 0.15652141600000036,
+        "eval_secs": 54.719794833,
+        "total_train_steps": 404,
+        "sustained_steps_per_sec": 43.66367032827713,
+        "mean_step_ms": 17.686581482673276,
+        "keyframe_latency_ms": {
+          "count": 139,
+          "mean": 867.2231276115107,
+          "median": 874.9217500000001,
+          "p95": 1343.340041,
+          "max": 1484.367499
+        },
+        "checkpoints": [
+          {
+            "elapsed_s": 2.002689292,
+            "keyframes_admitted": 15,
+            "steps": 80,
+            "gaussians": 24000,
+            "holdout_psnr": 28.199868162061467,
+            "holdout_ssim": 0.8935091368843182
+          },
+          {
+            "elapsed_s": 4.028678542,
+            "keyframes_admitted": 42,
+            "steps": 168,
+            "gaussians": 25000,
+            "holdout_psnr": 29.87197276980646,
+            "holdout_ssim": 0.9130089288804151
+          },
+          {
+            "elapsed_s": 6.002286917,
+            "keyframes_admitted": 70,
+            "steps": 252,
+            "gaussians": 25000,
+            "holdout_psnr": 30.36009887186622,
+            "holdout_ssim": 0.9208634056964596
+          },
+          {
+            "elapsed_s": 8.017401792,
+            "keyframes_admitted": 97,
+            "steps": 336,
+            "gaussians": 25000,
+            "holdout_psnr": 30.55431199836366,
+            "holdout_ssim": 0.9242667741930551
+          },
+          {
+            "elapsed_s": 9.252543292,
+            "keyframes_admitted": 126,
+            "steps": 404,
+            "gaussians": 25000,
+            "holdout_psnr": 32.597437394156195,
+            "holdout_ssim": 0.9392760417401169
+          }
+        ],
+        "final_holdout": {
+          "psnr": 32.597437394156195,
+          "ssim": 0.9392760417401169,
+          "lpips": 0.33832735,
+          "holdout_frames": 20,
+          "gaussians": 25000
+        }
+      },
+      "30hz_k1mobile25k": {
+        "mode": "live_stream",
+        "rate_hz": 30.0,
+        "use_timestamps": false,
+        "stream_duration_s": 4.675493708,
+        "warmup_secs": 0.184675375,
+        "train_wall_secs": 4.675493708,
+        "drain_secs": 0.12870925,
+        "eval_secs": 54.668038251,
+        "total_train_steps": 210,
+        "sustained_steps_per_sec": 44.91504279872726,
+        "mean_step_ms": 17.112335723809526,
+        "keyframe_latency_ms": {
+          "count": 139,
+          "mean": 786.3332464748204,
+          "median": 758.340625,
+          "p95": 1357.173999,
+          "max": 1385.822249
+        },
+        "checkpoints": [
+          {
+            "elapsed_s": 1.5170421250000001,
+            "keyframes_admitted": 24,
+            "steps": 69,
+            "gaussians": 24000,
+            "holdout_psnr": 26.981556210031606,
+            "holdout_ssim": 0.8808722172006588
+          },
+          {
+            "elapsed_s": 3.008323791,
+            "keyframes_admitted": 47,
+            "steps": 126,
+            "gaussians": 25000,
+            "holdout_psnr": 29.77399537657194,
+            "holdout_ssim": 0.9072525528098296
+          },
+          {
+            "elapsed_s": 4.501024666,
+            "keyframes_admitted": 105,
+            "steps": 204,
+            "gaussians": 25000,
+            "holdout_psnr": 31.550440982362694,
+            "holdout_ssim": 0.9290529069271422
+          },
+          {
+            "elapsed_s": 4.675493708,
+            "keyframes_admitted": 105,
+            "steps": 210,
+            "gaussians": 25000,
+            "holdout_psnr": 29.772891656949298,
+            "holdout_ssim": 0.913374323338819
+          }
+        ],
+        "final_holdout": {
+          "psnr": 29.772891656949298,
+          "ssim": 0.913374323338819,
+          "lpips": 0.3693582,
+          "holdout_frames": 20,
+          "gaussians": 25000
+        }
+      },
+      "15hz_bal50k": {
+        "mode": "live_stream",
+        "rate_hz": 15.0,
+        "use_timestamps": false,
+        "stream_duration_s": 9.202732167,
+        "warmup_secs": 0.291726917,
+        "train_wall_secs": 9.202732167,
+        "drain_secs": 0.164297165999999,
+        "eval_secs": 55.420244583,
+        "total_train_steps": 358,
+        "sustained_steps_per_sec": 38.901490720739346,
+        "mean_step_ms": 20.285047262569826,
+        "keyframe_latency_ms": {
+          "count": 139,
+          "mean": 927.7010338489205,
+          "median": 899.400751,
+          "p95": 1603.163001,
+          "max": 1661.926375
+        },
+        "checkpoints": [
+          {
+            "elapsed_s": 2.018150583,
+            "keyframes_admitted": 15,
+            "steps": 78,
+            "gaussians": 24000,
+            "holdout_psnr": 28.212229053090418,
+            "holdout_ssim": 0.8971333129793913
+          },
+          {
+            "elapsed_s": 4.012526041,
+            "keyframes_admitted": 41,
+            "steps": 163,
+            "gaussians": 48000,
+            "holdout_psnr": 31.44537393821356,
+            "holdout_ssim": 0.9294068668017493
+          },
+          {
+            "elapsed_s": 6.011125125,
+            "keyframes_admitted": 74,
+            "steps": 240,
+            "gaussians": 50000,
+            "holdout_psnr": 32.988949892991194,
+            "holdout_ssim": 0.9401214632984818
+          },
+          {
+            "elapsed_s": 8.022657542,
+            "keyframes_admitted": 109,
+            "steps": 313,
+            "gaussians": 50000,
+            "holdout_psnr": 30.217964219407556,
+            "holdout_ssim": 0.9336813756602155
+          },
+          {
+            "elapsed_s": 9.202732167,
+            "keyframes_admitted": 126,
+            "steps": 358,
+            "gaussians": 50000,
+            "holdout_psnr": 30.751201974531433,
+            "holdout_ssim": 0.9370763378861371
+          }
+        ],
+        "final_holdout": {
+          "psnr": 30.751201974531433,
+          "ssim": 0.9370763378861371,
+          "lpips": 0.33782667,
+          "holdout_frames": 20,
+          "gaussians": 50000
+        }
+      }
+    }
+  }
+}

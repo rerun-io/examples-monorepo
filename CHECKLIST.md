@@ -1,36 +1,32 @@
 # K1 Real-Time Stereo Gaussian Splatting SLAM — Final Checklist
 
-Start: 2026-12-14 22:30 CST | Finished: 2026-12-15 00:30 CST (`2h05m / 6h30m`) | Branch: `k1/stereo-splat-slam`
+Branch: `k1/stereo-splat-slam` (local commits only; no push, no PR, no upstream issues)
 
-> **SAFETY AUDIT:** Booster K1 was **100% OFF LIMITS** (zero SSH, zero copies, zero runs; K1-ready aarch64 Vulkan probe binary handed to Coordinator `0170a913`). Zero robot control or ROS code. Local commits only (zero pushes, zero PRs, zero upstream issues). Disk floors respected on every machine (`pablo-dl-server: 89 GB >= 60 GB`, `dgx-spark: ~480 GB >= 80 GB`, `pablo-ubuntu: 27 GB >= 15 GB`, `mac-mini: 19 GB >= 5 GB`).
+> **SAFETY & RUNTIME AUDIT:**
+> - **Pure-Rust runtime:** trainer, fisheye projection, PERF-GS speed-ups, async camera-rate ingest, thermal governor, and SOG v2 Rerun logging are all pure Rust (`wgpu`/Brush/CubeCL, Rerun Rust SDK). Zero Python, PyTorch, or CUDA in the runtime path.
+> - **Booster K1 100% OFF LIMITS:** zero SSH, zero copies, zero runs (K1 hung at 22:48 under a separate stereo run; `7.23 MiB` probe binary staged for tomorrow). Zero robot control or ROS code.
+> - **Idle GPUs for timings:** all live-mode timings and PERF-GS time-to-PSNR ablations measured on idle RTX 5090 (under `/tmp/gpu-5090.lock`), idle GTX 1080 Ti (`pablo-alienware`), idle RTX 3060 (`pablo-ubuntu`), and idle Apple M4 (`mac-mini`). All DGX Spark GB10 rows explicitly tagged `dgx-spark-gb10-shared-gpu`.
 
-## Step 0 — Paper Identification & Monorepo Survey
-- [x] Identified "Stipple V2" → **Stipple: Real-Time Photometric 3DGS with Visual-Inertial SLAM** (`arXiv:2608.00931v2`, Northoff, de Mayo, Cremers, TUM/MCML, v2 Dec 2026)
-- [x] Identified "PerfGS" → **PERF-GS** (`github.com/electronicarts/perf-gs`, EA SEED, Dec 2026) + FastGS/Faster-GS/DashGaussian/SprintGS
-- [x] Surveyed `recipes/brush-src`, `packages/gsplat-rust-renderer`, `packages/slam-rs`, `packages/insta360-io`, and read-only `k1-stereo-depth`
-- [x] Wrote Step 0 findings in `REPORT.md` and notified Coordinator `0170a913` within 20 min
+## Step 0 — Papers & Monorepo Reuse
+- [x] Resolved **"Stipple"** (`arXiv:2608.00931v2`, Northoff, de Mayo, Cremers, TUM/MCML; supports `LAS2`) — full paper digest, stack mapping, and deviations in `REPORT.md` §2.1
+- [x] Resolved **"PerfGS"** (`github.com/electronicarts/perf-gs`, EA SEED) — complete ported vs. unported technique inventory in `REPORT.md` §2.2
+- [x] Reused monorepo `recipes/brush-src`, `packages/gsplat-rust-renderer` (`SogSplats3D` contract & `gsplat_core::sog` parity), and `packages/canonical-viewer` (`rerun-canonical`)
+- [x] Evaluated upstream Brush **`1388f74c` → `94ee1d8f`** (`#512 SnugBox/AccuTile`, `#565 native CubeCL Metal`): `-7.5%` step / `-27.4%` total wall on idle GTX 1080 Ti (`balanced 50k`), staged 4 rebased patches in `packages/k1-splat/patches-94ee1d8f/` while keeping `recipes/brush-src` lock-compatible with `packages/gsplat-rust-renderer`
 
-## Phase 1 — Real Datasets & `dgx-spark` Build Infrastructure
-- [x] Prepared K1 `daytime_k1` dataset (`159` frames: `139` train / `20` strict holdout, `544×448` rectified, `slam-rs` VIO poses, `LAS2-S` depth + real K1 HTP W8A8 dumps)
-- [x] Prepared real native fisheye dataset (`tumvi_room1_fisheye` `153.8°` KB4 vs `tumvi_room1_rectified` `109.8°` pinhole, `120` frames: `105` train / `15` strict holdout, `LAS2-S` rectified depth)
-- [x] Staged compiling `packages/k1-splat` Rust+Brush workspace on `dgx-spark` (`rustc 1.98.1`, shared `CARGO_TARGET_DIR`)
+## Phase 1–2 — Core Package, Fisheye Fixes & Fast Training (W1–W5, Audited)
+- [x] Prepared K1 `daytime_k1` (`139` train / `20` holdout, `slam-rs` poses, `LAS2-S` FP32 + real K1 HTP W8A8 depth) and `tumvi_room1` (`105` train / `15` holdout, native `KB4` `153.8°` vs rectified `109.8°`)
+- [x] Fixed 2 upstream Brush `RT8` shader bugs (`brush-1388f74c-rt8-corner-cull.patch` → `25/25` corners, `0.0087 px`; `brush-1388f74c-rt8-gradient.patch` → `0.176%` grad err) + Stipple online vignette & exposure (`photometric.rs`)
+- [x] Ported PERF-GS STBN 25% sparse pixel supervision + compacted backward rasterizer (`brush-1388f74c-stbn-skip.patch` with `count == 0` tile guard), Morton Z-order, SH0/SH1, pruning, and removed redundant SSIM eval pass (`dc1f43f23`)
 
-## Phase 2 — Parallel Implementation & Line-by-Line Lead Audit (W1–W5)
-- [x] **W1 (`bc225f299`):** Stipple v2 incremental Brush trainer (`seeding.rs`, `incremental.rs`, `metrics.rs`, `rerun_log.rs`, `main.rs`) — audited line-by-line
-- [x] **W2 (`7d7c49dbf`):** Verified KB4 & K1 RT8 projection/gradients + discovered & fixed 2 upstream Brush RT8 bugs (`25/25` corners, `0.176%` grad err) + Stipple v2 online vignette & exposure (`photometric.rs`) — audited line-by-line
-- [x] **W3 (`84cd232d9`):** PERF-GS STBN 25% sparse pixel supervision + compacted Brush backward rasterizer (`brush-1388f74c-stbn-skip.patch`), Morton Z-order, DashGaussian pyramid — audited line-by-line; Lead added `count == 0` empty-tile early-exit guard and eliminated redundant `image_loss_eval` pass (`dc1f43f23`, -24% M4 Metal latency)
-- [x] **W4 (`8cc8899aa`):** Rust `thermal.rs` K1 Adreno 740 governor + `AGENTS.md`-compliant Python `packages/k1-splat/k1_splat/` — audited line-by-line
-- [x] **W5 (`af6682f7a`):** Unified trainer presets, photometric eval (vignette-only on holdout), thermal scheduling, and `bench-step` CLI — audited line-by-line (`33/33` Rust tests PASS, 0 warnings)
+## Phase 3–5 — Live Mode, PERF-GS Ablation, Matched Fisheye, Canonical SOG & Real-K1 Probe (W6–W9 + Lead)
+- [x] **True Live Camera-Rate Mode (`live.rs`, `k1-splat live`):** async capture thread + waiting pool + background Brush training + zero post-sequence training; measured per-keyframe insert-to-visible latency, sustained steps/s, and held-out PSNR over time across **RTX 5090, GTX 1080 Ti, RTX 3060, and Apple M4 Metal** (`results/live_streaming.json`, `media/live_streaming_curves_4hosts.png`)
+- [x] **Controlled 12-Row PERF-GS Ablation (Time-to-Target Held-Out PSNR):** measured on idle **GTX 1080 Ti** and idle **RTX 3060** (`results/perfgs_ablation.json`, `media/perfgs_ablation_and_fisheye_matched.png`); discovered `0.5×` pyramid hurts `544×448` K1 SLAM and validated `sh0 + morton + stbn25` (no pyramid) cutting `ms/step` by `-31.4%` and `t@33 dB` by `-25.0%` (`1080 Ti`) / `-23.2%` and `-21.6%` (`3060`)
+- [x] **Matched-Content Fisheye Investigation (`fisheye_eval.rs`) + K1 `1280×1088` RT8:** proved `>153.8°` corners caused `44.71%` of full-frame KB4 MSE, inner `109.8°` KB4 (`23.35 dB`) beats rectified (`23.02 dB`), and matched-content raw KB4 PLY beats rectified PLY by `+0.72 dB` (`22.45 vs 21.72 dB`) with `2.039×` coverage; verified end-to-end K1 `1280×1088` inverse-GDC RT8 GPU training (`9.49 ms/step`, `2.04×` slower than `544×448`)
+- [x] **Canonical Viewer (`rerun-canonical`) Pure-Rust SOG v2 Live Maps (`sog.rs`, `rerun_log.rs`):** logged temporal growing `SogSplats3D` snapshots on the live timeline (`107.84 → 49.39 MB`, `2.18×` total / `~3.4×` splats; final 50k map `3.28 → 0.78 MB`, `4.21×`); verified subgroup compute decode (`3.7–6.1 ms`, zero fallback) and screenshots in `rerun-canonical`
+- [x] **Real-K1 GPU-Only Thermal Governor (`thermal.rs`, `thermal.py`):** fixed to read GPU zones ONLY (`gpuss*`/`gpu*`, ignoring `92–95 °C` CPU idle), `82 °C` GPU baseline, `86–88 °C` linear ramp (`15% → 5%` duty), `>=89 °C` hard defer, `<=85 °C` resume + rolling 1s self-load cap
+- [x] **Minimal `<= 9 MiB` K1 Probe Binary (`k1-splat-probe`):** **`7,584,424 B` (`7.23 MiB` uncompressed, `2.71 MiB` `.xz`)**, zero CUDA, max `GLIBC_2.35`, GPU-only `>= 89 °C` thermal stop, staged on `dgx-spark` for tomorrow's K1 run
 
-## Phase 3 — Independent Lead Reruns & 4-Host Portability Matrix
-- [x] **RTX 5090** (`pablo-dl-server`, idle Vulkan under `/tmp/gpu-5090.lock`): `k1_daytime` `33.89 dB` in `8.09 s` (`17.17 map FPS`), `k1-mobile 25k` `33.22 dB` in `6.75 s` (`20.60 map FPS`, `5.49 ms/step`), `bench-step` `10k–100k` (`2.01×` faster @ 50k)
-- [x] **RTX 3060** (`pablo-ubuntu`, 0% idle weak-GPU Vulkan proxy, zero build): `k1_daytime` `33.89 dB` in `14.20 s`, `k1-mobile 25k` `33.25 dB` in `11.28 s` (`8.69 ms/step`), `bench-step` `10k–100k` (`2.02×` faster @ 100k)
-- [x] **DGX Spark GB10** (aarch64 Vulkan, shared ~94%): `k1_daytime` `33.88 dB` (`33.94 dB` with K1 HTP W8A8 depth!), `k1-mobile 25k` `33.56 dB` in `12.26 s` (`11.10 ms/step`), `tumvi_room1` native KB4 (`22.28 dB`, `2.039×` coverage) vs rectified (`23.04 dB`)
-- [x] **Mac mini M4** (arm64 Metal, idle, zero CUDA): `k1_daytime` `k1-mobile 25k` `33.56 dB` in `15.02 s` (`16.52 ms/step`, `9.25 map FPS`), `tumvi_room1` KB4 `21.47 dB` in `16.93 s`
-- [x] **K1 Adreno 740 Budget & Probe Binary:** Derived proxy-calibrated Adreno 740 thermal budget (`35.8–46.4 ms/step` central at `10k–25k` -> `2.2–5.6 steps/s` at `10–20%` duty); staged verified stripped `k1-splat-aarch64-vulkan-k1probe` (`103 MB`, `GLIBC <= 2.35`, zero CUDA, `Build ID`) + `k1_daytime_probe8` (`3.1 MB`) on `dgx-spark` and notified Coordinator `0170a913`
-
-## Phase 4 — Monorepo Gates, Rerun Media & Final Deliverables
-- [x] Registered `packages/k1-splat` in `pixi.toml`, `pyrefly.toml`, `.gitignore`, `recipes/brush-src/recipe.yaml`, and `pixi.lock`
-- [x] Passed `pixi run -e k1-splat-dev --frozen gate` (10/10 pytest-beartype, ruff, pyrefly, vulture) AND `pixi run -e ci --frozen ci` (495/495 ci/tests, ruff, `pixi lock --check`)
-- [x] Generated `rerun rrd optimize`d live map recordings (`media/k1_daytime_live_map.rrd`, `media/tumvi_fisheye_live_map.rrd`), pixel-verified held-out hero figures (`media/fisheye_vs_rectified_hero.png`, `media/cross_host_scaling_and_k1_budget.png`), archived raw logs (`logs/`), and validated `results/runs.json` (24 runs) via `k1_splat.config.load_runs`
-- [x] Cleaned temporary scratch across hosts and committed final deliverables on local branch `k1/stereo-splat-slam`
+## Final Gates, Cleanup & Hand-Off
+- [x] Updated `ARCHITECTURE.md`, `REPORT.md`, `CHECKLIST.md`, `results/*.json` (timestamps from live system clock), and `media/` plots & `rerun-canonical` screenshots
+- [x] Passed `40/40` Rust core unit tests, `2/2` probe tests, `k1-splat-dev gate`, and monorepo `ci`
+- [x] Cleaned temporary scratch across `pablo-dl-server`, `pablo-ubuntu`, `pablo-alienware`, and `mac-mini`; verified all disk floors met

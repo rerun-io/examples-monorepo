@@ -1,0 +1,323 @@
+{
+  "tumvi_room1_plain": {
+    "dataset": "tumvi_room1_fisheye",
+    "holdouts": 15,
+    "map": "/tmp/w9_fisheye/fisheye-plain.ply",
+    "rectified_map": "/tmp/w9_fisheye/rectified-plain.ply",
+    "matched": {
+      "target": "tumvi_room1_rectified",
+      "width": 512,
+      "height": 512,
+      "holdouts": 15,
+      "max_pose_abs_error": 3.3306690738754696e-16,
+      "source_map": {
+        "psnr_db": 21.405014357033664,
+        "ssim": 0.8319123913235011
+      },
+      "rectified_map": {
+        "psnr_db": 22.423112919145826,
+        "ssim": 0.8425045104377468
+      }
+    },
+    "native": {
+      "inner_mask": {
+        "pixels_per_frame": 117137,
+        "pixel_fraction": 0.4468421936035156,
+        "depth_valid_fraction": 1.0,
+        "mean_psnr_db": 22.707325630644483,
+        "mean_ssim": 0.8019202622001518
+      },
+      "outer_ring_mask": {
+        "pixels_per_frame": 88600,
+        "pixel_fraction": 0.337982177734375,
+        "depth_valid_fraction": 0.0,
+        "mean_psnr_db": 22.866548300091324,
+        "mean_ssim": 0.8495768681091997
+      },
+      "excluded_pixels_per_frame": 56407
+    }
+  },
+  "tumvi_room1_photometric": {
+    "dataset": "tumvi_room1_fisheye",
+    "holdouts": 15,
+    "map": "/tmp/w9_fisheye/fisheye-photo.ply",
+    "rectified_map": "/tmp/w9_fisheye/rectified-photo.ply",
+    "matched": {
+      "target": "tumvi_room1_rectified",
+      "width": 512,
+      "height": 512,
+      "holdouts": 15,
+      "max_pose_abs_error": 3.3306690738754696e-16,
+      "source_map": {
+        "psnr_db": 22.445281384823677,
+        "ssim": 0.8333533940535013
+      },
+      "rectified_map": {
+        "psnr_db": 21.722586057092027,
+        "ssim": 0.8215613246064083
+      }
+    },
+    "native": {
+      "inner_mask": {
+        "pixels_per_frame": 117137,
+        "pixel_fraction": 0.4468421936035156,
+        "depth_valid_fraction": 1.0,
+        "mean_psnr_db": 23.347663293521396,
+        "mean_ssim": 0.7978222500534788
+      },
+      "outer_ring_mask": {
+        "pixels_per_frame": 88600,
+        "pixel_fraction": 0.337982177734375,
+        "depth_valid_fraction": 0.0,
+        "mean_psnr_db": 21.713692098545113,
+        "mean_ssim": 0.824423055715006
+      },
+      "excluded_pixels_per_frame": 56407
+    }
+  },
+  "k1_1280x1088_rt8_invgdc": {
+    "note": "Explicitly labeled inverse_gdc_from_rectified; daytime_k1.clip and k1_stand_75s.k1clip store X5 hardware-rectified 544x448 only.",
+    "train": {
+      "preset": "k1-mobile",
+      "pixel_density": 0.25,
+      "ssim_weight": 0.2,
+      "morton_enabled": true,
+      "photometric_enabled": false,
+      "thermal_pauses": 0,
+      "thermal_sleep_ms": 0.0,
+      "train_frames": 139,
+      "train_steps": 750,
+      "train_ms_per_step": 9.487650410666667,
+      "wall_seconds": 16.801320305,
+      "map_fps": 8.273159339664168,
+      "peak_gaussians": 26250,
+      "final_gaussians": 25000
+    },
+    "eval": {
+      "dataset": "k1_daytime_rt8_invgdc",
+      "holdouts": 20,
+      "map": "/tmp/w9_fisheye/rt8.ply",
+      "rectified_map": "/tmp/w9_brush_1388f74c/k1-mobile.ply",
+      "matched": {
+        "target": "k1_daytime",
+        "width": 544,
+        "height": 448,
+        "holdouts": 20,
+        "max_pose_abs_error": 0.0,
+        "source_map": {
+          "psnr_db": 27.95096966167383,
+          "ssim": 0.9241214173715877
+        },
+        "rectified_map": {
+          "psnr_db": 33.56277210389714,
+          "ssim": 0.9448650948767696
+        }
+      },
+      "native": {
+        "inner_mask": {
+          "pixels_per_frame": 1098448,
+          "pixel_fraction": 0.7887522977941176,
+          "depth_valid_fraction": 1.0,
+          "mean_psnr_db": 33.44844782521111,
+          "mean_ssim": 0.9755533385701606
+        },
+        "outer_ring_mask": null,
+        "excluded_pixels_per_frame": 294192
+      }
+    }
+  },
+  "brush_1388f74c_vs_94ee1d8f_gtx1080ti": {
+    "1388_balanced_50k": {
+      "preset": "balanced",
+      "pixel_density": 0.5,
+      "ssim_weight": 0.2,
+      "morton_enabled": true,
+      "photometric_enabled": false,
+      "thermal_pauses": 0,
+      "thermal_sleep_ms": 0.0,
+      "train_frames": 139,
+      "train_steps": 750,
+      "train_ms_per_step": 6.81377600666667,
+      "wall_seconds": 8.839154146,
+      "map_fps": 15.7254865911465,
+      "peak_gaussians": 52500,
+      "final_gaussians": 50000
+    },
+    "94ee_balanced_50k": {
+      "preset": "balanced",
+      "pixel_density": 0.5,
+      "ssim_weight": 0.2,
+      "morton_enabled": true,
+      "photometric_enabled": false,
+      "thermal_pauses": 0,
+      "thermal_sleep_ms": 0.0,
+      "train_frames": 139,
+      "train_steps": 750,
+      "train_ms_per_step": 6.30585867466667,
+      "wall_seconds": 8.436231346,
+      "map_fps": 16.476551471754767,
+      "peak_gaussians": 52500,
+      "final_gaussians": 50000
+    },
+    "1388_k1mobile_25k": {
+      "preset": "k1-mobile",
+      "pixel_density": 0.25,
+      "ssim_weight": 0.2,
+      "morton_enabled": true,
+      "photometric_enabled": false,
+      "thermal_pauses": 0,
+      "thermal_sleep_ms": 0.0,
+      "train_frames": 139,
+      "train_steps": 750,
+      "train_ms_per_step": 4.650004940000002,
+      "wall_seconds": 6.89845145,
+      "map_fps": 20.149449627568227,
+      "peak_gaussians": 26250,
+      "final_gaussians": 25000
+    },
+    "94ee_k1mobile_25k": {
+      "preset": "k1-mobile",
+      "pixel_density": 0.25,
+      "ssim_weight": 0.2,
+      "morton_enabled": true,
+      "photometric_enabled": false,
+      "thermal_pauses": 0,
+      "thermal_sleep_ms": 0.0,
+      "train_frames": 139,
+      "train_steps": 750,
+      "train_ms_per_step": 4.472521642666665,
+      "wall_seconds": 6.749572751,
+      "map_fps": 20.593896106891524,
+      "peak_gaussians": 26250,
+      "final_gaussians": 25000
+    },
+    "1388_bench_balanced": [
+      {
+        "gaussians": 10000,
+        "preset": "balanced",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 5.3447985000000005,
+        "mean_ms": 5.3962802750000005,
+        "p95_ms": 5.893922,
+        "num_intersections": 33197.6
+      },
+      {
+        "gaussians": 25000,
+        "preset": "balanced",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 6.594346,
+        "mean_ms": 6.615544349999999,
+        "p95_ms": 6.9945379999999995,
+        "num_intersections": 77520.4
+      },
+      {
+        "gaussians": 50000,
+        "preset": "balanced",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 8.5534935,
+        "mean_ms": 8.594995625000001,
+        "p95_ms": 9.070744000000001,
+        "num_intersections": 149057.8
+      }
+    ],
+    "94ee_bench_balanced": [
+      {
+        "gaussians": 10000,
+        "preset": "balanced",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 4.7584195000000005,
+        "mean_ms": 4.817207100000001,
+        "p95_ms": 5.144365,
+        "num_intersections": 33198.0
+      },
+      {
+        "gaussians": 25000,
+        "preset": "balanced",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 6.2978875,
+        "mean_ms": 6.344119125,
+        "p95_ms": 6.645957,
+        "num_intersections": 77521.6
+      },
+      {
+        "gaussians": 50000,
+        "preset": "balanced",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 8.374743,
+        "mean_ms": 8.369984049999998,
+        "p95_ms": 8.664903,
+        "num_intersections": 149057.8
+      }
+    ],
+    "1388_bench_k1mobile": [
+      {
+        "gaussians": 10000,
+        "preset": "k1-mobile",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 4.305528499999999,
+        "mean_ms": 4.32206065,
+        "p95_ms": 4.626291999999999,
+        "num_intersections": 33598.0
+      },
+      {
+        "gaussians": 25000,
+        "preset": "k1-mobile",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 5.222078,
+        "mean_ms": 5.284315249999999,
+        "p95_ms": 5.772499000000001,
+        "num_intersections": 79040.8
+      },
+      {
+        "gaussians": 50000,
+        "preset": "k1-mobile",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 6.5494895,
+        "mean_ms": 6.544919925,
+        "p95_ms": 6.755040999999999,
+        "num_intersections": 150421.2
+      }
+    ],
+    "94ee_bench_k1mobile": [
+      {
+        "gaussians": 10000,
+        "preset": "k1-mobile",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 4.417887,
+        "mean_ms": 4.461092724999999,
+        "p95_ms": 4.6728250000000005,
+        "num_intersections": 33598.2
+      },
+      {
+        "gaussians": 25000,
+        "preset": "k1-mobile",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 5.2891105,
+        "mean_ms": 5.336460199999999,
+        "p95_ms": 5.6871,
+        "num_intersections": 79044.0
+      },
+      {
+        "gaussians": 50000,
+        "preset": "k1-mobile",
+        "steps": 40,
+        "warmup": 10,
+        "median_ms": 6.3865885,
+        "mean_ms": 6.337594425000002,
+        "p95_ms": 6.595264,
+        "num_intersections": 150423.2
+      }
+    ]
+  }
+}

@@ -1,50 +1,67 @@
 # K1 Real-Time Stereo Gaussian Splatting SLAM — Architecture
 
-## Pipeline Stages (Stipple v2 + PERF-GS on Brush / wgpu, Zero CUDA)
+## Runtime Rule (Portability First)
+**All runtime code is pure Rust** (`wgpu`/Brush/CubeCL, `slam-rs` crates, Rerun Rust SDK `SogSplats3D`). Zero Python, zero PyTorch, and zero CUDA appear anywhere in the runtime path. On Booster K1, stereo depth comes from the C++ QNN HTP runtime (`packages/k1-stereo/runtime/k1_stereo_qnn`, Hexagon NPU); on non-K1 hosts, recorded metric depth and VIO poses stream from `.rrd` / prepared manifests. Python is restricted strictly to offline dataset preparation, report plotting, and monorepo CI tooling (`k1_splat/`).
+
+## Monorepo Reuse & Boundaries
+- **`recipes/brush-src` (`1388f74c` + 4 patches):** Shared with `packages/gsplat-rust-renderer` (`gsplat-train`, `gsplat-core`, `gsplat-cli`, `gsplat-viewer`). Our three additive patches fix two upstream `RT8` fisheye shader bugs (`brush-1388f74c-rt8-corner-cull.patch`, `brush-1388f74c-rt8-gradient.patch`) and add STBN zero-gradient tile compaction (`brush-1388f74c-stbn-skip.patch`) without changing `gsplat-rust-renderer` behavior. Rebased patches for upstream Brush `94ee1d8f` (`#512 SnugBox/AccuTile`, `#565 native CubeCL Metal`, Burn `0.23.0-pre.2`) are staged in `packages/k1-splat/patches-94ee1d8f/` so the monorepo can bump `brush-src` and `gsplat-rust-renderer` together cleanly.
+- **`packages/canonical-viewer` (`rerun-canonical`) & `gsplat-viewer` (`SogSplats3D`):** `k1-splat-core/src/sog.rs` encodes Brush splats in pure Rust (Morton Z-order, 16-bit sym-log means, smallest-three quaternions, 256-entry scale/SH0 codebooks, median-cut SH palette, lossless VP8L WebP) matching `gsplat_core::sog` and `gsplat_viewer::sog` byte-for-byte. Every `.rrd` opens in `rerun-canonical` using its subgroup compute SOG visualizer with zero fallback.
+- **`packages/k1-splat` (`k1-splat-core`, `k1-splat-cli`, standalone `k1-splat-probe`):** Incremental & camera-rate live trainer over Brush/wgpu, plus a `7.58 MB` stripped aarch64 Vulkan probe binary (`k1-splat-probe`) fitting inside the K1's `<= 9 MiB` single-transfer limit.
+
+## Pipeline Stages (Stipple `2608.00931v2` + PERF-GS on Brush / wgpu, Pure Rust)
 
 ```
-+---------------------------------------------------------------------------------+
-| 1. Sensor & Front-End Inputs (60 fps Proven on Booster K1)                      |
-|   • Horizon X5 Camera: Hardware GDC-Rectified 544x448 pinhole (104.6° HFOV =    |
-|     92.4% raw HFOV, 5.7x fewer pixels; on-robot default) OR Raw 1280x1088 RT8   |
-|     (113.2° HFOV, 1.26x sr) / TUM-VI KB4 fisheye (153.8° HFOV, 2.04x sr)        |
-|   • Lane A [Adreno 740 Vulkan + Big Cores 3,6,7]: slam-rs VI-SLAM               |
-|     -> 6-DoF keyframe poses, landmarks, rigid loop-closure pose updates         |
-|   • Lane B [Hexagon HTP v73 NPU + Little Cores 0,1,2]: k1_stereo_qnn (LAS2-S)   |
-|     -> 60 fps 544x448 metric stereo depth Z(u,v) (zero GPU load; 33.94 dB map)  |
-+---------------------------------------------------------------------------------+
++-----------------------------------------------------------------------------------+
+| 1. Sensor & Front-End Streams (60 fps Proven on Booster K1; Zero Python/CUDA)     |
+|   • Horizon X5 Camera:                                                            |
+|     - On-robot default: Hardware GDC-rectified 544x448 pinhole (104.6° HFOV =     |
+|       92.4% raw HFOV, 5.7x fewer pixels, zero QCS8550 rectification cost)         |
+|     - Wide-FOV rigs (>130°): Native KB4 (TUM-VI 153.8°, 2.04x sr) / RT8 fisheye   |
+|   • Lane A [Adreno 740 Vulkan + Big Cores 3,6,7]: slam-rs VI-SLAM                 |
+|     -> 6-DoF keyframe poses, landmarks, rigid loop-closure pose corrections       |
+|   • Lane B [Hexagon HTP v73 NPU + Little Cores 0,1,2]: k1_stereo_qnn (LAS2-S)     |
+|     -> 60 fps 544x448 metric stereo depth Z(u,v) (0% GPU load; 33.94 dB map)      |
++-----------------------------------------------------------------------------------+
                                         |
-                                        v  Async Keyframe Pool (Non-Blocking)
-+---------------------------------------------------------------------------------+
-| 2. Orchestrator & K1 Adreno 740 Thermal Governor (k1-splat-core, Rust)          |
-|   • Batching: 8-frame batches -> 4 farthest-apart anchors + 4 supervision views |
-|   • ThermalGovernor (/sys/class/thermal/thermal_zone*):                         |
-|     - <87.5°C Normal (<=20% GPU duty) | 87.5-89.5°C Throttled (<=8% duty)       |
-|     - >=89.5°C Deferred (0 steps until <87.0°C hysteresis); cores {4,5} free    |
-|   • Loop Closure: apply_anchor_pose_update moves Gaussians by T_new * T_old^-1  |
-+---------------------------------------------------------------------------------+
-                                        |
-                                        v
-+---------------------------------------------------------------------------------+
-| 3. Incremental Brush Trainer (Patched Brush 1388f74c, CubeCL/wgpu, Zero CUDA)   |
-|   • Camera Projection: Pinhole | KB4 Fisheye | Patched RT8 (25/25 K1 corners,   |
-|     0.0087 px centroid err, 0.176% corner gradient err — fixed 2 upstream bugs) |
-|   • Depth Seeding: 0.5x prep burst -> render-error/alpha map -> back-project    |
-|     LAS2-S metric depth -> CPU voxel occupancy dedup (0.05 m) -> anchor IDs     |
-|   • PERF-GS Fast Training:                                                      |
-|     - Pure-Rust 64-slice STBN mask (25%/50% px, single-pass 11x11 SSIM context) |
-|     - Compacted nonzero-pixel backward rasterizer (+ count==0 tile early-exit)  |
-|     - 30-bit Morton Z-order splat+moment+anchor reordering after budget prune   |
-|     - Presets: quality (SH3/100%), balanced (SH1/50%), k1-mobile (SH0/25%/25k)  |
-|   • Sensor-Aware Calibration (Stipple v2): online shared radial vignette V(r)   |
-|     + per-train-view affine exposure (a_i, b_i) w/ Huber reg (+0.62 dB KB4)     |
-+---------------------------------------------------------------------------------+
+                                        v  Camera-Rate Async Capture Thread (live.rs)
++-----------------------------------------------------------------------------------+
+| 2. Waiting Pool, Batch Orchestrator & Real-K1 GPU Thermal Governor (Rust)         |
+|   • Non-blocking waiting pool (Mutex + Condvar): triggers batch on >=4 keyframes  |
+|     or >=500 ms wait; idle background refinement runs between batches             |
+|   • Real-K1 ThermalGovernor (thermal.rs — GPU zones ONLY: gpuss*/gpu*, ignores    |
+|     92–95 °C CPU idle! + rolling self-load duty tracker):                         |
+|     - <=86 °C Normal (<=15% added GPU duty; K1 GPU idles ~82 °C under slam-rs)    |
+|     - 86–89 °C Throttled (linear duty ramp 15% -> 5% at 88 °C)                    |
+|     - >=89 °C Hard Deferred (0% duty; 3 °C below 92 °C abort; resume <=85 °C)      |
+|     - CPU cores {4,5} never pinned; zero robot control / ROS topics touched       |
+|   • Loop Closure: apply_anchor_pose_update moves Gaussians by T_new * T_old^-1    |
++-----------------------------------------------------------------------------------+
                                         |
                                         v
-+---------------------------------------------------------------------------------+
-| 4. Live Rerun Visualization & Strict Holdout Evaluation                         |
-|   • Streams live GaussianSplats3D, Transform3D poses, LAS2-S DepthImage, RGB &  |
-|     scalars -> compacted .rrd (rerun rrd optimize: -77% chunk count)            |
-|   • Strict FrameSplit::Holdout-only eval: PSNR, 11x11 SSIM, Brush VGG LPIPS     |
-+---------------------------------------------------------------------------------+
++-----------------------------------------------------------------------------------+
+| 3. Incremental Brush Trainer (Patched Brush 1388f74c, CubeCL/wgpu, Pure Rust)     |
+|   • Camera Models: Pinhole | KB4 Fisheye | Patched RT8 (25/25 K1 corners,         |
+|     0.0087 px centroid err, 0.176% corner gradient err)                           |
+|   • Stipple Batch Loop: 0.5x pyramid prep burst -> render-error/alpha seeding ->  |
+|     metric depth unprojection + 0.05 m voxel dedup -> post-seed burst -> budget   |
+|     prune to B (with 5% overshoot) -> post-prune burst -> idle refinement         |
+|   • PERF-GS Speed-Ups (Vulkan/Metal, Zero CUDA):                                  |
+|     - SH degree reduction (SH3 -> SH1/SH0), Morton Z-order splat+moment sorting   |
+|     - Pure-Rust 64-slice STBN 25% sparse pixel supervision + compacted nonzero    |
+|       backward rasterizer (with empty-tile count==0 early-exit guard)             |
+|     - Single-pass 11x11 SSIM context + DashGaussian coarse-to-fine schedule       |
+|   • Online Sensor Calibration (Stipple §3.5): shared radial vignette V(r) +       |
+|     per-view affine exposure (a_i, b_i) w/ Huber mean reg (+0.62 dB KB4 full,     |
+|     +0.72 dB matched-content vs rectified PLY on TUM-VI)                          |
++-----------------------------------------------------------------------------------+
+                                        |
+                                        v
++-----------------------------------------------------------------------------------+
+| 4. Canonical Rerun Viewer (rerun-canonical) SOG Live Map & Holdout Eval (Rust)    |
+|   • Pure-Rust SOG v2 encoder (sog.rs): logs temporal SogSplats3D + preview on     |
+|     world/map/splats each live batch -> plays back growing map in rerun-canonical |
+|     (2.18x smaller growing .rrd: 107.8 -> 49.4 MB; 4.21x final map: 3.28->0.78 MB)|
+|   • Strict FrameSplit::Holdout-only eval: PSNR, 11x11 SSIM, VGG LPIPS, matched-   |
+|     content cross-camera eval (fisheye_eval.rs), zero post-sequence training      |
++-----------------------------------------------------------------------------------+
 ```

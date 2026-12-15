@@ -1,39 +1,54 @@
 {
-  "updated_at": "2026-12-15T00:28:00-06:00",
-  "elapsed_minutes": 125,
+  "updated_at": "2026-12-15T01:17:50-06:00",
+  "elapsed_minutes": 167.8,
   "budget_minutes": 390,
-  "phase": "COMPLETE — packages/k1-splat gate+CI verified, 4-host benchmarks complete (24 runs in results/runs.json), K1-ready aarch64 Vulkan probe binary staged for Coordinator",
+  "phase": "COMPLETE \u2014 All Pablo & Coordinator steers verified: pure-Rust live camera-rate mode across 4 idle GPUs, 12-row PERF-GS time-to-PSNR ablation on idle 1080 Ti & 3060, Brush 94ee1d8f eval, matched-content fisheye + K1 1280x1088 RT8, growing temporal SogSplats3D live maps in rerun-canonical, real-K1 GPU-only thermal governor (82/86/89/85C), and 7.23 MiB (<=9 MiB) aarch64 Vulkan probe staged for tomorrow",
   "branch": "k1/stereo-splat-slam",
+  "runtime_language": "pure_rust_wgpu_no_python_no_cuda",
   "papers": {
-    "stipple_v2": "arXiv:2608.00931v2 (Northoff, de Mayo, Cremers, TUM/MCML, 2026-12-03)",
-    "perf_gs": "electronicarts/perf-gs (EA SEED, Vulkan/D3D12 Slang 3DGS in 10s)"
+    "stipple": "arXiv:2608.00931v2 (Northoff, de Mayo, Cremers, TUM/MCML, 2026-12-03; supports LAS2)",
+    "perf_gs": "github.com/electronicarts/perf-gs (Stefano Scolari, EA SEED, Vulkan/D3D12 Slang 3DGS)"
   },
   "gates": {
-    "k1_splat_dev_gate": "PASS (ruff 0, pyrefly 0, vulture 0, pytest-beartype 10/10)",
-    "monorepo_ci": "PASS (ruff 0, ci/tests 495/495, pixi lock --check OK)",
-    "rust_tests": "PASS (27/27 unit + 6/6 Vulkan GPU fisheye/RT8/photometric, 0 warnings)"
+    "rust_core_unit_tests": "PASS (40/40 on aarch64 dgx-spark, 0 warnings)",
+    "rust_probe_tests": "PASS (2/2, 0 warnings)",
+    "rust_gpu_fisheye_tests": "PASS (6/6 on Vulkan)",
+    "brush_94ee1d8f_suite": "PASS (37/37 on GTX 1080 Ti Vulkan)",
+    "k1_splat_dev_gate": "PASS (ruff 0, pyrefly 0, vulture 0, pytest-beartype 11/11)",
+    "monorepo_ci": "PASS (repo ruff 0, ci/tests 495/495, pixi lock --check OK)"
   },
-  "k1_probe_binary": {
+  "k1_probe_binary_for_tomorrow": {
     "host": "dgx-spark",
-    "path": "/home/pablo/work/k1-splat-release/k1-splat-aarch64-vulkan-k1probe",
-    "size_mb": 103,
-    "sha256": "8e5922225fc8f3ef339d3e069f21d076f5b039a0e5995851ea1ec84f41a94b90",
+    "path": "/home/pablo/work/k1-splat-release/k1-splat-probe-aarch64-vulkan",
+    "uncompressed_bytes": 7584424,
+    "uncompressed_mib": 7.23,
+    "xz_bytes": 2838504,
+    "fits_9mib_limit": true,
+    "sha256": "f2cf347b1ace5e4d68cdd34da1997920171a20cca736f898242b3cab713f36fe",
     "max_glibc": "GLIBC_2.35",
     "cuda_deps": 0,
-    "probe_dataset": "/home/pablo/work/k1-splat-release/k1_daytime_probe8"
+    "k1_status": "K1 hung at 22:48 under separate stereo run; untouched by us; staged for tomorrow"
   },
   "best_numbers": {
-    "rectified_k1_psnr_db": 33.94,
-    "rectified_k1_ssim": 0.9487,
-    "rectified_k1_lpips": 0.3136,
-    "fisheye_tumvi_kb4_psnr_db": 22.31,
-    "fisheye_tumvi_kb4_coverage_ratio": 2.039,
-    "k1_rt8_coverage_ratio": 1.256,
-    "best_train_ms_per_step_5090": 5.49,
-    "best_train_ms_per_step_3060": 8.69,
-    "best_train_ms_per_step_spark": 11.1,
-    "best_train_ms_per_step_m4_metal": 16.52,
-    "k1_adreno_budget_estimate_ms_10k": 35.8,
-    "k1_adreno_budget_estimate_ms_25k": 46.4
+    "live_15hz_rtx5090_balanced50k_psnr_db": 33.83,
+    "live_15hz_rtx5090_k1mobile25k_sps": 258.5,
+    "live_15hz_rtx5090_k1mobile25k_lat_med_ms": 243.2,
+    "live_30hz_gtx1080ti_k1mobile25k_psnr_db": 33.25,
+    "live_30hz_gtx1080ti_k1mobile25k_sps": 117.4,
+    "live_15hz_rtx3060_balanced50k_psnr_db": 33.31,
+    "live_15hz_rtx3060_k1mobile25k_sps": 65.9,
+    "live_15hz_m4_metal_k1mobile25k_psnr_db": 32.6,
+    "live_15hz_m4_metal_k1mobile25k_sps": 43.7,
+    "perfgs_sh0_morton_stbn25_nopvr_1080ti_ms": 4.65,
+    "perfgs_sh0_morton_stbn25_nopvr_1080ti_t33db_s": 2.34,
+    "perfgs_sh0_morton_stbn25_nopvr_3060_ms": 8.75,
+    "perfgs_sh0_morton_stbn25_nopvr_3060_t33db_s": 3.96,
+    "fisheye_tumvi_kb4_inner_psnr_db": 23.35,
+    "fisheye_tumvi_kb4_matched_ply_psnr_db": 22.45,
+    "fisheye_tumvi_rect_matched_ply_psnr_db": 21.72,
+    "sog_final_50k_compression_ratio": 4.212,
+    "sog_live_growing_33batches_compression_ratio": 2.184,
+    "k1_adreno_est_ms_15k": 39.0,
+    "k1_adreno_est_steps_per_s_15pct_82_86C": 3.85
   }
 }

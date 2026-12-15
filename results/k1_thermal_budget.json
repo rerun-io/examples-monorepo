@@ -1,63 +1,90 @@
 {
-  "target_gpu": "Qualcomm Adreno 740 (QCS8550, Vulkan, aarch64)",
-  "measured_k1_thermal_baseline": {
-    "gpu_idle_c": 83.0,
-    "gpu_with_slam_rs_and_htp_stereo_c": "86.8-87.2",
-    "gpu_hard_abort_c": 92.0,
-    "sustained_100pct_gpu_time_to_abort_s": "1.3-3.0",
-    "reserved_cpu_cores": [
+  "real_k1_telemetry": {
+    "cpu_idle_c": [
+      92.0,
+      95.0
+    ],
+    "gpu_idle_under_slam_rs_c": 82.0,
+    "gpu_hw_thermal_abort_c": 92.0,
+    "k1_probe_status_tonight": "deferred_to_tomorrow_k1_hung_at_2248_under_stereo_run",
+    "thermal_zone_filter": "GPU zones ONLY (gpuss*/gpu*, strictly excluding cpu*/cpuss*)"
+  },
+  "governor_policy": {
+    "gpu_idle_baseline_c": 82.0,
+    "normal_band_c": "<= 86.0 (max 15% added GPU duty)",
+    "throttle_ramp_c": "86.0 -> 88.0 (linear ramp 15% -> 5% added GPU duty)",
+    "defer_hard_c": 89.0,
+    "resume_hysteresis_c": 85.0,
+    "self_load_window_ms": 1000,
+    "cpu_cores_never_pinned": [
       4,
       5
     ]
   },
-  "governor_policy": {
-    "normal_band_lt_c": 87.5,
-    "normal_max_duty_cycle": 0.2,
-    "throttled_band_c": [
-      87.5,
-      89.5
-    ],
-    "throttled_max_duty_cycle": 0.08,
-    "deferred_band_ge_c": 89.5,
-    "recovery_hysteresis_lt_c": 87.0,
-    "recommended_k1_profile": "k1-mobile, 15k-25k Gaussians, 10-15% duty cycle (100-150 ms burst / 850-900 ms cool), keyframe-only 1-2 Hz"
+  "probe_binary_for_tomorrow": {
+    "host": "dgx-spark",
+    "path": "/home/pablo/work/k1-splat-release/k1-splat-probe-aarch64-vulkan",
+    "uncompressed_bytes": 7584424,
+    "uncompressed_mib": 7.23,
+    "xz_bytes": 2838504,
+    "zst_bytes": 3285127,
+    "k1_transfer_limit_mib": 9.0,
+    "fits_under_9mib_uncompressed": true,
+    "sha256": "f2cf347b1ace5e4d68cdd34da1997920171a20cca736f898242b3cab713f36fe",
+    "max_glibc": "GLIBC_2.35",
+    "cuda_deps": 0
   },
-  "scaling_estimates": [
-    {
-      "gaussians": 10000,
-      "preset": "k1-mobile (SH0, 25% STBN compacted, Morton, 544x448)",
-      "proxy_rtx3060_ms": 8.31,
-      "proxy_m4_metal_ms": 16.04,
-      "adreno740_est_ms_low": 28.7,
-      "adreno740_est_ms_central": 35.8,
-      "adreno740_est_ms_high": 44.7,
-      "steps_per_sec_10pct_duty": 2.79,
-      "steps_per_sec_15pct_duty": 4.19,
-      "steps_per_sec_20pct_duty": 5.58
+  "adreno_740_estimates_from_idle_proxies": {
+    "hardware_ratios_vs_adreno740_3.4tf_67gbps": {
+      "gtx1080ti_11.3tf_484gbps": {
+        "compute_ratio": 3.32,
+        "bw_ratio": 7.22,
+        "dominant": "bandwidth"
+      },
+      "rtx3060_12.7tf_360gbps": {
+        "compute_ratio": 3.74,
+        "bw_ratio": 5.37,
+        "dominant": "bandwidth"
+      },
+      "apple_m4_4.6tf_120gbps": {
+        "compute_ratio": 1.35,
+        "bw_ratio": 1.79,
+        "dominant": "bandwidth"
+      },
+      "rtx5090_104.8tf_1792gbps": {
+        "compute_ratio": 30.82,
+        "bw_ratio": 26.75,
+        "dominant": "compute"
+      }
     },
-    {
-      "gaussians": 25000,
-      "preset": "k1-mobile (SH0, 25% STBN compacted, Morton, 544x448)",
-      "proxy_rtx3060_ms": 10.26,
-      "proxy_m4_metal_ms": 21.8,
-      "adreno740_est_ms_low": 38.3,
-      "adreno740_est_ms_central": 46.4,
-      "adreno740_est_ms_high": 55.1,
-      "steps_per_sec_10pct_duty": 2.16,
-      "steps_per_sec_15pct_duty": 3.23,
-      "steps_per_sec_20pct_duty": 4.31
-    },
-    {
-      "gaussians": 50000,
-      "preset": "k1-mobile (SH0, 25% STBN compacted, Morton, 544x448)",
-      "proxy_rtx3060_ms": 12.66,
-      "proxy_m4_metal_ms": 25.55,
-      "adreno740_est_ms_low": 45.8,
-      "adreno740_est_ms_central": 55.8,
-      "adreno740_est_ms_high": 68.0,
-      "steps_per_sec_10pct_duty": 1.79,
-      "steps_per_sec_15pct_duty": 2.69,
-      "steps_per_sec_20pct_duty": 3.58
-    }
-  ]
+    "k1_mobile_sh0_stbn25_estimates": [
+      {
+        "gaussians": 10000,
+        "optimistic_ms": 22.0,
+        "central_ms": 34.5,
+        "conservative_ms": 50.0,
+        "steps_per_s_at_15pct_82_86C": 4.35,
+        "steps_per_s_at_10pct_87C": 2.9,
+        "steps_per_s_at_5pct_88C": 1.45
+      },
+      {
+        "gaussians": 15000,
+        "optimistic_ms": 25.0,
+        "central_ms": 39.0,
+        "conservative_ms": 58.0,
+        "steps_per_s_at_15pct_82_86C": 3.85,
+        "steps_per_s_at_10pct_87C": 2.56,
+        "steps_per_s_at_5pct_88C": 1.28
+      },
+      {
+        "gaussians": 25000,
+        "optimistic_ms": 29.6,
+        "central_ms": 46.4,
+        "conservative_ms": 68.5,
+        "steps_per_s_at_15pct_82_86C": 3.23,
+        "steps_per_s_at_10pct_87C": 2.16,
+        "steps_per_s_at_5pct_88C": 1.08
+      }
+    ]
+  }
 }
