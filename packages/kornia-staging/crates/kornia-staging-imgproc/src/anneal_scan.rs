@@ -41,7 +41,7 @@ pub const fn ping_pong_dst(step: u32, unit: u32) -> u32 {
     (1 - step % 2) * 64 + unit
 }
 
-/// X slot for added < budget <= cells <= 1024. Y follows immediately.
+/// X slot when added is below both budget and cell count. Y follows immediately.
 pub const fn selected_xy_slots_in_bounds(added: u32, _budget: u32, _cells: u32) -> u32 {
     1 + added * 2
 }
@@ -125,6 +125,11 @@ mod tests {
             let mut slot = unit;
             for step in 0..6 {
                 assert_eq!(ping_pong_src(step, unit), slot);
+                let offset = 1 << step;
+                if unit >= offset {
+                    assert_eq!(slot - offset, ping_pong_src(step, unit - offset));
+                    assert_ne!((slot - offset) / 64, ping_pong_dst(step, unit) / 64);
+                }
                 slot = ping_pong_dst(step, unit);
                 assert_eq!(slot, (if step % 2 == 0 { 64 } else { 0 }) + unit);
             }
@@ -134,6 +139,7 @@ mod tests {
 
     #[test]
     fn selection_reserves_count_and_fits_last_pair() {
+        assert_eq!(selected_xy_slots_in_bounds(1023, u32::MAX, 1024), 2047);
         for cells in 1..=1024 {
             for budget in 1..=cells {
                 let x = selected_xy_slots_in_bounds(budget - 1, budget, cells);

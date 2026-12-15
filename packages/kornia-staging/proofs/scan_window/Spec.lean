@@ -45,8 +45,10 @@ noncomputable def Buffers (p : Program) : Prop :=
     ∃ a b, Returns p 4 [word s, word u] (word a) ∧
       Returns p 5 [word s, word u] (word b) ∧
       a = s%2*64 + u ∧ b = (1-s%2)*64 + u ∧
-      a < 128 ∧ b < 128 ∧ a/64 ≠ b/64 ∧ (s = 5 → b = u)) ∧
-  (∀ a budget cells, a < budget → budget ≤ cells → cells ≤ 1024 →
+      a < 128 ∧ b < 128 ∧ a/64 ≠ b/64 ∧ (s = 5 → b = u) ∧
+      (∀ offset v, offset ≤ u → v < 64 → offset ≤ a ∧
+        (a-offset)/64 ≠ ((1-s%2)*64+v)/64)) ∧
+  (∀ a budget cells, a < budget → budget < limit → a < cells → cells ≤ 1024 →
     ∃ x, Returns p 6 [word a, word budget, word cells] (word x) ∧
       x = 1 + a*2 ∧ x < 1 + cells*2 ∧ x+1 < 1 + cells*2)
 
