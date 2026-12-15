@@ -147,29 +147,31 @@ fn mono_replay_reanchors_across_imu_shock_withholding() {
     .unwrap();
 
     assert!(run.resets.is_empty(), "unexpected resets: {:?}", run.resets);
-    let first_t = run.raw.first().expect("bootstrap must commit").0;
-    let last_t = run.raw.last().unwrap().0;
+    let first_t = run.published().first().expect("bootstrap must commit").0;
+    let last_t = run.published().last().unwrap().0;
     let span_frames = frame_t_ns
         .iter()
         .filter(|&&t| t >= first_t && t <= last_t)
         .count();
     assert!(
-        run.raw.len() < span_frames,
+        run.published().len() < span_frames,
         "expected MonoRecovery to withhold shock frames inside tracked span ({} vs {span_frames})",
-        run.raw.len()
+        run.published().len()
     );
 
     let map = run.vio.finish_map(false).expect("backend enabled");
-    // Without epoch bookkeeping, re-anchoring directly on `run.raw` reproduces the crash.
+    // Unwrapping published poses into a raw slice reproduces the pre-fix crash; the type-level
+    // `PublishedPoses` wrapper prevents passing `run.published()` directly to `map.reanchor`.
+    let published_raw: Vec<(i64, [f64; 7])> = run.published().iter().copied().collect();
     let Err(api::backend::AnchorError::KeyframeNotAFrame { t_ns: shock_kf_t }) =
-        map.reanchor(&run.raw)
+        map.reanchor(&published_raw)
     else {
         panic!("synthetic shock must span at least one map keyframe");
     };
     let anchored = run
         .reanchor(&map)
         .expect("re-anchoring must succeed across shock withholding");
-    assert_eq!(anchored.len(), run.raw.len());
+    assert_eq!(anchored.len(), run.published().len());
     assert!(
         anchored.iter().all(|p| p.iter().all(|v| v.is_finite())),
         "all re-anchored poses must be finite"

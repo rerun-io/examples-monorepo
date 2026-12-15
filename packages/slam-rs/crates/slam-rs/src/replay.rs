@@ -473,6 +473,74 @@ pub struct ReplayStep {
     pub track_ms: f64,
 }
 
+/// Published (recovery-filtered) replay trajectory poses `(t_ns, [tx, ty, tz, qx, qy, qz, qw])`.
+///
+/// Distinct from `&[(i64, [f64; 7])]` so callers cannot accidentally pass a
+/// `MonoRecovery`-filtered trajectory directly to [`crate::backend::MapResult::reanchor`];
+/// use [`ReplayRun::reanchor`] or [`ReplayAnchor::reanchor`] instead.
+#[cfg_attr(
+    feature = "backend",
+    doc = r#"
+```compile_fail,E0308
+use slam_rs::backend::MapResult;
+use slam_rs::replay::PublishedPoses;
+
+fn must_not_reanchor_published_directly(map: &MapResult, poses: &PublishedPoses) {
+    let _ = map.reanchor(poses);
+}
+```
+
+```compile_fail,E0609
+use slam_rs::backend::MapResult;
+use slam_rs::replay::ReplayRun;
+
+fn must_not_access_private_raw_field(map: &MapResult, run: &ReplayRun) {
+    let _ = map.reanchor(&run.raw);
+}
+```
+"#
+)]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PublishedPoses(Vec<(i64, [f64; 7])>);
+
+impl PublishedPoses {
+    /// Wrap published `(t_ns, [tx, ty, tz, qx, qy, qz, qw])` rows.
+    pub fn new(rows: Vec<(i64, [f64; 7])>) -> Self {
+        Self(rows)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn first(&self) -> Option<&(i64, [f64; 7])> {
+        self.0.first()
+    }
+
+    pub fn last(&self) -> Option<&(i64, [f64; 7])> {
+        self.0.last()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, (i64, [f64; 7])> {
+        self.0.iter()
+    }
+
+    #[cfg(feature = "backend")]
+    pub(crate) fn as_slice(&self) -> &[(i64, [f64; 7])] {
+        &self.0
+    }
+}
+
+impl From<Vec<(i64, [f64; 7])>> for PublishedPoses {
+    fn from(rows: Vec<(i64, [f64; 7])>) -> Self {
+        Self(rows)
+    }
+}
+
 /// Why [`ReplayAnchor::reanchor`] refused its inputs.
 #[cfg(feature = "backend")]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -610,7 +678,7 @@ impl MonoReanchorEpoch {
     }
 }
 
-/// Re-anchors a replay's published trajectory (`ReplayRun::raw`) onto its final map.
+/// Re-anchors a replay's published trajectory ([`ReplayRun::published`]) onto its final map.
 ///
 /// Stereo and multi-camera runs delegate directly to [`crate::backend::MapResult::reanchor`];
 /// mono runs re-anchor through the active `Vio` epoch's unmodified estimator poses.
@@ -622,25 +690,25 @@ pub struct ReplayAnchor {
 
 #[cfg(feature = "backend")]
 impl ReplayAnchor {
-    /// Re-anchor `raw` onto `map`, preserving the timestamps of `raw`.
+    /// Re-anchor `published` onto `map`, preserving the timestamps of `published`.
     ///
     /// # Errors
     ///
-    /// Returns [`ReplayAnchorError`] when `raw` does not match the replay epoch or
+    /// Returns [`ReplayAnchorError`] when `published` does not match the replay epoch or
     /// [`crate::backend::MapResult::reanchor`] fails.
     pub fn reanchor(
         &self,
-        raw: &[(i64, [f64; 7])],
+        published: &PublishedPoses,
         map: &crate::backend::MapResult,
     ) -> Result<Vec<[f64; 7]>, ReplayAnchorError> {
         match &self.mono_epoch {
-            None => Ok(map.reanchor(raw)?),
-            Some(epoch) => epoch.reanchor(raw, map),
+            None => Ok(map.reanchor(published.as_slice())?),
+            Some(epoch) => epoch.reanchor(published.as_slice(), map),
         }
     }
 }
 
-/// Completed replay state, raw trajectory, and per-frame timing breakdown.
+/// Completed replay state, published trajectory, and per-frame timing breakdown.
 pub struct ReplayRun {
     pub vio: Vio<f32>,
     pub clip: Clip,
@@ -652,7 +720,7 @@ pub struct ReplayRun {
     pub processed_frames: usize,
     pub dropped_frames: usize,
     pub late_frames: usize,
-    pub raw: Vec<(i64, [f64; 7])>,
+    published: PublishedPoses,
     #[cfg(feature = "backend")]
     pub anchor: ReplayAnchor,
     pub resets: Vec<(i64, Divergence)>,
@@ -675,18 +743,29 @@ pub struct ReplayRun {
     pub gpu_presubmitted_frames: usize,
 }
 
-#[cfg(feature = "backend")]
 impl ReplayRun {
-    /// Re-anchor `self.raw` onto `map` (after [`Vio::finish_map`]).
+    /// Published (recovery-filtered) trajectory poses from this replay.
+    pub fn published(&self) -> &PublishedPoses {
+        &self.published
+    }
+
+    /// Borrow `vio` mutably alongside the read-only published trajectory and re-anchor state.
+    #[cfg(feature = "backend")]
+    pub fn finish_parts(&mut self) -> (&mut Vio<f32>, &PublishedPoses, &ReplayAnchor) {
+        (&mut self.vio, &self.published, &self.anchor)
+    }
+
+    /// Re-anchor [`Self::published`] onto `map` (after [`Vio::finish_map`]).
     ///
     /// # Errors
     ///
     /// Propagates [`ReplayAnchorError`] from [`ReplayAnchor::reanchor`].
+    #[cfg(feature = "backend")]
     pub fn reanchor(
         &self,
         map: &crate::backend::MapResult,
     ) -> Result<Vec<[f64; 7]>, ReplayAnchorError> {
-        self.anchor.reanchor(&self.raw, map)
+        self.anchor.reanchor(&self.published, map)
     }
 }
 
@@ -965,7 +1044,7 @@ pub fn run_replay(
         processed_frames,
         dropped_frames,
         late_frames,
-        raw,
+        published: PublishedPoses::new(raw),
         #[cfg(feature = "backend")]
         anchor: ReplayAnchor { mono_epoch },
         resets: recovery.map_or_else(Vec::new, |g| g.resets),
@@ -1143,6 +1222,7 @@ mod tests {
             gba: None,
             gba_failure: None,
         };
+        let published = PublishedPoses::from(raw.clone());
         let anchored_id = ReplayAnchor {
             mono_epoch: Some(MonoReanchorEpoch {
                 estimator_raw: epoch.estimator_raw.clone(),
@@ -1150,7 +1230,7 @@ mod tests {
                 anchor: None,
             }),
         }
-        .reanchor(&raw, &identity_map)
+        .reanchor(&published, &identity_map)
         .unwrap();
         assert!((anchored_id[0][0] - 0.0).abs() < 1e-12);
         assert!((anchored_id[1][0] - 0.0).abs() < 1e-12);
@@ -1174,7 +1254,7 @@ mod tests {
         let anchored = ReplayAnchor {
             mono_epoch: Some(epoch),
         }
-        .reanchor(&raw, &shifted_map)
+        .reanchor(&published, &shifted_map)
         .unwrap();
         assert_eq!(anchored.len(), 4);
         assert!((anchored[0][0] - 0.0).abs() < 1e-12);
@@ -1226,6 +1306,7 @@ mod tests {
             gba: None,
             gba_failure: None,
         };
+        let published = PublishedPoses::from(raw.clone());
         let anchored_id = ReplayAnchor {
             mono_epoch: Some(MonoReanchorEpoch {
                 estimator_raw: epoch.estimator_raw.clone(),
@@ -1233,7 +1314,7 @@ mod tests {
                 anchor: Some(anchor_w1),
             }),
         }
-        .reanchor(&raw, &identity_map)
+        .reanchor(&published, &identity_map)
         .unwrap();
         assert_eq!(anchored_id.len(), 4);
         assert!((anchored_id[0][0] - 9.0).abs() < 1e-12);
@@ -1259,7 +1340,7 @@ mod tests {
         let anchored_gba = ReplayAnchor {
             mono_epoch: Some(epoch),
         }
-        .reanchor(&raw, &gba_map)
+        .reanchor(&published, &gba_map)
         .unwrap();
         let expected_40 = raw_align * opt40;
         let expected_40_arr = arr(expected_40);
@@ -1291,7 +1372,7 @@ mod tests {
                 anchor: None,
             }),
         };
-        let raw_with_rows = vec![(10, pose_x(0.0)), (30, pose_x(2.0))];
+        let raw_with_rows = PublishedPoses::from(vec![(10, pose_x(0.0)), (30, pose_x(2.0))]);
         assert_eq!(
             anchor_with_rows.reanchor(&raw_with_rows, &stray_map),
             Err(ReplayAnchorError::Anchor(AnchorError::KeyframeNotAFrame {
@@ -1307,7 +1388,7 @@ mod tests {
                 anchor: None,
             }),
         };
-        let raw_only_pre_reset = vec![(1, pose_x(0.0)), (2, pose_x(1.0))];
+        let raw_only_pre_reset = PublishedPoses::from(vec![(1, pose_x(0.0)), (2, pose_x(1.0))]);
         assert_eq!(
             anchor_empty_suffix.reanchor(&raw_only_pre_reset, &stray_map),
             Err(ReplayAnchorError::Anchor(AnchorError::KeyframeNotAFrame {
@@ -1323,7 +1404,7 @@ mod tests {
                 anchor: None,
             }),
         };
-        let short_raw = vec![(1, pose_x(0.0)), (2, pose_x(1.0))];
+        let short_raw = PublishedPoses::from(vec![(1, pose_x(0.0)), (2, pose_x(1.0))]);
         assert_eq!(
             anchor_after_reset.reanchor(&short_raw, &stray_map),
             Err(ReplayAnchorError::RawSliceTooShort {

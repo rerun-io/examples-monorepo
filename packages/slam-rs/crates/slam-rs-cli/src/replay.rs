@@ -5,7 +5,8 @@ use slam_rs::backend::{BackendCounters, LoopCounts, MapResult};
 use slam_rs::config::VioConfig;
 use slam_rs::live::Quantiles;
 use slam_rs::replay::{
-    DriftStats, ReplayAnchor, ReplayInput, ReplayOptions, read_text, run_replay, trajectory_csv,
+    DriftStats, PublishedPoses, ReplayAnchor, ReplayInput, ReplayOptions, read_text, run_replay,
+    trajectory_csv,
 };
 use slam_rs::{Backend, BackendRequest, select_backend};
 use std::path::Path;
@@ -103,7 +104,7 @@ pub(super) fn replay(
         .iter()
         .map(|(t, reason)| serde_json::json!({"t_ns": t, "reason": reason.to_string()}))
         .collect();
-    let tracked = run.raw.len();
+    let tracked = run.published().len();
     let track_q: Option<Quantiles> = Quantiles::of(&run.track_ms);
     let denom = run.processed_frames.max(1);
     let per_frame = |ns: u64| ns as f64 / 1e6 / denom as f64;
@@ -160,7 +161,7 @@ pub(super) fn replay(
         },
         "backend": backend_json(backend_post_flush, Some(loop_counts_post.unwrap_or_default())),
         "online": online,
-        "drift": run.raw.iter().fold(DriftStats::default(), |mut drift, (t_ns, pose)| {
+        "drift": run.published().iter().fold(DriftStats::default(), |mut drift, (t_ns, pose)| {
             drift.push(*t_ns, pose);
             drift
         }).summary(),
@@ -177,8 +178,9 @@ pub(super) fn replay(
                 .ok_or_else(|| format!("--out-camera {index} is outside the calibrated rig"))
         })
         .transpose()?;
-    write_outputs(outputs, &run.raw, &run.anchor, report, camera, || {
-        run.vio.finish_map(run_gba)
+    let (vio, published, anchor) = run.finish_parts();
+    write_outputs(outputs, published, anchor, report, camera, || {
+        vio.finish_map(run_gba)
     })?;
     let q = track_q.unwrap_or(Quantiles {
         mean: 0.0,
@@ -206,7 +208,7 @@ pub(super) fn replay(
 /// Write raw VIO and summary before finishing the map so a failing GBA or re-anchor still leaves tracked outputs.
 fn write_outputs(
     outputs: &ReplayOutputs,
-    raw: &[(i64, [f64; 7])],
+    raw: &PublishedPoses,
     anchor: &ReplayAnchor,
     mut report: serde_json::Value,
     camera: Option<slam_rs::lie::Se3<f64>>,
@@ -279,7 +281,7 @@ mod tests {
     use super::{ReplayOutputs, trajectory_csv, write_outputs};
     use slam_rs::backend::{GbaDriverError, MapResult};
     use slam_rs::lie::Se3;
-    use slam_rs::replay::ReplayAnchor;
+    use slam_rs::replay::{PublishedPoses, ReplayAnchor};
     use std::path::{Path, PathBuf};
 
     const RAW: [(i64, [f64; 7]); 2] = [
@@ -326,7 +328,7 @@ mod tests {
         let rig = [(10, [1., 0., 0., 0., 0., 1., 0.])];
         write_outputs(
             &outputs,
-            &rig,
+            &PublishedPoses::from(rig.to_vec()),
             &ReplayAnchor::default(),
             serde_json::json!({}),
             Some(camera),
@@ -353,7 +355,7 @@ mod tests {
         };
         write_outputs(
             &outputs,
-            &RAW,
+            &PublishedPoses::from(RAW.to_vec()),
             &ReplayAnchor::default(),
             serde_json::json!({"tracked": 2}),
             None,
@@ -393,7 +395,7 @@ mod tests {
         };
         let error = write_outputs(
             &outputs,
-            &RAW,
+            &PublishedPoses::from(RAW.to_vec()),
             &ReplayAnchor::default(),
             serde_json::json!({"tracked": 2}),
             None,
@@ -414,7 +416,7 @@ mod tests {
         let outputs = outputs("no-gba");
         write_outputs(
             &outputs,
-            &RAW,
+            &PublishedPoses::from(RAW.to_vec()),
             &ReplayAnchor::default(),
             serde_json::json!({}),
             None,
