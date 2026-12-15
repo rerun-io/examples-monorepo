@@ -773,3 +773,94 @@ fn unrepresentable_grid_shape_is_a_typed_error() {
         })
     );
 }
+
+#[test]
+fn raw_key_order_and_decode() {
+    use super::anneal_core::*;
+    let mut previous = None;
+    for score in [255, 254, 33, 32, 1, 0] {
+        for y in [0, 4095] {
+            for x in [0, 4095] {
+                let key = pack_cell_key(x, y, score);
+                assert_eq!(unpack_cell_key_x(key), x);
+                assert_eq!(unpack_cell_key_y(key), y);
+                assert_eq!(unpack_cell_key_score(key), score);
+                assert!(previous.is_none_or(|k| k < key));
+                previous = Some(key);
+                let sentinel = (x, y, score) == (4095, 4095, 0);
+                assert_eq!(super::decode_cell_key(key).is_none(), sentinel);
+            }
+        }
+    }
+    assert_eq!(pack_cell_key(2, 1, 254), 0x0100_1002);
+    assert!(two_tier_dominance(33, 32, 32));
+    assert!(!two_tier_dominance(32, 1, 32));
+    assert!(!two_tier_dominance(255, 33, 32));
+}
+
+#[test]
+fn strict_neighbours_and_lane_edges() {
+    use super::anneal_core::*;
+    for c in [0, 1, 32, 33, 254, 255] {
+        for i in 0..8 {
+            for other in [0, c, c + 1] {
+                let mut ns = [0; 8];
+                ns[i] = other;
+                let [a, b, d, e, f, g, h, j] = ns;
+                assert_eq!(nms_3x3_strict(c, a, b, d, e, f, g, h, j), c > other);
+            }
+        }
+        for lane in 0..16 {
+            assert_eq!(
+                kept_score_lane(c, c, 0, lane, true, true),
+                if lane == 0 { c } else { 0 }
+            );
+            assert_eq!(
+                kept_score_lane(c, 0, c, lane, true, true),
+                if lane == 15 { c } else { 0 }
+            );
+            assert_eq!(kept_score_lane(c, c, c, lane, true, false), c);
+            assert_eq!(kept_score_lane(c, c, c, lane, false, true), c);
+            assert_eq!(kept_score_lane(c, 0, 0, lane, true, true), c);
+        }
+    }
+}
+
+#[test]
+fn cyclic_nine_point_arcs() {
+    use super::anneal_core::*;
+    for start in 0..16 {
+        for (center, pixel) in [
+            (0u8, 255u8),
+            (255, 0),
+            (128, 160),
+            (128, 95),
+            (1, 255),
+            (250, 249),
+        ] {
+            let score = center.abs_diff(pixel);
+            for len in [8, 9, 16] {
+                let mut ring = [center; 16];
+                for j in 0..len {
+                    ring[(start + j) % 16] = pixel;
+                }
+                let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = ring;
+                for t in [0, 1, 32, 33, 254, 255, score - 1, score] {
+                    let expected = if len >= 9 && score > t { score } else { 0 };
+                    assert_eq!(
+                        fast9_score_scalar(
+                            center, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, t
+                        ),
+                        expected
+                    );
+                    if expected > 0 {
+                        assert!(fast9_cardinal_prefilter(center, a, e, i, m, t));
+                    }
+                }
+            }
+        }
+    }
+    assert!(!fast9_cardinal_prefilter(128, 255, 0, 255, 0, 32));
+    assert!(!fast9_cardinal_prefilter(0, 255, 0, 255, 0, 1));
+    assert!(!fast9_cardinal_prefilter(255, 0, 0, 0, 0, 255));
+}

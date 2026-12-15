@@ -398,9 +398,11 @@ pub fn decode_cell_key(key: u32) -> Option<kornia_imgproc::features::FastCorner>
     }
     Some(kornia_imgproc::features::FastCorner {
         xy: [
-            (key & KEY_FIELD_MASK) as f32,
-            ((key >> KEY_ROW_SHIFT) & KEY_FIELD_MASK) as f32,
+            super::anneal_core::unpack_cell_key_x(key) as f32,
+            super::anneal_core::unpack_cell_key_y(key) as f32,
         ],
-        response: super::opencv_corner_score((255 - (key >> KEY_SCORE_SHIFT)) as f32 / 255.0),
+        response: super::opencv_corner_score(
+            super::anneal_core::unpack_cell_key_score(key) as f32 / 255.0,
+        ),
     })
 }

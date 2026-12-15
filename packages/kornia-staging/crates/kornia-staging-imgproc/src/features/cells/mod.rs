@@ -14,6 +14,9 @@
 //! neighbors, with zero for non-candidates. Equal-score plateaus yield no corners.
 //! Stable sorting retains scan order among tied scores.
 
+// The GPU reference functions run only in tests and standalone Anneal capture.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod anneal_core;
 mod band;
 mod grid;
 use self::grid::cell_masks;
