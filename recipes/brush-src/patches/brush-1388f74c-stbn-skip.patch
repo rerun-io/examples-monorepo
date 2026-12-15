@@ -1,6 +1,6 @@
---- a/crates/brush-render/src/bwd/kernels/rasterize_backwards.rs
-+++ b/crates/brush-render/src/bwd/kernels/rasterize_backwards.rs
-@@ -109,14 +109,17 @@
+--- a/crates/brush-render/src/bwd/kernels/rasterize_backwards.rs	2026-12-10 14:08:55.000000000 +0000
++++ b/crates/brush-render/src/bwd/kernels/rasterize_backwards.rs	2026-12-15 05:03:27.808950243 +0000
+@@ -109,14 +109,20 @@
      #[comptime] smooth_cutoff: bool,
  ) {
      let (tile_id, tile_origin_x, tile_origin_y) = tile_origin(u.tile_bw);
@@ -22,10 +22,13 @@
 +        &mut pix_state,
 +        &mut ranks,
 +    );
++    if count == 0u32 {
++        terminate!();
++    }
      let (range_lo, range_hi) = load_range(tile_offsets, tile_id);
      let num_splats_in_tile = range_hi - range_lo;
      let rounds = (num_splats_in_tile + SPLAT_BATCH - 1u32) / SPLAT_BATCH;
-@@ -138,6 +141,8 @@
+@@ -138,6 +144,8 @@
              num_splats_in_tile,
              batch_idx,
              &mut pix_state,
@@ -34,10 +37,10 @@
              output,
              v_output,
              u,
-@@ -183,22 +188,26 @@
+@@ -183,22 +191,26 @@
      )
  }
-
+ 
 -/// Seed `pix_state` with the post-rasterise RGB minus the bg pre-roll
 -/// (so subtracting visited splats walks back to zero) and `T=1`. Pixels
 -/// outside the image area get all-zero state — the inner loop's
@@ -67,7 +70,7 @@
          if pix_rank < TILE_SIZE {
              let pix_x = tile_origin_x + pix_rank % TILE_WIDTH;
              let pix_y = tile_origin_y + pix_rank / TILE_WIDTH;
-@@ -207,6 +216,14 @@
+@@ -207,6 +219,14 @@
              if inside {
                  let pix_id = pix_x + pix_y * u.img_w;
                  let base = (pix_id * 4u32) as usize;
@@ -82,7 +85,7 @@
                  let final_r = output[base];
                  let final_g = output[base + 1];
                  let final_b = output[base + 2];
-@@ -216,15 +233,27 @@
+@@ -216,15 +236,27 @@
                  pix_state[s + 1] = final_g - t_final * u.bg_g;
                  pix_state[s + 2] = final_b - t_final * u.bg_b;
                  pix_state[s + 3] = 1.0f32;
@@ -113,9 +116,9 @@
 +    sync_cube();
 +    workgroup_uniform_load(&total[0])
  }
-
+ 
  #[cube]
-@@ -257,6 +286,8 @@
+@@ -257,6 +289,8 @@
      num_splats_in_tile: u32,
      batch_idx: u32,
      pix_state: &mut Shared<[f32]>,
@@ -124,20 +127,20 @@
      output: &Tensor<f32>,
      v_output: &Tensor<f32>,
      u: RasterizeUniforms,
-@@ -272,16 +303,16 @@
+@@ -272,16 +306,16 @@
      let clamped_b = max(splat.color_b, 0.0f32);
-
+ 
      let num_splats_this_batch = min(SPLAT_BATCH, num_splats_in_tile - batch_idx * SPLAT_BATCH);
 -    let total_iters = num_splats_this_batch + TILE_SIZE - 1u32;
 +    let total_iters = num_splats_this_batch + count - 1u32;
-
+ 
      let mut grad = zero_grad();
-
+ 
      let mut i = 0u32;
      while i < total_iters {
 -        let active_iter = splat_active && i >= UNIT_POS && (i - UNIT_POS) < TILE_SIZE;
 +        let active_iter = splat_active && i >= UNIT_POS && (i - UNIT_POS) < count;
-
+ 
          if active_iter {
 -            let pixel_rank = i - UNIT_POS;
 +            let pixel_rank = ranks[(i - UNIT_POS) as usize];
