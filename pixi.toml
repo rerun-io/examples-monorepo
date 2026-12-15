@@ -3526,7 +3526,7 @@ modal = ">=1.1"
 [feature.dataforge-modal.tasks.dataforge-gsi-release]
 cmd = "python tools/apps/gsi_release.py"
 cwd = "packages/dataforge"
-description = "Write GSI RoboCap-10k's layers into the public bucket on Modal, one unit per worker call (--dry-run lists the pending units; needs the GSI_R2_* keys)"
+description = "Write GSI RoboCap-10k's layers into the public bucket on Modal, one unit per worker call (--dry-run lists the pending units; needs the R2_PUBLIC_* keys of ~/.secrets.env)"
 
 [feature.dataforge.pypi-dependencies]
 dataforge = { path = "packages/dataforge", editable = true }

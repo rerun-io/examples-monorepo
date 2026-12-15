@@ -104,12 +104,12 @@ def bucket_secret() -> modal.Secret:
 class UnitWorker:
     """One warm container: its ``UnitRunner`` starts with the first unit's settings and serves every later unit."""
 
-    runner: UnitRunner | None = None
-
     @modal.enter()
     def place_assets(self) -> None:
-        """The MANO pickles where simplecv looks for them (its package's ``data``)."""
+        """The MANO pickles where simplecv looks for them (its package's ``data``); the runner starts with the first unit."""
         import simplecv
+
+        self.runner: UnitRunner | None = None
 
         data: Path = Path(simplecv.__file__).resolve().parent / "data"
         data.mkdir(exist_ok=True)

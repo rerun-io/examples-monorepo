@@ -437,7 +437,7 @@ def describe(units: list[Unit], layers: tuple[str, ...]) -> str:
     return "\n".join(
         [
             *lines,
-            f"{len(units)} unit(s), {episodes} episodes, {sum(unit.rrd_bytes for unit in units) / 1e12:.2f} TB shipped, ~{written / 1e12:.2f} TB of {', '.join(layers)} to write",
+            f"{len(units)} unit(s), {episodes} episodes, {sum(unit.rrd_bytes for unit in units) / 1e9:.1f} GB shipped, ~{written / 1e9:.1f} GB of {', '.join(layers)} to write",
         ]
     )
 

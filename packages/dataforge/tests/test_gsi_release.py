@@ -305,10 +305,9 @@ def test_the_blueprints_go_to_their_fixed_names_under_the_hub_datasets_applicati
 
 def test_the_summary_estimates_the_layer_bytes_from_the_measured_sizes() -> None:
     units: list[Unit] = [Unit(0, tuple(rows(1000, size=93_000_000)), "etag")]
-    assert "~0.01 TB of base, pose, projections, actions, hand_mesh to write" in describe(
-        units, ("base", "pose", "projections", "actions", "hand_mesh")
-    )
-    assert "93.00 TB" not in describe(units, ("hand_mesh",)) and "0.09 TB shipped" in describe(units, ("hand_mesh",))
+    cpu_and_mesh: tuple[str, ...] = ("base", "pose", "projections", "actions", "hand_mesh")
+    assert "93.0 GB shipped, ~8.7 GB of base, pose, projections, actions, hand_mesh to write" in describe(units, cpu_and_mesh)
+    assert "~5.1 GB of hand_mesh to write" in describe(units, ("hand_mesh",))
 
 
 def test_a_pilot_prefix_moves_every_write_outside_the_release() -> None:
