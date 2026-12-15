@@ -3,8 +3,7 @@
     "faithful pinned compiler capture",
     "experimental pointer-free MIR semantics",
     "Lean kernel and admitted foundation",
-    "intact compiler and verification environment",
-    "Tier 2 Landlock + seccomp containment shares host mount and PID namespaces (metadata/symlink existence probing remains visible to the elaborator)"
+    "intact compiler and verification environment"
   ],
   "audit": {
     "auditMode": "ndjson_comparator",
@@ -16987,10 +16986,10 @@
             "sha256": "8924c5504231675f10e42dc879b3f80473600c248bed4b6eb3066a590941d071"
           },
           {
-            "sha256": "98d4afe18f8b8f77cae69ef1cac6ce035e98d65f0b857ded715e96281049e3f9"
+            "sha256": "65637fb53f70474686d041f487030b7f618812e7759a41ca9e410ff1e3c7f5ac"
           },
           {
-            "sha256": "2bdc4ed9246d3d80c88e68182a2183308de3158ab72efcbb22b66a865251be04"
+            "sha256": "118dec2e6fa55ba597f52bf917e2e207463ac9232a2c7b708b4afd5926940b36"
           }
         ],
         "module": "Proof",
@@ -27093,16 +27092,16 @@
     "sysrootPinsSha256": "3e113cb21784c0c5f7371b93614825fe1eaec23df1b80cd49d0f8144061bbf0b",
     "theorem": "Proof.verify",
     "timingMs": {
-      "conRon": 1991,
-      "exportExpected": 534,
-      "exportProof": 1415,
-      "initPrimitives": 302,
+      "conRon": 1979,
+      "exportExpected": 840,
+      "exportProof": 1347,
+      "initPrimitives": 284,
       "nanoda": 0,
       "paranoidQuorum": 0,
-      "rustCompare": 493,
-      "sysrootPins": 509,
-      "targetConsts": 2,
-      "total": 4525
+      "rustCompare": 454,
+      "sysrootPins": 849,
+      "targetConsts": 1,
+      "total": 4992
     },
     "toolchain": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
   },
@@ -27294,7 +27293,7 @@
     "complete review-surface reporting",
     "source-to-deployed-binary correspondence"
   ],
-  "elaboration_sandbox": "linux_landlock_seccomp",
+  "elaboration_sandbox": "linux_bwrap",
   "experimental": true,
   "model_manifest_sha256": "543beb42b392d67ced06287980df24793006cfa4fc851e118706df2fc02379ab",
   "observed_anneal_unstable_features": [
@@ -27362,9 +27361,9 @@
   "status": "selected_unit_verified",
   "taint_reasons": [],
   "timing_ms": {
-    "capture": 197,
-    "proof_and_audit": 25963,
-    "total": 26183
+    "capture": 391,
+    "proof_and_audit": 27194,
+    "total": 27737
   },
   "toolchain_identity": {
     "sha256_locked": [

@@ -3,8 +3,7 @@
     "faithful pinned compiler capture",
     "experimental pointer-free MIR semantics",
     "Lean kernel and admitted foundation",
-    "intact compiler and verification environment",
-    "Tier 2 Landlock + seccomp containment shares host mount and PID namespaces (metadata/symlink existence probing remains visible to the elaborator)"
+    "intact compiler and verification environment"
   ],
   "audit": {
     "auditMode": "ndjson_comparator",
@@ -27195,16 +27194,16 @@
     "sysrootPinsSha256": "a59aff1ac69f122fedc5490591b7b94a54c3d0007a655d3fa149b57503bcc820",
     "theorem": "Proof.verify",
     "timingMs": {
-      "conRon": 3216,
-      "exportExpected": 595,
-      "exportProof": 2292,
-      "initPrimitives": 305,
+      "conRon": 3688,
+      "exportExpected": 976,
+      "exportProof": 2848,
+      "initPrimitives": 317,
       "nanoda": 0,
       "paranoidQuorum": 0,
-      "rustCompare": 722,
-      "sysrootPins": 546,
-      "targetConsts": 2,
-      "total": 6500
+      "rustCompare": 713,
+      "sysrootPins": 887,
+      "targetConsts": 1,
+      "total": 7680
     },
     "toolchain": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
   },
@@ -27396,7 +27395,7 @@
     "complete review-surface reporting",
     "source-to-deployed-binary correspondence"
   ],
-  "elaboration_sandbox": "linux_landlock_seccomp",
+  "elaboration_sandbox": "linux_bwrap",
   "experimental": true,
   "model_manifest_sha256": "543beb42b392d67ced06287980df24793006cfa4fc851e118706df2fc02379ab",
   "observed_anneal_unstable_features": [
@@ -27446,9 +27445,9 @@
   "status": "selected_unit_verified",
   "taint_reasons": [],
   "timing_ms": {
-    "capture": 200,
-    "proof_and_audit": 47727,
-    "total": 47950
+    "capture": 215,
+    "proof_and_audit": 51451,
+    "total": 51861
   },
   "toolchain_identity": {
     "sha256_locked": [
