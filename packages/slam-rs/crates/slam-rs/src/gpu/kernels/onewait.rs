@@ -36,6 +36,8 @@ use kornia_staging_gpu::kernels::finite::is_finite;
 
 // 1024 cells = 4 KiB shared mem (<= 16 KiB WebGPU minimum), covering up to 1920x1080/50 and 1920x1920/64.
 pub(crate) const FUSED_SELECT_MAX_CELLS: usize = 1024;
+const WINNER_BITS: usize = FUSED_SELECT_MAX_CELLS.ilog2() as usize + 1;
+const WINNER_MASK: usize = (1 << WINNER_BITS) - 1;
 
 /// Fused 64-thread workgroup occupancy + selection for grids up to 1024 cells.
 /// Replaces O(cells * count) global reads + 1-thread select + inter-dispatch barrier with one dispatch.
@@ -69,14 +71,13 @@ pub(crate) fn occupancy_and_select(
     let cells = columns * rows;
     // Several tracks can land in the same cell on different threads.
     let occ = Shared::<[Atomic<u32>]>::new_slice(FUSED_SELECT_MAX_CELLS);
-    let mut surv = Shared::<[u32]>::new_slice(64usize);
 
     for i in range_stepped(unit, cells, 64usize) {
         occ[i].store(0u32);
     }
     sync_cube();
 
-    let mut local_survivors = 0u32;
+    let mut local_survivors = 0usize;
     let x_lo = f32::cast_from(x_start);
     let y_lo = f32::cast_from(y_start);
     let x_hi = f32::cast_from(x_start + columns * cell);
@@ -84,7 +85,7 @@ pub(crate) fn occupancy_and_select(
     for point in range_stepped(unit, count, 64usize) {
         let base = point * FUSED_RUNS;
         if temporal[base + RUN_VALID] != 0.0f32 {
-            local_survivors += 1u32;
+            local_survivors += 1usize;
             let x = temporal[base + RUN_TARGET_X];
             let y = temporal[base + RUN_TARGET_Y];
             if x >= x_lo && y >= y_lo && x < x_hi && y < y_hi {
@@ -97,27 +98,7 @@ pub(crate) fn occupancy_and_select(
             }
         }
     }
-    surv[unit] = local_survivors;
     sync_cube();
-
-    // Fixed tree order keeps the survivor count deterministic across workgroup layouts.
-    #[unroll]
-    for shift in 0..5u32 {
-        let step = 32usize >> shift;
-        if unit < step {
-            surv[unit] += surv[unit + step];
-        }
-        sync_cube();
-    }
-    let survivors = surv[0usize] + surv[1usize];
-    let ratio = params[1usize];
-    let skip = is_finite(ratio)
-        && ratio > 0.0f32
-        && params[2usize] != 0.0f32
-        && f32::cast_from(survivors) >= ratio * params[2usize];
-    let cap = usize::cast_from(params[3usize]);
-    let used = usize::cast_from(survivors);
-    let budget = select(skip || used >= cap, 0usize, cap - used);
 
     // Contiguous column-major ranges keep the host's tie order even when
     // the budget cuts through the middle of a range.
@@ -133,11 +114,12 @@ pub(crate) fn occupancy_and_select(
             count_local += 1usize;
         }
     }
-    // Ping-pong halves keep each scan step independent of warp scheduling.
+    // Scan both counts together. At most 1024 winners fit in the low 11 bits,
+    // so no prefix carries into the survivor count (at most 262140 KLT tracks).
+    // Keep the anneal_scan ping-pong indexing and a single rolled barrier loop.
     let mut prefix = Shared::<[usize]>::new_slice(128usize);
-    prefix[unit] = count_local;
+    prefix[unit] = (local_survivors << WINNER_BITS) | count_local;
     sync_cube();
-    #[unroll]
     for step in 0..6usize {
         let offset = 1usize << step;
         let src = step % 2usize * 64usize;
@@ -148,10 +130,19 @@ pub(crate) fn occupancy_and_select(
         prefix[64usize - src + unit] = sum;
         sync_cube();
     }
+    let total = prefix[63usize];
+    let survivors = total >> WINNER_BITS;
+    let ratio = params[1usize];
+    let skip = is_finite(ratio)
+        && ratio > 0.0f32
+        && params[2usize] != 0.0f32
+        && f32::cast_from(survivors) >= ratio * params[2usize];
+    let cap = usize::cast_from(params[3usize]);
+    let budget = select(skip || survivors >= cap, 0usize, cap - survivors);
     if unit == 0usize {
-        selected[0usize] = f32::cast_from(min(prefix[63usize], budget));
+        selected[0usize] = f32::cast_from(min(total & WINNER_MASK, budget));
     }
-    let mut added = prefix[unit] - count_local;
+    let mut added = (prefix[unit] & WINNER_MASK) - count_local;
     for rank in start..end {
         let index = rank % rows * columns + rank / rows;
         let key = occ[index].load();

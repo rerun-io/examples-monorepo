@@ -170,27 +170,16 @@ pub(crate) fn decode_point(
 
 // Central-difference interpolation: 8 packed u16 loads on level-0 gray8 (12 on u16 levels).
 #[cube]
-fn gradient(
+fn gradient_pixels(
     image: &[u16],
     base: usize,
     stride: usize,
-    x: f32,
-    y: f32,
-    output: &mut Array<f32>,
+    ix: usize,
+    iy: usize,
+    p: &mut Array<f32>,
     #[comptime] packed_u8: bool,
 ) {
-    let ix = usize::cast_from(x);
-    let iy = usize::cast_from(y);
-    let dx = x - f32::cast_from(ix);
-    let dy = y - f32::cast_from(iy);
-    let ddx = 1.0f32 - dx;
-    let ddy = 1.0f32 - dy;
-    let w00 = ddx * ddy;
-    let w01 = ddx * dy;
-    let w10 = dx * ddy;
-    let w11 = dx * dy;
     // [0..4]=x{0,1}y{0,1}, [4..8]=xm1/x2 y{0,1}, [8..12]=x{0,1} ym1/y2.
-    let mut p = Array::<f32>::new(12usize);
     if comptime!(packed_u8) {
         let half = stride / 2usize;
         let rm1 = base + (iy - 1usize) * half + ix / 2usize;
@@ -253,13 +242,6 @@ fn gradient(
         p[10usize] = at(image, base, stride, ix, iy + 2usize);
         p[11usize] = at(image, base, stride, ix + 1usize, iy + 2usize);
     }
-    output[0usize] = w00 * p[0usize] + w01 * p[2usize] + w10 * p[1usize] + w11 * p[3usize];
-    let res_mx = w00 * p[4usize] + w01 * p[5usize] + w10 * p[0usize] + w11 * p[2usize];
-    let res_px = w00 * p[1usize] + w01 * p[3usize] + w10 * p[6usize] + w11 * p[7usize];
-    output[1usize] = 0.5f32 * (res_px - res_mx);
-    let res_my = w00 * p[8usize] + w01 * p[0usize] + w10 * p[9usize] + w11 * p[1usize];
-    let res_py = w00 * p[2usize] + w01 * p[10usize] + w10 * p[3usize] + w11 * p[11usize];
-    output[2usize] = 0.5f32 * (res_py - res_my);
 }
 
 #[cube]
@@ -270,18 +252,36 @@ fn gradient_pair(
     base: usize,
     stride: usize,
     parity: usize,
-    x: f32,
-    y: f32,
+    ix: usize,
+    iy: usize,
     out: &mut Array<f32>,
     #[comptime] packed_level0: bool,
 ) {
     if comptime!(packed_level0) && parity == 2usize {
-        gradient(even, base, stride, x, y, out, true);
+        gradient_pixels(even, base, stride, ix, iy, out, true);
     } else if parity == 0usize {
-        gradient(even, base, stride, x, y, out, false);
+        gradient_pixels(even, base, stride, ix, iy, out, false);
     } else {
-        gradient(odd, base, stride, x, y, out, false);
+        gradient_pixels(odd, base, stride, ix, iy, out, false);
     }
+}
+
+// Share the interpolation arithmetic across all six image layouts.
+#[cube]
+fn gradient(dx: f32, dy: f32, p: &Array<f32>, output: &mut Array<f32>) {
+    let ddx = 1.0f32 - dx;
+    let ddy = 1.0f32 - dy;
+    let w00 = ddx * ddy;
+    let w01 = ddx * dy;
+    let w10 = dx * ddy;
+    let w11 = dx * dy;
+    output[0usize] = w00 * p[0usize] + w01 * p[2usize] + w10 * p[1usize] + w11 * p[3usize];
+    let res_mx = w00 * p[4usize] + w01 * p[5usize] + w10 * p[0usize] + w11 * p[2usize];
+    let res_px = w00 * p[1usize] + w01 * p[3usize] + w10 * p[6usize] + w11 * p[7usize];
+    output[1usize] = 0.5f32 * (res_px - res_mx);
+    let res_my = w00 * p[8usize] + w01 * p[0usize] + w10 * p[9usize] + w11 * p[1usize];
+    let res_py = w00 * p[2usize] + w01 * p[10usize] + w10 * p[3usize] + w11 * p[11usize];
+    output[2usize] = 0.5f32 * (res_py - res_my);
 }
 
 #[cube]
@@ -323,17 +323,22 @@ fn sample_slots(
     #[comptime] slots: usize,
     #[comptime] packed: bool,
 ) {
-    // Independent loads can overlap when every tap uses the same pyramid binding.
-    #[unroll]
+    // Dispatch on pass and parity once per patch. Rolling only the samples keeps
+    // one interpolator per binding path, while constant indices preserve SSA slots.
     for slot in 0..slots {
-        let x = xs[slot];
-        let y = ys[slot];
+        let mut x = xs[0usize];
+        let mut y = ys[0usize];
+        #[unroll]
+        for k in 1..slots {
+            x = select(slot == k, xs[k], x);
+            y = select(slot == k, ys[k], y);
+        }
         let v = if comptime!(packed) {
             interp_packed_u8(image, base, width, x, y)
         } else {
             interp(image, base, width, x, y)
         };
-        sampled[slot] = v;
+        write_slot(sampled, slot, v, slots);
     }
 }
 
@@ -646,7 +651,9 @@ fn fused_kernel(
                         let x = base_tx + tx;
                         let y = base_ty + ty;
                         if in_bounds(x, y, PATCH_BORDER, sw, sh) {
-                            let mut val_grad = Array::<f32>::new(3usize);
+                            let ix = usize::cast_from(x);
+                            let iy = usize::cast_from(y);
+                            let mut pixels = Array::<f32>::new(12usize);
                             if pass == 0usize {
                                 gradient_pair(
                                     prev_a,
@@ -654,9 +661,9 @@ fn fused_kernel(
                                     sb,
                                     sw,
                                     sp,
-                                    x,
-                                    y,
-                                    &mut val_grad,
+                                    ix,
+                                    iy,
+                                    &mut pixels,
                                     packed_level0,
                                 );
                             } else {
@@ -666,12 +673,19 @@ fn fused_kernel(
                                     sb,
                                     sw,
                                     sp,
-                                    x,
-                                    y,
-                                    &mut val_grad,
+                                    ix,
+                                    iy,
+                                    &mut pixels,
                                     packed_level0,
                                 );
                             }
+                            let mut val_grad = Array::<f32>::new(3usize);
+                            gradient(
+                                x - f32::cast_from(ix),
+                                y - f32::cast_from(iy),
+                                &pixels,
+                                &mut val_grad,
+                            );
                             let v = val_grad[0usize];
                             let gx = val_grad[1usize];
                             let gy = val_grad[2usize];

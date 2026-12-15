@@ -44,27 +44,28 @@ fn kept_score(
 
 #[cube]
 fn arc_max(diff: &Array<i32>, #[comptime] sign: i32) -> i32 {
-    let mut m4 = Array::<i32>::new(16usize);
+    // Adjacent nine-pixel arcs share eight pixels. Take the better of
+    // their two endpoints before applying the common minimum.
+    let mut m2 = Array::<i32>::new(8usize);
     #[unroll]
-    for k in 0..16usize {
-        m4[k] = min(
-            min(sign * diff[k], sign * diff[(k + 1usize) % 16usize]),
-            min(
-                sign * diff[(k + 2usize) % 16usize],
-                sign * diff[(k + 3usize) % 16usize],
-            ),
+    for k in 0..8usize {
+        m2[k] = min(
+            sign * diff[2usize * k + 1usize],
+            sign * diff[(2usize * k + 2usize) % 16usize],
         );
     }
     let mut best = 0i32;
     #[unroll]
-    for k in 0..16usize {
-        best = max(
-            best,
-            min(
-                min(m4[k], m4[(k + 4usize) % 16usize]),
-                sign * diff[(k + 8usize) % 16usize],
-            ),
+    for k in 0..8usize {
+        let common = min(
+            min(m2[k], m2[(k + 1usize) % 8usize]),
+            min(m2[(k + 2usize) % 8usize], m2[(k + 3usize) % 8usize]),
         );
+        let endpoint = max(
+            sign * diff[2usize * k],
+            sign * diff[(2usize * k + 9usize) % 16usize],
+        );
+        best = max(best, min(common, endpoint));
     }
     best
 }
@@ -196,7 +197,6 @@ fn fast_cell_kernel(
                 (w0 >> 8u32) | (w1 << 8u32) | ((w2 & 255u32) << 24u32)
             };
         } else {
-            #[unroll]
             for byte in 0..4usize {
                 let i = i0 + byte;
                 let col = i % tile_w;
@@ -296,11 +296,11 @@ fn fast_cell_kernel(
                                             let mut rival = 0u32;
                                             // Branchless neighbour reads: the Adreno 740 compiler miscompiles
                                             // the guarded, fully unrolled form and rejects true maxima.
-                                            #[unroll]
+                                            // Roll the rows so the block filter is emitted only three times.
                                             for dy in 0..3usize {
                                                 #[unroll]
                                                 for dx in 0..3usize {
-                                                    if comptime!(dx != 1 || dy != 1) {
+                                                    if dx != 1usize || dy != 1usize {
                                                         let nx = x + dx;
                                                         let ny = y + dy;
                                                         let inside = nx > 0usize
