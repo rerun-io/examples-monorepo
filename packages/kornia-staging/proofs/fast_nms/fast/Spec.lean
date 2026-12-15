@@ -19,29 +19,34 @@ def byte (x : Byte) : Val := .scalar ⟨.i8, false, BitVec.ofNat 128 x.val⟩
 -- Contrast is zero on the wrong side of the centre.
 def gap (x y : Nat) := if y < x then x - y else 0
 
--- Each arc's limiting bright and dark samples are its extrema.
+-- Take the weakest contrast in each polarity, with zero as the floor.
 def strength (c p0 p1 p2 p3 p4 p5 p6 p7 p8 : Byte) : Nat :=
-  Nat.max (gap (Nat.min (Nat.min (Nat.min p0.val p1.val) (Nat.min p2.val p3.val)) (Nat.min (Nat.min p4.val p5.val) (Nat.min p6.val (Nat.min p7.val p8.val)))) c.val)
-    (gap c.val (Nat.max (Nat.max (Nat.max p0.val p1.val) (Nat.max p2.val p3.val)) (Nat.max (Nat.max p4.val p5.val) (Nat.max p6.val (Nat.max p7.val p8.val)))))
+  Nat.max
+    (Nat.min
+      (Nat.min (Nat.min (gap p0.val c.val) (gap p1.val c.val)) (Nat.min (gap p2.val c.val) (gap p3.val c.val)))
+      (Nat.min (Nat.min (gap p4.val c.val) (gap p5.val c.val)) (Nat.min (gap p6.val c.val) (Nat.min (gap p7.val c.val) (gap p8.val c.val)))))
+    (Nat.min
+      (Nat.min (Nat.min (gap c.val p0.val) (gap c.val p1.val)) (Nat.min (gap c.val p2.val) (gap c.val p3.val)))
+      (Nat.min (Nat.min (gap c.val p4.val) (gap c.val p5.val)) (Nat.min (gap c.val p6.val) (Nat.min (gap c.val p7.val) (gap c.val p8.val)))))
 
 -- Enumerate every length-nine window of the ring, including wraparound.
 def best (c p0 p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 : Byte) : Nat :=
-  (Nat.max (Nat.max (Nat.max (Nat.max 
-    (strength c p0 p1 p2 p3 p4 p5 p6 p7 p8) 
-    (strength c p1 p2 p3 p4 p5 p6 p7 p8 p9)) (Nat.max 
-    (strength c p2 p3 p4 p5 p6 p7 p8 p9 p10) 
-    (strength c p3 p4 p5 p6 p7 p8 p9 p10 p11))) (Nat.max (Nat.max 
-    (strength c p4 p5 p6 p7 p8 p9 p10 p11 p12) 
-    (strength c p5 p6 p7 p8 p9 p10 p11 p12 p13)) (Nat.max 
-    (strength c p6 p7 p8 p9 p10 p11 p12 p13 p14) 
-    (strength c p7 p8 p9 p10 p11 p12 p13 p14 p15)))) (Nat.max (Nat.max (Nat.max 
-    (strength c p8 p9 p10 p11 p12 p13 p14 p15 p0) 
-    (strength c p9 p10 p11 p12 p13 p14 p15 p0 p1)) (Nat.max 
-    (strength c p10 p11 p12 p13 p14 p15 p0 p1 p2) 
-    (strength c p11 p12 p13 p14 p15 p0 p1 p2 p3))) (Nat.max (Nat.max 
-    (strength c p12 p13 p14 p15 p0 p1 p2 p3 p4) 
-    (strength c p13 p14 p15 p0 p1 p2 p3 p4 p5)) (Nat.max 
-    (strength c p14 p15 p0 p1 p2 p3 p4 p5 p6) 
+  (Nat.max (Nat.max (Nat.max (Nat.max
+    (strength c p0 p1 p2 p3 p4 p5 p6 p7 p8)
+    (strength c p1 p2 p3 p4 p5 p6 p7 p8 p9)) (Nat.max
+    (strength c p2 p3 p4 p5 p6 p7 p8 p9 p10)
+    (strength c p3 p4 p5 p6 p7 p8 p9 p10 p11))) (Nat.max (Nat.max
+    (strength c p4 p5 p6 p7 p8 p9 p10 p11 p12)
+    (strength c p5 p6 p7 p8 p9 p10 p11 p12 p13)) (Nat.max
+    (strength c p6 p7 p8 p9 p10 p11 p12 p13 p14)
+    (strength c p7 p8 p9 p10 p11 p12 p13 p14 p15)))) (Nat.max (Nat.max (Nat.max
+    (strength c p8 p9 p10 p11 p12 p13 p14 p15 p0)
+    (strength c p9 p10 p11 p12 p13 p14 p15 p0 p1)) (Nat.max
+    (strength c p10 p11 p12 p13 p14 p15 p0 p1 p2)
+    (strength c p11 p12 p13 p14 p15 p0 p1 p2 p3))) (Nat.max (Nat.max
+    (strength c p12 p13 p14 p15 p0 p1 p2 p3 p4)
+    (strength c p13 p14 p15 p0 p1 p2 p3 p4 p5)) (Nat.max
+    (strength c p14 p15 p0 p1 p2 p3 p4 p5 p6)
     (strength c p15 p0 p1 p2 p3 p4 p5 p6 p7)))))
 
 def passes (c r d l u t : Byte) : Prop :=
