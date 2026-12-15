@@ -26,15 +26,17 @@
                                         v  Camera-Rate Async Capture Thread (live.rs)
 +-----------------------------------------------------------------------------------+
 | 2. Waiting Pool, Batch Orchestrator & Real-K1 GPU Thermal Governor (Rust)         |
-|   • Non-blocking waiting pool (Mutex + Condvar): triggers batch on >=4 keyframes  |
-|     or >=500 ms wait; idle background refinement runs between batches             |
+|   • Low-latency waiting pool (Mutex + Condvar): triggers on >=1 keyframe or 80 ms |
+|     wait (prep=0, post_seed=2, post_prune=0, morton every 4 batches); golden-ratio|
+|     idle replay refines full trajectory -> 4.8–30.4 ms median latency across GPUs |
 |   • Real-K1 ThermalGovernor (thermal.rs — GPU zones ONLY: gpuss*/gpu*, ignores    |
 |     92–95 °C CPU idle! + rolling self-load duty tracker):                         |
 |     - <=86 °C Normal (<=15% added GPU duty; K1 GPU idles ~82 °C under slam-rs)    |
 |     - 86–89 °C Throttled (linear duty ramp 15% -> 5% at 88 °C)                    |
 |     - >=89 °C Hard Deferred (0% duty; 3 °C below 92 °C abort; resume <=85 °C)      |
 |     - CPU cores {4,5} never pinned; zero robot control / ROS topics touched       |
-|   • Loop Closure: apply_anchor_pose_update moves Gaussians by T_new * T_old^-1    |
+|   • Online Loop Closure: apply_pose_revisions rigidly updates anchored Gaussians  |
+|     on GPU (T_new * T_old^-1, 2.4–2.7 ms for 50k splats, Adam moments preserved)  |
 +-----------------------------------------------------------------------------------+
                                         |
                                         v
@@ -58,9 +60,9 @@
                                         v
 +-----------------------------------------------------------------------------------+
 | 4. Canonical Rerun Viewer (rerun-canonical) SOG Live Map & Holdout Eval (Rust)    |
-|   • Pure-Rust SOG v2 encoder (sog.rs): logs temporal SogSplats3D + preview on     |
-|     world/map/splats each live batch -> plays back growing map in rerun-canonical |
-|     (2.18x smaller growing .rrd: 107.8 -> 49.4 MB; 4.21x final map: 3.28->0.78 MB)|
+|   • Pure-Rust SOG v2 encoder (sog.rs) + AV1 VideoStream & 10-bit AV1 DepthVideo   |
+|     (compact_rrd.py / depth-video-viewer): plays back growing live map in         |
+|     rerun-canonical at 5.92 MB (18.2x smaller than 107.8 MB raw; 3.5 ms decode)   |
 |   • Strict FrameSplit::Holdout-only eval: PSNR, 11x11 SSIM, VGG LPIPS, matched-   |
 |     content cross-camera eval (fisheye_eval.rs), zero post-sequence training      |
 +-----------------------------------------------------------------------------------+

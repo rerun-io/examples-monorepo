@@ -32,7 +32,25 @@
     "fits_under_9mib_uncompressed": true,
     "sha256": "f2cf347b1ace5e4d68cdd34da1997920171a20cca736f898242b3cab713f36fe",
     "max_glibc": "GLIBC_2.35",
-    "cuda_deps": 0
+    "cuda_deps": 0,
+    "exact_feature_set": {
+      "included": [
+        "brush-render Vulkan/wgpu forward+backward differentiable rasterizer (CubeCL wgpu)",
+        "Patched STBN empty-tile compaction shader (brush-1388f74c-stbn-skip.patch)",
+        "Burn Adam optimizer + masked RGB L1 loss + explicit device.sync() timers",
+        "SH degree 0 / 1 toggle + configurable STBN density (0.25/0.5/1.0) and Gaussian count sweep",
+        "Real-K1 GPU-only thermal stop guard (gpuss*/gpu* zones only, strictly ignoring CPU zones; >=89 C hard abort before every warmup and timed step)",
+        "Machine-readable JSON stdout output"
+      ],
+      "excluded_to_meet_9mib_limit": [
+        "No Rerun SDK / Arrow / gRPC",
+        "No VGG/LPIPS ONNX runtime",
+        "No image/PLY/WebP codecs",
+        "No clap / serde_json / tokio runtime",
+        "No CUDA / PyTorch / Python (zero CUDA shared libraries)",
+        "Built with opt-level=z, fat LTO, codegen-units=1, panic=abort, -C relocation-model=static, -C force-unwind-tables=no, strip=symbols"
+      ]
+    }
   },
   "adreno_740_estimates_from_idle_proxies": {
     "hardware_ratios_vs_adreno740_3.4tf_67gbps": {

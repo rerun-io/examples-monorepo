@@ -1,0 +1,69 @@
+{
+  "generated_at": "2026-12-15T02:54:55-06:00",
+  "viewer_verified": "rerun-canonical (Vulkan subgroups compute kernels, zero fallback, pixel-verified)",
+  "variants": [
+    {
+      "name": "live_growing_raw_50k_sh1",
+      "path": "(deleted raw baseline; measured during W7/Round 5)",
+      "snapshots": 33,
+      "splats": 50000,
+      "sh_degree": 1,
+      "rgb_encoding": "raw Image (RGB24)",
+      "depth_encoding": "raw DepthImage (uint16 mm)",
+      "splat_encoding": "raw GaussianSplats3D",
+      "bytes": 107843698,
+      "mb": 107.84,
+      "ratio_vs_raw": 1.0
+    },
+    {
+      "name": "live_growing_sog_rawrgbd_50k_sh1",
+      "path": "media/k1_daytime_live_growing_sog.rrd",
+      "snapshots": 33,
+      "splats": 50000,
+      "sh_degree": 1,
+      "rgb_encoding": "raw Image (RGB24, 24.13 MB uncomp)",
+      "depth_encoding": "raw DepthImage (uint16 mm, 16.09 MB uncomp)",
+      "splat_encoding": "SogSplats3D v2 (WebP, 33 temporal snapshots)",
+      "bytes": 49387725,
+      "mb": 49.39,
+      "ratio_vs_raw": 2.18
+    },
+    {
+      "name": "live_growing_compact_sog_av1_50k_sh1",
+      "path": "media/k1_daytime_live_compact_sog_av1.rrd",
+      "screenshot": "media/rerun_canonical_k1_compact_sog_av1.png",
+      "snapshots": 33,
+      "splats": 50000,
+      "sh_degree": 1,
+      "rgb_encoding": "rr.VideoStream(AV1 IVF, 304.7 kB = 79.2x smaller than raw)",
+      "depth_encoding": "DepthVideoStream (10-bit monochrome lossless AV1, 1.41 MB = 11.4x smaller, 0-code exact roundtrip, 9.78 mm max quant err)",
+      "splat_encoding": "SogSplats3D v2 (33 temporal snapshots, 5.3 ms GPU decode)",
+      "bytes": 26515266,
+      "mb": 26.52,
+      "ratio_vs_raw": 4.07
+    },
+    {
+      "name": "live_growing_headline_sog_av1_25k_sh0",
+      "path": "media/k1_daytime_live_headline_sh0_25k_sog_av1.rrd",
+      "screenshot": "media/rerun_canonical_k1_headline_sh0_25k_sog_av1.png",
+      "snapshots": 18,
+      "splats": 25000,
+      "sh_degree": 0,
+      "rgb_encoding": "rr.VideoStream(AV1 IVF, 114.3 kB = 115.1x smaller than raw)",
+      "depth_encoding": "DepthVideoStream (10-bit monochrome lossless AV1, 784.7 kB = 11.2x smaller, 0-code exact roundtrip)",
+      "splat_encoding": "SogSplats3D v2 (18 temporal snapshots, 3.5 ms GPU decode)",
+      "bytes": 5919362,
+      "mb": 5.92,
+      "ratio_vs_raw": 18.22
+    },
+    {
+      "name": "final_static_50k_sh1_sog_only",
+      "splats": 50000,
+      "sh_degree": 1,
+      "raw_bytes": 3279262,
+      "bytes": 778539,
+      "mb": 0.78,
+      "ratio_vs_raw": 4.21
+    }
+  ]
+}

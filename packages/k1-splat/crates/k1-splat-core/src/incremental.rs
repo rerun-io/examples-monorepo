@@ -769,9 +769,16 @@ impl IncrementalTrainer {
             gt: black(size),
             half: self.config.use_pyramid.then(|| black(size / 2)),
         });
-        let seeds = (0..256)
+        // Warm multi-block radix-sort and tile-prefix-sum shaders before frame 0 arrives.
+        let warmup_n = self.config.max_gaussians.min(4096).max(256);
+        let side = (warmup_n as f32).sqrt().ceil() as usize;
+        let seeds = (0..warmup_n)
             .map(|i| Seed {
-                mean: Vec3::new((i % 16) as f32 / 16. - 0.5, (i / 16) as f32 / 16. - 0.5, 2.),
+                mean: Vec3::new(
+                    (i % side) as f32 / side as f32 - 0.5,
+                    (i / side) as f32 / side as f32 - 0.5,
+                    2.,
+                ),
                 log_scale: -4.,
                 dc: Vec3::ZERO,
                 anchor_id: 0,

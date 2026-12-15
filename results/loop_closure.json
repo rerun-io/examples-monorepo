@@ -1,0 +1,830 @@
+{
+  "generated_at": "2026-12-15T02:54:55-06:00",
+  "machine": "pablo-alienware (GTX 1080 Ti Vulkan, idle, Lead independent re-run on Brush 94ee1d8f)",
+  "gpu_render_invariance_test": {
+    "test": "incremental::revision_tests::rigid_revision_preserves_render",
+    "max_abs_pixel_diff": 2.3841858e-07,
+    "adam_moments_preserved": true,
+    "brush_quaternion_order": "wxyz (transforms columns 3..7)"
+  },
+  "k1_daytime_drift_15cm_4deg_loop90": {
+    "none": {
+      "mode": "live_stream",
+      "rate_hz": 15.0,
+      "use_timestamps": false,
+      "stream_duration_s": 9.200185023,
+      "warmup_secs": 0.362736836,
+      "train_wall_secs": 9.200185023,
+      "drain_secs": 0.03789756200000127,
+      "eval_secs": 8.03539043,
+      "total_train_steps": 736,
+      "sustained_steps_per_sec": 79.998391136704,
+      "mean_step_ms": 5.758934149456521,
+      "keyframe_latency_ms": {
+        "count": 139,
+        "mean": 49.9582090503597,
+        "median": 49.373418,
+        "p95": 56.385703,
+        "max": 84.362244
+      },
+      "latency_breakdown_ms": {
+        "pool_wait_ms": {
+          "count": 139,
+          "mean": 3.017160302158274,
+          "median": 2.76786,
+          "p95": 6.155697,
+          "max": 17.748369999999998
+        },
+        "upload_ms": {
+          "count": 139,
+          "mean": 0.730049705035971,
+          "median": 0.721221,
+          "p95": 0.789866,
+          "max": 1.611253
+        },
+        "prep_ms": {
+          "count": 139,
+          "mean": 0.06695310071942445,
+          "median": 0.051253,
+          "p95": 0.12234600000000001,
+          "max": 0.88518
+        },
+        "seed_ms": {
+          "count": 139,
+          "mean": 31.335596863309352,
+          "median": 31.250789,
+          "p95": 32.505554,
+          "max": 51.078945
+        },
+        "post_seed_ms": {
+          "count": 139,
+          "mean": 12.655375079136688,
+          "median": 12.559758,
+          "p95": 14.483989,
+          "max": 49.920642
+        },
+        "prune_ms": {
+          "count": 139,
+          "mean": 2.0916225971223024,
+          "median": 1.019501,
+          "p95": 5.612546,
+          "max": 15.515955
+        },
+        "publish_sync_ms": {
+          "count": 139,
+          "mean": 0.06145140287769783,
+          "median": 0.054632,
+          "p95": 0.12227099999999999,
+          "max": 0.140569
+        },
+        "total_insert_to_visible_ms": {
+          "count": 139,
+          "mean": 49.9582090503597,
+          "median": 49.373418,
+          "p95": 56.385703,
+          "max": 84.362244
+        }
+      },
+      "loop_closure": {
+        "mode": "none",
+        "trans_m": 0.15,
+        "yaw_deg": 4.0,
+        "loop_frame": 90,
+        "frames_revised": 0,
+        "gaussians_reanchored": 0,
+        "apply_ms": 0.0,
+        "holdout_psnr_before": 22.167414390333015,
+        "holdout_ssim_before": 0.7689381203347526,
+        "holdout_psnr_after_reanchor": 22.167414359498352,
+        "holdout_ssim_after_reanchor": 0.768938121934643
+      },
+      "checkpoints": [
+        {
+          "elapsed_s": 2.002756724,
+          "keyframes_admitted": 30,
+          "steps": 168,
+          "gaussians": 50000,
+          "holdout_psnr": 24.331875104425833,
+          "holdout_ssim": 0.8090849595329056
+        },
+        {
+          "elapsed_s": 4.003003471,
+          "keyframes_admitted": 60,
+          "steps": 331,
+          "gaussians": 50000,
+          "holdout_psnr": 22.801322804958822,
+          "holdout_ssim": 0.7759310046367511
+        },
+        {
+          "elapsed_s": 6.004204333,
+          "keyframes_admitted": 90,
+          "steps": 482,
+          "gaussians": 50000,
+          "holdout_psnr": 22.16741435956744,
+          "holdout_ssim": 0.7689381219209128
+        },
+        {
+          "elapsed_s": 8.001673037,
+          "keyframes_admitted": 120,
+          "steps": 646,
+          "gaussians": 50000,
+          "holdout_psnr": 22.009630382516225,
+          "holdout_ssim": 0.7690961804497045
+        },
+        {
+          "elapsed_s": 9.200185023,
+          "keyframes_admitted": 138,
+          "steps": 736,
+          "gaussians": 50000,
+          "holdout_psnr": 21.977535227501097,
+          "holdout_ssim": 0.7681462737763218
+        }
+      ],
+      "final_holdout": {
+        "psnr": 21.977535227501097,
+        "ssim": 0.7681462737763218,
+        "lpips": 0.501809,
+        "holdout_frames": 20,
+        "gaussians": 50000
+      }
+    },
+    "poses_only": {
+      "mode": "live_stream",
+      "rate_hz": 15.0,
+      "use_timestamps": false,
+      "stream_duration_s": 9.200055954,
+      "warmup_secs": 0.366097613,
+      "train_wall_secs": 9.200055954,
+      "drain_secs": 0.041439429000000416,
+      "eval_secs": 7.995317802,
+      "total_train_steps": 752,
+      "sustained_steps_per_sec": 81.73863330396871,
+      "mean_step_ms": 5.63810713430851,
+      "keyframe_latency_ms": {
+        "count": 139,
+        "mean": 49.44576334532375,
+        "median": 49.441075,
+        "p95": 54.842196,
+        "max": 67.18125599999999
+      },
+      "latency_breakdown_ms": {
+        "pool_wait_ms": {
+          "count": 139,
+          "mean": 3.220638899280576,
+          "median": 3.2587520000000003,
+          "p95": 6.1606309999999995,
+          "max": 7.8922620000000006
+        },
+        "upload_ms": {
+          "count": 139,
+          "mean": 0.7477858129496403,
+          "median": 0.7253099999999999,
+          "p95": 0.865174,
+          "max": 2.135641
+        },
+        "prep_ms": {
+          "count": 139,
+          "mean": 0.06646371223021581,
+          "median": 0.050509,
+          "p95": 0.126333,
+          "max": 0.409377
+        },
+        "seed_ms": {
+          "count": 139,
+          "mean": 31.26719425899282,
+          "median": 31.207797999999997,
+          "p95": 32.082785,
+          "max": 51.645108
+        },
+        "post_seed_ms": {
+          "count": 139,
+          "mean": 11.973318115107917,
+          "median": 11.996271,
+          "p95": 13.467569000000001,
+          "max": 28.244847
+        },
+        "prune_ms": {
+          "count": 139,
+          "mean": 2.119931050359713,
+          "median": 1.052548,
+          "p95": 5.717693000000001,
+          "max": 16.355617
+        },
+        "publish_sync_ms": {
+          "count": 139,
+          "mean": 0.05043149640287769,
+          "median": 0.032125,
+          "p95": 0.118805,
+          "max": 0.129878
+        },
+        "total_insert_to_visible_ms": {
+          "count": 139,
+          "mean": 49.44576334532375,
+          "median": 49.441075,
+          "p95": 54.842196,
+          "max": 67.18125599999999
+        }
+      },
+      "loop_closure": {
+        "mode": "poses-only",
+        "trans_m": 0.15,
+        "yaw_deg": 4.0,
+        "loop_frame": 90,
+        "frames_revised": 90,
+        "gaussians_reanchored": 0,
+        "apply_ms": 0.107747,
+        "holdout_psnr_before": 22.088825060391887,
+        "holdout_ssim_before": 0.7655329943367997,
+        "holdout_psnr_after_reanchor": 22.088824279287863,
+        "holdout_ssim_after_reanchor": 0.7655332144479321
+      },
+      "checkpoints": [
+        {
+          "elapsed_s": 2.004999945,
+          "keyframes_admitted": 30,
+          "steps": 176,
+          "gaussians": 50000,
+          "holdout_psnr": 24.12016458744632,
+          "holdout_ssim": 0.8047410522268585
+        },
+        {
+          "elapsed_s": 4.002682623,
+          "keyframes_admitted": 60,
+          "steps": 330,
+          "gaussians": 50000,
+          "holdout_psnr": 22.861956662385598,
+          "holdout_ssim": 0.778972821292801
+        },
+        {
+          "elapsed_s": 6.00252511,
+          "keyframes_admitted": 90,
+          "steps": 493,
+          "gaussians": 50000,
+          "holdout_psnr": 22.08882421364693,
+          "holdout_ssim": 0.765533212246537
+        },
+        {
+          "elapsed_s": 8.003784101,
+          "keyframes_admitted": 120,
+          "steps": 658,
+          "gaussians": 50000,
+          "holdout_psnr": 32.64762823768507,
+          "holdout_ssim": 0.9393251045192189
+        },
+        {
+          "elapsed_s": 9.200055954,
+          "keyframes_admitted": 138,
+          "steps": 752,
+          "gaussians": 50000,
+          "holdout_psnr": 33.10467708031954,
+          "holdout_ssim": 0.9421822258936403
+        }
+      ],
+      "final_holdout": {
+        "psnr": 33.10467708031954,
+        "ssim": 0.9421822258936403,
+        "lpips": 0.33532268,
+        "holdout_frames": 20,
+        "gaussians": 50000
+      }
+    },
+    "reanchor": {
+      "mode": "live_stream",
+      "rate_hz": 15.0,
+      "use_timestamps": false,
+      "stream_duration_s": 9.200155429,
+      "warmup_secs": 0.368075894,
+      "train_wall_secs": 9.200155429,
+      "drain_secs": 0.036869806999998644,
+      "eval_secs": 8.060218567,
+      "total_train_steps": 791,
+      "sustained_steps_per_sec": 85.97680833811486,
+      "mean_step_ms": 5.362396633375475,
+      "keyframe_latency_ms": {
+        "count": 139,
+        "mean": 48.74066208633093,
+        "median": 48.735617000000005,
+        "p95": 54.003158,
+        "max": 61.47197
+      },
+      "latency_breakdown_ms": {
+        "pool_wait_ms": {
+          "count": 139,
+          "mean": 2.992074964028777,
+          "median": 3.0437659999999997,
+          "p95": 5.542135999999999,
+          "max": 6.554049999999999
+        },
+        "upload_ms": {
+          "count": 139,
+          "mean": 0.7267960143884893,
+          "median": 0.7212689999999999,
+          "p95": 0.795338,
+          "max": 1.333945
+        },
+        "prep_ms": {
+          "count": 139,
+          "mean": 0.05836729496402879,
+          "median": 0.051774,
+          "p95": 0.118835,
+          "max": 0.36646900000000004
+        },
+        "seed_ms": {
+          "count": 139,
+          "mean": 31.16275203597122,
+          "median": 31.154405999999998,
+          "p95": 32.036103000000004,
+          "max": 50.96799
+        },
+        "post_seed_ms": {
+          "count": 139,
+          "mean": 11.620891539568339,
+          "median": 11.62443,
+          "p95": 13.038287,
+          "max": 28.170171
+        },
+        "prune_ms": {
+          "count": 139,
+          "mean": 2.126114820143886,
+          "median": 1.044468,
+          "p95": 5.69713,
+          "max": 15.708428999999999
+        },
+        "publish_sync_ms": {
+          "count": 139,
+          "mean": 0.053665417266187045,
+          "median": 0.035664,
+          "p95": 0.119961,
+          "max": 0.13021500000000003
+        },
+        "total_insert_to_visible_ms": {
+          "count": 139,
+          "mean": 48.74066208633093,
+          "median": 48.735617000000005,
+          "p95": 54.003158,
+          "max": 61.47197
+        }
+      },
+      "loop_closure": {
+        "mode": "reanchor",
+        "trans_m": 0.15,
+        "yaw_deg": 4.0,
+        "loop_frame": 90,
+        "frames_revised": 90,
+        "gaussians_reanchored": 50000,
+        "apply_ms": 2.6526549999999998,
+        "holdout_psnr_before": 22.237485713562666,
+        "holdout_ssim_before": 0.7714345074921889,
+        "holdout_psnr_after_reanchor": 23.057311635390896,
+        "holdout_ssim_after_reanchor": 0.783779210179733
+      },
+      "checkpoints": [
+        {
+          "elapsed_s": 2.002995768,
+          "keyframes_admitted": 30,
+          "steps": 179,
+          "gaussians": 50000,
+          "holdout_psnr": 24.177754389752284,
+          "holdout_ssim": 0.8073405275999196
+        },
+        {
+          "elapsed_s": 4.004625991,
+          "keyframes_admitted": 60,
+          "steps": 351,
+          "gaussians": 50000,
+          "holdout_psnr": 23.081152875722715,
+          "holdout_ssim": 0.7850240094198203
+        },
+        {
+          "elapsed_s": 6.001355843,
+          "keyframes_admitted": 90,
+          "steps": 512,
+          "gaussians": 50000,
+          "holdout_psnr": 22.237485711246215,
+          "holdout_ssim": 0.7714345072710017
+        },
+        {
+          "elapsed_s": 8.002926296,
+          "keyframes_admitted": 120,
+          "steps": 685,
+          "gaussians": 50000,
+          "holdout_psnr": 32.65232040138586,
+          "holdout_ssim": 0.9392400887383532
+        },
+        {
+          "elapsed_s": 9.200155429,
+          "keyframes_admitted": 138,
+          "steps": 791,
+          "gaussians": 50000,
+          "holdout_psnr": 33.18714439879929,
+          "holdout_ssim": 0.943176677739857
+        }
+      ],
+      "final_holdout": {
+        "psnr": 33.18714439879929,
+        "ssim": 0.943176677739857,
+        "lpips": 0.33265692,
+        "holdout_frames": 20,
+        "gaussians": 50000
+      }
+    }
+  },
+  "tumvi_room1_closed_loop_drift_15cm_5deg_loop70": {
+    "none": {
+      "mode": "live_stream",
+      "rate_hz": 15.0,
+      "use_timestamps": false,
+      "stream_duration_s": 6.933364178,
+      "warmup_secs": 0.366583619,
+      "train_wall_secs": 6.933364178,
+      "drain_secs": 0.0393735520000007,
+      "eval_secs": 14.39601942,
+      "total_train_steps": 687,
+      "sustained_steps_per_sec": 99.08609765226153,
+      "mean_step_ms": 4.406083621542942,
+      "keyframe_latency_ms": {
+        "count": 105,
+        "mean": 47.7192121904762,
+        "median": 47.033145,
+        "p95": 52.637704,
+        "max": 67.030764
+      },
+      "latency_breakdown_ms": {
+        "pool_wait_ms": {
+          "count": 105,
+          "mean": 2.7418462285714287,
+          "median": 2.6367949999999998,
+          "p95": 4.6690059999999995,
+          "max": 12.074559
+        },
+        "upload_ms": {
+          "count": 105,
+          "mean": 0.7878447142857146,
+          "median": 0.763228,
+          "p95": 0.870001,
+          "max": 1.5717439999999998
+        },
+        "prep_ms": {
+          "count": 105,
+          "mean": 0.044906609523809524,
+          "median": 0.025095,
+          "p95": 0.11712399999999999,
+          "max": 0.13300700000000001
+        },
+        "seed_ms": {
+          "count": 105,
+          "mean": 32.45510646666665,
+          "median": 32.087872000000004,
+          "p95": 33.725867,
+          "max": 57.863116
+        },
+        "post_seed_ms": {
+          "count": 105,
+          "mean": 9.493442409523805,
+          "median": 9.342372,
+          "p95": 10.819768999999999,
+          "max": 27.858397
+        },
+        "prune_ms": {
+          "count": 105,
+          "mean": 2.136960628571429,
+          "median": 1.079868,
+          "p95": 5.728600999999999,
+          "max": 15.741807999999999
+        },
+        "publish_sync_ms": {
+          "count": 105,
+          "mean": 0.05910513333333333,
+          "median": 0.056317000000000006,
+          "p95": 0.12309699999999998,
+          "max": 0.132233
+        },
+        "total_insert_to_visible_ms": {
+          "count": 105,
+          "mean": 47.7192121904762,
+          "median": 47.033145,
+          "p95": 52.637704,
+          "max": 67.030764
+        }
+      },
+      "loop_closure": {
+        "mode": "none",
+        "trans_m": 0.15,
+        "yaw_deg": 5.0,
+        "loop_frame": 70,
+        "frames_revised": 0,
+        "gaussians_reanchored": 0,
+        "apply_ms": 0.0,
+        "holdout_psnr_before": 21.16437372068983,
+        "holdout_ssim_before": 0.7992684370686152,
+        "holdout_psnr_after_reanchor": 21.16437372068983,
+        "holdout_ssim_after_reanchor": 0.7992684370686152
+      },
+      "checkpoints": [
+        {
+          "elapsed_s": 2.00229407,
+          "keyframes_admitted": 30,
+          "steps": 197,
+          "gaussians": 50000,
+          "holdout_psnr": 18.45008529132348,
+          "holdout_ssim": 0.5589335938887116
+        },
+        {
+          "elapsed_s": 4.005119426,
+          "keyframes_admitted": 60,
+          "steps": 400,
+          "gaussians": 50000,
+          "holdout_psnr": 21.104641289474397,
+          "holdout_ssim": 0.7994430784780385
+        },
+        {
+          "elapsed_s": 6.003193956,
+          "keyframes_admitted": 90,
+          "steps": 595,
+          "gaussians": 50000,
+          "holdout_psnr": 20.795700547528448,
+          "holdout_ssim": 0.801846387737286
+        },
+        {
+          "elapsed_s": 6.933364178,
+          "keyframes_admitted": 104,
+          "steps": 687,
+          "gaussians": 50000,
+          "holdout_psnr": 20.176006431041294,
+          "holdout_ssim": 0.8050721175322635
+        }
+      ],
+      "final_holdout": {
+        "psnr": 20.176006431041294,
+        "ssim": 0.8050721175322635,
+        "lpips": 0.42549685,
+        "holdout_frames": 15,
+        "gaussians": 50000
+      }
+    },
+    "poses_only": {
+      "mode": "live_stream",
+      "rate_hz": 15.0,
+      "use_timestamps": false,
+      "stream_duration_s": 6.933413128,
+      "warmup_secs": 0.366329697,
+      "train_wall_secs": 6.933413128,
+      "drain_secs": 0.038895585000000565,
+      "eval_secs": 5.872011754,
+      "total_train_steps": 689,
+      "sustained_steps_per_sec": 99.37385632157589,
+      "mean_step_ms": 4.3566218127721354,
+      "keyframe_latency_ms": {
+        "count": 105,
+        "mean": 47.648365876190475,
+        "median": 46.89107,
+        "p95": 53.058659,
+        "max": 67.783002
+      },
+      "latency_breakdown_ms": {
+        "pool_wait_ms": {
+          "count": 105,
+          "mean": 2.484453171428572,
+          "median": 2.61934,
+          "p95": 4.640223,
+          "max": 5.344066
+        },
+        "upload_ms": {
+          "count": 105,
+          "mean": 0.7693903428571427,
+          "median": 0.7592869999999999,
+          "p95": 0.8545020000000001,
+          "max": 1.6254520000000001
+        },
+        "prep_ms": {
+          "count": 105,
+          "mean": 0.04803742857142858,
+          "median": 0.032711,
+          "p95": 0.11712,
+          "max": 0.121442
+        },
+        "seed_ms": {
+          "count": 105,
+          "mean": 32.738370209523815,
+          "median": 32.528817000000004,
+          "p95": 34.254847,
+          "max": 57.301871
+        },
+        "post_seed_ms": {
+          "count": 105,
+          "mean": 9.427279933333331,
+          "median": 9.180106,
+          "p95": 11.398532,
+          "max": 27.482459000000002
+        },
+        "prune_ms": {
+          "count": 105,
+          "mean": 2.1203265238095232,
+          "median": 1.044158,
+          "p95": 5.653646,
+          "max": 15.424665000000001
+        },
+        "publish_sync_ms": {
+          "count": 105,
+          "mean": 0.06050826666666669,
+          "median": 0.053384,
+          "p95": 0.121336,
+          "max": 0.13309300000000002
+        },
+        "total_insert_to_visible_ms": {
+          "count": 105,
+          "mean": 47.648365876190475,
+          "median": 46.89107,
+          "p95": 53.058659,
+          "max": 67.783002
+        }
+      },
+      "loop_closure": {
+        "mode": "poses-only",
+        "trans_m": 0.15,
+        "yaw_deg": 5.0,
+        "loop_frame": 70,
+        "frames_revised": 70,
+        "gaussians_reanchored": 0,
+        "apply_ms": 0.151345,
+        "holdout_psnr_before": 21.185277557134384,
+        "holdout_ssim_before": 0.8020928678369117,
+        "holdout_psnr_after_reanchor": 21.185277557126188,
+        "holdout_ssim_after_reanchor": 0.8020928678364301
+      },
+      "checkpoints": [
+        {
+          "elapsed_s": 2.000544199,
+          "keyframes_admitted": 30,
+          "steps": 196,
+          "gaussians": 50000,
+          "holdout_psnr": 18.387948223107053,
+          "holdout_ssim": 0.5534604115699391
+        },
+        {
+          "elapsed_s": 4.001327211,
+          "keyframes_admitted": 60,
+          "steps": 396,
+          "gaussians": 50000,
+          "holdout_psnr": 21.195904820175382,
+          "holdout_ssim": 0.7997767421371208
+        },
+        {
+          "elapsed_s": 6.000720343,
+          "keyframes_admitted": 90,
+          "steps": 596,
+          "gaussians": 50000,
+          "holdout_psnr": 22.335531162889065,
+          "holdout_ssim": 0.8400589731954201
+        },
+        {
+          "elapsed_s": 6.933413128,
+          "keyframes_admitted": 104,
+          "steps": 689,
+          "gaussians": 50000,
+          "holdout_psnr": 22.64035798769473,
+          "holdout_ssim": 0.8485380872382474
+        }
+      ],
+      "final_holdout": {
+        "psnr": 22.64035798769473,
+        "ssim": 0.8485380872382474,
+        "lpips": 0.38781223,
+        "holdout_frames": 15,
+        "gaussians": 50000
+      }
+    },
+    "reanchor": {
+      "mode": "live_stream",
+      "rate_hz": 15.0,
+      "use_timestamps": false,
+      "stream_duration_s": 6.933390148,
+      "warmup_secs": 0.365828883,
+      "train_wall_secs": 6.933390148,
+      "drain_secs": 0.03908222799999983,
+      "eval_secs": 5.881475609,
+      "total_train_steps": 687,
+      "sustained_steps_per_sec": 99.08572651117454,
+      "mean_step_ms": 4.3537238966521095,
+      "keyframe_latency_ms": {
+        "count": 105,
+        "mean": 47.64650328571429,
+        "median": 47.503009,
+        "p95": 52.510964,
+        "max": 68.663019
+      },
+      "latency_breakdown_ms": {
+        "pool_wait_ms": {
+          "count": 105,
+          "mean": 2.4818414952380943,
+          "median": 2.314183,
+          "p95": 4.713002,
+          "max": 5.373396
+        },
+        "upload_ms": {
+          "count": 105,
+          "mean": 0.7808566857142859,
+          "median": 0.7694000000000001,
+          "p95": 0.877839,
+          "max": 1.9080169999999999
+        },
+        "prep_ms": {
+          "count": 105,
+          "mean": 0.05266455238095238,
+          "median": 0.028426,
+          "p95": 0.118178,
+          "max": 0.363775
+        },
+        "seed_ms": {
+          "count": 105,
+          "mean": 32.826653457142854,
+          "median": 32.696676000000004,
+          "p95": 33.786788,
+          "max": 57.645946
+        },
+        "post_seed_ms": {
+          "count": 105,
+          "mean": 9.372789295238093,
+          "median": 9.187434,
+          "p95": 10.739479,
+          "max": 28.555585
+        },
+        "prune_ms": {
+          "count": 105,
+          "mean": 2.0696130952380956,
+          "median": 1.010505,
+          "p95": 5.4371920000000005,
+          "max": 15.854277
+        },
+        "publish_sync_ms": {
+          "count": 105,
+          "mean": 0.06208470476190477,
+          "median": 0.054314999999999995,
+          "p95": 0.122125,
+          "max": 0.136286
+        },
+        "total_insert_to_visible_ms": {
+          "count": 105,
+          "mean": 47.64650328571429,
+          "median": 47.503009,
+          "p95": 52.510964,
+          "max": 68.663019
+        }
+      },
+      "loop_closure": {
+        "mode": "reanchor",
+        "trans_m": 0.15,
+        "yaw_deg": 5.0,
+        "loop_frame": 70,
+        "frames_revised": 70,
+        "gaussians_reanchored": 50000,
+        "apply_ms": 2.3941470000000002,
+        "holdout_psnr_before": 21.153754429052032,
+        "holdout_ssim_before": 0.8060508369908651,
+        "holdout_psnr_after_reanchor": 21.9642528364724,
+        "holdout_ssim_after_reanchor": 0.8190935504695784
+      },
+      "checkpoints": [
+        {
+          "elapsed_s": 2.000975914,
+          "keyframes_admitted": 30,
+          "steps": 196,
+          "gaussians": 50000,
+          "holdout_psnr": 18.389080853704822,
+          "holdout_ssim": 0.5522560825303767
+        },
+        {
+          "elapsed_s": 4.003849447,
+          "keyframes_admitted": 60,
+          "steps": 396,
+          "gaussians": 50000,
+          "holdout_psnr": 21.268787241235078,
+          "holdout_ssim": 0.7988962931234658
+        },
+        {
+          "elapsed_s": 6.000753361,
+          "keyframes_admitted": 90,
+          "steps": 595,
+          "gaussians": 50000,
+          "holdout_psnr": 22.449292739533384,
+          "holdout_ssim": 0.8395792454652375
+        },
+        {
+          "elapsed_s": 6.933390148,
+          "keyframes_admitted": 104,
+          "steps": 687,
+          "gaussians": 50000,
+          "holdout_psnr": 22.654566104563077,
+          "holdout_ssim": 0.8506498506198171
+        }
+      ],
+      "final_holdout": {
+        "psnr": 22.654566104563077,
+        "ssim": 0.8506498506198171,
+        "lpips": 0.3890944,
+        "holdout_frames": 15,
+        "gaussians": 50000
+      }
+    }
+  }
+}

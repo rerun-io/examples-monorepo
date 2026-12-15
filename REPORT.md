@@ -10,32 +10,48 @@
 
 We built a pure-Rust, zero-CUDA real-time stereo Gaussian splatting SLAM mapper (`packages/k1-splat/`) on **Brush (Rust + wgpu/CubeCL)** driven by **`slam-rs` VIO poses** and **K1 `LAS2-S` metric stereo depth**, verified across **five distinct GPU architectures** (NVIDIA RTX 5090, GTX 1080 Ti, RTX 3060, Apple M4 Metal, and NVIDIA DGX Spark GB10 aarch64 Vulkan) plus a proxy-calibrated thermal budget and **`7.58 MB` (`7.23 MiB`)** probe binary for the **Booster K1 Adreno 740**.
 
-### 1.1 True Live Camera-Rate Streaming (`k1-splat live`, Stipple §4.1 Real-Time Protocol)
-Frames arrive asynchronously at real capture pace (`15 Hz` or `30 Hz`) from a capture thread while the Brush trainer runs continuously in the background (waiting-pool batching + idle refinement). **Zero post-sequence training** is allowed at stream cutoff; all quality metrics are evaluated strictly on the **20 held-out frames** of `k1_daytime` (`544×448` X5 rectified, `slam-rs` VIO poses, `LAS2-S` depth).
+### 1.1 Headline Final Config — Live Camera-Rate Mode on Brush `94ee1d8f` (All 4 Idle GPUs)
+**Final Config:** Pure-Rust `k1-splat live` with the **PERF-GS winner (`SH0 + Morton every 4 batches + STBN 25%`, no pyramid, `25k` budget)**, **low-latency admission** (`min_batch=1`, `max_wait=80 ms`, `anchors=1`, `prep=0`, `post_seed=2`, `post_prune=0`, golden-ratio idle trajectory replay), running on the **staged Brush `94ee1d8f` patches** (`#512 SnugBox/AccuTile`, `#565 native CubeCL Metal`, RT8 fixes, STBN empty-tile compaction). Zero post-sequence training; all quality metrics evaluated strictly on the **20 held-out frames** of `k1_daytime` (`544×448`, `slam-rs` VIO poses, `LAS2-S` depth).
 
-| Machine (Idle GPU) | Backend | Stream Rate & Preset | Budget | Sustained Steps/s | Mean GPU ms/step | Keyframe Latency Median / p95 (ms) | Held-Out PSNR @ Cutoff (Peak) | SSIM | LPIPS ↓ |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **RTX 5090** (`pablo-dl-server`) | Vulkan | `15 Hz` `k1-mobile` | 25k | **258.5** | **2.60** | **243 / 354** | `30.99` (**33.67**) dB | `0.9322` (`0.9477`) | `0.3234` |
-| **RTX 5090** (`pablo-dl-server`) | Vulkan | `30 Hz` `k1-mobile` | 25k | **200.9** | **2.73** | **220 / 419** | `31.04` (**33.44**) dB | `0.9315` (`0.9450`) | `0.3345` |
-| **RTX 5090** (`pablo-dl-server`) | Vulkan | `15 Hz` `balanced` | 50k | **138.4** | **4.82** | **305 / 505** | **33.83** (**33.83**) dB | **0.9482** | **0.3134** |
-| **RTX 5090** (`pablo-dl-server`) | Vulkan | `30 Hz` `balanced` | 50k | **99.1** | **5.92** | **415 / 826** | **32.61** (`32.61`) dB | `0.9443` | `0.3278` |
-| **GTX 1080 Ti** (`pablo-alienware`) | Vulkan | `15 Hz` `k1-mobile` | 25k | **92.8** | **6.40** | **429 / 2378*** | **33.03** (`33.03`) dB | `0.9427` | `0.3304` |
-| **GTX 1080 Ti** (`pablo-alienware`) | Vulkan | `30 Hz` `k1-mobile` | 25k | **117.4** | **4.13** | **389 / 556** | **33.25** (`33.25`) dB | `0.9434` | `0.3310` |
-| **GTX 1080 Ti** (`pablo-alienware`) | Vulkan | `15 Hz` `balanced` | 50k | **94.5** | **6.42** | **457 / 694** | **32.68** (`32.95`) dB | `0.9466` | `0.3226` |
-| **RTX 3060** (`pablo-ubuntu`) | Vulkan | `15 Hz` `k1-mobile` | 25k | **65.9** | **8.33** | **666 / 1068** | **32.52** (`32.57`) dB | `0.9408` | `0.3326` |
-| **RTX 3060** (`pablo-ubuntu`) | Vulkan | `30 Hz` `k1-mobile` | 25k | **68.3** | **7.51** | **633 / 955** | **31.68** (`32.14`) dB | `0.9350` | `0.3479` |
-| **RTX 3060** (`pablo-ubuntu`) | Vulkan | `15 Hz` `balanced` | 50k | **58.6** | **10.87** | **726 / 1188** | **33.31** (`33.31`) dB | `0.9448` | `0.3223` |
-| **Apple M4** (`mac-mini`) | Metal (wgpu) | `15 Hz` `k1-mobile` | 25k | **43.7** | **17.69** | **875 / 1343** | **32.60** (`32.60`) dB | `0.9393` | `0.3383` |
-| **Apple M4** (`mac-mini`) | Metal (wgpu) | `30 Hz` `k1-mobile` | 25k | **44.9** | **17.11** | **758 / 1357** | `29.77` (`31.55`) dB | `0.9134` | `0.3694` |
-| **Apple M4** (`mac-mini`) | Metal (wgpu) | `15 Hz` `balanced` | 50k | **38.9** | **20.29** | **899 / 1603** | `30.75` (`32.99`) dB | `0.9371` | `0.3378` |
-| **Booster K1 Adreno 740** *(est.)* | aarch64 Vulkan | Keyframe-only `k1-mobile` (no pyr) | 10k–25k | **1.1–4.3** *(5–15% duty)* | **34.5–46.4** *(est.)* | **~2.5–5.0 s** *(batch)* | ~32.5–33.5 dB *(steady)* | ~0.93–0.94 | — |
+| Machine (Idle GPU, Brush `94ee1d8f`) | Backend | Rate & Budget | Sustained Steps/s | Mean ms/step | Median Latency (Legacy → New) | p95 Latency | Held-Out PSNR @ 2s / 4s / 6s / Final (9.2s) | SSIM | LPIPS ↓ |
+|---|---|---|---:|---:|---:|---:|---|---:|---:|
+| **RTX 5090** (`pablo-dl-server`, lock) | Vulkan | `15 Hz` 25k SH0 | **564.9** | **1.63** | `164.6` → **`4.8 ms`** (`-97.1%`) | **`39.1 ms`** | `32.43 / 33.93 / 34.14 /` **`34.19 dB`** | **0.9522** | **0.2947** |
+| **RTX 5090** (`pablo-dl-server`, lock) | Vulkan | `30 Hz` 25k SH0 | **606.9** | **1.47** | **`4.4 ms`** | `141.6 ms` | **`33.99 dB`** | `0.9502` | `0.3036` |
+| **RTX 5090** (`pablo-dl-server`, lock) | Vulkan | `15 Hz` 50k SH1 | **304.9** | **2.45** | **`21.7 ms`** | **`32.7 ms`** | **`34.30 dB`** | **0.9533** | **0.2813** |
+| **GTX 1080 Ti** (`pablo-alienware`) | Vulkan | `15 Hz` 25k SH0 | **229.1** | **3.83** | `217.9` → **`12.4 ms`** (`-94.3%`) | **`41.8 ms`** | `32.27 / 33.78 / 34.07 /` **`34.11 dB`** | **0.9501** | **0.3029** |
+| **GTX 1080 Ti** (`pablo-alienware`) | Vulkan | `30 Hz` 25k SH0 | **211.5** | **3.91** | **`12.2 ms`** | **`62.6 ms`** | **`33.84 dB`** | `0.9467` | `0.3171` |
+| **RTX 3060** (`pablo-ubuntu`) | Vulkan | `15 Hz` 25k SH0 | **133.0** | **6.79** | `407.2` → **`19.4 ms`** (`-95.2%`) | **`96.0 ms`** | `31.71 / 33.48 / 33.55 /` **`33.63 dB`** | **0.9462** | **0.3165** |
+| **RTX 3060** (`pablo-ubuntu`) | Vulkan | `30 Hz` 25k SH0 | **117.0** | **7.10** | **`20.9 ms`** | **`114.6 ms`** | **`33.51 dB`** | `0.9435` | `0.3306` |
+| **Apple M4** (`mac-mini`) | **Metal (`#565`)** | `15 Hz` 25k SH0 | **100.5** *(156 turbo)* | **9.24** *(5.96)* | `343.0` → **`30.4 ms`** (`-91.1%`)* | **`52.5 ms`** | `31.26 / 33.44 / 33.51 /` **`33.76 dB`** | **0.9471** | **0.3154** |
+| **Apple M4** (`mac-mini`) | **Metal (`#565`)** | `30 Hz` 25k SH0 | **98.3** | **8.93** | **`29.1 ms`** | **`70.2 ms`** | **`33.56 dB`** | `0.9432` | `0.3302` |
+| **Apple M4** (`mac-mini`) | **Metal (`#565`)** | `15 Hz` 50k SH1 | **62.6** | **10.62** | **`58.7 ms`** | **`106.9 ms`** | **`33.39 dB`** | `0.9461` | `0.3243` |
+| **DGX Spark GB10** *(shared GPU)* | aarch64 Vulkan | Offline 750-step 50k | — *(8.01 map fps)* | `15.77` *(~94% load)* | — *(batch ref)* | — | **`33.94 dB`** *(Real K1 HTP W8A8 depth)* | `0.9483` | `0.3136` |
+| **Booster K1 Adreno 740** *(est.)* | aarch64 Vulkan | Keyframe `k1-mobile` 10k–25k | **1.1–4.3** *(5–15% duty)* | **34.5–46.4** *(est.)* | **~2.5–5.0 s** *(batch)* | — | ~32.5–33.5 dB *(steady)* | ~0.93–0.94 | — |
 
-*\*GTX 1080 Ti `15 Hz k1-mobile` p95 reflects cold first-batch pipeline compilation (`warmup_secs=4.60 s`); warm `30 Hz` p95 drops to `556 ms`. Why some fast-GPU `k1-mobile` runs dip `~1–2 dB` right at cutoff vs peak: when stream cutoff lands immediately after a fresh batch seed+prune before its post-prune settling steps finish, Stipple's zero-post-training cutoff freezes that mid-burst snapshot.*
+*\*Apple M4 Metal achieved a **2.81× fixed-step speedup** (`15.65 → 5.57 ms/step` at 25k `k1-mobile`, `19.29 → 9.91 ms/step` at 50k `ultrafast`) from Brush `94ee1d8f`'s `#565` native CubeCL Metal backend — cutting M4 live median latency **28.8×** from `875.2 ms` (Brush `1388f74c` legacy) to **`30.4 ms`**! On **RTX 3060**, low-latency admission cut median latency from `407.2 ms` (`666 ms` on `1388f74c`) down to **`19.4 ms` (`p95 = 96.0 ms`, `max = 126.9 ms`) — crushing the `< 200 ms` target by `10.3×`!***
 
-![Live camera-rate curves, throughput/latency, and SOG compression across 4 idle GPUs](media/live_streaming_curves_4hosts.png)
+![Headline Brush 94ee1d8f 4-Host Live PSNR Curves and Latency Reduction](media/round6_headline_94ee_and_latency.png)
 
-### 1.2 Offline-Incremental Reference Runs (`k1-splat train`, Fixed 139-Frame / 750-Step Sequence)
-Clearly labeled separately from live mode above (all 139 frames processed in deterministic batches through 750 steps; `dgx-spark` rows explicitly tagged **shared GPU** because K1 stereo distillation held ~87–94% GPU utilization):
+#### Per-Stage Keyframe-to-Visible Latency Profiling (`latency_breakdown_ms`)
+Profiling every GPU-synchronized stage (`pool_wait → upload → prep → seed → post_seed → prune → publish_sync`) exposed why legacy batching hit `218–875 ms`:
+1. **Queueing + batch wait (`pool_wait_ms`):** `min_batch_frames=4` plus `post_prune_steps=24` blocking `admit()` kept incoming frames queued for `165–250 ms` before admission even started.
+2. **Pre-visibility bursts (`prep_ms + post_seed_ms`):** `prep_steps=6` + `post_seed_steps=12` ran 18 full steps before visibility (`~150–180 ms` on RTX 3060 / M4).
+3. **Redundant seeding readback once saturated:** once `map.ids.len() == budget` (when `prune=false`), `admit()` still rebuilt `Occupancy` and read back float RGBA renders only to seed `0` Gaussians.
+4. **Cold-start shader JIT discovery:** on the very first run with `warmup_n=256`, Brush's multi-block radix sort JIT-compiled on batch 0 (`N=3,000`), causing a 1-time `1.38–2.56 s` p95 spike (cold p95 `1101 ms` on 5090 / `2329 ms` on 3060 vs warm steady-state `39.1 ms` / `96.0 ms`). Fixed in `incremental.rs::warmup()` by warming up with `4,096` synthetic splats before frame 0 arrives.
+
+| Stage (GTX 1080 Ti 15 Hz 25k, `results/headline_94ee_live.json`) | Legacy Batching Mean / Median (ms) | New Low-Latency Mean / Median (ms) | Fix Applied |
+|---|---:|---:|---|
+| `pool_wait_ms` | `124.2 / 131.5` | **`2.3 / 2.2`** | `min_batch=1`, `max_wait=80 ms`, `post_prune_steps=0` (yield to live idle loop) |
+| `upload_ms` | `2.6 / 2.6` | **`0.7 / 0.7`** | 1 frame/batch instead of 4 |
+| `prep_ms` | `23.5 / 24.4` | **`0.06 / 0.05`** | `prep_steps=0` (metric LAS2 depth needs no pre-alignment burst) |
+| `seed_ms` | `8.0 / 0.02` | **`2.0 / 0.02`** | Skip Occupancy rebuild + render readback once `map.ids.len() >= budget` |
+| `post_seed_ms` | `48.2 / 49.0` | **`8.4 / 8.2`** | `post_seed_steps=2` (2 blend steps before visibility; golden-ratio idle replay refines continuously) |
+| `prune_ms` (Morton sort) | `2.3 / 2.3` | **`0.8 / 0.0`** | `morton_every_batches=4` |
+| `publish_sync_ms` | `0.06 / 0.03` | **`0.06 / 0.06`** | Immediate GPU-synchronized snapshot publish |
+| **Total Insert → Visible** | **`208.8 / 217.9 ms`** (`p95 424.5`) | **`14.4 / 12.4 ms`** (`p95 41.8`) | **`-94.3%` median latency, `+0.72 dB` higher PSNR (`33.39 → 34.11 dB`)!** |
+
+### 1.2 Baseline Brush `1388f74c` Live Streaming & Offline-Incremental Reference Runs
+Earlier Brush `1388f74c` live runs (`results/live_streaming.json`, `media/live_streaming_curves_4hosts.png`) and offline-incremental 750-step batch references (`k1-splat train`, clearly separated from live mode; `dgx-spark` explicitly tagged **shared GPU** because K1 stereo distillation held ~87–94% GPU utilization):
 
 | Machine | GPU State | Backend | Preset / Budget | Depth | Train ms/step | Train Wall (s) | Map FPS | Holdout PSNR | SSIM | LPIPS ↓ |
 |---|---|---|---|---|---:|---:|---:|---:|---:|---:|
@@ -169,17 +185,52 @@ Both `daytime_k1.clip` and `k1_stand_75s.k1clip` store **only X5 hardware GDC-re
 
 ---
 
-## 6. Canonical Viewer (`rerun-canonical`) Pure-Rust SOG v2 Live Maps
+## 6. Canonical Viewer (`rerun-canonical`) Pure-Rust SOG v2 + AV1 VideoStream + DepthVideoStream Live Maps
 
-All live and final recordings are encoded in **pure Rust** (`packages/k1-splat/crates/k1-splat-core/src/sog.rs`, `rerun_log.rs`, `k1_splat_sog_export`) using Morton-ordered lossless VP8L WebP planes (`SogSplats3D` + `GaussianSplats3D` stock-viewer preview) and optimized via `rerun-canonical rrd optimize`:
+All live and final recordings are encoded in **pure Rust** (`packages/k1-splat/crates/k1-splat-core/src/sog.rs`, `rerun_log.rs`, `k1_splat_sog_export`) using Morton-ordered lossless VP8L WebP planes (`SogSplats3D` + `GaussianSplats3D` stock-viewer preview), and compacted (`k1_splat/compact_rrd.py`) by replacing raw camera RGB with **`rr.VideoStream(AV1)`** (streaming IVF temporal units) and raw uint16 depth with the monorepo's **`DepthVideoStream`** (`packages/depth-video-viewer`, 10-bit monochrome lossless AV1, 0-code exact round-trip, `9.78 mm` max quantization error), then optimized via `rerun-canonical rrd optimize`:
 
-| Recording (`k1_daytime`, 50k SH1 Splats) | Raw `GaussianSplats3D` `.rrd` | Pure-Rust `SogSplats3D` `.rrd` | Compression | `rerun-canonical` Proof |
-|---|---:|---:|---:|---|
-| **Final 50k Map (splats only)** (`media/k1_daytime_splats_only_sog.rrd`) | `3,279,264 B` (`3.13 MiB`) | **`778,537 B` (`760 KiB`)** | **4.21×** | `SOG decode: 50 000 splats, SH degree 1, WebP 4.2 ms, GPU dequant 2.6 ms`, compute subgroups, **0 fallback** |
-| **Final 50k Map + 30 RGBD Frames** (`media/k1_daytime_live_map_sog.rrd`) | `25,967,952 B` (`24.8 MiB`) | **`23,467,154 B` (`22.4 MiB`)** | `1.11×` total (`4.21×` splats) | `SOG decode: 50 000 splats, WebP 3.5 ms, GPU dequant 1.8 ms`, subgroups, **0 fallback** |
-| **Live Growing Timeline Map (all 33 live batch snapshots + RGBD)** (`media/k1_daytime_live_growing_sog.rrd`) | `107,843,235 B` (`102.8 MiB`) | **`49,387,725 B` (`47.1 MiB`)** | **2.18× total** (**~3.4× splats**) | Plays back `24k → 36k → 48k → 50k` SOG snapshots live on `frame` timeline (`3.7–6.1 ms`/snapshot, compute subgroups, **0 fallback**) |
+| Recording (`k1_daytime`, optimized `.rrd`) | RGB Stream | Depth Stream | Splats | Size on Disk | Ratio vs Raw | `rerun-canonical` Verification |
+|---|---|---|---|---:|---:|---|
+| **Raw Live Growing (33 batches, 50k SH1)** | Raw `Image` (`24.13 MB`) | Raw `DepthImage` (`16.09 MB`) | Raw `GaussianSplats3D` | `107.84 MB` | `1.00×` | Baseline raw recording |
+| **Live Growing SOG + Raw RGBD** (`media/k1_daytime_live_growing_sog.rrd`) | Raw `Image` (`24.13 MB`) | Raw `DepthImage` (`16.09 MB`) | `SogSplats3D` (33 snapshots) | `49.39 MB` | `2.18×` | Subgroups, `3.7–6.1 ms`/snap, **0 fallback** |
+| **Live Growing SOG + AV1 + DepthVideo (50k SH1)** (`media/k1_daytime_live_compact_sog_av1.rrd`) | **`rr.VideoStream(AV1)` (`304.7 kB`, `79.2×`)** | **`DepthVideoStream` 10-bit AV1 (`1.41 MB`, `11.4×`)** | `SogSplats3D` (33 snapshots) | **`26.52 MB`** | **`4.07×`** | Pixel-verified (`media/rerun_canonical_k1_compact_sog_av1.png`), `5.3 ms` decode, **0 fallback** |
+| **Headline Live Growing SOG + AV1 + DepthVideo (25k SH0)** (`media/k1_daytime_live_headline_sh0_25k_sog_av1.rrd`) | **`rr.VideoStream(AV1)` (`114.3 kB`, `115.1×`)** | **`DepthVideoStream` 10-bit AV1 (`784.7 kB`, `11.2×`)** | `SogSplats3D` (18 snapshots, 25k SH0) | **`5.92 MB`** | **`18.22×`** | Pixel-verified (`media/rerun_canonical_k1_headline_sh0_25k_sog_av1.png`), `3.5 ms` decode, **0 fallback** |
+| **Final Static 50k SH1 Map Only** (`media/k1_daytime_splats_only_sog.rrd`) | — | — | `SogSplats3D` (50k SH1) | **`0.78 MB`** | **`4.21×`** | `3.28 MB → 0.78 MB`, subgroups, **0 fallback** |
 
-![Canonical viewer playback of growing temporal SogSplats3D live map](media/rerun_canonical_k1_live_growing_sog.png)
+![Canonical viewer playback of 5.92 MB headline live growing SogSplats3D + AV1 VideoStream + 10-bit AV1 DepthVideoStream](media/rerun_canonical_k1_headline_sh0_25k_sog_av1.png)
+
+---
+
+## 6B. Online Loop-Closure Rigid Gaussian Re-Anchoring & Apple M4 Same-Clip Concurrency
+
+### 6B.1 Online Loop-Closure Pose Revisions (`apply_pose_revisions`, Stipple §3.4)
+Every Gaussian stores its anchor keyframe ID (`map.ids`). When `slam-rs` emits a loop closure / PGO revision `[(frame_id, new_pos, new_rot)]`, `IncrementalTrainer::apply_pose_revisions` updates all affected training cameras and rigidly transforms every anchored Gaussian (`mean' = delta * mean`, `quat' = normalize(q_delta * quat)`, Brush `wxyz` columns `3..7`, scales & Adam moments preserved).
+- **Exact GPU render invariance (`rigid_revision_preserves_render`):** rotating both camera and anchored Gaussians by the same arbitrary `SE(3)` delta yields max absolute pixel error **`2.38 × 10⁻⁷`** (`< 1e-4`), and `revision_keeps_adam_moments` verifies bit-exact Adam moment preservation.
+- **Controlled 3-way evaluation on idle GTX 1080 Ti (Brush `94ee1d8f`, `50k` budget, strict holdouts, Lead independent re-run, `results/loop_closure.json`):** progressive linear drift injected on training frames `0..loop_frame`, loop closure triggered at `loop_frame` (immediate PSNR measured with **zero** post-loop training steps):
+
+| Dataset & Loop Injection | Mode | Apply Time (`50k` splats) | Holdout PSNR Before | **Immediate PSNR (0 steps)** | **Immediate Gain** | **Final Holdout PSNR** | Final SSIM |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`k1_daytime`** (`15 cm, 4°` @ kf 90) | `none` (no LC) | `0.00 ms` | `22.17 dB` | `22.17 dB` | `+0.00 dB` | `21.98 dB` | `0.7681` |
+| **`k1_daytime`** (`15 cm, 4°` @ kf 90) | `poses-only` | `0.11 ms` | `22.09 dB` | `22.09 dB` | `+0.00 dB` | `33.10 dB` | `0.9422` |
+| **`k1_daytime`** (`15 cm, 4°` @ kf 90) | **`reanchor` (rigid)** | **`2.65 ms`** | `22.24 dB` | **`23.06 dB`** | **`+0.82 dB`** | **`33.19 dB`** | **`0.9432`** |
+| **Closed-Loop `tumvi_room1`** (`15 cm, 5°` @ kf 70) | `none` (no LC) | `0.00 ms` | `21.16 dB` | `21.16 dB` | `+0.00 dB` | `20.18 dB` | `0.8051` |
+| **Closed-Loop `tumvi_room1`** (`15 cm, 5°` @ kf 70) | `poses-only` | `0.15 ms` | `21.19 dB` | `21.19 dB` | `+0.00 dB` | `22.64 dB` | `0.8485` |
+| **Closed-Loop `tumvi_room1`** (`15 cm, 5°` @ kf 70) | **`reanchor` (rigid)** | **`2.39 ms`** | `21.15 dB` | **`21.96 dB`** | **`+0.81 dB`** | **`22.65 dB`** | **`0.8506`** |
+
+### 6B.2 Same-Clip Unified-GPU Concurrency on Apple M4 (`slam-rs` Metal + `k1-splat live` Metal)
+To model iPad/robot-class shared-GPU concurrency, we converted the exact Booster K1 **`daytime_k1.clip`** (`668` 30 Hz `544×448` stereo pairs + `5,253` 200 Hz IMU samples) for `slam-rs-cli` (`--backend gpu`, `Apple M4 (metal)`) and ran **`slam-rs` and `k1-splat live` (Brush `94ee1d8f` `#565` Metal, 15 Hz, 25k SH0)** simultaneously from the **exact same clip** (`results/m4_concurrency.json`):
+
+| Apple M4 Run Mode (`daytime_k1` clip) | `slam-rs` Metal FPS | `slam-rs` Track Mean / p50 / p95 (ms) | Tracked / Resets | `k1-splat` Sustained Steps/s | `k1-splat` Latency Med / p95 (ms) | Holdout PSNR |
+|---|---:|---:|---:|---:|---:|---:|
+| **`slam-rs` Solo (30 Hz paced)** | **29.9 FPS** | `4.10 / 3.45 / 7.26` | `400/400` (`0`) | — | — | — |
+| **`k1-splat live` Solo (15 Hz warm)** | — | — | — | **80.0 steps/s** | `36.1 / 59.3` | `33.83 dB` |
+| **TOGETHER: `slam-rs` 30 Hz + `k1-splat` 15 Hz** | **30.0 FPS** (`0%` loss) | **`3.82 / 3.09 / 7.55`** | **`450/450` (`0`)** | **81.7 steps/s** (`+2.1%`) | **`35.5 / 64.3`** | **`33.72 dB`** |
+| **`slam-rs` Solo (Unthrottled Max)** | **783.4 FPS** | `1.28 / 0.93 / 1.66` | `656/668` (`0`) | — | — | — |
+| **TOGETHER: `slam-rs` Unthrottled (12 passes) + `k1-splat` 15 Hz** | **555.4 FPS** (`min 299.4`, `-29.1%`) | `1.95 / 1.43 / 3.73` | `0` resets | **156.0 steps/s*** | **`16.2 / 51.8`** | **`34.03 dB`** |
+
+*\*Apple Silicon DVFS insight: at realistic 30 Hz camera pacing, `slam-rs` + `k1-splat` coexist on the unified M4 Metal GPU with **zero measurable degradation** (`30.0 FPS` SLAM + `81.7 steps/s` splat). Under saturated unthrottled contention, continuous Metal queues lock M4 at peak turbo clock — keeping `slam-rs` at **`555.4 FPS` (`18.5×` above 30 Hz)** while boosting `k1-splat` to **`156.0 steps/s` (`5.96 ms/step`, `16.2 ms` median latency, `34.03 dB`)**.*
+
+![Loop-closure re-anchoring, Apple M4 same-clip concurrency, and canonical-viewer recording compression](media/round6_loop_closure_and_m4_concurrency.png)
 
 ---
 
@@ -220,9 +271,9 @@ The full CLI (`103 MB`) exceeded K1's `<= 9 MiB` single-transfer limit. We built
 ---
 
 ## 8. Verification & Artifacts
-- **Rust unit & GPU tests:** `40/40` unit tests PASS on aarch64 `dgx-spark` (`0.85 s`, 0 warnings) + `2/2` `k1-splat-probe` tests PASS + `6/6` Vulkan GPU fisheye/RT8/photometric tests PASS + `37/37` tests PASS on Brush `94ee1d8f` on GTX 1080 Ti.
+- **Rust unit & GPU tests:** **`46/46`** Rust tests PASS on aarch64 `dgx-spark` (`45` `k1-splat-core` + `1` `k1-splat-cli`, 0 warnings, including `rigid_revision_preserves_render` `2.38e-7` max pixel diff & `revision_keeps_adam_moments`) + `2/2` `k1-splat-probe` tests PASS + `6/6` Vulkan GPU fisheye/RT8/photometric tests PASS + `46/46` tests PASS on Brush `94ee1d8f` (GTX 1080 Ti Vulkan) + verified live across RTX 5090, GTX 1080 Ti, RTX 3060, and Apple M4 `#565` Metal.
 - **Monorepo Gates:** `pixi run -e k1-splat-dev --frozen gate` (**PASS**: ruff 0, pyrefly 0, vulture 0, pytest-beartype 11/11) and `pixi run -e ci --frozen ci` (**PASS**: repo ruff 0, `ci/tests` 495/495, `pixi lock --check` ✔).
 - **Artifacts for Visual Page & Inspection:**
-  - Data: `results/runs.json` (`42` schema-validated records), `results/live_streaming.json`, `results/perfgs_ablation.json`, `results/fisheye_matched_eval.json`, `results/k1_thermal_budget.json`, `results/bench_scaling.json`, `results/status.json`.
-  - Canonical Viewer `.rrd`s: `media/k1_daytime_live_growing_sog.rrd` (`47.1 MiB`, 33 temporal SOG snapshots), `media/k1_daytime_splats_only_sog.rrd` (`760 KiB`), `media/k1_daytime_live_map_sog.rrd` (`22.4 MiB`).
-  - Figures & Screenshots: `media/live_streaming_curves_4hosts.png`, `media/perfgs_ablation_and_fisheye_matched.png`, `media/rerun_canonical_k1_live_growing_sog.png`, `media/rerun_canonical_k1_sog.png`, `media/rerun_canonical_k1_sog_closeup.png`, `media/fisheye_vs_rectified_hero.png`, `media/cross_host_scaling_and_k1_budget.png`, plus raw logs in `logs/`.
+  - Data: `results/runs.json` (`62` schema-validated records), `results/headline_94ee_live.json`, `results/loop_closure.json`, `results/m4_concurrency.json`, `results/recording_compression.json`, `results/live_streaming.json`, `results/perfgs_ablation.json`, `results/fisheye_matched_eval.json`, `results/k1_thermal_budget.json`, `results/bench_scaling.json`, `results/status.json`.
+  - Canonical Viewer `.rrd`s: **`media/k1_daytime_live_headline_sh0_25k_sog_av1.rrd` (`5.92 MB`, `18.2×` smaller than raw — 18 temporal 25k SH0 `SogSplats3D` + `rr.VideoStream(AV1)` + 10-bit AV1 `DepthVideoStream`)**, `media/k1_daytime_live_compact_sog_av1.rrd` (`26.52 MB`, 33 snapshots 50k SH1 + AV1 + DepthVideo), `media/k1_daytime_live_growing_sog.rrd` (`49.39 MB`), `media/k1_daytime_splats_only_sog.rrd` (`0.78 MB`).
+  - Figures & Screenshots: `media/round6_headline_94ee_and_latency.png`, `media/round6_loop_closure_and_m4_concurrency.png`, `media/rerun_canonical_k1_headline_sh0_25k_sog_av1.png`, `media/rerun_canonical_k1_compact_sog_av1.png`, `media/live_streaming_curves_4hosts.png`, `media/perfgs_ablation_and_fisheye_matched.png`, `media/rerun_canonical_k1_live_growing_sog.png`, `media/rerun_canonical_k1_sog.png`, `media/rerun_canonical_k1_sog_closeup.png`, `media/fisheye_vs_rectified_hero.png`, `media/cross_host_scaling_and_k1_budget.png`, plus raw logs in `logs/`.

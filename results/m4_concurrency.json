@@ -1,0 +1,402 @@
+{
+  "generated_at": "2026-12-15T02:54:55-06:00",
+  "machine": "mac-mini (Apple M4, idle, unified Metal GPU \u2014 iPad stand-in)",
+  "shared_clip": "daytime_k1 (Booster K1 544x448 stereo + 200 Hz IMU for slam-rs Metal GPU; exact same daytime_k1 clip for k1-splat live 15 Hz Brush 94ee1d8f Metal)",
+  "solo": {
+    "slam_rs_unthrottled_max": {
+      "segment_id": "k1__daytime_k1",
+      "gpu_adapter": "Apple M4 (metal)",
+      "framesets": 668,
+      "processed_frames": 668,
+      "tracked": 656,
+      "wall_s": 0.852640958,
+      "fps": 783.4481720968417,
+      "track_ms": {
+        "mean": 1.276068074850299,
+        "p50": 0.932208,
+        "p95": 1.6633749999999998,
+        "p99": 2.069,
+        "max": 234.145875
+      },
+      "resets": 0,
+      "online": null
+    },
+    "slam_rs_paced_30hz": {
+      "segment_id": "k1__daytime_k1",
+      "gpu_adapter": "Apple M4 (metal)",
+      "framesets": 400,
+      "processed_frames": 400,
+      "tracked": 400,
+      "wall_s": 13.366064541,
+      "fps": 29.92653512730034,
+      "track_ms": {
+        "mean": 4.099562182499997,
+        "p50": 3.45025,
+        "p95": 7.261541,
+        "p99": 8.691458,
+        "max": 142.71758300000002
+      },
+      "resets": 0,
+      "online": {
+        "pace_fps": 30.0,
+        "drop_late": false,
+        "processed_frames": 400,
+        "dropped_frames": 0,
+        "late_frames": 283,
+        "call_latency_ms": {
+          "mean": 66.897769775,
+          "p50": 60.940875,
+          "p95": 144.5095,
+          "p99": 153.80033300000002,
+          "max": 160.17720799999998
+        },
+        "pose_latency_ms": {
+          "mean": 66.897769775,
+          "p50": 60.940875,
+          "p95": 144.5095,
+          "p99": 153.80033300000002,
+          "max": 160.17720799999998
+        }
+      }
+    },
+    "k1_splat_live_15hz_warm": {
+      "mode": "live_stream",
+      "rate_hz": 15.0,
+      "use_timestamps": false,
+      "stream_duration_s": 9.232154667,
+      "warmup_secs": 0.800541959,
+      "train_wall_secs": 9.232154667,
+      "drain_secs": 0.014817666000000784,
+      "eval_secs": 5.448596875,
+      "total_train_steps": 739,
+      "sustained_steps_per_sec": 80.0463192673243,
+      "mean_step_ms": 11.578188151556152,
+      "keyframe_latency_ms": {
+        "count": 139,
+        "mean": 38.88760430935252,
+        "median": 36.117125,
+        "p95": 59.262,
+        "max": 89.468334
+      },
+      "latency_breakdown_ms": {
+        "pool_wait_ms": {
+          "count": 139,
+          "mean": 10.680447848920862,
+          "median": 7.5395829999999995,
+          "p95": 26.623167,
+          "max": 47.319792
+        },
+        "upload_ms": {
+          "count": 139,
+          "mean": 1.1519924964028774,
+          "median": 1.0260420000000001,
+          "p95": 2.2095000000000002,
+          "max": 2.791791
+        },
+        "prep_ms": {
+          "count": 139,
+          "mean": 0.05225893525179853,
+          "median": 0.047166,
+          "p95": 0.098292,
+          "max": 0.113084
+        },
+        "seed_ms": {
+          "count": 139,
+          "mean": 1.610100748201439,
+          "median": 0.044667,
+          "p95": 14.975833,
+          "max": 66.560417
+        },
+        "post_seed_ms": {
+          "count": 139,
+          "mean": 24.038870532374094,
+          "median": 24.921458,
+          "p95": 27.700875,
+          "max": 60.806458
+        },
+        "prune_ms": {
+          "count": 139,
+          "mean": 1.2944214748201437,
+          "median": 0.0,
+          "p95": 5.106625,
+          "max": 43.400875
+        },
+        "publish_sync_ms": {
+          "count": 139,
+          "mean": 0.05951227338129496,
+          "median": 0.051709000000000005,
+          "p95": 0.13245800000000002,
+          "max": 0.19425
+        },
+        "total_insert_to_visible_ms": {
+          "count": 139,
+          "mean": 38.88760430935252,
+          "median": 36.117125,
+          "p95": 59.262,
+          "max": 89.468334
+        }
+      },
+      "loop_closure": null,
+      "checkpoints": [
+        {
+          "elapsed_s": 9.232154667,
+          "keyframes_admitted": 138,
+          "steps": 739,
+          "gaussians": 25000,
+          "holdout_psnr": 33.827074636365566,
+          "holdout_ssim": 0.9462027677129013
+        }
+      ],
+      "final_holdout": {
+        "psnr": 33.827074636365566,
+        "ssim": 0.9462027677129013,
+        "lpips": 0.31913346,
+        "holdout_frames": 20,
+        "gaussians": 25000
+      }
+    }
+  },
+  "concurrent_realistic_30hz": {
+    "description": "slam-rs Metal GPU paced at 30 Hz (--pace-fps 30) + k1-splat live 15 Hz simultaneously on daytime_k1",
+    "slam_rs": {
+      "segment_id": "k1__daytime_k1",
+      "gpu_adapter": "Apple M4 (metal)",
+      "framesets": 450,
+      "processed_frames": 450,
+      "tracked": 450,
+      "wall_s": 14.981931,
+      "fps": 30.036181584336493,
+      "track_ms": {
+        "mean": 3.820599273333334,
+        "p50": 3.089875,
+        "p95": 7.548125,
+        "p99": 10.987375,
+        "max": 142.402916
+      },
+      "resets": 0,
+      "online": {
+        "pace_fps": 30.0,
+        "drop_late": false,
+        "processed_frames": 450,
+        "dropped_frames": 0,
+        "late_frames": 270,
+        "call_latency_ms": {
+          "mean": 54.95829058444442,
+          "p50": 45.525124,
+          "p95": 137.940208,
+          "p99": 153.488916,
+          "max": 156.548333
+        },
+        "pose_latency_ms": {
+          "mean": 54.95829058444442,
+          "p50": 45.525124,
+          "p95": 137.940208,
+          "p99": 153.488916,
+          "max": 156.548333
+        }
+      }
+    },
+    "k1_splat": {
+      "mode": "live_stream",
+      "rate_hz": 15.0,
+      "use_timestamps": false,
+      "stream_duration_s": 9.202070333,
+      "warmup_secs": 0.942539542,
+      "train_wall_secs": 9.202070333,
+      "drain_secs": 0.006023292000000069,
+      "eval_secs": 5.611833958,
+      "total_train_steps": 752,
+      "sustained_steps_per_sec": 81.72074031027731,
+      "mean_step_ms": 11.31860982712765,
+      "keyframe_latency_ms": {
+        "count": 139,
+        "mean": 40.337073992805756,
+        "median": 35.500584,
+        "p95": 64.34425,
+        "max": 115.16875
+      },
+      "latency_breakdown_ms": {
+        "pool_wait_ms": {
+          "count": 139,
+          "mean": 12.316478762589933,
+          "median": 8.189084,
+          "p95": 31.469125000000002,
+          "max": 78.51133300000001
+        },
+        "upload_ms": {
+          "count": 139,
+          "mean": 1.203106064748202,
+          "median": 1.1837499999999999,
+          "p95": 2.252542,
+          "max": 2.8351669999999998
+        },
+        "prep_ms": {
+          "count": 139,
+          "mean": 0.05179971942446041,
+          "median": 0.045875,
+          "p95": 0.108917,
+          "max": 0.147917
+        },
+        "seed_ms": {
+          "count": 139,
+          "mean": 1.781889690647482,
+          "median": 0.044291,
+          "p95": 14.815,
+          "max": 93.166584
+        },
+        "post_seed_ms": {
+          "count": 139,
+          "mean": 23.41207377697843,
+          "median": 24.241875,
+          "p95": 27.802334000000002,
+          "max": 73.953125
+        },
+        "prune_ms": {
+          "count": 139,
+          "mean": 1.5142212589928055,
+          "median": 0.0,
+          "p95": 3.8619589999999997,
+          "max": 54.028167
+        },
+        "publish_sync_ms": {
+          "count": 139,
+          "mean": 0.05750471942446047,
+          "median": 0.051,
+          "p95": 0.12279200000000001,
+          "max": 0.225667
+        },
+        "total_insert_to_visible_ms": {
+          "count": 139,
+          "mean": 40.337073992805756,
+          "median": 35.500584,
+          "p95": 64.34425,
+          "max": 115.16875
+        }
+      },
+      "loop_closure": null,
+      "checkpoints": [
+        {
+          "elapsed_s": 9.202070333,
+          "keyframes_admitted": 136,
+          "steps": 752,
+          "gaussians": 25000,
+          "holdout_psnr": 33.724522843156585,
+          "holdout_ssim": 0.9463864981847958
+        }
+      ],
+      "final_holdout": {
+        "psnr": 33.724522843156585,
+        "ssim": 0.9463864981847958,
+        "lpips": 0.3174551,
+        "holdout_frames": 20,
+        "gaussians": 25000
+      }
+    }
+  },
+  "concurrent_saturated_max": {
+    "description": "slam-rs Metal GPU unthrottled continuous loop (12 full 668-frame passes) + k1-splat live 15 Hz simultaneously on daytime_k1; locks Apple M4 GPU at peak DVFS turbo clock",
+    "slam_rs_passes": 12,
+    "slam_rs_mean_fps": 555.3898716793896,
+    "slam_rs_min_fps": 299.3624878636072,
+    "slam_rs_mean_track_ms": 1.9459637345309382,
+    "slam_rs_mean_p50_ms": 1.42746175,
+    "slam_rs_mean_p95_ms": 3.7298228333333334,
+    "slam_rs_total_resets": 0,
+    "k1_splat": {
+      "mode": "live_stream",
+      "rate_hz": 15.0,
+      "use_timestamps": false,
+      "stream_duration_s": 9.200461041,
+      "warmup_secs": 1.163095833,
+      "train_wall_secs": 9.200461041,
+      "drain_secs": 0.00250624999999971,
+      "eval_secs": 5.96550375,
+      "total_train_steps": 1435,
+      "sustained_steps_per_sec": 155.97044469893538,
+      "mean_step_ms": 5.9589681435540065,
+      "keyframe_latency_ms": {
+        "count": 139,
+        "mean": 21.662844683453233,
+        "median": 16.179790999999998,
+        "p95": 51.761,
+        "max": 126.86695900000001
+      },
+      "latency_breakdown_ms": {
+        "pool_wait_ms": {
+          "count": 139,
+          "mean": 4.469923899280576,
+          "median": 3.274333,
+          "p95": 12.100958,
+          "max": 37.330625
+        },
+        "upload_ms": {
+          "count": 139,
+          "mean": 0.3652906978417269,
+          "median": 0.314125,
+          "p95": 0.644125,
+          "max": 1.39925
+        },
+        "prep_ms": {
+          "count": 139,
+          "mean": 0.033672690647482004,
+          "median": 0.030167,
+          "p95": 0.06425,
+          "max": 0.11474999999999999
+        },
+        "seed_ms": {
+          "count": 139,
+          "mean": 3.2674664100719424,
+          "median": 0.029249999999999998,
+          "p95": 16.266458,
+          "max": 104.80875
+        },
+        "post_seed_ms": {
+          "count": 139,
+          "mean": 12.823526697841732,
+          "median": 11.983458,
+          "p95": 15.514667,
+          "max": 100.45283400000001
+        },
+        "prune_ms": {
+          "count": 139,
+          "mean": 0.6598282230215828,
+          "median": 0.0,
+          "p95": 1.422666,
+          "max": 52.393457999999995
+        },
+        "publish_sync_ms": {
+          "count": 139,
+          "mean": 0.04313606474820144,
+          "median": 0.035375,
+          "p95": 0.090708,
+          "max": 0.126375
+        },
+        "total_insert_to_visible_ms": {
+          "count": 139,
+          "mean": 21.662844683453233,
+          "median": 16.179790999999998,
+          "p95": 51.761,
+          "max": 126.86695900000001
+        }
+      },
+      "loop_closure": null,
+      "checkpoints": [
+        {
+          "elapsed_s": 9.200461041,
+          "keyframes_admitted": 138,
+          "steps": 1435,
+          "gaussians": 25000,
+          "holdout_psnr": 34.02906804797286,
+          "holdout_ssim": 0.9489682857070137
+        }
+      ],
+      "final_holdout": {
+        "psnr": 34.02906804797286,
+        "ssim": 0.9489682857070137,
+        "lpips": 0.30804834,
+        "holdout_frames": 20,
+        "gaussians": 25000
+      }
+    }
+  }
+}

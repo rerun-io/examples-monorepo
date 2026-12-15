@@ -1,8 +1,8 @@
 {
-  "updated_at": "2026-12-15T01:17:50-06:00",
-  "elapsed_minutes": 167.8,
+  "updated_at": "2026-12-15T03:00:23-06:00",
+  "elapsed_minutes": 270.4,
   "budget_minutes": 390,
-  "phase": "COMPLETE \u2014 All Pablo & Coordinator steers verified: pure-Rust live camera-rate mode across 4 idle GPUs, 12-row PERF-GS time-to-PSNR ablation on idle 1080 Ti & 3060, Brush 94ee1d8f eval, matched-content fisheye + K1 1280x1088 RT8, growing temporal SogSplats3D live maps in rerun-canonical, real-K1 GPU-only thermal governor (82/86/89/85C), and 7.23 MiB (<=9 MiB) aarch64 Vulkan probe staged for tomorrow",
+  "phase": "FINAL COMPLETE \u2014 All 6 rounds verified: Brush 94ee1d8f PERF-GS winner live across 4 idle GPUs (4.8\u201330.4 ms median latency; RTX 3060 19.4 ms < 200 ms target), 2.81x Apple M4 Metal speedup (#565), same-clip M4 slam-rs+k1-splat concurrency (30.0 FPS + 81.7 steps/s zero loss; 555 FPS + 156 steps/s saturated), 2.4\u20132.7 ms online loop-closure rigid Gaussian re-anchoring (+0.82/+0.81 dB immediate recovery), 5.92 MB compact AV1 VideoStream + 10-bit AV1 DepthVideoStream + growing SogSplats3D live recording (18.2x smaller than raw, verified in rerun-canonical), and 7.23 MiB (<=9 MiB) aarch64 K1 Vulkan probe staged for tomorrow",
   "branch": "k1/stereo-splat-slam",
   "runtime_language": "pure_rust_wgpu_no_python_no_cuda",
   "papers": {
@@ -10,10 +10,10 @@
     "perf_gs": "github.com/electronicarts/perf-gs (Stefano Scolari, EA SEED, Vulkan/D3D12 Slang 3DGS)"
   },
   "gates": {
-    "rust_core_unit_tests": "PASS (40/40 on aarch64 dgx-spark, 0 warnings)",
+    "rust_core_unit_tests": "PASS (45/45 k1-splat-core + 1/1 k1-splat-cli = 46/46 on aarch64 dgx-spark, 0 warnings)",
     "rust_probe_tests": "PASS (2/2, 0 warnings)",
     "rust_gpu_fisheye_tests": "PASS (6/6 on Vulkan)",
-    "brush_94ee1d8f_suite": "PASS (37/37 on GTX 1080 Ti Vulkan)",
+    "brush_94ee1d8f_suite": "PASS (45/45 + 1/1 on GTX 1080 Ti Vulkan + live verified on 5090, 1080 Ti, 3060, M4 Metal)",
     "k1_splat_dev_gate": "PASS (ruff 0, pyrefly 0, vulture 0, pytest-beartype 11/11)",
     "monorepo_ci": "PASS (repo ruff 0, ci/tests 495/495, pixi lock --check OK)"
   },
@@ -27,7 +27,14 @@
     "sha256": "f2cf347b1ace5e4d68cdd34da1997920171a20cca736f898242b3cab713f36fe",
     "max_glibc": "GLIBC_2.35",
     "cuda_deps": 0,
-    "k1_status": "K1 hung at 22:48 under separate stereo run; untouched by us; staged for tomorrow"
+    "k1_status": "K1 hung at 22:48 under separate stereo run; untouched by us; staged for tomorrow",
+    "exact_feature_set": [
+      "brush-render Vulkan/wgpu fwd+bwd + patched STBN empty-tile compaction",
+      "Burn Adam + masked RGB L1 + explicit device.sync() timers",
+      "SH0/SH1 + STBN density + Gaussian sweep",
+      "GPU-only thermal stop guard (gpuss*/gpu*, >=89 C abort, ignores 92-95 C CPU idle)",
+      "Zero Rerun/LPIPS/image/tokio/clap/CUDA"
+    ]
   },
   "best_numbers": {
     "live_15hz_rtx5090_balanced50k_psnr_db": 33.83,
@@ -49,6 +56,33 @@
     "sog_final_50k_compression_ratio": 4.212,
     "sog_live_growing_33batches_compression_ratio": 2.184,
     "k1_adreno_est_ms_15k": 39.0,
-    "k1_adreno_est_steps_per_s_15pct_82_86C": 3.85
+    "k1_adreno_est_steps_per_s_15pct_82_86C": 3.85,
+    "headline_94ee_15hz_rtx5090_sps": 564.9,
+    "headline_94ee_15hz_rtx5090_lat_med_ms": 4.8,
+    "headline_94ee_15hz_rtx5090_lat_p95_ms": 39.1,
+    "headline_94ee_15hz_rtx5090_psnr_db": 34.19,
+    "headline_94ee_15hz_gtx1080ti_sps": 229.1,
+    "headline_94ee_15hz_gtx1080ti_lat_med_ms": 12.4,
+    "headline_94ee_15hz_gtx1080ti_lat_p95_ms": 41.8,
+    "headline_94ee_15hz_gtx1080ti_psnr_db": 34.11,
+    "headline_94ee_15hz_rtx3060_sps": 133.0,
+    "headline_94ee_15hz_rtx3060_lat_med_ms": 19.4,
+    "headline_94ee_15hz_rtx3060_lat_p95_ms": 96.0,
+    "headline_94ee_15hz_rtx3060_psnr_db": 33.63,
+    "headline_94ee_15hz_m4_metal_sps": 100.5,
+    "headline_94ee_15hz_m4_metal_lat_med_ms": 30.4,
+    "headline_94ee_15hz_m4_metal_lat_p95_ms": 52.5,
+    "headline_94ee_15hz_m4_metal_psnr_db": 33.76,
+    "m4_metal_94ee_vs_1388_25k_speedup_x": 2.81,
+    "m4_concurrency_30hz_slam_fps": 30.0,
+    "m4_concurrency_30hz_splat_sps": 81.7,
+    "m4_concurrency_saturated_slam_fps": 555.4,
+    "m4_concurrency_saturated_splat_sps": 156.0,
+    "loop_closure_k1_immediate_gain_db": 0.82,
+    "loop_closure_tumvi_immediate_gain_db": 0.81,
+    "loop_closure_apply_ms_50k": 2.65,
+    "compact_live_rrd_50k_sh1_mb": 26.52,
+    "compact_live_rrd_25k_sh0_headline_mb": 5.92,
+    "compact_live_rrd_vs_raw_ratio": 18.22
   }
 }
