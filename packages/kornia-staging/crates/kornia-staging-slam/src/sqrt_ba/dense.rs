@@ -590,6 +590,61 @@ unsafe fn accum_offdiag_simd<const TILES: usize>(
     }
 }
 
+// Process two adjacent six-DoF poses per vector. The two poses are contiguous
+// in the packed rows but may be separated by velocity/bias columns in H.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx512f")]
+unsafe fn accumulate_pose_pair(
+    rows: &[f32],
+    stride: usize,
+    columns: &[usize],
+    n: usize,
+    h: &mut [f32],
+    b: &mut [f32],
+    pi: usize,
+) {
+    use std::arch::x86_64::*;
+    let i = pi * 6;
+    let mut j = i;
+    while j < columns.len() {
+        let pair = j + 12 <= columns.len();
+        let mask = if pair { 0xfff } else { 0x3f };
+        let mut acc = [_mm512_setzero_ps(); 6];
+        let mut rhs = _mm512_setzero_ps();
+        for row in rows.chunks_exact(stride) {
+            let p = row.as_ptr();
+            let x = _mm512_maskz_loadu_ps(mask, p.add(j));
+            if j == i {
+                let r = _mm512_set1_ps(*p.add(columns.len()));
+                rhs = _mm512_add_ps(rhs, _mm512_mul_ps(r, x));
+            }
+            for (k, sum) in acc.iter_mut().enumerate() {
+                let y = _mm512_set1_ps(*p.add(i + k));
+                *sum = _mm512_add_ps(*sum, _mm512_mul_ps(y, x));
+            }
+        }
+        if j == i {
+            let dst = b.as_mut_ptr();
+            let sum = _mm512_add_ps(_mm512_maskz_loadu_ps(0x3f, dst), rhs);
+            _mm512_mask_storeu_ps(dst, 0x3f, sum);
+        }
+        let first = columns[j];
+        for (k, sum) in acc.into_iter().enumerate() {
+            // Upper triangle is overwritten by mirror_lower_to_upper.
+            let dst = h.as_mut_ptr().add(k * n + first);
+            let v = _mm512_add_ps(_mm512_maskz_loadu_ps(0x3f, dst), sum);
+            _mm512_mask_storeu_ps(dst, 0x3f, v);
+            if pair {
+                let dst = h.as_mut_ptr().add(k * n + columns[j + 6] - 6);
+                let v = _mm512_add_ps(_mm512_maskz_loadu_ps(0xfc0, dst), sum);
+                _mm512_mask_storeu_ps(dst, 0xfc0, v);
+            }
+        }
+        j += 12;
+    }
+}
+
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
@@ -603,6 +658,10 @@ unsafe fn accumulate_pose6_simd_f32(
     pi: usize,
 ) {
     use kornia_staging_algebra::linalg::simd::F32x8;
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f") {
+        return accumulate_pose_pair(rows, stride, columns, n, h, b, pi);
+    }
     let (live, num_poses) = (columns.len(), columns.len() / 6);
     let (h_ptr, b_ptr) = (h.as_mut_ptr(), b.as_mut_ptr());
     let (base_i, off_i) = (*columns.get_unchecked(pi * 6), pi * 6);

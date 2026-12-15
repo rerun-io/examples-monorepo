@@ -142,7 +142,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             return Ok(Err(FrameUpdateDecline::PriorOrdersState));
         }
 
-        let mut lm: Vec<LmIteration<S>> = Vec::new();
+        let mut lm: Vec<LmIteration<S>> = Vec::with_capacity(4);
         let mut timings: StageTimings = StageTimings::default();
         let options: LandmarkBlockOptions<S> = LandmarkBlockOptions {
             huber_parameter: ba.huber_thresh,

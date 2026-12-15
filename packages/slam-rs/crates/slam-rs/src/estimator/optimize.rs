@@ -49,7 +49,8 @@ const MAX_SOLVE_ATTEMPTS: u32 = 3;
 pub(super) struct OptimizeScratch<S: Scalar> {
     /// The dense accumulator and per-landmark transpose scratch.
     pub(super) dense: DenseSystem<S>,
-    /// Reused double-precision storage for the scaled, damped normal matrix.
+    /// Frozen prior normal matrix, refreshed on the first assembly of each frame.
+    prior_h: DMatrix<S>,
     /// The increment [`damped_solve`] writes and the loop then negates.
     pub(super) increment: DVector<S>,
 }
@@ -61,6 +62,7 @@ impl<S: Scalar> Default for OptimizeScratch<S> {
     fn default() -> Self {
         Self {
             dense: DenseSystem::default(),
+            prior_h: DMatrix::zeros(0, 0),
             increment: DVector::zeros(0),
         }
     }
@@ -174,6 +176,9 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             return Ok((lm, LmTermination::NotStarted, timings));
         }
         self.opt_started = true;
+        // Most windows use five trials. Reserve the usual eight-step budget
+        // once, while leaving larger configured budgets free to grow.
+        lm.reserve(8);
 
         let imu_lin: ImuLinData<S> = self.imu_lin_data();
         // Borrow estimator fields separately so the linearizer can mutate `ba` while
@@ -190,6 +195,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         } = *self;
         let OptimizeScratch {
             ref mut dense,
+            ref mut prior_h,
             ref mut increment,
         } = *scratch;
 
@@ -249,7 +255,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         let accel_bias_weight: Vector3<S> = imu_lin.accel_bias_weight_sqrt.map(|w| w * w);
 
         let mut it: i32 = 0;
-        let mut prior_h: Option<DMatrix<S>> = None;
+        let mut prior_ready = false;
         let mut termination: Option<LmTermination> = None;
 
         while it <= config.vio_max_iterations && termination.is_none() {
@@ -271,16 +277,19 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             };
             let (h, b) = lqr.get_dense_h_b_into_with_pool(ba, &without_prior, dense, pool)?;
             let width = marg_data.order.total_size();
-            let frozen = if let Some(frozen) = &prior_h {
+            if prior_ready {
                 let delta = ba.compute_delta(&marg_data.order)?;
                 crate::ba_base::marg_prior(marg_data, &delta)?.add_rhs(b);
-                frozen
             } else {
-                let mut frozen = DMatrix::zeros(width, width);
-                ba.linearize_marg_prior(marg_data, &aom, &mut frozen, b)?;
-                prior_h.insert(frozen)
-            };
-            h.view_mut((0, 0), (width, width)).add_assign(frozen);
+                if prior_h.nrows() == width {
+                    prior_h.fill(S::zero());
+                } else {
+                    *prior_h = DMatrix::zeros(width, width);
+                }
+                ba.linearize_marg_prior(marg_data, &aom, prior_h, b)?;
+                prior_ready = true;
+            }
+            h.view_mut((0, 0), (width, width)).add_assign(&*prior_h);
             // The reduced system is the ordering's: every `(idx, size)` in
             // `aom` is a block of it, and every frame of the two maps has
             // an entry, because `aom` was built from those maps above and

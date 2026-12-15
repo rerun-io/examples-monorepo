@@ -312,3 +312,42 @@ fn single_input_batch_equals_track_and_checks_before_mutation() {
         assert_eq!(slots, [0]);
     }
 }
+
+#[test]
+fn matching_keeps_destination_order_when_reusing_plans() {
+    let scene = fixture(0.6, -0.4, 3);
+    let ids: Vec<_> = (0..scene.positions.len() as u64).collect();
+    let next = [scene.prev.clone(), scene.next.clone(), scene.prev.clone()];
+    let guesses = [scene.transforms.clone(), scene.transforms.clone()];
+    let mut cpu = tracker(ids.len(), 3, 4);
+    let mut patches = cpu.make_patches().unwrap();
+    for count in [2, 1, 2] {
+        let mut slots = vec![usize::MAX; count];
+        cpu.submit_batch(
+            std::slice::from_ref(&scene.prev),
+            &next,
+            TrackPhase::Matching {
+                ids: &ids,
+                positions: &scene.positions,
+                destinations: &guesses[..count],
+            },
+            &mut patches,
+            &mut slots,
+        )
+        .unwrap();
+        cpu.collect().unwrap();
+        for (index, slot) in slots.into_iter().enumerate() {
+            let mut expected = FlowResult::default();
+            plan(ids.len(), 3, 1)
+                .track(
+                    &scene.prev,
+                    &next[index + 1],
+                    &scene.patches,
+                    &guesses[index],
+                    &mut expected,
+                )
+                .unwrap();
+            assert_eq!(cpu.result(slot), &expected);
+        }
+    }
+}

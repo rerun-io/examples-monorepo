@@ -87,9 +87,9 @@ unsafe fn update_panel(a: *mut f64, n: usize, j: usize) {
         }
         for k in 0..j {
             let src = a.add(k * n);
-            // k < j <= n-4, so a full load may extend into the next
-            // column, but always remains inside this n by n allocation.
-            let x: [_; 3] = std::array::from_fn(|i| _mm512_loadu_pd(src.add(row + i * 8)));
+            let x: [_; 3] = std::array::from_fn(|i| {
+                _mm512_maskz_loadu_pd(masks[i], src.add(row).wrapping_add(i * 8))
+            });
             for (t, col) in acc.iter_mut().enumerate() {
                 let c = _mm512_set1_pd(*src.add(j + t));
                 for (v, x) in col.iter_mut().zip(x) {
@@ -259,6 +259,40 @@ fn with_cholesky_scratch(
     }
 }
 
+// Scale eight rows per divide. Read both triangles because fixed poses can
+// have zeroed rows but nonzero columns. Keep the scalar rounding order.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx512f,avx2")]
+unsafe fn scale_lower_f32(h: *const f32, scales: &[f64], lower: &mut [f64]) {
+    use std::arch::x86_64::*;
+    let n = scales.len();
+    let stride = _mm256_mullo_epi32(
+        _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+        _mm256_set1_epi32(n as i32),
+    );
+    for col in 0..n {
+        let inv = 1.0 / scales[col];
+        let mut row = col + 1;
+        while row + 8 <= n {
+            let a = _mm512_cvtps_pd(_mm256_loadu_ps(h.add(col * n + row)));
+            let b = _mm512_cvtps_pd(_mm256_i32gather_ps::<4>(h.add(row * n + col), stride));
+            let sym = _mm512_mul_pd(_mm512_add_pd(a, b), _mm512_set1_pd(0.5));
+            let x = _mm512_div_pd(
+                _mm512_mul_pd(sym, _mm512_set1_pd(inv)),
+                _mm512_loadu_pd(scales.as_ptr().add(row)),
+            );
+            _mm512_storeu_pd(lower.as_mut_ptr().add(col * n + row), x);
+            row += 8;
+        }
+        while row < n {
+            let sym = 0.5 * (f64::from(*h.add(col * n + row)) + f64::from(*h.add(row * n + col)));
+            lower[col * n + row] = sym * inv / scales[row];
+            row += 1;
+        }
+    }
+}
+
 fn scaled_cholesky<S: Scalar>(
     h_slice: &[S],
     b_slice: &[S],
@@ -276,13 +310,30 @@ fn scaled_cholesky<S: Scalar>(
         lower[i * size + i] = diag_val / (s * s);
         rhs[i] = b_slice[i].to_f64() / s;
     }
-    for col in 0..size {
-        let (inv_sc, col_off) = (1.0 / inv_scales[col], col * size);
-        for row in (col + 1)..size {
-            let sym = 0.5 * (h_slice[col_off + row].to_f64() + h_slice[row * size + col].to_f64());
-            lower[col_off + row] = sym * inv_sc / inv_scales[row];
+    let scale = |lower: &mut [f64]| {
+        for col in 0..size {
+            let (inv_sc, col_off) = (1.0 / inv_scales[col], col * size);
+            for row in (col + 1)..size {
+                let sym =
+                    0.5 * (h_slice[col_off + row].to_f64() + h_slice[row * size + col].to_f64());
+                lower[col_off + row] = sym * inv_sc / inv_scales[row];
+            }
         }
+    };
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    if (32..=512).contains(&size)
+        && std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>()
+        && std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: f32 square input checked by caller, 7 * size fits i32.
+        unsafe { scale_lower_f32(h_slice.as_ptr().cast(), inv_scales, lower) };
+    } else {
+        scale(lower);
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    scale(lower);
     if !cholesky_solve_in_place(lower, rhs, size) {
         return false;
     }
@@ -361,6 +412,34 @@ pub fn solve_scaled_damped<S: Scalar>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scaled_f32_solve_matches_widened_inputs_across_vector_tails() {
+        for n in 31..=40 {
+            // Unequal triangles exercise symmetrization. A power of two keeps
+            // the damping product identical before and after widening.
+            let h = DMatrix::from_fn(n, n, |i, j| {
+                if i == j {
+                    2.0 + i as f32
+                } else {
+                    (i + 2 * j) as f32 * 0.0001
+                }
+            });
+            let b = DVector::from_fn(n, |i, _| (i as f32 - 6.0) * 0.5);
+            let mut expected = DVector::zeros(n);
+            let mut actual = DVector::zeros(n);
+            solve_scaled_damped(
+                &h.map(f64::from),
+                &b.map(f64::from),
+                0.125,
+                0.0,
+                &mut expected,
+            )
+            .unwrap();
+            solve_scaled_damped(&h, &b, 0.125, 0.0, &mut actual).unwrap();
+            assert_eq!(actual, expected.map(|v| v as f32));
+        }
+    }
+
     #[test]
     fn panel_tails_match_scalar_cholesky() {
         for n in [32, 33, 58, 75, 87, 96] {
