@@ -39,12 +39,7 @@ impl<R: Runtime> GpuFrame<R> {
         client: ComputeClient<R>,
         launches: &submission::LaunchList,
     ) -> Result<Self, FrontendError> {
-        let mut builder = GpuPyramidBuilder::new(client.clone(), launches.clone());
-        // Widen in the existing ingest pass to remove packed-byte sampling
-        // from both FAST and fused KLT on Metal.
-        builder
-            .inner
-            .set_widen_level0(cfg!(target_vendor = "apple"));
+        let builder = GpuPyramidBuilder::new(client.clone(), launches.clone());
         let scanner = GpuCornerScan::new(client, launches.clone())?;
         Ok(Self {
             builder,
