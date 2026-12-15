@@ -2923,6 +2923,7 @@ sysroot_linux-aarch64 = "2.34.*"
 
 [feature.robocap-cross.activation.env]
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "aarch64-conda-linux-gnu-gcc"
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-Wl,--build-id=sha1"
 CC_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-gcc"
 CXX_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-g++"
 
