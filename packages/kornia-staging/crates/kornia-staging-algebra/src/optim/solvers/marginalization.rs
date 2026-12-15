@@ -331,7 +331,11 @@ fn reduce_stacked<S: Scalar>(
             }
         }
     }
-    let all_finite: bool = q2jp.iter().all(|v| v.is_finite());
+    // A branch per coefficient inhibits vectorization of this full matrix scan.
+    let all_finite = q2jp
+        .as_slice()
+        .iter()
+        .fold(true, |finite, v| finite & v.is_finite());
 
     let finite_system = all_finite && q2r.iter().all(|v| v.is_finite());
     let mut col_spans: Vec<(usize, usize)> = if all_finite && rows > 0 {

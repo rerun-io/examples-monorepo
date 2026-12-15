@@ -195,13 +195,18 @@ impl<S: Scalar> LandmarkQr<S> {
                 if remaining_rows == 0 {
                     continue;
                 }
-                let (tau, _beta) = make_householder_unchecked(
-                    &compact[(lm_col + k) * self.num_rows + k
-                        ..(lm_col + k) * self.num_rows + k + remaining_rows],
-                    work,
-                );
+                let start = (lm_col + k) * self.num_rows + k;
+                let column = &compact[start..start + remaining_rows];
+                // Constant lengths let LLVM vectorize both normalization passes on short tracks.
+                macro_rules! axis {
+                    ($($n:literal),*) => { match remaining_rows {
+                        $($n => make_householder_unchecked(&column[..$n], &mut work[..$n]),)*
+                        _ => make_householder_unchecked(column,work),
+                    } };
+                }
+                let (tau, _) = axis!(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
                 let axis = &work[..remaining_rows];
-                if !axis.iter().all(|value| value.is_finite()) {
+                if !axis.iter().fold(true, |ok, value| ok & value.is_finite()) {
                     return false;
                 }
                 apply_householder_unchecked(

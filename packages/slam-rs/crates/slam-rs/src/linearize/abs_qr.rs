@@ -557,6 +557,8 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         let slots: &[usize] = &self.landmark_slots;
         let landmarks = estimator.lmdb.landmarks();
         let rel_pose_lin: &[RelPoseLin<S>] = &self.rel_pose_lin;
+        let pack = inputs.used_frames.is_none()
+            && kornia_staging_algebra::linalg::simd::has_f32_simd::<S>();
         let linearize = |index: usize, block: &mut LandmarkBlock<S>| {
             let lm_id = ids[index];
             let slot = slots[index];
@@ -572,6 +574,9 @@ impl<S: Scalar> LinearizationAbsQR<S> {
             let valid = !block.is_numerical_failure();
             if also_qr {
                 block.perform_qr(&lb_options)?;
+                if pack {
+                    block.pack_dense_rows();
+                }
             }
             Ok::<_, LinearizeError>((contribution, valid))
         };
@@ -615,7 +620,13 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         eliminate_blocks(
             &mut self.landmark_blocks,
             pool.and_then(WorkPool::thread_pool),
-            |block| block.perform_qr(&options),
+            |block| {
+                block.perform_qr(&options)?;
+                if kornia_staging_algebra::linalg::simd::has_f32_simd::<S>() {
+                    block.pack_dense_rows();
+                }
+                Ok(())
+            },
         )
     }
 
@@ -708,8 +719,9 @@ impl<S: Scalar> LinearizationAbsQR<S> {
 
         matrix.clear();
         matrix.resize(cells, S::zero());
-        residual.clear();
+        // Landmark and prior residuals are overwritten. Only IMU rows accumulate.
         residual.resize(total_size, S::zero());
+        residual[imu_start_idx..marg_start_idx].fill(S::zero());
         let mut q2jp = DMatrix::from_vec(total_size, poses_size, matrix);
         let mut q2r = DVector::from_vec(residual);
 

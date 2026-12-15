@@ -64,6 +64,7 @@ struct BlockObservation<S: Scalar> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LandmarkBlock<S: Scalar> {
     compact: Vec<S>,
+    packed: Vec<S>,
     full: Option<DMatrix<S>>,
     observations: Vec<BlockObservation<S>>,
     qr: LandmarkQr<S>,
@@ -170,10 +171,16 @@ impl<S: Scalar> LandmarkBlock<S> {
                 frame_id: host.frame_id,
             })?;
 
-        let (mut observations, mut active_cols, mut compact) = match previous {
-            Some(old) => (old.observations, old.qr.into_active_columns(), old.compact),
-            None => (Vec::new(), Vec::new(), Vec::new()),
+        let (mut observations, mut active_cols, mut compact, mut packed) = match previous {
+            Some(old) => (
+                old.observations,
+                old.qr.into_active_columns(),
+                old.compact,
+                old.packed,
+            ),
+            None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
         };
+        packed.clear();
         observations.clear();
         observations.reserve(lm.obs.len());
         active_poses.clear();
@@ -249,6 +256,7 @@ impl<S: Scalar> LandmarkBlock<S> {
         compact.resize(qr.rows() * qr.compact_columns(), S::zero());
         Ok(Self {
             compact,
+            packed,
             full: None,
             observations,
             qr,
@@ -269,6 +277,7 @@ impl<S: Scalar> LandmarkBlock<S> {
         options: &LandmarkBlockOptions<S>,
     ) -> Result<S, LinearizeError> {
         self.full = None;
+        self.packed.clear();
         // Allocation and rebuild already cleared every coefficient.
         if self.state != LandmarkBlockState::Allocated {
             self.compact.fill(S::zero());
@@ -344,7 +353,7 @@ impl<S: Scalar> LandmarkBlock<S> {
             }
 
             // zeroed, never fatal.
-            if !same_image && !d_res_d_xi.iter().all(|v| v.is_finite()) {
+            if !same_image && !d_res_d_xi.iter().fold(true, |ok, v| ok & v.is_finite()) {
                 log::warn!(
                     "d_res_d_xi is not valid, lm = Landmark(id={:?}, host_kf_id={:?})",
                     self.lm_id,
@@ -352,7 +361,7 @@ impl<S: Scalar> LandmarkBlock<S> {
                 );
                 d_res_d_xi.fill(S::zero());
             }
-            if !self.is_fixed && !d_res_d_p.iter().all(|v| v.is_finite()) {
+            if !self.is_fixed && !d_res_d_p.iter().fold(true, |ok, v| ok & v.is_finite()) {
                 log::warn!(
                     "d_res_d_p is not valid, lm = Landmark(id={:?}, host_kf_id={:?})",
                     self.lm_id,
@@ -566,10 +575,20 @@ impl<S: Scalar> LandmarkBlock<S> {
         0..self.qr.pose_columns()
     }
 
+    pub(super) fn pack_dense_rows(&mut self) {
+        if self.full.is_none() {
+            DenseBlock::new_compact(&self.qr, &self.compact)
+                .undamped()
+                .pack_rows(&mut self.packed);
+        }
+    }
+
     pub(super) fn dense_block(&self) -> DenseBlock<'_, S> {
         match &self.full {
             Some(full) => DenseBlock::new(&self.qr, full.as_slice()),
-            None => DenseBlock::new_compact(&self.qr, &self.compact).undamped(),
+            None => DenseBlock::new_compact(&self.qr, &self.compact)
+                .undamped()
+                .with_packed_rows(&self.packed),
         }
     }
 

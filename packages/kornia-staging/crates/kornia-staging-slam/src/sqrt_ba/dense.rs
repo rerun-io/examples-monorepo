@@ -9,6 +9,7 @@ const LANES: usize = 8;
 pub struct DenseBlock<'a, S: Scalar> {
     qr: &'a LandmarkQr<S>,
     storage: &'a [S],
+    packed: &'a [S],
     compact: bool,
     undamped: bool,
 }
@@ -22,6 +23,7 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
         Self {
             qr,
             storage,
+            packed: &[],
             compact: false,
             undamped: false,
         }
@@ -35,6 +37,7 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
         Self {
             qr,
             storage,
+            packed: &[],
             compact: true,
             undamped: false,
         }
@@ -44,8 +47,37 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
     /// export retains them to preserve its row alignment.
     #[must_use]
     pub fn undamped(mut self) -> Self {
+        self.packed = &[];
         self.undamped = true;
         self
+    }
+
+    /// Pack Q2 before the QR worker releases the block. Empty rows request checked assembly.
+    pub fn pack_rows(&self, rows: &mut Vec<S>) {
+        rows.clear();
+        if self
+            .fill_rows_checked(self.qr.active_columns(), rows)
+            .is_none()
+        {
+            rows.clear();
+        }
+    }
+    /// Reuse finite rows produced by `pack_rows` on this unchanged block.
+    #[must_use]
+    pub fn with_packed_rows(mut self, rows: &'a [S]) -> Self {
+        if !rows.is_empty() {
+            let height = if self.undamped {
+                self.rows().saturating_sub(3)
+            } else {
+                self.rows()
+            };
+            assert_eq!(rows.len(), height * self.packed_stride());
+            self.packed = rows;
+        }
+        self
+    }
+    fn packed_stride(&self) -> usize {
+        (self.qr.active_columns().len() + 1).div_ceil(LANES) * LANES
     }
     #[inline]
     fn q2(&self, row: usize, column: usize) -> S {
@@ -516,17 +548,13 @@ unsafe fn fill_compact_f32_transpose(
         slot += 1;
     }
 
-    // Write residual column and zero padding lanes `(live + 1)..stride` per row.
+    // Padded lanes never scatter. Reused buffers already contain initialized values.
     let res_ptr = src_base.add(res_col * col_stride);
-    let pad = stride - (live + 1);
     for r in 0..nrows {
         let v = *res_ptr.add(r);
         nonfinite |= (v.to_bits() & EXP_MASK) == EXP_MASK;
         let dp = dst_base.add(r * stride + live);
         *dp = v;
-        for p in 1..=pad {
-            *dp.add(p) = 0.0;
-        }
     }
     !nonfinite
 }
@@ -546,6 +574,18 @@ fn is_pose6_blocked(columns: &[usize]) -> bool {
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
 unsafe fn add_f32x8_6(dst: *mut f32, v: kornia_staging_algebra::linalg::simd::F32x8) {
     let tmp = v.to_array();
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // The next two lanes can belong to a different pose or fall outside H.
+        vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), vld1q_f32(tmp.as_ptr())));
+        let tail = dst.add(4);
+        vst1_f32(
+            tail,
+            vadd_f32(vld1_f32(tail), vld1_f32(tmp.as_ptr().add(4))),
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
     for (k, &val) in tmp.iter().enumerate().take(6) {
         *dst.add(k) += val;
     }
@@ -630,12 +670,14 @@ unsafe fn accumulate_pose_pair(
             _mm512_mask_storeu_ps(dst, 0x3f, sum);
         }
         let first = columns[j];
+        let adjacent = pair && columns[j + 6] == first + 6;
+        let first_mask = if adjacent { 0xfff } else { 0x3f };
         for (k, sum) in acc.into_iter().enumerate() {
             // Upper triangle is overwritten by mirror_lower_to_upper.
             let dst = h.as_mut_ptr().add(k * n + first);
-            let v = _mm512_add_ps(_mm512_maskz_loadu_ps(0x3f, dst), sum);
-            _mm512_mask_storeu_ps(dst, 0x3f, v);
-            if pair {
+            let v = _mm512_add_ps(_mm512_maskz_loadu_ps(first_mask, dst), sum);
+            _mm512_mask_storeu_ps(dst, first_mask, v);
+            if pair && !adjacent {
                 let dst = h.as_mut_ptr().add(k * n + columns[j + 6] - 6);
                 let v = _mm512_add_ps(_mm512_maskz_loadu_ps(0xfc0, dst), sum);
                 _mm512_mask_storeu_ps(dst, 0xfc0, v);
@@ -705,13 +747,17 @@ unsafe fn accumulate_chunk_simd_f32(
 ) -> bool {
     for block in chunk {
         let columns = block.qr.active_columns();
-        let Some(stride) = block.fill_rows_checked(columns, rows) else {
+        let (packed, stride) = if !block.packed.is_empty() {
+            (block.packed, block.packed_stride())
+        } else if let Some(stride) = block.fill_rows_checked(columns, rows) {
+            (rows.as_slice(), stride)
+        } else {
             return false;
         };
         if is_pose6_blocked(columns) {
             for (pi, pose) in columns.chunks_exact(6).enumerate() {
                 accumulate_pose6_simd_f32(
-                    rows,
+                    packed,
                     stride,
                     columns,
                     n,
@@ -802,33 +848,43 @@ fn reduce_pose_panels(
         bt = rest_b;
         end = base + 6;
     }
-    if transposed.len() < blocks.len() {
+    // A few hosts account for most of the work. Schedule them early.
+    jobs.sort_unstable_by_key(|(panel, _, _)| std::cmp::Reverse(panel.len()));
+    let cached = blocks
+        .iter()
+        .all(|b| !b.packed.is_empty() || (b.undamped && b.rows() <= 3));
+    if !cached && transposed.len() < blocks.len() {
         transposed.resize_with(blocks.len(), Default::default);
     }
     let ok = pool.install(|| {
-        if !blocks
-            .par_iter()
-            .zip(transposed.par_iter_mut())
-            .with_min_len(8)
-            .all(|(block, (rows, stride))| {
-                let Some(s) = block.fill_rows_checked(block.qr.active_columns(), rows) else {
-                    return false;
-                };
-                *stride = s;
-                true
-            })
+        if !cached
+            && !blocks
+                .par_iter()
+                .zip(transposed.par_iter_mut())
+                .with_min_len(8)
+                .all(|(block, (rows, stride))| {
+                    let Some(s) = block.fill_rows_checked(block.qr.active_columns(), rows) else {
+                        return false;
+                    };
+                    *stride = s;
+                    true
+                })
         {
             return false;
         }
         jobs.into_par_iter().for_each(|(panel, hp, bp)| {
             for &(i, pi) in panel {
-                let (rows, stride) = &transposed[i];
+                let (rows, stride) = if cached {
+                    (blocks[i].packed, blocks[i].packed_stride())
+                } else {
+                    (transposed[i].0.as_slice(), transposed[i].1)
+                };
                 // SAFETY: SIMD checked by caller. Each panel spans six disjoint
                 // columns, and every active row belongs to a validated pose.
                 unsafe {
                     accumulate_pose6_simd_f32(
                         rows,
-                        *stride,
+                        stride,
                         blocks[i].qr.active_columns(),
                         n,
                         hp,
@@ -841,7 +897,22 @@ fn reduce_pose_panels(
         true
     });
     if ok {
-        mirror_lower_to_upper(h, n);
+        // Velocity and bias columns are still zero. Touch only pose tiles.
+        for (base, panel) in panels.iter().enumerate() {
+            if panel.is_empty() {
+                continue;
+            }
+            for (other, peers) in panels.iter().enumerate().skip(base) {
+                if peers.is_empty() {
+                    continue;
+                }
+                for row in other..other + 6 {
+                    for col in base..(base + 6).min(row) {
+                        h[row * n + col] = h[col * n + row];
+                    }
+                }
+            }
+        }
     }
     ok
 }
@@ -1255,6 +1326,19 @@ mod tests {
             .map(|(q, d)| DenseBlock::new_compact(q, d))
             .collect();
         check_reduce_blocks(width, &blocks);
+        let mut packed = vec![Vec::new(); blocks.len()];
+        let cached: Vec<_> = blocks
+            .iter()
+            .copied()
+            .zip(&mut packed)
+            .map(|(b, rows)| {
+                b.pack_rows(rows);
+                b.with_packed_rows(rows)
+            })
+            .collect();
+        check_reduce_blocks(width, &cached);
+        let large: Vec<_> = cached.iter().copied().cycle().take(208).collect();
+        check_reduce_blocks(width, &large);
         // Windows below the four-chunk boundary must preserve the single left fold.
         let repeated: Vec<_> = blocks.iter().copied().cycle().take(199).collect();
         let pool = rayon::ThreadPoolBuilder::new()
