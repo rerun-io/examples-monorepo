@@ -803,6 +803,7 @@ unsafe fn accumulate_chunk_simd_f32(
         };
         if is_pose6_blocked(columns) {
             #[allow(
+                unknown_lints,
                 clippy::chunks_exact_to_as_chunks,
                 reason = "as_chunks changes the x86_64 release loop"
             )]
@@ -880,6 +881,7 @@ fn reduce_pose_panels(
             return false;
         }
         #[allow(
+            unknown_lints,
             clippy::chunks_exact_to_as_chunks,
             reason = "as_chunks changes the x86_64 release loop"
         )]

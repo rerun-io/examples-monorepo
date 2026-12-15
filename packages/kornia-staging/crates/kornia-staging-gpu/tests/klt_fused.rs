@@ -73,7 +73,7 @@ fn packed_temporal_and_stereo_warps_match_cpu() {
         let mut expected = FlowResult::with_capacity(n);
         cpu.track(&prev, &next, &patches, &guesses, &mut expected)
             .unwrap();
-        assert!(expected.len() > 0 && expected.len() < n);
+        assert!(!expected.is_empty() && expected.len() < n);
 
         let bytes = bytes::Bytes::from(bytes);
         let mut pyramids = images
