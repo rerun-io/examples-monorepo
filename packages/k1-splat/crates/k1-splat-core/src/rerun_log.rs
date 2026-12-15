@@ -1,5 +1,6 @@
 //! One snapshot per completed batch.
 use crate::dataset::{DatasetManifest, LoadedFrame, mat4_from_row_major};
+use crate::sog::Scene;
 use anyhow::Result;
 use brush_render::gaussian_splats::Splats;
 use rerun::{Pinhole, Quaternion, RecordingStream, Scalars, Transform3D};
@@ -15,6 +16,11 @@ pub async fn snapshot(
     map: &Splats,
     step_ms: f64,
 ) -> Result<()> {
+    log_frame(rec, m, f)?;
+    log_training(rec, map, step_ms).await
+}
+
+pub fn log_frame(rec: &RecordingStream, m: &DatasetManifest, f: &LoadedFrame) -> Result<()> {
     rec.set_time_sequence("frame", f.record.seq_index as i64);
     rec.log(
         "world/camera",
@@ -65,6 +71,10 @@ pub async fn snapshot(
         "world/camera/stereo/depth",
         &rerun::DepthImage::from_gray16(bytes, [f.depth_width, f.depth_height]).with_meter(1000.),
     )?;
+    Ok(())
+}
+
+async fn log_training(rec: &RecordingStream, map: &Splats, step_ms: f64) -> Result<()> {
     let transforms = map
         .transforms
         .val()
@@ -104,5 +114,85 @@ pub async fn snapshot(
     rec.log("world/map", &splats)?;
     rec.log("training/splats", &Scalars::single(map.num_splats() as f64))?;
     rec.log("training/step_ms", &Scalars::single(step_ms))?;
+    Ok(())
+}
+
+const MAP: &str = "world/map/splats";
+
+#[derive(serde::Serialize)]
+pub struct SogCompressionStats {
+    pub splats: usize,
+    pub raw_bytes: u64,
+    pub sog_bytes: u64,
+    pub compression_ratio: f64,
+}
+
+fn gaussian_rows(
+    scene: &Scene<'_>,
+    rows: impl Iterator<Item = usize> + Clone,
+) -> rerun::GaussianSplats3D {
+    rerun::GaussianSplats3D::new(rows.clone().map(|i| scene.means[i]))
+        .with_scales(rows.clone().map(|i| scene.scales[i].map(f32::exp)))
+        .with_quaternions(rows.clone().map(|i| {
+            let [w, x, y, z] = scene.rotation(i);
+            Quaternion::from_xyzw([x, y, z, w])
+        }))
+        .with_colors(rows.map(|i| {
+            let [r, g, b] = scene.sh[i * scene.stride]
+                .map(|x| ((0.5 + 0.2820948 * x).clamp(0., 1.) * 255.).round() as u8);
+            rerun::Color::from_unmultiplied_rgba(r, g, b, scene.alpha(i))
+        }))
+}
+
+/// Full native rows including all non-DC coefficients supported by Rerun.
+pub fn log_splats_raw_gaussian(rec: &RecordingStream, scene: &Scene<'_>) -> Result<()> {
+    let mut rows = gaussian_rows(scene, 0..scene.means.len());
+    if scene.degree > 0 {
+        rows = rows
+            .with_spherical_harmonics_degree(scene.degree)
+            .with_sh_coefficients(scene.sh.chunks_exact(scene.stride).map(|sh| {
+                let mut coefficients = [[0.; 3]; 15];
+                coefficients[..sh.len() - 1].copy_from_slice(&sh[1..]);
+                coefficients
+            }));
+    }
+    rec.log_static(MAP, &rows)?;
+    Ok(())
+}
+
+/// One static row containing the canonical payload and a stock-viewer preview.
+pub fn log_splats_sog(rec: &RecordingStream, scene: &Scene<'_>) -> Result<()> {
+    use rerun::external::arrow::array::{StringArray, UInt8Array};
+    use rerun::{AsComponents, ComponentDescriptor, ComponentIdentifier, SerializedComponentBatch};
+    use std::sync::Arc;
+
+    let encoded = scene.encode()?;
+    // Budget about one byte per input splat for native rows. Keep at least
+    // 128 samples for bounds on small scenes, or all rows if smaller.
+    let n = encoded.order.len();
+    let step = n.div_ceil(16_384).max((n / 128).min(48));
+    let preview = gaussian_rows(
+        scene,
+        encoded.order.iter().step_by(step).map(|&i| i as usize),
+    );
+    let mut batches = preview.as_serialized_batches();
+    let descriptor = |field| {
+        let archetype = "SogSplats3D".into();
+        ComponentDescriptor::partial(ComponentIdentifier::from_archetype_field(archetype, field))
+            .with_archetype(archetype)
+    };
+    for (field, value) in [("format", "sog/2"), ("meta", encoded.meta.as_str())] {
+        batches.push(SerializedComponentBatch {
+            descriptor: descriptor(field),
+            array: Arc::new(StringArray::from(vec![value])),
+        });
+    }
+    for (field, bytes) in encoded.planes {
+        batches.push(SerializedComponentBatch {
+            descriptor: descriptor(field),
+            array: Arc::new(UInt8Array::from(bytes)),
+        });
+    }
+    rec.log_serialized_batches(MAP, true, batches)?;
     Ok(())
 }
