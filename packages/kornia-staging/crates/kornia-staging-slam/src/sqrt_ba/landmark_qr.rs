@@ -206,7 +206,7 @@ impl<S: Scalar> LandmarkQr<S> {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         #[allow(unsafe_code)]
         if kornia_staging_algebra::linalg::simd::has_f32_simd::<S>()
-            && (4..=8).contains(&live)
+            && matches!(live, 4 | 6 | 8)
             && cols >= 4
         {
             let stride = (cols + 1).next_multiple_of(8);
