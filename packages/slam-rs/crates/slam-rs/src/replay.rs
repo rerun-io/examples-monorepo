@@ -679,25 +679,13 @@ pub fn run_replay(
         let overlap = vio.overlap_timings();
         overlap_estimator_ns += overlap.estimator_ns;
         overlap_wait_ns += overlap.wait_ns;
-        let add_stage = |acc: &mut crate::estimator::StageTimings,
-                         s: &crate::estimator::StageTimings| {
-            acc.predict_ns += s.predict_ns;
-            acc.keyframe_ns += s.keyframe_ns;
-            acc.optimize_ns += s.optimize_ns;
-            acc.linearize_ns += s.linearize_ns;
-            acc.solver_ns += s.solver_ns;
-            acc.back_substitution_ns += s.back_substitution_ns;
-            acc.error_ns += s.error_ns;
-            acc.marginalize_ns += s.marginalize_ns;
-            acc.measure_ns += s.measure_ns;
-        };
         if let Some(stats) = vio.last_stats() {
-            add_stage(&mut estimator_timings, &stats.timings);
+            estimator_timings += &stats.timings;
             keyframes += usize::from(stats.took_keyframe);
             lm_iters += stats.lm.len();
         }
         if let Some(def) = vio.last_deferred_keyframe() {
-            add_stage(&mut estimator_timings, &def.timings);
+            estimator_timings += &def.timings;
             lm_iters += def.lm.len();
         }
         if let Some(estimate) = &result.pose {

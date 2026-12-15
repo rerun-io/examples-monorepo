@@ -170,29 +170,24 @@ impl<S: Scalar> LandmarkBlock<S> {
         aom: &AbsOrderMap,
         is_fixed: bool,
     ) -> Result<Self, LinearizeError> {
-        Self::allocate_reusing(
-            None,
-            lm_id,
-            lm,
-            aom,
-            is_fixed,
-            &mut Vec::new(),
-            |target, _| {
+        let mut block =
+            Self::allocate_reusing(None, lm, aom, is_fixed, &mut Vec::new(), |target, _| {
                 aom.get(target.frame_id)
                     .map(|(idx, _)| (idx, rel_pose_index(lm.host_kf_id, target)))
-            },
-        )
+            })?;
+        block.lm_id = lm_id;
+        Ok(block)
     }
 
     pub(super) fn allocate_reusing(
         previous: Option<Self>,
-        lm_id: LandmarkId,
         lm: &Landmark<S>,
         aom: &AbsOrderMap,
         is_fixed: bool,
         active_poses: &mut Vec<usize>,
         mut resolve: impl FnMut(TimeCamId, Vector2<S>) -> Option<(usize, Option<usize>)>,
     ) -> Result<Self, LinearizeError> {
+        let lm_id = lm.id;
         let host: TimeCamId = lm.host_kf_id;
         let (abs_h_idx, _) = aom
             .get(host.frame_id)

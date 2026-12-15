@@ -82,6 +82,14 @@ pub trait FrameStages {
 }
 
 /// CPU frame storage. The previous pyramid changes only when a frame commits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PrebuildState {
+    #[default]
+    Empty,
+    Built(i64),
+    Ready,
+}
+
 #[derive(Debug)]
 pub struct CpuStages<
     T: PatchTracker<Pyramid = PyramidPlanU16>,
@@ -90,12 +98,9 @@ pub struct CpuStages<
     builder: CpuPyramidBuilder,
     previous: Vec<PyramidPlanU16>,
     current: Vec<PyramidPlanU16>,
-    // next_t_ns marks a complete speculative build. Only a pixel match
-    // promotes it to prebuilt, consumed once by prepare.
     next_pixels: PackedImages,
     next_dense: DenseFrames,
-    next_t_ns: Option<i64>,
-    prebuilt: bool,
+    prebuild_state: PrebuildState,
     detector: DetectorScratch<S>,
     tracker: T,
     patches: T::Patches,
@@ -117,8 +122,7 @@ where
             current: Vec::new(),
             next_pixels: PackedImages::default(),
             next_dense: DenseFrames::default(),
-            next_t_ns: None,
-            prebuilt: false,
+            prebuild_state: PrebuildState::Empty,
             detector,
             tracker,
             patches,
@@ -139,12 +143,14 @@ where
 
         self.next_pixels.fill_shared(views, half, owner);
         self.next_dense.prepare(views, half, owner);
+        let shift = usize::from(half);
         ensure_pyramid_sizes(
             &self.builder,
             &mut self.current,
-            FrameImages::Packed(&self.next_pixels)
-                .iter()
-                .map(|image| image.size()),
+            views.iter().map(|view| kornia_image::ImageSize {
+                width: view.width >> shift,
+                height: view.height >> shift,
+            }),
             levels,
         )?;
         // Already inside the estimator pool. Keep each camera on one worker
@@ -162,7 +168,7 @@ where
                     Ok(())
                 },
             )?;
-        self.next_t_ns = Some(t_ns);
+        self.prebuild_state = PrebuildState::Built(t_ns);
         Ok(())
     }
 
@@ -173,15 +179,26 @@ where
         half: bool,
         frames: &mut FrameStorage,
     ) -> bool {
-        self.prebuilt =
-            self.next_t_ns.take() == Some(t_ns) && self.next_pixels.matches_views(views, half);
-        if self.prebuilt {
+        let matched = std::mem::take(&mut self.prebuild_state) == PrebuildState::Built(t_ns)
+            && self.next_pixels.matches_views(views, half);
+        self.next_pixels.clear_shared();
+        if matched {
             let FrameStorage::Dense(dense) = frames else {
                 unreachable!("CPU stage receives dense frames")
             };
             std::mem::swap(dense, &mut self.next_dense);
+            self.next_dense.clear_packed_u8();
+            self.prebuild_state = PrebuildState::Ready;
+        } else {
+            self.next_dense.clear_packed_u8();
         }
-        self.prebuilt
+        matched
+    }
+
+    pub(crate) fn discard_lookahead(&mut self) {
+        self.prebuild_state = PrebuildState::Empty;
+        self.next_pixels.clear_shared();
+        self.next_dense.clear_packed_u8();
     }
 }
 
@@ -221,7 +238,7 @@ where
         timings: &mut FlowTimings,
     ) -> Result<(), FrontendError> {
         let mark = std::time::Instant::now();
-        if !std::mem::take(&mut self.prebuilt) {
+        if std::mem::take(&mut self.prebuild_state) != PrebuildState::Ready {
             let FrameImages::Dense(images) = images else {
                 unreachable!("CPU stage receives dense frames")
             };
@@ -298,6 +315,7 @@ where
     }
 
     fn discard(&mut self) {
+        self.discard_lookahead();
         self.tracker.discard();
     }
 }

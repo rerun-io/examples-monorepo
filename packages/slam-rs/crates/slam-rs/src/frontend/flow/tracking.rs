@@ -27,21 +27,21 @@ impl<P: crate::frontend::patterns::ConfiguredPattern>
     pub(crate) fn validate_prediction(&mut self, prediction: &PosePrediction) {
         // If poses changed, validate each projected seed. A motion norm
         // cannot bound projection error near a fisheye image boundary.
-        self.stages
-            .validate_prediction(self.depth_guess, prediction, |rays| {
-                self.passes.iter().enumerate().all(|(camera, pass)| {
-                    let pose_inv = temporal_transform(prediction, self.calib.t_i_c[camera]);
-                    (0..pass.positions.len()).all(|i| {
-                        let expected = temporal_seed(
-                            &self.cameras[camera],
-                            rays[camera][i],
-                            self.depth_guess,
-                            &pose_inv,
-                        );
-                        pass.guesses.translation(i) == expected
-                    })
+        let passes = &self.passes;
+        let cameras = &self.cameras;
+        let calib = &self.calib;
+        let rays = &self.hint_rays;
+        let depth = self.depth_guess;
+        self.stages.validate_prediction(depth, prediction, || {
+            passes.iter().enumerate().all(|(camera, pass)| {
+                let pose_inv = temporal_transform(prediction, calib.t_i_c[camera]);
+                (0..pass.positions.len()).all(|i| {
+                    let expected =
+                        temporal_seed(&cameras[camera], rays[camera][i], depth, &pose_inv);
+                    pass.guesses.translation(i) == expected
                 })
-            });
+            })
+        });
     }
 
     pub(crate) fn prepare_lookahead(&mut self) {
@@ -63,11 +63,9 @@ impl<P: crate::frontend::patterns::ConfiguredPattern>
         // Undistortion depends only on the source frame. Do it while the
         // estimator computes the new depth and IMU state, once for both the
         // speculative projection and its validation.
-        self.stages
-            .hint_rays
-            .resize_with(self.passes.len(), Vec::new);
+        self.hint_rays.resize_with(self.passes.len(), Vec::new);
         for (camera, pass) in self.passes.iter_mut().enumerate() {
-            let rays = &mut self.stages.hint_rays[camera];
+            let rays = &mut self.hint_rays[camera];
             rays.clear();
             pass.ids.clear();
             pass.positions.clear();
@@ -89,7 +87,7 @@ impl<P: crate::frontend::patterns::ConfiguredPattern>
     }
 
     pub(crate) fn presubmit(&mut self, prediction: &PosePrediction, worker: &rayon::ThreadPool) {
-        use crate::frontend::stages::{FrameExecutor, StereoContext};
+        use crate::frontend::stages::FrameExecutor;
         if !self.stereo_eligible() {
             return;
         }
@@ -99,7 +97,7 @@ impl<P: crate::frontend::patterns::ConfiguredPattern>
         let outcome = executor.run(|| {
             for (camera, pass) in self.passes.iter_mut().enumerate() {
                 let pose_inv = temporal_transform(prediction, self.calib.t_i_c[camera]);
-                for (i, ray) in self.stages.hint_rays[camera].iter().enumerate() {
+                for (i, ray) in self.hint_rays[camera].iter().enumerate() {
                     let mut guess = pass.guesses.get(i);
                     guess.translation =
                         temporal_seed(&self.cameras[camera], *ray, self.depth_guess, &pose_inv);
@@ -107,7 +105,7 @@ impl<P: crate::frontend::patterns::ConfiguredPattern>
                 }
             }
             self.stages.presubmit(
-                StereoContext {
+                crate::frontend::stages::StereoContext {
                     cameras: &self.cameras,
                     calib: &self.calib,
                     config: &self.config,

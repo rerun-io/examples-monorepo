@@ -31,9 +31,26 @@ impl<S: Scalar> DenseSystem<S> {
             self.b = DVector::zeros(n);
         }
         let tp = pool.and_then(crate::frontend::parallel::WorkPool::thread_pool);
-        let dense_blocks: Vec<_> = blocks.iter().map(LandmarkBlock::dense_block).collect();
-        self.numerical
-            .reduce_blocks_into(&dense_blocks, &mut self.h, &mut self.b, tp)?;
+        const STACK_CAP: usize = 32;
+        if blocks.is_empty() {
+            self.numerical
+                .reduce_blocks_into(&[], &mut self.h, &mut self.b, tp)?;
+        } else if blocks.len() <= STACK_CAP {
+            let mut stack = [blocks[0].dense_block(); STACK_CAP];
+            for (slot, block) in stack[1..].iter_mut().zip(&blocks[1..]) {
+                *slot = block.dense_block();
+            }
+            self.numerical.reduce_blocks_into(
+                &stack[..blocks.len()],
+                &mut self.h,
+                &mut self.b,
+                tp,
+            )?;
+        } else {
+            let dense_blocks: Vec<_> = blocks.iter().map(LandmarkBlock::dense_block).collect();
+            self.numerical
+                .reduce_blocks_into(&dense_blocks, &mut self.h, &mut self.b, tp)?;
+        }
         Ok((&mut self.h, &mut self.b))
     }
     pub(super) fn into_result(self) -> (DMatrix<S>, DVector<S>) {

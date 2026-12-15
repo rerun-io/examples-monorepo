@@ -63,9 +63,10 @@ impl FrontendLane {
 
     /// Cancel a previous hint before an unhinted frame.
     pub(super) fn discard_lookahead(&mut self) {
-        #[cfg(feature = "gpu-wgpu")]
-        if let Self::Gpu(flow) = self {
-            flow.discard_lookahead();
+        match self {
+            Self::Cpu(flow) => flow.cpu_stages().discard_lookahead(),
+            #[cfg(feature = "gpu-wgpu")]
+            Self::Gpu(flow) => flow.discard_lookahead(),
         }
     }
 

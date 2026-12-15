@@ -39,29 +39,14 @@ impl PackedImages {
         half: bool,
         owner: Option<&bytes::Bytes>,
     ) {
-        self.frames.clear();
         self.host
             .resize_with(views.len(), || Mutex::new(image::empty()));
-        let mut total = 0usize;
-        for view in views {
-            self.frames.push((
-                ImageSize {
-                    width: view.width,
-                    height: view.height,
-                },
-                total,
-            ));
-            total += view.width * view.height;
-        }
+        let total = build_frame_layout(views, &mut self.frames);
         self.half = half;
         let aligned = total.next_multiple_of(4);
         // Only tight views covering the exact upload range can share their owner's bytes.
         if let Some(bytes) = owner
-            && bytes.len() == total
-            && total == aligned
-            && views.iter().zip(&self.frames).all(|(view, &(_, offset))| {
-                view.stride == view.width && view.data.as_ptr() == bytes[offset..].as_ptr()
-            })
+            && views_alias_bytes(views, &self.frames, bytes, total, true)
         {
             self.bytes = bytes.clone();
             return;
@@ -99,6 +84,13 @@ impl PackedImages {
         }
         bytes.resize(aligned, 0);
         self.bytes = bytes.freeze();
+    }
+
+    /// Release retained pixel storage without shrinking the reusable frame-layout scratch.
+    pub(crate) fn clear_shared(&mut self) {
+        self.bytes = bytes::Bytes::new();
+        self.frames.clear();
+        self.retired.clear();
     }
     /// The full size every camera shares when the frontend sees them reduced by two, for the device's half ingest.
     #[cfg(feature = "gpu-core")]
@@ -271,12 +263,16 @@ impl<'a> FrameImage<'a> {
                 let mut image = host
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let fill = if half {
-                    image::fill_half_from_u8_strided_unchecked
-                } else {
-                    image::fill_from_u8_strided_unchecked
-                };
-                fill(&mut image, bytes, full.width, full.height, full.width)?;
+                fill_camera(
+                    &mut image,
+                    &ImageView {
+                        width: full.width,
+                        height: full.height,
+                        stride: full.width,
+                        data: bytes,
+                    },
+                    half,
+                )?;
                 Ok(body(&image))
             }
         }
@@ -320,28 +316,9 @@ impl DenseFrames {
                         .take()
                         .map(|(_, layout)| layout)
                         .unwrap_or_default();
-                    layout.clear();
-                    let mut total = 0usize;
-                    for view in views {
-                        if view.stride != view.width {
-                            return None;
-                        }
-                        let len = view.width * view.height;
-                        if bytes.len() < total + len
-                            || view.data.as_ptr() != bytes[total..].as_ptr()
-                        {
-                            return None;
-                        }
-                        layout.push((
-                            ImageSize {
-                                width: view.width,
-                                height: view.height,
-                            },
-                            total,
-                        ));
-                        total += len;
-                    }
-                    (bytes.len() == total).then(|| (bytes.clone(), layout))
+                    let total = build_frame_layout(views, &mut layout);
+                    views_alias_bytes(views, &layout, bytes, total, false)
+                        .then(|| (bytes.clone(), layout))
                 })
             } else {
                 None
@@ -350,6 +327,43 @@ impl DenseFrames {
         #[cfg(not(feature = "backend"))]
         let _ = (owner, half);
     }
+
+    pub(crate) fn clear_packed_u8(&mut self) {
+        #[cfg(feature = "backend")]
+        {
+            self.packed_u8 = None;
+        }
+    }
+}
+
+fn build_frame_layout(views: &[ImageView<'_>], layout: &mut Vec<(ImageSize, usize)>) -> usize {
+    layout.clear();
+    let mut total = 0usize;
+    for view in views {
+        layout.push((
+            ImageSize {
+                width: view.width,
+                height: view.height,
+            },
+            total,
+        ));
+        total += view.width * view.height;
+    }
+    total
+}
+
+fn views_alias_bytes(
+    views: &[ImageView<'_>],
+    layout: &[(ImageSize, usize)],
+    bytes: &bytes::Bytes,
+    total: usize,
+    require_aligned4: bool,
+) -> bool {
+    bytes.len() == total
+        && (!require_aligned4 || total.is_multiple_of(4))
+        && views.iter().zip(layout).all(|(view, &(_, offset))| {
+            view.stride == view.width && view.data.as_ptr() == bytes[offset..].as_ptr()
+        })
 }
 
 pub(super) fn fill_camera(

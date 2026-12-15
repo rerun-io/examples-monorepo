@@ -78,6 +78,28 @@ struct PreSubmitted {
     depth: f32,
 }
 
+enum SpeculativeRead {
+    Idle,
+    Submitting(std::sync::mpsc::Receiver<Result<PreSubmitted, FrontendError>>),
+    Ready(PreSubmitted),
+}
+
+impl SpeculativeRead {
+    fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+
+    fn take_ready(&mut self) -> Option<PreSubmitted> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Ready(seed) => Some(seed),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+}
+
 /// Frame storage and scheduling stay here; the KLT tracker owns only point work.
 pub struct GpuStages<P: Pattern, R: Runtime> {
     client: ComputeClient<R>,
@@ -87,13 +109,16 @@ pub struct GpuStages<P: Pattern, R: Runtime> {
     tracker: GpuPatchTracker<P, R>,
     patches: GpuPatchSources<P, R>,
     one_wait: Option<onewait::OneWait<P, R>>,
-    /// Undistorted source rays in temporal pass order, independent of the next state.
-    #[cfg(feature = "gpu-wgpu")]
-    pub(crate) hint_rays: Vec<Vec<Option<nalgebra::Vector4<f32>>>>,
-    submitting: Option<std::sync::mpsc::Receiver<Result<PreSubmitted, FrontendError>>>,
-    pending: Option<PreSubmitted>,
+    speculative: SpeculativeRead,
     guard: Option<submission::FrameBatch>,
     launches: submission::LaunchList,
+}
+
+impl<P: Pattern, R: Runtime> Drop for GpuStages<P, R> {
+    fn drop(&mut self) {
+        self.join_submission();
+        self.cancel_read();
+    }
 }
 
 impl<P: Pattern, R: Runtime> GpuStages<P, R> {
@@ -121,10 +146,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             previous: Vec::new(),
             next: None,
             one_wait: None,
-            #[cfg(feature = "gpu-wgpu")]
-            hint_rays: Vec::new(),
-            submitting: None,
-            pending: None,
+            speculative: SpeculativeRead::Idle,
             guard: None,
             launches,
         })
@@ -154,14 +176,16 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
     // Join outside the CubeCL server. The worker itself needs exclusive access
     // to that server, including when the caller cancels or replaces the hint.
     fn join_submission(&mut self) {
-        if let Some(rx) = self.submitting.take() {
+        if let SpeculativeRead::Submitting(rx) =
+            std::mem::replace(&mut self.speculative, SpeculativeRead::Idle)
+        {
             match rx.recv().unwrap_or_else(|_| {
                 Err(GpuError::DeviceReadFailed {
                     what: "KLT submission",
                 }
                 .into())
             }) {
-                Ok(seed) => self.pending = Some(seed),
+                Ok(seed) => self.speculative = SpeculativeRead::Ready(seed),
                 Err(error) => {
                     self.tracker.discard();
                     self.current.input = None;
@@ -175,15 +199,14 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         &mut self,
         depth: f32,
         prediction: &crate::frontend::flow::PosePrediction,
-        temporal_matches: impl FnOnce(&[Vec<Option<nalgebra::Vector4<f32>>>]) -> bool,
+        temporal_matches: impl FnOnce() -> bool,
     ) {
         self.join_submission();
         // Identical poses and depth reproduce every projected seed. Even
         // tiny depth changes can flip stereo recovery, so always reject them.
-        if self.pending.as_ref().is_some_and(|seed| {
-            seed.depth != depth
-                || (seed.prediction != *prediction && !temporal_matches(&self.hint_rays))
-        }) {
+        if let SpeculativeRead::Ready(seed) = &self.speculative
+            && (seed.depth != depth || (seed.prediction != *prediction && !temporal_matches()))
+        {
             self.cancel_read();
         }
     }
@@ -197,6 +220,8 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         inputs: &[TrackInput],
         slots: &mut [usize],
     ) -> Result<(), FrontendError> {
+        self.join_submission();
+        self.cancel_read();
         let depth = context.depth;
         if !matches!(self.current.input, Some(FrameInput::Ready(_)))
             || !self.prepare_one_wait(context, selects)?
@@ -230,12 +255,12 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
                 prediction,
             }));
         });
-        self.submitting = Some(rx);
+        self.speculative = SpeculativeRead::Submitting(rx);
         Ok(())
     }
 
     fn cancel_read(&mut self) {
-        if self.pending.take().is_some() {
+        if self.speculative.take_ready().is_some() {
             self.tracker.discard();
         }
     }
@@ -348,7 +373,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         let stereo_read = stereo.is_some();
         let mut staged = self.current.detector.scanner_mut().inner.take_staged();
         let levels = self.tracker.num_levels() - 1;
-        let mut bytes = if let Some(pending) = self.pending.take() {
+        let mut bytes = if let Some(pending) = self.speculative.take_ready() {
             Self::submit_lookahead(&mut self.next, levels, &self.client, &self.launches)?;
             self.tracker.finish_read(pending.read)?
         } else {
@@ -446,7 +471,7 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         context: StereoContext<'_>,
         timings: &mut FlowTimings,
     ) -> Result<(), FrontendError> {
-        if self.pending.is_some() && context.eligible && selects == self.current.selects {
+        if self.speculative.is_ready() && context.eligible && selects == self.current.selects {
             self.current.input = None;
             timings.gpu_presubmitted = true;
             return Ok(());
@@ -479,7 +504,7 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         slots: &mut [usize],
         timings: &mut FlowTimings,
     ) -> Result<(), FrontendError> {
-        if self.pending.is_none() {
+        if !self.speculative.is_ready() {
             self.submit_tracks(inputs, slots)?;
         }
         self.collect(timings, false)
@@ -550,7 +575,8 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         Ok(())
     }
     fn discard(&mut self) {
-        self.pending = None;
+        self.join_submission();
+        self.speculative.take_ready();
         self.guard.take();
         self.tracker.discard();
         if let Some(state) = &mut self.one_wait {

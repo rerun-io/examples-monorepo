@@ -210,7 +210,15 @@ impl<S: Scalar> LandmarkDatabase<S> {
             .index
             .get(&lm_id)
             .ok_or(LandmarkError::UnknownLandmark(lm_id))?;
-        self.add_observation_at(at, tcid_target, pos);
+        let kpt = &mut self.kpts[at];
+        kpt.obs.insert(tcid_target, pos);
+        let host: TimeCamId = kpt.host_kf_id;
+        self.observations
+            .entry(host)
+            .or_default()
+            .entry(tcid_target)
+            .or_default()
+            .insert(kpt.id);
         Ok(())
     }
 
@@ -256,18 +264,6 @@ impl<S: Scalar> LandmarkDatabase<S> {
             }
         }
         connected
-    }
-
-    fn add_observation_at(&mut self, at: usize, tcid_target: TimeCamId, pos: Vector2<S>) {
-        let kpt = &mut self.kpts[at];
-        kpt.obs.insert(tcid_target, pos);
-        let host: TimeCamId = kpt.host_kf_id;
-        self.observations
-            .entry(host)
-            .or_default()
-            .entry(tcid_target)
-            .or_default()
-            .insert(kpt.id);
     }
 
     /// Look up a landmark by id; return `None` if absent.

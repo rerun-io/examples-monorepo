@@ -41,7 +41,7 @@ const WINNER_BITS: usize = FUSED_SELECT_MAX_CELLS.ilog2() as usize + 1;
 const WINNER_MASK: usize = (1 << WINNER_BITS) - 1;
 
 // Runtime device values cannot call the Rust const fn. Keep this in sync
-// with frontend::selection::onewait_budget_safe (compared in gpu_kernels).
+// with frontend::selection::onewait_budget_safe (compared in tests below).
 #[cube]
 #[allow(clippy::implicit_saturating_sub)]
 fn onewait_budget_safe_cube(capacity: usize, survivors: usize) -> usize {
@@ -628,5 +628,57 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn onewait_saturates_the_budget_when_survivors_exceed_capacity() {
+        use crate::frontend::selection::onewait_budget_safe;
+        use kornia_staging_gpu::GpuRuntime;
+
+        let client = gpu_client().unwrap();
+        // Cross a workgroup stride. All survivors occupy cell zero, leaving cell one free.
+        let survivors = 65;
+        let mut tracks = vec![0.0f32; survivors * FUSED_RUNS];
+        for track in tracks.as_chunks_mut::<FUSED_RUNS>().0 {
+            track[RUN_VALID] = 1.0;
+        }
+        let temporal = upload(&client, f32::as_bytes(&tracks)).unwrap();
+        let oversized = FUSED_SELECT_MAX_CELLS + 1;
+        for (capacity, cells) in [(64, 2), (65, 2), (66, 2), (66, oversized)] {
+            let mut keys = vec![50; cells];
+            keys[0] = 1;
+            let keys = upload(&client, u32::as_bytes(&keys)).unwrap();
+            let params =
+                upload(&client, f32::as_bytes(&[0., 0., 0., capacity as f32, 0.])).unwrap();
+            let selected = upload(&client, f32::as_bytes(&vec![-1.; 1 + 2 * cells])).unwrap();
+            // SAFETY: One 64-thread group, full tracks and header, one key and output pair per cell.
+            unsafe {
+                occupancy_and_select::launch_unchecked::<GpuRuntime>(
+                    &client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(64),
+                    BufferArg::from_raw_parts(temporal.clone(), tracks.len()),
+                    BufferArg::from_raw_parts(keys, cells),
+                    BufferArg::from_raw_parts(params, 5),
+                    BufferArg::from_raw_parts(selected.clone(), 1 + 2 * cells),
+                    survivors,
+                    cells,
+                    1,
+                    0,
+                    0,
+                    50,
+                );
+            }
+            let read = read_buffers(&client, vec![selected], "one-wait budget").unwrap();
+            let actual = f32::from_bytes(&read[0]);
+            let budget = if cells == oversized {
+                0
+            } else {
+                onewait_budget_safe(capacity, survivors)
+            };
+            assert_eq!(actual[0], budget as f32, "capacity {capacity}");
+            assert_eq!(actual[1], if budget == 0 { -1. } else { 50. });
+        }
     }
 }

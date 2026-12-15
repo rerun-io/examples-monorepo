@@ -147,6 +147,8 @@ pub struct FrameToFrameOpticalFlow<
     /// before any of them is read, and mapping a tracked slot back to its
     /// keypoint needs this after the download.
     passes: Vec<TrackInput>,
+    #[cfg(feature = "gpu-wgpu")]
+    hint_rays: Vec<Vec<Option<nalgebra::Vector4<f32>>>>,
     matching_guesses: Vec<FlowTransforms>,
     result_slots: Vec<usize>,
     /// The ids that survived, in ascending source order, with their warps.
@@ -490,6 +492,8 @@ impl<
             snapshot: FrameState::default(),
             timings: FlowTimings::default(),
             passes: (0..num_cams).map(|_| TrackInput::default()).collect(),
+            #[cfg(feature = "gpu-wgpu")]
+            hint_rays: Vec::new(),
             matching_guesses: (1..num_cams).map(|_| FlowTransforms::default()).collect(),
             result_slots: vec![0; num_cams],
             tracked_ids: Vec::new(),
@@ -904,6 +908,7 @@ impl<
         // because it is the only camera the match needs before it launches; the
         // others go behind the matches, where another download is waiting.
         self.update_cell_selects(images);
+        let eligible = self.stereo_eligible();
         self.stages.prepare_detection(
             images,
             &self.cell_selects,
@@ -913,7 +918,7 @@ impl<
                 config: &self.config,
                 depth: self.depth_guess,
                 last_detect_count: self.last_detect_count,
-                eligible: self.stereo_eligible(),
+                eligible,
             },
             &mut self.timings,
         )?;

@@ -14,7 +14,8 @@ use kornia_staging_imgproc::optical_flow::patch_se2::Pattern;
 use kornia_staging_imgproc::optical_flow::patch_tracker::{FlowTransforms, TrackerError};
 use kornia_staging_slam::tracking::optical_flow::{PatchTracker, TrackPhase};
 
-type ReadFuture = std::pin::Pin<Box<dyn Future<Output = Result<Vec<cubecl::bytes::Bytes>, GpuError>> + Send>>;
+type ReadFuture =
+    std::pin::Pin<Box<dyn Future<Output = Result<Vec<cubecl::bytes::Bytes>, GpuError>> + Send>>;
 
 pub(super) struct PendingRead {
     read: Option<ReadFuture>,
@@ -26,10 +27,15 @@ impl Drop for PendingRead {
     fn drop(&mut self) {
         // wgpu can still be mapping the staging buffer when a hint is cancelled.
         // Drain it before the pool reuses it, including on reset and shutdown.
-        if let Some(read) = self.read.take() {
-            let _ = guarded(GpuError::DeviceLost { what: "cancelled KLT" }, || {
-                cubecl::future::reader::read_sync(read)
-            });
+        if let Some(read) = self.read.take()
+            && let Err(error) = guarded(
+                GpuError::DeviceLost {
+                    what: "cancelled KLT",
+                },
+                || cubecl::future::reader::read_sync(read),
+            )
+        {
+            log::warn!("draining cancelled KLT readback failed: {error}");
         }
     }
 }
@@ -69,7 +75,10 @@ impl<P: Pattern, R: Runtime> GpuPatchTracker<P, R> {
     /// Allocate point buffers on a client whose capabilities were validated
     /// once ([`kornia_staging_gpu::runtime::default_capabilities`] for the
     /// default client): no plan probes the device again.
-    #[expect(clippy::too_many_arguments, reason = "the client, its proof of validation and the plan geometry")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the client, its proof of validation and the plan geometry"
+    )]
     pub fn new(
         client: ComputeClient<R>,
         capabilities: DeviceCapabilities,
@@ -162,7 +171,9 @@ impl<P: Pattern, R: Runtime> PatchTracker for GpuPatchTracker<P, R> {
         slots: &mut [usize],
     ) -> Result<(), FrontendError> {
         use crate::pyramid::Pyramid;
-        if !self.pending.is_empty() { return Err(TrackerError::PendingBatch.into()); }
+        if !self.pending.is_empty() {
+            return Err(TrackerError::PendingBatch.into());
+        }
         let inputs = phase.validate(
             self.capacity,
             self.num_levels,
@@ -211,7 +222,8 @@ impl<P: Pattern, R: Runtime> GpuPatchTracker<P, R> {
         &mut self,
         extra: Vec<cubecl::server::Handle>,
         guard: super::submission::FrameBatch,
-    ) -> Result<impl FnOnce() -> Result<PendingRead, FrontendError> + Send + use<P, R>, FrontendError> {
+    ) -> Result<impl FnOnce() -> Result<PendingRead, FrontendError> + Send + use<P, R>, FrontendError>
+    {
         let mut handles = self.read_handles()?;
         let lanes = handles.len();
         handles.extend(extra);
@@ -221,7 +233,10 @@ impl<P: Pattern, R: Runtime> GpuPatchTracker<P, R> {
             guard.finish(&submit)?;
             let client = submit.clone();
             let mut read: ReadFuture = Box::pin(async move {
-                client.read_async(handles).await.map_err(|error| super::submission::read_failed("speculative KLT", &error))
+                client
+                    .read_async(handles)
+                    .await
+                    .map_err(|error| super::submission::read_failed("speculative KLT", &error))
             });
             // The opaque CubeCL future borrows its client. Poll the owning wrapper
             // now to submit the staging copy. No extra flush is needed.
@@ -229,17 +244,27 @@ impl<P: Pattern, R: Runtime> GpuPatchTracker<P, R> {
             if let std::task::Poll::Ready(result) = read.as_mut().poll(&mut context) {
                 read = Box::pin(std::future::ready(result));
             }
-            Ok(PendingRead { read: Some(read), lanes, expected })
+            Ok(PendingRead {
+                read: Some(read),
+                lanes,
+                expected,
+            })
         })
     }
 
-    pub(super) fn finish_read(&mut self, mut pending: PendingRead) -> Result<Vec<cubecl::bytes::Bytes>, FrontendError> {
+    pub(super) fn finish_read(
+        &mut self,
+        mut pending: PendingRead,
+    ) -> Result<Vec<cubecl::bytes::Bytes>, FrontendError> {
         let read = pending.read.take().ok_or(GpuError::DeviceReadFailed {
             what: "missing speculative KLT",
         })?;
         let mut bytes = cubecl::future::reader::read_sync(read)?;
         if bytes.len() != pending.expected {
-            return Err(GpuError::DeviceReadFailed { what: "speculative KLT" }.into());
+            return Err(GpuError::DeviceReadFailed {
+                what: "speculative KLT",
+            }
+            .into());
         }
         let extra = bytes.split_off(pending.lanes);
         self.decode_results(&bytes)?;
@@ -258,8 +283,15 @@ impl<P: Pattern, R: Runtime> GpuPatchTracker<P, R> {
             let mut reads = self.read_handles()?;
             let lanes = reads.len();
             reads.extend(extra);
-            let mut bytes = if reads.is_empty() { Vec::new() } else {
-                super::submission::read_with_lookahead(&self.client, reads, "the tracker result", after_copy)?
+            let mut bytes = if reads.is_empty() {
+                Vec::new()
+            } else {
+                super::submission::read_with_lookahead(
+                    &self.client,
+                    reads,
+                    "the tracker result",
+                    after_copy,
+                )?
             };
             let extra = bytes.split_off(lanes);
             self.decode_results(&bytes)?;
@@ -269,19 +301,42 @@ impl<P: Pattern, R: Runtime> GpuPatchTracker<P, R> {
         outcome
     }
 
-    pub(super) fn plan_like(&self, capacity: usize, lanes: usize) -> Result<FusedKltPlan<P, R>, FrontendError> {
-        let mut plan = FusedKltPlan::new_batched_validated(self.client.clone(), self.capabilities, capacity, self.num_levels, self.max_iterations, self.max_recovered_dist2, lanes)?;
+    pub(super) fn plan_like(
+        &self,
+        capacity: usize,
+        lanes: usize,
+    ) -> Result<FusedKltPlan<P, R>, FrontendError> {
+        let mut plan = FusedKltPlan::new_batched_validated(
+            self.client.clone(),
+            self.capabilities,
+            capacity,
+            self.num_levels,
+            self.max_iterations,
+            self.max_recovered_dist2,
+            lanes,
+        )?;
         plan.set_exit_step_px(self.exit_step_px)?;
         Ok(plan)
     }
 
     pub(super) fn packed_result(&self) -> (&cubecl::server::Handle, usize, usize) {
-        (&self.packed_fused.io, self.packed_fused.count, self.pending.first().copied().unwrap_or(0))
+        (
+            &self.packed_fused.io,
+            self.packed_fused.count,
+            self.pending.first().copied().unwrap_or(0),
+        )
     }
 
-    pub(super) fn exit_step_px(&self) -> Option<f32> { self.exit_step_px }
+    pub(super) fn exit_step_px(&self) -> Option<f32> {
+        self.exit_step_px
+    }
 
-    pub(super) fn publish_lane(&mut self, lane: usize, count: usize, bytes: &[u8]) -> Result<(), FrontendError> {
+    pub(super) fn publish_lane(
+        &mut self,
+        lane: usize,
+        count: usize,
+        bytes: &[u8],
+    ) -> Result<(), FrontendError> {
         self.batch.slot_mut(lane, self.capacity);
         let result = self.batch.result_mut(lane);
         result.reset(count);
@@ -354,10 +409,7 @@ impl<P: Pattern, R: Runtime> GpuPatchTracker<P, R> {
         }
     }
 
-    fn decode_results(
-        &mut self,
-        bytes: &[cubecl::bytes::Bytes],
-    ) -> Result<(), FrontendError> {
+    fn decode_results(&mut self, bytes: &[cubecl::bytes::Bytes]) -> Result<(), FrontendError> {
         let packed_count = self.packed_fused.count;
         let mut read: usize = 0;
         let mut packed_offset = 0;
