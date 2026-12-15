@@ -12,8 +12,23 @@ pub(super) fn available() -> bool {
     )
 }
 
-/// All sealed patterns have 52 taps. The final vector overlaps by four;
+const TAPS: usize = super::MAX_PATTERN_SIZE;
+const TAIL_BASE: usize = TAPS - 8;
+const MIN_USED_TAPS: u32 = (TAPS / 2) as u32;
+
+/// Compute normalized patch residuals using AVX2 gathers, emitting 4-tap chunks in tap order.
+///
+/// All sealed patterns have `MAX_PATTERN_SIZE` (52) taps. The final vector overlaps by four;
 /// reductions visit each tap exactly once, in original order.
+///
+/// # Safety
+/// - The CPU must support AVX2.
+/// - `data.len() >= MAX_PATTERN_SIZE`.
+/// - `image.width >= 2`, `image.height >= 2`, `image.width.max(image.height) <= 1 << 24`, and
+///   `image.pixels.len() >= image.width * image.height` with `image.pixels.len() <= i32::MAX as usize`.
+/// - When `INTERIOR` is `true`, every warped tap `(px, py)` must satisfy
+///   `2.0 <= px < image.width as f32 - 3.0` and `2.0 <= py < image.height as f32 - 3.0`, and
+///   every template entry in `data[..MAX_PATTERN_SIZE]` must be `>= 0.0`.
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
     data: &[f32],
@@ -21,6 +36,12 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
     transform: &AffineCompact2f,
     mut emit: impl FnMut(usize, [f32; 4]),
 ) -> bool {
+    const { assert!(P::SIZE == TAPS) };
+    debug_assert!(data.len() >= TAPS);
+    debug_assert!(image.width >= 2 && image.height >= 2);
+    debug_assert!(image.width.max(image.height) <= 1 << 24);
+    debug_assert!(image.pixels.len() >= image.width * image.height);
+    debug_assert!(image.pixels.len() <= i32::MAX as usize);
     let axes = &const { super::simd::axes::<P>() };
     let warp = transform.coefficients().map(|v| _mm256_set1_ps(v));
     let zero = _mm256_setzero_ps();
@@ -33,12 +54,12 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
     let mut masks = [zero; 7];
     let mut count = 0;
     let mut sum = 0.;
-    let starts = [0, 8, 16, 24, 32, 40, 44];
+    let starts = [0, 8, 16, 24, 32, 40, TAIL_BASE];
     // Keep the overlapping tail out of the six full blocks. Constant
     // offsets let the CPU issue later gathers during the ordered sum.
     let mut sample = |block: usize| {
         let base = starts[block];
-        // SAFETY: each eight-tap window ends at or before tap 52.
+        // SAFETY: each eight-tap window ends at or before tap TAPS.
         let (x, y) = unsafe {
             (
                 _mm256_loadu_ps(axes[0].as_ptr().add(base)),
@@ -61,7 +82,7 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
             _mm256_and_ps(inside(px, limit_x), inside(py, limit_y))
         };
         masks[block] = valid;
-        let lanes = if base == 44 { 0xf0 } else { 0xff };
+        let lanes = if base == TAIL_BASE { 0xf0 } else { 0xff };
         count += (_mm256_movemask_ps(valid) & lanes).count_ones();
         let ix = _mm256_cvttps_epi32(px);
         let iy = _mm256_cvttps_epi32(py);
@@ -94,7 +115,7 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
         // Start the ordered sum while later gathers are still in flight.
         // SAFETY: the register holds exactly eight f32 lanes.
         let lanes = unsafe { core::mem::transmute::<__m256, [f32; 8]>(raw) };
-        if base != 44 {
+        if base != TAIL_BASE {
             for &v in &lanes[..4] {
                 sum += v;
             }
@@ -111,7 +132,7 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
     sample(5);
     sample(6);
     if sum < f32::EPSILON {
-        for i in (0..52).step_by(4) {
+        for i in (0..TAPS).step_by(4) {
             emit(i, [0.; 4]);
         }
         return false;
@@ -119,7 +140,7 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
     let mut used = 0;
     let mut normalize = |block: usize| {
         let base = starts[block];
-        // SAFETY: caller checked the 52-tap template, base+8 <= 52.
+        // SAFETY: caller checked data.len() >= TAPS, base + 8 <= TAPS.
         let stored = unsafe { _mm256_loadu_ps(data.as_ptr().add(base)) };
         let raw = values[block];
         let norm = _mm256_sub_ps(
@@ -134,11 +155,12 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
         } else {
             _mm256_and_ps(masks[block], _mm256_cmp_ps::<_CMP_GE_OQ>(stored, zero))
         };
-        used += (_mm256_movemask_ps(valid) & if base == 44 { 0xf0 } else { 0xff }).count_ones();
+        used +=
+            (_mm256_movemask_ps(valid) & if base == TAIL_BASE { 0xf0 } else { 0xff }).count_ones();
         // SAFETY: the register holds two blocks of four f32 lanes.
         let [lo, hi] =
             unsafe { core::mem::transmute::<__m256, [[f32; 4]; 2]>(_mm256_and_ps(valid, norm)) };
-        if base != 44 {
+        if base != TAIL_BASE {
             emit(base, lo);
         }
         emit(base + 4, hi);
@@ -150,9 +172,13 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
     normalize(4);
     normalize(5);
     normalize(6);
-    used > 26
+    used > MIN_USED_TAPS
 }
 
+/// Load four consecutive `u16` pixels at each of four `starts` and transpose into 4×`F32x4`.
+///
+/// # Safety
+/// For every `s` in `starts`, `pixels.add(s)..pixels.add(s + 4)` must be valid for reads.
 // Four independent points. SSE2 is baseline even without AVX2.
 #[inline]
 pub(super) unsafe fn template_row(pixels: *const u16, starts: [usize; 4]) -> [F32x4; 4] {

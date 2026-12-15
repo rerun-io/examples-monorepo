@@ -70,10 +70,16 @@ unsafe fn sub_rank4_simd(dst: *mut f64, s4: [*const f64; 4], l4: [f64; 4], rem: 
 // Apply all previous pivots to four adjacent columns at once. The first
 // few lanes above the diagonal are scratch. Each live entry still sees
 // the same k-ordered sequence of separate products and subtractions.
+/// Apply all prior pivot columns `0..j` to the four-column Cholesky panel `j..j+4`.
+///
+/// # Safety
+/// - The CPU must support AVX-512F.
+/// - `a` must point to a writable column-major `n × n` `f64` matrix with `j + 4 <= n`.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx512f")]
 unsafe fn update_panel(a: *mut f64, n: usize, j: usize) {
+    debug_assert!(j + 4 <= n);
     // Size the last tile to the live vectors. In the final panels most
     // of the work is in the pivot loop, even for a single live vector.
     let mut row = j;
@@ -89,12 +95,18 @@ unsafe fn update_panel(a: *mut f64, n: usize, j: usize) {
     }
 }
 
+/// Update `V` AVX-512 row vectors (`8 * V` rows starting at `row`) of panel `j..j+4`.
+///
+/// # Safety
+/// - The CPU must support AVX-512F.
+/// - `a` must point to a writable column-major `n × n` `f64` matrix with `j + 4 <= n` and `row <= n`.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[inline]
 #[target_feature(enable = "avx512f")]
 unsafe fn update_tile<const V: usize>(a: *mut f64, n: usize, j: usize, row: usize) {
     use std::arch::x86_64::*;
+    debug_assert!(j + 4 <= n && row <= n && V > 0);
     let mut acc = [[_mm512_setzero_pd(); V]; 4];
     let masks: [u8; V] =
         std::array::from_fn(|i| ((1u16 << n.saturating_sub(row + i * 8).min(8)) - 1) as u8);
@@ -122,11 +134,17 @@ unsafe fn update_tile<const V: usize>(a: *mut f64, n: usize, j: usize, row: usiz
     }
 }
 
+/// Apply all prior pivot columns `0..j` to the four-column Cholesky panel `j..j+4` using NEON.
+///
+/// # Safety
+/// - The CPU must support NEON.
+/// - `a` must point to a writable column-major `n × n` `f64` matrix with `j + 4 <= n`.
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "neon")]
 unsafe fn update_panel(a: *mut f64, n: usize, j: usize) {
     use std::arch::aarch64::*;
+    debug_assert!(j + 4 <= n);
     // Share each pivot across four columns. Eight rows keep 16 independent
     // accumulators in registers without changing the subtraction order.
     let cols: [_; 4] = std::array::from_fn(|t| a.add((j + t) * n));
@@ -264,10 +282,16 @@ unsafe fn cholesky_solve_avx2(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool 
     cholesky_solve_body::<true>(a, rhs, n)
 }
 
+/// Factor and solve an `n × n` symmetric positive-definite system in place using NEON.
+///
+/// # Safety
+/// - The CPU must support NEON.
+/// - `a.len() >= n * n` and `rhs.len() >= n`.
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "neon")]
 unsafe fn cholesky_solve_neon(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
+    debug_assert!(a.len() >= n * n && rhs.len() >= n);
     cholesky_solve_body::<true>(a, rhs, n)
 }
 
@@ -347,6 +371,11 @@ fn scale_lower_tail<S: Scalar>(
     }
 }
 
+/// Symmetrize and diagonally scale the strict lower triangle of `h` into `lower` using AVX-512.
+///
+/// # Safety
+/// - The CPU must support AVX2 and AVX-512F.
+/// - With `n = scales.len()`, `h.len() >= n * n`, `lower.len() >= n * n`, and `7 * n <= i32::MAX`.
 // Scale eight rows per divide. Read both triangles because fixed poses can
 // have zeroed rows but nonzero columns. Keep the scalar rounding order.
 #[cfg(target_arch = "x86_64")]
@@ -355,6 +384,8 @@ fn scale_lower_tail<S: Scalar>(
 unsafe fn scale_lower_f32(h: &[f32], scales: &[f64], lower: &mut [f64]) {
     use std::arch::x86_64::*;
     let n = scales.len();
+    debug_assert!(h.len() >= n * n && lower.len() >= n * n);
+    debug_assert!(n <= (i32::MAX as usize) / 7);
     let h_ptr = h.as_ptr();
     let stride = _mm256_mullo_epi32(
         _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
@@ -378,12 +409,18 @@ unsafe fn scale_lower_f32(h: &[f32], scales: &[f64], lower: &mut [f64]) {
     }
 }
 
+/// Symmetrize and diagonally scale the strict lower triangle of `h` into `lower` using NEON.
+///
+/// # Safety
+/// - The CPU must support NEON.
+/// - With `n = scales.len()`, `h.len() >= n * n` and `lower.len() >= n * n`.
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "neon")]
 unsafe fn scale_lower_f32(h: &[f32], scales: &[f64], lower: &mut [f64]) {
     use std::arch::aarch64::*;
     let n = scales.len();
+    debug_assert!(h.len() >= n * n && lower.len() >= n * n);
     let h_ptr = h.as_ptr();
     for col in 0..n {
         let inv = 1.0 / scales[col];

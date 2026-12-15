@@ -630,6 +630,14 @@ unsafe fn accum_offdiag_simd<const TILES: usize>(
     }
 }
 
+/// Accumulate the 6-row pose panel `pi` against all poses `pj >= pi` into `(h, b)` using AVX-512.
+///
+/// # Safety
+/// - The CPU must support AVX-512F.
+/// - `rows.len()` is a multiple of `stride`, with `stride > columns.len()`.
+/// - `columns.len()` is a multiple of 6, `(pi + 1) * 6 <= columns.len()`, and every pose base
+///   `columns[j]` satisfies `columns[j] + 6 <= n`.
+/// - `h.len() >= 6 * n` and `b.len() >= 6`.
 // Process two adjacent six-DoF poses per vector. The two poses are contiguous
 // in the packed rows but may be separated by velocity/bias columns in H.
 #[cfg(target_arch = "x86_64")]
@@ -645,6 +653,9 @@ unsafe fn accumulate_pose_pair(
     pi: usize,
 ) {
     use std::arch::x86_64::*;
+    debug_assert!(stride > columns.len() && rows.len().is_multiple_of(stride));
+    debug_assert!(columns.len().is_multiple_of(6) && (pi + 1) * 6 <= columns.len());
+    debug_assert!(h.len() >= 6 * n && b.len() >= 6);
     let i = pi * 6;
     let mut j = i;
     while j < columns.len() {
@@ -687,6 +698,15 @@ unsafe fn accumulate_pose_pair(
     }
 }
 
+/// Accumulate the 6-row pose panel `pi` against all poses `pj >= pi` into `(h, b)` using AVX2.
+///
+/// # Safety
+/// - The CPU must support AVX2.
+/// - `rows.len()` is a multiple of `stride`, with `stride >= columns.len() + 2` so every 6-DoF
+///   pose starts at least 8 `f32` elements before the end of the row.
+/// - `columns.len()` is a multiple of 6, `(pi + 1) * 6 <= columns.len()`, and every pose base
+///   `columns[j]` satisfies `columns[j] + 6 <= n`.
+/// - `h.len() >= 6 * n` and `b.len() >= 6`.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
@@ -701,6 +721,9 @@ unsafe fn accumulate_pose6_simd_f32(
 ) {
     use kornia_staging_algebra::linalg::simd::F32x8;
     let (live, num_poses) = (columns.len(), columns.len() / 6);
+    debug_assert!(rows.len().is_multiple_of(stride) && stride > live);
+    debug_assert!(live.is_multiple_of(6) && pi < num_poses);
+    debug_assert!(h.len() >= 6 * n && b.len() >= 6);
     let (h_ptr, b_ptr) = (h.as_mut_ptr(), b.as_mut_ptr());
     let (base_i, off_i) = (*columns.get_unchecked(pi * 6), pi * 6);
     debug_assert!(off_i + 8 <= stride);
@@ -734,6 +757,14 @@ unsafe fn accumulate_pose6_simd_f32(
 #[cfg(target_arch = "aarch64")]
 use accum_pose_pair_neon as accumulate_pose6_simd_f32;
 
+/// Accumulate the 6-row pose panel `pi` against all poses `pj >= pi` into `(h, b)` using NEON.
+///
+/// # Safety
+/// - The CPU must support NEON.
+/// - `rows.len()` is a multiple of `stride`, with `stride > columns.len()`.
+/// - `columns.len()` is a multiple of 6, `(pi + 1) * 6 <= columns.len()`, and every pose base
+///   `columns[j]` satisfies `columns[j] + 6 <= n`.
+/// - `h.len() >= 6 * n` and `b.len() >= 6`.
 // Each pair of poses contributes a 6x6 tile. The packed columns are contiguous,
 // but adjacent poses may be separated by velocity and bias columns in H.
 #[cfg(target_arch = "aarch64")]
@@ -748,6 +779,9 @@ unsafe fn accum_pose_pair_neon(
     pi: usize,
 ) {
     use std::arch::aarch64::*;
+    debug_assert!(stride > columns.len() && rows.len().is_multiple_of(stride));
+    debug_assert!(columns.len().is_multiple_of(6) && (pi + 1) * 6 <= columns.len());
+    debug_assert!(h.len() >= 6 * n && b.len() >= 6);
     // SAFETY: both callers validate the pose layout and pass six columns of H
     // and six entries of b starting at pose pi. Each row ends with a residual.
     unsafe {
@@ -791,6 +825,13 @@ unsafe fn accum_pose_pair_neon(
     }
 }
 
+/// Accumulate all `(block_idx, pose_idx)` entries belonging to one 6-row pose panel using AVX-512.
+///
+/// # Safety
+/// - The CPU must support AVX-512F.
+/// - Every `(i, pi)` in `panel` must satisfy `accumulate_pose_pair`'s layout contract for
+///   `blocks[i]` (or `transposed[i]` when `!cached`).
+/// - `hp.len() >= 6 * n` and `bp.len() == 6`.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx512f")]
@@ -803,6 +844,7 @@ unsafe fn accumulate_pose_panel_avx512(
     hp: &mut [f32],
     bp: &mut [f32],
 ) {
+    debug_assert!(hp.len() >= 6 * n && bp.len() == 6);
     let mut local_b = [0.0; 6];
     for &(i, pi) in panel {
         let (rows, stride) = if cached {
@@ -823,6 +865,13 @@ unsafe fn accumulate_pose_panel_avx512(
     bp.copy_from_slice(&local_b);
 }
 
+/// Accumulate all `(block_idx, pose_idx)` entries belonging to one 6-row pose panel using AVX2/NEON.
+///
+/// # Safety
+/// - The CPU must support AVX2 (on x86_64) or NEON (on aarch64).
+/// - Every `(i, pi)` in `panel` must satisfy `accumulate_pose6_simd_f32`'s layout contract for
+///   `blocks[i]` (or `transposed[i]` when `!cached`).
+/// - `hp.len() >= 6 * n` and `bp.len() == 6`.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
@@ -835,6 +884,7 @@ unsafe fn accumulate_pose_panel_simd(
     hp: &mut [f32],
     bp: &mut [f32],
 ) {
+    debug_assert!(hp.len() >= 6 * n && bp.len() == 6);
     let mut local_b = [0.0; 6];
     for &(i, pi) in panel {
         let (rows, stride) = if cached {

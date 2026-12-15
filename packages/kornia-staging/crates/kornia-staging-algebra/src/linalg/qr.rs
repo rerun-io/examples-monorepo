@@ -92,6 +92,14 @@ pub(crate) unsafe fn apply_householder_simd_f32(
     reflect_panel(mat, ax, rows, cols, stride);
 }
 
+/// Reflect `cols` columns in groups of four using AVX-512.
+///
+/// # Safety
+/// - The CPU must support AVX-512F.
+/// - `cols` must be a multiple of 4.
+/// - `ax` must be valid for reads of `rows` `f32` elements.
+/// - `mat` must be valid for reads and writes of `cols` columns of length `rows` spaced by
+///   `stride`, pairwise non-overlapping and disjoint from `ax`.
 // Keep the dot and update in the same AVX-512 function for a whole run of
 // dense panels. Products may widen, but each eight-lane sum must consume
 // the low half first, then the high half (no reassociation or FMA).
@@ -101,6 +109,8 @@ pub(crate) unsafe fn apply_householder_simd_f32(
 unsafe fn reflect_wide(mat: *mut f32, ax: *const f32, rows: usize, cols: usize, stride: usize) {
     use super::simd::{F32x4, F32x8};
     use std::arch::x86_64::*;
+    debug_assert!(cols.is_multiple_of(4));
+    debug_assert!(cols == 0 || rows == 0 || stride >= rows);
     for c in (0..cols).step_by(4) {
         let cs: [_; 4] = std::array::from_fn(|j| mat.add((c + j) * stride));
         let mut acc = [_mm256_setzero_ps(); 4];
@@ -149,6 +159,13 @@ unsafe fn reflect_wide(mat: *mut f32, ax: *const f32, rows: usize, cols: usize, 
     }
 }
 
+/// Apply a four-column AVX-512 AXPY (`cs[k] += f[k] * ax`) over `rows` elements.
+///
+/// # Safety
+/// - The CPU must support AVX-512F.
+/// - `ax` must be valid for reads of `rows` `f32` elements.
+/// - Each `cs[k]` must be valid for reads and writes of `rows` `f32` elements, pairwise
+///   non-overlapping and disjoint from `ax`.
 // The trailing panel in marginalization can be hundreds of rows tall.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
@@ -179,6 +196,10 @@ unsafe fn update_panel_wide(cs: [*mut f32; 4], ax: *const f32, f: [f32; 4], rows
     }
 }
 
+/// Sum each of four 4-lane columns into `sums` in strict lane order via a 4×4 transpose.
+///
+/// # Safety
+/// The CPU must support SSE (on x86_64) or NEON (on aarch64).
 // Transpose before folding so the four column sums share instructions
 // without changing the left-to-right order inside a single dot product.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -193,12 +214,20 @@ unsafe fn fold_four(sums: [f32; 4], columns: [super::simd::F32x4; 4]) -> [f32; 4
     acc.to_array()
 }
 
+/// Reflect a strided column-major `rows × cols` `f32` panel in groups of four columns.
+///
+/// # Safety
+/// - The CPU must support AVX2 (on x86_64) or NEON (on aarch64).
+/// - `ax` must be valid for reads of `rows` `f32` elements.
+/// - `mat` must be valid for reads and writes of `cols` columns of length `rows` spaced by
+///   `stride`, pairwise non-overlapping and disjoint from `ax`.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 #[inline]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
 unsafe fn reflect_panel(mat: *mut f32, ax: *const f32, rows: usize, cols: usize, stride: usize) {
     use super::simd::{F32x4, F32x8};
+    debug_assert!(cols <= 1 || rows == 0 || stride >= rows);
     let mut col = 0usize;
     while col + 4 <= cols {
         let cs = [

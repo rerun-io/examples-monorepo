@@ -7,8 +7,9 @@ pub(crate) const MAX_PATTERN_SIZE: usize = 52;
 
 pub(super) mod sealed {
     pub trait Sealed {
-        /// True when the pattern lies on a 10x10 unit-spaced half-integer grid (`Pattern51`).
-        const HAS_HALF_STEP_TEMPLATE_GRID: bool = false;
+        /// Linear index of each tap inside the 10×10 unit-spaced half-integer template grid,
+        /// present only for patterns that lie on that grid (`Pattern51`).
+        const TEMPLATE_GRID: Option<[usize; super::MAX_PATTERN_SIZE]> = None;
     }
 }
 
@@ -124,8 +125,19 @@ pub struct Pattern51;
 /// `0.5 * Pattern52::pattern2`.
 const PATTERN51_RAW: [[f32; 2]; 52] = scaled_pattern52(0.5);
 
+const PATTERN51_TEMPLATE_GRID: [usize; MAX_PATTERN_SIZE] = {
+    let mut indices = [0usize; MAX_PATTERN_SIZE];
+    let mut i = 0;
+    while i < MAX_PATTERN_SIZE {
+        let [x, y] = PATTERN51_RAW[i];
+        indices[i] = (y + 4.5) as usize * 10 + (x + 4.5) as usize;
+        i += 1;
+    }
+    indices
+};
+
 impl sealed::Sealed for Pattern51 {
-    const HAS_HALF_STEP_TEMPLATE_GRID: bool = true;
+    const TEMPLATE_GRID: Option<[usize; MAX_PATTERN_SIZE]> = Some(PATTERN51_TEMPLATE_GRID);
 }
 
 impl Pattern for Pattern51 {

@@ -53,17 +53,9 @@ pub(crate) fn build_patch_group<P: Pattern>(
     // Pattern51 has unit spacing. Each gradient uses the same interpolated
     // values as its neighbours. Sample the 8x8 box plus a one-pixel halo
     // once instead of interpolating five times at each of the 52 taps.
-    if let Some(grid) = template_grid::<P>(source, positions) {
-        let indices = &const {
-            let mut indices = [0usize; 52];
-            let mut i = 0;
-            while i < 52 {
-                let [x, y] = super::Pattern51::OFFSETS[i];
-                indices[i] = (y + 4.5) as usize * 10 + (x + 4.5) as usize;
-                i += 1;
-            }
-            indices
-        };
+    if let Some((indices, grid)) =
+        P::TEMPLATE_GRID.and_then(|indices| template_grid(source, positions).map(|g| (indices, g)))
+    {
         for (tap, &[x, y]) in P::OFFSETS.iter().enumerate() {
             let i = indices[tap];
             let gx = F32x4::splat(0.5) * (grid[i + 1] - grid[i - 1]);
@@ -144,11 +136,10 @@ fn interior_axis(p: f32, limit: usize) -> bool {
 }
 
 #[inline]
-fn template_grid<P: Pattern>(image: U16View<'_>, positions: [[f32; 2]; 4]) -> Option<[F32x4; 100]> {
-    if !P::HAS_HALF_STEP_TEMPLATE_GRID
-        || !positions
-            .iter()
-            .all(|&[x, y]| interior_axis(x, image.width) && interior_axis(y, image.height))
+fn template_grid(image: U16View<'_>, positions: [[f32; 2]; 4]) -> Option<[F32x4; 100]> {
+    if !positions
+        .iter()
+        .all(|&[x, y]| interior_axis(x, image.width) && interior_axis(y, image.height))
     {
         return None;
     }
@@ -198,7 +189,6 @@ pub const PATCH_BORDER: f32 = 2.0;
 #[derive(Debug, Clone)]
 pub(crate) struct LevelPatch {
     data: [f32; super::MAX_PATTERN_SIZE],
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     complete: bool,
     columns: [F32x4; super::MAX_PATTERN_SIZE],
 }
@@ -206,7 +196,6 @@ pub(crate) struct LevelPatch {
 impl LevelPatch {
     pub const EMPTY: Self = Self {
         data: [0.; super::MAX_PATTERN_SIZE],
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         complete: true,
         columns: [F32x4::ZERO; super::MAX_PATTERN_SIZE],
     };
@@ -216,16 +205,10 @@ impl LevelPatch {
         let n = P::SIZE;
         let data = &data[..4 * n - 3];
         let factor = &factor[..12 * n - 3];
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        {
-            self.complete = true;
-        }
+        self.complete = true;
         for tap in 0..n {
             self.data[tap] = data[4 * tap];
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            {
-                self.complete &= self.data[tap] >= 0.;
-            }
+            self.complete &= self.data[tap] >= 0.;
             self.columns[tap] = F32x4([
                 factor[4 * tap],
                 factor[4 * (n + tap)],
@@ -612,5 +595,102 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Sweep translations across all four `inside()` boundaries (just inside, on the edge,
+    /// and just outside) and verify the interior unchecked path matches the checked path bit-for-bit.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    #[allow(unsafe_code)]
+    fn vector_interior_matches_checked_across_boundary_sweep() {
+        use super::super::{vector, Pattern51, Pattern52};
+        if !vector::available() {
+            return;
+        }
+        fn check_pattern<P: Pattern>() {
+            let (w, h) = (79usize, 61usize);
+            let pixels: Vec<u16> = (0..w * h)
+                .map(|i| (((i * 197 + 41) % 251) as u16) << 8)
+                .collect();
+            let img = kornia_image::Image::new([w, h].into(), pixels).unwrap();
+            let image = U16View::new(&img);
+            let data: [f32; 52] = std::array::from_fn(|i| 0.4 + (i as f32) * 0.03);
+            let patch = LevelPatch {
+                data,
+                complete: true,
+                columns: std::array::from_fn(|i| {
+                    F32x4([i as f32 * 0.1, 1.0, (i as f32 - 20.0) * 0.25, 0.0])
+                }),
+            };
+            let radius = P::OFFSETS
+                .iter()
+                .fold(0.0f32, |r, [x, y]| r.max(x.abs()).max(y.abs()));
+            for linear in [
+                [[1.0f32, 0.0], [0.0, 1.0]],
+                [[0.93f32, 0.17], [-0.21, 1.02]],
+            ] {
+                let span_x = linear[0][0].abs() * radius + linear[0][1].abs() * radius;
+                let span_y = linear[1][0].abs() * radius + linear[1][1].abs() * radius;
+                let lo_x = 2.0 + span_x;
+                let hi_x = w as f32 - 3.0 - span_x;
+                let lo_y = 2.0 + span_y;
+                let hi_y = h as f32 - 3.0 - span_y;
+                let mid_x = 0.5 * (lo_x + hi_x);
+                let mid_y = 0.5 * (lo_y + hi_y);
+                let eps = [-1e-3f32, -1e-6, 0.0, 1e-6, 1e-3];
+                let mut candidates = Vec::new();
+                for d in eps {
+                    candidates.push([lo_x + d, mid_y]);
+                    candidates.push([hi_x + d, mid_y]);
+                    candidates.push([mid_x, lo_y + d]);
+                    candidates.push([mid_x, hi_y + d]);
+                    candidates.push([lo_x + d, lo_y + d]);
+                    candidates.push([hi_x + d, hi_y + d]);
+                }
+                let mut saw_interior = 0usize;
+                let mut saw_checked = 0usize;
+                for translation in candidates {
+                    let warp = AffineCompact2 {
+                        linear,
+                        translation,
+                    };
+                    let mut expected = [0.0f32; 52];
+                    let ok = patch_residual::<P, _>(&data, 1, &image, &warp, &mut expected);
+                    assert_eq!(
+                        patch.step::<P>(image, &warp).map(|v| v.map(f32::to_bits)),
+                        ok.then(|| patch.increment::<P>(&expected).map(f32::to_bits))
+                    );
+                    let is_interior = translation[0] - span_x >= 2.0
+                        && translation[0] + span_x < w as f32 - 3.0
+                        && translation[1] - span_y >= 2.0
+                        && translation[1] + span_y < h as f32 - 3.0;
+                    if is_interior {
+                        saw_interior += 1;
+                        let mut actual_int = [f32::NAN; 52];
+                        let mut actual_chk = [f32::NAN; 52];
+                        // SAFETY: dense 79×61 image, complete template, and `is_interior` verified.
+                        let ok_int = unsafe {
+                            vector::residual::<P, true>(&data, image, &warp, |base, r| {
+                                actual_int[base..base + 4].copy_from_slice(&r)
+                            })
+                        };
+                        // SAFETY: dense 79×61 image and full 52-tap template.
+                        let ok_chk = unsafe {
+                            vector::residual::<P, false>(&data, image, &warp, |base, r| {
+                                actual_chk[base..base + 4].copy_from_slice(&r)
+                            })
+                        };
+                        assert_eq!(ok_int, ok_chk);
+                        assert_eq!(ok_int, ok);
+                        assert_eq!(actual_int.map(f32::to_bits), actual_chk.map(f32::to_bits));
+                    } else {
+                        saw_checked += 1;
+                    }
+                }
+                assert!(saw_interior > 0 && saw_checked > 0);
+            }
+        }
+        check_pattern::<Pattern51>();
+        check_pattern::<Pattern52>();
     }
 }

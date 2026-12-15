@@ -315,6 +315,10 @@ mod tests {
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 impl F32x4 {
+    /// Transpose four 4-lane column vectors into four 4-lane row vectors.
+    ///
+    /// # Safety
+    /// The CPU must support SSE (on x86_64) or NEON (on aarch64).
     #[inline]
     pub unsafe fn transpose(columns: [Self; 4]) -> [Self; 4] {
         #[cfg(target_arch = "x86_64")]

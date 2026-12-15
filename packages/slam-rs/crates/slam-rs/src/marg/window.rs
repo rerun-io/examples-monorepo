@@ -260,7 +260,7 @@ fn check_prior_blocks_linearized<S: Scalar>(
 fn split_indices(
     aom: &AbsOrderMap,
     schedule: &MarginalizeSchedule,
-) -> Result<(BTreeSet<usize>, BTreeSet<usize>), MargError> {
+) -> Result<(Vec<usize>, Vec<usize>), MargError> {
     let mut idx_to_keep = Vec::new();
     let mut idx_to_marg = Vec::new();
     for (frame_id, start_idx, size) in aom.iter() {
@@ -291,10 +291,7 @@ fn split_indices(
             size => return Err(MargError::UnexpectedBlockSize { frame_id, size }),
         }
     }
-    Ok((
-        idx_to_keep.into_iter().collect(),
-        idx_to_marg.into_iter().collect(),
-    ))
+    Ok((idx_to_keep, idx_to_marg))
 }
 
 /// Linearize the window over `aom` with `prior` included and export the
@@ -366,25 +363,13 @@ pub fn marginalize<S: Scalar>(
     imu_meas: &mut BTreeMap<i64, IntegratedImuMeasurement<S>>,
     inputs: &MarginalizeInputs<'_, S>,
 ) -> Result<MarginalizeOutput<S>, MargError> {
-    marginalize_with_pool(estimator, marg_data, imu_meas, inputs, None)
-}
-
-/// Marginalize in place with optional parallel Householder QR across `pool`.
-/// Bit-for-bit identical to [`marginalize`].
-pub fn marginalize_with_pool<S: Scalar>(
-    estimator: &mut BundleAdjustmentBase<S>,
-    marg_data: &mut MargLinData<S>,
-    imu_meas: &mut BTreeMap<i64, IntegratedImuMeasurement<S>>,
-    inputs: &MarginalizeInputs<'_, S>,
-    pool: Option<&crate::frontend::parallel::WorkPool>,
-) -> Result<MarginalizeOutput<S>, MargError> {
     marginalize_with_scratch(
         &mut MargScratch::default(),
         estimator,
         marg_data,
         imu_meas,
         inputs,
-        pool,
+        None,
     )
 }
 
@@ -535,8 +520,8 @@ pub(crate) fn marginalize_with_scratch<S: Scalar>(
 
     Ok(MarginalizeOutput {
         aom,
-        idx_to_keep,
-        idx_to_marg,
+        idx_to_keep: idx_to_keep.into_iter().collect(),
+        idx_to_marg: idx_to_marg.into_iter().collect(),
         error: live.error,
         numerically_valid: live.numerically_valid,
     })

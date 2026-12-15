@@ -1658,7 +1658,6 @@ mod hint_cancellation_tests {
 
     #[cfg(feature = "gpu-wgpu")]
     #[test]
-    #[ignore = "requires a GPU"]
     fn gpu_synchronous_hint_cancellation() {
         let mut plain = make_vio(Backend::Gpu, 1);
         let mut hinted = make_vio(Backend::Gpu, 1);

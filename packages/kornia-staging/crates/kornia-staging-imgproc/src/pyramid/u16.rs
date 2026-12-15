@@ -48,13 +48,21 @@ pub fn pyrdown_floor_u16(src: &Image<u16, 1>, dst: &mut Image<u16, 1>) -> Result
     Ok(())
 }
 
-// Return the first remaining source column and destination column.
-// Column zero is reflected separately by the caller.
+/// Filter five reflected `u16` rows vertically into `band` and horizontally into `out` using AVX2.
+///
+/// Returns the first remaining source column and destination column. Column zero is reflected
+/// separately by the caller.
+///
+/// # Safety
+/// - The CPU must support AVX2.
+/// - Every slice in `rows` must have length `>= band.len()`, and `out.len() >= band.len() / 2`.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
 unsafe fn filter_row(rows: [&[u16]; 5], band: &mut [i32], out: &mut [u16]) -> (usize, usize) {
     use core::arch::x86_64::*;
+    debug_assert!(rows.iter().all(|r| r.len() >= band.len()));
+    debug_assert!(out.len() >= band.len() / 2);
     let kernel = |a, b, c, d, e| {
         let odd = _mm256_slli_epi32::<2>(_mm256_add_epi32(b, d));
         let even = _mm256_add_epi32(a, e);
@@ -110,10 +118,19 @@ unsafe fn filter_row(rows: [&[u16]; 5], band: &mut [i32], out: &mut [u16]) -> (u
     (x, c)
 }
 
+/// Filter five reflected `u16` rows vertically into `band` and horizontally into `out` using NEON.
+///
+/// Returns the first remaining source column and destination column.
+///
+/// # Safety
+/// - The CPU must support NEON.
+/// - Every slice in `rows` must have length `>= band.len()`, and `out.len() >= band.len() / 2`.
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 unsafe fn filter_row(rows: [&[u16]; 5], band: &mut [i32], out: &mut [u16]) -> (usize, usize) {
     use core::arch::aarch64::*;
+    debug_assert!(rows.iter().all(|r| r.len() >= band.len()));
+    debug_assert!(out.len() >= band.len() / 2);
     let mut x = 0;
     let mut c = 1;
     // SAFETY: equal row lengths, four widened samples per vertical

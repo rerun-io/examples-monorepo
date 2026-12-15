@@ -171,11 +171,20 @@ macro_rules! score_blocks {
     }};
 }
 
+/// Score one padded FAST-9 row into `out` and per-block pass bitmasks `masks` using AVX2.
+///
+/// # Safety
+/// - The CPU must support AVX2.
+/// - `stride >= out.len() + 6`, `pixels` covers 7 rows (`pixels.len() >= 6 * stride + out.len() + 6`),
+///   and `masks.len() >= out.len().div_ceil(32)`.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
 unsafe fn avx_row(pixels: &[u8], stride: usize, out: &mut [u8], threshold: u8, masks: &mut [u32]) {
     use core::arch::x86_64::*;
+    debug_assert!(stride >= out.len() + 6);
+    debug_assert!(pixels.len() >= 6 * stride + out.len() + 6);
+    debug_assert!(masks.len() >= out.len().div_ceil(32));
     let mask = |v, t| {
         !_mm256_movemask_epi8(_mm256_cmpeq_epi8(
             _mm256_subs_epu8(v, t),
@@ -205,10 +214,19 @@ unsafe fn avx_row(pixels: &[u8], stride: usize, out: &mut [u8], threshold: u8, m
     }
 }
 
+/// Score one padded FAST-9 row into `out` and per-block pass bitmasks `masks` using NEON.
+///
+/// # Safety
+/// - The CPU must support NEON.
+/// - `stride >= out.len() + 6`, `pixels` covers 7 rows (`pixels.len() >= 6 * stride + out.len() + 6`),
+///   and `masks.len() >= out.len().div_ceil(16)`.
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 unsafe fn neon_row(pixels: &[u8], stride: usize, out: &mut [u8], threshold: u8, masks: &mut [u32]) {
     use core::arch::aarch64::*;
+    debug_assert!(stride >= out.len() + 6);
+    debug_assert!(pixels.len() >= 6 * stride + out.len() + 6);
+    debug_assert!(masks.len() >= out.len().div_ceil(16));
     // SAFETY: NEON is baseline, and the seven padded rows each contain
     // out.len()+6 bytes, including both ring margins.
     unsafe {

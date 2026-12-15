@@ -213,8 +213,11 @@ impl LiveSlam {
                 let Some(sample) = self.imu.pop()? else {
                     return Ok(None);
                 };
-                self.vio
-                    .push_imu(sample.timestamp_ns, sample.gyro.to_array(), sample.accel.to_array())?;
+                self.vio.push_imu(
+                    sample.timestamp_ns,
+                    sample.gyro.to_array(),
+                    sample.accel.to_array(),
+                )?;
                 self.last_imu = Some(sample.timestamp_ns);
             }
             let frames = self

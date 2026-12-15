@@ -115,11 +115,17 @@ fn widen_rows(src: &[u8], stride: usize, width: usize, dst: &mut [u16]) {
     }
 }
 
+/// Widen `u8` rows to `u16 << 8` using AVX2.
+///
+/// # Safety
+/// - The CPU must support AVX2.
+/// - `stride >= width`.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
 unsafe fn widen_avx2(src: &[u8], stride: usize, width: usize, dst: &mut [u16]) {
     use core::arch::x86_64::*;
+    debug_assert!(stride >= width);
     for (source, target) in src.chunks_exact(stride).zip(dst.chunks_exact_mut(width)) {
         let (bytes, tail) = source[..width].as_chunks::<16>();
         let (words, rest) = target.as_chunks_mut::<16>();

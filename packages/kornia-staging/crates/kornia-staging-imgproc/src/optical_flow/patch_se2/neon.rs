@@ -10,6 +10,15 @@ pub(super) const fn available() -> bool {
     true
 }
 
+const TAPS: usize = super::MAX_PATTERN_SIZE;
+const BLOCKS: usize = TAPS / 4;
+const MIN_USED_TAPS: u32 = (TAPS / 2) as u32;
+
+/// Gather four adjacent `u16` pixel pairs at byte `offsets` from `pixels` into `[lo, hi]` `f32x4`.
+///
+/// # Safety
+/// - The CPU must support NEON.
+/// - Every byte offset in `offsets` must be valid for an unaligned `u32` (two `u16`) read from `pixels`.
 // NEON has no gather. One unaligned word covers both adjacent u16s.
 #[inline]
 unsafe fn pairs(pixels: *const u16, offsets: uint32x4_t) -> [float32x4_t; 2] {
@@ -35,23 +44,39 @@ unsafe fn pairs(pixels: *const u16, offsets: uint32x4_t) -> [float32x4_t; 2] {
     }
 }
 
+/// Compute normalized patch residuals using NEON, emitting 4-tap chunks in tap order.
+///
+/// # Safety
+/// - The CPU must support NEON.
+/// - `data.len() >= MAX_PATTERN_SIZE`.
+/// - `image.width >= 2`, `image.height >= 2`, `image.width.max(image.height) <= 1 << 24`, and
+///   `image.pixels.len() >= image.width * image.height` with `image.pixels.len() <= i32::MAX as usize`.
+/// - When `INTERIOR` is `true`, every warped tap `(px, py)` must satisfy
+///   `2.0 <= px < image.width as f32 - 3.0` and `2.0 <= py < image.height as f32 - 3.0`, and
+///   every template entry in `data[..MAX_PATTERN_SIZE]` must be `>= 0.0`.
 pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
     data: &[f32],
     image: U16View<'_>,
     transform: &AffineCompact2f,
     mut emit: impl FnMut(usize, [f32; 4]),
 ) -> bool {
+    const { assert!(P::SIZE == TAPS) };
+    debug_assert!(data.len() >= TAPS);
+    debug_assert!(image.width >= 2 && image.height >= 2);
+    debug_assert!(image.width.max(image.height) <= 1 << 24);
+    debug_assert!(image.pixels.len() >= image.width * image.height);
+    debug_assert!(image.pixels.len() <= i32::MAX as usize);
     let axes = &const { super::simd::axes::<P>() };
     let [a, b, c, d, x, y] = transform.coefficients();
     let mut sum = 0.;
-    let mut out = [0.; 52];
-    // SAFETY: baseline NEON. Each of the 13 blocks has four offsets, template
+    let mut out = [0.; TAPS];
+    // SAFETY: baseline NEON. Each of the BLOCKS blocks has four offsets, template
     // values and output slots. The caller bounds the image and interior box.
     unsafe {
         let one = vdupq_n_f32(1.);
         let zero = vdupq_n_f32(0.);
         let mut counts = vdupq_n_u32(0);
-        for block in 0..13 {
+        for block in 0..BLOCKS {
             let base = 4 * block;
             let tx = vld1q_f32(axes[0].as_ptr().add(base));
             let ty = vld1q_f32(axes[1].as_ptr().add(base));
@@ -106,14 +131,18 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
             sum += vgetq_lane_f32::<3>(raw);
         }
         if sum < f32::EPSILON {
-            for i in (0..52).step_by(4) {
+            for i in (0..TAPS).step_by(4) {
                 emit(i, [0.; 4]);
             }
             return false;
         }
-        let count = if INTERIOR { 52 } else { vaddvq_u32(counts) };
+        let count = if INTERIOR {
+            TAPS as u32
+        } else {
+            vaddvq_u32(counts)
+        };
         let mut used = vdupq_n_u32(0);
-        for block in 0..13 {
+        for block in 0..BLOCKS {
             let dst = out.as_mut_ptr().add(4 * block);
             let stored = vld1q_f32(data.as_ptr().add(4 * block));
             let raw = vld1q_f32(dst);
@@ -131,10 +160,15 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
                 core::mem::transmute::<float32x4_t, [f32; 4]>(residual),
             );
         }
-        INTERIOR || vaddvq_u32(used) > 26
+        INTERIOR || vaddvq_u32(used) > MIN_USED_TAPS
     }
 }
 
+/// Load four consecutive `u16` pixels at each of four `starts` and transpose into 4×`F32x4`.
+///
+/// # Safety
+/// - The CPU must support NEON.
+/// - For every `s` in `starts`, `pixels.add(s)..pixels.add(s + 4)` must be valid for reads.
 // Four contiguous loads replace sixteen scalar reads. Transpose before
 // widening so each SIMD lane stays with the same template.
 #[inline]

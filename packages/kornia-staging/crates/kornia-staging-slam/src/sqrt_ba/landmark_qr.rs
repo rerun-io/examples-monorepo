@@ -417,6 +417,13 @@ impl<S: Scalar> LandmarkQr<S> {
     }
 }
 
+/// Accumulate `qj = sum_i compact_col[i] * pose[active[i]]` across `VECTORS` 8-lane SIMD vectors.
+///
+/// # Safety
+/// - The CPU must support AVX2 (on x86_64) or NEON (on aarch64).
+/// - `8 <= qj.len() <= 8 * VECTORS` and `stride >= qj.len()`.
+/// - `compact` must be readable for `active.len()` columns of stride `stride` (each covering at least
+///   `qj.len()` elements), and every `col` in `active` must satisfy `col < pose.len()`.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
@@ -428,6 +435,7 @@ unsafe fn accumulate_compact_qj_simd_f32<const VECTORS: usize>(
     qj: &mut [f32],
 ) {
     use kornia_staging_algebra::linalg::simd::F32x8;
+    debug_assert!(qj.len() >= 8 && qj.len() <= 8 * VECTORS && stride >= qj.len());
     // Each output lane uses exactly the same ascending column order.
     // Overlap the final vector to avoid a scalar tail. Gather each pose
     // coefficient only once, even for a long track.
@@ -508,6 +516,18 @@ fn accumulate_compact_qj<S: Scalar>(
     }
 }
 
+/// Apply three landmark Householder reflections in register-transposed 4-column panels and
+/// optionally write packed Q₂ rows to `packed`.
+///
+/// Returns `None` if any reflection axis is non-finite (leaving `mat` unchanged), or
+/// `Some(all_finite)` after updating `mat` (and `packed` if provided).
+///
+/// # Safety
+/// - The CPU must support AVX2 (on x86_64) or NEON (on aarch64).
+/// - `N >= 4` and `cols >= 4`.
+/// - `mat` must point to a writable column-major `(N + 3) × (cols + 4)` `f32` matrix.
+/// - If `packed` is `Some(dst)`, `dst` must be writable for `(N - 3) * packed_row_stride(cols)`
+///   `f32` elements and must not overlap `mat`.
 // Each lane holds one pose column. The row-major panel stays in registers
 // across all three axes and can be written directly to the packed output.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -519,6 +539,7 @@ unsafe fn reflect_tracks<const N: usize>(
     packed: Option<*mut f32>,
 ) -> Option<bool> {
     use kornia_staging_algebra::linalg::simd::F32x4 as V;
+    debug_assert!(N >= 4 && cols >= 4);
     let rows = N + 3;
     let stride = super::dense::packed_row_stride(cols);
     let load = |ptrs: [*mut f32; 4]| {

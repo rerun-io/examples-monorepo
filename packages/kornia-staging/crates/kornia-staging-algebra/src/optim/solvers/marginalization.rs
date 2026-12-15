@@ -240,10 +240,10 @@ fn reflect_cols<S: Scalar>(
     }
 }
 
-/// Validate complete, disjoint, in-range keep/marginalize index sets.
+/// Validate complete, disjoint, in-range sorted keep/marginalize index slices.
 fn check_indices(
-    idx_to_keep: &BTreeSet<usize>,
-    idx_to_marg: &BTreeSet<usize>,
+    idx_to_keep: &[usize],
+    idx_to_marg: &[usize],
     total: usize,
 ) -> Result<(usize, usize), MarginalizationError> {
     let keep_size: usize = idx_to_keep.len();
@@ -255,16 +255,24 @@ fn check_indices(
             total,
         });
     }
-    for index in idx_to_keep.iter().chain(idx_to_marg.iter()) {
-        if *index >= total {
-            return Err(MarginalizationError::IndexOutOfRange {
-                index: *index,
-                total,
-            });
+    for &index in idx_to_keep.iter().chain(idx_to_marg.iter()) {
+        if index >= total {
+            return Err(MarginalizationError::IndexOutOfRange { index, total });
         }
     }
-    if let Some(index) = idx_to_keep.intersection(idx_to_marg).next() {
-        return Err(MarginalizationError::IndexInBothSets { index: *index });
+    debug_assert!(idx_to_keep.windows(2).all(|w| w[0] < w[1]));
+    debug_assert!(idx_to_marg.windows(2).all(|w| w[0] < w[1]));
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < keep_size && j < marg_size {
+        match idx_to_keep[i].cmp(&idx_to_marg[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                return Err(MarginalizationError::IndexInBothSets {
+                    index: idx_to_keep[i],
+                });
+            }
+        }
     }
     Ok((keep_size, marg_size))
 }
@@ -289,17 +297,25 @@ pub fn marginalize_with_pool<S: Scalar>(
     idx_to_marg: &BTreeSet<usize>,
     pool: Option<&rayon::ThreadPool>,
 ) -> Result<ReducedSystem<S>, MarginalizationError> {
-    ReducedSystem::from_stacked(&mut q2jp, &mut q2r, idx_to_keep, idx_to_marg, pool)
+    let keep: Vec<usize> = idx_to_keep.iter().copied().collect();
+    let marg: Vec<usize> = idx_to_marg.iter().copied().collect();
+    ReducedSystem::from_stacked(&mut q2jp, &mut q2r, &keep, &marg, pool)
 }
 
 // Reuse the QR kernel's eight-lane order for both norms. Both divisions
 // matter near the rank threshold, so neither can become a reciprocal multiply.
+/// Build a unit Householder axis for `column` using 8-way SIMD dot products.
+///
+/// # Safety
+/// - The CPU must support AVX2 (on x86_64) or NEON (on aarch64).
+/// - `column` must be non-empty and `axis.len() >= column.len()`.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
 unsafe fn make_axis_f32(column: &[f32], axis: &mut [f32]) -> (bool, f32) {
     use crate::linalg::qr::dot8_simd_f32;
     let n = column.len();
+    debug_assert!(n > 0 && axis.len() >= n);
     let squared = dot8_simd_f32(column.as_ptr(), column.as_ptr(), n);
     let norm = squared.sqrt();
     let signed = if column[0] >= 0. { norm } else { -norm };
@@ -340,11 +356,13 @@ fn make_axis<S: Scalar>(column: &[S], axis: &mut [S]) -> (bool, S) {
 impl<S: Scalar> ReducedSystem<S> {
     /// Reduce a stacked Jacobian and residual in place. The input buffers are
     /// overwritten by QR and can be reused for the next window.
+    /// Both `idx_to_keep` and `idx_to_marg` must be strictly increasing, disjoint,
+    /// and partition `0..q2jp.ncols()`.
     pub fn from_stacked(
         q2jp: &mut DMatrix<S>,
         q2r: &mut DVector<S>,
-        idx_to_keep: &BTreeSet<usize>,
-        idx_to_marg: &BTreeSet<usize>,
+        idx_to_keep: &[usize],
+        idx_to_marg: &[usize],
         pool: Option<&rayon::ThreadPool>,
     ) -> Result<Self, MarginalizationError> {
         let (rows, cols) = q2jp.shape();

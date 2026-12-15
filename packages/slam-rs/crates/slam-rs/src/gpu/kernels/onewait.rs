@@ -39,11 +39,9 @@ pub(crate) const FUSED_SELECT_MAX_CELLS: usize = 1024;
 const WINNER_BITS: usize = FUSED_SELECT_MAX_CELLS.ilog2() as usize + 1;
 const WINNER_MASK: usize = (1 << WINNER_BITS) - 1;
 
-// The test harness also launches the selection step alone to probe invalid grids.
-#[cfg_attr(test, cube(launch_unchecked))]
-#[cfg_attr(not(test), cube)]
+#[cube]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn occupancy_and_select(
+fn occupancy_and_select(
     temporal: &[f32],
     keys: &[u32],
     params: &[f32],
@@ -56,18 +54,6 @@ pub(crate) fn occupancy_and_select(
     cell: usize,
 ) {
     let unit = usize::cast_from(UNIT_POS_X);
-    // Uniform exit before the first barrier. Check the product by division
-    // so even an invalid grid cannot wrap the device index or overrun occ.
-    if cell == 0usize
-        || columns == 0usize
-        || rows == 0usize
-        || columns > FUSED_SELECT_MAX_CELLS / max(rows, 1usize)
-    {
-        if unit == 0usize {
-            selected[0usize] = 0.0f32;
-        }
-        terminate!();
-    }
     let cells = columns * rows;
     // Several tracks can land in the same cell on different threads.
     let occ = Shared::<[Atomic<u32>]>::new_slice(FUSED_SELECT_MAX_CELLS);
@@ -179,6 +165,18 @@ pub(crate) fn select_stereo(
     capacity: usize,
     #[comptime] model: u32,
 ) {
+    // Uniform exit before any shared-memory barrier. Check the product by division
+    // so an invalid grid cannot wrap the index or overrun `occ`, and mark every output invalid.
+    if cell == 0usize
+        || columns == 0usize
+        || rows == 0usize
+        || columns > FUSED_SELECT_MAX_CELLS / max(rows, 1usize)
+    {
+        for point in range_stepped(usize::cast_from(UNIT_POS_X), capacity, 64usize) {
+            io[point * FUSED_RUNS + RUN_VALID] = 0.0f32;
+        }
+        terminate!();
+    }
     let mut selected = Shared::<[f32]>::new_slice(MAX_SELECTED);
     occupancy_and_select(
         temporal,
@@ -265,33 +263,6 @@ fn write_stereo(
     }
 }
 
-#[cfg(test)]
-#[cube(launch_unchecked)]
-pub(crate) fn stereo_inputs(
-    selected: &[f32],
-    params: &[f32],
-    io: &mut [f32],
-    cells: usize,
-    capacity: usize,
-    #[comptime] model: u32,
-) {
-    let point = usize::cast_from(ABSOLUTE_POS);
-    if point >= capacity || cells == 0usize {
-        terminate!();
-    }
-    let camera = point / cells;
-    let index = point % cells;
-    let base = point * FUSED_RUNS;
-    io[base + RUN_VALID] = 0.0f32;
-    io[base + RUN_CAMERA] = f32::cast_from(camera);
-    if index >= usize::cast_from(selected[0usize]) {
-        terminate!();
-    }
-    let sx = selected[1usize + 2usize * index];
-    let sy = selected[2usize + 2usize * index];
-    write_stereo(params, io, base, camera, sx, sy, model);
-}
-
 #[cfg(all(test, feature = "gpu-wgpu"))]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -360,36 +331,47 @@ mod tests {
         Ok(())
     }
 
-    /// Run `stereo_inputs` for `pixels` into `destinations` cameras; one record per pixel and camera.
+    /// Run the production `select_stereo` kernel for `pixels` into `destinations` cameras.
     fn launch(
         model: u32,
         params: &[f32],
-        pixels: &[[f32; 2]],
+        pixels: &[[u32; 2]],
         destinations: usize,
     ) -> Result<Vec<f32>, GpuError> {
         let client = gpu_client()?;
         let cells = pixels.len();
         let count = cells * destinations;
-        let mut selected = vec![cells as f32];
-        selected.extend(pixels.as_flattened());
-        let selected = upload(&client, f32::as_bytes(&selected))?;
-        let params_handle = upload(&client, f32::as_bytes(params))?;
+        let keys: Vec<u32> = pixels
+            .iter()
+            .map(|&[x, y]| (y << KEY_ROW_SHIFT) | x)
+            .collect();
+        let mut params_buf = params.to_vec();
+        params_buf[3] = cells as f32;
+        let temporal = upload(&client, f32::as_bytes(&[0.0f32; FUSED_RUNS]))?;
+        let keys_handle = upload(&client, u32::as_bytes(&keys))?;
+        let params_handle = upload(&client, f32::as_bytes(&params_buf))?;
         let io = upload(&client, f32::as_bytes(&vec![0.0; FUSED_RUNS * count]))?;
-        // SAFETY: `cells` selected points per destination and complete parameter/output records.
+        // SAFETY: `cells` packed keys, complete parameter/output records, and valid grid.
         unsafe {
-            stereo_inputs::launch_unchecked::<kornia_staging_gpu::GpuRuntime>(
+            select_stereo::launch_unchecked::<kornia_staging_gpu::GpuRuntime>(
                 &client,
-                CubeCount::Static(count.div_ceil(64) as u32, 1, 1),
+                CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(64),
-                BufferArg::from_raw_parts(selected, 1 + 2 * cells),
-                BufferArg::from_raw_parts(params_handle, params.len()),
+                BufferArg::from_raw_parts(temporal, FUSED_RUNS),
+                BufferArg::from_raw_parts(keys_handle, cells),
+                BufferArg::from_raw_parts(params_handle, params_buf.len()),
                 BufferArg::from_raw_parts(io.clone(), FUSED_RUNS * count),
+                0,
                 cells,
+                1,
+                0,
+                0,
+                1,
                 count,
                 model,
             );
         }
-        let read = read_buffers(&client, vec![io], "stereo inputs")?;
+        let read = read_buffers(&client, vec![io], "select_stereo")?;
         Ok(f32::from_bytes(&read[0]).to_vec())
     }
 
@@ -412,67 +394,49 @@ mod tests {
 
     #[test]
     fn stereo_inputs_reject_invalid_camera_rays_before_tracking() -> Result<(), GpuError> {
-        let client = gpu_client()?;
         let start = camera_params_start(MODEL_BROWN8);
+        // fx = fy = 10 so integer pixel 5 maps to 0.5 normalized and 20 maps to 2.0.
         for (depth, k1, pixel, source_radius, target_radius, valid) in [
-            (0.001, 0.0, 0.0, 0.0, 0.0, false),
-            (1.0, -1.0, 1.0, 0.0, 0.0, false),
-            (1.0, 0.0, f32::NAN, 0.0, 0.0, false),
-            (1.0, 0.0, 2.0, 1.0, 0.0, false),
-            (1.0, 0.0, 2.0, 0.0, 1.0, false),
-            (1.0, 0.0, 0.5, 1.0, 1.0, true),
+            (0.001, 0.0, 0u32, 0.0, 0.0, false),
+            (1.0, -1.0, 10, 0.0, 0.0, false),
+            (f32::NAN, 0.0, 5, 1.0, 1.0, false),
+            (1.0, 0.0, 20, 1.0, 0.0, false),
+            (1.0, 0.0, 20, 0.0, 1.0, false),
+            (1.0, 0.0, 5, 1.0, 1.0, true),
         ] {
             let mut params = vec![0.0f32; start + per_camera_params(MODEL_BROWN8)];
             params[0] = depth;
             params[4] = 1.0;
-            params[PARAM_HEADER] = 1.0;
-            params[PARAM_HEADER + 1] = 1.0;
+            params[PARAM_HEADER] = 10.0;
+            params[PARAM_HEADER + 1] = 10.0;
             params[PARAM_HEADER + 4] = k1;
             params[PARAM_HEADER + 12] = source_radius;
             params[start + 3] = 1.0;
-            params[start + 7] = 1.0;
-            params[start + 8] = 1.0;
+            params[start + 7] = 10.0;
+            params[start + 8] = 10.0;
             params[start + 19] = target_radius;
-            let selected = upload(&client, f32::as_bytes(&[1.0, pixel, 0.0]))?;
-            let params_handle = upload(&client, f32::as_bytes(&params))?;
-            let io = upload(&client, f32::as_bytes(&[0.0; FUSED_RUNS]))?;
-            // SAFETY: One selected point, one camera and complete parameter/output records.
-            unsafe {
-                stereo_inputs::launch_unchecked::<kornia_staging_gpu::GpuRuntime>(
-                    &client,
-                    CubeCount::Static(1, 1, 1),
-                    CubeDim::new_1d(1),
-                    BufferArg::from_raw_parts(selected, 3),
-                    BufferArg::from_raw_parts(params_handle, params.len()),
-                    BufferArg::from_raw_parts(io.clone(), FUSED_RUNS),
-                    1,
-                    1,
-                    MODEL_BROWN8,
-                );
-            }
-            let read = read_buffers(&client, vec![io], "stereo refusal")?;
-            let values = f32::from_bytes(&read[0]);
+            let values = launch(MODEL_BROWN8, &params, &[[pixel, 0]], 1)?;
             assert_eq!(
-                values[6],
+                values[RUN_VALID],
                 if valid { 1.0 } else { 0.0 },
                 "depth={depth}, k1={k1}, pixel={pixel}"
             );
             if valid {
-                approx::assert_abs_diff_eq!(values[4], pixel, epsilon = 1e-3);
+                approx::assert_abs_diff_eq!(values[RUN_TARGET_X], pixel as f32, epsilon = 1e-3);
             }
             assert!(values[..7].iter().all(|value| value.is_finite()));
             assert_eq!(
-                values[7].to_bits(),
-                pixel.to_bits(),
+                values[RUN_SOURCE_X].to_bits(),
+                (pixel as f32).to_bits(),
                 "refused records must preserve source order"
             );
-            assert_eq!(values[8], 0.0);
+            assert_eq!(values[RUN_SOURCE_Y], 0.0);
         }
         Ok(())
     }
 
     /// Per model: a centre pixel maps to itself through the identity pose; a non-finite
-    /// pixel, a pixel outside the source domain and a point pushed behind the target
+    /// depth, a pixel outside the source domain and a point pushed behind the target
     /// (outside its domain) are refused with complete, ordered records.
     #[test]
     fn stereo_inputs_accept_and_refuse_per_fisheye_model() -> Result<(), GpuError> {
@@ -484,33 +448,33 @@ mod tests {
                     ])
                     .unwrap(),
                 ),
-                [900.0, 174.8],
+                [900u32, 175],
             ),
             (
                 CameraModelKind::DoubleSphere(
                     DoubleSphere::new([158.3, 158.3, 255.0, 256.9, -0.172, 0.593]).unwrap(),
                 ),
-                [900.0, 256.9],
+                [900, 257],
             ),
             (
                 CameraModelKind::Eucm(
                     Eucm::new([191.1, 191.1, 255.0, 256.9, 0.629, 1.042]).unwrap(),
                 ),
-                [900.0, 256.9],
+                [900, 257],
             ),
             (
                 CameraModelKind::Equirectangular(
                     Equirectangular::hemisphere_tile(1088, 960, 305.6, 102f32.to_radians())
                         .unwrap(),
                 ),
-                [1088.0, 479.5],
+                [1088, 480],
             ),
         ];
         for (cpu, outside) in models {
             let camera = DeviceCamera::from_model(&cpu).unwrap();
             let p = camera.device_parameters();
-            let centre = [p[2] + 10.0, p[3] - 7.0];
-            let pixels = [centre, [f32::NAN, p[3]], outside];
+            let centre = [(p[2] + 10.0).round() as u32, (p[3] - 7.0).round() as u32];
+            let pixels = [centre, outside];
             let identity = ([0.0, 0.0, 0.0, 1.0], [0.0; 3]);
             let behind = ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, -5.0]);
             let values = launch(
@@ -523,17 +487,24 @@ mod tests {
                 .chunks(FUSED_RUNS)
                 .map(|record| record[RUN_VALID])
                 .collect();
-            assert_eq!(valid, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], "{cpu:?}");
-            approx::assert_abs_diff_eq!(values[RUN_TARGET_X], centre[0], epsilon = 1e-3);
-            approx::assert_abs_diff_eq!(values[RUN_TARGET_Y], centre[1], epsilon = 1e-3);
+            assert_eq!(valid, [1.0, 0.0, 0.0, 0.0], "{cpu:?}");
+            approx::assert_abs_diff_eq!(values[RUN_TARGET_X], centre[0] as f32, epsilon = 1e-3);
+            approx::assert_abs_diff_eq!(values[RUN_TARGET_Y], centre[1] as f32, epsilon = 1e-3);
             for (index, record) in values.chunks(FUSED_RUNS).enumerate() {
                 assert_eq!(
                     record[RUN_SOURCE_X].to_bits(),
-                    pixels[index % 3][0].to_bits(),
+                    (pixels[index % 2][0] as f32).to_bits(),
                     "source order"
                 );
-                assert_eq!(record[RUN_CAMERA], (index / 3) as f32);
+                assert_eq!(record[RUN_CAMERA], (index / 2) as f32);
             }
+            let zero_depth = launch(
+                camera.model_id(),
+                &pack(&camera, 0.0, &[identity]),
+                &[centre],
+                1,
+            )?;
+            assert_eq!(zero_depth[RUN_VALID], 0.0, "zero depth {cpu:?}");
         }
         Ok(())
     }
@@ -558,9 +529,9 @@ mod tests {
             .map(|camera| DeviceCamera::from_model(&camera.model.inner).unwrap())
             .collect();
         let mut pixels = Vec::new();
-        for row in 0..12 {
-            for column in 0..20 {
-                pixels.push([column as f32 * 33.3 + 3.0, row as f32 * 31.1 + 2.0]);
+        for row in 0..12u32 {
+            for column in 0..20u32 {
+                pixels.push([column * 33 + 3, row * 31 + 2]);
             }
         }
         for depth in [0.5f32, 2.0] {
@@ -578,9 +549,10 @@ mod tests {
                 let t_c0_ci = calib.t_i_c[0].inverse() * calib.t_i_c[camera];
                 for (index, pixel) in pixels.iter().enumerate() {
                     let record = &values[FUSED_RUNS * ((camera - 1) * pixels.len() + index)..];
+                    let pixel_f32 = [pixel[0] as f32, pixel[1] as f32];
                     let (valid, guess) = project_between_cams(
                         &cameras,
-                        &nalgebra::Vector2::from(*pixel),
+                        &nalgebra::Vector2::from(pixel_f32),
                         depth,
                         &t_c0_ci,
                         0,
@@ -636,34 +608,44 @@ mod tests {
             let keys = upload(&client, u32::as_bytes(&keys)).unwrap();
             let params =
                 upload(&client, f32::as_bytes(&[0., 0., 0., capacity as f32, 0.])).unwrap();
-            let selected = upload(&client, f32::as_bytes(&vec![-1.; 1 + 2 * cells])).unwrap();
-            // SAFETY: One 64-thread group, full tracks and header, one key and output pair per cell.
+            let io = upload(&client, f32::as_bytes(&vec![-1.; FUSED_RUNS * cells])).unwrap();
+            // SAFETY: One 64-thread group, full tracks and header, one key and output record per cell.
             unsafe {
-                occupancy_and_select::launch_unchecked::<GpuRuntime>(
+                select_stereo::launch_unchecked::<GpuRuntime>(
                     &client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(64),
                     BufferArg::from_raw_parts(temporal.clone(), tracks.len()),
                     BufferArg::from_raw_parts(keys, cells),
                     BufferArg::from_raw_parts(params, 5),
-                    BufferArg::from_raw_parts(selected.clone(), 1 + 2 * cells),
+                    BufferArg::from_raw_parts(io.clone(), FUSED_RUNS * cells),
                     survivors,
                     cells,
                     1,
                     0,
                     0,
                     50,
+                    cells,
+                    MODEL_BROWN8,
                 );
             }
-            let read = read_buffers(&client, vec![selected], "one-wait budget").unwrap();
+            let read = read_buffers(&client, vec![io], "one-wait budget").unwrap();
             let actual = f32::from_bytes(&read[0]);
             let budget = if cells == oversized {
                 0
             } else {
                 usize::saturating_sub(capacity, survivors)
             };
-            assert_eq!(actual[0], budget as f32, "capacity {capacity}");
-            assert_eq!(actual[1], if budget == 0 { -1. } else { 50. });
+            let valid_count = actual
+                .as_chunks::<FUSED_RUNS>()
+                .0
+                .iter()
+                .filter(|r| r[RUN_VALID] != 0.0)
+                .count();
+            assert_eq!(valid_count, budget, "capacity {capacity} cells {cells}");
+            if budget > 0 {
+                assert_eq!(actual[RUN_SOURCE_X], 50.0);
+            }
         }
     }
 }

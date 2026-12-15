@@ -84,16 +84,32 @@ enum SpeculativeRead {
     Ready(PreSubmitted),
 }
 
-impl SpeculativeRead {
-    fn is_ready(&self) -> bool {
-        matches!(self, Self::Ready(_))
+/// Exclusive-access wrapper restoring `Sync` on [`GpuStages`] for PyO3 `#[pyclass]` hosts
+/// (`mpsc::Receiver` and `Pin<Box<dyn Future + Send>>` are `Send` but not `Sync`).
+/// Every access goes through `&mut self` via `Mutex::get_mut`, so no lock is ever taken.
+struct SpeculativeSlot(std::sync::Mutex<SpeculativeRead>);
+
+impl SpeculativeSlot {
+    fn idle() -> Self {
+        Self(std::sync::Mutex::new(SpeculativeRead::Idle))
+    }
+
+    fn get_mut(&mut self) -> &mut SpeculativeRead {
+        self.0
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn is_ready(&mut self) -> bool {
+        matches!(self.get_mut(), SpeculativeRead::Ready(_))
     }
 
     fn take_ready(&mut self) -> Option<PreSubmitted> {
-        match std::mem::replace(self, Self::Idle) {
-            Self::Ready(seed) => Some(seed),
+        let slot = self.get_mut();
+        match std::mem::replace(slot, SpeculativeRead::Idle) {
+            SpeculativeRead::Ready(seed) => Some(seed),
             other => {
-                *self = other;
+                *slot = other;
                 None
             }
         }
@@ -109,7 +125,7 @@ pub struct GpuStages<P: Pattern, R: Runtime> {
     tracker: GpuPatchTracker<P, R>,
     patches: GpuPatchSources<P, R>,
     one_wait: Option<onewait::OneWait<P, R>>,
-    speculative: SpeculativeRead,
+    speculative: SpeculativeSlot,
     guard: Option<submission::FrameBatch>,
     launches: submission::LaunchList,
 }
@@ -146,7 +162,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             previous: Vec::new(),
             next: None,
             one_wait: None,
-            speculative: SpeculativeRead::Idle,
+            speculative: SpeculativeSlot::idle(),
             guard: None,
             launches,
         })
@@ -177,7 +193,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
     // to that server, including when the caller cancels or replaces the hint.
     fn join_submission(&mut self) {
         if let SpeculativeRead::Submitting(rx) =
-            std::mem::replace(&mut self.speculative, SpeculativeRead::Idle)
+            std::mem::replace(self.speculative.get_mut(), SpeculativeRead::Idle)
         {
             match rx.recv().unwrap_or_else(|_| {
                 Err(GpuError::DeviceReadFailed {
@@ -185,7 +201,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
                 }
                 .into())
             }) {
-                Ok(seed) => self.speculative = SpeculativeRead::Ready(seed),
+                Ok(seed) => *self.speculative.get_mut() = SpeculativeRead::Ready(seed),
                 Err(error) => {
                     self.tracker.discard();
                     self.current.input = None;
@@ -204,7 +220,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         self.join_submission();
         // Identical poses and depth reproduce every projected seed. Even
         // tiny depth changes can flip stereo recovery, so always reject them.
-        if let SpeculativeRead::Ready(seed) = &self.speculative
+        if let SpeculativeRead::Ready(seed) = self.speculative.get_mut()
             && (seed.depth != depth || (seed.prediction != *prediction && !temporal_matches()))
         {
             self.cancel_read();
@@ -255,7 +271,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
                 prediction,
             }));
         });
-        self.speculative = SpeculativeRead::Submitting(rx);
+        *self.speculative.get_mut() = SpeculativeRead::Submitting(rx);
         Ok(())
     }
 
