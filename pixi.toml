@@ -990,6 +990,23 @@ onnx = "*"
 PACKAGE_DIR = "packages/trtkit"
 
 # ═══════════════════════════════════════════════════════════════════════════
+# k1-stereo — Booster K1 stereo depth (QCS8550 Hexagon HTP v73 + calibration/eval)
+# ═══════════════════════════════════════════════════════════════════════════
+[feature.k1-stereo]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.k1-stereo.dependencies]
+python = "3.12.*"
+tyro = ">=0.9.1,<0.10"
+
+[feature.k1-stereo.pypi-dependencies]
+k1-stereo = { path = "packages/k1-stereo", editable = true }
+
+[feature.k1-stereo.activation.env]
+PACKAGE_DIR = "packages/k1-stereo"
+PYREFLY_TARGET = "k1_stereo tools tests"
+
+# ═══════════════════════════════════════════════════════════════════════════
 # posekit
 # ═══════════════════════════════════════════════════════════════════════════
 [feature.posekit]
@@ -5378,3 +5395,16 @@ mvs-dev = { features = [
     "torchcodec",
     "ffmpeg",
 ], solve-group = "mvs", no-default-feature = true }
+k1-stereo = { features = [
+    "common",
+    "cuda",
+    "k1-stereo",
+    "ffmpeg",
+], solve-group = "k1-stereo", no-default-feature = true }
+k1-stereo-dev = { features = [
+    "common",
+    "cuda",
+    "k1-stereo",
+    "dev",
+    "ffmpeg",
+], solve-group = "k1-stereo", no-default-feature = true }
