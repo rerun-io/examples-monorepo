@@ -1,0 +1,727 @@
+diff --git a/src/compute/controller.rs b/src/compute/controller.rs
+--- a/src/compute/controller.rs
++++ b/src/compute/controller.rs
+@@ -1,9 +1,96 @@
++use alloc::sync::Arc;
+ use core::mem::MaybeUninit;
+ use cubecl_common::bytes::{AccessError, AccessPolicy, AllocationController, AllocationProperty};
+ use cubecl_runtime::memory_management::ManagedMemoryBinding;
+ use wgpu::BufferView;
+ 
++/// Shared backing for one coalesced staging readback; unmaps and releases its pooled page
++/// once every [`SharedStagingSlice`] referencing it has been dropped.
++pub(crate) struct SharedMappedStaging {
++    view: Option<BufferView>,
++    buffer: wgpu::Buffer,
++    _binding: ManagedMemoryBinding,
++}
++
++impl SharedMappedStaging {
++    pub(crate) fn init(binding: ManagedMemoryBinding, buffer: wgpu::Buffer) -> Arc<Self> {
++        let view = buffer.get_mapped_range(..).unwrap();
++        Arc::new(Self {
++            view: Some(view),
++            buffer,
++            _binding: binding,
++        })
++    }
++}
++
++impl Drop for SharedMappedStaging {
++    fn drop(&mut self) {
++        // Drop the mapped view before unmapping the underlying wgpu buffer.
++        drop(self.view.take());
++        self.buffer.unmap();
++    }
++}
++
++/// One slice inside a [`SharedMappedStaging`] readback with copy-on-write mutation support.
++pub(crate) struct SharedStagingSliceController {
++    shared: Arc<SharedMappedStaging>,
++    offset: usize,
++    len: usize,
++    owned: Option<Vec<u8>>,
++}
++
++impl SharedStagingSliceController {
++    pub(crate) fn new(shared: Arc<SharedMappedStaging>, offset: usize, len: usize) -> Self {
++        Self {
++            shared,
++            offset,
++            len,
++            owned: None,
++        }
++    }
++}
++
++impl AllocationController for SharedStagingSliceController {
++    fn alloc_align(&self) -> usize {
++        32
++    }
++
++    fn property(&self) -> AllocationProperty {
++        AllocationProperty::Pinned
++    }
++
++    unsafe fn memory_mut(
++        &mut self,
++        policy: AccessPolicy,
++    ) -> Result<&mut [MaybeUninit<u8>], AccessError> {
++        if self.owned.is_none() {
++            if !policy.copy_allowed() {
++                return Err(AccessError::WouldCopy);
++            }
++            let src: &[u8] = &self.shared.view.as_ref().unwrap()[self.offset..self.offset + self.len];
++            self.owned = Some(src.to_vec());
++        }
++        let buf = self.owned.as_mut().unwrap();
++        // SAFETY: MaybeUninit<u8> has the same layout as u8; caller writes initialized bytes.
++        Ok(unsafe {
++            std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<MaybeUninit<u8>>(), buf.len())
++        })
++    }
++
++    fn memory(&self, _policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
++        let bytes: &[u8] = match &self.owned {
++            Some(buf) => buf.as_slice(),
++            None => &self.shared.view.as_ref().unwrap()[self.offset..self.offset + self.len],
++        };
++        // SAFETY: MaybeUninit<u8> has the same layout as u8.
++        Ok(unsafe {
++            std::slice::from_raw_parts(bytes.as_ptr().cast::<MaybeUninit<u8>>(), bytes.len())
++        })
++    }
++}
++
+ /// Controller for managing wgpu staging buffers managed by a memory pool.
++#[allow(dead_code)]
+ pub struct WgpuAllocController {
+     view: Option<BufferView>,
+     buffer: wgpu::Buffer,
+@@ -53,6 +140,7 @@
+     }
+ }
+ 
++#[allow(dead_code)]
+ impl WgpuAllocController {
+     /// Creates a new allocation controller for a managed wgpu staging buffer.
+     ///
+diff --git a/src/compute/schedule.rs b/src/compute/schedule.rs
+--- a/src/compute/schedule.rs
++++ b/src/compute/schedule.rs
+@@ -223,6 +223,9 @@
+     }
+ 
+     fn flush(stream: &mut Self::Stream) {
++        if stream.defer_scheduler_flush {
++            return;
++        }
+         let _ = stream
+             .flush(StreamErrorMode {
+                 ignore: true,
+diff --git a/src/compute/server.rs b/src/compute/server.rs
+--- a/src/compute/server.rs
++++ b/src/compute/server.rs
+@@ -394,9 +394,15 @@
+             resources.push((resource, desc.shape, desc.elem_size));
+         }
+ 
++        // Fold single-stream compute dispatches and readback copies into one queue.submit().
++        let defer = streams.len() == 1;
++        if defer {
++            self.scheduler.stream(&stream_id).defer_scheduler_flush = true;
++        }
+         self.scheduler.execute_streams(streams);
+ 
+         let stream = self.scheduler.stream(&stream_id);
++        stream.defer_scheduler_flush = false;
+         stream.read_resources(resources)
+     }
+ 
+@@ -585,6 +591,7 @@
+         // pinned by a live graph goes too (entries are recreated on their next
+         // miss).
+         stream.info_cache.clear_unpinned();
++        stream.clear_bind_groups();
+         stream.mem_manage.memory_cleanup(true);
+     }
+ 
+diff --git a/src/compute/storage.rs b/src/compute/storage.rs
+--- a/src/compute/storage.rs
++++ b/src/compute/storage.rs
+@@ -3,8 +3,16 @@
+ use cubecl_environment::collections::HashMap;
+ use cubecl_runtime::storage::{ComputeStorage, StorageHandle, StorageId, StorageUtilization};
+ use std::num::NonZeroU64;
++use std::sync::atomic::{AtomicU64, Ordering};
+ use wgpu::BufferUsages;
+ 
++static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
++static BUFFER_DEALLOC_EPOCH: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn buffer_dealloc_epoch() -> u64 {
++    BUFFER_DEALLOC_EPOCH.load(Ordering::Relaxed)
++}
++
+ /// Minimum buffer size in bytes. The WebGPU spec requires buffer sizes > 0, and shaders
+ /// declare typed arrays (e.g. `array<vec4<f32>>`) that impose a minimum binding size.
+ /// 32 bytes covers the largest possible binding type (`vec4<f64>`).
+@@ -29,6 +37,8 @@
+ /// The memory resource that can be allocated for wgpu.
+ #[derive(new, Debug, Clone)]
+ pub struct WgpuResource {
++    /// Monotonic identifier unique to the underlying `wgpu::Buffer` allocation.
++    pub buffer_id: u64,
+     /// The wgpu buffer.
+     pub buffer: wgpu::Buffer,
+     /// The buffer device address, if supported
+@@ -46,6 +56,8 @@
+ /// The memory that can be allocated for wgpu.
+ #[derive(new, Debug)]
+ pub struct WgpuMemory {
++    /// Monotonic identifier unique to this `wgpu::Buffer` allocation.
++    pub buffer_id: u64,
+     /// The wgpu buffer.
+     pub buffer: wgpu::Buffer,
+     /// The buffer device address, if supported
+@@ -110,6 +122,7 @@
+                 backtrace: BackTrace::capture(),
+             })?;
+         Ok(WgpuResource::new(
++            memory.buffer_id,
+             memory.buffer.clone(),
+             memory.address,
+             handle.offset(),
+@@ -142,7 +155,9 @@
+ 
+     #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip(self)))]
+     fn dealloc(&mut self, id: StorageId) {
+-        self.memory.remove(&id);
++        if self.memory.remove(&id).is_some() {
++            BUFFER_DEALLOC_EPOCH.fetch_add(1, Ordering::Relaxed);
++        }
+     }
+ 
+     fn flush(&mut self) {
+@@ -153,6 +168,7 @@
+ impl WgpuStorage {
+     #[cfg(feature = "spirv")]
+     fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> Result<WgpuMemory, IoError> {
++        let buffer_id = NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed);
+         if self.vk_storage {
+             // wgpu currently doesn't expose this, even though it's used internally for acceleration
+             // structures. While we could use the acceleration structure input flag, that would
+@@ -160,14 +176,15 @@
+             // the native buffer into wgpu using `from_raw_managed`.
+             // This actually skips some of the buffer batching stuff we don't really want in `gpu_allocator`.
+             let (buffer, addr) = crate::backend::vulkan::create_storage_buffer(&self.device, desc)?;
+-            Ok(WgpuMemory::new(buffer, NonZeroU64::new(addr)))
++            Ok(WgpuMemory::new(buffer_id, buffer, NonZeroU64::new(addr)))
+         } else {
+-            Ok(WgpuMemory::new(self.device.create_buffer(desc), None))
++            Ok(WgpuMemory::new(buffer_id, self.device.create_buffer(desc), None))
+         }
+     }
+ 
+     #[cfg(not(feature = "spirv"))]
+     fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> Result<WgpuMemory, IoError> {
+-        Ok(WgpuMemory::new(self.device.create_buffer(desc), None))
++        let buffer_id = NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed);
++        Ok(WgpuMemory::new(buffer_id, self.device.create_buffer(desc), None))
+     }
+ }
+diff --git a/src/compute/stream.rs b/src/compute/stream.rs
+--- a/src/compute/stream.rs
++++ b/src/compute/stream.rs
+@@ -2,11 +2,12 @@
+     graph::{GraphRecording, ReplayDispatch, ReplayTask, WgpuGraph},
+     mem_manager::WgpuMemManager,
+     poll::WgpuPoll,
++    storage::buffer_dealloc_epoch,
+     timings::{QueryProfiler, TimestampQuerySetBudget},
+ };
+ use crate::{
+     WgpuResource,
+-    controller::WgpuAllocController,
++    controller::{SharedMappedStaging, SharedStagingSliceController},
+     schedule::{Addresses, ScheduleTask},
+ };
+ use core::iter;
+@@ -19,7 +20,7 @@
+ use cubecl_core::{
+     CubeCount, MemoryConfiguration,
+     server::{IoError, ProfileError, ProfilingToken, ServerError, StreamErrorMode},
+-    zspace::Shape,
++    zspace::{Shape, SmallVec},
+ };
+ use cubecl_environment::backtrace::BackTrace;
+ use cubecl_environment::future::{self, DynFut};
+@@ -51,6 +52,13 @@
+     System(TimestampProfiler),
+ }
+ 
++type BindGroupKey = (usize, SmallVec<[(u64, u64, u64); 8]>);
++
++const BIND_GROUP_CACHE_LIMIT: usize = 256;
++const STAGING_BELT_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
++/// Align every slice inside a coalesced readback buffer so typed casts (`f32`, `u64`, etc.) stay aligned.
++const READ_SLICE_ALIGN: u64 = 32;
++
+ #[derive(Debug)]
+ pub struct WgpuStream {
+     pub mem_manage: WgpuMemManager,
+@@ -64,10 +72,20 @@
+     encoder: wgpu::CommandEncoder,
+     poll: WgpuPoll,
+     submission_load: SubmissionLoad,
+-    /// Number of consecutive `write_buffer` calls without a `queue.submit()`.
+-    /// Used to prevent wgpu staging buffer pool exhaustion during bulk writes
+-    /// (e.g. model loading with hundreds of tensors).
++    /// Reusable `MAP_WRITE | COPY_SRC` upload chunks encoded directly on `self.encoder`,
++    /// avoiding per-write `wgpu::Queue::write_buffer` staging buffer allocation/destruction.
++    staging_belt: wgpu::util::StagingBelt,
++    /// Number of consecutive `write_to_buffer` calls without a `queue.submit()`.
+     pending_write_count: usize,
++    /// Cumulative bytes staged via `staging_belt` since the last `queue.submit()`.
++    pending_write_bytes: u64,
++    /// When set by single-stream `WgpuServer::read`, suppress the scheduler's flush so
++    /// `read_resources` appends its staging copies to the same encoder and submits once.
++    pub(crate) defer_scheduler_flush: bool,
++    /// Cached `wgpu::BindGroup`s keyed by `(pipeline_ptr, [(buffer_id, offset, size), ...])`.
++    /// Invalidated whenever any `WgpuStorage` allocation is deallocated so freed buffers are never pinned.
++    bind_group_cache: hashbrown::HashMap<BindGroupKey, wgpu::BindGroup>,
++    bind_group_epoch: u64,
+     /// Cross-stream input bindings for tasks recorded but not yet submitted.
+     /// Kept alive here until the next `flush` ties their release to the submission's completion.
+     /// See [`ScheduleTask::Execute::pins`](crate::schedule::ScheduleTask).
+@@ -139,6 +157,8 @@
+             use_vulkan_compiler,
+         );
+ 
++        let staging_belt = wgpu::util::StagingBelt::new(device.clone(), STAGING_BELT_CHUNK_BYTES);
++
+         Self {
+             mem_manage,
+             compute_pass: None,
+@@ -155,7 +175,12 @@
+             tasks_max,
+             poll,
+             submission_load: SubmissionLoad::default(),
++            staging_belt,
+             pending_write_count: 0,
++            pending_write_bytes: 0,
++            defer_scheduler_flush: false,
++            bind_group_cache: hashbrown::HashMap::new(),
++            bind_group_epoch: buffer_dealloc_epoch(),
+             shared_bindings: SharedMemoryBindings::default(),
+             // Tighter entry cap than the default policy: the uniforms pool is
+             // bucketed exclusive pages with a 32 KiB minimum, so every cached
+@@ -202,15 +227,8 @@
+                     self.errors.push(err);
+                     return;
+                 }
+-                // It is important to flush before writing, as the write operation is inserted
+-                // into the QUEUE not the encoder. We want to make sure all outstanding work
+-                // happens _before_ the write operation.
+-                let _ = self
+-                    .flush(StreamErrorMode {
+-                        ignore: true,
+-                        flush: false,
+-                    })
+-                    .ok();
++                // StagingBelt records `copy_buffer_to_buffer` onto `self.encoder`, so it is
++                // ordered after all earlier compute passes without flushing the queue.
+                 self.write_to_buffer(&buffer, &data);
+             }
+             ScheduleTask::Execute {
+@@ -264,40 +282,41 @@
+         descriptors: Vec<(WgpuResource, Shape, usize)>,
+     ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
+         self.compute_pass = None;
+-        let mut staging_info = Vec::with_capacity(descriptors.len());
+-        let mut callbacks = Vec::with_capacity(descriptors.len());
++        let mut plan = Vec::with_capacity(descriptors.len());
++        let mut total_aligned: u64 = 0;
+ 
+         for (resource, shape, elem_size) in descriptors {
+             let size = shape.iter().product::<usize>() * elem_size;
+-
+-            // Zero-sized resources don't need a GPU copy.
+             if resource.size == 0 {
+-                staging_info.push(None);
++                plan.push(None);
+                 continue;
+             }
+-
+-            // Copying into a buffer has to be 4 byte aligned. We can safely do so, as
+-            // memory is 32 bytes aligned (see WgpuStorage).
+-            let align = wgpu::COPY_BUFFER_ALIGNMENT;
+-            let aligned_len = resource.size.div_ceil(align) * align;
+-            let (staging, binding) = self.mem_manage.reserve_staging(aligned_len).unwrap();
+-
+-            self.tasks_count += 1;
+-            self.encoder.copy_buffer_to_buffer(
+-                &resource.buffer,
+-                resource.offset,
+-                &staging.buffer,
+-                0,
+-                aligned_len,
+-            );
+-            staging_info.push(Some((staging, binding, size)));
++            let copy_len = resource.size.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
++            let dst_offset = total_aligned.next_multiple_of(READ_SLICE_ALIGN);
++            total_aligned = dst_offset + copy_len;
++            plan.push(Some((resource, dst_offset, copy_len, size)));
+         }
+ 
++        let staging_entry = if total_aligned > 0 {
++            let (staging, binding) = self.mem_manage.reserve_staging(total_aligned).unwrap();
++            for entry in plan.iter().flatten() {
++                let (resource, dst_offset, copy_len, _size) = entry;
++                self.tasks_count += 1;
++                self.encoder.copy_buffer_to_buffer(
++                    &resource.buffer,
++                    resource.offset,
++                    &staging.buffer,
++                    *dst_offset,
++                    *copy_len,
++                );
++            }
++            Some((staging, binding))
++        } else {
++            None
++        };
++
+         // Flush all commands to the queue, so GPU gets started on copying to the
+-        // staging buffer. This is also where accumulated stream errors resurface:
+-        // a kernel that failed at launch (e.g. a compilation error) never wrote
+-        // the buffers this read is about to return, so returning bytes instead of
+-        // the error would silently hand back stale memory.
++        // staging buffer. This is also where accumulated stream errors resurface.
+         let submitted = match self.flush_inner(StreamErrorMode {
+             ignore: false,
+             flush: true,
+@@ -306,54 +325,51 @@
+             Err(err) => return Box::pin(async move { Err(err) }),
+         };
+ 
+-        let mut pending = Vec::with_capacity(staging_info.len());
+-        for entry in staging_info {
+-            if let Some((staging, binding, size)) = entry {
+-                let (sender, receiver) = cubecl_environment::future::channel::bounded(1);
+-                staging
+-                    .buffer
+-                    .slice(..)
+-                    .map_async(wgpu::MapMode::Read, move |v| {
+-                        let _ = sender.try_send(v);
+-                    });
+-
+-                callbacks.push(Some(receiver));
+-                pending.push(Some((PendingMapGuard(Some((staging.buffer, binding))), size)));
+-            } else {
+-                callbacks.push(None);
+-                pending.push(None);
+-            }
+-        }
++        let slices: Vec<Option<(usize, usize)>> = plan
++            .into_iter()
++            .map(|entry| entry.map(|(_, dst_offset, _, size)| (dst_offset as usize, size)))
++            .collect();
++
++        let Some((staging, binding)) = staging_entry else {
++            return Box::pin(async move {
++                Ok(vec![Bytes::from_bytes_vec(vec![]); slices.len()])
++            });
++        };
+ 
+-        if callbacks.iter().any(Option::is_some) {
+-            self.poll.start_polling_for(submitted);
+-        }
++        let (sender, receiver) = cubecl_environment::future::channel::bounded(1);
++        staging
++            .buffer
++            .slice(..)
++            .map_async(wgpu::MapMode::Read, move |v| {
++                let _ = sender.try_send(v);
++            });
++        let mut guard = PendingMapGuard(Some((staging.buffer, binding)));
++        self.poll.start_polling_for(submitted);
+ 
+         Box::pin(async move {
+-            for receiver in callbacks.iter().flatten() {
+-                receiver
+-                    .recv()
+-                    .await
+-                    .expect("Unable to receive buffer slice result.")
+-                    .expect("Failed to map buffer");
+-            }
+-
+-            let result = {
+-                pending
+-                    .into_iter()
+-                    .map(|entry| {
+-                        if let Some((mut guard, size)) = entry {
+-                            let (buffer, binding) = guard.0.take().unwrap();
+-                            let controller =
+-                                Box::new(WgpuAllocController::init(binding, buffer));
+-                            // SAFETY: The binding has initialized memory for at least `size` bytes.
+-                            unsafe { Bytes::from_controller(controller, size) }
+-                        } else {
+-                            Bytes::from_bytes_vec(vec![])
+-                        }
+-                    })
+-                    .collect()
+-            };
++            receiver
++                .recv()
++                .await
++                .expect("Unable to receive buffer slice result.")
++                .expect("Failed to map buffer");
++
++            let (buffer, binding) = guard.0.take().unwrap();
++            let shared = SharedMappedStaging::init(binding, buffer);
++            let result = slices
++                .into_iter()
++                .map(|entry| match entry {
++                    Some((offset, size)) => {
++                        let controller = Box::new(SharedStagingSliceController::new(
++                            Arc::clone(&shared),
++                            offset,
++                            size,
++                        ));
++                        // SAFETY: The coalesced staging buffer has initialized bytes for `offset..offset+size`.
++                        unsafe { Bytes::from_controller(controller, size) }
++                    }
++                    None => Bytes::from_bytes_vec(vec![]),
++                })
++                .collect();
+ 
+             Ok(result)
+         })
+@@ -535,74 +551,62 @@
+         resource
+     }
+ 
+-    // Nb: this function submits a command to the _queue_ not to the encoder,
+-    // so you have to be really careful about the ordering of operations here.
+-    // Any buffer which has outstanding (not yet flushed) compute work should
+-    // NOT be copied to.
+     fn write_to_buffer(&mut self, resource: &WgpuResource, data: &[u8]) {
+         // Nothing to write for zero-sized resources.
+-        if resource.size == 0 {
++        if resource.size == 0 || data.is_empty() {
+             return;
+         }
+ 
+-        // Copying into a buffer has to be 4 byte aligned. We can safely do so, as
+-        // memory is also aligned (see WgpuStorage). Per the WebGPU spec, this
+-        // just has to be a multiple of 4: https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer
+         let copy_align = wgpu::COPY_BUFFER_ALIGNMENT;
+         let size = resource.size.next_multiple_of(copy_align);
+ 
+-        if size == data.len() as u64 {
+-            // write_buffer is the recommended way to write this data, as:
+-            // - On WebGPU, from WASM, this can save a copy to the JS memory.
+-            // - On devices with unified memory, this could skip the staging buffer entirely.
+-            self.queue
+-                .write_buffer(&resource.buffer, resource.offset, data);
+-        } else {
+-            // For sizes not aligned we need to only write a part of the staging buffer, do this
+-            // with `write_buffer_with`.
+-            let mut buffer = self
+-                .queue
+-                .write_buffer_with(
+-                    &resource.buffer,
+-                    resource.offset,
+-                    NonZero::new(size).unwrap(),
+-                )
+-                .expect("Internal error: Failed to call `write_buffer_with`, this likely means no staging buffer could be allocated.");
+-            buffer.slice(0..data.len()).copy_from_slice(data);
++        // Close any active compute pass before encoding a staging copy on `self.encoder`.
++        self.compute_pass = None;
++
++        // Reclaim completed staging chunks once per batch so write-only loops recycle chunks.
++        if self.pending_write_count == 0 {
++            #[cfg(not(target_family = "wasm"))]
++            let _ = self.device.poll(wgpu::PollType::Poll);
++        }
++
++        {
++            let mut view = self.staging_belt.write_buffer(
++                &mut self.encoder,
++                &resource.buffer,
++                resource.offset,
++                NonZero::new(size).unwrap(),
++            );
++            view.slice(0..data.len()).copy_from_slice(data);
+         }
+ 
++        self.tasks_count += 1;
+         self.pending_write_count += 1;
++        self.pending_write_bytes += size;
+ 
+-        // Prevent wgpu staging buffer pool exhaustion during bulk writes (e.g. model
+-        // loading with hundreds of tensors). queue.write_buffer() is async — wgpu
+-        // copies data into an internal staging buffer, then transfers to GPU on the
+-        // next queue.submit(). Without periodic submits, hundreds of writes accumulate
+-        // and staging buffers get recycled before the GPU copy completes, silently
+-        // corrupting early tensors.
+-        // See: https://github.com/tracel-ai/cubecl/issues/1120
++        // Bound staging-belt memory during bulk uploads (e.g. model loading with hundreds of tensors).
+         const MAX_PENDING_WRITES: usize = 64;
++        const MAX_PENDING_WRITE_BYTES: u64 = 16 * 1024 * 1024;
+ 
+-        if self.pending_write_count >= MAX_PENDING_WRITES {
+-            // Submit a fresh, empty command buffer to flush all pending write_buffer work.
+-            // wgpu flushes its internal staging-buffer copies on any queue.submit(),
+-            // so we don't need to touch the main compute encoder here.
+-            let write_flush_encoder =
+-                self.device
+-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+-                        label: Some("CubeCL Write Flush Encoder"),
+-                    });
+-            let index = self.queue.submit([write_flush_encoder.finish()]);
++        if self.pending_write_count >= MAX_PENDING_WRITES
++            || self.pending_write_bytes >= MAX_PENDING_WRITE_BYTES
++        {
++            let submitted = self
++                .flush_inner(StreamErrorMode {
++                    ignore: true,
++                    flush: false,
++                })
++                .ok()
++                .flatten();
+ 
+-            // Wait for the GPU to finish processing these writes before continuing.
+             #[cfg(not(target_family = "wasm"))]
+-            if let Err(e) = self.device.poll(wgpu::PollType::Wait {
+-                submission_index: Some(index),
+-                timeout: None,
+-            }) {
++            if let Some(index) = submitted
++                && let Err(e) = self.device.poll(wgpu::PollType::Wait {
++                    submission_index: Some(index),
++                    timeout: None,
++                })
++            {
+                 log::warn!("wgpu: write flush poll failed ({e})");
+             }
+-
+-            self.pending_write_count = 0;
+         }
+     }
+ 
+@@ -634,11 +638,11 @@
+             return Ok(None);
+         }
+ 
+-        // End the current compute pass.
++        // End the current compute pass and unmap active staging-belt chunks before submission.
+         self.compute_pass = None;
++        self.staging_belt.finish();
+ 
+-        // Submit the pending actions to the queue. This will _first_ submit the
+-        // pending uniforms copy operations, then the main tasks.
++        // Submit the pending actions to the queue.
+         let tasks_encoder = {
+             std::mem::replace(&mut self.encoder, {
+                 self.device
+@@ -648,8 +652,8 @@
+             })
+         };
+ 
+-        // This will _first_ fire off all pending write_buffer work.
+         let index = self.queue.submit([tasks_encoder.finish()]);
++        self.staging_belt.recall();
+ 
+         // Release cross-stream input pins.
+         if !self.shared_bindings.is_empty() {
+@@ -677,6 +681,7 @@
+ 
+         self.tasks_count = 0;
+         self.pending_write_count = 0;
++        self.pending_write_bytes = 0;
+ 
+         self.flush_errors(mode)?;
+         Ok(Some(index))
+@@ -879,14 +884,43 @@
+             return;
+         }
+ 
+-        let entries = resources
+-            .iter()
+-            .enumerate()
+-            .map(|(i, r)| wgpu::BindGroupEntry {
+-                binding: i as u32,
+-                resource: r.as_wgpu_bind_resource(),
+-            })
+-            .collect::<Vec<_>>();
++        let bind_group = if !resources.is_empty() {
++            let epoch = buffer_dealloc_epoch();
++            if epoch != self.bind_group_epoch || self.bind_group_cache.len() >= BIND_GROUP_CACHE_LIMIT {
++                self.bind_group_cache.clear();
++                self.bind_group_epoch = epoch;
++            }
++            let key: BindGroupKey = (
++                Arc::as_ptr(&pipeline) as usize,
++                resources
++                    .iter()
++                    .map(|r| (r.buffer_id, r.offset, r.size))
++                    .collect(),
++            );
++            Some(
++                self.bind_group_cache
++                    .entry(key)
++                    .or_insert_with(|| {
++                        let entries = resources
++                            .iter()
++                            .enumerate()
++                            .map(|(i, r)| wgpu::BindGroupEntry {
++                                binding: i as u32,
++                                resource: r.as_wgpu_bind_resource(),
++                            })
++                            .collect::<SmallVec<[_; 8]>>();
++                        let group_layout = pipeline.get_bind_group_layout(0);
++                        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
++                            label: None,
++                            layout: &group_layout,
++                            entries: &entries,
++                        })
++                    })
++                    .clone(),
++            )
++        } else {
++            None
++        };
+ 
+         let pass = Self::current_pass(
+             &mut self.compute_pass,
+@@ -899,15 +933,8 @@
+ 
+         pass.set_pipeline(&pipeline);
+ 
+-        if !resources.is_empty() {
+-            let group_layout = pipeline.get_bind_group_layout(0);
+-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+-                label: None,
+-                layout: &group_layout,
+-                entries: &entries,
+-            });
+-
+-            pass.set_bind_group(0, &bind_group, &[]);
++        if let Some(bind_group) = &bind_group {
++            pass.set_bind_group(0, bind_group, &[]);
+         }
+ 
+         if let Some(addresses) = addresses {
+@@ -938,6 +965,10 @@
+         self.flush_if_needed();
+     }
+ 
++    pub(crate) fn clear_bind_groups(&mut self) {
++        self.bind_group_cache.clear();
++    }
++
+     pub(crate) fn flush_errors_queue(&mut self) -> Vec<ServerError> {
+         let errors = core::mem::take(&mut self.errors);
+ 

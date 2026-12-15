@@ -95,6 +95,8 @@ PATCHED_CRATES: tuple[PatchedCrate, ...] = (
             'patches/cubecl-wgpu-0.11.0-pre.3-ios-metal.patch',
             # Persist compiled MSL source across restarts so CubeCL IR->MSL is skipped and Apple's Metal cache hits.
             'patches/cubecl-wgpu-0.11.0-pre.3-msl-cache.patch',
+            # Fold readback copies into the compute submit, coalesce staging reads, pool uploads via StagingBelt, and cache BindGroups.
+            'patches/cubecl-wgpu-0.11.0-pre.3-stream-batch.patch',
         ),
     ),
 )
