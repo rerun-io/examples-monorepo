@@ -145,7 +145,6 @@ impl<P: Pattern, R: Runtime> FusedKltPlan<P, R> {
                         max_dist2,
                         exit_step_px: None,
                         packed_level0: false,
-                        overlap_taps: !crate::runtime::is_metal_backend(),
                     },
                     capacity,
                     cameras,

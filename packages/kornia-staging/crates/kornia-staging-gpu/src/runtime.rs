@@ -117,23 +117,10 @@ static ADAPTER_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// True when the probed wgpu adapter runs on Apple Metal.
 #[cfg(feature = "wgpu")]
-static ADAPTER_IS_METAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
 /// Adapter name and graphics backend discovered by the process's default wgpu probe, if any.
 #[cfg(feature = "wgpu")]
 pub fn default_adapter_name() -> Option<&'static str> {
     ADAPTER_NAME.get().map(String::as_str)
-}
-
-/// True when the active graphics backend compiles shaders through Apple Metal (MSL/AIR).
-/// Metal's shader compiler bloats cold JIT and alters FMA contraction under unrolled pair
-/// sampling in the fused KLT kernel, so KLT selects its compact single-tap loop on Metal.
-pub(crate) fn is_metal_backend() -> bool {
-    #[cfg(feature = "wgpu")]
-    if let Some(&metal) = ADAPTER_IS_METAL.get() {
-        return metal;
-    }
-    cfg!(target_vendor = "apple")
 }
 
 /// Probe the same graphics backend and power preference used by CubeCL.
@@ -157,7 +144,6 @@ fn probe_availability() -> Result<(), GpuError> {
     match cubecl::future::block_on(request) {
         Ok(adapter) => {
             let info = adapter.get_info();
-            let _ = ADAPTER_IS_METAL.set(info.backend == wgpu::Backend::Metal);
             let _ = ADAPTER_NAME.set(format!("{} ({})", info.name, info.backend.to_str()));
             Ok(())
         }
