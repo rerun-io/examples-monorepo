@@ -116,7 +116,7 @@ unsafe fn filter_row(rows: [&[u16]; 5], band: &mut [i32], out: &mut [u16]) -> (u
     let mut x = 0;
     let mut c = 1;
     // SAFETY: equal row lengths, four widened samples per vertical
-    // iteration. Horizontal loads end at 2*c+9 within the written band.
+    // iteration. Horizontal loads end at 2*c+13 within the written band.
     // Every sum fits in 24 bits and out has floor(band.len()/2) entries.
     unsafe {
         let kernel = |a, b, m, d, e| {
@@ -132,17 +132,26 @@ unsafe fn filter_row(rows: [&[u16]; 5], band: &mut [i32], out: &mut [u16]) -> (u
             );
             x += 4;
         }
-        while 2 * c + 10 <= x {
-            let p = band.as_ptr().add(2 * c - 2);
-            let a = vld2q_s32(p);
-            let m = vld2q_s32(p.add(2));
-            let e = vld2q_s32(p.add(4));
-            let sum = kernel(a.0, a.1, m.0, m.1, e.0);
-            vst1_u16(
-                out.as_mut_ptr().add(c),
-                vreinterpret_u16_s16(vrshrn_n_s32::<8>(sum)),
-            );
-            c += 4;
+        // Adjacent windows share eight inputs. Keep even and odd columns
+        // in registers so only one new deinterleaving load is needed.
+        if x >= 16 {
+            let mut current = vld2q_s32(band.as_ptr());
+            while 2 * c + 14 <= x {
+                let next = vld2q_s32(band.as_ptr().add(2 * c + 6));
+                let sum = kernel(
+                    current.0,
+                    current.1,
+                    vextq_s32::<1>(current.0, next.0),
+                    vextq_s32::<1>(current.1, next.1),
+                    vextq_s32::<2>(current.0, next.0),
+                );
+                vst1_u16(
+                    out.as_mut_ptr().add(c),
+                    vreinterpret_u16_s16(vrshrn_n_s32::<8>(sum)),
+                );
+                current = next;
+                c += 4;
+            }
         }
     }
     (x, c)

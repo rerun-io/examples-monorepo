@@ -113,7 +113,7 @@ pub const PATCH_BORDER: f32 = 2.0;
 /// reads consecutive template values and one vector per Jacobian column.
 pub(crate) struct LevelPatch {
     data: [f32; super::MAX_PATTERN_SIZE],
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     complete: bool,
     columns: [F32x4; super::MAX_PATTERN_SIZE],
 }
@@ -125,13 +125,13 @@ impl LevelPatch {
         let factor = &factor[..12 * n - 3];
         let mut patch = Self {
             data: [0.; super::MAX_PATTERN_SIZE],
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             complete: true,
             columns: [F32x4::ZERO; super::MAX_PATTERN_SIZE],
         };
         for tap in 0..n {
             patch.data[tap] = data[4 * tap];
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
                 patch.complete &= patch.data[tap] >= 0.;
             }
@@ -169,13 +169,13 @@ pub(crate) fn patch_residual_taps<P: Pattern>(
     residual: &mut [f32],
 ) -> bool {
     let data = &patch.data;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if P::SIZE == 52
         && source.width >= 2
         && source.height >= 2
         && source.width.max(source.height) <= 1 << 24
         && source.pixels.len() <= i32::MAX as usize
-        && is_x86_feature_detected!("avx2")
+        && super::vector::available()
     {
         // The extrema of each affine coordinate over the pattern box
         // occur at its corners. Bound them in the same f32 operation order
@@ -194,16 +194,16 @@ pub(crate) fn patch_residual_taps<P: Pattern>(
             t - span >= 2. && t + span < limit as f32 - 3.
         };
         let [a, b, c, d, x, y] = transform.coefficients();
-        // SAFETY: AVX2 detected, dense image fits signed offsets, dimensions
+        // SAFETY: NEON baseline or AVX2 detected, dense image fits signed offsets, dimensions
         // are exact and all 52 taps are present. Only a fully bounded box
         // can omit lane checks. NaN and infinite extrema fail the bounds.
         #[allow(unsafe_code)]
         return unsafe {
             let out = &mut residual[..52];
             if patch.complete && inside(a, b, x, source.width) && inside(c, d, y, source.height) {
-                super::avx::residual::<P, true>(data, source, transform, out)
+                super::vector::residual::<P, true>(data, source, transform, out)
             } else {
-                super::avx::residual::<P, false>(data, source, transform, out)
+                super::vector::residual::<P, false>(data, source, transform, out)
             }
         };
     }
@@ -289,6 +289,14 @@ pub(crate) fn sample_group<const GRAD: bool>(
     let weights = [ddx * ddy, ddx * dy, dx * ddy, dx * dy];
     // Borrow dense pixels once for the whole stencil.
     let pixels = image.pixels;
+    #[cfg(target_arch = "aarch64")]
+    let rows: [_; 4] = std::array::from_fn(|y| {
+        // SAFETY: stencil() provides a full 4x4 window even for rejected lanes.
+        unsafe { super::neon::template_row(pixels.as_ptr().add(y * image.width), starts) }
+    });
+    #[cfg(target_arch = "aarch64")]
+    let pixel = |ox: usize, oy: usize| rows[oy][ox];
+    #[cfg(not(target_arch = "aarch64"))]
     let pixel = |ox: usize, oy: usize| {
         F32x4(std::array::from_fn(|lane| {
             let offset = starts[lane] + oy * image.width + ox;
@@ -411,4 +419,69 @@ fn stencil(image: U16View<'_>, x: F32x4, y: F32x4) -> ([usize; 4], F32x4, F32x4,
     let dx = x - F32x4(ix.map(|v| v as f32));
     let dy = y - F32x4(iy.map(|v| v as f32));
     (starts, dx, dy, valid)
+}
+
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod tests {
+    use super::super::{oracle::patch_residual, vector, Pattern51, Pattern52};
+    use super::*;
+
+    #[test]
+    fn vector_residual_matches_scalar_bits() {
+        if !vector::available() {
+            return;
+        }
+        let pixels: Vec<_> = (0..79 * 61).map(|i| (i * 29173) as u16).collect();
+        for pixels in [&pixels[..], &[0; 79 * 61][..]] {
+            let image = U16View {
+                width: 79,
+                height: 61,
+                pixels,
+            };
+            compare::<Pattern51>(image);
+            compare::<Pattern52>(image);
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn compare<P: Pattern>(image: U16View<'_>) {
+        let data = std::array::from_fn::<_, 52, _>(|i| i as f32 / 25.);
+        for translation in [
+            [38.71, 29.13],
+            [2., 2.],
+            [2.0001, 32.],
+            [76., 31.],
+            [40., 58.],
+            [31., -100.],
+            [f32::MAX, 32.],
+            [32., f32::INFINITY],
+            [f32::NAN, 25.],
+        ] {
+            let warp = AffineCompact2 {
+                linear: [[0.93, 0.17], [-0.21, 1.02]],
+                translation,
+            };
+            for missing in [0, 25, 26, 52] {
+                let mut template = data;
+                template[..missing].fill(-1.);
+                let mut expected = [1.; 52];
+                let ok = patch_residual::<P, _>(&template, 1, &image, &warp, &mut expected);
+                let mut actual = [f32::NAN; 52];
+                // SAFETY: dense 79x61 image, full buffers and baseline NEON or detected AVX2.
+                let result =
+                    unsafe { vector::residual::<P, false>(&template, image, &warp, &mut actual) };
+                assert_eq!(result, ok);
+                assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+                if translation == [38.71, 29.13] && missing == 0 {
+                    actual.fill(f32::NAN);
+                    // SAFETY: same buffers, complete template and all taps within 12 px of centre.
+                    let result = unsafe {
+                        vector::residual::<P, true>(&template, image, &warp, &mut actual)
+                    };
+                    assert_eq!(result, ok);
+                    assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+                }
+            }
+        }
+    }
 }

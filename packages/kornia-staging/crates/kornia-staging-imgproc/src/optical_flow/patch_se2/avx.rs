@@ -3,6 +3,10 @@
 use super::{AffineCompact2f, Pattern};
 use crate::interpolation::U16View;
 use core::arch::x86_64::*;
+#[inline]
+pub(super) fn available() -> bool {
+    is_x86_feature_detected!("avx2")
+}
 
 /// All sealed patterns have 52 taps. The final vector overlaps by four;
 /// reductions visit each tap exactly once, in original order.

@@ -1,6 +1,12 @@
 //! Mean-normalized inverse-compositional SE(2) patch alignment.
 #[cfg(target_arch = "x86_64")]
 mod avx;
+#[cfg(target_arch = "x86_64")]
+use avx as vector;
+#[cfg(target_arch = "aarch64")]
+mod neon;
+#[cfg(target_arch = "aarch64")]
+use neon as vector;
 mod ldlt;
 mod patch;
 mod patterns;
