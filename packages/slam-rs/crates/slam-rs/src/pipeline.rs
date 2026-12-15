@@ -1072,7 +1072,7 @@ impl<S: Scalar> Vio<S> {
             // off the estimator pool and wait for feedback before choosing KLT seeds.
             flow.queue_lookahead(next, &mut self.next_frames)?;
             let (outcome, done) = pool.in_place_scope(|scope| {
-                scope.spawn(|_| flow.upload_lookahead());
+                scope.spawn(|_| flow.prepare_lookahead());
                 let outcome = self
                     .estimator
                     .process_frame(observations, self.estimator_pool.as_ref());

@@ -86,6 +86,9 @@ pub struct GpuStages<P: Pattern, R: Runtime> {
     tracker: GpuPatchTracker<P, R>,
     patches: GpuPatchSources<P, R>,
     one_wait: Option<onewait::OneWait<P, R>>,
+    /// Undistorted source rays in temporal pass order, independent of the next state.
+    #[cfg(feature = "gpu-wgpu")]
+    pub(crate) hint_rays: Vec<Vec<Option<nalgebra::Vector4<f32>>>>,
     submitting: Option<std::sync::mpsc::Receiver<Result<PreSubmitted, FrontendError>>>,
     pending: Option<PreSubmitted>,
     guard: Option<submission::FrameBatch>,
@@ -117,6 +120,8 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             previous: Vec::new(),
             next: None,
             one_wait: None,
+            #[cfg(feature = "gpu-wgpu")]
+            hint_rays: Vec::new(),
             submitting: None,
             pending: None,
             guard: None,
@@ -165,12 +170,13 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         }
     }
 
+    #[cfg(feature = "gpu-wgpu")]
     pub(crate) fn validate_prediction(
         &mut self,
         depth: f32,
-        temporal_matches: impl FnOnce() -> bool,
+        temporal_matches: impl FnOnce(&[Vec<Option<nalgebra::Vector4<f32>>>]) -> bool,
     ) {
-        let valid = self.submitting.is_some() && temporal_matches();
+        let valid = self.submitting.is_some() && temporal_matches(&self.hint_rays);
         self.join_submission();
         // The device generates stereo guesses from the common depth. Even
         // subpixel changes can flip the backward recovery decision.
