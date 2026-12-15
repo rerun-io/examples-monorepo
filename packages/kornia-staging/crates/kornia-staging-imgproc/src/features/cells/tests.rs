@@ -864,3 +864,29 @@ fn cyclic_nine_point_arcs() {
     assert!(!fast9_cardinal_prefilter(0, 255, 0, 255, 0, 1));
     assert!(!fast9_cardinal_prefilter(255, 0, 0, 0, 0, 255));
 }
+
+proptest::proptest! {
+    #[test]
+    fn uneven_rings_match_signed_contrasts(center: u8, ring: [u8; 16], threshold: u8) {
+        use super::anneal_core::*;
+
+        // Independent oracle: test each cyclic window in both polarities.
+        let mut best = 0i16;
+        for start in 0..16 {
+            for sign in [-1, 1] {
+                let mut weakest = 255;
+                for step in 0..9 {
+                    let pixel = ring[(start + step) % 16];
+                    weakest = weakest.min(sign * (i16::from(pixel) - i16::from(center)));
+                }
+                best = best.max(weakest);
+            }
+        }
+        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = ring;
+        let score = fast9_score_scalar(center, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, threshold);
+        let pass = fast9_cardinal_prefilter(center, a, e, i, m, threshold);
+        let expected = if best > i16::from(threshold) { best } else { 0 };
+        proptest::prop_assert_eq!(i16::from(score), expected);
+        proptest::prop_assert!(expected == 0 || pass);
+    }
+}
