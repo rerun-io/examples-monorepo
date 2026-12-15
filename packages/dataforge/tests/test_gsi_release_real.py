@@ -14,7 +14,9 @@ import pytest
 import rerun.chunk as rrc
 from r2_fake import FakeR2
 from simplecv.run_record import start_run
-from test_gsi_range_source import serve_ranges
+from test_gsi_range_source import KEY as EPISODE_KEY
+from test_gsi_range_source import row_of, serve_ranges
+from test_gsi_robocap import EPISODE, episode_rrd
 
 from dataforge.apis.gsi_release import COMMIT_ENVIRONMENT, UnitRunner, WorkerConfig, pinned_run
 from dataforge.datasets.base import RUN_ENVIRONMENT
@@ -198,3 +200,39 @@ def test_a_unit_runs_end_to_end_into_the_bucket(tmp_path: Path, monkeypatch: pyt
         .to_arrow_table()
     )
     assert table.column(next(name for name in table.column_names if name.endswith("git_commit")))[0].as_py()[0] == commit
+
+
+def test_a_unit_converts_and_fits_in_its_own_tree_with_no_dataforge_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The worker's convert then fit with no ``data/dataforge`` tree and an output root that does not exist: the fit
+    finds the episode's base in the unit's staged tree (the pilot's ``RRD file not found: data/dataforge/rrd/base/...``)."""
+    default_base: Path = Path("data/dataforge/rrd/base") / f"{EPISODE}.rrd"
+    assert not default_base.exists(), f"{default_base.resolve()} would hide the fault this test looks for"
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "missing"))
+    monkeypatch.setenv(COMMIT_ENVIRONMENT, "0123456789abcdef0123456789abcdef01234567")
+    data: bytes = episode_rrd()
+    (tmp_path / "bucket" / EPISODE_KEY).parent.mkdir(parents=True)
+    (tmp_path / "bucket" / EPISODE_KEY).write_bytes(data)
+    (tmp_path / "pixi.lock").write_text("lock")
+    fake: FakeR2 = FakeR2()
+    with serve_ranges(tmp_path / "bucket") as bucket:
+        config: WorkerConfig = WorkerConfig(
+            bucket="bucket",
+            root="_pilot/RoboCap-10k",
+            source_url=bucket.url,
+            processes=1,
+            fit_processes=1,
+            staging_root=tmp_path / "staging",
+            device="cpu",
+        )
+        run = pinned_run(
+            replace(start_run(config, source=Path("/nonexistent/x.py")), git_commit="", git_dirty_sha256=""), lock=tmp_path / "pixi.lock"
+        )
+        runner: UnitRunner = UnitRunner(config, BucketWriter(fake, "bucket", "_pilot/RoboCap-10k"), run)
+        try:
+            summary = runner.run(Unit(0, (row_of(data),), "etag"))
+        finally:
+            runner.close()
+    [result] = read_outcomes(read_parquet(fake.objects[f"_pilot/RoboCap-10k/{unit_manifest_key(0)}"][0]))
+    assert result.status == "ok", result.error
+    assert summary.ok == 1 and f"_pilot/RoboCap-10k/hand_mesh/{EPISODE}.rrd" in fake.objects and len(result.fit_errors) == 2
+    assert not default_base.exists() and not (tmp_path / "missing").exists() and not (tmp_path / "staging/unit").exists()

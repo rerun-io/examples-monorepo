@@ -252,6 +252,16 @@ def outcome(
     return EpisodeOutcome(status="ok", fit_errors=published.fit_errors, **common)  # pyrefly: ignore[bad-argument-type]
 
 
+def fit_staged(staged_root: str, identity: SequenceIdentity, pose: Path, target: Path) -> ConvertRecord:
+    """``ingest_fit_worker.fit`` in a fit process, with ``staged_root`` as the output root: the hand_mesh layer takes the
+    episode's clocks from its base layer there (``GsiRobocapDataset.layer_chunks``), the staged base convert wrote before the
+    fit was queued and that stays until the episode settles. Set per task, not per process: a forkserver may outlive a unit."""
+    from dataforge.apis import ingest_fit_worker
+
+    os.environ["DATAFORGE_OUTPUT_ROOT"] = staged_root
+    return ingest_fit_worker.fit(identity, pose, target)
+
+
 @dataclass(frozen=True, slots=True)
 class UnitSummary:
     """What a worker returns for one unit (the manifest in the bucket is the record)."""
@@ -271,14 +281,18 @@ class UnitRunner:
     def __init__(self, config: WorkerConfig, writer: BucketWriter, run: RunStart) -> None:
         self.config: WorkerConfig = config
         self.writer: BucketWriter = writer
+        self.staging: Path = config.staging_root / "unit"
+        """The running unit's tree: ``raw/`` (sparse episodes), ``rrd/`` (staged layers), ``out/`` (layers before their put)."""
         config.staging_root.mkdir(parents=True, exist_ok=True)
-        dataset_config: GsiRobocapConfig = GsiRobocapConfig(root=config.staging_root / "raw", url=config.source_url)
+        dataset_config: GsiRobocapConfig = GsiRobocapConfig(root=self.staging / "raw", url=config.source_url)
         self.pools: ingest.Pools = ingest.start_pools(config.pipeline_config(), dataset_config, run)
 
     def run(self, unit: Unit) -> UnitSummary:
-        """Convert, fit and publish every episode of ``unit``, then commit its manifest."""
+        """Convert, fit and publish every episode of ``unit``, then commit its manifest. Its tree starts empty and ends removed."""
         started: float = perf_counter()
-        staging: Path = Path(tempfile.mkdtemp(prefix=f"unit_{unit.number:05d}-", dir=self.config.staging_root))
+        staging: Path = self.staging
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir()
         try:
             download: RangeDownload = RangeDownload(self.config.source_url, streams=self.config.read_streams)
             publisher: BucketPublisher = BucketPublisher(self.writer, self.config)
@@ -309,8 +323,8 @@ class UnitRunner:
         return UnitSummary(unit.number, len(outcomes), ok, len(outcomes) - ok, manifest.created, perf_counter() - started)
 
     def fit(self, identity: SequenceIdentity, pose: Path, target: Path) -> Future[ConvertRecord]:
-        """Queue one segment's fit on the warm fit processes (``ingest.FitSubmit``)."""
-        return self.pools.fit.submit(forkserver.call, ingest.FIT_TASK, identity, pose, target)
+        """Queue one segment's fit on the warm fit processes (``ingest.FitSubmit``), against this unit's staged layers."""
+        return self.pools.fit.submit(forkserver.call, "dataforge.apis.gsi_release:fit_staged", str(self.staging / "rrd"), identity, pose, target)
 
     def close(self) -> None:
         for pool in (self.pools.convert, self.pools.fit):
