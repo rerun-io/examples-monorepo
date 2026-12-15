@@ -1077,10 +1077,21 @@ impl<S: Scalar> Vio<S> {
         }
         let observations = std::sync::Arc::new(observations);
         #[cfg(feature = "gpu-wgpu")]
-        if let (FrontendLane::Gpu(flow), Some(next)) = (&mut self.frontend, _next_prediction) {
-            let mark = std::time::Instant::now();
-            flow.presubmit(&next);
-            self.frontend_timings.flow.track_ns += duration_ns(mark);
+        if let (FrontendLane::Gpu(flow), Some(next)) = (&mut self.frontend, _next_prediction)
+            && let Some(pool) = self.estimator_pool.as_ref().and_then(|p| p.thread_pool())
+        {
+            // Queue the host work before measurement so CubeCL command encoding
+            // can overlap it too. The scope keeps estimator feedback out of the hint.
+            let (outcome, done) = pool.in_place_scope(|scope| {
+                scope.spawn(|_| flow.presubmit(&next));
+                let outcome = self
+                    .estimator
+                    .process_frame(observations, self.estimator_pool.as_ref());
+                (outcome, std::time::Instant::now())
+            });
+            // Only the tail past measurement adds to the frame's wall time.
+            self.frontend_timings.flow.track_ns += duration_ns(done);
+            return self.accept_outcome(t_ns, outcome?);
         }
         let (result_t_ns, outcome) = if self.frontend.config().port_frontend_lag {
             self.pending_observations = Some(observations);
