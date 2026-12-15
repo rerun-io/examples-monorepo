@@ -322,9 +322,11 @@ fn sample_slots(
     sampled: &mut Array<f32>,
     #[comptime] slots: usize,
     #[comptime] packed: bool,
+    #[comptime] unroll: bool,
 ) {
-    // Independent loads can overlap when every tap uses the same pyramid binding.
-    #[unroll]
+    // Keep packed-pyramid loads independent. In the all-u16 variant,
+    // share the interpolation body across taps to reduce Metal compile time.
+    #[unroll(unroll)]
     for slot in 0..slots {
         let x = xs[slot];
         let y = ys[slot];
@@ -352,11 +354,31 @@ fn sample_pair(
     #[comptime] packed_level0: bool,
 ) {
     if comptime!(packed_level0) && parity == 2usize {
-        sample_slots(even, base, width, xs, ys, sampled, slots, true);
+        sample_slots(even, base, width, xs, ys, sampled, slots, true, true);
     } else if parity == 0usize {
-        sample_slots(even, base, width, xs, ys, sampled, slots, false);
+        sample_slots(
+            even,
+            base,
+            width,
+            xs,
+            ys,
+            sampled,
+            slots,
+            false,
+            packed_level0,
+        );
     } else {
-        sample_slots(odd, base, width, xs, ys, sampled, slots, false);
+        sample_slots(
+            odd,
+            base,
+            width,
+            xs,
+            ys,
+            sampled,
+            slots,
+            false,
+            packed_level0,
+        );
     }
 }
 

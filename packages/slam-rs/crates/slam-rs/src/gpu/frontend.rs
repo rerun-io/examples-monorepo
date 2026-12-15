@@ -39,7 +39,12 @@ impl<R: Runtime> GpuFrame<R> {
         client: ComputeClient<R>,
         launches: &submission::LaunchList,
     ) -> Result<Self, FrontendError> {
-        let builder = GpuPyramidBuilder::new(client.clone(), launches.clone());
+        let mut builder = GpuPyramidBuilder::new(client.clone(), launches.clone());
+        // Widen in the existing ingest pass to remove packed-byte sampling
+        // from both FAST and fused KLT on Metal.
+        builder
+            .inner
+            .set_widen_level0(cfg!(target_vendor = "apple"));
         let scanner = GpuCornerScan::new(client, launches.clone())?;
         Ok(Self {
             builder,
@@ -73,6 +78,7 @@ impl<R: Runtime> GpuFrame<R> {
 }
 
 struct PreSubmitted {
+    prediction: crate::frontend::flow::PosePrediction,
     read: super::track::PendingRead,
     depth: f32,
 }
@@ -169,22 +175,20 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             }
         }
     }
-
     #[cfg(feature = "gpu-wgpu")]
     pub(crate) fn validate_prediction(
         &mut self,
         depth: f32,
+        prediction: &crate::frontend::flow::PosePrediction,
         temporal_matches: impl FnOnce(&[Vec<Option<nalgebra::Vector4<f32>>>]) -> bool,
     ) {
-        let valid = self.submitting.is_some() && temporal_matches(&self.hint_rays);
         self.join_submission();
-        // The device generates stereo guesses from the common depth. Even
-        // subpixel changes can flip the backward recovery decision.
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|seed| seed.depth != depth || !valid)
-        {
+        // Identical poses and depth reproduce every projected seed. Even
+        // tiny depth changes can flip stereo recovery, so always reject them.
+        if self.pending.as_ref().is_some_and(|seed| {
+            seed.depth != depth
+                || (seed.prediction != *prediction && !temporal_matches(&self.hint_rays))
+        }) {
             self.cancel_read();
         }
     }
@@ -192,6 +196,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
     pub(crate) fn presubmit(
         &mut self,
         context: StereoContext<'_>,
+        prediction: crate::frontend::flow::PosePrediction,
         worker: &rayon::ThreadPool,
         selects: &[Option<CellSelect>],
         inputs: &[TrackInput],
@@ -224,7 +229,11 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         worker.spawn(move || {
             let result =
                 kornia_staging_gpu::transfer::execute_exclusive(&client, "KLT submission", read);
-            let _ = tx.send(result.map(|read| PreSubmitted { read, depth }));
+            let _ = tx.send(result.map(|read| PreSubmitted {
+                read,
+                depth,
+                prediction,
+            }));
         });
         self.submitting = Some(rx);
         Ok(())
@@ -337,26 +346,25 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         timings: &mut FlowTimings,
         overlap_lookahead: bool,
     ) -> Result<(), FrontendError> {
-        let mut reads = Vec::new();
-        let stereo_read = if let Some(state) = self
+        let stereo = self
             .one_wait
             .as_ref()
-            .filter(|s| matches!(s.phase, onewait::Phase::Submitted))
-        {
-            reads.push(state.io.clone());
-            true
-        } else {
-            false
-        };
+            .filter(|s| matches!(s.phase, onewait::Phase::Submitted));
+        let stereo_read = stereo.is_some();
         let mut staged = self.current.detector.scanner_mut().inner.take_staged();
-        if let Some(selection) = &mut staged {
-            reads.extend(selection.take_handles());
-        }
         let levels = self.tracker.num_levels() - 1;
         let mut bytes = if let Some(pending) = self.pending.take() {
             Self::submit_lookahead(&mut self.next, levels, &self.client, &self.launches)?;
             self.tracker.finish_read(pending.read)?
         } else {
+            // A presubmitted read already includes stereo and the cell keys.
+            let mut reads = Vec::new();
+            if let Some(state) = stereo {
+                reads.push(state.io.clone());
+            }
+            if let Some(selection) = &mut staged {
+                reads.extend(selection.take_handles());
+            }
             self.tracker.collect_with(reads, || {
                 if stereo_read || overlap_lookahead {
                     Self::submit_lookahead(&mut self.next, levels, &self.client, &self.launches)

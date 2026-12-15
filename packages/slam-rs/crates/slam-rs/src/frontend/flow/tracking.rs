@@ -25,22 +25,23 @@ impl<P: crate::frontend::patterns::ConfiguredPattern>
     FrameToFrameOpticalFlow<P, crate::gpu::GpuStages<P, kornia_staging_gpu::GpuRuntime>>
 {
     pub(crate) fn validate_prediction(&mut self, prediction: &PosePrediction) {
-        // Validate each actual level-zero KLT seed. A rig-wide motion norm
+        // If poses changed, validate each projected seed. A motion norm
         // cannot bound projection error near a fisheye image boundary.
-        self.stages.validate_prediction(self.depth_guess, |rays| {
-            self.passes.iter().enumerate().all(|(camera, pass)| {
-                let pose_inv = temporal_transform(prediction, self.calib.t_i_c[camera]);
-                (0..pass.positions.len()).all(|i| {
-                    let expected = temporal_seed(
-                        &self.cameras[camera],
-                        rays[camera][i],
-                        self.depth_guess,
-                        &pose_inv,
-                    );
-                    pass.guesses.translation(i) == expected
+        self.stages
+            .validate_prediction(self.depth_guess, prediction, |rays| {
+                self.passes.iter().enumerate().all(|(camera, pass)| {
+                    let pose_inv = temporal_transform(prediction, self.calib.t_i_c[camera]);
+                    (0..pass.positions.len()).all(|i| {
+                        let expected = temporal_seed(
+                            &self.cameras[camera],
+                            rays[camera][i],
+                            self.depth_guess,
+                            &pose_inv,
+                        );
+                        pass.guesses.translation(i) == expected
+                    })
                 })
-            })
-        });
+            });
     }
 
     pub(crate) fn prepare_lookahead(&mut self) {
@@ -114,6 +115,7 @@ impl<P: crate::frontend::patterns::ConfiguredPattern>
                     last_detect_count: self.last_detect_count,
                     eligible: true,
                 },
+                *prediction,
                 worker,
                 &self.cell_selects,
                 &self.passes,

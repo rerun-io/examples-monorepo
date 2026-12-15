@@ -224,14 +224,12 @@ impl<P: Pattern, R: Runtime> GpuPatchTracker<P, R> {
                 client.read_async(handles).await.map_err(|error| super::submission::read_failed("speculative KLT", &error))
             });
             // The opaque CubeCL future borrows its client. Poll the owning wrapper
-            // now so the copy can run while the caller supplies the next frame.
+            // now to submit the staging copy. No extra flush is needed.
             let mut context = std::task::Context::from_waker(std::task::Waker::noop());
             if let std::task::Poll::Ready(result) = read.as_mut().poll(&mut context) {
                 read = Box::pin(std::future::ready(result));
             }
-            let pending = PendingRead { read: Some(read), lanes, expected };
-            submit.flush().map_err(|error| super::submission::read_failed("speculative KLT", &error))?;
-            Ok(pending)
+            Ok(PendingRead { read: Some(read), lanes, expected })
         })
     }
 

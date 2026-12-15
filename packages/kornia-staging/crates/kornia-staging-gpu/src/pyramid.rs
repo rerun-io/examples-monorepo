@@ -216,6 +216,7 @@ impl<R: Runtime> GpuPyramid<R> {
 
 /// GPU pyramid builder with reusable staging and shared frameset arenas.
 pub struct GpuPyramidBuilder<R: Runtime> {
+    widen_level0: bool,
     client: ComputeClient<R>,
     level0: Vec<Option<Level0>>,
     prepared: Vec<Option<Level0>>,
@@ -231,8 +232,15 @@ impl<R: Runtime> GpuPyramidBuilder<R> {
             level0: Default::default(),
             prepared: Vec::new(),
             packed_upload: None,
+            widen_level0: false,
             unused_level0: None,
         }
+    }
+
+    /// Widen incoming gray8 pixels during ingest so all pyramid levels use u16.
+    /// This trades a larger arena for simpler sampling kernels.
+    pub fn set_widen_level0(&mut self, widen: bool) {
+        self.widen_level0 = widen;
     }
 
     fn unused_level0(&mut self) -> cubecl::server::Handle {
@@ -776,7 +784,8 @@ impl<R: Runtime> GpuPyramidBuilder<R> {
         let alignment = alignment / size_of::<u16>();
         let level0 = first.levels[0];
         let level0_pixels = level0.width * level0.height;
-        let packed_level0 = matches!(ingest, Ingest::Packed { .. })
+        let packed_level0 = !self.widen_level0
+            && matches!(ingest, Ingest::Packed { .. })
             && level0.width.is_multiple_of(2)
             && level0_pixels.is_multiple_of(4);
         let strides = [
