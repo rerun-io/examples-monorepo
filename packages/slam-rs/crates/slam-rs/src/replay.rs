@@ -497,6 +497,7 @@ pub struct ReplayRun {
     pub lm_iters: usize,
     pub gpu_lookahead_frames: usize,
     pub gpu_one_wait_frames: usize,
+    pub gpu_presubmitted_frames: usize,
 }
 
 pub fn run_replay(
@@ -544,6 +545,7 @@ pub fn run_replay(
     let mut estimator_timings = crate::estimator::StageTimings::default();
     let (mut overlap_estimator_ns, mut overlap_wait_ns) = (0u64, 0u64);
     let (mut keyframes, mut lm_iters) = (0usize, 0usize);
+    let mut gpu_presubmitted_frames = 0;
     let (mut gpu_lookahead_frames, mut gpu_one_wait_frames) = (0usize, 0usize);
     let pace_period_s: Option<f64> = options
         .pace_fps
@@ -578,10 +580,21 @@ pub fn run_replay(
         if let Some(arrival) = frame_arrival {
             arrival_by_t_ns.insert(t_ns, arrival);
         }
+        // In paced mode, lookahead is only available if the next frame has already arrived.
+        let lookahead_ready = pace_period_s.is_none_or(|p| {
+            Instant::now() >= started + Duration::from_secs_f64((frame + 1) as f64 * p)
+        });
+        let need_next = options.backend == Backend::Gpu && frame + 1 < framesets && lookahead_ready;
         feed_imu_through(
             &imu,
             &mut cursor,
-            t_ns,
+            // A mono recovery reset would lose the next interval. Only the
+            // synchronous multi-camera path can consume speculative stereo.
+            if need_next && recovery.is_none() && !vio.frontend().config().port_frontend_lag {
+                clip.frame_t_ns[frame + 1]
+            } else {
+                t_ns
+            },
             |row| row.t_ns,
             |row| {
                 if let Some(guard) = &mut recovery {
@@ -591,11 +604,6 @@ pub fn run_replay(
                     .map_err(|error| format!("imu: {error}"))
             },
         )?;
-        // In paced mode, lookahead is only available if the next frame has already arrived.
-        let lookahead_ready = pace_period_s.is_none_or(|p| {
-            Instant::now() >= started + Duration::from_secs_f64((frame + 1) as f64 * p)
-        });
-        let need_next = options.backend == Backend::Gpu && frame + 1 < framesets && lookahead_ready;
         let (cur_bytes, next_bytes) = if let Some(data) = &memory {
             let slice = |f: usize| data.slice(f * frameset_bytes..(f + 1) * frameset_bytes);
             (slice(frame), need_next.then(|| slice(frame + 1)))
@@ -650,6 +658,7 @@ pub fn run_replay(
                 as f64
                 / 1e6,
         );
+        gpu_presubmitted_frames += usize::from(flow.gpu_presubmitted);
         gpu_lookahead_frames += usize::from(flow.gpu_lookahead);
         gpu_one_wait_frames += usize::from(flow.gpu_one_wait);
         let overlap = vio.overlap_timings();
@@ -734,6 +743,7 @@ pub fn run_replay(
         lm_iters,
         gpu_lookahead_frames,
         gpu_one_wait_frames,
+        gpu_presubmitted_frames,
     })
 }
 

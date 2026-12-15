@@ -137,6 +137,7 @@ pub struct PreparedTrack<'a, S: Scalar> {
     vio: &'a mut Vio<S>,
     t_ns: i64,
     prediction: Option<frontend::flow::PosePrediction>,
+    next_prediction: Option<frontend::flow::PosePrediction>,
 }
 
 impl<S: Scalar> PreparedTrack<'_, S> {
@@ -147,7 +148,9 @@ impl<S: Scalar> PreparedTrack<'_, S> {
     /// The frontend or estimator errors returned by [`Vio::track`].
     pub fn finish(self) -> Result<VioResult, VioError> {
         match self.prediction {
-            Some(prediction) => self.vio.finish_track(self.t_ns, &prediction),
+            Some(prediction) => self
+                .vio
+                .finish_track(self.t_ns, &prediction, self.next_prediction),
             None => Ok(self.vio.result(VioStatus::NeedMoreImu, self.t_ns)),
         }
     }
@@ -810,14 +813,14 @@ impl<S: Scalar> Vio<S> {
         self.prepare_track(t_ns, images)?.finish()
     }
 
-    /// Track this frame and prepare the next frame's image-only GPU work while
-    /// waiting for this one's result. CPU tracking ignores the valid hint.
+    /// Track this frame and prepare the next frame on the GPU. With IMU coverage
+    /// through the hint, KLT can start with predicted motion and the last published
+    /// scene depth. This may change later tracks. CPU tracking ignores the hint.
     ///
     /// The next call still supplies its images normally. A skipped timestamp or
     /// changed image discards cached work, as do plain `track` and `prepare_track`.
-    /// No IMU coverage is required for
-    /// the lookahead, and the returned result has the same timestamp and values
-    /// as [`Self::track`]. Callers without future images keep using `track`.
+    /// A hint without IMU coverage only prepares images. The synchronous result
+    /// still belongs to this frame.
     ///
     /// # Errors
     ///
@@ -857,7 +860,7 @@ impl<S: Scalar> Vio<S> {
                 .into());
             }
         }
-        let prepared = self.prepare_track_hinted(t_ns, images, owner)?;
+        let prepared = self.prepare_track_hinted(t_ns, images, owner, lookahead.map(|(t, _)| t))?;
         if prepared.prediction.is_some()
             && prepared.vio.frontend.backend() == Backend::Gpu
             && let Some((next_t_ns, next_images)) = lookahead
@@ -884,7 +887,7 @@ impl<S: Scalar> Vio<S> {
         t_ns: i64,
         images: &[ImageView<'_>],
     ) -> Result<PreparedTrack<'_, S>, VioError> {
-        let prepared = self.prepare_track_hinted(t_ns, images, None)?;
+        let prepared = self.prepare_track_hinted(t_ns, images, None, None)?;
         if prepared.prediction.is_some() {
             prepared.vio.frontend.discard_lookahead();
         }
@@ -896,6 +899,7 @@ impl<S: Scalar> Vio<S> {
         t_ns: i64,
         images: &[ImageView<'_>],
         owner: Option<&bytes::Bytes>,
+        next_t_ns: Option<i64>,
     ) -> Result<PreparedTrack<'_, S>, VioError> {
         // Every refusal is decided here, before **any** mutation, and the
         // coverage test is one of them. Everything below moves the pipeline
@@ -924,11 +928,13 @@ impl<S: Scalar> Vio<S> {
                 vio: self,
                 t_ns,
                 prediction: None,
+                next_prediction: None,
             });
         }
 
         // Before the first estimated state, both prediction poses are identity.
         let mark: std::time::Instant = std::time::Instant::now();
+        let mut next_prediction = None;
         let prediction: frontend::flow::PosePrediction = match self.latest_state {
             Some(latest) if self.frontend.config().port_frontend_lag => {
                 self.lagged_prediction(t_ns, &latest)?
@@ -938,6 +944,37 @@ impl<S: Scalar> Vio<S> {
                     self.frontend_preintegrate(t_ns, &latest)?;
                 let predicted: kornia_staging_sensors::imu::NavState<f64> =
                     pim.predict_state(&latest.pose_vel_state(), &self.gravity());
+                if let Some(next) = next_t_ns
+                    && self.frontend.backend() == Backend::Gpu
+                    && self.camera_count > 1
+                    && !self.bootstrap.is_running()
+                    && self.masks.iter().all(|m| m.masks.is_empty())
+                    && self.imu_covers_frame(next)
+                {
+                    // Temporal reprojection needs translation as well as rotation.
+                    // Peek from the closing sample without advancing either IMU queue.
+                    let mut peek = kornia_staging_sensors::imu::IntegratedImuMeasurement::new(
+                        t_ns,
+                        &latest.bias_gyro,
+                        &latest.bias_accel,
+                    );
+                    let mut samples = self.frontend_imu.iter();
+                    if imu::accumulate_state_to(
+                        &mut peek,
+                        self.frontend_pending,
+                        || samples.next().map(|s| calibrated(&self.calib_f32, s)),
+                        t_ns,
+                        next,
+                    )
+                    .is_ok()
+                    {
+                        let dest = peek.predict_state(&predicted, &self.gravity()).t_w_i;
+                        next_prediction = Some(frontend::flow::PosePrediction {
+                            t_w_i_previous: predicted.t_w_i.cast(),
+                            t_w_i_current: dest.cast(),
+                        });
+                    }
+                }
                 frontend::flow::PosePrediction {
                     t_w_i_previous: latest.t_w_i.cast(),
                     t_w_i_current: predicted.t_w_i.cast(),
@@ -992,6 +1029,7 @@ impl<S: Scalar> Vio<S> {
             vio: self,
             t_ns,
             prediction: Some(prediction),
+            next_prediction,
         })
     }
 
@@ -999,8 +1037,15 @@ impl<S: Scalar> Vio<S> {
         &mut self,
         t_ns: i64,
         prediction: &frontend::flow::PosePrediction,
+        _next_prediction: Option<frontend::flow::PosePrediction>,
     ) -> Result<VioResult, VioError> {
         self.last_deferred = None;
+        #[cfg(feature = "gpu-wgpu")]
+        if let FrontendLane::Gpu(flow) = &mut self.frontend {
+            let mark = std::time::Instant::now();
+            flow.validate_prediction(prediction);
+            self.frontend_timings.imu_ns += duration_ns(mark);
+        }
         let lagged_outcome = self.process_frame_beside_estimator(t_ns, prediction)?;
         self.frontend_timings.flow = self.frontend.timings();
         self.last_frame_t_ns = Some(t_ns);
@@ -1031,6 +1076,12 @@ impl<S: Scalar> Vio<S> {
             );
         }
         let observations = std::sync::Arc::new(observations);
+        #[cfg(feature = "gpu-wgpu")]
+        if let (FrontendLane::Gpu(flow), Some(next)) = (&mut self.frontend, _next_prediction) {
+            let mark = std::time::Instant::now();
+            flow.presubmit(&next);
+            self.frontend_timings.flow.track_ns += duration_ns(mark);
+        }
         let (result_t_ns, outcome) = if self.frontend.config().port_frontend_lag {
             self.pending_observations = Some(observations);
             let Some(completed) = lagged_outcome else {
@@ -1363,4 +1414,96 @@ fn pose_to_array(pose: &Isometry3<f64>) -> [f64; 7] {
         rotation.k,
         rotation.w,
     ]
+}
+
+#[cfg(all(test, feature = "gpu-wgpu"))]
+#[test]
+#[ignore = "requires a GPU"]
+#[allow(clippy::unwrap_used)]
+fn gpu_synchronous_hint_cancellation() {
+    let make = || {
+        Vio::<f32>::with_backend(
+            config::VioConfig::from_json_str(include_str!("../../../configs/msdmi_config.json"))
+                .unwrap(),
+            calib::Calibration::from_json_str(include_str!("../tests/fixtures/msdmi_calib.json"))
+                .unwrap(),
+            frontend::flow::FrontendOptions {
+                threads: 1,
+                ..Default::default()
+            },
+            Backend::Gpu,
+        )
+        .unwrap()
+    };
+    let mut plain = make();
+    let mut hinted = make();
+    let images = [0, 1].map(|camera| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../../kornia-staging/fixtures/frames/frame_000_cam{camera}.pgm"
+        ));
+        kornia_staging_imgproc::test_fixtures::read_pgm(&path)
+    });
+    let views = images.each_ref().map(|image| ImageView {
+        width: image.width,
+        height: image.height,
+        stride: image.width,
+        data: &image.pixels,
+    });
+    let changed = [views[1], views[0]];
+    let mut ticks = [0, 0];
+    for frame in 1..=10 {
+        let t = frame * 33_000_000;
+        for ((vio, tick), until) in [&mut plain, &mut hinted]
+            .into_iter()
+            .zip(&mut ticks)
+            .zip([t, t + 33_000_000])
+        {
+            while *tick <= until + 5_000_000 {
+                vio.push_imu(*tick, [0.0; 3], [0.0, 0.0, 9.81]).unwrap();
+                *tick += 5_000_000;
+            }
+            vio.masks[0].masks.clear();
+            if frame == 6 {
+                vio.masks[0]
+                    .masks
+                    .push(kornia_staging_imgproc::features::MaskRect {
+                        x: 100.0,
+                        y: 100.0,
+                        w: 200.0,
+                        h: 200.0,
+                    });
+            }
+        }
+        let expected = plain.track(t, &views).unwrap();
+        let next = if frame == 3 { &changed } else { &views };
+        let next_t = t + if frame == 4 { 30_000_000 } else { 33_000_000 };
+        let result = if frame == 8 {
+            hinted.track(t, &views)
+        } else {
+            hinted.track_with_lookahead(t, &views, Some((next_t, next)))
+        }
+        .unwrap();
+        assert_eq!(result.t_ns, t);
+        assert!(result.pose.is_some());
+        if frame <= 9 {
+            assert_eq!(result, expected);
+            assert_eq!(plain.frontend().frame(), hinted.frontend().frame());
+        }
+        let flow = hinted.frontend_timings().flow;
+        assert_eq!(flow.gpu_presubmitted, frame == 10);
+        if matches!(frame, 3..=5 | 8) {
+            assert!(!flow.gpu_lookahead);
+        }
+        if frame == 6 {
+            assert!(!flow.gpu_one_wait);
+        }
+        if frame == 2 {
+            assert!(hinted.flush().unwrap().is_none());
+        }
+        if frame == 10 {
+            assert!(flow.gpu_one_wait && flow.gpu_lookahead);
+            hinted.reset().unwrap();
+            assert_eq!(hinted.frontend().frame_counter(), 0);
+        }
+    }
 }

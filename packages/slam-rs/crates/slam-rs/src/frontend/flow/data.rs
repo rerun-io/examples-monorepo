@@ -190,6 +190,8 @@ pub struct FlowTimings {
     pub gpu_one_wait: bool,
     /// This frameset consumed its timestamp-bound image hint.
     pub gpu_lookahead: bool,
+    /// Consumed a temporal and stereo readback submitted during the previous call.
+    pub gpu_presubmitted: bool,
     /// Building this frame's pyramids, every camera.
     pub pyramid_ns: u64,
     /// `detectKeypointsWithCells`, every camera.

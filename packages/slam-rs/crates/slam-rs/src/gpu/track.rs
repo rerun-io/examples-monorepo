@@ -9,10 +9,30 @@ use cubecl::prelude::*;
 use super::patches::GpuPatchSources;
 use super::pyramid::GpuPyramid;
 use kornia_staging_gpu::optical_flow::{FUSED_RUNS, FusedKltPlan, TrackPoints};
-use kornia_staging_gpu::runtime::DeviceCapabilities;
+use kornia_staging_gpu::runtime::{DeviceCapabilities, GpuError, guarded};
 use kornia_staging_imgproc::optical_flow::patch_se2::Pattern;
 use kornia_staging_imgproc::optical_flow::patch_tracker::{FlowTransforms, TrackerError};
 use kornia_staging_slam::tracking::optical_flow::{PatchTracker, TrackPhase};
+
+type ReadFuture = std::pin::Pin<Box<dyn Future<Output = Result<Vec<cubecl::bytes::Bytes>, GpuError>> + Send>>;
+
+pub(super) struct PendingRead {
+    read: Option<ReadFuture>,
+    lanes: usize,
+    expected: usize,
+}
+
+impl Drop for PendingRead {
+    fn drop(&mut self) {
+        // wgpu can still be mapping the staging buffer when a hint is cancelled.
+        // Drain it before the pool reuses it, including on reset and shutdown.
+        if let Some(read) = self.read.take() {
+            let _ = guarded(GpuError::DeviceLost { what: "cancelled KLT" }, || {
+                cubecl::future::reader::read_sync(read)
+            });
+        }
+    }
+}
 
 pub(super) struct PackedFused<P: Pattern, R: Runtime> {
     pub(super) plan: FusedKltPlan<P, R>,
@@ -186,6 +206,40 @@ impl<P: Pattern, R: Runtime> PatchTracker for GpuPatchTracker<P, R> {
 }
 
 impl<P: Pattern, R: Runtime> GpuPatchTracker<P, R> {
+    pub(super) fn start_read(&mut self, extra: Vec<cubecl::server::Handle>) -> Result<PendingRead, FrontendError> {
+        let mut handles = self.read_handles()?;
+        let lanes = handles.len();
+        handles.extend(extra);
+        let expected = handles.len();
+        let client = self.client.clone();
+        let mut read: ReadFuture = Box::pin(async move {
+            client.read_async(handles).await.map_err(|error| super::submission::read_failed("speculative KLT", &error))
+        });
+        // The opaque CubeCL future borrows its client. Poll the owning wrapper
+        // now so the copy is submitted before the CPU enters the estimator.
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        if let std::task::Poll::Ready(result) = read.as_mut().poll(&mut context) {
+            read = Box::pin(std::future::ready(result));
+        }
+        let pending = PendingRead { read: Some(read), lanes, expected };
+        self.client.flush().map_err(|error| super::submission::read_failed("speculative KLT", &error))?;
+        Ok(pending)
+    }
+
+    pub(super) fn finish_read(&mut self, mut pending: PendingRead) -> Result<Vec<cubecl::bytes::Bytes>, FrontendError> {
+        let read = pending.read.take().ok_or(GpuError::DeviceReadFailed {
+            what: "missing speculative KLT",
+        })?;
+        let mut bytes = cubecl::future::reader::read_sync(read)?;
+        if bytes.len() != pending.expected {
+            return Err(GpuError::DeviceReadFailed { what: "speculative KLT" }.into());
+        }
+        let extra = bytes.split_off(pending.lanes);
+        self.decode_results(&bytes)?;
+        self.reset_batch();
+        Ok(extra)
+    }
+
     /// Collect tracker results and any frame-owned handles in one readback.
     pub(super) fn collect_with(
         &mut self,

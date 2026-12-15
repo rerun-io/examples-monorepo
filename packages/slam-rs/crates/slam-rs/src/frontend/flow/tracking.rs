@@ -14,6 +14,69 @@ use nalgebra::{Matrix4, Vector2, Vector3, Vector4};
 /// image, so the tracker never finds it.
 const UNTRACKABLE: [f32; 2] = [-1.0e6; 2];
 
+#[cfg(feature = "gpu-wgpu")]
+impl<P: crate::frontend::patterns::ConfiguredPattern>
+    FrameToFrameOpticalFlow<P, crate::gpu::GpuStages<P, kornia_staging_gpu::GpuRuntime>>
+{
+    pub(crate) fn validate_prediction(&mut self, prediction: &PosePrediction) {
+        if self.cameras.len() < 2 {
+            return;
+        }
+        let focal = self.cameras[0].model.focal_and_principal_point()[0];
+        let baseline = (self.calib.t_i_c[1].translation - self.calib.t_i_c[0].translation).norm();
+        let temporal_limit = self.config.optical_flow_max_recovered_dist2.sqrt()
+            * 2.0_f32.powi(self.config.optical_flow_levels);
+        // A common depth error affects every stereo lane. Use the first
+        // pair's disparity change as a proxy and split two pixels across the rig.
+        let stereo_limit = 2.0 / self.cameras.len() as f32;
+        self.stages.validate_prediction(
+            prediction.t_w_i_previous.inverse() * prediction.t_w_i_current,
+            self.depth_guess,
+            focal,
+            baseline,
+            temporal_limit,
+            stereo_limit,
+        );
+    }
+
+    pub(crate) fn presubmit(&mut self, prediction: &PosePrediction) {
+        use crate::frontend::stages::{FrameExecutor, StereoContext};
+        // Side detection appended camera-overlap masks. The caller has
+        // checked that the next temporal pass has no external masks.
+        for mask in &mut self.masks {
+            mask.masks.clear();
+        }
+        if !self.stereo_eligible() {
+            return;
+        }
+        let Some(executor) = self.stages.executor() else {
+            return;
+        };
+        let outcome = executor.run(|| {
+            self.build_tracks(Some(prediction));
+            self.stages.presubmit(
+                StereoContext {
+                    cameras: &self.cameras,
+                    calib: &self.calib,
+                    config: &self.config,
+                    depth: self.depth_guess,
+                    last_detect_count: self.last_detect_count,
+                    eligible: true,
+                },
+                prediction.t_w_i_previous.inverse() * prediction.t_w_i_current,
+                &self.cell_selects,
+                &self.passes,
+                &mut self.result_slots,
+            )
+        });
+        if let Err(error) = outcome {
+            self.stages.discard();
+            self.discard_lookahead();
+            log::warn!("discarding GPU hint: {error}");
+        }
+    }
+}
+
 impl<
     P: crate::frontend::patterns::ConfiguredPattern,
     F: FrameStages<Tracker: PatchTracker<Pattern = P>>,
@@ -22,6 +85,13 @@ impl<
     /// Mask and predict every camera's inputs independently, then submit them
     /// together. `None` selects camera-zero stereo matches of new detections.
     pub(super) fn prepare_tracks(&mut self, prediction: Option<&PosePrediction>) {
+        if prediction.is_some() && self.timings.gpu_presubmitted {
+            return;
+        }
+        self.build_tracks(prediction);
+    }
+
+    fn build_tracks(&mut self, prediction: Option<&PosePrediction>) {
         let Self {
             passes,
             matching_guesses,

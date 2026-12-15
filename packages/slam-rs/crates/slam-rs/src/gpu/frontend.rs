@@ -72,6 +72,12 @@ impl<R: Runtime> GpuFrame<R> {
     }
 }
 
+struct PreSubmitted {
+    read: super::track::PendingRead,
+    motion: crate::lie::Se3<f32>,
+    depth: f32,
+}
+
 /// Frame storage and scheduling stay here; the KLT tracker owns only point work.
 pub struct GpuStages<P: Pattern, R: Runtime> {
     client: ComputeClient<R>,
@@ -81,6 +87,7 @@ pub struct GpuStages<P: Pattern, R: Runtime> {
     tracker: GpuPatchTracker<P, R>,
     patches: GpuPatchSources<P, R>,
     one_wait: Option<onewait::OneWait<P, R>>,
+    pending: Option<PreSubmitted>,
     guard: Option<submission::FrameBatch>,
     launches: submission::LaunchList,
 }
@@ -110,6 +117,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             previous: Vec::new(),
             next: None,
             one_wait: None,
+            pending: None,
             guard: None,
             launches,
         })
@@ -136,7 +144,73 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         Ok(())
     }
 
+    pub(crate) fn validate_prediction(
+        &mut self,
+        motion: crate::lie::Se3<f32>,
+        depth: f32,
+        focal: f32,
+        baseline: f32,
+        temporal_limit: f32,
+        stereo_limit: f32,
+    ) {
+        if let Some(seed) = &self.pending {
+            let translation = seed.motion.translation / seed.depth - motion.translation / depth;
+            let rotation = (seed.motion.rotation.inverse() * motion.rotation).log();
+            let stereo = baseline * (seed.depth.recip() - depth.recip()).abs();
+            // A correction that moves the coarsest KLT seed beyond its
+            // recovery radius warrants a fresh pass with the updated state.
+            let temporal = (translation.norm() + rotation.norm()) * focal;
+            if temporal > temporal_limit || stereo * focal > stereo_limit {
+                self.cancel_read();
+            }
+        }
+    }
+
+    pub(crate) fn presubmit(
+        &mut self,
+        context: StereoContext<'_>,
+        motion: crate::lie::Se3<f32>,
+        selects: &[Option<CellSelect>],
+        inputs: &[TrackInput],
+        slots: &mut [usize],
+    ) -> Result<(), FrontendError> {
+        let depth = context.depth;
+        if !matches!(self.current.input, Some(FrameInput::Ready(_)))
+            || !self.prepare_one_wait(context, selects)?
+        {
+            return Ok(());
+        }
+        let guard = self.launches.begin()?;
+        self.submit_tracks(inputs, slots)?;
+        let Some(state) = self
+            .one_wait
+            .as_ref()
+            .filter(|s| matches!(s.phase, onewait::Phase::Submitted))
+        else {
+            self.tracker.discard();
+            return Ok(());
+        };
+        let mut reads = vec![state.io.clone()];
+        // Keep the selection staged until validation so a masked retry can reuse its keys.
+        if let Some(keys) = self.current.detector.scanner_mut().inner.staged_handles() {
+            reads.extend_from_slice(keys);
+        }
+        self.pending = Some(PreSubmitted {
+            read: self.tracker.start_read(reads)?,
+            motion,
+            depth,
+        });
+        guard.finish(&self.client)
+    }
+
+    fn cancel_read(&mut self) {
+        if self.pending.take().is_some() {
+            self.tracker.discard();
+        }
+    }
+
     pub(crate) fn discard_lookahead(&mut self) {
+        self.cancel_read();
         self.current.input = None;
         if let Some(next) = &mut self.next {
             next.input = None;
@@ -195,6 +269,21 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         Ok(())
     }
 
+    fn submit_tracks(
+        &mut self,
+        inputs: &[TrackInput],
+        slots: &mut [usize],
+    ) -> Result<(), FrontendError> {
+        self.tracker.submit_batch(
+            &self.previous,
+            &self.current.pyramids,
+            TrackPhase::Temporal(inputs),
+            &mut self.patches,
+            slots,
+        )?;
+        self.submit_stereo()
+    }
+
     fn collect(
         &mut self,
         timings: &mut FlowTimings,
@@ -216,18 +305,23 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             reads.extend(selection.take_handles());
         }
         let levels = self.tracker.num_levels() - 1;
-        let mut bytes = self.tracker.collect_with(reads, || {
-            if stereo_read || overlap_lookahead {
-                Self::submit_lookahead(&mut self.next, levels, &self.client, &self.launches)
-                    .map_err(|error| {
-                        log::warn!("lookahead preparation failed: {error}");
-                        GpuError::DeviceLost {
-                            what: "lookahead preparation",
-                        }
-                    })?;
-            }
-            Ok(())
-        })?;
+        let mut bytes = if let Some(pending) = self.pending.take() {
+            Self::submit_lookahead(&mut self.next, levels, &self.client, &self.launches)?;
+            self.tracker.finish_read(pending.read)?
+        } else {
+            self.tracker.collect_with(reads, || {
+                if stereo_read || overlap_lookahead {
+                    Self::submit_lookahead(&mut self.next, levels, &self.client, &self.launches)
+                        .map_err(|error| {
+                            log::warn!("lookahead preparation failed: {error}");
+                            GpuError::DeviceLost {
+                                what: "lookahead preparation",
+                            }
+                        })?;
+                }
+                Ok(())
+            })?
+        };
         let outputs = usize::from(stereo_read);
         if let Some(selection) = staged.filter(|_| bytes.len() >= outputs) {
             self.current
@@ -284,6 +378,7 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         {
             timings.gpu_lookahead = true;
         } else {
+            self.cancel_read();
             self.current.input = None;
             if let Err(error) = self.current.build(images, levels) {
                 self.guard.take();
@@ -300,6 +395,12 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         context: StereoContext<'_>,
         timings: &mut FlowTimings,
     ) -> Result<(), FrontendError> {
+        if self.pending.is_some() && context.eligible && selects == self.current.selects {
+            self.current.input = None;
+            timings.gpu_presubmitted = true;
+            return Ok(());
+        }
+        self.cancel_read();
         let one_wait = self.prepare_one_wait(context, selects)?;
         let mark = std::time::Instant::now();
         self.current.selects.clear();
@@ -327,14 +428,9 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         slots: &mut [usize],
         timings: &mut FlowTimings,
     ) -> Result<(), FrontendError> {
-        self.tracker.submit_batch(
-            &self.previous,
-            &self.current.pyramids,
-            TrackPhase::Temporal(inputs),
-            &mut self.patches,
-            slots,
-        )?;
-        self.submit_stereo()?;
+        if self.pending.is_none() {
+            self.submit_tracks(inputs, slots)?;
+        }
         self.collect(timings, false)
     }
     fn stereo_ready(&self) -> bool {
@@ -408,6 +504,7 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         Ok(())
     }
     fn discard(&mut self) {
+        self.pending = None;
         self.guard.take();
         self.tracker.discard();
         if let Some(state) = &mut self.one_wait {
