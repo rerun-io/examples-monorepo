@@ -1,0 +1,362 @@
+{
+  "method": "QNN v2.28 x86 HTP simulator detailed profiler cycle counts on pablo-alienware (taskset -c 0-4, <=5 threads), calibrated linearly against K1 HW anchor las2_s_544x448_w8a8_pct999_cle (15.13 ms p50 in logs/task-569_live_60fps_concurrent_slam.log) and cross-checked against 4 additional K1 HW anchors.",
+  "calibration_anchor": {
+    "key": "anchor_las2s_544_w8a8_pct999_cle",
+    "k1_hw_p50_ms": 15.13,
+    "sim_total_cycles": 101321018078,
+    "ms_per_billion_cycles": 0.14933
+  },
+  "head16_isolated_delta": {
+    "nonorm_out16_cycles": 97418436159,
+    "nonorm_head16_cycles": 101878304244,
+    "delta_pct_vs_nonorm_out16": 4.58,
+    "delta_ms_est_vs_nonorm_out16": 0.67,
+    "delta_ms_est_vs_k1_live_anchor_15p13": 0.08
+  },
+  "contexts": {
+    "anchor_las2s_544_w8a8_pct999_cle": {
+      "ctx_path": "/home/pablo/work/k1-stereo/qnn_builds/las2_s_544x448_w8a8_pct999_cle/las2_s_544x448_w8a8_pct999_cle.htp_ctx.bin",
+      "ctx_mb": 8.93,
+      "resolution": "544x448",
+      "k1_hw_p50_ms": 15.13,
+      "source_or_role": "logs/task-569_live_60fps_concurrent_slam.log",
+      "total_cycles": 101321018078,
+      "num_ops": 540,
+      "head_op_cycles": 3694736523,
+      "head_op_pct": 3.65,
+      "input_norm_cycles": 5074779536,
+      "input_norm_pct": 5.01,
+      "top5_ops": [
+        {
+          "op": "_fnet_fpn_layer2_conv_block_block_2_LeakyRelu:OpId_674",
+          "cycles": 3152204348,
+          "pct": 3.11
+        },
+        {
+          "op": "_fnet_fpn_layer2_conv_block_block_2_1_LeakyRelu:OpId_1299",
+          "cycles": 3097744089,
+          "pct": 3.06
+        }
+      ],
+      "est_npu_ms_from_las2s_anchor": 15.13,
+      "est_raw_htp_fps_from_las2s_anchor": 66.1,
+      "speed_label": "measured on K1 HW (before 22:47)",
+      "anchor_calibration_err_pct": 0.0
+    },
+    "anchor_las2s_544_w8a8_pct9995_cle_out16": {
+      "ctx_path": "/home/pablo/work/k1-stereo/qnn_builds/las2_s_544x448_w8a8_pct9995_cle_out16/las2_s_544x448_w8a8_pct9995_cle_out16.htp_ctx.bin",
+      "ctx_mb": 8.94,
+      "resolution": "544x448",
+      "k1_hw_p50_ms": 15.22,
+      "source_or_role": "logs/task-546_replay_60fps_out16_concurrent_slam.log",
+      "total_cycles": 102296509358,
+      "num_ops": 541,
+      "head_op_cycles": 4944341956,
+      "head_op_pct": 4.83,
+      "input_norm_cycles": 5133891057,
+      "input_norm_pct": 5.02,
+      "top5_ops": [
+        {
+          "op": "_fnet_fpn_layer2_conv_block_block_2_LeakyRelu:OpId_674",
+          "cycles": 3143339228,
+          "pct": 3.07
+        },
+        {
+          "op": "_fnet_fpn_layer2_conv_block_block_2_1_LeakyRelu:OpId_1299",
+          "cycles": 3094153511,
+          "pct": 3.02
+        }
+      ],
+      "est_npu_ms_from_las2s_anchor": 15.28,
+      "est_raw_htp_fps_from_las2s_anchor": 65.5,
+      "speed_label": "measured on K1 HW (before 22:47)",
+      "anchor_calibration_err_pct": 0.4
+    },
+    "anchor_zipstereo_s_w8a8": {
+      "ctx_path": "/home/pablo/work/k1-stereo/branch_a_arch/zip_stereo_544x448_w8a8_pct9995_cle_out16/zip_stereo_544x448_w8a8_pct9995_cle_out16.htp_ctx.bin",
+      "ctx_mb": 0.58,
+      "resolution": "544x448",
+      "k1_hw_p50_ms": 3.35,
+      "source_or_role": "logs/task-1070_zipstereo_s_k1_htp.log",
+      "total_cycles": 11560054279,
+      "num_ops": 129,
+      "head_op_cycles": 2167296916,
+      "head_op_pct": 18.75,
+      "input_norm_cycles": 406074920,
+      "input_norm_pct": 3.51,
+      "top5_ops": [
+        {
+          "op": "_decode4_fused_Conv:OpId_614",
+          "cycles": 1488130438,
+          "pct": 12.87
+        },
+        {
+          "op": "_ReduceSum:OpId_670",
+          "cycles": 1253134804,
+          "pct": 10.84
+        }
+      ],
+      "est_npu_ms_from_las2s_anchor": 1.73,
+      "est_raw_htp_fps_from_las2s_anchor": 579.3,
+      "speed_label": "measured on K1 HW (before 22:47)",
+      "anchor_calibration_err_pct": -48.5
+    },
+    "anchor_zipstereo_s_fp16": {
+      "ctx_path": "/home/pablo/work/k1-stereo/zip_stereo_s_trained/build_fp16/ctx/zips_fp16.bin",
+      "ctx_mb": 0.95,
+      "resolution": "544x448",
+      "k1_hw_p50_ms": 11.96,
+      "source_or_role": "logs/task-1070_zipstereo_s_k1_htp.log",
+      "total_cycles": 103429990649,
+      "num_ops": 142,
+      "head_op_cycles": 22430975478,
+      "head_op_pct": 21.69,
+      "input_norm_cycles": 2540525889,
+      "input_norm_pct": 2.46,
+      "top5_ops": [
+        {
+          "op": "_decode4_Relu:OpId_642",
+          "cycles": 13966849804,
+          "pct": 13.5
+        },
+        {
+          "op": "_Softmax:OpId_700",
+          "cycles": 11284911386,
+          "pct": 10.91
+        }
+      ],
+      "est_npu_ms_from_las2s_anchor": 15.44,
+      "est_raw_htp_fps_from_las2s_anchor": 64.7,
+      "speed_label": "measured on K1 HW (before 22:47)",
+      "anchor_calibration_err_pct": 29.1
+    },
+    "ablation_las2s_544_nonorm_out16": {
+      "ctx_path": "/home/pablo/work/k1-stereo/las2s_nonorm/build_544x448_w8a8_out16/ctx/las2_s_nonorm_544x448_w8a8_out16.bin",
+      "ctx_mb": 8.89,
+      "resolution": "544x448",
+      "k1_hw_p50_ms": null,
+      "source_or_role": "ablation (NoNorm + out16)",
+      "total_cycles": 97418436159,
+      "num_ops": 536,
+      "head_op_cycles": 5246642728,
+      "head_op_pct": 5.39,
+      "input_norm_cycles": 0,
+      "input_norm_pct": 0.0,
+      "top5_ops": [
+        {
+          "op": "_fnet_fpn_layer2_conv_block_block_2_1_LeakyRelu:OpId_1281",
+          "cycles": 3099620224,
+          "pct": 3.18
+        },
+        {
+          "op": "_fnet_fpn_layer2_conv_block_block_2_LeakyRelu:OpId_656",
+          "cycles": 3094597066,
+          "pct": 3.18
+        }
+      ],
+      "est_npu_ms_from_las2s_anchor": 14.55,
+      "est_raw_htp_fps_from_las2s_anchor": 68.7,
+      "speed_label": "estimate from profiler cycles"
+    },
+    "winner_las2s_544_pc_sqnr_head16_cal_stand75": {
+      "ctx_path": "/home/pablo/work/k1-stereo/las2s_perchan_sqnr_suite/build_stock_544_pc_sqnr_head16_cal_stand75/ctx/stock_544_pc_sqnr_head16_cal_stand75.bin",
+      "ctx_mb": 9.13,
+      "resolution": "544x448",
+      "k1_hw_p50_ms": null,
+      "source_or_role": "Branch A #1 (4.88 cm zero-shot)",
+      "total_cycles": 101878304244,
+      "num_ops": 538,
+      "head_op_cycles": 9944657765,
+      "head_op_pct": 9.76,
+      "input_norm_cycles": 0,
+      "input_norm_pct": 0.0,
+      "top5_ops": [
+        {
+          "op": "_refine_3_block_block_0_ConvTranspose:OpId_2817",
+          "cycles": 5039125062,
+          "pct": 4.95
+        },
+        {
+          "op": "_fnet_fpn_layer2_conv_block_block_2_1_LeakyRelu:OpId_1281",
+          "cycles": 3099931444,
+          "pct": 3.04
+        }
+      ],
+      "est_npu_ms_from_las2s_anchor": 15.21,
+      "est_raw_htp_fps_from_las2s_anchor": 65.7,
+      "speed_label": "estimate from profiler cycles"
+    },
+    "winner_las2s_544_pc_sqnr_head16_ta20": {
+      "ctx_path": "/home/pablo/work/k1-stereo/las2s_perchan_head16/build_stock_544_pc_sqnr_cle_head16_ta20/ctx/stock_544_pc_sqnr_cle_head16_ta20.bin",
+      "ctx_mb": 9.12,
+      "resolution": "544x448",
+      "k1_hw_p50_ms": null,
+      "source_or_role": "Branch A zero-K1 (5.24 cm)",
+      "total_cycles": 102227821352,
+      "num_ops": 538,
+      "head_op_cycles": 10048096842,
+      "head_op_pct": 9.83,
+      "input_norm_cycles": 0,
+      "input_norm_pct": 0.0,
+      "top5_ops": [
+        {
+          "op": "_refine_3_block_block_0_ConvTranspose:OpId_2817",
+          "cycles": 5175578339,
+          "pct": 5.06
+        },
+        {
+          "op": "_fnet_fpn_layer2_conv_block_block_2_1_LeakyRelu:OpId_1281",
+          "cycles": 3109496598,
+          "pct": 3.04
+        }
+      ],
+      "est_npu_ms_from_las2s_anchor": 15.27,
+      "est_raw_htp_fps_from_las2s_anchor": 65.5,
+      "speed_label": "estimate from profiler cycles"
+    },
+    "winner_las2s_448x352_pc_sqnr_head16_ta20": {
+      "ctx_path": "/home/pablo/work/k1-stereo/las2s_perchan_sqnr_suite/build_stock_448x352_pc_sqnr_head16_ta20/ctx/stock_448x352_pc_sqnr_head16_ta20.bin",
+      "ctx_mb": 8.66,
+      "resolution": "448x352",
+      "k1_hw_p50_ms": null,
+      "source_or_role": "Branch B 448x352 (5.98 cm)",
+      "total_cycles": 66432443314,
+      "num_ops": 538,
+      "head_op_cycles": 6550896292,
+      "head_op_pct": 9.86,
+      "input_norm_cycles": 0,
+      "input_norm_pct": 0.0,
+      "top5_ops": [
+        {
+          "op": "_refine_3_block_block_0_ConvTranspose:OpId_2817",
+          "cycles": 3308686227,
+          "pct": 4.98
+        },
+        {
+          "op": "_fnet_fpn_layer2_conv_block_block_2_1_LeakyRelu:OpId_1281",
+          "cycles": 2063598051,
+          "pct": 3.11
+        }
+      ],
+      "est_npu_ms_from_las2s_anchor": 9.92,
+      "est_raw_htp_fps_from_las2s_anchor": 100.8,
+      "speed_label": "estimate from profiler cycles"
+    },
+    "winner_las2s_384x320_pc_sqnr_head16_ta20": {
+      "ctx_path": "/home/pablo/work/k1-stereo/las2s_perchan_sqnr_suite/build_stock_384x320_pc_sqnr_head16_ta20/ctx/stock_384x320_pc_sqnr_head16_ta20.bin",
+      "ctx_mb": 8.57,
+      "resolution": "384x320",
+      "k1_hw_p50_ms": null,
+      "source_or_role": "Branch B 384x320 (7.07 cm)",
+      "total_cycles": 54323642541,
+      "num_ops": 538,
+      "head_op_cycles": 5014691047,
+      "head_op_pct": 9.23,
+      "input_norm_cycles": 0,
+      "input_norm_pct": 0.0,
+      "top5_ops": [
+        {
+          "op": "_refine_3_block_block_0_ConvTranspose:OpId_2817",
+          "cycles": 2597107764,
+          "pct": 4.78
+        },
+        {
+          "op": "_fnet_fpn_layer2_conv_block_block_2_LeakyRelu:OpId_656",
+          "cycles": 1632422466,
+          "pct": 3.0
+        }
+      ],
+      "est_npu_ms_from_las2s_anchor": 8.11,
+      "est_raw_htp_fps_from_las2s_anchor": 123.3,
+      "speed_label": "estimate from profiler cycles"
+    },
+    "winner_las2s_in_qat_v2_544_head16_stand75": {
+      "ctx_path": "/home/pablo/work/k1-stereo/v2_ubuntu_eval/build_in_qat_v2_ep4_544x448_pc_sqnr_head16_stand75/ctx/in_qat_v2_ep4_544x448_pc_sqnr_head16_stand75.bin",
+      "ctx_mb": 9.13,
+      "resolution": "544x448",
+      "k1_hw_p50_ms": null,
+      "source_or_role": "Branch A IN-QAT V2 (94.86% FFS)",
+      "total_cycles": 102265549078,
+      "num_ops": 538,
+      "head_op_cycles": 10024420517,
+      "head_op_pct": 9.8,
+      "input_norm_cycles": 0,
+      "input_norm_pct": 0.0,
+      "top5_ops": [
+        {
+          "op": "_refine_3_block_block_0_ConvTranspose:OpId_2817",
+          "cycles": 5140857392,
+          "pct": 5.03
+        },
+        {
+          "op": "_fnet_fpn_layer2_conv_block_block_2_LeakyRelu:OpId_656",
+          "cycles": 3118309213,
+          "pct": 3.05
+        }
+      ],
+      "est_npu_ms_from_las2s_anchor": 15.27,
+      "est_raw_htp_fps_from_las2s_anchor": 65.5,
+      "speed_label": "estimate from profiler cycles"
+    },
+    "winner_zipstereo_s_v2_ep31_w8a8": {
+      "ctx_path": "/home/pablo/work/k1-stereo/v2_ubuntu_eval/build_zip_stereo_s_v2_ep31_w8a8/ctx/zip_stereo_s_v2_ep31_w8a8.bin",
+      "ctx_mb": 0.67,
+      "resolution": "544x448",
+      "k1_hw_p50_ms": null,
+      "source_or_role": "Branch B ZipStereo-S V2 W8A8 (12.42 cm)",
+      "total_cycles": 12589385900,
+      "num_ops": 159,
+      "head_op_cycles": 2169866411,
+      "head_op_pct": 17.24,
+      "input_norm_cycles": 377505292,
+      "input_norm_pct": 3.0,
+      "top5_ops": [
+        {
+          "op": "_decode4_spatial_Conv:OpId_755",
+          "cycles": 1514969727,
+          "pct": 12.03
+        },
+        {
+          "op": "_ReduceSum:OpId_833",
+          "cycles": 1271229992,
+          "pct": 10.1
+        }
+      ],
+      "est_npu_ms_from_las2s_anchor": 1.88,
+      "est_raw_htp_fps_from_las2s_anchor": 531.9,
+      "speed_label": "estimate from profiler cycles",
+      "est_npu_ms_from_zips_w8a8_anchor": 3.65,
+      "est_raw_htp_fps_from_zips_w8a8_anchor": 274.1
+    },
+    "winner_zipstereo_s_v2_ep31_fp16": {
+      "ctx_path": "/home/pablo/work/k1-stereo/v2_ubuntu_eval/build_zip_stereo_s_v2_ep31_fp16/ctx/zip_stereo_s_v2_ep31_fp16.bin",
+      "ctx_mb": 1.11,
+      "resolution": "544x448",
+      "k1_hw_p50_ms": null,
+      "source_or_role": "Branch B ZipStereo-S V2 FP16 (11.62 cm)",
+      "total_cycles": 109402682985,
+      "num_ops": 172,
+      "head_op_cycles": 22202602949,
+      "head_op_pct": 20.29,
+      "input_norm_cycles": 2411168302,
+      "input_norm_pct": 2.2,
+      "top5_ops": [
+        {
+          "op": "_decode4_spatial_Conv:OpId_753",
+          "cycles": 14082740503,
+          "pct": 12.87
+        },
+        {
+          "op": "_Softmax:OpId_831",
+          "cycles": 10961234669,
+          "pct": 10.02
+        }
+      ],
+      "est_npu_ms_from_las2s_anchor": 16.34,
+      "est_raw_htp_fps_from_las2s_anchor": 61.2,
+      "speed_label": "estimate from profiler cycles",
+      "est_npu_ms_from_zips_fp16_anchor": 12.65,
+      "est_raw_htp_fps_from_zips_fp16_anchor": 79.0
+    }
+  }
+}

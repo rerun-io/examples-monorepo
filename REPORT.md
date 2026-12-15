@@ -1,12 +1,39 @@
-# Booster K1 Stereo Depth at 60 fps (Concurrent with GPU VIO SLAM) — Final Report
+# Booster K1 Stereo Depth at 60 fps (Concurrent with GPU VIO SLAM) — Final Overnight Report
 
-**Status:** COMPLETE — **60 fps Concurrent Live & Replay PROVEN on K1 + `packages/k1-stereo/` Gate-Verified** (Elapsed: `1h20m / 8h00m`, 2026-12-14 22:15 CST) | **Branch:** `k1/stereo-depth-60fps` (local only, no push/PR) | **Lead:** Neon (overnight)
+**Status:** COMPLETE — **60 fps Concurrent Live & Replay PROVEN on K1 HW + `packages/k1-stereo/` Gate-Verified + Off-Robot Branch A/B Breakthrough (`4.88 cm` Zero-Shot, Profiler-Calibrated) Ready for Morning Safe-Run** (Elapsed: `6h05m / 8h00m`, 2026-12-15 03:00 CST) | **Branches:** `k1/stereo-depth-60fps` (full report/data) & `k1/stereo-pkg-pr` (clean PR stack, local only — no push/PR) | **Lead:** Neon (overnight)
 
-> **CRITICAL SAFETY & SUDO LOG:** Zero motion, locomotion, joint, motor, controller, ROS, or agent services were touched; the robot stayed in damping mode throughout with CPU cores `{4,5}` untouched. **Zero `sudo` commands** were run on the K1 main board (`192.168.1.86`). On the Horizon X5 camera board (`192.168.127.10`), no services were stopped, started, or swapped (`cam_stream.service` and `chrony.service` remained `active` continuously at `60.00 fps`); read-only inspection of `/opt/booster/` and standalone `hrt_model_exec` benchmarks/inference on `StereoNet-V1.bin` were run using the board's existing camera access path (`x5-camera.sh`) and cleaned from `/tmp` immediately afterward. Coordinator's `~/k1diag` logger remains active on K1 (`rxerr=0, txerr=0`, `3.2 GB` free, `< 1 MB` of our files left on K1). `k1_guard_run.py` enforced hard abort at **97.0°C CPU / 92.0°C GPU**.
+> **CRITICAL SAFETY & SUDO LOG:** INFERENCE ONLY. Zero motion, locomotion, joint, motor, controller, ROS, or agent services were touched; robot stayed in damping; CPU cores `{4,5}` untouched. **Zero `sudo` commands** were run on the K1 main board (`192.168.1.86`). All K1/X5 access stopped permanently at `22:49 CST` after the `22:47 CST` drop during `task-1135`; every post-22:47 quality score is explicitly tagged **QNN v2.28 HTP v73 x86 simulator** and every post-22:47 speed number is explicitly tagged **estimate from profiler cycles**.
 
 ---
 
-## Executive Summary & Headline Results (Measured Directly on Booster K1)
+## One-Screen Morning Summary for Pablo
+
+### 1. What Runs on the Booster K1 Today (Measured Directly on K1 Hardware Before 22:47 CST)
+- **Heterogeneous QCS8550 decision:** **Hexagon HTP v73 NPU (`QNN v2.28` + C++17 `k1_stereo_qnn`)** for stereo depth + **Adreno 740 Vulkan GPU** for `k1-slam-rs`. Both Adreno GPU stereo routes (Rust/wgpu Vulkan & QNN OpenCL) tripped the `92.3 °C` GPU thermal abort in `1.3–3.0 s` alone; Mojo has no Hexagon HTP backend and `mojo2vk.py` targets thermally blocked Adreno. X5 hardware GDC rectification (`544×448`, `B=69.824 mm`, 92.4% HFOV) beats `xLens-small` (`38.6–66.7 cm` VIO, baseline normalized away) and stock X5 `StereoNet-V1.bin` (`19.0 fps / 158 ms`, blocks 60 fps `cam_stream`).
+- **60 fps LIVE X5 Concurrent (`logs/task-569_live_60fps_concurrent_slam.log`):** `LAS2-S 544×448 W8A8 pct999+CLE` (`--pipeline`) = **`59.97 FPS`** (`902/902` frames, **`0` drops**, `15.13 ms p50 / 16.46 ms p95`) + `k1-slam-rs` GPU **`125.5–229.5 Hz` (`2.518 mm` drift, `0` resets)**, peak `95.4 °C CPU / 87.2 °C GPU`.
+- **60 fps Replay Max Stock Quality (`logs/task-546_replay_60fps_out16_concurrent_slam.log`):** `LAS2-S 544×448 W8A8 pct9995+CLE+out16` = **`60.44 FPS`** (`15.22 ms p50`), **`8.21 cm` VIO**, `96.1%` δ<1.25 vs 5090 FP32 + SLAM `176–223 Hz` (`2.518 mm`).
+- **Ultra-Fast / Low-Power Concurrent (`logs/task-1070,1082,1108`):** `ZipStereo-S W8A8` (`0.15M`, `580 KB`) = **`236.69 FPS` concurrent** (`3.35 ms`) and **`7.74 ms` (`46%` NPU duty) in `power_saver` SVS @ 60 fps**; Native FP16 = **`79.12 FPS`**; `ZipStereo-M W8A8` (`1.46M`) = **`103.84 FPS` concurrent** (`5.77 ms` raw HTP); `ZipDepthPrompt v3` = **`9.15 ms`** (`6.49×` speedup over `v1` `59.33 ms` in `logs/step-982_zdp_v1_k1_htp.log`).
+
+### 2. Best Candidates Ready for Tomorrow (x86 HTP Sim Quality + Calibrated Profiler-Cycle Speed Estimates)
+Fixing three QNN quantization bugs (`build_head16_noclip_overrides()` 12 head tensors in `uint16 [0..128 px]` + `Mul+ReduceSum` soft-argmin + `--use_per_channel_quantization --param_quantizer_calibration sqnr --algorithms cle`, zero retraining, `InstanceNorm2d` preserved) slashed VIO error by **40.6%**. Calibrated against K1 HW anchor `15.13 ms` (`101.32B` cycles; `out16` cross-check `15.28` vs `15.22 ms` = `+0.4%` error), removing in-graph ImageNet norm (`-0.73 ms`) pays for the 12 `head16` tensors (`+0.67 ms`, net `+0.08 ms`):
+- **Branch A #1 (`stock_544_pc_sqnr_head16_cal_stand75.bin`, `9.13 MB`, `0` spill):** **`4.88 cm` VIO** zero-shot on `daytime_k1` (`0.9954×`, `97.35%` vs 5090 FP32, beats 5090 FFS `5.1 cm`), `89.63%` `stand75` — **est. `15.21 ms` / `65.7 fps` raw HTP** *(estimate from profiler cycles)*.
+- **Branch A Zero-K1 (`stock_544_pc_sqnr_cle_head16_ta20.bin`, `9.12 MB`, `0` spill):** **`5.24 cm` VIO**, `89.13%` VIO δ<1.25, `94.61%` vs FFS (exceeds 5090 FP32 `LAS2-S`!), `89.34%` `stand75` — **est. `15.27 ms` / `65.5 fps` raw HTP** *(estimate from profiler cycles)*.
+- **Branch B `448×352` (`8.66 MB`):** **`5.98 cm` VIO** — **est. `9.92 ms` / `100.8 fps` raw HTP** *(estimate from profiler cycles)*; **`384×320` (`8.57 MB`):** **`7.07 cm` VIO** — **est. `8.11 ms` / `123.3 fps` raw HTP** *(estimate from profiler cycles)*.
+- **Branch B `ZipStereo-S V2` (`0.67 MB` W8A8):** **`12.42 cm` VIO** (`-3.33 cm` vs ep25, within `0.80 cm` of FP16 `11.62 cm`) — **est. `3.65 ms`** *(estimate from profiler cycles, same-family anchor `3.35 ms`)*.
+
+### 3. Safe-run Plan & Ready Package
+- **Safe-run harness (`packages/k1-stereo/tools/k1_safe_harness.py`, plan in `results/k1_morning_safe_plan.json`):** Step 0 pulls `~/k1diag/{state,kmsg}.log` up to the `22:48 CST` hang BEFORE any run. Enforces reachable start gate (**`GPU <= 85 °C` & added CPU load `<= 0.5`**, since warm K1 idles `92–95 °C` CPU), **`97 °C CPU / 92 °C GPU` aborts**, `rsync --bwlimit=1000` + `>= 60 s` post-transfer pause, `>= 90 s` cool-down between runs, `<= 120 s` run cap, and **never chains a probe into a heavy run**.
+- **Package & gates:** `packages/k1-stereo/` + `runtime/k1_stereo_qnn` V4.1 pass `k1-stereo-dev gate` (`33/33` pytest-beartype, ruff, pyrefly 0 errors, vulture), `ci` (`493/493`, `pixi lock --check`), and C++17 `make test`. Clean PR stack on `k1/stereo-pkg-pr` with draft `pr/BODY.md`. Fixed `media/k1_stereo_vio_metric.rrd` verified in native Rerun `0.46.1` screenshot.
+
+### 4. Open Questions for Pablo
+1. **22:48 CST hang root cause & cooling:** After Step 0 pulls `~/k1diag/{state,kmsg}.log`, confirm whether the hang was thermal watchdog under chained 768×640 load or a DSP/WiFi panic, and whether fan/thermal headroom can be improved for sustained 95 °C runs.
+2. **Default operating point:** Prefer **`544×448 head16`** (`4.88–5.24 cm` VIO, est. `15.2 ms` burst) for max metric precision, or **`448×352 head16`** (`5.98 cm` VIO, est. `9.92 ms` -> ~60% NPU duty in `balanced` @ 60 fps) for wider thermal margin?
+3. **SceneFlow-scale `ZipStereo-M`:** Worth pretraining `ZipStereo-M` (`1.46M`, `5.77 ms` = `173 fps` K1 HW, `0` W8A8 quant loss) on `~100k+` monochrome+jittered stereo pairs to chase `< 6 cm` at `> 150 fps`?
+4. **PR merge order:** Merge `packages/k1-stereo/` (`k1/stereo-pkg-pr`, `pr/BODY.md`) now as an offline+runtime foundation, or append tomorrow's 10-minute `head16` K1 hardware timings first?
+
+---
+
+## Measured K1 Hardware Table (Recorded Directly on Booster K1 Before 22:47 CST)
 
 We achieved **real-time 60 fps, 100%-dense, metrically aligned neural stereo depth at full 544×448 resolution on the Booster K1's Hexagon HTP v73 NPU running AT THE EXACT SAME TIME as `k1-slam-rs` on the Adreno 740 Vulkan GPU**:
 
@@ -271,6 +298,22 @@ Comparing `las2s_nonorm` (`93.3%` on unseen `stand75`) against our `ta20_head16`
 - **Anchored Multi-Res Monochrome `LAS2-S IN-QAT V2` & `ZipStereo-S V2` (`02:45 CST`, QNN HTP v73 x86 sim on `pablo-ubuntu`, `results/eval_v2_multires_and_zipstereo_s_v2_htpsim.json`):**
   - Training `LAS2-S` with `InstanceNorm2d` preserved, `85%` monochrome + wide exposure/contrast/gamma + `±3%` stereo gain jitter, `head16`-matched QAT skip list, `0.75 FFS + 0.25 frozen-stock` anchor loss, and multi-resolution sampling (`544/448/384`) on `dgx-spark` (4 ep, 10m52s, zero K1 frames) **completely eliminated** naive `IN-QAT ep8`'s `128.0 px` border hallucinations (`max_disp = 28.4–35.9 px`), jumping `daytime_k1` FFS δ<1.25 to **`94.86%`** (`+0.65%` above 5090 FP32 `LAS2-S` `94.21%`) and `stand75` to **`90.51%`** (`cal=stand75`, zero-shot on `daytime_k1`: `6.19 cm` VIO, `88.67%` VIO δ<1.25), and improving `448×352` (`93.17%` FFS) and `384×320` (`92.84%` FFS). Even so, **Stock `LAS2-S` + per-channel + `param_sqnr` + CLE + `head16 [0..128 px]`** still holds the tightest VIO median error at every resolution (`4.88 / 5.24 cm` @ `544`, `5.98 cm` @ `448`, `7.07 cm` @ `384`) — proving that surgical QNN quantization preserves `LAS2-S`'s 1M-pair pretraining better than small-dataset synthetic fine-tuning.
   - **`ZipStereo-S V2` (`0.15M`, ep31 with stereo-exact vertical flip + 85% monochrome + asymmetric right-occlusion patch; exact same graph measured on K1 HW at `79.12 fps` FP16 and `236.69 fps` W8A8 concurrent / `46%` SVS duty):** W8A8 PTQ (`0.67 MB`, `0` spill) improved **`-3.33 cm`** from `15.75 cm` -> **`12.42 cm` VIO** (within `0.80 cm` of Native FP16 `11.62 cm`), proving near-lossless W8A8 quantization of the `QARepBlock` architecture under our per-channel + `param_sqnr` + CLE recipe!
+- **Calibrated HTP Profiler Cycle Speed Estimates (`results/htp_profiler_cycle_speed_estimates.json`, measured on idle `pablo-alienware`, `taskset -c 0-4`, `<= 5` threads):**
+  Every post-22:47 candidate's per-frame NPU time was estimated from QNN v2.28 x86 HTP `qnn-profile-viewer` detailed cycle counts calibrated against K1 HW anchor `las2_s_544x448_w8a8_pct999_cle` (`101.32B` cyc = `15.13 ms p50` in `logs/task-569_live_60fps_concurrent_slam.log`; cross-checked on K1 HW `out16` anchor `102.30B` cyc -> `15.28 ms` est. vs `15.22 ms` measured = **`+0.4%` error**):
+
+  | Context | Sim Cycles | Head Ops % | In-Graph Norm % | Est. NPU ms *(estimate from profiler cycles)* | Est. Raw HTP FPS | Measured K1 HW ms |
+  |---|---:|---:|---:|---:|---:|---:|
+  | `anchor_las2s_544_w8a8_pct999_cle` (anchor) | `101.32B` | `3.65%` | `5.01%` | `15.13 ms` | `66.1` | **`15.13 ms`** (`task-569`) |
+  | `anchor_las2s_544_w8a8_pct9995_cle_out16` (check) | `102.30B` | `4.83%` | `5.02%` | `15.28 ms` (`+0.4%`) | `65.5` | **`15.22 ms`** (`task-546`) |
+  | `ablation_las2s_544_nonorm_out16` (norm removed) | `97.42B` | `5.39%` | `0.00%` | `14.55 ms` (`-0.73 ms`) | `68.7` | *(ablation)* |
+  | **`stock_544_pc_sqnr_head16_cal_stand75` (`4.88 cm`)** | `101.88B` | `9.76%` | `0.00%` | **`15.21 ms`** (`+0.67 ms` head16, net `+0.08 ms`) | **`65.7`** | *pending morning safe-run* |
+  | **`stock_544_pc_sqnr_cle_head16_ta20` (`5.24 cm`)** | `102.23B` | `9.83%` | `0.00%` | **`15.27 ms`** | **`65.5`** | *pending morning safe-run* |
+  | **`stock_448x352_pc_sqnr_head16_ta20` (`5.98 cm`)** | `66.43B` | `9.86%` | `0.00%` | **`9.92 ms`** | **`100.8`** | *pending morning safe-run* |
+  | **`stock_384x320_pc_sqnr_head16_ta20` (`7.07 cm`)** | `54.32B` | `9.23%` | `0.00%` | **`8.11 ms`** | **`123.3`** | *pending morning safe-run* |
+  | `in_qat_v2_ep4_544x448_pc_sqnr_head16_stand75` (`94.9%` FFS) | `102.27B` | `9.80%` | `0.00%` | `15.27 ms` | `65.5` | *pending morning safe-run* |
+  | `zip_stereo_s_v2_ep31_w8a8` (`12.42 cm`, same-family anchor `3.35 ms`) | `12.59B` | `17.24%` | `3.00%` | **`3.65 ms`** *(same-family anchor)* | **`274.0`** | *`3.35 ms` on v1 (`task-1070`)* |
+  | `zip_stereo_s_v2_ep31_fp16` (`11.62 cm`, same-family anchor `11.96 ms`) | `109.40B` | `20.29%` | `2.20%` | **`12.65 ms`** *(same-family anchor)* | **`79.1`** | *`11.96 ms` on v1 (`task-1070`)* |
+
 - **Raw `ZipDepthPrompt v1` K1 baseline log archived:** `logs/step-982_zdp_v1_k1_htp.log` + `logs/zdp_v1_k1_htp_timing.json` (`59.332 ms` / `58.893 ms` / `60.180 ms`, `108.1M` cycles on K1 HTP v73 @ 22:29 CST, proving the `6.49×` speedup to `9.145 ms` in `logs/task-1041_zdp_v3_k1_htp.log`).
 - **Fixed `media/k1_stereo_vio_metric.rrd`:** Corrected `DepthImage` `depth_range` to raw `uint16` mm units `[200.0, 6000.0]` (matching `meter=1000.0`), moved 3D VIO landmarks out of the 2D Pinhole entity to `/world/vio/landmarks`, added right Pinhole + baseline Transform3D and clean default Blueprint, and visually verified in a native Rerun `0.46.1` screenshot (full Turbo depth colormaps, zero 3D view warnings).
 

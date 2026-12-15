@@ -88,7 +88,9 @@ def test_build_validated_plan_summary_offline_without_robot(tmp_path: Path) -> N
     summary: dict[str, object] = build_validated_plan_summary(cfg)
     steps: object = summary["steps"]
     assert isinstance(steps, list)
-    assert len(steps) == 9
+    assert len(steps) == 11
     assert steps[0]["step_id"] == "00_pull_k1diag"
     assert steps[1]["post_transfer_pause_s"] == 60
     assert steps[1]["cooldown_after_s"] == 90
+    assert steps[1]["est_npu_ms_profiler_cycles"] == pytest.approx(15.21)
+    assert steps[1]["speed_estimate_basis"] == "estimate from profiler cycles"

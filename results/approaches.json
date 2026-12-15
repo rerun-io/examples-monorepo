@@ -49,12 +49,15 @@
     "unit": "Hexagon NPU (x86 sim)",
     "input": "rectified",
     "resolution": "544x448",
+    "est_npu_ms": 15.21,
+    "est_raw_htp_fps": 65.7,
+    "speed_label": "estimate from profiler cycles",
     "abs_rel_vs_vio": 0.0964,
     "vio_med_err_cm": 4.88,
     "vs_ffs_d125": 0.94,
     "vs_fp32_d125": 0.9735,
-    "verdict": "Branch A #1 zero-shot (4.88 cm VIO, beats 5090 FFS 5.1 cm, ready for morning K1 safe-run)",
-    "note": "9.13 MB ctx, 0 spill, InstanceNorm2d preserved, zero retraining. Calibrated on 10 unlabeled k1_stand_75s frames -> 100% ZERO-SHOT on daytime_k1: 4.88 cm VIO (-40.6% vs Hour-1 8.21 cm), 0.9954x scale, 97.35% vs 5090 FP32 (0.0398 abs-rel), 89.63% on stand75 (28.4 px max disp). On-device K1 fps pending morning safe-run (same W8A8 backbone as 60.44 fps)."
+    "verdict": "Branch A #1 zero-shot (4.88 cm VIO, est. 15.21 ms / 65.7 fps raw HTP from profiler cycles)",
+    "note": "9.13 MB ctx, 0 spill, InstanceNorm2d preserved, zero retraining. Calibrated on 10 unlabeled k1_stand_75s frames -> 100% ZERO-SHOT on daytime_k1: 4.88 cm VIO (-40.6% vs Hour-1 8.21 cm, beats 5090 FFS 5.1 cm), 0.9954x scale, 97.35% vs 5090 FP32 (0.0398 abs-rel), 89.63% on stand75. Speed is estimate from profiler cycles (101.88B cyc vs 101.32B cyc K1 HW anchor @ 15.13 ms -> 15.21 ms: removing in-graph ImageNet norm saves -0.73 ms, paying for the +0.67 ms head16 cost; K1 HW pending morning safe-run)."
   },
   {
     "approach": "LAS2-S Stock W8A8 per-channel + param_sqnr + head16 [0..128 px] (Zero-K1 TA20 cal, x86 HTP sim)",
@@ -62,12 +65,15 @@
     "unit": "Hexagon NPU (x86 sim)",
     "input": "rectified",
     "resolution": "544x448",
+    "est_npu_ms": 15.27,
+    "est_raw_htp_fps": 65.5,
+    "speed_label": "estimate from profiler cycles",
     "abs_rel_vs_vio": 0.0948,
     "vio_med_err_cm": 5.24,
     "vs_ffs_d125": 0.9461,
     "vs_fp32_d125": 0.9729,
-    "verdict": "Branch A zero-K1 winner (5.24 cm VIO, 94.61% vs FFS, 89.13% VIO d<1.25, ready for morning K1 safe-run)",
-    "note": "9.12 MB ctx, 0 spill, InstanceNorm2d preserved, 100% ZERO-K1 TartanAir-20 calibration. 5.24 cm VIO (0.9959x scale), 97.29% vs 5090 FP32, 94.61% vs FFS (exceeds 5090 FP32 LAS2-S 94.21%), 89.34% on unseen stand75 (31.8 px max disp). On-device K1 fps pending morning safe-run."
+    "verdict": "Branch A zero-K1 winner (5.24 cm VIO, 94.61% FFS, est. 15.27 ms / 65.5 fps from profiler cycles)",
+    "note": "9.12 MB ctx, 0 spill, InstanceNorm2d preserved, 100% ZERO-K1 TartanAir-20 calibration. 5.24 cm VIO (0.9959x scale), 89.13% VIO d<1.25, 97.29% vs 5090 FP32, 94.61% vs FFS, 89.34% on unseen stand75. Speed is estimate from profiler cycles (102.23B cyc -> 15.27 ms; K1 HW pending morning safe-run)."
   },
   {
     "approach": "LAS2-S Stock W8A8 + head16 [0..128 px] (per-tensor weights, Zero-K1 TA20 cal, x86 HTP sim)",
@@ -113,12 +119,15 @@
     "unit": "Hexagon NPU (x86 sim)",
     "input": "rectified",
     "resolution": "448x352",
+    "est_npu_ms": 9.92,
+    "est_raw_htp_fps": 100.8,
+    "speed_label": "estimate from profiler cycles",
     "abs_rel_vs_vio": 0.1069,
     "vio_med_err_cm": 5.98,
     "vs_ffs_d125": 0.9223,
     "vs_fp32_d125": 0.9552,
-    "verdict": "Branch B 448x352 winner (5.98 cm VIO at 65% pixels; K1 fps pending morning safe-run)",
-    "note": "8.66 MB ctx, 0 spill, 100% zero-K1 ta20 cal. Beats Hour-1 full-res 8.21 cm by 2.23 cm at 65% pixels (0.9890x scale, 87.60% VIO d<1.25, 87.86% on unseen stand75). On-device K1 fps estimated/pending morning safe-run."
+    "verdict": "Branch B 448x352 winner (5.98 cm VIO, est. 9.92 ms / 100.8 fps raw HTP from profiler cycles)",
+    "note": "8.66 MB ctx, 0 spill, 100% zero-K1 ta20 cal. Beats Hour-1 full-res 8.21 cm by 2.23 cm at 65% pixels (0.9890x scale, 87.60% VIO d<1.25, 87.86% on unseen stand75). Speed is estimate from profiler cycles (66.43B cyc -> 9.92 ms; K1 HW pending morning safe-run)."
   },
   {
     "approach": "LAS2-S Mul+ReduceSum + per-channel + param_sqnr + head16 [0..128 px] (384x320 W8A8, x86 HTP sim)",
@@ -126,12 +135,15 @@
     "unit": "Hexagon NPU (x86 sim)",
     "input": "rectified",
     "resolution": "384x320",
+    "est_npu_ms": 8.11,
+    "est_raw_htp_fps": 123.3,
+    "speed_label": "estimate from profiler cycles",
     "abs_rel_vs_vio": 0.1245,
     "vio_med_err_cm": 7.07,
     "vs_ffs_d125": 0.9214,
     "vs_fp32_d125": 0.9464,
-    "verdict": "Branch B 384x320 winner (7.07 cm VIO at 50% pixels; K1 fps pending morning safe-run)",
-    "note": "8.57 MB ctx, 0 spill, 100% zero-K1 ta20 cal. Cuts VIO error from 9.83 cm (out16) & 24.28 cm (Conv1x1 bug) to 7.07 cm (0.9847x scale, 86.26% on unseen stand75) at half the pixels of 544x448. On-device K1 fps estimated/pending morning safe-run."
+    "verdict": "Branch B 384x320 winner (7.07 cm VIO, est. 8.11 ms / 123.3 fps raw HTP from profiler cycles)",
+    "note": "8.57 MB ctx, 0 spill, 100% zero-K1 ta20 cal. Cuts VIO error from 9.83 cm (out16) & 24.28 cm (Conv1x1 bug) to 7.07 cm (0.9847x scale, 86.26% on unseen stand75) at half the pixels of 544x448. Speed is estimate from profiler cycles (54.32B cyc -> 8.11 ms; K1 HW pending morning safe-run)."
   },
   {
     "approach": "ZipStereo-S (544x448 W8A8, QARepBlock + D=32, burst & power_saver)",

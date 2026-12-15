@@ -105,6 +105,8 @@ class K1RunStep:
     """OpenMP worker thread count for k1_stereo_qnn_v4."""
     expected_run_s: int = 20
     """Estimated wall duration of the run itself in seconds."""
+    est_npu_ms_profiler_cycles: float | None = None
+    """Estimate from profiler cycles (calibrated against K1 HW 15.13 ms / 3.35 ms anchors), to verify on K1."""
 
     def __post_init__(self) -> None:
         forbidden: set[int] = set(self.cpus) & set(FORBIDDEN_CORES)
@@ -218,70 +220,98 @@ def default_morning_plan() -> list[K1RunStep]:
         K1RunStep(
             step_id="01a_head16_544_stand75_probe10",
             kind="probe_10",
-            description="10-frame cool probe: LAS2-S 544x448 head16 zero-shot (4.88 cm VIO HTP sim)",
+            description="10-frame cool probe: LAS2-S 544x448 head16 zero-shot (4.88 cm VIO HTP sim; est. 15.21 ms from profiler cycles)",
             local_context=f"{base}/las2s_perchan_sqnr_suite/build_stock_544_pc_sqnr_head16_cal_stand75/ctx/stock_544_pc_sqnr_head16_cal_stand75.bin",
             remote_context="/home/booster/k1-stereo/ctx/stock_544_pc_sqnr_head16_cal_stand75.bin",
             expected_run_s=5,
+            est_npu_ms_profiler_cycles=15.21,
         ),
         K1RunStep(
             step_id="01b_head16_544_stand75_concurrent",
             kind="replay_concurrent",
-            description="668-frame concurrent SLAM+depth replay: LAS2-S 544x448 head16 zero-shot (4.88 cm VIO)",
+            description="668-frame concurrent SLAM+depth replay: LAS2-S 544x448 head16 zero-shot (4.88 cm VIO; est. 15.21 ms / 65.7 fps raw HTP)",
             local_context=f"{base}/las2s_perchan_sqnr_suite/build_stock_544_pc_sqnr_head16_cal_stand75/ctx/stock_544_pc_sqnr_head16_cal_stand75.bin",
             remote_context="/home/booster/k1-stereo/ctx/stock_544_pc_sqnr_head16_cal_stand75.bin",
             expected_run_s=15,
+            est_npu_ms_profiler_cycles=15.21,
         ),
         K1RunStep(
             step_id="02a_head16_544_ta20_probe10",
             kind="probe_10",
-            description="10-frame cool probe: LAS2-S 544x448 head16 zero-K1 ta20 (5.24 cm VIO, 94.6% FFS)",
+            description="10-frame cool probe: LAS2-S 544x448 head16 zero-K1 ta20 (5.24 cm VIO, 94.6% FFS; est. 15.27 ms)",
             local_context=f"{base}/las2s_perchan_head16/build_stock_544_pc_sqnr_cle_head16_ta20/ctx/stock_544_pc_sqnr_cle_head16_ta20.bin",
             remote_context="/home/booster/k1-stereo/ctx/stock_544_pc_sqnr_cle_head16_ta20.bin",
             expected_run_s=5,
+            est_npu_ms_profiler_cycles=15.27,
         ),
         K1RunStep(
             step_id="02b_head16_544_ta20_concurrent",
             kind="replay_concurrent",
-            description="668-frame concurrent SLAM+depth replay: LAS2-S 544x448 head16 zero-K1 ta20 (5.24 cm)",
+            description="668-frame concurrent SLAM+depth replay: LAS2-S 544x448 head16 zero-K1 ta20 (5.24 cm; est. 15.27 ms / 65.5 fps raw HTP)",
             local_context=f"{base}/las2s_perchan_head16/build_stock_544_pc_sqnr_cle_head16_ta20/ctx/stock_544_pc_sqnr_cle_head16_ta20.bin",
             remote_context="/home/booster/k1-stereo/ctx/stock_544_pc_sqnr_cle_head16_ta20.bin",
             expected_run_s=15,
+            est_npu_ms_profiler_cycles=15.27,
         ),
         K1RunStep(
             step_id="03a_head16_448x352_probe10",
             kind="probe_10",
-            description="10-frame cool probe: Branch B LAS2-S 448x352 head16 (5.98 cm VIO, ~95 fps est.)",
+            description="10-frame cool probe: Branch B LAS2-S 448x352 head16 (5.98 cm VIO; est. 9.92 ms / 100.8 fps raw HTP from profiler cycles)",
             local_context=f"{base}/las2s_perchan_sqnr_suite/build_stock_448x352_pc_sqnr_head16_ta20/ctx/stock_448x352_pc_sqnr_head16_ta20.bin",
             remote_context="/home/booster/k1-stereo/ctx/stock_448x352_pc_sqnr_head16_ta20.bin",
             expected_run_s=4,
+            est_npu_ms_profiler_cycles=9.92,
         ),
         K1RunStep(
             step_id="03b_head16_448x352_concurrent",
             kind="replay_concurrent",
-            description="668-frame concurrent replay: Branch B LAS2-S 448x352 head16 (5.98 cm VIO)",
+            description="668-frame concurrent replay: Branch B LAS2-S 448x352 head16 (5.98 cm VIO; est. 9.92 ms burst, balanced @ 60 fps test)",
             local_context=f"{base}/las2s_perchan_sqnr_suite/build_stock_448x352_pc_sqnr_head16_ta20/ctx/stock_448x352_pc_sqnr_head16_ta20.bin",
             remote_context="/home/booster/k1-stereo/ctx/stock_448x352_pc_sqnr_head16_ta20.bin",
             power_profile="balanced",
             target_fps=60,
             expected_run_s=12,
+            est_npu_ms_profiler_cycles=9.92,
         ),
         K1RunStep(
             step_id="04a_head16_384x320_probe10",
             kind="probe_10",
-            description="10-frame cool probe: Branch B LAS2-S 384x320 head16 (7.07 cm VIO, ~120 fps est.)",
+            description="10-frame cool probe: Branch B LAS2-S 384x320 head16 (7.07 cm VIO; est. 8.11 ms / 123.3 fps raw HTP from profiler cycles)",
             local_context=f"{base}/las2s_perchan_sqnr_suite/build_stock_384x320_pc_sqnr_head16_ta20/ctx/stock_384x320_pc_sqnr_head16_ta20.bin",
             remote_context="/home/booster/k1-stereo/ctx/stock_384x320_pc_sqnr_head16_ta20.bin",
             expected_run_s=4,
+            est_npu_ms_profiler_cycles=8.11,
         ),
         K1RunStep(
             step_id="04b_head16_384x320_concurrent",
             kind="replay_concurrent",
-            description="668-frame concurrent replay: Branch B LAS2-S 384x320 head16 (7.07 cm VIO)",
+            description="668-frame concurrent replay: Branch B LAS2-S 384x320 head16 (7.07 cm VIO; est. 8.11 ms burst, power_saver @ 60 fps test)",
             local_context=f"{base}/las2s_perchan_sqnr_suite/build_stock_384x320_pc_sqnr_head16_ta20/ctx/stock_384x320_pc_sqnr_head16_ta20.bin",
             remote_context="/home/booster/k1-stereo/ctx/stock_384x320_pc_sqnr_head16_ta20.bin",
             power_profile="power_saver",
             target_fps=60,
             expected_run_s=12,
+            est_npu_ms_profiler_cycles=8.11,
+        ),
+        K1RunStep(
+            step_id="05a_zipstereo_s_v2_w8a8_probe10",
+            kind="probe_10",
+            description="10-frame cool probe: Branch B ZipStereo-S V2 ep31 W8A8 (12.42 cm VIO; est. 3.65 ms from same-family 3.35 ms anchor)",
+            local_context=f"{base}/v2_ubuntu_eval/build_zip_stereo_s_v2_ep31_w8a8/ctx/zip_stereo_s_v2_ep31_w8a8.bin",
+            remote_context="/home/booster/k1-stereo/ctx/zip_stereo_s_v2_ep31_w8a8.bin",
+            expected_run_s=3,
+            est_npu_ms_profiler_cycles=3.65,
+        ),
+        K1RunStep(
+            step_id="05b_zipstereo_s_v2_w8a8_concurrent",
+            kind="replay_concurrent",
+            description="668-frame concurrent replay: Branch B ZipStereo-S V2 ep31 W8A8 (12.42 cm VIO; est. 3.65 ms burst / SVS 60 fps test)",
+            local_context=f"{base}/v2_ubuntu_eval/build_zip_stereo_s_v2_ep31_w8a8/ctx/zip_stereo_s_v2_ep31_w8a8.bin",
+            remote_context="/home/booster/k1-stereo/ctx/zip_stereo_s_v2_ep31_w8a8.bin",
+            power_profile="power_saver",
+            target_fps=60,
+            expected_run_s=12,
+            est_npu_ms_profiler_cycles=3.65,
         ),
     ]
 
@@ -301,6 +331,8 @@ def build_validated_plan_summary(config: SafeHarnessConfig, policy: SafeRunPolic
             "log_path": str(config.logs_dir / f"{step.step_id}.log"),
             "cooldown_after_s": active_policy.between_run_cooldown_s if step.kind != "pull_diag" else 0,
             "max_run_s": active_policy.max_run_duration_s,
+            "est_npu_ms_profiler_cycles": step.est_npu_ms_profiler_cycles,
+            "speed_estimate_basis": "estimate from profiler cycles" if step.est_npu_ms_profiler_cycles is not None else None,
         }
         if step.kind == "pull_diag":
             entry["command"] = [
