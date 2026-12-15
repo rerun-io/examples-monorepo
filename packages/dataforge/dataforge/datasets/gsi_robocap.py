@@ -173,7 +173,8 @@ class GsiRobocapConfig(DataforgeDatasetConfig):
 
 def episode_identity(episode_id: str, dataset: str = GsiRobocapConfig.command) -> SequenceIdentity:
     """An episode's segment: unscoped, so every layer we write carries the recording id of GSI's own file (``ep_<id>``) and a
-    bucket prefix of any one layer registers into the same segments as GSI's ``episodes/``."""
+    bucket prefix of any one layer registers into the same segments as GSI's ``episodes/``. ``paths.UNSCOPED_STEMS`` lists
+    the files by that stem."""
     return SequenceIdentity(dataset, (episode_id,), scoped=False)
 
 

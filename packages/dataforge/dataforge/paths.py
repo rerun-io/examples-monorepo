@@ -150,6 +150,11 @@ def drop_layer(target: Path, *, stamp: str = RUN_STAMP) -> None:
         tombstone.touch()
 
 
+UNSCOPED_STEMS: dict[str, str] = {"gsi-robocap": "ep_*"}
+"""Datasets whose files carry the source's own recording ids (``SequenceIdentity(scoped=False)``, no ``<dataset>__``
+prefix), and the glob of their stems: GSI RoboCap-10k's ``ep_<id>`` (``gsi_robocap.episode_identity``)."""
+
+
 def layer_files(layer_dir: Path, name: str) -> list[Path]:
     """Dataset ``name``'s rrds in one layer directory (``*``: every dataset's), one per segment (by stem), in segment order.
 
@@ -159,11 +164,13 @@ def layer_files(layer_dir: Path, name: str) -> list[Path]:
     """
     # One listing for the whole directory, not one per segment (``current_version``): a large layer has thousands of files.
     # A version beats the plain file; within one version directory the tombstone, listed last, beats the rrd.
-    newest: dict[str, tuple[str, Path]] = {path.stem: ("", path) for path in layer_dir.glob(f"{name}__*.rrd")}
-    for pattern in (f"v*/{name}__*.rrd", f"v*/{name}__*{DROPPED}"):
-        for path in layer_dir.glob(pattern):
-            if path.stem not in newest or path.parent.name >= newest[path.stem][0]:
-                newest[path.stem] = (path.parent.name, path)
+    stems: list[str] = ["*__*", *UNSCOPED_STEMS.values()] if name == "*" else [UNSCOPED_STEMS.get(name, f"{name}__*")]
+    newest: dict[str, tuple[str, Path]] = {path.stem: ("", path) for stem in stems for path in layer_dir.glob(f"{stem}.rrd")}
+    for stem in stems:
+        for pattern in (f"v*/{stem}.rrd", f"v*/{stem}{DROPPED}"):
+            for path in layer_dir.glob(pattern):
+                if path.stem not in newest or path.parent.name >= newest[path.stem][0]:
+                    newest[path.stem] = (path.parent.name, path)
     return [path for _, (_, path) in sorted(newest.items()) if path.suffix == ".rrd"]
 
 
