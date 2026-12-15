@@ -210,7 +210,7 @@ fn new_prior_ordering<S: Scalar>(
     estimator: &BundleAdjustmentBase<S>,
     schedule: &MarginalizeSchedule,
 ) -> Result<AbsOrderMap, MargError> {
-    let surviving: BTreeSet<FrameId> = estimator
+    let mut surviving: Vec<FrameId> = estimator
         .frame_poses
         .keys()
         .copied()
@@ -218,8 +218,10 @@ fn new_prior_ordering<S: Scalar>(
         .filter(|id| !schedule.poses_to_marg.contains(id))
         .collect();
     let mut order: AbsOrderMap = AbsOrderMap::new();
-    for frame_id in &surviving {
-        order.push(*frame_id, POSE_SIZE)?;
+    surviving.sort_unstable();
+    surviving.dedup();
+    for frame_id in surviving {
+        order.push(frame_id, POSE_SIZE)?;
     }
     order.push(schedule.last_state_to_marg, POSE_VEL_BIAS_SIZE)?;
     Ok(order)
@@ -251,8 +253,9 @@ fn split_indices(
     aom: &AbsOrderMap,
     schedule: &MarginalizeSchedule,
 ) -> Result<(BTreeSet<usize>, BTreeSet<usize>), MargError> {
-    let mut idx_to_keep: BTreeSet<usize> = BTreeSet::new();
-    let mut idx_to_marg: BTreeSet<usize> = BTreeSet::new();
+    // Append whole runs and bulk-load the sets required by ReducedSystem.
+    let mut idx_to_keep = Vec::new();
+    let mut idx_to_marg = Vec::new();
     // AbsOrderMap also accepts arbitrary usize widths. Only narrow when
     // every block end is representable by the proven u32 operations.
     let bounded = u32::try_from(aom.total_size()).is_ok();
@@ -269,7 +272,7 @@ fn split_indices(
         };
         match size {
             POSE_SIZE => {
-                let target: &mut BTreeSet<usize> = if schedule.poses_to_marg.contains(&frame_id) {
+                let target: &mut Vec<usize> = if schedule.poses_to_marg.contains(&frame_id) {
                     poses_drop += 1;
                     &mut idx_to_marg
                 } else {
@@ -311,7 +314,10 @@ fn split_indices(
             return Err(MargError::PriorWidthMismatch { cols, total_size });
         }
     }
-    Ok((idx_to_keep, idx_to_marg))
+    Ok((
+        idx_to_keep.into_iter().collect(),
+        idx_to_marg.into_iter().collect(),
+    ))
 }
 
 /// Linearize the window over `aom` with `prior` included and export the

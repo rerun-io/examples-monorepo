@@ -94,6 +94,20 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             Vec::with_capacity(flow_frames.len() * num_cams);
 
         for (cam_id, ids) in unconnected_obs.iter().enumerate() {
+            let Some(first) = ids.first() else { continue };
+            // Both id streams are sorted. Seek once per image, then merge
+            // in place without changing the order of candidate views.
+            let mut views: Vec<_> = flow_frames
+                .iter()
+                .flat_map(|(other, _)| {
+                    other.cameras.iter().enumerate().map(|(cam, points)| {
+                        (
+                            TimeCamId::new(other.t_ns, cam),
+                            points.range(*first..).peekable(),
+                        )
+                    })
+                })
+                .collect();
             let tcidl: TimeCamId = TimeCamId::new(frame.t_ns, cam_id);
             let host_keypoints: &BTreeMap<KeypointId, Vector2<f32>> = &frame.cameras[cam_id];
             let cam0: SlamCamera<S> = self.ba.cameras()[cam_id];
@@ -134,15 +148,10 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
                 // Visit every image of this id in the live window in exact `TimeCamId` order.
                 kp_obs.clear();
-                for (f_idx, &(other, _)) in flow_frames.iter().enumerate() {
-                    for (other_cam, keypoints) in other.cameras.iter().enumerate() {
-                        if let Some(pixel) = keypoints.get(kpt_id) {
-                            kp_obs.push((
-                                TimeCamId::new(other.t_ns, other_cam),
-                                f_idx * num_cams + other_cam,
-                                cast_pixel::<S>(pixel),
-                            ));
-                        }
+                for (cache_idx, (view, points)) in views.iter_mut().enumerate() {
+                    while points.next_if(|(id, _)| *id < kpt_id).is_some() {}
+                    if let Some((_, pixel)) = points.next_if(|(id, _)| *id == kpt_id) {
+                        kp_obs.push((*view, cache_idx, cast_pixel::<S>(pixel)));
                     }
                 }
 
