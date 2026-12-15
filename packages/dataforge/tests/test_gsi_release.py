@@ -314,3 +314,10 @@ def test_the_summary_estimates_the_layer_bytes_from_the_measured_sizes() -> None
 def test_a_pilot_prefix_moves_every_write_outside_the_release() -> None:
     assert Config(prefix="_pilot/RoboCap-10k").worker.root == "_pilot/RoboCap-10k"
     assert Config().worker.root == "RoboCap-10k"
+
+
+def test_a_pilot_unit_needs_a_prefix_outside_the_release(tmp_path: Path) -> None:
+    (tmp_path / "pilot.txt").write_text("ep_a\n")
+    with pytest.raises(ValueError, match="prefix"):
+        Config(episodes_file=tmp_path / "pilot.txt")
+    assert Config(prefix="_pilot/RoboCap-10k/", episodes_file=tmp_path / "pilot.txt").worker.root == "_pilot/RoboCap-10k"

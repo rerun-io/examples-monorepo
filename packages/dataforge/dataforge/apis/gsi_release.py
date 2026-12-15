@@ -334,6 +334,8 @@ class Config:
     """Modal region of the workers (the bucket is in western North America); None lets Modal place them."""
     prefix: str | None = None
     """Write under this bucket prefix instead of ``worker.root`` (the pilot: ``_pilot/RoboCap-10k``, outside the release)."""
+    episodes_file: Path | None = None
+    """Episode ids, one per line, run as one pilot unit (unit 0) instead of the frozen units; only with ``prefix``."""
     upload_assets: bool = False
     """Put the fit's private assets (somafit's tables, the MANO pickles) on the workers' Modal volume from this machine, and exit."""
     blueprints_from: str | None = None
@@ -347,7 +349,9 @@ class Config:
         if self.limit < 0 or self.max_containers < 1 or self.unit_gb <= 0:
             raise ValueError("limit must be >= 0, max_containers >= 1 and unit_gb > 0")
         if self.prefix is not None:
-            self.worker = replace(self.worker, root=self.prefix)
+            self.worker = replace(self.worker, root=self.prefix.strip("/"))
+        if self.episodes_file is not None and self.prefix is None:
+            raise ValueError("--episodes-file runs a pilot unit: give it a --prefix outside the release")
         if self.blueprints_from is not None and not self.hub_dataset:
             raise ValueError("--blueprints-from needs --hub-dataset: the blueprints' application id is the Hub dataset's name")
 
@@ -366,6 +370,24 @@ def manifest_rows_and_etag(url: str) -> tuple[list[ManifestRow], str]:
     if transports.http_head(f"{url}/{MANIFEST_KEY}").etag != meta.etag:
         raise RuntimeError(f"{url}/{MANIFEST_KEY} changed while it was read; launch again")
     return rows, meta.etag
+
+
+def pilot_unit(url: str, episodes_file: Path) -> Unit:
+    """The episodes of ``episodes_file`` as unit 0, with their manifest rows and the manifest's ETag.
+
+    Raises:
+        SystemExit: The file names no episode, or one the manifest lacks.
+    """
+    named: list[str] = list(dict.fromkeys(line.strip() for line in episodes_file.read_text().splitlines() if line.strip()))
+    if not named:
+        raise SystemExit(f"{episodes_file} names no episode")
+    meta: transports.RemoteFileMeta = transports.http_head(f"{url}/{MANIFEST_KEY}")
+    with tempfile.TemporaryDirectory() as scratch:
+        rows: dict[str, ManifestRow] = GsiRobocapDataset(GsiRobocapConfig(root=Path(scratch), url=url)).load_manifest(named, keep=False)
+    unknown: list[str] = [episode for episode in named if episode not in rows]
+    if unknown or not meta.etag:
+        raise SystemExit(f"the manifest lacks {unknown}" if unknown else f"{url}/{MANIFEST_KEY} has no ETag")
+    return Unit(0, tuple(rows[episode] for episode in named), meta.etag)
 
 
 def frozen_units(config: Config, writer: BucketWriter, manifest: Callable[[], tuple[list[ManifestRow], str]]) -> list[Unit]:
@@ -459,7 +481,11 @@ def main(config: Config, *, writer: BucketWriter | None = None, launch: Callable
         for put in publish_blueprints(config, writer):
             print(f"{put.key}: {put.size} bytes, sha256 {put.sha256}{'' if put.created else ' (already there; kept)'}")
         return []
-    units: list[Unit] = frozen_units(config, writer, lambda: manifest_rows_and_etag(config.worker.source_url))
+    units: list[Unit] = (
+        [pilot_unit(config.worker.source_url, config.episodes_file)]
+        if config.episodes_file is not None
+        else frozen_units(config, writer, lambda: manifest_rows_and_etag(config.worker.source_url))
+    )
     pending: list[Unit] = pending_units(config, writer, units, input)
     print(describe(pending, config.worker.layers))
     if config.dry_run or not pending:
