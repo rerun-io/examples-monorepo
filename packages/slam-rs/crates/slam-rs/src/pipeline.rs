@@ -852,8 +852,7 @@ impl<S: Scalar> Vio<S> {
             && let Some((next_t_ns, next_images)) = lookahead
         {
             let vio = &mut *prepared.vio;
-            vio.next_frames
-                .fill_with_pool(next_images, vio.half, vio.estimator_pool.as_ref());
+            vio.next_frames.fill(next_images, vio.half);
             vio.frontend
                 .queue_lookahead(next_t_ns, &mut vio.next_frames)?;
         }

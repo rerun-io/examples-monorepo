@@ -26,18 +26,7 @@ impl std::fmt::Debug for PackedImages {
 impl PackedImages {
     /// Copy validated visible rows directly into the reusable upload buffer. With `half`, the frontend sees each
     /// view reduced by two; the bytes stay full size and the device or the host reduces them.
-    #[cfg(test)]
     pub(crate) fn fill(&mut self, views: &[ImageView<'_>], half: bool) {
-        self.fill_with_pool(views, half, None);
-    }
-
-    /// Parallel variant of [`Self::fill`] that copies multi-camera views concurrently across `pool`.
-    pub(crate) fn fill_with_pool(
-        &mut self,
-        views: &[ImageView<'_>],
-        half: bool,
-        pool: Option<&crate::frontend::parallel::WorkPool>,
-    ) {
         self.frames.clear();
         self.host
             .resize_with(views.len(), || Mutex::new(image::empty()));
@@ -55,51 +44,22 @@ impl PackedImages {
         let aligned = total.next_multiple_of(4);
         let mut bytes = std::mem::take(&mut self.bytes)
             .try_into_mut()
-            .unwrap_or_else(|_| bytes::BytesMut::with_capacity(aligned));
-        if bytes.len() < aligned {
-            bytes.resize(aligned, 0);
-        } else {
-            bytes.truncate(aligned);
-            if aligned > total {
-                bytes[total..aligned].fill(0);
-            }
-        }
-        let copy_one = |dst: &mut [u8], view: &ImageView<'_>| {
+            .unwrap_or_default();
+        // The caller just read these frames. Keep the copy on that thread and
+        // initialize only alignment padding when a retained upload needs new storage.
+        bytes.clear();
+        bytes.reserve(aligned);
+        for view in views {
             if view.stride == view.width {
-                dst.copy_from_slice(&view.data[..view.width * view.height]);
+                bytes.extend_from_slice(&view.data[..view.width * view.height]);
             } else {
-                for (row, dst_row) in dst.chunks_exact_mut(view.width).enumerate() {
+                for row in 0..view.height {
                     let start = row * view.stride;
-                    dst_row.copy_from_slice(&view.data[start..start + view.width]);
+                    bytes.extend_from_slice(&view.data[start..start + view.width]);
                 }
             }
-        };
-        if views.len() >= 2
-            && total >= 65_536
-            && let Some(tp) = pool.and_then(crate::frontend::parallel::WorkPool::thread_pool)
-        {
-            use rayon::prelude::*;
-            let mut rest = &mut bytes[..total];
-            let mut slices: Vec<&mut [u8]> = Vec::with_capacity(views.len());
-            for view in views {
-                let (head, tail) = rest.split_at_mut(view.width * view.height);
-                slices.push(head);
-                rest = tail;
-            }
-            tp.install(|| {
-                slices
-                    .par_iter_mut()
-                    .zip(views.par_iter())
-                    .for_each(|(dst, view)| copy_one(dst, view));
-            });
-        } else {
-            let mut offset = 0usize;
-            for view in views {
-                let len = view.width * view.height;
-                copy_one(&mut bytes[offset..offset + len], view);
-                offset += len;
-            }
         }
+        bytes.resize(aligned, 0);
         self.bytes = bytes.freeze();
         self.half = half;
     }
@@ -320,7 +280,7 @@ impl FrameStorage {
         self.fill_with_pool(views, half, None)
     }
 
-    /// Parallel variant of [`Self::fill`] for multi-camera rigs.
+    /// Dense inputs can use the pool to widen or downsample cameras in parallel.
     pub(crate) fn fill_with_pool(
         &mut self,
         views: &[ImageView<'_>],
@@ -354,7 +314,7 @@ impl FrameStorage {
                     }
                 }
             }
-            Self::Packed(images) => images.fill_with_pool(views, half, pool),
+            Self::Packed(images) => images.fill(views, half),
         }
         Ok(())
     }

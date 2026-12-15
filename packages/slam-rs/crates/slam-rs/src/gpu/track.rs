@@ -197,7 +197,7 @@ impl<P: Pattern, R: Runtime> GpuPatchTracker<P, R> {
             let lanes = reads.len();
             reads.extend(extra);
             let mut bytes = if reads.is_empty() { Vec::new() } else {
-                super::submission::read_with_lookahead(&self.client, &self.launches, reads, "the tracker result", after_copy)?
+                super::submission::read_with_lookahead(&self.client, reads, "the tracker result", after_copy)?
             };
             let extra = bytes.split_off(lanes);
             self.decode_results(&bytes)?;

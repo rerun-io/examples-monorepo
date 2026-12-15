@@ -119,6 +119,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             Some(existing) if fits => existing,
             slot => {
                 let plan = self.tracker.plan_like(cells, lanes)?;
+                // The plan keeps the same I/O buffer for this grid and camera count.
                 let io = plan.result_handle(cells * lanes)?;
                 let device_cameras = cameras
                     .iter()
@@ -197,7 +198,6 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
                 .plan
                 .prepare_device(&pairs, (arena, arena), cells * lanes)?
         };
-        state.io = state.plan.result_handle(cells * lanes)?;
         state.phase = Phase::Prepared(Box::new(launch));
         Ok(true)
     }
