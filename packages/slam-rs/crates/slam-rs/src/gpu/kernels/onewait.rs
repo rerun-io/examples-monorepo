@@ -55,11 +55,13 @@ fn occupancy_and_select(
 ) {
     let unit = usize::cast_from(UNIT_POS_X);
     let cells = columns * rows;
-    // Several tracks can land in the same cell on different threads.
-    let occ = Shared::<[Atomic<u32>]>::new_slice(FUSED_SELECT_MAX_CELLS);
+    // Plain shared storage (no workgroup atomics: Adreno 740's LLVM backend aborts on OpAtomicStore
+    // to Workgroup memory). Tracks are binned in 64-wide waves and each lane marks only `c % 64 == unit`.
+    let mut occ = Shared::<[u32]>::new_slice(FUSED_SELECT_MAX_CELLS);
+    let mut batch_cell = Shared::<[u32]>::new_slice(64usize);
 
     for i in range_stepped(unit, cells, 64usize) {
-        occ[i].store(0u32);
+        occ[i] = 0u32;
     }
     sync_cube();
 
@@ -68,23 +70,36 @@ fn occupancy_and_select(
     let y_lo = f32::cast_from(y_start);
     let x_hi = f32::cast_from(x_start + columns * cell);
     let y_hi = f32::cast_from(y_start + rows * cell);
-    for point in range_stepped(unit, count, 64usize) {
-        let base = point * FUSED_RUNS;
-        if temporal[base + RUN_VALID] != 0.0f32 {
-            local_survivors += 1usize;
-            let x = temporal[base + RUN_TARGET_X];
-            let y = temporal[base + RUN_TARGET_Y];
-            if x >= x_lo && y >= y_lo && x < x_hi && y < y_hi {
-                // Integer floor division matches IEEE-754 host `cell_of` without GPU `fdiv` 1-ULP drift on non-power-of-2 cells.
-                let px = usize::cast_from(x - x_lo) / cell;
-                let py = usize::cast_from(y - y_lo) / cell;
-                if px < columns && py < rows {
-                    occ[py * columns + px].store(1u32);
+    let no_cell = u32::cast_from(FUSED_SELECT_MAX_CELLS);
+    for wave in range_stepped(0usize, count, 64usize) {
+        let point = wave + unit;
+        let mut cell_slot = no_cell;
+        if point < count {
+            let base = point * FUSED_RUNS;
+            if temporal[base + RUN_VALID] != 0.0f32 {
+                local_survivors += 1usize;
+                let x = temporal[base + RUN_TARGET_X];
+                let y = temporal[base + RUN_TARGET_Y];
+                if x >= x_lo && y >= y_lo && x < x_hi && y < y_hi {
+                    // Integer floor division matches IEEE-754 host `cell_of` without GPU `fdiv` 1-ULP drift on non-power-of-2 cells.
+                    let px = usize::cast_from(x - x_lo) / cell;
+                    let py = usize::cast_from(y - y_lo) / cell;
+                    if px < columns && py < rows {
+                        cell_slot = u32::cast_from(py * columns + px);
+                    }
                 }
             }
         }
+        batch_cell[unit] = cell_slot;
+        sync_cube();
+        for k in 0..64usize {
+            let c = usize::cast_from(batch_cell[k]);
+            if c < cells && (c & 63usize) == unit {
+                occ[c] = 1u32;
+            }
+        }
+        sync_cube();
     }
-    sync_cube();
 
     // Contiguous column-major ranges keep the host's tie order even when
     // the budget cuts through the middle of a range.
@@ -94,8 +109,8 @@ fn occupancy_and_select(
     let mut count_local = 0usize;
     for rank in start..end {
         let index = rank % rows * columns + rank / rows;
-        let key = select(occ[index].load() == 0u32, keys[index], NO_CELL_WINNER);
-        occ[index].store(key);
+        let key = select(occ[index] == 0u32, keys[index], NO_CELL_WINNER);
+        occ[index] = key;
         if key != NO_CELL_WINNER {
             count_local += 1usize;
         }
@@ -134,7 +149,7 @@ fn occupancy_and_select(
     let mut added = (prefix[unit] & WINNER_MASK) - count_local;
     for rank in start..end {
         let index = rank % rows * columns + rank / rows;
-        let key = occ[index].load();
+        let key = occ[index];
         if added < budget && key != NO_CELL_WINNER {
             selected[1usize + added * 2usize] = f32::cast_from(key & KEY_FIELD_MASK);
             selected[2usize + added * 2usize] =
@@ -584,6 +599,74 @@ mod tests {
                 accepted > 0 && within * 100 >= accepted * 95,
                 "{within} of {accepted} within 1e-3 px"
             );
+        }
+        Ok(())
+    }
+
+    /// Rectified pinhole stereo rig (K1 intrinsics 544x448, 7 cm baseline): device stereo guesses
+    /// match host `project_between_cams` with identical validity and <= 1e-4 px max error.
+    #[test]
+    fn pinhole_rig_stereo_guesses_match_the_host() -> Result<(), GpuError> {
+        use crate::camera::{RigCamera, SlamCamera};
+        use crate::frontend::flow::project_between_cams;
+        use kornia_staging_3d::camera::{CameraModelKind, Pinhole};
+        use crate::lie::{Se3, So3};
+
+        let pinhole = Pinhole::new([207.54301f32, 207.54301, 232.89363, 228.92879]).unwrap();
+        let model = SlamCamera {
+            inner: CameraModelKind::Pinhole(pinhole),
+        };
+        let cameras = [
+            RigCamera {
+                model,
+                resolution: [544, 448],
+            },
+            RigCamera {
+                model,
+                resolution: [544, 448],
+            },
+        ];
+        let device = DeviceCamera::from_model(&model.inner).unwrap();
+        let t_c0_c1 = Se3::new(So3::identity(), [0.06982421f32, 0.0, 0.0].into());
+        let transform = t_c0_c1.inverse();
+        let mut pixels = Vec::new();
+        for row in 0..12u32 {
+            for column in 0..16u32 {
+                pixels.push([column * 33 + 8, row * 35 + 8]);
+            }
+        }
+        for depth in [0.5f32, 2.0, 5.0] {
+            let mut params = vec![depth, 0.0, 0.0, 0.0, 1.0];
+            params.extend(device.device_parameters());
+            params.extend(transform.rotation.quaternion_xyzw());
+            params.extend(transform.translation.iter());
+            params.extend(device.device_parameters());
+            let values = launch(device.model_id(), &params, &pixels, 1)?;
+            let (mut worst, mut accepted) = (0f32, 0usize);
+            for (index, pixel) in pixels.iter().enumerate() {
+                let record = &values[FUSED_RUNS * index..];
+                let (valid, guess) = project_between_cams(
+                    &cameras,
+                    &nalgebra::Vector2::from([pixel[0] as f32, pixel[1] as f32]),
+                    depth,
+                    &t_c0_c1,
+                    0,
+                    1,
+                );
+                assert_eq!(record[RUN_VALID] == 1.0, valid, "pixel {pixel:?}");
+                if valid {
+                    accepted += 1;
+                    let error = (record[RUN_TARGET_X] - guess.x)
+                        .abs()
+                        .max((record[RUN_TARGET_Y] - guess.y).abs());
+                    worst = worst.max(error);
+                    assert!(error <= 1e-4, "pixel {pixel:?}: {error} px");
+                }
+            }
+            println!(
+                "Pinhole stereo depth {depth} m: {accepted} guesses, worst {worst:e} px"
+            );
+            assert!(accepted > 150, "accepted {accepted}");
         }
         Ok(())
     }
