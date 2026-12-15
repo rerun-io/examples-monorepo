@@ -1,0 +1,141 @@
+=== global
+
+=========================  CHANNEL INFO  =========================
+subsys |sesscount |subsystemstate |ssrcount |session_used 
+------------------------------------------------------------------
+lpass  |12        |2              |0        |3            
+mpss   |0         |2              |0        |0            
+dsps   |0         |2              |0        |0            
+cdsp   |13        |2              |0        |1            
+cdsp1  |0         |2              |0        |0            
+gpdsp0 |0         |2              |0        |0            
+gpdsp1 |0         |2              |0        |0            
+
+============= CMA HEAP ==============
+addr                |size                
+-------------------------------------
+
+===================================  GMAPS  ====================================
+fd                  |phys                |size                |va                  
+--------------------------------------------------------------------------------
+-1                  |0xE6900000          |0x200000            |0xFFFFFFFE019A4000    
+
+len                 |refs                |raddr               |flags               
+--------------------------------------------------------------------------------
+0x200000            |1                   |0                   |8                   
+=== cdsprpcd_815_3_3
+
+cid             : 3
+tgid            : 815
+sessionid       : 0
+ssrcount        : 0
+pd              : 0
+servloc_name         : (null)
+file_close      : 0
+profile         : 0
+smmu.coherent   : 1
+smmu.enabled    : 1
+smmu.cb         : 1
+smmu.secure     : 0
+smmu.faults     : 0
+
+================================  LIST OF MAPS  ===============================
+va                  |phys                |size                |flags               
+--------------------------------------------------------------------------------
+0x7FA7DA5000          |0x1FFFFC000           |0x4096                |0x0                
+
+0x7FA7DA4000          |0x1FFFFB000           |0x4096                |0x0                
+
+0x7FA6660000          |0x1FFF80000           |0x262144              |0x0                
+
+len                 |refs                |raddr               
+--------------------------------------------------------------------------------
+4096                |1                   |0x0                   
+
+24                  |1                   |0x0                   
+
+262144              |1                   |0xE0500000            
+
+secure              |attr                
+--------------------------------------------------------------------------------
+0                   |0x0                   
+
+0                   |0x0                   
+
+0                   |0x0                   
+
+
+===============================  LIST OF BUFS  ===============================
+virt               |phys               |size               |flags              
+--------------------------------------------------------------------------------
+0xffffffc0177bd000 |0x1FFFFA000        |644                |0x0                
+0xffffffc017769000 |0x1FFFFE000        |564                |0x0                
+
+===============================  LIST OF REMOTE BUFS  ===============================
+virt               |phys               |size               |flags              
+--------------------------------------------------------------------------------
+
+=========================  LIST OF PENDING SMQCONTEXTS  =========================
+sc                  |pid       |tgid      |used      |ctxid               
+--------------------------------------------------------------------------------
+0x5000100           |1199      |815       |524       |0xF0000               
+
+0x4020200           |1190      |815       |644       |0xB0040               
+
+
+=========================  LIST OF INTERRUPTED SMQCONTEXTS  =========================
+sc                  |pid       |tgid      |used      |ctxid               
+--------------------------------------------------------------------------------
+
+=== dyndbg sites
+drivers/char/adsprpc.c:2647 [frpc_adsprpc]get_args =_ "Debug: adsprpc (%d): %s: %s: copied non ion buffer sc 0x%x pv 0x%llx, mend 0x%llx mstart 0x%llx, len %zu\012"
+drivers/char/adsprpc.c:2680 [frpc_adsprpc]get_args =_ "Debug: adsprpc (%d): %s: %s: sc 0x%x pv 0x%llx, mend 0x%llx mstart 0x%llx, len %zu size %zu\012"
+drivers/char/adsprpc.c:2718 [frpc_adsprpc]get_args =_ "Debug: adsprpc (%d): %s: %s: sc 0x%x vm_start 0x%llx pv 0x%llx, offset 0x%llx, mend 0x%llx mstart 0x%llx, len %zu size %zu\012"
+drivers/char/adsprpc.c:2853 [frpc_adsprpc]inv_args =_ "Debug: adsprpc (%d): %s: %s: sc 0x%x pv 0x%llx, mend 0x%llx mstart 0x%llx, len %zu size %zu\012"
+drivers/char/adsprpc.c:2892 [frpc_adsprpc]inv_args =_ "Debug: adsprpc (%d): %s: %s: sc 0x%x vm_start 0x%llx pv 0x%llx, offset 0x%llx, mend 0x%llx mstart 0x%llx, len %zu size %zu\012"
+drivers/char/adsprpc.c:3450 [frpc_adsprpc]fastrpc_wait_on_async_queue =_ "Debug: adsprpc (%d): %s: %s: Async early wake response did not reach on time for thread %d handle 0x%x, sc 0x%x\012"
+drivers/char/adsprpc.c:1590 [frpc_adsprpc]fastrpc_buf_alloc =_ "Debug: adsprpc (%d): %s: %s: rh hyp assign failed with %d for phys 0x%llx, size %zu\012"
+drivers/char/adsprpc_rpmsg.c:194 [frpc_adsprpc]fastrpc_wait_for_transport_interrupt =_ "Debug: adsprpc (%d): %s: %s: Thread waiting for cid %d rpmsg channel"
+drivers/char/adsprpc_rpmsg.c:198 [frpc_adsprpc]fastrpc_wait_for_transport_interrupt =_ "Debug: adsprpc (%d): %s: %s: Thread received signal for cid %d rpmsg channel (interrupted %d)"
+drivers/remoteproc/qcom_sysmon.c:564 [qcom_sysmon]ssctl_send_event =_ "ssr event send completed\012"
+drivers/remoteproc/qcom_sysmon.c:505 [qcom_sysmon]ssctl_send_event_legacy =_ "ssr event send completed\012"
+drivers/remoteproc/qcom_sysmon.c:442 [qcom_sysmon]ssctl_request_shutdown =_ "shutdown request completed\012"
+drivers/remoteproc/qcom_sysmon.c:848 [qcom_sysmon]sysmon_notify =_ "not notifying %s\012"
+drivers/soc/qcom/cdsprm.c:332 [cdsprm]cdsprm_compute_core_set_priority =_ "Compute core priority set to %d\012"
+drivers/soc/qcom/cdsprm.c:933 [cdsprm]process_cdsp_request_thread =_ "Set L3 clock %d done\012"
+drivers/soc/qcom/cdsprm.c:950 [cdsprm]process_cdsp_request_thread =_ "Set NPU limit to %d\012"
+drivers/soc/qcom/cdsprm.c:953 [cdsprm]process_cdsp_request_thread =_ "NPU limit not registered\012"
+drivers/soc/qcom/cdsprm.c:979 [cdsprm]process_cdsp_request_thread =_ "NPU limit ack sent\012"
+drivers/soc/qcom/cdsprm.c:983 [cdsprm]process_cdsp_request_thread =_ "Sent preserved data to DSP\012"
+drivers/soc/qcom/cdsprm.c:746 [cdsprm]process_rm_request =_ "Set qos latency to %d\012"
+drivers/soc/qcom/cdsprm.c:772 [cdsprm]process_rm_request =_ "Set qos latency to %d\012"
+drivers/soc/qcom/cdsprm.c:813 [cdsprm]process_delayed_rm_request =_ "Set qos latency to %d\012"
+drivers/soc/qcom/cdsprm.c:1553 [cdsprm]cdsp_rm_driver_probe =_ "CDSP request manager driver probe called\012"
+drivers/soc/qcom/cdsprm.c:1579 [cdsprm]hvx_rm_driver_probe =_ "HVX request manager driver probe called\012"
+drivers/soc/qcom/cdsprm.c:1000 [cdsprm]cdsprm_rpmsg_probe =_ "rpmsg probe called for cdsp\012"
+drivers/soc/qcom/cdsprm.c:1041 [cdsprm]cdsprm_rpmsg_callback =_ "Processing RM request\012"
+drivers/soc/qcom/cdsprm.c:1044 [cdsprm]cdsprm_rpmsg_callback =_ "Processing L3 request\012"
+drivers/soc/qcom/cdsprm.c:1055 [cdsprm]cdsprm_rpmsg_callback =_ "Processing NPU corner request ack for %d\012"
+drivers/soc/qcom/cdsprm.c:1061 [cdsprm]cdsprm_rpmsg_callback =_ "Processing NPU limit request for %d\012"
+drivers/soc/qcom/cdsprm.c:1065 [cdsprm]cdsprm_rpmsg_callback =_ "Processing NPU activity request ack\012"
+drivers/soc/qcom/cdsprm.c:1072 [cdsprm]cdsprm_rpmsg_callback =_ "Received CDSP version 0x%x\012"
+drivers/soc/qcom/cdsprm.c:1080 [cdsprm]cdsprm_rpmsg_callback =_ "Received CDSP VTCM Tx status %d\012"
+drivers/soc/qcom/cdsprm.c:1101 [cdsprm]cdsprm_rpmsg_callback =_ "Received ack for resmgr pdkill config (%d) with status (%d)\012"
+drivers/soc/qcom/cdsprm.c:1122 [cdsprm]cdsprm_rpmsg_callback =_ "Unable to queue cdsp request, no memory\012"
+drivers/soc/qcom/qdsp6v2/cdsp-loader.c:132 [cdsp_loader]cdsp_boot_store =_ "%s: invalid arguments for cdsp_loader.\012"
+drivers/soc/qcom/qdsp6v2/cdsp-loader.c:137 [cdsp_loader]cdsp_boot_store =_ "%s: going to call cdsp_loader_do\012"
+drivers/soc/qcom/qdsp6v2/cdsp-loader.c:140 [cdsp_loader]cdsp_boot_store =_ "%s: going to call cdsp_unloader\012"
+drivers/soc/qcom/qdsp6v2/cdsp-loader.c:95 [cdsp_loader]cdsp_loader_do =_ "%s: calling rproc_boot on %s\012"
+drivers/soc/qcom/qdsp6v2/cdsp-loader.c:107 [cdsp_loader]cdsp_loader_do =_ "%s: CDSP state = 0x%x\012"
+drivers/soc/qcom/qdsp6v2/cdsp-loader.c:110 [cdsp_loader]cdsp_loader_do =_ "%s: CDSP image is loaded\012"
+drivers/soc/qcom/qdsp6v2/cdsp-loader.c:156 [cdsp_loader]cdsp_loader_unload =_ "%s: calling subsystem_put\012"
+drivers/remoteproc/remoteproc_core.c:815 [remoteproc]rproc_alloc_carveout =_ "carveout va %pK, dma %pad, len 0x%zx\012"
+drivers/remoteproc/remoteproc_core.c:872 [remoteproc]rproc_alloc_carveout =_ "carveout mapped 0x%x to %pad\012"
+drivers/remoteproc/remoteproc_core.c:110 [remoteproc]rproc_enable_iommu =_ "iommu not present\012"
+drivers/remoteproc/remoteproc_core.c:1187 [remoteproc]rproc_handle_resources =_ "rsc: type %d\012"
+drivers/remoteproc/remoteproc_core.c:955 [remoteproc]rproc_handle_carveout =_ "carveout rsc: name: %s, da 0x%x, pa 0x%x, len 0x%x, flags 0x%x\012"
+drivers/remoteproc/remoteproc_core.c:778 [remoteproc]rproc_handle_devmem =_ "mapped devmem pa 0x%x, da 0x%x, len 0x%x\012"
+drivers/remoteproc/remoteproc_core.c:700 [remoteproc]rproc_handle_trace =_ "%s added: da 0x%x, len 0x%x\012"
+drivers/remoteproc/remoteproc_core.c:541 [remoteproc]rproc_handle_vdev =_ "vdev rsc: id %d, dfeatures 0x%x, cfg len %d, %d vrings\012"
+drivers/remoteproc/remoteproc_core.c:397 [remoteproc]rproc_parse_vring =_ "vdev rsc: vring%d: da 0x%x, qsz %d, align %d\012"
+drivers/remoteproc/remoteproc_core.c:1990 [remoteproc]rproc_crash_handler_work =_ "enter %s\012"

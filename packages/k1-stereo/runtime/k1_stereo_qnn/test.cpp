@@ -71,7 +71,14 @@ int main() {
             assert(name == "invalid");
         }
     }
-    puts("PASS power profile parsing, DCVS modes and voltage corners, fractional FPS");
+    {
+        std::string args[] = {"runner", "replay", "--clip", "test", "--backend", "htp", "--context", "ctx", "--perf-profile", "none"};
+        char *argv[10];
+        for (int i = 0; i < 10; ++i)
+            argv[i] = args[i].data();
+        assert(Options(10, argv).perf == "none");
+    }
+    puts("PASS power profile parsing, DCVS modes and voltage corners, fractional FPS, no power vote");
     Clip clip("/mnt/nas/ssd-8tb/datasets/k1-slam-clips/daytime_k1.clip");
     auto check = [](Calib c) {
         assert(c.w == 544 && c.h == 448 && std::abs(c.fx - 207.543) < .0001 &&

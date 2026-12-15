@@ -568,3 +568,40 @@ The board identifies as Qualcomm's reference design (`Kalamap QCS8550 DK`, `hw_p
 **What Pablo should connect, in order:** (1) a USB-C cable from the K1's device port to a Linux PC, if Booster confirms an external port: `adb devices` before a run, `lsusb` after a freeze (`900e` ramdump, `9008` EDL, `901d` still alive); (2) a 1.8 V USB-UART adapter on the debug UART at 115200 8N1, if Booster shows the pads; (3) ask Booster for `dload_mode` mini/off so a panic reboots warm and pstore keeps the console; (4) only then, with Pablo's go, force the hang with the HTP burst replay that froze before.
 
 WhatsApp text and e-mail draft: question 4 added (debug UART / EDL USB port location) plus the `booster-cli log` offer.
+
+## K1 HTP hang fix experiments, paused by Pablo (2026-12-15, GO 16:55 US Central, stop on Pablo's request)
+
+Goal: reproduce the HTP-start freeze on purpose, then change one setting per batch to find one that stops it.
+Robot sitting in a safe position, inference only; nothing on ROS, motion or modes. Clock: dl-server CST (robot = +14 h).
+
+| Batch | Change | Sessions | Hangs | Hang rate | Logs |
+|---|---|---|---|---|---|
+| B0 | none (burst power vote, as before) + kernel dynamic debug on | 10 / 30 (+1 probe) | 0 | 0 / 10 | `logs/k1_hang_exp_2026-12-15/B0/` |
+| B1 | balanced profile (DCVS on) | not run | | | |
+| B2 | no power vote (`--perf-profile none`, new in the runner) | not run | | | |
+| B3 | high (TURBO), only if B1 or B2 stops it | not run | | | |
+
+- B0 ran 14:47:24–14:48:52, stopped between sessions 10 and 11: the driver was frozen (SIGSTOP), no runner was
+  left, then it was ended. No session was cut. Ten clean sessions are no evidence: at the old rate of about 1 in 27,
+  10 clean in a row happen about 69 % of the time.
+- Per session: context `stock_448x352_pc_sqnr_head16_ta20.bin` (the hang-3 context), 10 frames, 5 s gap, wall 4.08 s,
+  inference p50 7.51–7.59 ms, rc 0, no kernel error line. Session peaks: CPU 91.9–95.0 °C, GPU 79.6–80.4 °C,
+  NSP 76.8–78.0 °C (the 1 Hz state log saw CPU 96.2 °C once; abort 97). The robot idles at CPU 91–92 °C and GPU ~80 °C
+  while sitting, so the start gates were CPU 93 / GPU 85 / NSP 85 °C.
+- Root (Pablo's sudo permission, used only via `sudo -S` from `K1_SUDO_PASSWORD`):
+  - R1, read-only: `r1_root_check.txt`, `r1_adsprpc_baseline.txt` (adsprpc debugfs, 58 dynamic-debug sites).
+  - R2: dynamic debug on `frpc_adsprpc`, `cdsprm`, `cdsp_loader`, `qcom_sysmon`, `remoteproc` (129 sites on in total).
+    A healthy session printed 0 debug lines.
+  - R3: `download_mode` 1 -> 0 during B0, so a panic would reboot warm and pstore would keep the console.
+  - Restored at 14:49: `download_mode=1` (dump type full, emmc_dload 0); dynamic debug off again (71 sites on = boot
+    state, 0 FastRPC/cDSP).
+- Logger v2 (1 Hz state + every kernel line, fsync per line) and the driver are stopped by PID. The earlier
+  `~/k1diag.sh` logger was replaced at 14:46 and is not running either.
+- Left on the K1 (928 KB): `~/k1-hang/{k1_stereo_qnn_v5, k1diag2.py, k1_hang_batch.py, k1dep_safe_run.py}` and the logs
+  in `~/k1diag/` (old logs renamed `*.pre-hangexp-20261216-044604.log`).
+- Runner change: `--perf-profile none` skips the HTP power vote (`options.hpp`, `engine.hpp`, test in `test.cpp`).
+  Runner v5 sha256 a7bc699e…61dc, built on the Spark.
+- Scripts: `logs/k1_hang_exp_2026-12-15/scripts/`. Page section "Fix experiments":
+  https://artifacts.ilish-ruler.ts.net/k1/k1-hang-deep-dive.html#fix
+- To resume: `hx.sh deploy` is not needed; `hx.sh logger`, re-apply R3 after any reboot, `hx.sh dyndbg on`,
+  `hx.sh batch B0 burst 11 --dyndbg`. Only with Pablo at the robot for power cycles.

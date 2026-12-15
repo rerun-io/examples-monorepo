@@ -234,7 +234,7 @@ struct Engine {
                 check(e, "deviceCreate");
             }
         }
-        if (kind == "htp") {
+        if (kind == "htp" && perf != "none") {
             boost(perf);
         }
         loadGraph(bin, lib);

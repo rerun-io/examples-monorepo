@@ -1,0 +1,4 @@
+Dec 16 04:46:58.915313 robot kernel: wlan: SCAN COMPLETED: scanned AP count=95
+Dec 16 04:47:01.814022 robot kernel: (virq:irq_count)- GICv3:IPI(1):81008684 ITS-MSI:eth0(398):68547865 GICv3:IPI(2):59131524 GICv3:arch_timer(11):31402158 GICv3:IPI(6):1055130 GICv3:apps_rsc-drv-2(20):505652 GICv3:mmc1(33):497215 gic_msm_pci_msi:xhci_hcd(400):360707 GICv3:240b6400.qcom,bwmon-llcc(40):121738 GICv3:24091000.qcom,bwmon-ddr(41):95563 
+Dec 16 04:47:01.814591 robot kernel: (cpu:irq_count)- 0:24777241 1:18801071 2:18580581 3:9977594 4:51416975 5:30972569 6:9913137 7:78534874 
+Dec 16 04:47:01.814731 robot kernel: (ipi:irq_count)- 0:81008685 1:59131524 2:0 3:0 4:0 5:1055130 6:0 

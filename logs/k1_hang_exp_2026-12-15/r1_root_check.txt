@@ -1,0 +1,33 @@
+0
+adsprpc
+dynamic_debug
+remoteproc
+adsprpcd_783_1_0
+adsprpcd_784_2_0
+cdsprpcd_815_3_3
+global
+sscrpcd_1230_4_0
+13971
+     27 drivers/remoteproc/esoc-mdm-4x.c
+     21 drivers/soc/qcom/cdsprm.c
+     11 drivers/usb/typec/ucsi/ucsi_glink.c
+     11 drivers/soc/qcom/pmic_glink.c
+     10 drivers/remoteproc/remoteproc_core.c
+      8 drivers/soc/qcom/altmode-glink.c
+      8 drivers/rpmsg/qcom_glink_native.c
+      8 drivers/remoteproc/esoc_client.c
+      7 drivers/soc/qcom/qdsp6v2/cdsp-loader.c
+      7 drivers/remoteproc/esoc-mdm-drv.c
+      7 drivers/char/adsprpc.c
+      6 drivers/remoteproc/esoc-mdm-pon.c
+      6 ../../../dataipa/drivers/platform/msm/ipa/ipa_v3/ipa.c
+      5 drivers/remoteproc/remoteproc_virtio.c
+      4 drivers/soc/qcom/pmic-glink-debug.c
+      4 drivers/remoteproc/qcom_sysmon.c
+      3 drivers/soc/qcom/charger-ulog-glink.c
+      3 drivers/power/supply/qti_battery_charger.c
+      2 drivers/remoteproc/remoteproc_elf_loader.c
+      2 drivers/char/adsprpc_rpmsg.c
+---
+0
+dload: 1

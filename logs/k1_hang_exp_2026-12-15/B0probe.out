@@ -1,0 +1,4 @@
+14:46:58 | 2026-12-16 04:46:58.817 BATCH B0probe BEGIN profile=burst sessions=1 frames=10 gap=5.0 dyndbg=True
+14:46:58 | 2026-12-16 04:46:58.910 SESSION B0probe 01 START up=8503.94 cpu=91.5 gpu=80.0 nsp=76.8
+14:47:02 | 2026-12-16 04:47:02.983 SESSION B0probe 01 END rc=0 wall=4.07s infer_p50_ms=7.535337 aborted=None peak={'cpu': 94.7, 'gpu': 80.8, 'nsp': 78.0} kernel_lines=0
+14:47:07 | 2026-12-16 04:47:07.989 BATCH B0probe DONE 1 sessions, no hang

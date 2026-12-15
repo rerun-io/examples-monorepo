@@ -55,7 +55,9 @@ struct Options {
             return v.empty() ? def : v.mapped();
         };
         perf = get("--perf-profile", "burst");
-        powerConfig(perf, 0);
+        if (perf != "none") {
+            powerConfig(perf, 0);  // "none" skips the HTP power vote
+        }
         kind = get("--backend");
         require(kind == "htp" || kind == "gpu" || kind == "cpu", "invalid --backend");
         bin = get("--context");

@@ -1,0 +1,21 @@
+14:47:24 | 2026-12-16 04:47:24.925 BATCH B0 BEGIN profile=burst sessions=30 frames=10 gap=5.0 dyndbg=True
+14:47:25 | 2026-12-16 04:47:25.023 SESSION B0 01 START up=8530.06 cpu=91.5 gpu=80.4 nsp=76.8
+14:47:29 | 2026-12-16 04:47:29.107 SESSION B0 01 END rc=0 wall=4.08s infer_p50_ms=7.552992 aborted=None peak={'cpu': 95.0, 'gpu': 80.0, 'nsp': 76.8} kernel_lines=0
+14:47:34 | 2026-12-16 04:47:34.236 SESSION B0 02 START up=8539.27 cpu=89.9 gpu=79.6 nsp=76.0
+14:47:38 | 2026-12-16 04:47:38.321 SESSION B0 02 END rc=0 wall=4.08s infer_p50_ms=7.548305 aborted=None peak={'cpu': 91.9, 'gpu': 80.0, 'nsp': 77.6} kernel_lines=0
+14:47:43 | 2026-12-16 04:47:43.449 SESSION B0 03 START up=8548.48 cpu=91.9 gpu=79.2 nsp=76.0
+14:47:47 | 2026-12-16 04:47:47.535 SESSION B0 03 END rc=0 wall=4.08s infer_p50_ms=7.582211 aborted=None peak={'cpu': 94.3, 'gpu': 80.0, 'nsp': 77.2} kernel_lines=0
+14:47:52 | 2026-12-16 04:47:52.664 SESSION B0 04 START up=8557.70 cpu=90.7 gpu=79.2 nsp=76.4
+14:47:56 | 2026-12-16 04:47:56.748 SESSION B0 04 END rc=0 wall=4.08s infer_p50_ms=7.554138 aborted=None peak={'cpu': 94.7, 'gpu': 80.4, 'nsp': 77.2} kernel_lines=0
+14:48:01 | 2026-12-16 04:48:01.877 SESSION B0 05 START up=8566.91 cpu=91.1 gpu=79.2 nsp=76.0
+14:48:05 | 2026-12-16 04:48:05.955 SESSION B0 05 END rc=0 wall=4.07s infer_p50_ms=7.514973 aborted=None peak={'cpu': 93.5, 'gpu': 80.0, 'nsp': 77.2} kernel_lines=0
+14:48:11 | 2026-12-16 04:48:11.059 SESSION B0 06 START up=8576.09 cpu=90.3 gpu=79.6 nsp=76.4
+14:48:15 | 2026-12-16 04:48:15.135 SESSION B0 06 END rc=0 wall=4.07s infer_p50_ms=7.570805 aborted=None peak={'cpu': 94.3, 'gpu': 79.6, 'nsp': 77.2} kernel_lines=0
+14:48:20 | 2026-12-16 04:48:20.266 SESSION B0 07 START up=8585.30 cpu=91.9 gpu=79.6 nsp=76.4
+14:48:24 | 2026-12-16 04:48:24.348 SESSION B0 07 END rc=0 wall=4.08s infer_p50_ms=7.587992 aborted=None peak={'cpu': 94.7, 'gpu': 80.0, 'nsp': 77.2} kernel_lines=0
+14:48:29 | 2026-12-16 04:48:29.478 SESSION B0 08 START up=8594.51 cpu=90.7 gpu=79.6 nsp=76.0
+14:48:33 | 2026-12-16 04:48:33.560 SESSION B0 08 END rc=0 wall=4.08s infer_p50_ms=7.52216 aborted=None peak={'cpu': 95.0, 'gpu': 80.4, 'nsp': 77.6} kernel_lines=0
+14:48:38 | 2026-12-16 04:48:38.708 SESSION B0 09 START up=8603.74 cpu=91.1 gpu=79.2 nsp=76.4
+14:48:42 | 2026-12-16 04:48:42.793 SESSION B0 09 END rc=0 wall=4.08s infer_p50_ms=7.513983 aborted=None peak={'cpu': 95.0, 'gpu': 80.0, 'nsp': 78.0} kernel_lines=0
+14:48:47 | 2026-12-16 04:48:47.931 SESSION B0 10 START up=8612.96 cpu=92.3 gpu=79.6 nsp=76.4
+14:48:52 | 2026-12-16 04:48:52.011 SESSION B0 10 END rc=0 wall=4.08s infer_p50_ms=7.521587 aborted=None peak={'cpu': 94.7, 'gpu': 80.4, 'nsp': 77.6} kernel_lines=0

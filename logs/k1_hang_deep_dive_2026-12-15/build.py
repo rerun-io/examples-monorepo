@@ -537,7 +537,7 @@ body = f"""
 <h1>Why the K1 freezes</h1>
 <hr class="rr-brand-rule">
 <p class="lead">Three hard freezes in two days. Each came seconds after an NPU (Hexagon HTP) run started. This page shows the evidence, what we ruled out, and what we ask Booster.</p>
-<nav class="toc" aria-label="Sections"><a href="#timeline">Timeline</a><a href="#ruled-out">Ruled out</a><a href="#no-reboot">No reboot</a><a href="#stack">Software stack</a><a href="#healthy">What works</a><a href="#gpu-lane">GPU vs CPU lane</a><a href="#debug">Debug access</a><a href="#ask">Ask Booster</a></nav>
+<nav class="toc" aria-label="Sections"><a href="#timeline">Timeline</a><a href="#ruled-out">Ruled out</a><a href="#no-reboot">No reboot</a><a href="#stack">Software stack</a><a href="#healthy">What works</a><a href="#gpu-lane">GPU vs CPU lane</a><a href="#debug">Debug access</a><a href="#fix">Fix experiments</a><a href="#ask">Ask Booster</a></nav>
 
 <section id="answer" aria-labelledby="h-answer">
 <h2 id="h-answer">The answer</h2>
@@ -730,6 +730,56 @@ eth0 192.168.13.102/24 (the Orin manual's wired port is 192.168.10.102)
 </details>
 </section>
 
+<section id="fix" aria-labelledby="h-fix">
+<h2 id="h-fix">Fix experiments: paused by Pablo</h2>
+<p class="sub">Dec 15, 14:47–14:49 US Central (dl-server clock). Robot sitting, inference only. Paused before a hang so nobody has to power-cycle it.</p>
+<div class="rr-callout"><b style="color:var(--rr-fg)">Result so far:</b> 10 of 30 burst sessions in batch B0, 0 hangs. That is no evidence yet: at the old rate of about 1 hang in 27 sessions, 10 clean sessions in a row happen about 69 % of the time. No batch with a change (B1–B3) has run.</div>
+<figure class="fig" style="margin-top:18px" aria-label="B0 sessions: 10 run without a hang, 20 not run">
+<ol class="sessions">
+<li class="ok" aria-label="session 1: no hang, CPU peak 95.0 °C, NSP peak 76.8 °C"><b>1</b><span>95°</span></li>
+<li class="ok" aria-label="session 2: no hang, CPU peak 91.9 °C, NSP peak 77.6 °C"><b>2</b><span>92°</span></li>
+<li class="ok" aria-label="session 3: no hang, CPU peak 94.3 °C, NSP peak 77.2 °C"><b>3</b><span>94°</span></li>
+<li class="ok" aria-label="session 4: no hang, CPU peak 94.7 °C, NSP peak 77.2 °C"><b>4</b><span>95°</span></li>
+<li class="ok" aria-label="session 5: no hang, CPU peak 93.5 °C, NSP peak 77.2 °C"><b>5</b><span>94°</span></li>
+<li class="ok" aria-label="session 6: no hang, CPU peak 94.3 °C, NSP peak 77.2 °C"><b>6</b><span>94°</span></li>
+<li class="ok" aria-label="session 7: no hang, CPU peak 94.7 °C, NSP peak 77.2 °C"><b>7</b><span>95°</span></li>
+<li class="ok" aria-label="session 8: no hang, CPU peak 95.0 °C, NSP peak 77.6 °C"><b>8</b><span>95°</span></li>
+<li class="ok" aria-label="session 9: no hang, CPU peak 95.0 °C, NSP peak 78.0 °C"><b>9</b><span>95°</span></li>
+<li class="ok" aria-label="session 10: no hang, CPU peak 94.7 °C, NSP peak 77.6 °C"><b>10</b><span>95°</span></li>
+<li class="nr" aria-label="session 11: not run"><b>11</b><span>–</span></li>
+<li class="nr" aria-label="session 12: not run"><b>12</b><span>–</span></li>
+<li class="nr" aria-label="session 13: not run"><b>13</b><span>–</span></li>
+<li class="nr" aria-label="session 14: not run"><b>14</b><span>–</span></li>
+<li class="nr" aria-label="session 15: not run"><b>15</b><span>–</span></li>
+<li class="nr" aria-label="session 16: not run"><b>16</b><span>–</span></li>
+<li class="nr" aria-label="session 17: not run"><b>17</b><span>–</span></li>
+<li class="nr" aria-label="session 18: not run"><b>18</b><span>–</span></li>
+<li class="nr" aria-label="session 19: not run"><b>19</b><span>–</span></li>
+<li class="nr" aria-label="session 20: not run"><b>20</b><span>–</span></li>
+<li class="nr" aria-label="session 21: not run"><b>21</b><span>–</span></li>
+<li class="nr" aria-label="session 22: not run"><b>22</b><span>–</span></li>
+<li class="nr" aria-label="session 23: not run"><b>23</b><span>–</span></li>
+<li class="nr" aria-label="session 24: not run"><b>24</b><span>–</span></li>
+<li class="nr" aria-label="session 25: not run"><b>25</b><span>–</span></li>
+<li class="nr" aria-label="session 26: not run"><b>26</b><span>–</span></li>
+<li class="nr" aria-label="session 27: not run"><b>27</b><span>–</span></li>
+<li class="nr" aria-label="session 28: not run"><b>28</b><span>–</span></li>
+<li class="nr" aria-label="session 29: not run"><b>29</b><span>–</span></li>
+<li class="nr" aria-label="session 30: not run"><b>30</b><span>–</span></li>
+</ol>
+<figcaption><b>How to read:</b> one cell per planned B0 session (burst power vote, 10 frames, 5 s gap). Green = ran, no hang; the number under it is the CPU peak in °C (the robot idles at 91–92 °C while sitting; abort at 97 °C). Grey = not run. NSP peaked at 76.8–78.0 °C, inference p50 7.51–7.59 ms.</figcaption>
+</figure>
+<div class="tablewrap"><table class="rr-table"><thead><tr><th>Batch</th><th>Change</th><th>Sessions</th><th>Hangs</th><th>Status</th></tr></thead><tbody>
+<tr><td>B0</td><td>none (burst, as before) + kernel debug on</td><td>10 / 30</td><td>0</td><td>paused by Pablo</td></tr>
+<tr><td>B1</td><td>balanced power profile (DCVS on)</td><td>0</td><td>–</td><td>not run</td></tr>
+<tr><td>B2</td><td>no power vote (<code>--perf-profile none</code>)</td><td>0</td><td>–</td><td>not run</td></tr>
+<tr><td>B3</td><td>high (TURBO), only if B1 or B2 stops the hang</td><td>0</td><td>–</td><td>not run</td></tr>
+</tbody></table></div>
+<details><summary>Method and what was restored</summary>
+<p>Root came from Pablo's sudo permission. During B0: <code>download_mode=0</code> (a panic would reboot warm and keep the console in pstore) and dynamic debug on 58 sites in <code>frpc_adsprpc</code>, <code>cdsprm</code>, <code>cdsp_loader</code>, <code>qcom_sysmon</code> and <code>remoteproc</code>. A healthy session printed no debug line. Both are restored: <code>download_mode=1</code> (dump type full) and dynamic debug back to the boot state (71 sites on, 0 of them FastRPC/cDSP). The logger (1 Hz state, every kernel line, fsync per line) and the batch driver are stopped; the driver was frozen between sessions so no session was cut. Logs: <code>logs/k1_hang_exp_2026-12-15/</code>.</p>
+</details>
+</section>
+
 <section id="ask" aria-labelledby="h-ask">
 <h2 id="h-ask">What we ask Booster</h2>
 <p class="sub">Pablo sends this. Plain text for WhatsApp, with three small files.</p>
@@ -772,7 +822,8 @@ page = f"""<!doctype html>
 <link rel="icon" href="data:,">
 <title>Why the Booster K1 freezes — hang deep dive</title>
 <meta name="description" content="Booster K1 (QCS8550) hard freezes at NPU session start: evidence, what is ruled out, software stack, and the questions for Booster.">
-<style>{css}</style></head>
+<style>{css}.sessions{{list-style:none;display:grid;grid-template-columns:repeat(auto-fill,minmax(44px,1fr));gap:6px;padding:0;margin:0}}.sessions li{{min-height:44px;border-radius:6px;display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:12px;line-height:1.2}}.sessions li b{{font-size:13px}}.sessions .ok{{background:#16a34a;color:#000}}.sessions .nr{{border:1px dashed var(--rr-fg-3,#555);color:var(--rr-fg-3,#888)}}
+</style></head>
 <body><main>{body}</main>
 <script>{js}</script></body></html>
 """
