@@ -12,11 +12,19 @@ pub(super) const fn available() -> bool {
 
 // NEON has no gather. One unaligned word covers both adjacent u16s.
 #[inline]
-unsafe fn pairs(pixels: *const u16, offsets: [usize; 4]) -> [float32x4_t; 2] {
-    // SAFETY: caller guarantees two readable pixels per offset.
+unsafe fn pairs(pixels: *const u16, offsets: uint32x4_t) -> [float32x4_t; 2] {
+    // SAFETY: each byte offset admits two pixels, possibly only u16-aligned.
     unsafe {
-        let words = offsets.map(|i| pixels.add(i).cast::<u32>().read_unaligned());
-        let packed = vld1q_u32(words.as_ptr());
+        let word = |offset: u32| {
+            pixels
+                .byte_add(offset as usize)
+                .cast::<u32>()
+                .read_unaligned()
+        };
+        let packed = vdupq_n_u32(word(vgetq_lane_u32::<0>(offsets)));
+        let packed = vsetq_lane_u32::<1>(word(vgetq_lane_u32::<1>(offsets)), packed);
+        let packed = vsetq_lane_u32::<2>(word(vgetq_lane_u32::<2>(offsets)), packed);
+        let packed = vsetq_lane_u32::<3>(word(vgetq_lane_u32::<3>(offsets)), packed);
         let lo = vcvtq_f32_u32(vandq_u32(packed, vdupq_n_u32(65535)));
         let hi = vcvtq_f32_u32(vshrq_n_u32::<16>(packed));
         if cfg!(target_endian = "little") {
@@ -67,18 +75,16 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
             };
             // Truncation equals floor for valid taps. Invalid lanes read the
             // first pair of the first two rows, even for non-finite warps.
-            let index = vaddq_u32(
-                vcvtq_u32_f32(px),
-                vmulq_n_u32(vcvtq_u32_f32(py), image.width as u32),
-            );
-            let mut offsets = [0; 4];
-            vst1q_u32(offsets.as_mut_ptr(), vandq_u32(index, mask));
-            let offsets = offsets.map(|i| i as usize);
+            let ix = vcvtq_u32_f32(px);
+            let iy = vcvtq_u32_f32(py);
+            let index = vaddq_u32(ix, vmulq_n_u32(iy, image.width as u32));
+            // Scale all four offsets together. The image has at most i32::MAX pixels.
+            let offsets = vshlq_n_u32::<1>(vandq_u32(index, mask));
             let pixels = image.pixels.as_ptr();
             let [p00, p10] = pairs(pixels, offsets);
             let [p01, p11] = pairs(pixels.add(image.width), offsets);
-            let dx = vsubq_f32(px, vrndmq_f32(px));
-            let dy = vsubq_f32(py, vrndmq_f32(py));
+            let dx = vsubq_f32(px, vcvtq_f32_u32(ix));
+            let dy = vsubq_f32(py, vcvtq_f32_u32(iy));
             let wx = vsubq_f32(one, dx);
             let wy = vsubq_f32(one, dy);
             let term = |u, v, p| vmulq_f32(vmulq_f32(u, v), p);
@@ -118,6 +124,32 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
             vst1q_f32(dst, residual);
         }
         INTERIOR || vaddvq_u32(used) > 26
+    }
+}
+
+// One residual load feeds four columns. Keep the additions in tap order.
+pub(super) fn increment(columns: &[F32x4], residual: &[f32]) -> [f32; 3] {
+    // SAFETY: each chunk and each aligned column contains four floats.
+    unsafe {
+        let mut sum = vdupq_n_f32(0.);
+        for (block, values) in columns
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(residual.as_chunks::<4>().0)
+        {
+            let r = vld1q_f32(values.as_ptr());
+            let col = |i: usize| vld1q_f32(block[i].0.as_ptr());
+            sum = vaddq_f32(sum, vmulq_laneq_f32::<0>(col(0), r));
+            sum = vaddq_f32(sum, vmulq_laneq_f32::<1>(col(1), r));
+            sum = vaddq_f32(sum, vmulq_laneq_f32::<2>(col(2), r));
+            sum = vaddq_f32(sum, vmulq_laneq_f32::<3>(col(3), r));
+        }
+        [
+            vgetq_lane_f32::<0>(sum),
+            vgetq_lane_f32::<1>(sum),
+            vgetq_lane_f32::<2>(sum),
+        ]
     }
 }
 

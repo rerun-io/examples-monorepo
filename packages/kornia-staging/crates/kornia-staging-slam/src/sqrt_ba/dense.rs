@@ -568,34 +568,22 @@ fn is_pose6_blocked(columns: &[usize]) -> bool {
         && (0..live / 6).all(|p| columns[p * 6 + 5] == columns[p * 6] + 5)
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[inline]
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[target_feature(enable = "avx2")]
 unsafe fn add_f32x8_6(dst: *mut f32, v: kornia_staging_algebra::linalg::simd::F32x8) {
     let tmp = v.to_array();
-    #[cfg(target_arch = "aarch64")]
-    {
-        use std::arch::aarch64::*;
-        // The next two lanes can belong to a different pose or fall outside H.
-        vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), vld1q_f32(tmp.as_ptr())));
-        let tail = dst.add(4);
-        vst1_f32(
-            tail,
-            vadd_f32(vld1_f32(tail), vld1_f32(tmp.as_ptr().add(4))),
-        );
-    }
-    #[cfg(target_arch = "x86_64")]
     for (k, &val) in tmp.iter().enumerate().take(6) {
         *dst.add(k) += val;
     }
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 // `k` indexes the pose row of `rp`, `acc` and `h_ptr` together; iterator chains over three of them read worse.
 #[allow(unsafe_code, clippy::too_many_arguments, clippy::needless_range_loop)]
 #[inline]
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[target_feature(enable = "avx2")]
 unsafe fn accum_offdiag_simd<const TILES: usize>(
     rows: &[f32],
     stride: usize,
@@ -687,9 +675,9 @@ unsafe fn accumulate_pose_pair(
     }
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[target_feature(enable = "avx2")]
 unsafe fn accumulate_pose6_simd_f32(
     rows: &[f32],
     stride: usize,
@@ -700,7 +688,6 @@ unsafe fn accumulate_pose6_simd_f32(
     pi: usize,
 ) {
     use kornia_staging_algebra::linalg::simd::F32x8;
-    #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx512f") {
         return accumulate_pose_pair(rows, stride, columns, n, h, b, pi);
     }
@@ -735,6 +722,66 @@ unsafe fn accumulate_pose6_simd_f32(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+use accum_pose_pair_neon as accumulate_pose6_simd_f32;
+
+// Each pair of poses contributes a 6x6 tile. The packed columns are contiguous,
+// but adjacent poses may be separated by velocity and bias columns in H.
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+unsafe fn accum_pose_pair_neon(
+    rows: &[f32],
+    stride: usize,
+    columns: &[usize],
+    n: usize,
+    h: &mut [f32],
+    b: &mut [f32],
+    pi: usize,
+) {
+    use std::arch::aarch64::*;
+    // SAFETY: both callers validate the pose layout and pass six columns of H
+    // and six entries of b starting at pose pi. Each row ends with a residual.
+    unsafe {
+        let add = |dst: *mut f32, (head, tail)| {
+            vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), head));
+            let dst = dst.add(4);
+            vst1_f32(dst, vadd_f32(vld1_f32(dst), tail));
+        };
+        let i = pi * 6;
+        for j in (i..columns.len()).step_by(6) {
+            let zero = (vdupq_n_f32(0.), vdup_n_f32(0.));
+            let mut acc = [zero; 6];
+            let mut rhs = zero;
+            for row in rows.chunks_exact(stride) {
+                let p = row.as_ptr();
+                let head = vld1q_f32(p.add(j));
+                let tail = vld1_f32(p.add(j + 4));
+                // Keep each dot product in row order, with two roundings per row.
+                let accumulate = |(lo, hi), y| {
+                    (
+                        vaddq_f32(lo, vmulq_n_f32(head, y)),
+                        vadd_f32(hi, vmul_n_f32(tail, y)),
+                    )
+                };
+                if i == j {
+                    rhs = accumulate(rhs, *p.add(columns.len()));
+                }
+                for (k, sum) in acc.iter_mut().enumerate() {
+                    *sum = accumulate(*sum, *p.add(i + k));
+                }
+            }
+            if i == j {
+                add(b.as_mut_ptr(), rhs);
+            }
+            // The mirror pass overwrites the upper half of a diagonal tile.
+            let dst = h.as_mut_ptr().add(columns[j]);
+            for (k, sum) in acc.into_iter().enumerate() {
+                add(dst.add(k * n), sum);
+            }
+        }
+    }
+}
+
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
@@ -755,6 +802,10 @@ unsafe fn accumulate_chunk_simd_f32(
             return false;
         };
         if is_pose6_blocked(columns) {
+            #[allow(
+                clippy::chunks_exact_to_as_chunks,
+                reason = "as_chunks changes the x86_64 release loop"
+            )]
             for (pi, pose) in columns.chunks_exact(6).enumerate() {
                 accumulate_pose6_simd_f32(
                     packed,
@@ -828,6 +879,10 @@ fn reduce_pose_panels(
         if !is_pose6_blocked(columns) {
             return false;
         }
+        #[allow(
+            clippy::chunks_exact_to_as_chunks,
+            reason = "as_chunks changes the x86_64 release loop"
+        )]
         for (pi, pose) in columns.chunks_exact(6).enumerate() {
             panels[pose[0]].push((i, pi));
         }

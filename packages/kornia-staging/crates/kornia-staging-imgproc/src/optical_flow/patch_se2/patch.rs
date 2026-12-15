@@ -148,6 +148,10 @@ impl LevelPatch {
     /// Use independent lanes for the three rows to preserve tap order.
     #[inline]
     pub fn increment<P: Pattern>(&self, residual: &[f32]) -> [f32; 3] {
+        #[cfg(target_arch = "aarch64")]
+        if P::SIZE.is_multiple_of(4) {
+            return super::neon::increment(&self.columns[..P::SIZE], &residual[..P::SIZE]);
+        }
         let mut sum = F32x4::ZERO;
         for (&value, &column) in residual[..P::SIZE].iter().zip(&self.columns) {
             sum = sum + column * F32x4::splat(value);

@@ -205,8 +205,11 @@ unsafe fn neon_row(pixels: &[u8], stride: usize, out: &mut [u8], threshold: u8, 
         let bits = vld1q_u8([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
         let mask = |v, t| {
             let passed = vandq_u8(vcgtq_u8(v, t), bits);
-            u32::from(vaddv_u8(vget_low_u8(passed)))
-                | (u32::from(vaddv_u8(vget_high_u8(passed))) << 8)
+            // Collapse each group of eight disjoint bits into one byte.
+            let pairs = vpadd_u8(vget_low_u8(passed), vget_high_u8(passed));
+            let quads = vpadd_u8(pairs, pairs);
+            let bytes = vpadd_u8(quads, quads);
+            u32::from(vget_lane_u16::<0>(vreinterpret_u16_u8(bytes)).to_le())
         };
         let empty = |v| vmaxvq_u8(v) == 0;
         score_blocks!(
@@ -432,15 +435,16 @@ impl CpuCornerScan {
         let tile = &mut self.tile;
         // Centre lanes start at offset one to allow one horizontal filter
         // neighbour on each side. Padding is never eligible for selection.
-        let lanes = (cell - 4).next_multiple_of(32);
-        let stride = lanes + 6;
-        tile.pixels.resize(cell * stride, 0);
-        tile.raw.resize(lanes, 0);
         let block = if cfg!(target_arch = "aarch64") && simd {
             16
         } else {
             32
         };
+        // A 50px cell needs 46 scores including neighbours, or three NEON blocks.
+        let lanes = (cell - 4).next_multiple_of(block);
+        let stride = lanes + 6;
+        tile.pixels.resize(cell * stride, 0);
+        tile.raw.resize(lanes, 0);
         tile.masks.resize(lanes / block, 0);
         tile.scores.resize((cell - 4) * (cell - 4), 0);
         for (idx, slot) in out.iter_mut().enumerate() {
@@ -604,14 +608,27 @@ fn default_selector_matches_band_winners() {
         detect_keypoints_with_cells, CellGrid, CellMasks, CenteredCellConfig,
         CenteredCellKeypoints, DetectorScratch,
     };
-    for (width, cell, contrast) in [
-        (799, 50, 255),
-        (800, 50, 31),
-        (837, 37, 255),
-        (801, 15, 63),
-        (850, 50, 255),
+    let height = 150;
+    let centered =
+        |width, cell, contrast| (width, CellGrid::new(width, height, cell).unwrap(), contrast);
+    // Exercise a partial last column and row even on CPU-only targets.
+    let overhanging = CellGrid {
+        cell: 50,
+        x_start: 20,
+        x_stop: 170,
+        y_start: 10,
+        y_stop: 110,
+        columns: 4,
+        rows: 3,
+    };
+    for (width, grid, contrast) in [
+        centered(799, 50, 255),
+        centered(800, 50, 31),
+        centered(837, 37, 255),
+        centered(801, 15, 63),
+        centered(850, 50, 255),
+        (200, overhanging, 255),
     ] {
-        let height = 150;
         let mut seed = 73u32;
         let pixels: Vec<u8> = (0..width * height)
             .map(|_| {
@@ -619,7 +636,6 @@ fn default_selector_matches_band_winners() {
                 (seed >> 24) as u8 & contrast
             })
             .collect();
-        let grid = CellGrid::new(width, height, cell).unwrap();
         let select = CellSelect {
             grid,
             threshold: 5,
