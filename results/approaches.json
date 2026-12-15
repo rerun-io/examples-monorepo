@@ -145,13 +145,13 @@
     "p95_ms": 3.8,
     "p50_ms_with_slam": 3.52,
     "p95_ms_with_slam": 4.27,
-    "abs_rel_vs_vio": 0.2994,
-    "vio_med_err_cm": 15.75,
-    "vs_ffs_d125": 0.4913,
+    "abs_rel_vs_vio": 0.2259,
+    "vio_med_err_cm": 12.42,
+    "vs_ffs_d125": 0.4401,
     "peak_cpu_c": 95.4,
     "peak_gpu_c": 86.0,
-    "verdict": "Branch B speed/power winner (237 fps concurrent; 46% duty power_saver); needs >2.2k pretraining",
-    "note": "0.15M params, 580 KB W8A8 ctx, 0 spill. Real K1 hardware: 256.66 fps alone, 236.69 fps concurrent w/ SLAM (215.7 Hz, 2.518 mm drift); power_saver SVS @ 60 fps paced = 7.74 ms (46% NPU duty) w/ SLAM 256-289 Hz (logs/task-1070,1082). Accuracy (x86 HTP sim) after 25ep TartanAir from-scratch QAT: 15.75 cm VIO (1.046x scale)."
+    "verdict": "Branch B speed/power winner (237 fps concurrent; 46% duty power_saver; 12.42 cm VIO in V2 W8A8)",
+    "note": "0.15M params, 0.58-0.67 MB W8A8 ctx, 0 spill. Real K1 hardware (measured before 22:47): 256.66 fps alone, 236.69 fps concurrent w/ SLAM (215.7 Hz, 2.518 mm drift); power_saver SVS @ 60 fps paced = 7.74 ms (46% NPU duty) w/ SLAM 256-289 Hz (logs/task-1070,1082). Accuracy (x86 HTP sim on pablo-ubuntu) after V2 ep31 (vflip + 85% mono + occlusion + per-channel param_sqnr): 12.42 cm VIO (down -3.33 cm from ep25 15.75 cm, within 0.80 cm of Native FP16!)."
   },
   {
     "approach": "ZipStereo-S (544x448 Native FP16, QARepBlock + D=32)",
@@ -162,10 +162,10 @@
     "fps": 79.12,
     "p50_ms": 11.96,
     "p95_ms": 12.61,
-    "abs_rel_vs_vio": 0.1834,
-    "vio_med_err_cm": 11.85,
-    "vs_ffs_d125": 0.5864,
-    "verdict": "Branch B zero-quant FP16 proof (79.1 fps K1 HW; 11.85 cm VIO from 0.15M / 2.2k pairs)",
+    "abs_rel_vs_vio": 0.2161,
+    "vio_med_err_cm": 11.62,
+    "vs_ffs_d125": 0.4431,
+    "verdict": "Branch B zero-quant FP16 proof (79.1 fps K1 HW; 11.62 cm VIO from 0.15M / 2.2k pairs)",
     "note": "927 KB FP16 ctx, 0 spill; 79.12 fps standalone full-res on K1 HTP (logs/task-1070). Zero-shot x86 HTP FP16 sim after 19ep TartanAir matches PyTorch FP32 to 0.00 cm (11.85 cm VIO, 1.0082x scale, 77.7% VIO d<1.25)."
   },
   {

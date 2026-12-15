@@ -1,9 +1,9 @@
 {
-  "updated_cst": "2026-12-15 01:55 CST",
-  "elapsed_min": 300,
+  "updated_cst": "2026-12-15 02:48 CST",
+  "elapsed_min": 353,
   "budget_min": 480,
-  "phase": "Safe-run Protocol, Morning Harness, Fixed RRD (Verified in Rerun 0.46.1), ZipDepth v1 Log, and Per-Channel + Param-SQNR Breakthrough (4.88 cm Zero-Shot)",
-  "k1_health": "OFF-ROBOT SINCE 22:47 CST (zero K1/X5 access; Spark quiet window honored, GPU 0%; dl-server 62 GB free >= 60 GB floor; future x86 HTP sim routed to pablo-alienware/pablo-ubuntu)",
+  "phase": "FINAL OFF-ROBOT SYNTHESIS COMPLETE — Safe-run Protocol & Morning Harness, Per-Channel+SQNR Breakthrough (4.88 cm), V2 Multi-Res & ZipStereo-S V2 (12.4 cm @ 237 fps), Fixed RRD & Hero Visuals Verified",
+  "k1_health": "OFF-ROBOT SINCE 22:47 CST (zero K1/X5 access; Spark quiet window honored, GPU 0%; pablo-ubuntu cleaned & 27 GB free; pablo-dl-server 66 GB free >= 60 GB floor)",
   "gate": {
     "k1_stereo_dev_gate": "PASS (lint, pyrefly 0 errors, vulture, 33/33 pytest-beartype incl. k1_safe_harness & make_qnn_configs)",
     "monorepo_ci": "PASS (repo ruff, 493/493 ci/tests, pixi lock --check)",
@@ -15,8 +15,9 @@
     "replay_60fps_concurrent_max_quality_k1_hw": "LAS2-S 544x448 W8A8 pct9995+CLE+out16 on K1 HTP v73 (measured before 22:47): 60.44 fps concurrent replay, 96.1% d<1.25 vs 5090 FP32, 8.21 cm VIO [logs/task-546]",
     "branch_a_zero_shot_htpsim": "LAS2-S Stock W8A8 per-channel + param_sqnr + CLE + head16 [0..128 px] (cal=10 unlabeled stand75 -> ZERO-SHOT daytime_k1, 9.13 MB, 0 spill, x86 HTP sim): 4.88 cm VIO (beats 5090 FFS 5.1 cm!), 0.9954x scale, 97.35% vs 5090 FP32 (0.0398 abs-rel), 89.63% on stand75; K1 fps pending morning safe-run",
     "branch_a_zero_k1_htpsim": "LAS2-S Stock W8A8 per-channel + param_sqnr + CLE + head16 [0..128 px] (100% ZERO-K1 ta20 cal, 9.12 MB, 0 spill, x86 HTP sim): 5.24 cm VIO (0.9959x scale), 89.13% VIO d<1.25, 97.29% vs 5090 FP32, 94.61% vs FFS, 89.34% on unseen stand75; K1 fps pending morning safe-run",
+    "branch_a_in_qat_v2_htpsim": "LAS2-S IN-QAT V2 Multi-Res ep4 + head16 (85% mono, 25% stock anchor, cal=stand75, x86 HTP sim on pablo-ubuntu): 94.86% FFS d<1.25 (+0.65% above 5090 FP32 LAS2-S!), 90.51% stand75 (zero 128 px hallucinations), 6.19 cm VIO",
     "branch_b_multires_htpsim": "LAS2-S Mul+ReduceSum + per-channel + param_sqnr + head16 [0..128 px] (100% zero-K1 ta20 cal, x86 HTP sim): 448x352 (8.66 MB) = 5.98 cm VIO (95.52% vs FP32); 384x320 (8.57 MB) = 7.07 cm VIO (94.64% vs FP32); K1 fps pending morning safe-run",
-    "branch_b_speed_power_k1_hw": "ZipStereo-S 544x448 W8A8 on K1 HTP v73 (measured before 22:47): 256.66 fps standalone (3.35 ms), 236.69 fps concurrent w/ SLAM (215.7 Hz), 7.74 ms (46% NPU duty) in power_saver SVS @ 60 fps [logs/task-1070,1082]; Native FP16 79.12 fps (11.85 cm VIO)",
+    "branch_b_speed_power_k1_hw": "ZipStereo-S 544x448 W8A8 on K1 HTP v73 (measured before 22:47): 256.66 fps standalone (3.35 ms), 236.69 fps concurrent w/ SLAM (215.7 Hz), 7.74 ms (46% NPU duty) in power_saver SVS @ 60 fps [logs/task-1070,1082]; V2 ep31 W8A8 = 12.42 cm VIO (-3.33 cm vs ep25, within 0.80 cm of Native FP16 11.62 cm @ 79.12 fps K1 HW)",
     "zipdepth_prompt_v1_to_v3_k1_hw": "ZipDepthPrompt 544x448 W8A8 on K1 HTP v73 (measured before 22:47): v1 59.332 ms [logs/step-982_zdp_v1_k1_htp.log] -> v3 9.145 ms (6.49x speedup) [logs/task-1041]"
   }
 }
