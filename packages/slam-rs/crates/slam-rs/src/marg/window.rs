@@ -509,7 +509,14 @@ pub(crate) fn marginalize_with_scratch<S: Scalar>(
     // This ordering's blocks were proven frozen before the first mutation
     // (`check_prior_blocks_linearized`, and above for the last state).
     let delta: DVector<S> = estimator.compute_delta(&marg_data.order)?;
-    subtract_h_delta(&mut marg_data.b, &marg_data.h, &delta);
+    // The stacked residual is dead after reduction.
+    scratch.residual.resize(marg_data.b.len(), S::zero());
+    subtract_h_delta(
+        &mut marg_data.b,
+        &marg_data.h,
+        &delta,
+        &mut scratch.residual,
+    );
 
     Ok(MarginalizeOutput {
         aom,
@@ -529,7 +536,12 @@ pub(crate) fn marginalize_with_scratch<S: Scalar>(
 /// width check above matched `h` against. Clamping the extents instead would
 /// turn a shape that does not close into a *partial* re-anchoring, which is a
 /// prior that is quietly wrong rather than one that is refused.
-fn subtract_h_delta<S: Scalar>(b: &mut DVector<S>, h: &DMatrix<S>, delta: &DVector<S>) {
+fn subtract_h_delta<S: Scalar>(
+    b: &mut DVector<S>,
+    h: &DMatrix<S>,
+    delta: &DVector<S>,
+    acc: &mut [S],
+) {
     debug_assert_eq!(b.nrows(), h.nrows());
     debug_assert_eq!(delta.nrows(), h.ncols());
     let rows = h.nrows();
@@ -538,7 +550,7 @@ fn subtract_h_delta<S: Scalar>(b: &mut DVector<S>, h: &DMatrix<S>, delta: &DVect
     // `j = 0..cols` summation order per row.
     let h_slice = h.as_slice();
     let d_slice = delta.as_slice();
-    let mut acc: Vec<S> = vec![S::zero(); rows];
+    acc.fill(S::zero());
     for j in 0..cols {
         let dj = d_slice[j];
         let col = &h_slice[j * rows..(j + 1) * rows];
@@ -546,7 +558,7 @@ fn subtract_h_delta<S: Scalar>(b: &mut DVector<S>, h: &DMatrix<S>, delta: &DVect
             *a += hij * dj;
         }
     }
-    for (bi, ai) in b.as_mut_slice().iter_mut().zip(&acc) {
+    for (bi, ai) in b.as_mut_slice().iter_mut().zip(acc.iter()) {
         *bi -= *ai;
     }
 }

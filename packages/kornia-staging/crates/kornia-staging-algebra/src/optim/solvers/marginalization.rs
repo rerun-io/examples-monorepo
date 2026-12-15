@@ -85,16 +85,24 @@ fn active_span(
 
 #[inline]
 fn nz_span<S: Scalar>(slice: &[S]) -> (usize, usize) {
-    match slice.iter().position(|&v| v != S::zero()) {
-        None => (slice.len(), 0),
-        Some(first) => (
-            first,
-            slice
-                .iter()
-                .rposition(|&v| v != S::zero())
-                .map_or(0, |i| i + 1),
-        ),
+    // A branch per zero is costly for tall stacks with empty camera blocks.
+    let empty = |block: &[S]| block.iter().fold(true, |zero, &v| zero & (v == S::zero()));
+    let mut lo = 0;
+    let mut hi = slice.len();
+    while hi - lo >= 16 && empty(&slice[lo..lo + 16]) {
+        lo += 16;
     }
+    while hi - lo >= 16 && empty(&slice[hi - 16..hi]) {
+        hi -= 16;
+    }
+    let Some(first) = slice[lo..hi].iter().position(|&v| v != S::zero()) else {
+        return (slice.len(), 0);
+    };
+    lo += first;
+    while slice[hi - 1] == S::zero() {
+        hi -= 1;
+    }
+    (lo, hi)
 }
 
 #[inline]
@@ -284,6 +292,50 @@ impl<S: Scalar> ReducedSystem<S> {
     }
 }
 
+// Reuse the QR kernel's eight-lane order for both norms. Both divisions
+// matter near the rank threshold, so neither can become a reciprocal multiply.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+unsafe fn make_axis_f32(column: &[f32], axis: &mut [f32]) -> (bool, f32) {
+    use crate::linalg::qr::dot8_simd_f32;
+    let n = column.len();
+    let squared = dot8_simd_f32(column.as_ptr(), column.as_ptr(), n);
+    let norm = squared.sqrt();
+    let signed = if column[0] >= 0. { norm } else { -norm };
+    let factor = (squared + column[0].abs() * norm) * 2.;
+    if factor == 0. {
+        return (false, signed);
+    }
+    let scale = factor.sqrt();
+    axis[0] = (column[0] + signed) / scale;
+    for (a, &v) in axis[1..n].iter_mut().zip(&column[1..]) {
+        *a = v / scale;
+    }
+    let scale = dot8_simd_f32(axis.as_ptr(), axis.as_ptr(), n).sqrt();
+    for a in &mut axis[..n] {
+        *a /= scale;
+    }
+    (true, -signed)
+}
+
+#[inline]
+fn make_axis<S: Scalar>(column: &[S], axis: &mut [S]) -> (bool, S) {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[allow(unsafe_code)]
+    if crate::linalg::simd::has_f32_simd::<S>() {
+        // SAFETY: the SIMD predicate checks the scalar type and ISA.
+        let axis = &mut axis[..column.len()];
+        unsafe {
+            let col = std::slice::from_raw_parts(column.as_ptr().cast(), column.len());
+            let out = std::slice::from_raw_parts_mut(axis.as_mut_ptr().cast(), axis.len());
+            let (active, beta) = make_axis_f32(col, out);
+            return (active, S::from_literal(f64::from(beta)));
+        }
+    }
+    make_householder_unchecked(column, axis)
+}
+
 fn reduce_stacked<S: Scalar>(
     q2jp: &mut DMatrix<S>,
     q2r: &mut DVector<S>,
@@ -376,7 +428,7 @@ fn reduce_stacked<S: Scalar>(
                 rows
             };
             let remaining_rows = end - base;
-            let (h_coeff, beta) = make_householder_unchecked(
+            let (h_coeff, beta) = make_axis(
                 &q2jp.as_slice()[k * rows + base..k * rows + end],
                 &mut essential,
             );
@@ -450,20 +502,19 @@ fn reduce_stacked<S: Scalar>(
     }
 
     let keep_valid_rows: usize = (total_rank - marg_rank).max(1);
-    let mut h: DMatrix<S> = DMatrix::zeros(keep_valid_rows, keep_size);
-    let mut b: DVector<S> = DVector::zeros(keep_valid_rows);
-    // Copy contiguous column slices. If marginalization consumed all
-    // rows, the minimum output row stays zero.
-    let count = keep_valid_rows.min(rows - marg_rank);
-    if count != 0 {
-        for j in 0..keep_size {
-            let start = (marg_size + j) * rows + marg_rank;
-            h.column_mut(j).as_mut_slice()[..count]
-                .copy_from_slice(&q2jp.as_slice()[start..start + count]);
-        }
-        b.as_mut_slice()[..count].copy_from_slice(&q2r.as_slice()[marg_rank..marg_rank + count]);
+    if marg_rank == rows {
+        return Ok(ReducedSystem {
+            h: DMatrix::zeros(1, keep_size),
+            b: DVector::zeros(1),
+        });
     }
-
+    // Every output cell is overwritten, including the rank-zero sentinel row.
+    let mut data = Vec::with_capacity(keep_valid_rows * keep_size);
+    for col in q2jp.as_slice()[marg_size * rows..].chunks_exact(rows) {
+        data.extend_from_slice(&col[marg_rank..marg_rank + keep_valid_rows]);
+    }
+    let h = DMatrix::from_vec(keep_valid_rows, keep_size, data);
+    let b = DVector::from_column_slice(&q2r.as_slice()[marg_rank..marg_rank + keep_valid_rows]);
     Ok(ReducedSystem { h, b })
 }
 
@@ -489,6 +540,26 @@ mod tests {
             assert_eq!(result.h.shape(), (1, 1));
             assert_eq!(result.h.as_slice(), [0.0]);
             assert_eq!(result.b.as_slice(), [0.0]);
+        }
+    }
+
+    #[test]
+    fn zero_padding_preserves_the_reduced_prior() {
+        let (keep, marg) = index_sets(&[0, 2, 3, 4, 6, 7], &[1, 5]);
+        let reduce = |rows| {
+            let h = DMatrix::from_fn(rows, 8, |r, c| {
+                if (c * 8..c * 8 + 24).contains(&r) {
+                    ((r * 13 + c * 3) % 17) as f32 - 8.
+                } else {
+                    0.
+                }
+            });
+            let b = DVector::from_fn(rows, |r, _| if r < 80 { r as f32 } else { 0. });
+            marginalize(h, b, &keep, &marg).unwrap()
+        };
+        let prior = reduce(96);
+        for rows in 97..=113 {
+            assert_eq!(reduce(rows), prior);
         }
     }
 

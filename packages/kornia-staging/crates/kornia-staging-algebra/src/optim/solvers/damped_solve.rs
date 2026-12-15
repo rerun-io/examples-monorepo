@@ -106,6 +106,46 @@ unsafe fn update_panel(a: *mut f64, n: usize, j: usize) {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn update_panel(a: *mut f64, n: usize, j: usize) {
+    use std::arch::aarch64::*;
+    // Share each pivot across four columns. Eight rows keep 16 independent
+    // accumulators in registers without changing the subtraction order.
+    let cols: [_; 4] = std::array::from_fn(|t| a.add((j + t) * n));
+    let mut row = j;
+    while row + 8 <= n {
+        let mut acc =
+            cols.map(|col| std::array::from_fn::<_, 4, _>(|i| vld1q_f64(col.add(row + 2 * i))));
+        for k in 0..j {
+            let src = a.add(k * n);
+            let x: [_; 4] = std::array::from_fn(|i| vld1q_f64(src.add(row + 2 * i)));
+            for (t, col) in acc.iter_mut().enumerate() {
+                let c = vdupq_n_f64(*src.add(j + t));
+                for (v, x) in col.iter_mut().zip(x) {
+                    *v = vsubq_f64(*v, vmulq_f64(c, x));
+                }
+            }
+        }
+        for (col, values) in cols.into_iter().zip(acc) {
+            for (i, v) in values.into_iter().enumerate() {
+                vst1q_f64(col.add(row + 2 * i), v);
+            }
+        }
+        row += 8;
+    }
+    for k in 0..j {
+        let src = a.add(k * n);
+        for (t, col) in cols.iter().enumerate() {
+            let c = *src.add(j + t);
+            for i in row..n {
+                *col.add(i) -= c * *src.add(i);
+            }
+        }
+    }
+}
+
 #[allow(unsafe_code)]
 #[inline(always)]
 fn cholesky_solve_body<const USE_SIMD: bool>(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
@@ -113,18 +153,18 @@ fn cholesky_solve_body<const USE_SIMD: bool>(a: &mut [f64], rhs: &mut [f64], n: 
     let (ap, rp) = (a.as_mut_ptr(), rhs.as_mut_ptr());
     // SAFETY: bounds `n * n` and `n` are asserted above; all offsets stay in `0..n*n` / `0..n`.
     unsafe {
-        #[cfg(target_arch = "x86_64")]
+        #[allow(unused_mut)]
         let mut first_pivot = 0;
-        #[cfg(not(target_arch = "x86_64"))]
-        let first_pivot = 0;
+        #[cfg(target_arch = "aarch64")]
+        let panels = USE_SIMD && n >= 32;
         #[cfg(target_arch = "x86_64")]
         let panels = USE_SIMD && n >= 32 && std::is_x86_feature_detected!("avx512f");
         for j in 0..n {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if panels && j % 4 == 0 && j > 0 {
                 first_pivot = 0;
                 if j + 4 <= n {
-                    // SAFETY: AVX-512F detected above, n >= 32, j..j+4 in range.
+                    // SAFETY: NEON or detected AVX-512F, n >= 32, j..j+4 in range.
                     update_panel(ap, n, j);
                     first_pivot = j;
                 }
@@ -203,6 +243,13 @@ unsafe fn cholesky_solve_avx2(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool 
     cholesky_solve_body::<true>(a, rhs, n)
 }
 
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn cholesky_solve_neon(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
+    cholesky_solve_body::<true>(a, rhs, n)
+}
+
 #[inline]
 fn cholesky_solve_in_place(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -212,8 +259,10 @@ fn cholesky_solve_in_place(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
         return unsafe { cholesky_solve_avx2(a, rhs, n) };
     }
     #[cfg(target_arch = "aarch64")]
-    {
-        cholesky_solve_body::<true>(a, rhs, n)
+    #[allow(unsafe_code)]
+    // SAFETY: NEON is part of the AArch64 baseline.
+    unsafe {
+        cholesky_solve_neon(a, rhs, n)
     }
     #[cfg(not(target_arch = "aarch64"))]
     cholesky_solve_body::<false>(a, rhs, n)
@@ -293,6 +342,34 @@ unsafe fn scale_lower_f32(h: *const f32, scales: &[f64], lower: &mut [f64]) {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn scale_lower_f32(h: *const f32, scales: &[f64], lower: &mut [f64]) {
+    use std::arch::aarch64::*;
+    let n = scales.len();
+    for col in 0..n {
+        let inv = 1.0 / scales[col];
+        let mut row = col + 1;
+        while row + 2 <= n {
+            let a = vcvt_f64_f32(vld1_f32(h.add(col * n + row)));
+            let upper = h.add(row * n + col);
+            let b = vcvt_f64_f32(vset_lane_f32::<1>(*upper.add(n), vdup_n_f32(*upper)));
+            let sym = vmulq_f64(vaddq_f64(a, b), vdupq_n_f64(0.5));
+            let x = vdivq_f64(
+                vmulq_f64(sym, vdupq_n_f64(inv)),
+                vld1q_f64(scales.as_ptr().add(row)),
+            );
+            vst1q_f64(lower.as_mut_ptr().add(col * n + row), x);
+            row += 2;
+        }
+        if row < n {
+            let sym = 0.5 * (f64::from(*h.add(col * n + row)) + f64::from(*h.add(row * n + col)));
+            lower[col * n + row] = sym * inv / scales[row];
+        }
+    }
+}
+
 fn scaled_cholesky<S: Scalar>(
     h_slice: &[S],
     b_slice: &[S],
@@ -332,7 +409,15 @@ fn scaled_cholesky<S: Scalar>(
     } else {
         scale(lower);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
+        // SAFETY: checked square f32 input, NEON is baseline on AArch64.
+        unsafe { scale_lower_f32(h_slice.as_ptr().cast(), inv_scales, lower) };
+    } else {
+        scale(lower);
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     scale(lower);
     if !cholesky_solve_in_place(lower, rhs, size) {
         return false;
@@ -414,7 +499,7 @@ mod tests {
     use super::*;
     #[test]
     fn scaled_f32_solve_matches_widened_inputs_across_vector_tails() {
-        for n in 31..=40 {
+        for n in (15..=19).chain(31..=40).chain(63..=67) {
             // Unequal triangles exercise symmetrization. A power of two keeps
             // the damping product identical before and after widening.
             let h = DMatrix::from_fn(n, n, |i, j| {

@@ -127,6 +127,7 @@ pub struct LandmarkDatabase<S: Scalar> {
     /// Sorted by `LandmarkId`; `index` maps an id to a position here.
     kpts: Vec<Landmark<S>>,
     index: BTreeMap<LandmarkId, usize>,
+    camera_groups: Vec<(TimeCamId, BTreeSet<LandmarkId>)>,
     observations: BTreeMap<TimeCamId, BTreeMap<TimeCamId, BTreeSet<LandmarkId>>>,
 }
 
@@ -142,6 +143,7 @@ impl<S: Scalar> LandmarkDatabase<S> {
         Self {
             kpts: Vec::new(),
             index: BTreeMap::new(),
+            camera_groups: Vec::new(),
             observations: BTreeMap::new(),
         }
     }
@@ -212,25 +214,48 @@ impl<S: Scalar> LandmarkDatabase<S> {
         Ok(())
     }
 
-    /// Merge one camera's sorted tracks with the sorted landmark vector.
-    /// The cursor belongs to this camera and starts at zero.
-    pub(crate) fn observe_sorted(
+    pub(crate) fn observe_camera(
         &mut self,
-        cursor: &mut usize,
         target: TimeCamId,
-        id: LandmarkId,
-        pixel: Vector2<S>,
-    ) -> Option<FrameId> {
-        while self.kpts.get(*cursor).is_some_and(|lm| lm.id < id) {
-            *cursor += 1;
+        tracks: impl Iterator<Item = (LandmarkId, Vector2<S>)>,
+        seen: &mut [bool],
+        counts: &mut BTreeMap<FrameId, usize>,
+    ) -> usize {
+        // Sorted tracks and landmarks let us skip the id index. Grouping by host
+        // avoids two tree searches for every pixel in the same image pair.
+        let groups = &mut self.camera_groups;
+        let mut cursor = 0;
+        let mut connected = 0;
+        for (id, pixel) in tracks {
+            while self.kpts.get(cursor).is_some_and(|lm| lm.id < id) {
+                cursor += 1;
+            }
+            let Some(lm) = self.kpts.get_mut(cursor) else {
+                break;
+            };
+            if lm.id != id {
+                continue;
+            }
+            seen[cursor] = true;
+            connected += 1;
+            lm.obs.insert(target, pixel);
+            let host = lm.host_kf_id;
+            if let Some((_, ids)) = groups.iter_mut().rev().find(|(h, _)| *h == host) {
+                ids.insert(id);
+            } else {
+                groups.push((host, BTreeSet::from([id])));
+            }
         }
-        let lm = self.kpts.get(*cursor)?;
-        if lm.id != id {
-            return None;
+        for (host, mut ids) in groups.drain(..) {
+            *counts.entry(host.frame_id).or_default() += ids.len();
+            let targets = self.observations.entry(host).or_default();
+            if let Some(existing) = targets.get_mut(&target) {
+                existing.append(&mut ids);
+            } else {
+                targets.insert(target, ids);
+            }
         }
-        let host = lm.host_kf_id.frame_id;
-        self.add_observation_at(*cursor, target, pixel);
-        Some(host)
+        connected
     }
 
     fn add_observation_at(&mut self, at: usize, tcid_target: TimeCamId, pos: Vector2<S>) {
@@ -357,16 +382,29 @@ impl<S: Scalar> LandmarkDatabase<S> {
         states_to_marg_all: &BTreeSet<FrameId>,
         lost_landmarks: Option<&BTreeSet<LandmarkId>>,
     ) {
+        // Both lists are ordered, so each lost id is visited at most once.
+        let mut lost = lost_landmarks.into_iter().flatten().copied().peekable();
+        let single = if poses_to_marg.is_empty()
+            && kfs_to_marg.is_empty()
+            && states_to_marg_all.len() == 1
+        {
+            states_to_marg_all.first().copied()
+        } else {
+            None
+        };
         self.retain_observations(
             |target| {
                 let fid: FrameId = target.frame_id;
+                if let Some(only) = single {
+                    return fid != only;
+                }
                 !(poses_to_marg.contains(&fid)
                     || states_to_marg_all.contains(&fid)
                     || kfs_to_marg.contains(&fid))
             },
             |host, lm_id| {
-                kfs_to_marg.contains(&host.frame_id)
-                    || lost_landmarks.is_some_and(|lost| lost.contains(&lm_id))
+                while lost.next_if(|id| *id < lm_id).is_some() {}
+                lost.peek() == Some(&lm_id) || kfs_to_marg.contains(&host.frame_id)
             },
         );
     }
@@ -392,7 +430,7 @@ impl<S: Scalar> LandmarkDatabase<S> {
     fn retain_observations(
         &mut self,
         keep_obs: impl Fn(TimeCamId) -> bool,
-        drop_lm: impl Fn(TimeCamId, LandmarkId) -> bool,
+        mut drop_lm: impl FnMut(TimeCamId, LandmarkId) -> bool,
     ) {
         let observations: &mut BTreeMap<TimeCamId, BTreeMap<TimeCamId, BTreeSet<LandmarkId>>> =
             &mut self.observations;

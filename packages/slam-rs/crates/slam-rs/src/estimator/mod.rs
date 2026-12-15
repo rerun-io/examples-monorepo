@@ -135,6 +135,7 @@ pub struct SqrtKeypointVio<S: Scalar> {
     /// snapshot is the window's only view.
     pub(crate) ba: BundleAdjustmentBase<S>,
 
+    seen_landmarks: Vec<bool>,
     /// `prev_frame`, the frameset the last `measure` consumed.
     prev_frame: Option<Arc<FlowObservations>>,
     /// `take_kf`, true at construction so the first frame is a
@@ -386,6 +387,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
         Ok(Self {
             ba,
+            seen_landmarks: Vec::new(),
             prev_frame: None,
             take_kf: true,
             frames_after_kf: 0,
@@ -765,20 +767,18 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         // Merge each camera’s sorted tracks with the hosted landmarks.
         let mut connected: Vec<usize> = vec![0; num_cams];
         let mut num_points_connected: BTreeMap<FrameId, usize> = BTreeMap::new();
+        self.seen_landmarks.clear();
+        self.seen_landmarks
+            .resize(self.ba.lmdb.num_landmarks(), false);
         for (cam_id, keypoints) in frame.cameras.iter().enumerate() {
-            let tcid_target = TimeCamId::new(frame.t_ns, cam_id);
-            let mut cursor = 0;
-            for (&kpt_id, pos) in keypoints {
-                if let Some(host) = self.ba.lmdb.observe_sorted(
-                    &mut cursor,
-                    tcid_target,
-                    LandmarkId::from(kpt_id),
-                    cast_pixel::<S>(pos),
-                ) {
-                    *num_points_connected.entry(host).or_insert(0) += 1;
-                    connected[cam_id] += 1;
-                }
-            }
+            connected[cam_id] = self.ba.lmdb.observe_camera(
+                TimeCamId::new(frame.t_ns, cam_id),
+                keypoints
+                    .iter()
+                    .map(|(&id, pos)| (id.into(), cast_pixel::<S>(pos))),
+                &mut self.seen_landmarks,
+                &mut num_points_connected,
+            );
         }
         let unconnected = frame
             .cameras
@@ -843,9 +843,14 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 .cameras
                 .iter()
                 .map(|cam| {
+                    let mut landmarks = self.ba.lmdb.landmarks().iter().peekable();
                     cam.keys()
                         .copied()
-                        .filter(|&id| !self.ba.lmdb.landmark_exists(id.into()))
+                        .filter(|&id| {
+                            let id = LandmarkId::from(id);
+                            while landmarks.next_if(|lm| lm.id < id).is_some() {}
+                            landmarks.peek().is_none_or(|lm| lm.id != id)
+                        })
                         .collect()
                 })
                 .collect();
@@ -866,7 +871,20 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             0
         };
 
-        let lost_landmarks: BTreeSet<LandmarkId> = self.lost_landmarks(&frame);
+        let lost_landmarks: BTreeSet<LandmarkId> = if took_keyframe {
+            // Triangulation can insert landmarks anywhere in the sorted vector.
+            self.lost_landmarks(&frame)
+        } else if self.config.vio_marg_lost_landmarks {
+            self.ba
+                .lmdb
+                .landmarks()
+                .iter()
+                .zip(&self.seen_landmarks)
+                .filter_map(|(lm, &seen)| (!seen).then_some(lm.id))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
 
         let num_lost_landmarks = lost_landmarks.len();
 
