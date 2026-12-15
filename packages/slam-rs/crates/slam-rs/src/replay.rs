@@ -498,6 +498,15 @@ fn must_not_access_private_raw_field(map: &MapResult, run: &ReplayRun) {
     let _ = map.reanchor(&run.raw);
 }
 ```
+
+```compile_fail,E0599
+use slam_rs::backend::MapResult;
+use slam_rs::replay::ReplayRun;
+
+fn must_not_leak_slice_via_iter(map: &MapResult, run: &ReplayRun) {
+    let _ = map.reanchor(run.published().iter().as_slice());
+}
+```
 "#
 )]
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -525,7 +534,9 @@ impl PublishedPoses {
         self.0.last()
     }
 
-    pub fn iter(&self) -> std::slice::Iter<'_, (i64, [f64; 7])> {
+    pub fn iter(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &(i64, [f64; 7])> + DoubleEndedIterator + '_ {
         self.0.iter()
     }
 
@@ -566,13 +577,13 @@ pub enum ReplayAnchorError {
 
 /// Estimator-frame bookkeeping for the active mono `Vio` epoch.
 ///
-/// `MonoRecovery` filters and transforms `ReplayRun::raw` after `Vio` has already
+/// `MonoRecovery` filters and transforms [`ReplayRun::published`] after `Vio` has already
 /// tracked a frame and submitted any keyframe stamp to `MapBackend` (withholding
 /// poses during IMU shocks without resetting `Vio`, clamping stationary
 /// translations, or resetting `Vio` into a new world frame). Re-anchoring must
 /// compute `T_opt · T_raw⁻¹` against the active `Vio` epoch's unmodified
 /// estimator poses so every map keyframe has its raw pose in the map's world
-/// frame, then apply the resulting rigid corrections onto `ReplayRun::raw`.
+/// frame, then apply the resulting rigid corrections onto [`ReplayRun::published`].
 #[cfg(feature = "backend")]
 #[derive(Debug, Default)]
 struct MonoReanchorEpoch {
