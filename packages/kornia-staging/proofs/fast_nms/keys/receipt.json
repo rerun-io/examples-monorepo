@@ -16987,7 +16987,7 @@
             "sha256": "8924c5504231675f10e42dc879b3f80473600c248bed4b6eb3066a590941d071"
           },
           {
-            "sha256": "7643bdba19a54fcc0fc452b72aa6ff12421c4614420a708358a16b02789cd091"
+            "sha256": "98d4afe18f8b8f77cae69ef1cac6ce035e98d65f0b857ded715e96281049e3f9"
           },
           {
             "sha256": "2bdc4ed9246d3d80c88e68182a2183308de3158ab72efcbb22b66a865251be04"
@@ -27093,16 +27093,16 @@
     "sysrootPinsSha256": "3e113cb21784c0c5f7371b93614825fe1eaec23df1b80cd49d0f8144061bbf0b",
     "theorem": "Proof.verify",
     "timingMs": {
-      "conRon": 4916,
-      "exportExpected": 1377,
-      "exportProof": 4401,
-      "initPrimitives": 1884,
+      "conRon": 1991,
+      "exportExpected": 534,
+      "exportProof": 1415,
+      "initPrimitives": 302,
       "nanoda": 0,
       "paranoidQuorum": 0,
-      "rustCompare": 1105,
-      "sysrootPins": 1085,
-      "targetConsts": 18,
-      "total": 13317
+      "rustCompare": 493,
+      "sysrootPins": 509,
+      "targetConsts": 2,
+      "total": 4525
     },
     "toolchain": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
   },
@@ -27362,9 +27362,9 @@
   "status": "selected_unit_verified",
   "taint_reasons": [],
   "timing_ms": {
-    "capture": 491,
-    "proof_and_audit": 66357,
-    "total": 66908
+    "capture": 197,
+    "proof_and_audit": 25963,
+    "total": 26183
   },
   "toolchain_identity": {
     "sha256_locked": [
