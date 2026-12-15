@@ -1,0 +1,40 @@
+[project]
+name = "k1-splat"
+version = "0.1.0"
+description = "Real-time stereo Gaussian splatting SLAM on Brush (wgpu/Vulkan) for Booster K1"
+authors = [{name = "Pablo Vela", email = "pablovela5620@gmail.com"}]
+requires-python = ">=3.12"
+dependencies = []
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 150
+
+[tool.ruff.lint]
+select = ["E", "F", "UP", "B", "SIM", "I"]
+ignore = [
+    "E501",
+    "F722",
+    "F821",
+    "UP037",
+    "UP040",
+]
+
+[tool.vulture]
+paths = ["k1_splat", "tests", "tools"]
+exclude = ["*/.pixi/*", "*/__pycache__/*", "*/build/*", "*/dist/*", "*/.ruff_cache/*"]
+sort_by_size = true
+min_confidence = 80
+
+[tool.pytest.ini_options]
+beartype_packages = ["k1_splat"]
+filterwarnings = ["error::pytest_beartype.roar.PytestBeartypeOptionPackagesWarning"]
+testpaths = ["tests"]
+markers = [
+    "integration: needs a GPU, downloaded asset/model, or binary (run: pixi run -e k1-splat-dev tests-integration)",
+    "golden: reference comparison against stored ground truth (run: pixi run -e k1-splat-dev tests-golden)",
+]
+addopts = "-m 'not integration and not golden'"
