@@ -4,6 +4,11 @@ use kornia_staging_algebra::Scalar;
 use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
 const LANES: usize = 8;
+
+#[inline]
+pub(super) const fn packed_row_stride(live_cols: usize) -> usize {
+    (live_cols + 1).next_multiple_of(LANES)
+}
 /// Borrowed numerical Q₂ rows; no landmark identity or state is retained.
 #[derive(Clone, Copy, Debug)]
 pub struct DenseBlock<'a, S: Scalar> {
@@ -45,9 +50,14 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
     /// Omit the final three rows from normal-equation assembly when
     /// the caller guarantees that landmark damping is zero. Stacked QR
     /// export retains them to preserve its row alignment.
+    ///
+    /// Must be called before [`Self::with_packed_rows`].
     #[must_use]
     pub fn undamped(mut self) -> Self {
-        self.packed = &[];
+        assert!(
+            self.packed.is_empty(),
+            "DenseBlock::undamped must be called before with_packed_rows"
+        );
         self.undamped = true;
         self
     }
@@ -66,18 +76,20 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
     #[must_use]
     pub fn with_packed_rows(mut self, rows: &'a [S]) -> Self {
         if !rows.is_empty() {
-            let height = if self.undamped {
-                self.rows().saturating_sub(3)
-            } else {
-                self.rows()
-            };
-            assert_eq!(rows.len(), height * self.packed_stride());
+            assert_eq!(rows.len(), self.active_rows() * self.packed_stride());
             self.packed = rows;
         }
         self
     }
+    fn active_rows(&self) -> usize {
+        if self.undamped {
+            self.rows().saturating_sub(3)
+        } else {
+            self.rows()
+        }
+    }
     fn packed_stride(&self) -> usize {
-        (self.qr.active_columns().len() + 1).div_ceil(LANES) * LANES
+        packed_row_stride(self.qr.active_columns().len())
     }
     #[inline]
     fn q2(&self, row: usize, column: usize) -> S {
@@ -92,7 +104,7 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
     }
     fn fill_rows(&self, columns: impl ExactSizeIterator<Item = usize>, rows: &mut Vec<S>) -> usize {
         let live = columns.len();
-        let stride = (live + 1).div_ceil(LANES) * LANES;
+        let stride = packed_row_stride(live);
         rows.clear();
         rows.resize(self.rows() * stride, S::zero());
         let active = self.qr.active_columns();
@@ -126,12 +138,8 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
             return Some(self.fill_rows(columns.iter().copied(), rows));
         }
         let live = columns.len();
-        let nrows = if self.undamped {
-            self.rows().saturating_sub(3)
-        } else {
-            self.rows()
-        };
-        let stride = (live + 1).div_ceil(LANES) * LANES;
+        let nrows = self.active_rows();
+        let stride = packed_row_stride(live);
         let col_stride = self.qr.rows();
         let total = nrows * stride;
         if rows.len() < total {
@@ -688,9 +696,6 @@ unsafe fn accumulate_pose6_simd_f32(
     pi: usize,
 ) {
     use kornia_staging_algebra::linalg::simd::F32x8;
-    if std::is_x86_feature_detected!("avx512f") {
-        return accumulate_pose_pair(rows, stride, columns, n, h, b, pi);
-    }
     let (live, num_poses) = (columns.len(), columns.len() / 6);
     let (h_ptr, b_ptr) = (h.as_mut_ptr(), b.as_mut_ptr());
     let (base_i, off_i) = (*columns.get_unchecked(pi * 6), pi * 6);
@@ -782,6 +787,70 @@ unsafe fn accum_pose_pair_neon(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx512f")]
+unsafe fn accumulate_pose_panel_avx512(
+    panel: &[(usize, usize)],
+    blocks: &[DenseBlock<'_, f32>],
+    transposed: &[(Vec<f32>, usize)],
+    cached: bool,
+    n: usize,
+    hp: &mut [f32],
+    bp: &mut [f32],
+) {
+    let mut local_b = [0.0; 6];
+    for &(i, pi) in panel {
+        let (rows, stride) = if cached {
+            (blocks[i].packed, blocks[i].packed_stride())
+        } else {
+            (transposed[i].0.as_slice(), transposed[i].1)
+        };
+        accumulate_pose_pair(
+            rows,
+            stride,
+            blocks[i].qr.active_columns(),
+            n,
+            hp,
+            &mut local_b,
+            pi,
+        );
+    }
+    bp.copy_from_slice(&local_b);
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+unsafe fn accumulate_pose_panel_simd(
+    panel: &[(usize, usize)],
+    blocks: &[DenseBlock<'_, f32>],
+    transposed: &[(Vec<f32>, usize)],
+    cached: bool,
+    n: usize,
+    hp: &mut [f32],
+    bp: &mut [f32],
+) {
+    let mut local_b = [0.0; 6];
+    for &(i, pi) in panel {
+        let (rows, stride) = if cached {
+            (blocks[i].packed, blocks[i].packed_stride())
+        } else {
+            (transposed[i].0.as_slice(), transposed[i].1)
+        };
+        accumulate_pose6_simd_f32(
+            rows,
+            stride,
+            blocks[i].qr.active_columns(),
+            n,
+            hp,
+            &mut local_b,
+            pi,
+        );
+    }
+    bp.copy_from_slice(&local_b);
+}
+
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
@@ -792,6 +861,8 @@ unsafe fn accumulate_chunk_simd_f32(
     h: &mut [f32],
     b: &mut [f32],
 ) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    let avx512 = std::is_x86_feature_detected!("avx512f");
     for block in chunk {
         let columns = block.qr.active_columns();
         let (packed, stride) = if !block.packed.is_empty() {
@@ -808,6 +879,19 @@ unsafe fn accumulate_chunk_simd_f32(
                 reason = "as_chunks changes the x86_64 release loop"
             )]
             for (pi, pose) in columns.chunks_exact(6).enumerate() {
+                #[cfg(target_arch = "x86_64")]
+                if avx512 {
+                    accumulate_pose_pair(
+                        packed,
+                        stride,
+                        columns,
+                        n,
+                        &mut h[pose[0] * n..],
+                        &mut b[pose[0]..],
+                        pi,
+                    );
+                    continue;
+                }
                 accumulate_pose6_simd_f32(
                     packed,
                     stride,
@@ -825,6 +909,28 @@ unsafe fn accumulate_chunk_simd_f32(
     true
 }
 
+fn accumulate_chunk_into<S: Scalar>(
+    chunk: &[DenseBlock<'_, S>],
+    n: usize,
+    rows: &mut Vec<S>,
+    h: &mut [S],
+    b: &mut [S],
+) -> bool {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[allow(unsafe_code)]
+    if kornia_staging_algebra::linalg::simd::has_f32_simd::<S>() {
+        // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support.
+        return unsafe {
+            let chunk_f32: &[DenseBlock<'_, f32>] = std::mem::transmute(chunk);
+            let rows_f32: &mut Vec<f32> = &mut *std::ptr::from_mut(rows).cast();
+            let h_f32 = std::slice::from_raw_parts_mut(h.as_mut_ptr().cast::<f32>(), h.len());
+            let b_f32 = std::slice::from_raw_parts_mut(b.as_mut_ptr().cast::<f32>(), b.len());
+            accumulate_chunk_simd_f32(chunk_f32, n, rows_f32, h_f32, b_f32)
+        };
+    }
+    accumulate_chunk_body(chunk, n, rows, h, b)
+}
+
 fn accumulate_chunk<S: Scalar>(
     chunk: &[DenseBlock<'_, S>],
     n: usize,
@@ -834,28 +940,8 @@ fn accumulate_chunk<S: Scalar>(
     scratch.h.resize(n * n, S::zero());
     scratch.b.clear();
     scratch.b.resize(n, S::zero());
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    #[allow(unsafe_code)]
-    if kornia_staging_algebra::linalg::simd::has_f32_simd::<S>() {
-        // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support.
-        let ok = unsafe {
-            let chunk_f32: &[DenseBlock<'_, f32>] = std::mem::transmute(chunk);
-            let rows_f32: &mut Vec<f32> = &mut *std::ptr::from_mut(&mut scratch.rows).cast();
-            let h_f32 = std::slice::from_raw_parts_mut(
-                scratch.h.as_mut_ptr().cast::<f32>(),
-                scratch.h.len(),
-            );
-            let b_f32 = std::slice::from_raw_parts_mut(
-                scratch.b.as_mut_ptr().cast::<f32>(),
-                scratch.b.len(),
-            );
-            accumulate_chunk_simd_f32(chunk_f32, n, rows_f32, h_f32, b_f32)
-        };
-        scratch.has_nonexact = !ok;
-        return;
-    }
     scratch.has_nonexact =
-        !accumulate_chunk_body(chunk, n, &mut scratch.rows, &mut scratch.h, &mut scratch.b);
+        !accumulate_chunk_into(chunk, n, &mut scratch.rows, &mut scratch.h, &mut scratch.b);
 }
 
 // A column panel owns all six columns of one global pose. Each panel visits
@@ -866,6 +952,7 @@ fn reduce_pose_panels(
     blocks: &[DenseBlock<'_, f32>],
     transposed: &mut Vec<(Vec<f32>, usize)>,
     panels: &mut Vec<Vec<(usize, usize)>>,
+    active_bases: &mut Vec<usize>,
     h: &mut [f32],
     b: &mut [f32],
     pool: &rayon::ThreadPool,
@@ -890,6 +977,7 @@ fn reduce_pose_panels(
         }
     }
     let mut jobs = Vec::with_capacity(n / 6);
+    active_bases.clear();
     h.fill(0.0);
     b.fill(0.0);
     let (mut ht, mut bt) = (&mut *h, &mut *b);
@@ -898,6 +986,7 @@ fn reduce_pose_panels(
         if base < end {
             return false;
         }
+        active_bases.push(base);
         let (hp, rest_h) = ht[(base - end) * n..].split_at_mut(6 * n);
         let (bp, rest_b) = bt[base - end..].split_at_mut(6);
         jobs.push((panel, hp, bp));
@@ -909,10 +998,12 @@ fn reduce_pose_panels(
     jobs.sort_unstable_by_key(|(panel, _, _)| std::cmp::Reverse(panel.len()));
     let cached = blocks
         .iter()
-        .all(|b| !b.packed.is_empty() || (b.undamped && b.rows() <= 3));
+        .all(|b| !b.packed.is_empty() || b.active_rows() == 0);
     if !cached && transposed.len() < blocks.len() {
         transposed.resize_with(blocks.len(), Default::default);
     }
+    #[cfg(target_arch = "x86_64")]
+    let avx512 = std::is_x86_feature_detected!("avx512f");
     let ok = pool.install(|| {
         if !cached
             && !blocks
@@ -932,41 +1023,23 @@ fn reduce_pose_panels(
         jobs.into_par_iter().for_each(|(panel, hp, bp)| {
             // Adjacent six-entry RHS panels share a cache line. Keep writes
             // local until all landmarks for this pose have been accumulated.
-            let mut local_b = [0.0; 6];
-            for &(i, pi) in panel {
-                let (rows, stride) = if cached {
-                    (blocks[i].packed, blocks[i].packed_stride())
-                } else {
-                    (transposed[i].0.as_slice(), transposed[i].1)
-                };
-                // SAFETY: SIMD checked by caller. Each panel spans six disjoint
-                // columns, and every active row belongs to a validated pose.
-                unsafe {
-                    accumulate_pose6_simd_f32(
-                        rows,
-                        stride,
-                        blocks[i].qr.active_columns(),
-                        n,
-                        hp,
-                        &mut local_b,
-                        pi,
-                    );
+            // SAFETY: SIMD checked by caller. Each panel spans six disjoint
+            // columns, and every active row belongs to a validated pose.
+            unsafe {
+                #[cfg(target_arch = "x86_64")]
+                if avx512 {
+                    accumulate_pose_panel_avx512(panel, blocks, transposed, cached, n, hp, bp);
+                    return;
                 }
+                accumulate_pose_panel_simd(panel, blocks, transposed, cached, n, hp, bp);
             }
-            bp.copy_from_slice(&local_b);
         });
         true
     });
     if ok {
-        // Velocity and bias columns are still zero. Touch only pose tiles.
-        for (base, panel) in panels.iter().enumerate() {
-            if panel.is_empty() {
-                continue;
-            }
-            for (other, peers) in panels.iter().enumerate().skip(base) {
-                if peers.is_empty() {
-                    continue;
-                }
+        // Velocity and bias columns are still zero. Touch only active pose tiles.
+        for (idx, &base) in active_bases.iter().enumerate() {
+            for &other in &active_bases[idx..] {
                 for row in other..other + 6 {
                     for col in base..(base + 6).min(row) {
                         h[row * n + col] = h[col * n + row];
@@ -987,6 +1060,8 @@ pub struct DenseHbWorkspace<S: Scalar> {
     transposed: Vec<(Vec<f32>, usize)>,
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     panels: Vec<Vec<(usize, usize)>>,
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    active_bases: Vec<usize>,
 }
 impl<S: Scalar> Default for DenseHbWorkspace<S> {
     fn default() -> Self {
@@ -997,6 +1072,8 @@ impl<S: Scalar> Default for DenseHbWorkspace<S> {
             transposed: Vec::new(),
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             panels: Vec::new(),
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            active_bases: Vec::new(),
         }
     }
 }
@@ -1051,6 +1128,7 @@ impl<S: Scalar> DenseHbWorkspace<S> {
                     std::mem::transmute::<&[DenseBlock<'_, S>], &[DenseBlock<'_, f32>]>(blocks),
                     &mut self.transposed,
                     &mut self.panels,
+                    &mut self.active_bases,
                     std::slice::from_raw_parts_mut(h.as_mut_ptr().cast(), n * n),
                     std::slice::from_raw_parts_mut(b.as_mut_ptr().cast(), n),
                     tp,
@@ -1063,12 +1141,22 @@ impl<S: Scalar> DenseHbWorkspace<S> {
         let n_chunks = if blocks.len() < 200 { 1 } else { FIXED_CHUNKS };
         let chunk_size = blocks.len().div_ceil(n_chunks);
         let actual_chunks = blocks.len().div_ceil(chunk_size);
+        if actual_chunks == 1 {
+            h.fill(S::zero());
+            b.fill(S::zero());
+            let (h_slice, b_slice) = (h.as_mut_slice(), b.as_mut_slice());
+            if !accumulate_chunk_into(blocks, n, &mut self.rows, h_slice, b_slice) {
+                return self.reduce_into(blocks.iter().copied(), h, b);
+            }
+            mirror_lower_to_upper(h_slice, n);
+            return Ok(());
+        }
         if self.chunks.len() < actual_chunks {
             self.chunks
                 .resize_with(actual_chunks, ChunkScratch::default);
         }
         let active_chunks = &mut self.chunks[..actual_chunks];
-        if let Some(tp) = pool.filter(|tp| actual_chunks > 1 && tp.current_num_threads() > 1) {
+        if let Some(tp) = pool.filter(|tp| tp.current_num_threads() > 1) {
             tp.install(|| {
                 blocks
                     .par_chunks(chunk_size)
@@ -1085,27 +1173,19 @@ impl<S: Scalar> DenseHbWorkspace<S> {
             return self.reduce_into(blocks.iter().copied(), h, b);
         }
         let (h_slice, b_slice) = (h.as_mut_slice(), b.as_mut_slice());
-        if actual_chunks == 4 {
-            let [c0, c1, c2, c3] = &active_chunks[..4] else {
-                unreachable!()
-            };
-            for col in 0..n {
-                let (lo, hi) = (col * n + col, col * n + n);
-                for (i, d) in h_slice[lo..hi].iter_mut().enumerate() {
-                    let k = lo + i;
-                    *d = ((c0.h[k] + c1.h[k]) + c2.h[k]) + c3.h[k];
-                }
+        debug_assert_eq!(actual_chunks, 4);
+        let [c0, c1, c2, c3] = &active_chunks[..4] else {
+            unreachable!()
+        };
+        for col in 0..n {
+            let (lo, hi) = (col * n + col, col * n + n);
+            for (i, d) in h_slice[lo..hi].iter_mut().enumerate() {
+                let k = lo + i;
+                *d = ((c0.h[k] + c1.h[k]) + c2.h[k]) + c3.h[k];
             }
-            for (i, d) in b_slice.iter_mut().enumerate() {
-                *d = ((c0.b[i] + c1.b[i]) + c2.b[i]) + c3.b[i];
-            }
-        } else {
-            debug_assert_eq!(actual_chunks, 1);
-            for col in 0..n {
-                let (lo, hi) = (col * n + col, col * n + n);
-                h_slice[lo..hi].copy_from_slice(&active_chunks[0].h[lo..hi]);
-            }
-            b_slice.copy_from_slice(&active_chunks[0].b);
+        }
+        for (i, d) in b_slice.iter_mut().enumerate() {
+            *d = ((c0.b[i] + c1.b[i]) + c2.b[i]) + c3.b[i];
         }
         mirror_lower_to_upper(h_slice, n);
         Ok(())

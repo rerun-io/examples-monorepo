@@ -98,7 +98,17 @@ impl BandCache {
     }
 }
 
-const FAST_PASS1_THRESHOLD: u8 = 32;
+/// High-threshold first-pass cutoff: any valid local max with score above this
+/// strictly dominates every pixel at or below it in 3x3 NMS and cell-key order.
+pub const FAST_PASS1_THRESHOLD: u8 = 32;
+
+struct TileScan<'a> {
+    size: [usize; 2],
+    select: &'a CellSelect,
+    filter_end: usize,
+    simd: bool,
+    lanes: usize,
+}
 
 #[derive(Default)]
 struct Tile {
@@ -258,27 +268,22 @@ fn scalar_row(pixels: &[u8], stride: usize, out: &mut [u8], threshold: u8, masks
 }
 
 impl Tile {
-    #[allow(unsafe_code, clippy::too_many_arguments)]
-    fn winner(
-        &mut self,
-        origin: [usize; 2],
-        size: [usize; 2],
-        select: &CellSelect,
-        filter_end: usize,
-        threshold: u8,
-        simd: bool,
-    ) -> u32 {
-        let [width, height] = size;
+    #[allow(unsafe_code)]
+    fn winner(&mut self, origin: [usize; 2], scan: &TileScan<'_>, threshold: u8) -> u32 {
+        let [width, height] = scan.size;
         let [x, y] = origin;
-        let n = select.grid.cell - 6;
+        let n = scan.select.grid.cell - 6;
         let stride = self.raw.len() + 6;
         let pitch = n + 2;
-        self.scores.fill(0);
+        for &i in &self.candidates {
+            self.scores[i] = 0;
+        }
         self.candidates.clear();
+        let lanes = scan.lanes;
         for row in 0..n {
             let pixels = &self.pixels[row * stride..][..7 * stride];
             let raw = &mut self.raw;
-            if simd {
+            if scan.simd {
                 // SAFETY: runtime feature check, seven rows, each raw.len()+6
                 // bytes wide. The padded output is a multiple of 32.
                 #[cfg(target_arch = "x86_64")]
@@ -294,7 +299,6 @@ impl Tile {
                 scalar_row(pixels, stride, raw, threshold, &mut self.masks);
             }
             let start = (row + 1) * pitch + 1;
-            let lanes = raw.len() / self.masks.len();
             for (block, &bits) in self.masks.iter().enumerate() {
                 let mut mask = bits;
                 while mask != 0 {
@@ -306,7 +310,7 @@ impl Tile {
                     let col = offset - 1;
                     let s = raw[offset];
                     let px = x + col + 3;
-                    if px < filter_end {
+                    if px < scan.filter_end {
                         let lane = (px - 3) % 16;
                         if nms::kept_score_lane(
                             s.into(),
@@ -359,7 +363,9 @@ impl Tile {
             }
             let dx = px - (width / 2) as f32;
             let dy = py - (height / 2) as f32;
-            if select.safe_radius != 0. && (dx * dx + dy * dy).sqrt() >= select.safe_radius {
+            if scan.select.safe_radius != 0.
+                && (dx * dx + dy * dy).sqrt() >= scan.select.safe_radius
+            {
                 continue;
             }
             best = s;
@@ -372,8 +378,6 @@ impl Tile {
 /// CPU FAST scanner with reusable tile storage and a cached band fallback.
 pub struct CpuCornerScan {
     gray: Option<Image<u8, 1>>,
-    width: usize,
-    height: usize,
     bands: BandCache,
     tiles: Vec<Tile>,
     select_by_cell: bool,
@@ -396,8 +400,6 @@ impl CpuCornerScan {
     pub fn with_cell_selection(select_by_cell: bool) -> Self {
         Self {
             gray: None,
-            width: 0,
-            height: 0,
             bands: BandCache::default(),
             tiles: Vec::new(),
             select_by_cell,
@@ -409,8 +411,6 @@ impl CpuCornerScan {
         width: usize,
         height: usize,
     ) -> Result<&mut Image<u8, 1>, CenteredCellError> {
-        self.width = width;
-        self.height = height;
         let fits: bool = self
             .gray
             .as_ref()
@@ -474,11 +474,23 @@ impl CpuCornerScan {
         };
         let chunk = out.len().div_ceil(bands).max(1);
         self.tiles.resize_with(bands, Tile::default);
+        let tile_scan = TileScan {
+            size,
+            select,
+            filter_end,
+            simd,
+            lanes: block,
+        };
+        let score_len = (cell - 4) * (cell - 4);
         let scan = |(band, (tile, slots)): (usize, (&mut Tile, &mut [Option<FastCorner>]))| {
             tile.pixels.resize(cell * stride, 0);
             tile.raw.resize(lanes, 0);
             tile.masks.resize(lanes / block, 0);
-            tile.scores.resize((cell - 4) * (cell - 4), 0);
+            if tile.scores.len() != score_len {
+                tile.scores.clear();
+                tile.scores.resize(score_len, 0);
+                tile.candidates.clear();
+            }
             for (i, slot) in slots.iter_mut().enumerate() {
                 let idx = band * chunk + i;
                 let (row, col) = (idx / cols, idx % cols);
@@ -523,7 +535,7 @@ impl CpuCornerScan {
                 }
                 // Lower scores cannot suppress a survivor of the high pass.
                 let cutoff = threshold.max(FAST_PASS1_THRESHOLD);
-                let mut key = tile.winner([x, y], size, select, filter_end, cutoff, simd);
+                let mut key = tile.winner([x, y], &tile_scan, cutoff);
                 // The sentinel decodes to score zero. The strongest omitted lane
                 // can score at most the cutoff, including a tie at the cutoff.
                 if threshold < cutoff
@@ -533,7 +545,7 @@ impl CpuCornerScan {
                         cutoff.into(),
                     )
                 {
-                    key = tile.winner([x, y], size, select, filter_end, threshold, simd);
+                    key = tile.winner([x, y], &tile_scan, threshold);
                 }
                 *slot = decode_cell_key(key);
             }
@@ -578,9 +590,9 @@ impl CpuCornerScan {
 impl std::fmt::Debug for CpuCornerScan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CpuCornerScan")
-            .field("width", &self.width)
-            .field("height", &self.height)
+            .field("gray_size", &self.gray.as_ref().map(Image::size))
             .field("bands", &self.bands.len())
+            .field("tiles", &self.tiles.len())
             .field("select_by_cell", &self.select_by_cell)
             .finish()
     }
@@ -623,7 +635,7 @@ impl CornerScan for CpuCornerScan {
         let Some(gray) = self.gray.as_ref() else {
             return Err(CenteredCellError::NotScanned);
         };
-        let width: usize = self.width;
+        let width: usize = gray.width();
         Ok(self
             .bands
             .get_or_insert_with(request.row, request.rung, || {
@@ -710,12 +722,11 @@ fn default_selector_matches_band_winners() {
         (200, overhanging, 255),
     ] {
         let mut seed = 73u32;
-        let pixels: Vec<u8> = (0..width * height)
-            .map(|_| {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                (seed >> 24) as u8 & contrast
-            })
-            .collect();
+        let mut pixels = vec![0u8; width * height];
+        crate::test_fixtures::lcg_bytes(&mut seed, &mut pixels);
+        for px in &mut pixels {
+            *px &= contrast;
+        }
         let select = CellSelect {
             grid,
             threshold: 5,
@@ -779,16 +790,9 @@ fn default_selector_matches_band_winners() {
 fn scalar_fallback_matches_rectangle_candidates() {
     let width = 70;
     let mut state = 17u32;
-    let image = Image::new(
-        ImageSize { width, height: 37 },
-        (0..width * 37)
-            .map(|_| {
-                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                (state >> 24) as u8
-            })
-            .collect::<Vec<u8>>(),
-    )
-    .unwrap();
+    let mut buf = vec![0u8; width * 37];
+    crate::test_fixtures::lcg_bytes(&mut state, &mut buf);
+    let image = Image::new(ImageSize { width, height: 37 }, buf).unwrap();
     for threshold in [1, 5, 32, 40, 127, 254] {
         let expected = fast_detect_rect_u8(
             &image,

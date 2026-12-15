@@ -209,7 +209,7 @@ impl<S: Scalar> LandmarkQr<S> {
             && matches!(live, 4 | 6 | 8 | 10 | 12 | 14)
             && cols >= 4
         {
-            let stride = (cols + 1).next_multiple_of(8);
+            let stride = super::dense::packed_row_stride(cols);
             let dst = packed.as_mut().map(|out| {
                 out.resize((live - 3) * stride, S::zero());
                 out.as_mut_ptr().cast::<f32>()
@@ -259,14 +259,7 @@ impl<S: Scalar> LandmarkQr<S> {
                 }
                 let start = (lm_col + k) * self.num_rows + k;
                 let column = &compact[start..start + remaining_rows];
-                // Constant lengths let LLVM vectorize both normalization passes on short tracks.
-                macro_rules! axis {
-                    ($($n:literal),*) => { match remaining_rows {
-                        $($n => make_householder_unchecked(&column[..$n], &mut work[..$n]),)*
-                        _ => make_householder_unchecked(column,work),
-                    } };
-                }
-                let (tau, _) = axis!(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+                let (tau, _) = make_householder_unchecked(column, &mut work[..remaining_rows]);
                 let axis = &work[..remaining_rows];
                 if !axis.iter().fold(true, |ok, value| ok & value.is_finite()) {
                     return false;
@@ -520,7 +513,7 @@ unsafe fn reflect_tracks<const N: usize>(
 ) -> Option<bool> {
     use kornia_staging_algebra::linalg::simd::F32x4 as V;
     let rows = N + 3;
-    let stride = (cols + 1).next_multiple_of(8);
+    let stride = super::dense::packed_row_stride(cols);
     let load = |ptrs: [*mut f32; 4]| {
         let mut panel = [V::zero(); N];
         for r in (0..N).step_by(4) {

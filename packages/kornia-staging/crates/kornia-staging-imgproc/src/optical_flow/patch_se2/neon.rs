@@ -135,32 +135,6 @@ pub(super) unsafe fn residual<P: Pattern, const INTERIOR: bool>(
     }
 }
 
-// One residual load feeds four columns. Keep the additions in tap order.
-pub(super) fn increment(columns: &[F32x4], residual: &[f32]) -> [f32; 3] {
-    // SAFETY: each chunk and each aligned column contains four floats.
-    unsafe {
-        let mut sum = vdupq_n_f32(0.);
-        for (block, values) in columns
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(residual.as_chunks::<4>().0)
-        {
-            let r = vld1q_f32(values.as_ptr());
-            let col = |i: usize| vld1q_f32(block[i].0.as_ptr());
-            sum = vaddq_f32(sum, vmulq_laneq_f32::<0>(col(0), r));
-            sum = vaddq_f32(sum, vmulq_laneq_f32::<1>(col(1), r));
-            sum = vaddq_f32(sum, vmulq_laneq_f32::<2>(col(2), r));
-            sum = vaddq_f32(sum, vmulq_laneq_f32::<3>(col(3), r));
-        }
-        [
-            vgetq_lane_f32::<0>(sum),
-            vgetq_lane_f32::<1>(sum),
-            vgetq_lane_f32::<2>(sum),
-        ]
-    }
-}
-
 // Four contiguous loads replace sixteen scalar reads. Transpose before
 // widening so each SIMD lane stays with the same template.
 #[inline]

@@ -32,7 +32,9 @@ pub use self::grid::{
     NO_CELL_WINNER,
 };
 pub use band::BandCache;
-pub use band::{block_filter_end, FAST_FILTER_LANES, FAST_RING_COLUMN, FAST_RING_ROW};
+pub use band::{
+    block_filter_end, FAST_FILTER_LANES, FAST_PASS1_THRESHOLD, FAST_RING_COLUMN, FAST_RING_ROW,
+};
 pub use band::{opencv_corner_score, CpuCornerScan, FAST_BORDER};
 use kornia_imgproc::features::suppress_non_maxima_cell;
 

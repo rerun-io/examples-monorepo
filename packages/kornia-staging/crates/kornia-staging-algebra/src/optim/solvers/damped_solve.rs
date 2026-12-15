@@ -326,14 +326,32 @@ fn with_cholesky_scratch(
     }
 }
 
+#[inline(always)]
+fn scale_lower_tail<S: Scalar>(
+    h: &[S],
+    n: usize,
+    col: usize,
+    start_row: usize,
+    inv_col: f64,
+    scales: &[f64],
+    lower: &mut [f64],
+) {
+    let col_off = col * n;
+    for row in start_row..n {
+        let sym = 0.5 * (h[col_off + row].to_f64() + h[row * n + col].to_f64());
+        lower[col_off + row] = sym * inv_col / scales[row];
+    }
+}
+
 // Scale eight rows per divide. Read both triangles because fixed poses can
 // have zeroed rows but nonzero columns. Keep the scalar rounding order.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx512f,avx2")]
-unsafe fn scale_lower_f32(h: *const f32, scales: &[f64], lower: &mut [f64]) {
+unsafe fn scale_lower_f32(h: &[f32], scales: &[f64], lower: &mut [f64]) {
     use std::arch::x86_64::*;
     let n = scales.len();
+    let h_ptr = h.as_ptr();
     let stride = _mm256_mullo_epi32(
         _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
         _mm256_set1_epi32(n as i32),
@@ -342,8 +360,8 @@ unsafe fn scale_lower_f32(h: *const f32, scales: &[f64], lower: &mut [f64]) {
         let inv = 1.0 / scales[col];
         let mut row = col + 1;
         while row + 8 <= n {
-            let a = _mm512_cvtps_pd(_mm256_loadu_ps(h.add(col * n + row)));
-            let b = _mm512_cvtps_pd(_mm256_i32gather_ps::<4>(h.add(row * n + col), stride));
+            let a = _mm512_cvtps_pd(_mm256_loadu_ps(h_ptr.add(col * n + row)));
+            let b = _mm512_cvtps_pd(_mm256_i32gather_ps::<4>(h_ptr.add(row * n + col), stride));
             let sym = _mm512_mul_pd(_mm512_add_pd(a, b), _mm512_set1_pd(0.5));
             let x = _mm512_div_pd(
                 _mm512_mul_pd(sym, _mm512_set1_pd(inv)),
@@ -352,26 +370,23 @@ unsafe fn scale_lower_f32(h: *const f32, scales: &[f64], lower: &mut [f64]) {
             _mm512_storeu_pd(lower.as_mut_ptr().add(col * n + row), x);
             row += 8;
         }
-        while row < n {
-            let sym = 0.5 * (f64::from(*h.add(col * n + row)) + f64::from(*h.add(row * n + col)));
-            lower[col * n + row] = sym * inv / scales[row];
-            row += 1;
-        }
+        scale_lower_tail(h, n, col, row, inv, scales, lower);
     }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "neon")]
-unsafe fn scale_lower_f32(h: *const f32, scales: &[f64], lower: &mut [f64]) {
+unsafe fn scale_lower_f32(h: &[f32], scales: &[f64], lower: &mut [f64]) {
     use std::arch::aarch64::*;
     let n = scales.len();
+    let h_ptr = h.as_ptr();
     for col in 0..n {
         let inv = 1.0 / scales[col];
         let mut row = col + 1;
         while row + 2 <= n {
-            let a = vcvt_f64_f32(vld1_f32(h.add(col * n + row)));
-            let upper = h.add(row * n + col);
+            let a = vcvt_f64_f32(vld1_f32(h_ptr.add(col * n + row)));
+            let upper = h_ptr.add(row * n + col);
             let b = vcvt_f64_f32(vset_lane_f32::<1>(*upper.add(n), vdup_n_f32(*upper)));
             let sym = vmulq_f64(vaddq_f64(a, b), vdupq_n_f64(0.5));
             let x = vdivq_f64(
@@ -381,10 +396,7 @@ unsafe fn scale_lower_f32(h: *const f32, scales: &[f64], lower: &mut [f64]) {
             vst1q_f64(lower.as_mut_ptr().add(col * n + row), x);
             row += 2;
         }
-        if row < n {
-            let sym = 0.5 * (f64::from(*h.add(col * n + row)) + f64::from(*h.add(row * n + col)));
-            lower[col * n + row] = sym * inv / scales[row];
-        }
+        scale_lower_tail(h, n, col, row, inv, scales, lower);
     }
 }
 
@@ -407,12 +419,15 @@ fn scaled_cholesky<S: Scalar>(
     }
     let scale = |lower: &mut [f64]| {
         for col in 0..size {
-            let (inv_sc, col_off) = (1.0 / inv_scales[col], col * size);
-            for row in (col + 1)..size {
-                let sym =
-                    0.5 * (h_slice[col_off + row].to_f64() + h_slice[row * size + col].to_f64());
-                lower[col_off + row] = sym * inv_sc / inv_scales[row];
-            }
+            scale_lower_tail(
+                h_slice,
+                size,
+                col,
+                col + 1,
+                1.0 / inv_scales[col],
+                inv_scales,
+                lower,
+            );
         }
     };
     #[cfg(target_arch = "x86_64")]
@@ -423,7 +438,10 @@ fn scaled_cholesky<S: Scalar>(
         && std::is_x86_feature_detected!("avx2")
     {
         // SAFETY: f32 square input checked by caller, 7 * size fits i32.
-        unsafe { scale_lower_f32(h_slice.as_ptr().cast(), inv_scales, lower) };
+        unsafe {
+            let h_f32 = std::slice::from_raw_parts(h_slice.as_ptr().cast::<f32>(), h_slice.len());
+            scale_lower_f32(h_f32, inv_scales, lower);
+        }
     } else {
         scale(lower);
     }
@@ -431,7 +449,10 @@ fn scaled_cholesky<S: Scalar>(
     #[allow(unsafe_code)]
     if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
         // SAFETY: checked square f32 input, NEON is baseline on AArch64.
-        unsafe { scale_lower_f32(h_slice.as_ptr().cast(), inv_scales, lower) };
+        unsafe {
+            let h_f32 = std::slice::from_raw_parts(h_slice.as_ptr().cast::<f32>(), h_slice.len());
+            scale_lower_f32(h_f32, inv_scales, lower);
+        }
     } else {
         scale(lower);
     }

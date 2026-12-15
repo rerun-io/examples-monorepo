@@ -184,6 +184,10 @@ pub(super) fn pyrdown_floor_u16_with_scratch(
     debug_assert_eq!(dst.height(), src_height >> 1);
     let pixels = src.as_slice();
     let output = dst.as_slice_mut();
+    #[cfg(target_arch = "x86_64")]
+    let simd = is_x86_feature_detected!("avx2");
+    #[cfg(target_arch = "aarch64")]
+    let simd = true;
 
     // Vertical convolution, one accumulator row per destination row.
     for (r, out_row) in output.chunks_exact_mut(dst_width).enumerate() {
@@ -199,10 +203,6 @@ pub(super) fn pyrdown_floor_u16_with_scratch(
             rows.map(|row| &pixels[row * src_width..][..src_width]);
         // `tmp(r, c)`, one contiguous run of `c` rather than one column of it.
         let band: &mut [i32] = &mut scratch[..src_width];
-        #[cfg(target_arch = "x86_64")]
-        let simd = is_x86_feature_detected!("avx2");
-        #[cfg(target_arch = "aarch64")]
-        let simd = true;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let (start, tail) = if simd {
             // SAFETY: AVX2 checked or baseline NEON. All five rows and

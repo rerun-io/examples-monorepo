@@ -290,20 +290,6 @@ pub fn marginalize_with_pool<S: Scalar>(
     ReducedSystem::from_stacked(&mut q2jp, &mut q2r, idx_to_keep, idx_to_marg, pool)
 }
 
-impl<S: Scalar> ReducedSystem<S> {
-    /// Reduce a stacked Jacobian and residual in place. The input buffers are
-    /// overwritten by QR and can be reused for the next window.
-    pub fn from_stacked(
-        q2jp: &mut DMatrix<S>,
-        q2r: &mut DVector<S>,
-        idx_to_keep: &BTreeSet<usize>,
-        idx_to_marg: &BTreeSet<usize>,
-        pool: Option<&rayon::ThreadPool>,
-    ) -> Result<Self, MarginalizationError> {
-        reduce_stacked(q2jp, q2r, idx_to_keep, idx_to_marg, pool)
-    }
-}
-
 // Reuse the QR kernel's eight-lane order for both norms. Both divisions
 // matter near the rank threshold, so neither can become a reciprocal multiply.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -348,186 +334,190 @@ fn make_axis<S: Scalar>(column: &[S], axis: &mut [S]) -> (bool, S) {
     make_householder_unchecked(column, axis)
 }
 
-fn reduce_stacked<S: Scalar>(
-    q2jp: &mut DMatrix<S>,
-    q2r: &mut DVector<S>,
-    idx_to_keep: &BTreeSet<usize>,
-    idx_to_marg: &BTreeSet<usize>,
-    pool: Option<&rayon::ThreadPool>,
-) -> Result<ReducedSystem<S>, MarginalizationError> {
-    let (rows, cols) = q2jp.shape();
-    let (keep_size, marg_size) = check_indices(idx_to_keep, idx_to_marg, cols)?;
-    if q2r.nrows() != rows {
-        return Err(MarginalizationError::RhsLengthMismatch {
-            rows,
-            rhs: q2r.nrows(),
-        });
-    }
+impl<S: Scalar> ReducedSystem<S> {
+    /// Reduce a stacked Jacobian and residual in place. The input buffers are
+    /// overwritten by QR and can be reused for the next window.
+    pub fn from_stacked(
+        q2jp: &mut DMatrix<S>,
+        q2r: &mut DVector<S>,
+        idx_to_keep: &BTreeSet<usize>,
+        idx_to_marg: &BTreeSet<usize>,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<Self, MarginalizationError> {
+        let (rows, cols) = q2jp.shape();
+        let (keep_size, marg_size) = check_indices(idx_to_keep, idx_to_marg, cols)?;
+        if q2r.nrows() != rows {
+            return Err(MarginalizationError::RhsLengthMismatch {
+                rows,
+                rhs: q2r.nrows(),
+            });
+        }
 
-    // Permute marginalized columns first in place using a single-column cycle scratch buffer
-    // to avoid allocating and zeroing a second full `rows x cols` matrix on every frame.
-    let indices: Vec<usize> = idx_to_marg
-        .iter()
-        .chain(idx_to_keep.iter())
-        .copied()
-        .collect();
-    // Reuse a full-height scratch buffer for both the in-place column permutation and reflections.
-    let mut essential: Vec<S> = vec![S::zero(); rows];
-    if rows > 0 && indices.iter().enumerate().any(|(i, &src)| i != src) {
-        let mut visited = vec![false; cols];
-        let data = q2jp.as_mut_slice();
-        for start in 0..cols {
-            if visited[start] || indices[start] == start {
-                visited[start] = true;
-                continue;
-            }
-            essential.copy_from_slice(&data[start * rows..(start + 1) * rows]);
-            let mut dst = start;
-            loop {
-                visited[dst] = true;
-                let src = indices[dst];
-                if src == start {
-                    data[dst * rows..(dst + 1) * rows].copy_from_slice(&essential);
-                    break;
+        // Permute marginalized columns first in place using a single-column cycle scratch buffer
+        // to avoid allocating and zeroing a second full `rows x cols` matrix on every frame.
+        let indices: Vec<usize> = idx_to_marg
+            .iter()
+            .chain(idx_to_keep.iter())
+            .copied()
+            .collect();
+        // Reuse a full-height scratch buffer for both the in-place column permutation and reflections.
+        let mut essential: Vec<S> = vec![S::zero(); rows];
+        if rows > 0 && indices.iter().enumerate().any(|(i, &src)| i != src) {
+            let mut visited = vec![false; cols];
+            let data = q2jp.as_mut_slice();
+            for start in 0..cols {
+                if visited[start] || indices[start] == start {
+                    visited[start] = true;
+                    continue;
                 }
-                data.copy_within(src * rows..(src + 1) * rows, dst * rows);
-                dst = src;
+                essential.copy_from_slice(&data[start * rows..(start + 1) * rows]);
+                let mut dst = start;
+                loop {
+                    visited[dst] = true;
+                    let src = indices[dst];
+                    if src == start {
+                        data[dst * rows..(dst + 1) * rows].copy_from_slice(&essential);
+                        break;
+                    }
+                    data.copy_within(src * rows..(src + 1) * rows, dst * rows);
+                    dst = src;
+                }
             }
         }
-    }
-    // A branch per coefficient inhibits vectorization of this full matrix scan.
-    let all_finite = q2jp
-        .as_slice()
-        .iter()
-        .fold(true, |finite, v| finite & v.is_finite());
+        // A branch per coefficient inhibits vectorization of this full matrix scan.
+        let all_finite = q2jp
+            .as_slice()
+            .iter()
+            .fold(true, |finite, v| finite & v.is_finite());
 
-    let finite_system = all_finite && q2r.iter().all(|v| v.is_finite());
-    let mut col_spans: Vec<(usize, usize)> = if all_finite && rows > 0 {
-        q2jp.as_slice().chunks_exact(rows).map(nz_span).collect()
-    } else {
-        vec![(rows, 0); cols * usize::from(all_finite)]
-    };
+        let finite_system = all_finite && q2r.iter().all(|v| v.is_finite());
+        let mut col_spans: Vec<(usize, usize)> = if all_finite && rows > 0 {
+            q2jp.as_slice().chunks_exact(rows).map(nz_span).collect()
+        } else {
+            vec![(rows, 0); cols * usize::from(all_finite)]
+        };
 
-    let rank_threshold: S = S::default_epsilon().sqrt();
-    let mut marg_rank: usize = 0;
-    let mut total_rank: usize = 0;
+        let rank_threshold: S = S::default_epsilon().sqrt();
+        let mut marg_rank: usize = 0;
+        let mut total_rank: usize = 0;
 
-    // Enter the worker pool once for the whole column sweep so inner parallel panels avoid per-column futex wakeups.
-    let active_pool =
-        pool.filter(|tp| cols >= 32 && rows * cols >= 65_536 && tp.current_num_threads() > 1);
-    let mut sweep = || {
-        let num_threads = active_pool.map_or(1, rayon::ThreadPool::current_num_threads);
-        for k in 0..cols {
-            if total_rank >= rows {
-                break;
-            }
-            let base = total_rank;
-            let remaining_cols = cols - k - 1;
+        // Enter the worker pool once for the whole column sweep so inner parallel panels avoid per-column futex wakeups.
+        let active_pool =
+            pool.filter(|tp| cols >= 32 && rows * cols >= 65_536 && tp.current_num_threads() > 1);
+        let mut sweep = || {
+            let num_threads = active_pool.map_or(1, rayon::ThreadPool::current_num_threads);
+            for k in 0..cols {
+                if total_rank >= rows {
+                    break;
+                }
+                let base = total_rank;
+                let remaining_cols = cols - k - 1;
 
-            if all_finite && col_spans[k].1 <= base {
+                if all_finite && col_spans[k].1 <= base {
+                    if k + 1 == marg_size {
+                        marg_rank = total_rank;
+                    }
+                    continue;
+                }
+
+                // A zero suffix contributes nothing to the axis norm or residual
+                // dot. Keep complete eight-lane groups so the reduction order
+                // matches the full column, including its scalar remainder.
+                let end = if finite_system {
+                    align8(base, col_spans[k].1, base, rows).1
+                } else {
+                    rows
+                };
+                let remaining_rows = end - base;
+                let (h_coeff, beta) = make_axis(
+                    &q2jp.as_slice()[k * rows + base..k * rows + end],
+                    &mut essential,
+                );
+
+                if beta.abs() > rank_threshold {
+                    q2jp[(base, k)] = beta;
+                    if h_coeff && remaining_cols > 0 {
+                        let full_axis = &essential[..remaining_rows];
+                        let (start_row, axis) = if all_finite {
+                            let (raw_first, raw_last) = nz_span(full_axis);
+                            if raw_first < raw_last {
+                                let (lo, hi) = align8(raw_first, raw_last, 0, remaining_rows);
+                                (base + lo, &full_axis[lo..hi])
+                            } else {
+                                (base, &full_axis[0..0])
+                            }
+                        } else {
+                            (base, full_axis)
+                        };
+                        if !axis.is_empty() {
+                            let tail = &mut q2jp.as_mut_slice()[(k + 1) * rows..cols * rows];
+                            let par_cc = (num_threads > 1
+                                && remaining_cols >= 24
+                                && axis.len() * remaining_cols >= 32_768)
+                                .then(|| remaining_cols.div_ceil(num_threads).max(4));
+                            if let Some(cc) = par_cc {
+                                if all_finite {
+                                    tail.par_chunks_mut(cc * rows)
+                                        .zip(col_spans[k + 1..cols].par_chunks_mut(cc))
+                                        .for_each(|(c, s)| {
+                                            reflect_cols(c, rows, start_row, axis, Some(s))
+                                        });
+                                } else {
+                                    tail.par_chunks_mut(cc * rows)
+                                        .for_each(|c| reflect_cols(c, rows, start_row, axis, None));
+                                }
+                            } else {
+                                let spans = all_finite.then(|| &mut col_spans[k + 1..cols]);
+                                reflect_cols(tail, rows, start_row, axis, spans);
+                            }
+                        }
+                    }
+                    // the same reflection on the residual, in lockstep.
+                    apply_householder_unchecked(
+                        &mut q2r.as_mut_slice()[base..],
+                        remaining_rows,
+                        1,
+                        rows,
+                        &essential[..remaining_rows],
+                        h_coeff,
+                    );
+                    total_rank += 1;
+                } else {
+                    q2jp[(base, k)] = S::zero();
+                }
+
+                let zero_end = if all_finite { col_spans[k].1 } else { rows };
+                if zero_end > base + 1 {
+                    q2jp.as_mut_slice()[k * rows + base + 1..k * rows + zero_end].fill(S::zero());
+                }
+
                 if k + 1 == marg_size {
                     marg_rank = total_rank;
                 }
-                continue;
             }
-
-            // A zero suffix contributes nothing to the axis norm or residual
-            // dot. Keep complete eight-lane groups so the reduction order
-            // matches the full column, including its scalar remainder.
-            let end = if finite_system {
-                align8(base, col_spans[k].1, base, rows).1
-            } else {
-                rows
-            };
-            let remaining_rows = end - base;
-            let (h_coeff, beta) = make_axis(
-                &q2jp.as_slice()[k * rows + base..k * rows + end],
-                &mut essential,
-            );
-
-            if beta.abs() > rank_threshold {
-                q2jp[(base, k)] = beta;
-                if h_coeff && remaining_cols > 0 {
-                    let full_axis = &essential[..remaining_rows];
-                    let (start_row, axis) = if all_finite {
-                        let (raw_first, raw_last) = nz_span(full_axis);
-                        if raw_first < raw_last {
-                            let (lo, hi) = align8(raw_first, raw_last, 0, remaining_rows);
-                            (base + lo, &full_axis[lo..hi])
-                        } else {
-                            (base, &full_axis[0..0])
-                        }
-                    } else {
-                        (base, full_axis)
-                    };
-                    if !axis.is_empty() {
-                        let tail = &mut q2jp.as_mut_slice()[(k + 1) * rows..cols * rows];
-                        let par_cc = (num_threads > 1
-                            && remaining_cols >= 24
-                            && axis.len() * remaining_cols >= 32_768)
-                            .then(|| remaining_cols.div_ceil(num_threads).max(4));
-                        if let Some(cc) = par_cc {
-                            if all_finite {
-                                tail.par_chunks_mut(cc * rows)
-                                    .zip(col_spans[k + 1..cols].par_chunks_mut(cc))
-                                    .for_each(|(c, s)| {
-                                        reflect_cols(c, rows, start_row, axis, Some(s))
-                                    });
-                            } else {
-                                tail.par_chunks_mut(cc * rows)
-                                    .for_each(|c| reflect_cols(c, rows, start_row, axis, None));
-                            }
-                        } else {
-                            let spans = all_finite.then(|| &mut col_spans[k + 1..cols]);
-                            reflect_cols(tail, rows, start_row, axis, spans);
-                        }
-                    }
-                }
-                // the same reflection on the residual, in lockstep.
-                apply_householder_unchecked(
-                    &mut q2r.as_mut_slice()[base..],
-                    remaining_rows,
-                    1,
-                    rows,
-                    &essential[..remaining_rows],
-                    h_coeff,
-                );
-                total_rank += 1;
-            } else {
-                q2jp[(base, k)] = S::zero();
-            }
-
-            let zero_end = if all_finite { col_spans[k].1 } else { rows };
-            if zero_end > base + 1 {
-                q2jp.as_mut_slice()[k * rows + base + 1..k * rows + zero_end].fill(S::zero());
-            }
-
-            if k + 1 == marg_size {
-                marg_rank = total_rank;
-            }
+        };
+        if let Some(tp) = active_pool {
+            tp.install(sweep);
+        } else {
+            sweep();
         }
-    };
-    if let Some(tp) = active_pool {
-        tp.install(sweep);
-    } else {
-        sweep();
-    }
 
-    let keep_valid_rows: usize = (total_rank - marg_rank).max(1);
-    if marg_rank == rows {
-        return Ok(ReducedSystem {
-            h: DMatrix::zeros(1, keep_size),
-            b: DVector::zeros(1),
-        });
+        let keep_valid_rows: usize = (total_rank - marg_rank).max(1);
+        if marg_rank == rows {
+            return Ok(ReducedSystem {
+                h: DMatrix::zeros(1, keep_size),
+                b: DVector::zeros(1),
+            });
+        }
+        // Every output cell is overwritten, including the rank-zero sentinel row.
+        let mut data = Vec::with_capacity(keep_valid_rows * keep_size);
+        for col in q2jp.as_slice()[marg_size * rows..].chunks_exact(rows) {
+            data.extend_from_slice(&col[marg_rank..marg_rank + keep_valid_rows]);
+        }
+        let h = DMatrix::from_vec(keep_valid_rows, keep_size, data);
+        let b = DVector::from_column_slice(&q2r.as_slice()[marg_rank..marg_rank + keep_valid_rows]);
+        Ok(ReducedSystem { h, b })
     }
-    // Every output cell is overwritten, including the rank-zero sentinel row.
-    let mut data = Vec::with_capacity(keep_valid_rows * keep_size);
-    for col in q2jp.as_slice()[marg_size * rows..].chunks_exact(rows) {
-        data.extend_from_slice(&col[marg_rank..marg_rank + keep_valid_rows]);
-    }
-    let h = DMatrix::from_vec(keep_valid_rows, keep_size, data);
-    let b = DVector::from_column_slice(&q2r.as_slice()[marg_rank..marg_rank + keep_valid_rows]);
-    Ok(ReducedSystem { h, b })
 }
 
 #[cfg(test)]

@@ -163,7 +163,7 @@ impl<P: Pattern> PatchSoA<P> {
                     let slot = level * 4 + lane;
                     valid[slot] = active[lane] && ok[lane];
                     if valid[slot] {
-                        patches[slot] = LevelPatch::new::<P>(&data[lane..], &h_inv_jt[lane..]);
+                        patches[slot].fill::<P>(&data[lane..], &h_inv_jt[lane..]);
                     }
                 }
             }

@@ -52,7 +52,8 @@ fn assert_group_bits<P: Pattern>(image: &Image<u16, 1>, positions: [Vector2<f32>
         }
         let mut residual = [0.0; MAX_PATTERN_SIZE];
         let survived = scalar.residual(image, &transforms[lane], &mut residual);
-        let patch = LevelPatch::new::<P>(&data[lane..], &jacobian[lane..]);
+        let mut patch = LevelPatch::EMPTY;
+        patch.fill::<P>(&data[lane..], &jacobian[lane..]);
         let mut tap_residual = [0.0; MAX_PATTERN_SIZE];
         assert_eq!(
             survived,

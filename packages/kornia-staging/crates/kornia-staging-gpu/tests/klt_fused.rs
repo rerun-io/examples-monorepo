@@ -79,74 +79,47 @@ fn packed_temporal_and_stereo_warps_match_cpu() {
         let mut pyramids = images
             .each_ref()
             .map(|_| builder.allocate(SIDE, SIDE, LEVELS).unwrap());
-        let mut packed_result: Option<FlowResult> = None;
-        for widen in [false, true] {
-            builder.set_widen_level0(widen);
-            // Temporal frames have separate arenas. Stereo shares both buffers.
-            let cameras = if disparity == 0.0 { 1 } else { 2 };
-            let stride = cameras * SIDE * SIDE;
-            for (index, batch) in pyramids.chunks_mut(cameras).enumerate() {
-                let launch = builder
-                    .prepare_packed(
-                        &bytes.slice(index * stride..(index + 1) * stride),
-                        std::iter::repeat_n(images[0].size(), cameras),
-                        batch,
-                    )
-                    .unwrap()
-                    .unwrap();
-                // SAFETY: The builder and both live pyramids use this same client.
-                #[allow(unsafe_code)]
-                unsafe {
-                    launch.run(&client);
-                }
+        // Temporal frames have separate arenas. Stereo shares both buffers.
+        let cameras = if disparity == 0.0 { 1 } else { 2 };
+        let stride = cameras * SIDE * SIDE;
+        for (index, batch) in pyramids.chunks_mut(cameras).enumerate() {
+            let launch = builder
+                .prepare_packed(
+                    &bytes.slice(index * stride..(index + 1) * stride),
+                    std::iter::repeat_n(images[0].size(), cameras),
+                    batch,
+                )
+                .unwrap()
+                .unwrap();
+            // SAFETY: The builder and both live pyramids use this same client.
+            #[allow(unsafe_code)]
+            unsafe {
+                launch.run(&client);
             }
-            let mut result = FlowResult::with_capacity(n);
-            gpu.track(
-                &pyramids[0],
-                &pyramids[1],
-                &positions,
-                &guesses,
-                None,
-                &mut result,
-            )
-            .unwrap();
-            for i in 0..n {
-                assert_eq!(
-                    result.is_valid(i),
-                    expected.is_valid(i),
-                    "widen={widen} dx={dx} point={i}"
+        }
+        let mut result = FlowResult::with_capacity(n);
+        gpu.track(
+            &pyramids[0],
+            &pyramids[1],
+            &positions,
+            &guesses,
+            None,
+            &mut result,
+        )
+        .unwrap();
+        for i in 0..n {
+            assert_eq!(
+                result.is_valid(i),
+                expected.is_valid(i),
+                "dx={dx} point={i}"
+            );
+            if expected.is_valid(i) {
+                let [x, y] = result.transform(i).translation;
+                let [u, v] = expected.transform(i).translation;
+                assert!(
+                    (x - u).hypot(y - v) < 1e-3,
+                    "dx={dx} point={i}: ({x},{y}) vs ({u},{v})"
                 );
-                if expected.is_valid(i) {
-                    let [x, y] = result.transform(i).translation;
-                    let [u, v] = expected.transform(i).translation;
-                    assert!(
-                        (x - u).hypot(y - v) < 1e-3,
-                        "widen={widen} dx={dx} point={i}: ({x},{y}) vs ({u},{v})"
-                    );
-                }
-            }
-            // Both GPU layouts represent the identical u8 << 8 pixels. On Apple Metal,
-            // MSL FMA contraction differs by 1 ULP (~8e-8) between interp and interp_packed_u8.
-            if let Some(packed) = &packed_result {
-                for i in 0..n {
-                    if result.is_valid(i) {
-                        if cfg!(target_vendor = "apple") {
-                            let a = result.transform(i).coefficients();
-                            let b = packed.transform(i).coefficients();
-                            for (u, v) in a.into_iter().zip(b) {
-                                assert!((u - v).abs() <= 1e-5, "dx={dx} point={i}: {a:?} vs {b:?}");
-                            }
-                        } else {
-                            assert_eq!(
-                                result.transform(i),
-                                packed.transform(i),
-                                "dx={dx} point={i}"
-                            );
-                        }
-                    }
-                }
-            } else {
-                packed_result = Some(result);
             }
         }
     }

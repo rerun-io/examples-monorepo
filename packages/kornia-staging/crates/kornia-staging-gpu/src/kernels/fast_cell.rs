@@ -128,10 +128,8 @@ fn score_tile(
     score
 }
 
-/// High-threshold first-pass cutoff: any valid local max with score > FAST_PASS1_THRESHOLD
-/// strictly dominates every pixel with score <= FAST_PASS1_THRESHOLD in both 3x3 NMS and
-/// cell_key ordering, skipping ~90% of low-threshold 16-ring evaluations bit-identically.
-const FAST_PASS1_THRESHOLD: u32 = 32;
+const FAST_PASS1_THRESHOLD: u32 =
+    kornia_staging_imgproc::features::backend::FAST_PASS1_THRESHOLD as u32;
 
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::manual_div_ceil)]

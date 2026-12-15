@@ -211,25 +211,32 @@ impl LevelPatch {
         columns: [F32x4::ZERO; super::MAX_PATTERN_SIZE],
     };
 
-    pub fn new<P: Pattern>(data: &[f32], factor: &[f32]) -> Self {
+    /// Populate this patch slot in place from a 4-lane SoA group.
+    pub fn fill<P: Pattern>(&mut self, data: &[f32], factor: &[f32]) {
         let n = P::SIZE;
         let data = &data[..4 * n - 3];
         let factor = &factor[..12 * n - 3];
-        let mut patch = Self::EMPTY;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            self.complete = true;
+        }
         for tap in 0..n {
-            patch.data[tap] = data[4 * tap];
+            self.data[tap] = data[4 * tap];
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
-                patch.complete &= patch.data[tap] >= 0.;
+                self.complete &= self.data[tap] >= 0.;
             }
-            patch.columns[tap] = F32x4([
+            self.columns[tap] = F32x4([
                 factor[4 * tap],
                 factor[4 * (n + tap)],
                 factor[4 * (2 * n + tap)],
                 0.,
             ]);
         }
-        patch
+        if n < super::MAX_PATTERN_SIZE {
+            self.data[n..].fill(0.);
+            self.columns[n..].fill(F32x4::ZERO);
+        }
     }
 
     /// Feed each normalized vector straight into the three ordered dot products.
@@ -292,10 +299,6 @@ impl LevelPatch {
     /// Use independent lanes for the three rows to preserve tap order.
     #[inline]
     pub fn increment<P: Pattern>(&self, residual: &[f32]) -> [f32; 3] {
-        #[cfg(target_arch = "aarch64")]
-        if P::SIZE.is_multiple_of(4) {
-            return super::neon::increment(&self.columns[..P::SIZE], &residual[..P::SIZE]);
-        }
         let mut sum = F32x4::ZERO;
         for (&value, &column) in residual[..P::SIZE].iter().zip(&self.columns) {
             sum = sum + column * F32x4::splat(value);

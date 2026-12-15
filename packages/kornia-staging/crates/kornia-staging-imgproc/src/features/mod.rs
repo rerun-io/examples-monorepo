@@ -32,7 +32,7 @@ pub mod backend {
             unpack_cell_key_y,
         },
         nms::{kept_score_lane, nms_3x3_strict},
-        BandCache, CELL_KEY_LIMIT, FAST_FILTER_LANES, FAST_RING_COLUMN, FAST_RING_ROW,
-        KEY_FIELD_MASK, KEY_ROW_SHIFT, KEY_SCORE_SHIFT, NO_CELL_WINNER,
+        BandCache, CELL_KEY_LIMIT, FAST_FILTER_LANES, FAST_PASS1_THRESHOLD, FAST_RING_COLUMN,
+        FAST_RING_ROW, KEY_FIELD_MASK, KEY_ROW_SHIFT, KEY_SCORE_SHIFT, NO_CELL_WINNER,
     };
 }
