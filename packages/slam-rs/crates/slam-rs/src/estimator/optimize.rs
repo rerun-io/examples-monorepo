@@ -47,6 +47,8 @@ const MAX_SOLVE_ATTEMPTS: u32 = 3;
 /// the top of [`SqrtKeypointVio::optimize`] stays one line.
 #[derive(Debug, Clone)]
 pub(super) struct OptimizeScratch<S: Scalar> {
+    /// Rebuild the full window in place, retaining observation and Jacobian buffers.
+    window: Option<LinearizationAbsQR<S>>,
     /// The dense accumulator and per-landmark transpose scratch.
     pub(super) dense: DenseSystem<S>,
     /// Frozen prior normal matrix, refreshed on the first assembly of each frame.
@@ -61,6 +63,7 @@ impl<S: Scalar> Default for OptimizeScratch<S> {
     /// not.
     fn default() -> Self {
         Self {
+            window: None,
             dense: DenseSystem::default(),
             prior_h: DMatrix::zeros(0, 0),
             increment: DVector::zeros(0),
@@ -194,6 +197,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             ..
         } = *self;
         let OptimizeScratch {
+            ref mut window,
             ref mut dense,
             ref mut prior_h,
             ref mut increment,
@@ -248,8 +252,13 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
         // one linearizer for the whole frame; the outer loop
         // re-linearizes into it rather than rebuilding it.
-        let mut lqr: LinearizationAbsQR<S> =
-            LinearizationAbsQR::new(ba, &aom, LinearizationOptions::default(), &inputs)?;
+        let lqr = LinearizationAbsQR::new_or_reuse(
+            window,
+            ba,
+            &aom,
+            LinearizationOptions::default(),
+            &inputs,
+        )?;
 
         let gyro_bias_weight: Vector3<S> = imu_lin.gyro_bias_weight_sqrt.map(|w| w * w);
         let accel_bias_weight: Vector3<S> = imu_lin.accel_bias_weight_sqrt.map(|w| w * w);

@@ -74,35 +74,51 @@ unsafe fn sub_rank4_simd(dst: *mut f64, s4: [*const f64; 4], l4: [f64; 4], rem: 
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx512f")]
 unsafe fn update_panel(a: *mut f64, n: usize, j: usize) {
-    use std::arch::x86_64::*;
+    // Size the last tile to the live vectors. In the final panels most
+    // of the work is in the pivot loop, even for a single live vector.
     let mut row = j;
-    while row < n {
-        let mut acc = [[_mm512_setzero_pd(); 3]; 4];
-        let masks: [u8; 3] =
-            std::array::from_fn(|i| ((1u16 << n.saturating_sub(row + i * 8).min(8)) - 1) as u8);
-        for (t, col) in acc.iter_mut().enumerate() {
-            for (i, v) in col.iter_mut().enumerate() {
-                *v = _mm512_maskz_loadu_pd(masks[i], a.add((j + t) * n + row).wrapping_add(i * 8));
-            }
-        }
-        for k in 0..j {
-            let src = a.add(k * n);
-            let x: [_; 3] = std::array::from_fn(|i| {
-                _mm512_maskz_loadu_pd(masks[i], src.add(row).wrapping_add(i * 8))
-            });
-            for (t, col) in acc.iter_mut().enumerate() {
-                let c = _mm512_set1_pd(*src.add(j + t));
-                for (v, x) in col.iter_mut().zip(x) {
-                    *v = _mm512_sub_pd(*v, _mm512_mul_pd(c, x));
-                }
-            }
-        }
-        for (t, col) in acc.iter().enumerate() {
-            for (i, &v) in col.iter().enumerate() {
-                _mm512_mask_storeu_pd(a.add((j + t) * n + row).wrapping_add(i * 8), masks[i], v);
-            }
-        }
+    while row + 24 <= n {
+        update_tile::<3>(a, n, j, row);
         row += 24;
+    }
+    match n - row {
+        0 => {}
+        1..=8 => update_tile::<1>(a, n, j, row),
+        9..=16 => update_tile::<2>(a, n, j, row),
+        _ => update_tile::<3>(a, n, j, row),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn update_tile<const V: usize>(a: *mut f64, n: usize, j: usize, row: usize) {
+    use std::arch::x86_64::*;
+    let mut acc = [[_mm512_setzero_pd(); V]; 4];
+    let masks: [u8; V] =
+        std::array::from_fn(|i| ((1u16 << n.saturating_sub(row + i * 8).min(8)) - 1) as u8);
+    for (t, col) in acc.iter_mut().enumerate() {
+        for (i, v) in col.iter_mut().enumerate() {
+            *v = _mm512_maskz_loadu_pd(masks[i], a.add((j + t) * n + row).wrapping_add(i * 8));
+        }
+    }
+    for k in 0..j {
+        let src = a.add(k * n);
+        let x: [_; V] = std::array::from_fn(|i| {
+            _mm512_maskz_loadu_pd(masks[i], src.add(row).wrapping_add(i * 8))
+        });
+        for (t, col) in acc.iter_mut().enumerate() {
+            let c = _mm512_set1_pd(*src.add(j + t));
+            for (v, x) in col.iter_mut().zip(x) {
+                *v = _mm512_sub_pd(*v, _mm512_mul_pd(c, x));
+            }
+        }
+    }
+    for (t, col) in acc.iter().enumerate() {
+        for (i, &v) in col.iter().enumerate() {
+            _mm512_mask_storeu_pd(a.add((j + t) * n + row).wrapping_add(i * 8), masks[i], v);
+        }
     }
 }
 
@@ -114,7 +130,9 @@ unsafe fn update_panel(a: *mut f64, n: usize, j: usize) {
     // Share each pivot across four columns. Eight rows keep 16 independent
     // accumulators in registers without changing the subtraction order.
     let cols: [_; 4] = std::array::from_fn(|t| a.add((j + t) * n));
-    let mut row = j;
+    // Align the last tile with the bottom of the matrix. Lanes above
+    // the diagonal are scratch. Only j=4 can lack enough leading space.
+    let mut row = j.saturating_sub(j.wrapping_sub(n) & 7);
     while row + 8 <= n {
         let mut acc =
             cols.map(|col| std::array::from_fn::<_, 4, _>(|i| vld1q_f64(col.add(row + 2 * i))));

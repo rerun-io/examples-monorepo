@@ -68,7 +68,7 @@ struct FrameObs<S: Scalar> {
     tcid_t: TimeCamId,
     // `usize::MAX` when `host_kf_id == tcid_t`.
     rel_idx: usize,
-    direction: Vector2<S>,
+    bearing: [S; 4],
     inv_dist: S,
     kpt_obs: Vector2<S>,
 }
@@ -319,6 +319,8 @@ fn frame_observations<S: Scalar>(
     pair_keys.clear();
     let start = TimeCamId::new(t_ns, 0);
     for lm in ba.lmdb.landmarks() {
+        // The host landmark is fixed across cameras and all LM trials.
+        let mut bearing = None;
         for (&target, &pixel) in lm.obs.range(start..) {
             if target.frame_id != t_ns {
                 break;
@@ -343,7 +345,9 @@ fn frame_observations<S: Scalar>(
                 lm_id: lm.id,
                 tcid_t: target,
                 rel_idx,
-                direction: lm.direction,
+                bearing: *bearing.get_or_insert_with(|| {
+                    kornia_staging_3d::pose::stereographic_unproject(lm.direction.into())
+                }),
                 inv_dist: lm.inv_dist,
                 kpt_obs: pixel,
             });
@@ -437,9 +441,10 @@ fn linearize_state<S: Scalar>(
         let need_obs_jac = want_jac && obs.rel_idx != usize::MAX;
         let mut res: Vector2<S> = Vector2::zeros();
         let mut d_res_d_xi: Matrix2x6<S> = Matrix2x6::zeros();
-        let valid: bool = kornia_staging_slam::factors::linearize_point(
+        let valid: bool = kornia_staging_slam::factors::linearize_point_bearing(
             &obs.kpt_obs,
-            &obs.direction,
+            obs.bearing,
+            None,
             obs.inv_dist,
             t_t_h,
             &camera.inner,

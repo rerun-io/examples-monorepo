@@ -315,18 +315,18 @@ impl<S: Scalar> LandmarkQr<S> {
             inc = -inc;
             let half = S::from_literal(0.5);
             let res_slice = &storage[res_col * self.num_rows..res_col * self.num_rows + q2_rows];
-            let mut diff: S = S::zero();
-            for r in 0..q2_rows {
-                let mut qj: S = qj_buf[r];
-                if r < 3 {
-                    // Separate accumulator keeps addition order bit-exact with `qjinc[r] += (Q1Jl * inc)[r]`.
-                    let mut lm = S::zero();
-                    for k in r..3 {
-                        lm += storage[(lm_col + k) * self.num_rows + r] * inc[k];
-                    }
-                    qj += lm;
+            // Only the first three rows contain the triangular landmark block.
+            // Fold each landmark term separately before adding it to QJ.
+            for r in 0..3 {
+                let mut lm = S::zero();
+                for k in r..3 {
+                    lm += q1jl[(r, k)] * inc[k];
                 }
-                diff += qj * (half * qj + res_slice[r]);
+                qj_buf[r] += lm;
+            }
+            let mut diff = S::zero();
+            for (&qj, &res) in qj_buf.iter().zip(res_slice) {
+                diff += qj * (half * qj + res);
             }
             if !inc.iter().all(|v| v.is_finite()) || !diff.is_finite() {
                 return BackSubstitution::NonFinite;
