@@ -143,7 +143,46 @@ fn detect_uncached() -> Option<CoreLayout> {
     partition_by_capacity(&caps)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn sysctl_u32(name: &std::ffi::CStr) -> Option<usize> {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut std::ffi::c_void,
+            newlen: usize,
+        ) -> std::ffi::c_int;
+    }
+    let mut val: u32 = 0;
+    let mut size = std::mem::size_of::<u32>();
+    // SAFETY: `name` is NUL-terminated; `val` is writable for `size` bytes; `newp` is null (read-only).
+    let rc = unsafe {
+        sysctlbyname(
+            name.as_ptr(),
+            (&raw mut val).cast::<std::ffi::c_void>(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && size == std::mem::size_of::<u32>() && val > 0).then_some(val as usize)
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn detect_uncached() -> Option<CoreLayout> {
+    // Apple Silicon exposes P-cores as perflevel0 and E-cores as perflevel1; homogeneous Macs
+    // lack perflevel1 and return `None`. Darwin routes threads via QoS rather than CPU affinity
+    // masks, so synthetic index ranges carry only cluster sizes for `big_core_count`/`little_core_count`.
+    let big = sysctl_u32(c"hw.perflevel0.physicalcpu")?;
+    let little = sysctl_u32(c"hw.perflevel1.physicalcpu")?;
+    Some(CoreLayout {
+        big: (0..big).collect(),
+        little: (big..big + little).collect(),
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
 fn detect_uncached() -> Option<CoreLayout> {
     None
 }
@@ -380,5 +419,20 @@ mod tests {
             assert_eq!(child_cpus.ok(), Some(restricted));
         });
         assert!(handle.join().is_ok());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn darwin_perflevel_detection_matches_hardware() {
+        let total = std::thread::available_parallelism().map_or(1, usize::from);
+        if sysctl_u32(c"hw.perflevel1.physicalcpu").is_some() {
+            let big = big_core_count().expect("Apple Silicon reports P-cores");
+            assert!(big >= 1 && big < total, "big={big}, total={total}");
+            #[cfg(feature = "backend")]
+            {
+                let little = little_core_count().expect("Apple Silicon reports E-cores");
+                assert!(little >= 1 && big + little <= total);
+            }
+        }
     }
 }
