@@ -52,7 +52,8 @@ dirs = [
 best = None
 for d in dirs:
     for p in sorted(glob.glob(os.path.join(d, "*.mobileprovision"))):
-        m = re.search(rb"<\?xml.*?</plist>", open(p, "rb").read(), re.S)
+        with open(p, "rb") as f:
+            m = re.search(rb"<\?xml.*?</plist>", f.read(), re.S)
         if not m:
             continue
         pl = plistlib.loads(m.group(0))

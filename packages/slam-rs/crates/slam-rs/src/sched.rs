@@ -31,6 +31,42 @@ pub(crate) fn little_core_count() -> Option<usize> {
     (n > 0).then_some(n)
 }
 
+/// Default worker count for global BA when the user left `gba_threads` at its 2-thread default.
+#[cfg(feature = "backend")]
+pub(crate) fn default_gba_threads() -> usize {
+    // On Linux big.LITTLE ARM SoCs (e.g. RK3588 with 4 big A76 cores), promote the default
+    // 2-thread GBA pool to big cores without touching slow LITTLE cores; on Apple Silicon
+    // E-cores contribute real offline GBA throughput (M4: 8 threads beats 4 P-cores by ~15%),
+    // so keep the 2..=8 clamp.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    if let Some(big) = big_core_count() {
+        return big.max(2);
+    }
+    std::thread::available_parallelism().map_or(2, |n| {
+        #[cfg(target_os = "linux")]
+        {
+            n.get().clamp(2, 12)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            n.get().clamp(2, 8)
+        }
+    })
+}
+
+/// Default worker count for async loop closing when `LoopClosingConfig::threads` is unset.
+#[cfg(feature = "backend")]
+pub(crate) fn default_loop_closing_threads() -> usize {
+    let little = little_core_count();
+    // Two Apple E-cores keep loop closing off the critical path without contending with
+    // live P-core tracking for shared cache bandwidth.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let little = little.map(|n| n.min(2));
+    little.unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 4))
+    })
+}
+
 fn filter_cpus(target: &[usize], allowed: Option<&[usize]>, reserved: &[usize]) -> Vec<usize> {
     target
         .iter()
@@ -426,11 +462,15 @@ mod tests {
     fn darwin_perflevel_detection_matches_hardware() {
         let total = std::thread::available_parallelism().map_or(1, usize::from);
         if sysctl_u32(c"hw.perflevel1.physicalcpu").is_some() {
-            let big = big_core_count().expect("Apple Silicon reports P-cores");
+            let Some(big) = big_core_count() else {
+                panic!("Apple Silicon reports P-cores");
+            };
             assert!(big >= 1 && big < total, "big={big}, total={total}");
             #[cfg(feature = "backend")]
             {
-                let little = little_core_count().expect("Apple Silicon reports E-cores");
+                let Some(little) = little_core_count() else {
+                    panic!("Apple Silicon reports E-cores");
+                };
                 assert!(little >= 1 && big + little <= total);
             }
         }

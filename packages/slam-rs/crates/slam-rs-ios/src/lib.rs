@@ -231,28 +231,21 @@ pub fn run_request(
         },
         "pace_fps": request.pace_fps,
     });
-    let wall_s = run.wall_s;
-    let processed_frames = run.processed_frames;
-    let clip_duration_s = run.clip_duration_s;
     #[cfg(feature = "backend")]
     let (finish_map_s, gba, final_rows) = {
         let finish_started = std::time::Instant::now();
         let map = run.vio.finish_map(true);
         let finish_map_s = finish_started.elapsed().as_secs_f64();
-        let gba_failure = map
-            .as_ref()
-            .and_then(|m| m.gba_failure.as_ref())
-            .map(|error| format!("global BA: {error}"));
-        let gba = match (map.as_ref().and_then(|m| m.gba.as_ref()), gba_failure) {
-            (_, Some(reason)) => serde_json::json!({"failed": reason}),
-            (Some(gba), None) => serde_json::json!({
+        let gba = match map.as_ref().map(|m| (&m.gba, &m.gba_failure)) {
+            Some((_, Some(error))) => serde_json::json!({"failed": format!("global BA: {error}")}),
+            Some((Some(gba), None)) => serde_json::json!({
                 "keyframes": gba.counts.keyframes,
                 "attempts": gba.report.iterations.len(),
                 "build_s": gba.build_s,
                 "solve_s": gba.solve_s,
                 "apply_s": gba.apply_s,
             }),
-            (None, None) => serde_json::Value::Null,
+            _ => serde_json::Value::Null,
         };
         let final_rows: Option<Vec<(i64, [f64; 7])>> = if request.out_csv.is_some() {
             let final_poses: Vec<[f64; 7]> = match &map {
@@ -281,12 +274,12 @@ pub fn run_request(
             .map(|_| run.published.iter().copied().collect::<Vec<_>>());
         (0.0_f64, serde_json::Value::Null, rows)
     };
-    let e2e_wall_s = wall_s + finish_map_s;
+    let e2e_wall_s = run.wall_s + finish_map_s;
     report["finish_map_s"] = finish_map_s.into();
     report["e2e_wall_s"] = e2e_wall_s.into();
-    report["e2e_fps"] = (processed_frames as f64 / e2e_wall_s.max(1e-9)).into();
+    report["e2e_fps"] = (run.processed_frames as f64 / e2e_wall_s.max(1e-9)).into();
     report["e2e_real_time_factor"] = (if e2e_wall_s > 0.0 {
-        clip_duration_s / e2e_wall_s
+        run.clip_duration_s / e2e_wall_s
     } else {
         0.0
     })

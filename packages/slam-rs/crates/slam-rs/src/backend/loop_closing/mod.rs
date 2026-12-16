@@ -267,25 +267,10 @@ impl LoopClosing {
             orb_scratch: Vec::new(),
             pool: {
                 // Isolate async loop closing from Rayon's global pool so it never steals VIO threads.
-                let threads = config
-                    .threads
-                    .map(std::num::NonZeroUsize::get)
-                    .or_else(|| {
-                        #[cfg(any(target_os = "macos", target_os = "ios"))]
-                        {
-                            // Two Apple E-cores keep loop closing off the critical path without
-                            // contending with live P-core tracking for shared cache bandwidth.
-                            crate::sched::little_core_count().map(|n| n.min(2))
-                        }
-                        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-                        {
-                            crate::sched::little_core_count()
-                        }
-                    })
-                    .unwrap_or_else(|| {
-                        std::thread::available_parallelism()
-                            .map_or(2, |n| (n.get() / 4).clamp(2, 4))
-                    });
+                let threads = config.threads.map_or_else(
+                    crate::sched::default_loop_closing_threads,
+                    std::num::NonZeroUsize::get,
+                );
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
                     .thread_name(|i| format!("slam-rs-loop-{i}"))

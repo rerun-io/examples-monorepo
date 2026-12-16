@@ -3,6 +3,10 @@
 
 use std::arch::aarch64::*;
 
+/// Add 6 `f32` lanes (`lo` followed by `hi`) into `dst[0..6]`.
+///
+/// # Safety
+/// `dst` must be valid for reads and writes of 6 contiguous `f32` elements.
 #[inline(always)]
 unsafe fn add6(dst: *mut f32, lo: float32x4_t, hi: float32x2_t) {
     vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), lo));
@@ -10,6 +14,10 @@ unsafe fn add6(dst: *mut f32, lo: float32x4_t, hi: float32x2_t) {
     vst1_f32(tail, vadd_f32(vld1_f32(tail), hi));
 }
 
+/// Add 6 `f32` lanes (`head2` followed by `tail4`) into `dst[0..6]`.
+///
+/// # Safety
+/// `dst` must be valid for reads and writes of 6 contiguous `f32` elements.
 #[inline(always)]
 unsafe fn add6_split24(dst: *mut f32, head2: float32x2_t, tail4: float32x4_t) {
     vst1_f32(dst, vadd_f32(vld1_f32(dst), head2));
@@ -19,6 +27,10 @@ unsafe fn add6_split24(dst: *mut f32, head2: float32x2_t, tail4: float32x4_t) {
 
 /// Accumulate diagonal tile `pi` and RHS `b` in one pass (used when `num_poses - pi` is odd).
 /// Rows 4..6 only accumulate columns 4..6; `mirror_lower_to_upper` fills the strict upper triangle.
+///
+/// # Safety
+/// - `off_i + 6 <= live < stride`, `rows.len().is_multiple_of(stride)`.
+/// - `h_ptr` is valid for writes at `base_i + k * n + 0..6` (`k < 6`); `b_ptr` is valid for 6 `f32`s.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn accum_diag_only(
@@ -31,6 +43,7 @@ unsafe fn accum_diag_only(
     h_ptr: *mut f32,
     b_ptr: *mut f32,
 ) {
+    debug_assert!(off_i + 6 <= live && live < stride && rows.len().is_multiple_of(stride));
     let mut rhs0 = vdupq_n_f32(0.);
     let mut rhs1 = vdup_n_f32(0.);
     let mut acc0 = [vdupq_n_f32(0.); 4];
@@ -68,6 +81,11 @@ unsafe fn accum_diag_only(
 }
 
 /// Accumulate diagonal tile `pi`, RHS `b`, and off-diagonal pose `pi + 1` in one 12-float (3-vector) pass.
+///
+/// # Safety
+/// - `off_i + 12 <= live < stride`, `rows.len().is_multiple_of(stride)`.
+/// - `h_ptr` is valid for writes at `base_i + k * n + 0..6` and `base_j + k * n + 0..6` (`k < 6`);
+///   `b_ptr` is valid for 6 `f32`s.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn accum_diag_plus_one(
@@ -81,6 +99,7 @@ unsafe fn accum_diag_plus_one(
     h_ptr: *mut f32,
     b_ptr: *mut f32,
 ) {
+    debug_assert!(off_i + 12 <= live && live < stride && rows.len().is_multiple_of(stride));
     let mut rhs0 = vdupq_n_f32(0.);
     let mut rhs1 = vdup_n_f32(0.);
     let mut acc0 = [vdupq_n_f32(0.); 4];
@@ -125,6 +144,10 @@ unsafe fn accum_diag_plus_one(
 }
 
 /// Accumulate two consecutive off-diagonal poses `(pj, pj + 1)` (12 contiguous floats = 3× 128-bit vectors).
+///
+/// # Safety
+/// - `off_i + 6 <= stride`, `off_j + 12 <= stride`, `rows.len().is_multiple_of(stride)`.
+/// - `h_ptr` is valid for writes at `base0 + k * n + 0..6` and `base1 + k * n + 0..6` (`k < 6`).
 #[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn accum_offdiag_2(
@@ -137,6 +160,7 @@ unsafe fn accum_offdiag_2(
     n: usize,
     h_ptr: *mut f32,
 ) {
+    debug_assert!(off_i + 6 <= stride && off_j + 12 <= stride && rows.len().is_multiple_of(stride));
     let mut acc0 = [vdupq_n_f32(0.); 6];
     let mut acc1 = [vdupq_n_f32(0.); 6];
     let mut acc2 = [vdupq_n_f32(0.); 6];
