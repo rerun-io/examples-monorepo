@@ -112,7 +112,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         timings.keyframe_ns = keyframe_ns;
         let marg: MarginalizationOutcome = self.marginalize(
             &deferred.num_points_connected,
-            &deferred.lost_landmarks,
+            deferred.lost_landmarks,
             pool,
         )?;
         timings.marginalize_ns = marg.elapsed_ns;

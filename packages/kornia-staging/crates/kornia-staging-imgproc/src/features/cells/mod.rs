@@ -17,10 +17,10 @@
 mod band;
 /// Scalar FAST-9 prefilter and scoring.
 pub mod fast;
-/// Cell grid and shared-memory strip indexing.
+/// Cell grid dimensions and centering margins.
 pub mod geometry;
 mod grid;
-/// Packed cell-winner keys and two-tier dominance.
+/// Packed cell-winner key encoding shared with device cell selection.
 pub mod keys;
 /// Scalar 3x3 non-maximum suppression and horizontal lane filtering.
 pub mod nms;

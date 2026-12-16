@@ -7,11 +7,11 @@ use crate::pyramid::PyramidPlanU16;
 use rayon::ThreadPool;
 use std::sync::Arc;
 
-/// One camera's source patches for every pyramid level, in structure-of-arrays form.
+/// One camera's source patches for every pyramid level, compacted into `Vec<LevelPatch>`
+/// (array-of-structures) after building four adjacent lanes at a time.
 ///
-/// Four adjacent patches are built together. All levels of a group are
-/// contiguous, so builds split over point groups and tracking reuses nearby
-/// cache lines. Capacity is fixed; the per-frame path never allocates.
+/// All levels of a four-patch group are contiguous, so builds split over point groups and
+/// tracking reuses nearby cache lines. Capacity is fixed; the per-frame path never allocates.
 #[derive(Debug, Clone)]
 pub struct PatchSoA<P: Pattern> {
     pub(super) capacity: usize,

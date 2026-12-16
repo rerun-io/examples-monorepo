@@ -3,6 +3,9 @@
 //! Inputs are borrowed per call, allowing the estimator to retain the linearizer
 //! while updating the window without self-referential storage.
 
+mod error_index;
+
+use error_index::ErrorIndex;
 use kornia_staging_algebra::Scalar;
 use kornia_staging_sensors::imu::IntegratedImuMeasurement;
 use std::collections::BTreeSet;
@@ -22,8 +25,6 @@ use crate::linearize::{DenseSystem, LinearizeError, RelPoseLin, linearize_relati
 use crate::types::{
     AbsOrderMap, FrameId, LandmarkId, MargLinData, POSE_VEL_BIAS_SIZE, PoseStateWithLin, TimeCamId,
 };
-use kornia_staging_slam::factors::irls_huber_cost;
-use nalgebra::Vector2;
 use rayon::prelude::*;
 
 /// `LinearizationBase<Scalar, POSE_SIZE>::Options`,
@@ -90,88 +91,6 @@ struct ImuMeta {
     end_idx: usize,
 }
 
-/// One target in the ordered reprojection fold. Observations are contiguous
-/// and filled in landmark order as we build the blocks.
-#[derive(Debug, Clone)]
-struct ErrorTarget {
-    slot: Option<usize>,
-    target: TimeCamId,
-    observations: std::ops::Range<usize>,
-}
-
-#[derive(Debug, Clone)]
-struct ErrorHost {
-    slot: Option<usize>,
-    tcid_h: TimeCamId,
-    targets: std::ops::Range<usize>,
-}
-
-// Keep the host accumulator live across target boundaries. Summing
-// separate target subtotals changes the rounding of the LM acceptance test.
-#[inline]
-fn accumulate_target<S: Scalar>(
-    obs_list: &[(usize, Vector2<S>)],
-    points: &[[S; 4]],
-    t_t_h: &Matrix4<S>,
-    huber: S,
-    obs_std: S,
-    (local_error, num_points): (&mut S, &mut usize),
-    camera: &kornia_staging_3d::camera::CameraModelKind<S>,
-) {
-    use kornia_staging_3d::camera::{CameraModel, CameraModelKind};
-    let transform = |slot: usize| {
-        let point = points[slot];
-        std::array::from_fn(|r| {
-            t_t_h[(r, 0)] * point[0]
-                + t_t_h[(r, 1)] * point[1]
-                + t_t_h[(r, 2)] * point[2]
-                + t_t_h[(r, 3)] * point[3]
-        })
-    };
-    let mut accumulate = |projection: Result<[S; 2], _>, pixel: Vector2<S>| {
-        if let Ok(proj) = projection {
-            let res = Vector2::new(proj[0] - pixel[0], proj[1] - pixel[1]);
-            let e = res.norm();
-            let (_, cost) = irls_huber_cost(&res, e, huber, obs_std);
-            *local_error += cost;
-            *num_points += 1;
-        }
-    };
-    // Batch the arithmetic but keep the host's cost fold in observation order.
-    fn evaluate<S: Scalar>(
-        model: &impl CameraModel<S>,
-        obs_list: &[(usize, Vector2<S>)],
-        transform: impl Fn(usize) -> [S; 3],
-        mut accumulate: impl FnMut(
-            Result<[S; 2], kornia_staging_3d::camera::ProjectionReject>,
-            Vector2<S>,
-        ),
-    ) {
-        let (groups, tail) = obs_list.as_chunks::<4>();
-        for group in groups {
-            let projected = model.project_four(group.map(|(slot, _)| transform(slot)));
-            for (p, &(_, pixel)) in projected.into_iter().zip(group) {
-                accumulate(p, pixel);
-            }
-        }
-        for &(slot, pixel) in tail {
-            accumulate(model.project(transform(slot)), pixel);
-        }
-    }
-    match camera {
-        CameraModelKind::BrownConrady(m) => evaluate(m, obs_list, transform, accumulate),
-        CameraModelKind::Kb4(m) => evaluate(m, obs_list, transform, accumulate),
-        CameraModelKind::DoubleSphere(m) => evaluate(m, obs_list, transform, accumulate),
-        CameraModelKind::Eucm(m) => evaluate(m, obs_list, transform, accumulate),
-        CameraModelKind::Pinhole(m) => evaluate(m, obs_list, transform, accumulate),
-        _ => {
-            for &(slot, pixel) in obs_list {
-                accumulate(camera.project(transform(slot)), pixel);
-            }
-        }
-    }
-}
-
 type LandmarkStep<S> = Result<Option<([S; 3], S)>, LinearizeError>;
 
 /// The linearizer: one landmark block per landmark, plus IMU and prior.
@@ -185,15 +104,12 @@ pub struct LinearizationAbsQR<S: Scalar> {
     /// `landmark_blocks`, parallel to `landmark_ids`.
     landmark_blocks: Vec<LandmarkBlock<S>>,
     /// Pre-indexed observations by `(tcid_h, tcid_t, lm_slot)` for full-window `compute_error`.
-    error_hosts: Vec<ErrorHost>,
-    error_targets: Vec<ErrorTarget>,
-    error_obs: Vec<(usize, Vector2<S>)>,
+    error_index: ErrorIndex<S>,
     spare_blocks: Vec<LandmarkBlock<S>>,
     steps: Vec<LandmarkStep<S>>,
     /// Reusable rebuild & linearization scratch buffers (zero warm allocations).
     rebuild_frames: Vec<(FrameId, usize, usize)>,
     rel_pose_table: Vec<u32>,
-    write_at: Vec<u32>,
     active_poses: Vec<usize>,
     frame_states: Vec<Result<PoseStateWithLin<S>, BaError>>,
     landmark_offsets: Vec<usize>,
@@ -220,14 +136,11 @@ impl<S: Scalar> Default for LinearizationAbsQR<S> {
             landmark_ids: Vec::new(),
             landmark_slots: Vec::new(),
             landmark_blocks: Vec::new(),
-            error_hosts: Vec::new(),
-            error_targets: Vec::new(),
-            error_obs: Vec::new(),
+            error_index: ErrorIndex::default(),
             spare_blocks: Vec::new(),
             steps: Vec::new(),
             rebuild_frames: Vec::new(),
             rel_pose_table: Vec::new(),
-            write_at: Vec::new(),
             active_poses: Vec::new(),
             frame_states: Vec::new(),
             landmark_offsets: Vec::new(),
@@ -299,75 +212,22 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         self.landmark_offsets.clear();
         self.landmark_rows = 0;
         self.rel_pose_pairs.clear();
-        self.error_hosts.clear();
-        self.error_targets.clear();
-        self.error_obs.clear();
         // An ordering usually contains fewer than ten frames. A short scan
         // gives both the index and the column offset without two hash probes.
         self.rebuild_frames.clear();
         self.rebuild_frames.extend(aom.iter());
         self.rel_pose_table.clear();
         self.rel_pose_table.resize(table_len, u32::MAX);
-        self.write_at.clear();
 
-        let mut outside = if filtered {
-            std::collections::BTreeMap::new()
+        if filtered {
+            self.error_index.clear();
         } else {
-            self.index_error_observations(estimator, aom, n_cams, n_tcids)
-        };
-        self.allocate_blocks(
-            estimator,
-            aom,
-            inputs,
-            filtered,
-            n_cams,
-            n_tcids,
-            &mut outside,
-        )?;
+            self.error_index.rebuild(estimator, aom, n_cams, n_tcids);
+        }
+        self.allocate_blocks(estimator, aom, inputs, filtered, n_cams, n_tcids)?;
         self.resolve_imu(aom, inputs.imu)
     }
 
-    fn index_error_observations(
-        &mut self,
-        estimator: &BundleAdjustmentBase<S>,
-        aom: &AbsOrderMap,
-        n_cams: usize,
-        n_tcids: usize,
-    ) -> std::collections::BTreeMap<(TimeCamId, TimeCamId), usize> {
-        let mut outside = std::collections::BTreeMap::new();
-        self.write_at.resize(n_tcids * n_tcids, 0);
-        let mut count = 0usize;
-        for (&host, targets) in estimator.lmdb.observations() {
-            let first = self.error_targets.len();
-            let h = aom.slot(host.frame_id).filter(|_| host.cam_id < n_cams);
-            for (&target, ids) in targets {
-                let t = aom.slot(target.frame_id).filter(|_| target.cam_id < n_cams);
-                if let (Some(h), Some(t)) = (h, t) {
-                    self.write_at
-                        [(h * n_cams + host.cam_id) * n_tcids + t * n_cams + target.cam_id] =
-                        count as u32;
-                } else {
-                    // The error fold also covers observations dropped from QR.
-                    outside.insert((host, target), count);
-                }
-                self.error_targets.push(ErrorTarget {
-                    slot: t,
-                    target,
-                    observations: count..count + ids.len(),
-                });
-                count += ids.len();
-            }
-            self.error_hosts.push(ErrorHost {
-                slot: h,
-                tcid_h: host,
-                targets: first..self.error_targets.len(),
-            });
-        }
-        self.error_obs.resize(count, (0, Vector2::zeros()));
-        outside
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn allocate_blocks(
         &mut self,
         estimator: &BundleAdjustmentBase<S>,
@@ -376,7 +236,6 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         filtered: bool,
         n_cams: usize,
         n_tcids: usize,
-        outside: &mut std::collections::BTreeMap<(TimeCamId, TimeCamId), usize>,
     ) -> Result<(), LinearizeError> {
         // Landmarks already iterate in sorted id order.
         let landmarks_slice = estimator.lmdb.landmarks();
@@ -390,8 +249,9 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         }
         let frames = &self.rebuild_frames;
         let rel_pose_table = &mut self.rel_pose_table;
-        let write_at = &mut self.write_at;
+        let error_index = (!filtered).then_some(&mut self.error_index);
         let active_poses = &mut self.active_poses;
+        let mut error_index = error_index;
         for (slot, lm) in landmarks_slice.iter().enumerate() {
             let keep: bool = match (inputs.used_frames, inputs.lost_landmarks) {
                 (None, None) => true,
@@ -431,21 +291,14 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                                     t,
                                 )
                             });
-                    if !filtered {
-                        let cursor = match pair {
-                            Some((idx, _, _)) => {
-                                let c = write_at[idx] as usize;
-                                write_at[idx] = (c + 1) as u32;
-                                c
-                            }
-                            None => {
-                                let entry = outside.get_mut(&(host, target))?;
-                                let c = *entry;
-                                *entry = c + 1;
-                                c
-                            }
-                        };
-                        self.error_obs[cursor] = (slot, pixel);
+                    if let Some(error_index) = error_index.as_deref_mut() {
+                        error_index.record(
+                            host,
+                            target,
+                            pair.map(|(idx, _, _)| idx),
+                            slot,
+                            pixel,
+                        )?;
                     }
                     let (_, &(_, offset, _)) = frame?;
                     let relative = pair.map(|(idx, h, t)| {
@@ -846,89 +699,7 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         estimator: &BundleAdjustmentBase<S>,
         pool: Option<&WorkPool>,
     ) -> Result<(S, usize), BaError> {
-        // Every target sees the same updated landmark. Unproject it once
-        // per trial and keep only the four coefficients used by projection.
-        let points: Vec<[S; 4]> = estimator
-            .lmdb
-            .landmarks()
-            .iter()
-            .map(|lm| {
-                let [x, y, z, _] =
-                    kornia_staging_3d::pose::stereographic_unproject(lm.direction.into());
-                [x, y, z, lm.inv_dist]
-            })
-            .collect();
-        let cameras = estimator.cameras();
-        let huber = estimator.huber_thresh;
-        let obs_std = estimator.obs_std_dev;
-        // Converting a full state to a pose applies its frozen delta.
-        // Do that once per frame, shared by all hosts and cameras.
-        let poses: Vec<_> = self
-            .aom
-            .iter()
-            .map(|(id, _, _)| {
-                estimator
-                    .get_pose_state_with_lin(id)
-                    .map(|state| *state.pose())
-            })
-            .collect();
-        let eval_host = |host: &ErrorHost| -> Result<(S, usize), BaError> {
-            let mut local_error = S::zero();
-            let mut num_points = 0usize;
-            for target in &self.error_targets[host.targets.clone()] {
-                let tcid_t = &target.target;
-                let obs_list = &self.error_obs[target.observations.clone()];
-                let t_t_h = match (host.slot, target.slot) {
-                    _ if host.tcid_h == *tcid_t => Matrix4::identity(),
-                    (Some(h), Some(t)) => kornia_staging_slam::factors::compute_rel_pose(
-                        &poses[h]?,
-                        &estimator.calib.t_i_c[host.tcid_h.cam_id],
-                        &poses[t]?,
-                        &estimator.calib.t_i_c[tcid_t.cam_id],
-                        None,
-                        None,
-                    )
-                    .matrix(),
-                    _ => estimator.rel_pose_matrix(host.tcid_h, *tcid_t)?,
-                };
-                let cam = &cameras[tcid_t.cam_id];
-                accumulate_target(
-                    obs_list,
-                    &points,
-                    &t_t_h,
-                    huber,
-                    obs_std,
-                    (&mut local_error, &mut num_points),
-                    &cam.inner,
-                );
-            }
-            Ok((local_error, num_points))
-        };
-        if let Some(partials) = pool
-            .filter(|_| self.error_hosts.len() > 1 && self.error_obs.len() >= 128)
-            .and_then(|pool| {
-                pool.install(|| {
-                    self.error_hosts
-                        .par_iter()
-                        .map(eval_host)
-                        .collect::<Vec<_>>()
-                })
-            })
-        {
-            let (mut error, mut num_points) = (S::zero(), 0usize);
-            for partial in partials {
-                let (e, n) = partial?;
-                error += e;
-                num_points += n;
-            }
-            return Ok((error, num_points));
-        }
-        self.error_hosts
-            .iter()
-            .try_fold((S::zero(), 0usize), |(error, num_points), host| {
-                let (e, n) = eval_host(host)?;
-                Ok((error + e, num_points + n))
-            })
+        self.error_index.compute_error(&self.aom, estimator, pool)
     }
 
     /// Apply pose increments to landmarks and return the predicted cost change.

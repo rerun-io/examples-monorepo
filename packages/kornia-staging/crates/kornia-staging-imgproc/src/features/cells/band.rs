@@ -271,35 +271,16 @@ pub(super) fn scalar_row(
     masks.fill(0);
     for (x, dst) in out.iter_mut().enumerate() {
         let c = pixels[FAST_BORDER * stride + FAST_BORDER + x];
-        let ring = |k: usize| {
+        let ring: [u8; 16] = std::array::from_fn(|k| {
             pixels[(FAST_BORDER as i32 + FAST_RING_ROW[k]) as usize * stride
                 + x
                 + (FAST_BORDER as i32 + FAST_RING_COLUMN[k]) as usize]
-        };
+        });
         *dst = 0;
-        if !fast::fast9_cardinal_prefilter(c, ring(0), ring(4), ring(8), ring(12), threshold) {
+        if !fast::fast9_cardinal_prefilter(c, ring[0], ring[4], ring[8], ring[12], threshold) {
             continue;
         }
-        *dst = fast::fast9_score_scalar(
-            c,
-            ring(0),
-            ring(1),
-            ring(2),
-            ring(3),
-            ring(4),
-            ring(5),
-            ring(6),
-            ring(7),
-            ring(8),
-            ring(9),
-            ring(10),
-            ring(11),
-            ring(12),
-            ring(13),
-            ring(14),
-            ring(15),
-            threshold,
-        );
+        *dst = fast::fast9_score_scalar(c, ring, threshold);
         if *dst != 0 {
             masks[x / SIMD_BLOCK_WIDTH_WIDE] |= 1 << (x % SIMD_BLOCK_WIDTH_WIDE);
         }
@@ -430,14 +411,16 @@ impl Tile {
             let (above, below) = (i - pitch, i + pitch);
             if !nms::nms_3x3_strict(
                 s.into(),
-                scores[above - 1].into(),
-                scores[above].into(),
-                scores[above + 1].into(),
-                scores[i - 1].into(),
-                scores[i + 1].into(),
-                scores[below - 1].into(),
-                scores[below].into(),
-                scores[below + 1].into(),
+                [
+                    scores[above - 1].into(),
+                    scores[above].into(),
+                    scores[above + 1].into(),
+                    scores[i - 1].into(),
+                    scores[i + 1].into(),
+                    scores[below - 1].into(),
+                    scores[below].into(),
+                    scores[below + 1].into(),
+                ],
             ) {
                 continue;
             }

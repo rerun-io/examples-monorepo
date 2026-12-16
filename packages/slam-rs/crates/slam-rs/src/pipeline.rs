@@ -33,6 +33,9 @@ use nalgebra::{Isometry3, UnitQuaternion, Vector3};
 /// Keypoints and `Vio::calibration` are in the reduced pixels.
 pub const MAX_FULL_RESOLUTION_WIDTH: u32 = 2048;
 
+/// Name of the dedicated worker thread used for pipeline lookahead/lag overlap.
+pub(crate) const OVERLAP_THREAD_NAME: &str = "slam-rs-overlap";
+
 /// Frameset pipeline with optional one-frame estimator lag (D17, D24, M7).
 /// First preintegrate for the frontend prediction, run optical flow, then run
 /// the estimator's independent preintegrator, measurement, optimization and
@@ -255,7 +258,7 @@ impl<S: Scalar> Vio<S> {
             Some(
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(1)
-                    .thread_name(|_| "slam-rs-overlap".to_owned())
+                    .thread_name(|_| OVERLAP_THREAD_NAME.to_owned())
                     .start_handler(|_| crate::sched::tune_worker_thread())
                     .build()
                     .map_err(|error| VioError::EstimatorThread(error.to_string()))?,
@@ -1293,7 +1296,6 @@ impl<S: Scalar> Vio<S> {
             .ba
             .avg_depth_guess(
                 self.estimator.last_state_t_ns(),
-                None,
                 None,
                 default_depth,
                 &mut self.depth_scratch,

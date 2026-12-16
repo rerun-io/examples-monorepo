@@ -277,7 +277,7 @@ fn cholesky_solve_body<const USE_SIMD: bool>(a: &mut [f64], rhs: &mut [f64], n: 
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
-unsafe fn cholesky_solve_avx2(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
+unsafe fn cholesky_solve_x86(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
     cholesky_solve_body::<true>(a, rhs, n)
 }
 
@@ -302,7 +302,7 @@ fn cholesky_solve_in_place(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
         #[cfg(target_arch = "x86_64")]
         SimdTier::Avx2 | SimdTier::Avx512 if n > 16 => {
             // SAFETY: active SIMD tier guarantees AVX2 support.
-            unsafe { cholesky_solve_avx2(a, rhs, n) }
+            unsafe { cholesky_solve_x86(a, rhs, n) }
         }
         #[cfg(target_arch = "aarch64")]
         SimdTier::Neon => {
@@ -473,7 +473,8 @@ fn scaled_cholesky<S: Scalar>(
     use crate::linalg::simd::{as_f32_slice, simd_tier, SimdTier};
     #[allow(unsafe_code)]
     match (as_f32_slice(h_slice), simd_tier()) {
-        // AVX-512 scatter uses 32-bit indices (`7 * size`), and smaller windows stay faster scalar.
+        // AVX-512 gather uses 32-bit offsets (`7 * size`); below 32 scalar avoids gather setup
+        // overhead, and above 512 strided column gathers thrash L1/L2 compared to scalar rows.
         #[cfg(target_arch = "x86_64")]
         (Some(h_f32), SimdTier::Avx512) if (32..=512).contains(&size) => {
             // SAFETY: active tier guarantees AVX2 + AVX-512F; square input validated by caller.

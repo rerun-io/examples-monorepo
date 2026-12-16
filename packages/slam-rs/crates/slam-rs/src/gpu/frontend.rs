@@ -202,7 +202,7 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
     // (receiving on a job queued behind the caller on a 1-thread pool would deadlock).
     fn join_submission(&mut self) {
         debug_assert!(
-            std::thread::current().name() != Some("slam-rs-overlap"),
+            std::thread::current().name() != Some(crate::pipeline::OVERLAP_THREAD_NAME),
             "join_submission must not run on the overlap worker thread"
         );
         if let SpeculativeRead::Submitting(rx) =

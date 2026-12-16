@@ -627,9 +627,11 @@ impl<S: Scalar> LandmarkBlock<S> {
     pub(super) fn dense_block(&self) -> DenseBlock<'_, S> {
         match &self.full {
             Some(full) => DenseBlock::new(&self.qr, full.as_slice()),
-            None => DenseBlock::new_compact(&self.qr, &self.compact)
-                .undamped()
-                .with_packed_rows(&self.packed),
+            None => DenseBlock::packed(
+                &self.qr,
+                &self.compact,
+                (!self.packed.is_empty()).then_some(self.packed.as_slice()),
+            ),
         }
     }
 

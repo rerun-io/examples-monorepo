@@ -124,7 +124,6 @@ impl<S: Scalar> Vio<S> {
         let use_reproj_depth = flow.config().optical_flow_matching_guess_type
             == config::MatchingGuessType::ReprojAvgDepth;
         let default_depth = flow.config().optical_flow_matching_default_depth;
-        let marg_lost = self.inputs.config.vio_marg_lost_landmarks;
         let frontend_imu = &self.frontend_imu;
         let frontend_pending = self.frontend_pending;
         let calib_f32 = &self.calib_f32;
@@ -166,8 +165,7 @@ impl<S: Scalar> Vio<S> {
                                             .ba
                                             .avg_depth_guess(
                                                 estimator.last_state_t_ns(),
-                                                pending.schedule(),
-                                                pending.excluded_landmarks(marg_lost),
+                                                pending.prune(),
                                                 default_depth,
                                                 depth_scratch,
                                             )

@@ -205,39 +205,44 @@ impl<S: Scalar> LandmarkQr<S> {
         assert_eq!(compact.len(), rows * self.compact_columns());
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         #[allow(unsafe_code)]
-        if kornia_staging_algebra::linalg::simd::has_f32_simd::<S>()
-            && matches!(live, 4 | 6 | 8 | 10 | 12 | 14)
+        if kornia_staging_algebra::linalg::simd::simd_tier()
+            != kornia_staging_algebra::linalg::simd::SimdTier::Scalar
             && cols >= 4
         {
-            let stride = super::dense::packed_row_stride(cols);
-            let dst = packed.as_mut().map(|out| {
-                out.resize((live - 3) * stride, S::zero());
-                out.as_mut_ptr().cast::<f32>()
-            });
-            // SAFETY: checked f32 and AVX2 or NEON. Each of cols + 4 columns
-            // has live + 3 rows. Optional output holds live - 3 padded rows.
-            let result = unsafe {
-                let ptr = compact.as_mut_ptr().cast::<f32>();
-                match live {
-                    4 => reflect_tracks::<4>(ptr, cols, dst),
-                    6 => reflect_tracks::<6>(ptr, cols, dst),
-                    8 => reflect_tracks::<8>(ptr, cols, dst),
-                    10 => reflect_tracks::<10>(ptr, cols, dst),
-                    12 => reflect_tracks::<12>(ptr, cols, dst),
-                    14 => reflect_tracks::<14>(ptr, cols, dst),
-                    _ => unreachable!(),
-                }
+            type ReflectTracksFn = unsafe fn(*mut f32, usize, Option<*mut f32>) -> Option<bool>;
+            let kernel: Option<ReflectTracksFn> = match live {
+                4 => Some(reflect_tracks::<4>),
+                6 => Some(reflect_tracks::<6>),
+                8 => Some(reflect_tracks::<8>),
+                10 => Some(reflect_tracks::<10>),
+                12 => Some(reflect_tracks::<12>),
+                14 => Some(reflect_tracks::<14>),
+                _ => None,
             };
-            if let Some(finite) = result {
-                if !finite {
-                    if let Some(out) = packed {
-                        out.clear();
+            if let (Some(kernel), Some(compact_f32)) = (
+                kernel,
+                kornia_staging_algebra::linalg::simd::as_f32_slice_mut(compact),
+            ) {
+                let stride = super::dense::packed_row_stride(cols);
+                let dst = packed.as_mut().and_then(|out| {
+                    out.resize((live - 3) * stride, S::zero());
+                    kornia_staging_algebra::linalg::simd::as_f32_slice_mut(out.as_mut_slice())
+                        .map(<[f32]>::as_mut_ptr)
+                });
+                // SAFETY: active SIMD tier guarantees AVX2 or NEON. Each of cols + 4 columns
+                // has live + 3 rows. Optional output holds live - 3 padded rows.
+                let result = unsafe { kernel(compact_f32.as_mut_ptr(), cols, dst) };
+                if let Some(finite) = result {
+                    if !finite {
+                        if let Some(out) = packed {
+                            out.clear();
+                        }
                     }
+                    return true;
                 }
-                return true;
+                // A non-finite axis leaves compact unchanged. Replay the ordinary
+                // path to preserve partial updates before full-width fallback.
             }
-            // A non-finite axis leaves compact unchanged. Replay the ordinary
-            // path to preserve partial updates before full-width fallback.
         }
         let ok = self.eliminate_standard(compact);
         if let Some(out) = packed {

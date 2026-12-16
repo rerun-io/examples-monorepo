@@ -87,7 +87,7 @@ enum PrebuildState {
     #[default]
     Empty,
     Built(i64),
-    Ready,
+    Ready(i64),
 }
 
 #[derive(Debug)]
@@ -188,7 +188,7 @@ where
             };
             std::mem::swap(dense, &mut self.next_dense);
             self.next_dense.clear_packed_u8();
-            self.prebuild_state = PrebuildState::Ready;
+            self.prebuild_state = PrebuildState::Ready(t_ns);
         } else {
             self.next_dense.clear_packed_u8();
         }
@@ -231,14 +231,14 @@ where
 
     fn prepare(
         &mut self,
-        _t_ns: i64,
+        t_ns: i64,
         images: FrameImages<'_>,
         levels: usize,
         pool: &WorkPool,
         timings: &mut FlowTimings,
     ) -> Result<(), FrontendError> {
         let mark = std::time::Instant::now();
-        if std::mem::take(&mut self.prebuild_state) != PrebuildState::Ready {
+        if std::mem::take(&mut self.prebuild_state) != PrebuildState::Ready(t_ns) {
             let FrameImages::Dense(images) = images else {
                 unreachable!("CPU stage receives dense frames")
             };

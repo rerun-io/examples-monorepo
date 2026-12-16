@@ -7,6 +7,9 @@ use avx as vector;
 mod neon;
 #[cfg(target_arch = "aarch64")]
 use neon as vector;
+mod scalar;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+use scalar as vector;
 mod ldlt;
 mod patch;
 mod patterns;

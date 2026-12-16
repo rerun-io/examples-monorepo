@@ -77,13 +77,13 @@ fn ring_case(center: u8, ring: [u8; 16], background: u8, t: u8) {
             gray,
         );
     }
-    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = ring;
-    let score =
-        scalar::fast9_score_scalar(center, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, t);
+    let score = scalar::fast9_score_scalar(center, ring, t);
     let expected = if score == 0 {
         NO_CELL_WINNER
     } else {
-        assert!(scalar::fast9_cardinal_prefilter(center, a, e, i, m, t));
+        assert!(scalar::fast9_cardinal_prefilter(
+            center, ring[0], ring[4], ring[8], ring[12], t
+        ));
         scalar::pack_cell_key(43, 43, score.into())
     };
     assert_eq!(

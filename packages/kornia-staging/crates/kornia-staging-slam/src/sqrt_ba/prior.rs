@@ -221,36 +221,29 @@ impl<'a, S: Scalar> PriorLinearization<'a, S> {
                         (h.nrows(), h.as_mut_slice(), b.as_mut_slice());
                     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                     #[allow(unsafe_code)]
-                    if kornia_staging_algebra::linalg::simd::has_f32_simd::<S>() {
-                        let stride = ncols.next_multiple_of(8);
-                        PRIOR_JT_SCRATCH.with(|cell| {
-                            let mut jt = cell.borrow_mut();
-                            // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support; caller guarantees `h`/`b` cover `ncols`.
-                            unsafe {
-                                let j_f32 = std::slice::from_raw_parts(
-                                    j_slice.as_ptr().cast::<f32>(),
-                                    j_slice.len(),
-                                );
-                                let r_f32 = std::slice::from_raw_parts(
-                                    rhs_term.as_ptr().cast::<f32>(),
-                                    rhs_term.len(),
-                                );
-                                let h_f32 = std::slice::from_raw_parts_mut(
-                                    h_slice.as_mut_ptr().cast::<f32>(),
-                                    h_slice.len(),
-                                );
-                                let b_f32 = std::slice::from_raw_parts_mut(
-                                    b_slice.as_mut_ptr().cast::<f32>(),
-                                    b_slice.len(),
-                                );
-                                transpose_prior_f32(j_f32, nrows, ncols, stride, &mut jt);
-                                add_dense_syrk_simd_f32(
-                                    j_f32, &jt, r_f32, col_nz, nrows, ncols, stride, rhs_finite,
-                                    h_rows, h_f32, b_f32,
-                                );
-                            }
-                        });
-                        return;
+                    if kornia_staging_algebra::linalg::simd::simd_tier()
+                        != kornia_staging_algebra::linalg::simd::SimdTier::Scalar
+                    {
+                        if let (Some(j_f32), Some(r_f32), Some(h_f32), Some(b_f32)) = (
+                            kornia_staging_algebra::linalg::simd::as_f32_slice(j_slice),
+                            kornia_staging_algebra::linalg::simd::as_f32_slice(rhs_term),
+                            kornia_staging_algebra::linalg::simd::as_f32_slice_mut(h_slice),
+                            kornia_staging_algebra::linalg::simd::as_f32_slice_mut(b_slice),
+                        ) {
+                            let stride = ncols.next_multiple_of(8);
+                            PRIOR_JT_SCRATCH.with(|cell| {
+                                let mut jt = cell.borrow_mut();
+                                // SAFETY: active SIMD tier guarantees ISA support; caller guarantees `h`/`b` cover `ncols`.
+                                unsafe {
+                                    transpose_prior_f32(j_f32, nrows, ncols, stride, &mut jt);
+                                    add_dense_syrk_simd_f32(
+                                        j_f32, &jt, r_f32, col_nz, nrows, ncols, stride,
+                                        rhs_finite, h_rows, h_f32, b_f32,
+                                    );
+                                }
+                            });
+                            return;
+                        }
                     }
                     for j in 0..ncols {
                         let (cj, nz_j) = (&j_slice[j * nrows..(j + 1) * nrows], col_nz[j]);
@@ -363,5 +356,47 @@ mod tests {
         prior.add_rhs(&mut rhs);
         assert_eq!(rhs.as_slice(), &[26.0, 1.0]);
         assert_eq!(prior.model_cost_change(&DVector::repeat(1, -1.0)), 18.5);
+    }
+
+    #[test]
+    fn prior_add_rhs_matches_add_dense_b_bits() {
+        use kornia_staging_algebra::linalg::simd::{supported_simd_tiers, with_simd_tier_cap};
+        for tier in supported_simd_tiers() {
+            with_simd_tier_cap(tier, || {
+                for width in 1..=19 {
+                    for nonfinite_rhs in [false, true] {
+                        let nrows = 15;
+                        let j = DMatrix::from_fn(nrows, width, |i, k| {
+                            if i > k + 2 {
+                                0.0
+                            } else {
+                                ((i * 7 + k * 13) as f32 * 0.23).sin()
+                            }
+                        });
+                        let mut residual =
+                            DVector::from_fn(nrows, |i, _| ((i * 5 + 1) as f32).cos());
+                        if nonfinite_rhs {
+                            residual[nrows - 1] = f32::NAN;
+                        }
+                        let delta = DVector::from_fn(width, |k, _| (k as f32 * 0.17).sin());
+                        let prior = PriorLinearization::new(&j, &residual, &delta).unwrap();
+
+                        let mut h = DMatrix::zeros(width + 2, width + 2);
+                        let mut b_dense = DVector::from_fn(width + 2, |k, _| (k as f32) * 0.25);
+                        let mut b_rhs = b_dense.clone();
+                        prior.add_dense(&mut h, &mut b_dense);
+                        prior.add_rhs(&mut b_rhs);
+
+                        for i in 0..b_dense.len() {
+                            assert_eq!(
+                                b_rhs[i].to_bits(),
+                                b_dense[i].to_bits(),
+                                "tier={tier:?} width={width} nonfinite={nonfinite_rhs} i={i}"
+                            );
+                        }
+                    }
+                }
+            });
+        }
     }
 }

@@ -63,7 +63,7 @@ pub(crate) fn build_patch_group<P: Pattern>(
             accumulate(tap, [x, y], grid[i], gx, gy, [true; 4]);
         }
     } else {
-        for (tap, &[x, y]) in P::OFFSETS.iter().take(P::SIZE).enumerate() {
+        for (tap, &[x, y]) in P::OFFSETS.iter().enumerate() {
             let (raw, [gx, gy], valid) =
                 sample_group::<true>(source, pos_x + F32x4::splat(x), pos_y + F32x4::splat(y));
             accumulate(tap, [x, y], raw, gx, gy, valid);
@@ -145,24 +145,20 @@ fn template_grid(image: U16View<'_>, positions: [[f32; 2]; 4]) -> Option<[F32x4;
     }
     let x = F32x4(positions.map(|p| p[0]));
     let y = F32x4(positions.map(|p| p[1]));
-    let (starts, dx, dy, _) = stencil(image, x - F32x4::splat(3.5), y - F32x4::splat(3.5));
+    let (starts, dx, dy, _) =
+        super::vector::stencil(image, x - F32x4::splat(3.5), y - F32x4::splat(3.5));
     let wx = F32x4::splat(1.) - dx;
     let wy = F32x4::splat(1.) - dy;
     let (a, b, c, d) = (wx * wy, wx * dy, dx * wy, dx * dy);
     let row = |r: usize| {
         let load = |col: usize| {
             let offset = r * image.width + col;
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             // SAFETY: interior_axis bounds the 11x11 footprint. The last
             // four-pixel load starts at column seven of row ten.
             #[allow(unsafe_code)]
             unsafe {
                 super::vector::template_row(image.pixels.as_ptr().add(offset), starts)
             }
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            std::array::from_fn::<_, 4, _>(|k| {
-                F32x4(starts.map(|i| f32::from(image.pixels[i + offset + k])))
-            })
         };
         let [p0, p1, p2, p3] = load(0);
         let [p4, p5, p6, p7] = load(4);
@@ -202,6 +198,7 @@ impl LevelPatch {
 
     /// Populate this patch slot in place from a 4-lane SoA group.
     pub fn fill<P: Pattern>(&mut self, data: &[f32], factor: &[f32]) {
+        const { assert!(P::SIZE == super::MAX_PATTERN_SIZE) };
         let n = P::SIZE;
         let data = &data[..4 * n - 3];
         let factor = &factor[..12 * n - 3];
@@ -216,10 +213,6 @@ impl LevelPatch {
                 0.,
             ]);
         }
-        if n < super::MAX_PATTERN_SIZE {
-            self.data[n..].fill(0.);
-            self.columns[n..].fill(F32x4::ZERO);
-        }
     }
 
     /// Feed each normalized vector straight into the three ordered dot products.
@@ -228,9 +221,8 @@ impl LevelPatch {
         source: U16View<'_>,
         transform: &AffineCompact2<f32>,
     ) -> Option<[f32; 3]> {
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if P::SIZE == super::MAX_PATTERN_SIZE
-            && source.width >= 2
+        const { assert!(P::SIZE == super::MAX_PATTERN_SIZE) };
+        if source.width >= 2
             && source.height >= 2
             && source.width.max(source.height) <= 1 << 24
             && source.pixels.len() <= i32::MAX as usize
@@ -302,25 +294,19 @@ pub(crate) fn patch_residual_taps<P: Pattern>(
     transform: &AffineCompact2<f32>,
     residual: &mut [f32],
 ) -> bool {
+    const { assert!(P::SIZE == super::MAX_PATTERN_SIZE) };
     let data = &patch.data;
     let warp = transform.coefficients().map(F32x4::splat);
     let mut sum = 0.0;
     let mut count = 0;
     for base in (0..P::SIZE).step_by(4) {
-        let lanes = (P::SIZE - base).min(4);
-        let taps: [[f32; 2]; 4] = std::array::from_fn(|lane| {
-            if lane < lanes {
-                P::OFFSETS[base + lane]
-            } else {
-                [0.0; 2]
-            }
-        });
+        let taps: [[f32; 2]; 4] = std::array::from_fn(|lane| P::OFFSETS[base + lane]);
         let x = F32x4(taps.map(|tap| tap[0]));
         let y = F32x4(taps.map(|tap| tap[1]));
         let px = warp[0] * x + warp[1] * y + warp[4];
         let py = warp[2] * x + warp[3] * y + warp[5];
         let (values, _, valid) = sample_group::<false>(source, px, py);
-        for lane in 0..lanes {
+        for lane in 0..4 {
             residual[base + lane] = values.0[lane];
             if valid[lane] {
                 sum += values.0[lane];
@@ -334,27 +320,12 @@ pub(crate) fn patch_residual_taps<P: Pattern>(
         residual[..P::SIZE].fill(0.0);
         return false;
     }
-    // Establish the template bounds once, without trailing lane padding.
-    let data = &data[..P::SIZE];
     let mut num_residuals = 0;
     for base in (0..P::SIZE).step_by(4) {
-        let lanes = (P::SIZE - base).min(4);
-        let values = F32x4(std::array::from_fn(|lane| {
-            if lane < lanes {
-                residual[base + lane]
-            } else {
-                -1.0
-            }
-        }));
-        let stored = F32x4(std::array::from_fn(|lane| {
-            if lane < lanes {
-                data[base + lane]
-            } else {
-                -1.0
-            }
-        }));
+        let values = F32x4(std::array::from_fn(|lane| residual[base + lane]));
+        let stored = F32x4(std::array::from_fn(|lane| data[base + lane]));
         let normalized = F32x4::splat(count as f32) * values / F32x4::splat(sum) - stored;
-        for lane in 0..lanes {
+        for lane in 0..4 {
             if values.0[lane] >= 0.0 && stored.0[lane] >= 0.0 {
                 residual[base + lane] = normalized.0[lane];
                 num_residuals += 1;
@@ -379,28 +350,17 @@ pub(crate) fn sample_group<const GRAD: bool>(
     if image.width < 4 || image.height < 4 {
         return (F32x4::splat(-1.), [F32x4::ZERO; 2], [false; 4]);
     }
-    let (starts, dx, dy, valid) = stencil(image, x, y);
+    let (starts, dx, dy, valid) = super::vector::stencil(image, x, y);
     let ddx = F32x4::splat(1.0) - dx;
     let ddy = F32x4::splat(1.0) - dy;
     let weights = [ddx * ddy, ddx * dy, dx * ddy, dx * dy];
     // Borrow dense pixels once for the whole stencil.
     let pixels = image.pixels;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let rows: [_; 4] = std::array::from_fn(|y| {
         // SAFETY: stencil() provides a full 4x4 window even for rejected lanes.
         unsafe { super::vector::template_row(pixels.as_ptr().add(y * image.width), starts) }
     });
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let pixel = |ox: usize, oy: usize| rows[oy][ox];
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let pixel = |ox: usize, oy: usize| {
-        F32x4(std::array::from_fn(|lane| {
-            let offset = starts[lane] + oy * image.width + ox;
-            // SAFETY: each start admits a 4x4 stencil in the dense image,
-            // including the fallback stencil for rejected lanes.
-            f32::from(unsafe { *pixels.get_unchecked(offset) })
-        }))
-    };
     let interpolate =
         |a, b, c, d| weights[0] * a + weights[1] * b + weights[2] * c + weights[3] * d;
     let p00 = pixel(1, 1);
@@ -418,103 +378,6 @@ pub(crate) fn sample_group<const GRAD: bool>(
         [F32x4::ZERO; 2]
     };
     (value, gradients, valid)
-}
-
-#[inline]
-#[allow(unsafe_code)]
-fn stencil(image: U16View<'_>, x: F32x4, y: F32x4) -> ([usize; 4], F32x4, F32x4, [bool; 4]) {
-    // In a normal frame all indices fit in i32 and dimensions are exact
-    // f32s. Test the four centres together and convert coordinates once.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if image.width.max(image.height) <= 1 << 24 && image.pixels.len() <= i32::MAX as usize {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use core::arch::x86_64::*;
-            // SAFETY: SSE2 is baseline. Every load and store spans four lanes.
-            unsafe {
-                let axis = |p: F32x4, limit: usize| {
-                    let v = _mm_loadu_ps(p.0.as_ptr());
-                    let valid = _mm_and_ps(
-                        _mm_cmpge_ps(v, _mm_set1_ps(2.)),
-                        _mm_cmplt_ps(v, _mm_set1_ps(limit as f32 - 3.)),
-                    );
-                    let i = _mm_cvttps_epi32(v);
-                    let mut indices = [0i32; 4];
-                    let mut delta = F32x4::ZERO;
-                    _mm_storeu_si128(indices.as_mut_ptr().cast(), i);
-                    _mm_storeu_ps(delta.0.as_mut_ptr(), _mm_sub_ps(v, _mm_cvtepi32_ps(i)));
-                    (indices, delta, _mm_movemask_ps(valid))
-                };
-                let (ix, dx, mx) = axis(x, image.width);
-                let (iy, dy, my) = axis(y, image.height);
-                let valid = std::array::from_fn(|lane| mx & my & (1 << lane) != 0);
-                let starts = std::array::from_fn(|lane| {
-                    if valid[lane] {
-                        (iy[lane] as usize - 1) * image.width + ix[lane] as usize - 1
-                    } else {
-                        0
-                    }
-                });
-                return (starts, dx, dy, valid);
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            use core::arch::aarch64::*;
-            // SAFETY: NEON is baseline. Each vector spans exactly four lanes.
-            unsafe {
-                let axis = |p: F32x4, limit: usize| {
-                    let v = vld1q_f32(p.0.as_ptr());
-                    let valid = vandq_u32(
-                        vcgeq_f32(v, vdupq_n_f32(2.)),
-                        vcltq_f32(v, vdupq_n_f32(limit as f32 - 3.)),
-                    );
-                    let i = vcvtq_u32_f32(v);
-                    (i, vsubq_f32(v, vcvtq_f32_u32(i)), valid)
-                };
-                let (ix, dx, mx) = axis(x, image.width);
-                let (iy, dy, my) = axis(y, image.height);
-                let mask = vandq_u32(mx, my);
-                let indices = vaddq_u32(ix, vmulq_n_u32(iy, image.width as u32));
-                let starts = vandq_u32(
-                    mask,
-                    vsubq_u32(indices, vdupq_n_u32(image.width as u32 + 1)),
-                );
-                let mut offsets = [0; 4];
-                let mut flags = [0; 4];
-                let mut delta = [F32x4::ZERO; 2];
-                vst1q_u32(offsets.as_mut_ptr(), starts);
-                vst1q_u32(flags.as_mut_ptr(), mask);
-                vst1q_f32(delta[0].0.as_mut_ptr(), dx);
-                vst1q_f32(delta[1].0.as_mut_ptr(), dy);
-                return (
-                    offsets.map(|v| v as usize),
-                    delta[0],
-                    delta[1],
-                    flags.map(|v| v != 0),
-                );
-            }
-        }
-    }
-    let ix = x.0.map(|v| v as usize);
-    let iy = y.0.map(|v| v as usize);
-    let valid = std::array::from_fn(|lane| {
-        image.in_bounds(x.0[lane], y.0[lane], 2.)
-            && ix[lane] < image.width - 2
-            && iy[lane] < image.height - 2
-    });
-    // Point invalid lanes at the top-left stencil once. All twelve
-    // gradient loads can then share one address calculation per lane.
-    let starts: [usize; 4] = std::array::from_fn(|lane| {
-        if valid[lane] {
-            (iy[lane] - 1) * image.width + ix[lane] - 1
-        } else {
-            0
-        }
-    });
-    let dx = x - F32x4(ix.map(|v| v as f32));
-    let dy = y - F32x4(iy.map(|v| v as f32));
-    (starts, dx, dy, valid)
 }
 
 #[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]

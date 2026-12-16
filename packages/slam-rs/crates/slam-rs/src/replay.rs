@@ -197,22 +197,19 @@ const STREAM_SLOTS: usize = 4;
 
 type StreamPair<'a> = (&'a Bytes, Option<&'a Bytes>);
 
-/// Frameset pixels preloaded in RAM or streamed through a bounded ring.
-pub enum PixelSource {
-    Memory(Vec<u8>),
-    Stream {
-        reader: Box<dyn std::io::Read>,
-        bufs: Box<[Bytes; STREAM_SLOTS]>,
-        loaded: [Option<usize>; STREAM_SLOTS],
-        next_frame: usize,
-        last_frame: Option<usize>,
-        read_ns: u64,
-    },
+/// Streaming frameset ring backed by a sequential reader.
+pub struct StreamSource {
+    reader: Box<dyn std::io::Read>,
+    bufs: Box<[Bytes; STREAM_SLOTS]>,
+    loaded: [Option<usize>; STREAM_SLOTS],
+    next_frame: usize,
+    last_frame: Option<usize>,
+    read_ns: u64,
 }
 
-impl PixelSource {
-    pub fn from_reader(reader: impl std::io::Read + 'static, frameset_bytes: usize) -> Self {
-        Self::Stream {
+impl StreamSource {
+    fn new(reader: impl std::io::Read + 'static, frameset_bytes: usize) -> Self {
+        Self {
             reader: Box::new(reader),
             bufs: Box::new(std::array::from_fn(|_| {
                 BytesMut::zeroed(frameset_bytes).freeze()
@@ -224,10 +221,64 @@ impl PixelSource {
         }
     }
 
+    fn read_s(&self) -> f64 {
+        self.read_ns as f64 / 1e9
+    }
+
+    fn pair(&mut self, frame: usize, need_next: bool) -> Result<StreamPair<'_>, String> {
+        if self.last_frame.is_some_and(|prev| frame < prev) {
+            return Err(format!(
+                "stream frameset {frame} asked after {:?}",
+                self.last_frame
+            ));
+        }
+        self.last_frame = Some(frame);
+        let target_end = frame + usize::from(need_next);
+        while self.next_frame <= target_end {
+            let f = self.next_frame;
+            let slot = f % STREAM_SLOTS;
+            // A retained keyframe can outlive the ring. Never overwrite its pixels.
+            let mut bytes = std::mem::take(&mut self.bufs[slot])
+                .try_into_mut()
+                .unwrap_or_else(|held| BytesMut::zeroed(held.len()));
+            let started = Instant::now();
+            let result = self.reader.read_exact(&mut bytes);
+            self.read_ns += started.elapsed().as_nanos() as u64;
+            self.bufs[slot] = bytes.freeze();
+            result.map_err(|e| format!("stream frameset {f}: {e}"))?;
+            self.loaded[slot] = Some(f);
+            self.next_frame += 1;
+        }
+        let slot = |f: usize, index: usize| -> Result<&Bytes, String> {
+            (self.loaded[index] == Some(f))
+                .then(|| &self.bufs[index])
+                .ok_or_else(|| format!("stream buffer missed frameset {f}"))
+        };
+        let current = frame % STREAM_SLOTS;
+        Ok((
+            slot(frame, current)?,
+            need_next
+                .then(|| slot(frame + 1, (frame + 1) % STREAM_SLOTS))
+                .transpose()?,
+        ))
+    }
+}
+
+/// Frameset pixels preloaded in RAM or streamed through a bounded ring.
+pub enum PixelSource {
+    Memory(Vec<u8>),
+    Stream(StreamSource),
+}
+
+impl PixelSource {
+    pub fn from_reader(reader: impl std::io::Read + 'static, frameset_bytes: usize) -> Self {
+        Self::Stream(StreamSource::new(reader, frameset_bytes))
+    }
+
     pub fn read_s(&self) -> f64 {
         match self {
             Self::Memory(_) => 0.0,
-            Self::Stream { read_ns, .. } => *read_ns as f64 / 1e9,
+            Self::Stream(stream) => stream.read_s(),
         }
     }
 
@@ -244,59 +295,11 @@ impl PixelSource {
                 let next = need_next.then(|| &pixels[s + frameset_bytes..s + 2 * frameset_bytes]);
                 Ok((&pixels[s..s + frameset_bytes], next))
             }
-            Self::Stream { .. } => {
-                let (current, next) = self.stream_pair(frame, need_next)?;
+            Self::Stream(stream) => {
+                let (current, next) = stream.pair(frame, need_next)?;
                 Ok((current, next.map(Bytes::as_ref)))
             }
         }
-    }
-
-    fn stream_pair(&mut self, frame: usize, need_next: bool) -> Result<StreamPair<'_>, String> {
-        let Self::Stream {
-            reader,
-            bufs,
-            loaded,
-            next_frame,
-            last_frame,
-            read_ns,
-        } = self
-        else {
-            return Err("expected streamed frames".into());
-        };
-        if last_frame.is_some_and(|prev| frame < prev) {
-            return Err(format!(
-                "stream frameset {frame} asked after {last_frame:?}"
-            ));
-        }
-        *last_frame = Some(frame);
-        let target_end = frame + usize::from(need_next);
-        while *next_frame <= target_end {
-            let f = *next_frame;
-            let slot = f % STREAM_SLOTS;
-            // A retained keyframe can outlive the ring. Never overwrite its pixels.
-            let mut bytes = std::mem::take(&mut bufs[slot])
-                .try_into_mut()
-                .unwrap_or_else(|held| BytesMut::zeroed(held.len()));
-            let started = Instant::now();
-            let result = reader.read_exact(&mut bytes);
-            *read_ns += started.elapsed().as_nanos() as u64;
-            bufs[slot] = bytes.freeze();
-            result.map_err(|e| format!("stream frameset {f}: {e}"))?;
-            loaded[slot] = Some(f);
-            *next_frame += 1;
-        }
-        let slot = |f: usize, index: usize| -> Result<&Bytes, String> {
-            (loaded[index] == Some(f))
-                .then(|| &bufs[index])
-                .ok_or_else(|| format!("stream buffer missed frameset {f}"))
-        };
-        let current = frame % STREAM_SLOTS;
-        Ok((
-            slot(frame, current)?,
-            need_next
-                .then(|| slot(frame + 1, (frame + 1) % STREAM_SLOTS))
-                .transpose()?,
-        ))
     }
 }
 
@@ -505,14 +508,14 @@ pub struct ReplayRun {
 
 enum ReplayPixels {
     Memory(Bytes),
-    Stream(PixelSource),
+    Stream(StreamSource),
 }
 
 impl ReplayPixels {
     fn from_source(source: PixelSource) -> Self {
         match source {
             PixelSource::Memory(data) => Self::Memory(Bytes::from(data)),
-            stream @ PixelSource::Stream { .. } => Self::Stream(stream),
+            PixelSource::Stream(stream) => Self::Stream(stream),
         }
     }
 
@@ -528,7 +531,7 @@ impl ReplayPixels {
                 Ok((slice(frame), need_next.then(|| slice(frame + 1))))
             }
             Self::Stream(source) => {
-                let (current, next) = source.stream_pair(frame, need_next)?;
+                let (current, next) = source.pair(frame, need_next)?;
                 Ok((current.clone(), next.cloned()))
             }
         }
@@ -859,13 +862,12 @@ mod tests {
 
     #[test]
     fn streamed_hint_keeps_its_storage_and_survives_ring_wrap() {
-        let mut source =
-            PixelSource::from_reader(std::io::Cursor::new((0u8..32).collect::<Vec<_>>()), 4);
-        let (_, hint) = source.stream_pair(0, true).unwrap();
+        let mut source = StreamSource::new(std::io::Cursor::new((0u8..32).collect::<Vec<_>>()), 4);
+        let (_, hint) = source.pair(0, true).unwrap();
         let hint = hint.unwrap().clone();
-        let (current, _) = source.stream_pair(1, true).unwrap();
+        let (current, _) = source.pair(1, true).unwrap();
         assert_eq!(current.as_ptr(), hint.as_ptr());
-        let (later, _) = source.stream_pair(5, false).unwrap();
+        let (later, _) = source.pair(5, false).unwrap();
         assert_eq!(&later[..], &[20, 21, 22, 23]);
         assert_eq!(&hint[..], &[4, 5, 6, 7]);
     }

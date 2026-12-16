@@ -256,7 +256,9 @@ impl<S: Scalar> CameraModelKind<S> {
             Self::Kb4(v) => v.project_with_status(point, jacobian, None),
             Self::DoubleSphere(v) => v.project_with_status(point, jacobian, None),
             Self::Eucm(v) => v.project_with_status(point, jacobian, None),
-            _ => self.project_with_status_rare(point, jacobian),
+            Self::Fisheye624(_) | Self::Equirectangular(_) | Self::Mei(_) => {
+                self.project_with_status_rare(point, jacobian)
+            }
         }
     }
 

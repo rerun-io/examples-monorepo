@@ -19,131 +19,99 @@ pub const fn fast9_cardinal_prefilter(
     bright | dark
 }
 
-const fn lower(a: u8, b: u8) -> u8 {
-    if a > b {
-        b
-    } else {
-        a
-    }
-}
-
-const fn higher(a: u8, b: u8) -> u8 {
-    if a > b {
-        a
-    } else {
-        b
-    }
-}
-
-#[allow(clippy::implicit_saturating_sub)]
-const fn excess(a: u8, b: u8) -> u8 {
-    if a > b {
-        a - b
-    } else {
-        0
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-const fn lower_nine(p0: u8, p1: u8, p2: u8, p3: u8, p4: u8, p5: u8, p6: u8, p7: u8, p8: u8) -> u8 {
-    lower(
-        lower(lower(p0, p1), lower(p2, p3)),
-        lower(lower(p4, p5), lower(p6, lower(p7, p8))),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-const fn higher_nine(p0: u8, p1: u8, p2: u8, p3: u8, p4: u8, p5: u8, p6: u8, p7: u8, p8: u8) -> u8 {
-    higher(
-        higher(higher(p0, p1), higher(p2, p3)),
-        higher(higher(p4, p5), higher(p6, higher(p7, p8))),
-    )
-}
-
-// The weakest bright sample is the minimum intensity. The weakest dark
-// sample is the maximum. Clamp negative contrast to zero in both cases.
-#[allow(clippy::too_many_arguments)]
-const fn arc(
-    center: u8,
-    p0: u8,
-    p1: u8,
-    p2: u8,
-    p3: u8,
-    p4: u8,
-    p5: u8,
-    p6: u8,
-    p7: u8,
-    p8: u8,
-) -> u8 {
-    let low = lower_nine(p0, p1, p2, p3, p4, p5, p6, p7, p8);
-    let high = higher_nine(p0, p1, p2, p3, p4, p5, p6, p7, p8);
-    higher(excess(low, center), excess(center, high))
-}
-
-#[allow(clippy::too_many_arguments)]
-const fn four_arcs(
-    center: u8,
-    p0: u8,
-    p1: u8,
-    p2: u8,
-    p3: u8,
-    p4: u8,
-    p5: u8,
-    p6: u8,
-    p7: u8,
-    p8: u8,
-    p9: u8,
-    p10: u8,
-    p11: u8,
-) -> u8 {
-    higher(
-        higher(
-            arc(center, p0, p1, p2, p3, p4, p5, p6, p7, p8),
-            arc(center, p1, p2, p3, p4, p5, p6, p7, p8, p9),
-        ),
-        higher(
-            arc(center, p2, p3, p4, p5, p6, p7, p8, p9, p10),
-            arc(center, p3, p4, p5, p6, p7, p8, p9, p10, p11),
-        ),
-    )
-}
-
 /// Maximum raw contrast of any cyclic FAST-9 arc above the threshold.
-/// Start at the right cardinal and advance clockwise in image coordinates.
-#[allow(clippy::too_many_arguments)]
-pub const fn fast9_score_scalar(
-    center: u8,
-    p0: u8,
-    p1: u8,
-    p2: u8,
-    p3: u8,
-    p4: u8,
-    p5: u8,
-    p6: u8,
-    p7: u8,
-    p8: u8,
-    p9: u8,
-    p10: u8,
-    p11: u8,
-    p12: u8,
-    p13: u8,
-    p14: u8,
-    p15: u8,
-    threshold: u8,
-) -> u8 {
-    let best = higher(
-        higher(
-            four_arcs(center, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11),
-            four_arcs(center, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15),
-        ),
-        higher(
-            four_arcs(center, p8, p9, p10, p11, p12, p13, p14, p15, p0, p1, p2, p3),
-            four_arcs(center, p12, p13, p14, p15, p0, p1, p2, p3, p4, p5, p6, p7),
-        ),
-    );
+/// `ring` starts at the right cardinal and advances clockwise in image coordinates.
+pub const fn fast9_score_scalar(center: u8, ring: [u8; 16], threshold: u8) -> u8 {
+    let mut best = 0u8;
+    let mut start = 0usize;
+    while start < 16 {
+        let mut low = u8::MAX;
+        let mut high = 0u8;
+        let mut step = 0usize;
+        while step < 9 {
+            let v = ring[(start + step) & 15];
+            if v < low {
+                low = v;
+            }
+            if v > high {
+                high = v;
+            }
+            step += 1;
+        }
+        // The weakest bright sample is the minimum intensity; the weakest dark sample is the maximum.
+        let bright = low.saturating_sub(center);
+        let dark = center.saturating_sub(high);
+        let contrast = if bright > dark { bright } else { dark };
+        if contrast > best {
+            best = contrast;
+        }
+        start += 1;
+    }
     if best > threshold {
         best
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cyclic_nine_point_arcs() {
+        for start in 0..16 {
+            for (center, pixel) in [
+                (0u8, 255u8),
+                (255, 0),
+                (128, 160),
+                (128, 95),
+                (1, 255),
+                (250, 249),
+            ] {
+                let score = center.abs_diff(pixel);
+                for len in [8, 9, 16] {
+                    let mut ring = [center; 16];
+                    for j in 0..len {
+                        ring[(start + j) % 16] = pixel;
+                    }
+                    for t in [0, 1, 32, 33, 254, 255, score - 1, score] {
+                        let expected = if len >= 9 && score > t { score } else { 0 };
+                        assert_eq!(fast9_score_scalar(center, ring, t), expected);
+                        if expected > 0 {
+                            assert!(fast9_cardinal_prefilter(
+                                center, ring[0], ring[4], ring[8], ring[12], t
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(!fast9_cardinal_prefilter(128, 255, 0, 255, 0, 32));
+        assert!(!fast9_cardinal_prefilter(0, 255, 0, 255, 0, 1));
+        assert!(!fast9_cardinal_prefilter(255, 0, 0, 0, 0, 255));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn uneven_rings_match_signed_contrasts(center: u8, ring: [u8; 16], threshold: u8) {
+            // Independent oracle: test each cyclic window in both polarities.
+            let mut best = 0i16;
+            for start in 0..16 {
+                for sign in [-1, 1] {
+                    let mut weakest = 255;
+                    for step in 0..9 {
+                        let pixel = ring[(start + step) % 16];
+                        weakest = weakest.min(sign * (i16::from(pixel) - i16::from(center)));
+                    }
+                    best = best.max(weakest);
+                }
+            }
+            let score = fast9_score_scalar(center, ring, threshold);
+            let pass = fast9_cardinal_prefilter(center, ring[0], ring[4], ring[8], ring[12], threshold);
+            let expected = if best > i16::from(threshold) { best } else { 0 };
+            proptest::prop_assert_eq!(i16::from(score), expected);
+            proptest::prop_assert!(expected == 0 || pass);
+        }
     }
 }

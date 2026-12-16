@@ -95,6 +95,9 @@ pub fn supported_simd_tiers() -> Vec<SimdTier> {
 }
 
 /// Run `f` with the active SIMD tier capped at `cap` (test-only seam so lower tiers run on AVX-512 hosts).
+///
+/// The cap is process-global: concurrent tests that read [`simd_tier`] while `f` is executing
+/// also observe the capped tier.
 #[doc(hidden)]
 pub fn with_simd_tier_cap<R>(cap: SimdTier, f: impl FnOnce() -> R) -> R {
     struct Reset(u8);

@@ -706,7 +706,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     ) -> Result<FrameOutcome<S>, EstimatorError> {
         let mut marginalization: Option<MarginalizationStats> = None;
         if let Some(planned) = pending.planned.take() {
-            let marg = self.run_marginalization(planned, &pending.lost_landmarks, pool)?;
+            let marg = self.run_marginalization(planned, pool)?;
             pending.timings.marginalize_ns = marg.elapsed_ns;
             marginalization = marg.marginalization;
         }
@@ -961,73 +961,58 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
         let num_lost_landmarks = lost_landmarks.len();
 
-        let (lm, termination, timings, frame_update, planned, lost_landmarks) =
-            match deferred_update {
-                Some((lm, termination, mut timings)) => {
-                    self.deferred = Some(DeferredKeyframe {
-                        frame: Arc::clone(&frame),
-                        unconnected_obs,
-                        num_points_connected,
-                        lost_landmarks,
-                    });
-                    timings.keyframe_ns = duration_ns(keyframe_started);
-                    (
-                        lm,
-                        termination,
-                        timings,
-                        FrameUpdateOutcome::Taken,
-                        None,
-                        BTreeSet::new(),
-                    )
-                }
-                None => {
-                    // plus D76's gate: above zero, `port.frame_update_max_iterations`
-                    // moves the joint solve to the framesets that took a keyframe and gives
-                    // all non-keyframes the newest-state update. At zero (default), alternate
-                    // the newest-state update on odd non-keyframes (`frames_after_kf % 2 == 1`)
-                    // with full joint BA on keyframes and even non-keyframes, so every state in
-                    // the 3-state window receives a converged joint BA before marginalization.
-                    let optimize_started: std::time::Instant = std::time::Instant::now();
-                    let frame_update_iters: Option<i32> = if !took_keyframe && self.opt_started {
-                        if self.config.port_frame_update_max_iterations > 0 {
-                            Some(self.config.port_frame_update_max_iterations)
-                        } else if self.frames_after_kf % 2 == 1 {
-                            Some(5)
-                        } else {
-                            None
-                        }
+        let (lm, termination, timings, frame_update, planned) = match deferred_update {
+            Some((lm, termination, mut timings)) => {
+                self.deferred = Some(DeferredKeyframe {
+                    frame: Arc::clone(&frame),
+                    unconnected_obs,
+                    num_points_connected,
+                    lost_landmarks,
+                });
+                timings.keyframe_ns = duration_ns(keyframe_started);
+                (lm, termination, timings, FrameUpdateOutcome::Taken, None)
+            }
+            None => {
+                // plus D76's gate: above zero, `port.frame_update_max_iterations`
+                // moves the joint solve to the framesets that took a keyframe and gives
+                // all non-keyframes the newest-state update. At zero (default), alternate
+                // the newest-state update on odd non-keyframes (`frames_after_kf % 2 == 1`)
+                // with full joint BA on keyframes and even non-keyframes, so every state in
+                // the 3-state window receives a converged joint BA before marginalization.
+                let optimize_started: std::time::Instant = std::time::Instant::now();
+                let frame_update_iters: Option<i32> = if !took_keyframe && self.opt_started {
+                    if self.config.port_frame_update_max_iterations > 0 {
+                        Some(self.config.port_frame_update_max_iterations)
+                    } else if self.frames_after_kf % 2 == 1 {
+                        Some(5)
                     } else {
                         None
-                    };
-                    let updated: Option<FrameUpdateResult<S>> = match frame_update_iters {
-                        Some(max_iters) => {
-                            Some(self.frame_update_with_max_iterations(frame.t_ns, max_iters)?)
-                        }
-                        None => None,
-                    };
-                    let frame_update: FrameUpdateOutcome = match &updated {
-                        None => FrameUpdateOutcome::NotAttempted,
-                        Some(Ok(_)) => FrameUpdateOutcome::Taken,
-                        Some(Err(decline)) => FrameUpdateOutcome::Declined(*decline),
-                    };
-                    let (lm, termination, mut timings) = match updated {
-                        Some(Ok(outcome)) => outcome,
-                        Some(Err(_)) | None => self.optimize(frame.t_ns, pool)?,
-                    };
-                    timings.optimize_ns = duration_ns(optimize_started);
-                    timings.predict_ns = predict_ns;
-                    timings.keyframe_ns = keyframe_ns;
-                    let planned = self.plan_marginalization(&num_points_connected)?;
-                    (
-                        lm,
-                        termination,
-                        timings,
-                        frame_update,
-                        planned,
-                        lost_landmarks,
-                    )
-                }
-            };
+                    }
+                } else {
+                    None
+                };
+                let updated: Option<FrameUpdateResult<S>> = match frame_update_iters {
+                    Some(max_iters) => {
+                        Some(self.frame_update_with_max_iterations(frame.t_ns, max_iters)?)
+                    }
+                    None => None,
+                };
+                let frame_update: FrameUpdateOutcome = match &updated {
+                    None => FrameUpdateOutcome::NotAttempted,
+                    Some(Ok(_)) => FrameUpdateOutcome::Taken,
+                    Some(Err(decline)) => FrameUpdateOutcome::Declined(*decline),
+                };
+                let (lm, termination, mut timings) = match updated {
+                    Some(Ok(outcome)) => outcome,
+                    Some(Err(_)) | None => self.optimize(frame.t_ns, pool)?,
+                };
+                timings.optimize_ns = duration_ns(optimize_started);
+                timings.predict_ns = predict_ns;
+                timings.keyframe_ns = keyframe_ns;
+                let planned = self.plan_marginalization(&num_points_connected, lost_landmarks)?;
+                (lm, termination, timings, frame_update, planned)
+            }
+        };
 
         Ok(PendingMarg {
             frame,
@@ -1041,7 +1026,6 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             keyframe_deferred,
             num_points_added,
             num_lost_landmarks,
-            lost_landmarks,
             lm,
             termination,
             timings,
@@ -1062,6 +1046,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
 /// Output of [`SqrtKeypointVio::optimize_frame`]: either complete (no measurement ran) or ready
 /// for [`SqrtKeypointVio::finish_marginalization`].
+#[must_use]
 pub(crate) enum FramePhase<S: Scalar> {
     Done(FrameOutcome<S>),
     PendingMarg(Box<PendingMarg<S>>),
@@ -1069,6 +1054,7 @@ pub(crate) enum FramePhase<S: Scalar> {
 
 /// State carried between [`SqrtKeypointVio::optimize_frame`] and
 /// [`SqrtKeypointVio::finish_marginalization`].
+#[must_use]
 pub(crate) struct PendingMarg<S: Scalar> {
     frame: Arc<FlowObservations>,
     initializing: bool,
@@ -1081,7 +1067,6 @@ pub(crate) struct PendingMarg<S: Scalar> {
     keyframe_deferred: bool,
     num_points_added: usize,
     num_lost_landmarks: usize,
-    lost_landmarks: BTreeSet<LandmarkId>,
     lm: Vec<LmIteration<S>>,
     termination: LmTermination,
     timings: StageTimings,
@@ -1091,13 +1076,15 @@ pub(crate) struct PendingMarg<S: Scalar> {
 
 impl<S: Scalar> PendingMarg<S> {
     #[cfg(feature = "gpu-wgpu")]
-    pub(crate) fn schedule(&self) -> Option<&crate::marg::MarginalizeSchedule> {
-        self.planned.as_ref().map(|p| &p.schedule)
-    }
-
-    #[cfg(feature = "gpu-wgpu")]
-    pub(crate) fn excluded_landmarks(&self, marg_lost: bool) -> Option<&BTreeSet<LandmarkId>> {
-        (self.planned.is_some() && marg_lost).then_some(&self.lost_landmarks)
+    pub(crate) fn prune(
+        &self,
+    ) -> Option<(
+        &crate::marg::MarginalizeSchedule,
+        Option<&BTreeSet<LandmarkId>>,
+    )> {
+        self.planned
+            .as_ref()
+            .map(|p| (&p.schedule, p.excluded.as_ref()))
     }
 }
 

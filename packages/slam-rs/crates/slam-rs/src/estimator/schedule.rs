@@ -94,6 +94,7 @@ pub(super) struct PlannedMarg {
     mark: std::time::Instant,
     states_to_remove: usize,
     pub(super) schedule: MarginalizeSchedule,
+    pub(super) excluded: Option<BTreeSet<LandmarkId>>,
     evictions: Vec<KeyframeEviction>,
 }
 
@@ -120,13 +121,13 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     pub(super) fn marginalize(
         &mut self,
         num_points_connected: &BTreeMap<FrameId, usize>,
-        lost_landmarks: &BTreeSet<LandmarkId>,
+        lost_landmarks: BTreeSet<LandmarkId>,
         pool: Option<&crate::frontend::parallel::WorkPool>,
     ) -> Result<MarginalizationOutcome, EstimatorError> {
-        let Some(planned) = self.plan_marginalization(num_points_connected)? else {
+        let Some(planned) = self.plan_marginalization(num_points_connected, lost_landmarks)? else {
             return Ok(MarginalizationOutcome::default());
         };
-        self.run_marginalization(planned, lost_landmarks, pool)
+        self.run_marginalization(planned, pool)
     }
 
     /// Build the marginalization schedule and evict excess keyframes from `kf_ids` without
@@ -135,6 +136,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     pub(super) fn plan_marginalization(
         &mut self,
         num_points_connected: &BTreeMap<FrameId, usize>,
+        lost_landmarks: BTreeSet<LandmarkId>,
     ) -> Result<Option<PlannedMarg>, EstimatorError> {
         if !self.opt_started {
             return Ok(None);
@@ -209,6 +211,10 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             mark,
             states_to_remove,
             schedule,
+            excluded: self
+                .config
+                .vio_marg_lost_landmarks
+                .then_some(lost_landmarks),
             evictions,
         }))
     }
@@ -217,13 +223,13 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     pub(super) fn run_marginalization(
         &mut self,
         planned: PlannedMarg,
-        lost_landmarks: &BTreeSet<LandmarkId>,
         pool: Option<&crate::frontend::parallel::WorkPool>,
     ) -> Result<MarginalizationOutcome, EstimatorError> {
         let PlannedMarg {
             mark,
             states_to_remove,
             schedule,
+            excluded,
             evictions,
         } = planned;
         let last_state_to_marg = schedule.last_state_to_marg;
@@ -232,11 +238,11 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         let inputs: MarginalizeInputs<'_, S> = MarginalizeInputs {
             schedule: &schedule,
             imu_lin_data: Some(self.imu_lin_data()),
-            lost_landmarks: Some(lost_landmarks),
+            lost_landmarks: excluded.as_ref(),
             // Fix the same long-term keyframes as optimization.
             fixed_frames: fixed_keyframes(&self.config, &self.ltkfs),
             options: MarginalizeOptions {
-                marg_lost_landmarks: self.config.vio_marg_lost_landmarks,
+                marg_lost_landmarks: excluded.is_some(),
             },
         };
         let output = marginalize_with_scratch(

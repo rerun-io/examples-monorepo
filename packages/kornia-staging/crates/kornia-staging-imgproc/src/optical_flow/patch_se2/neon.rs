@@ -192,6 +192,51 @@ pub(super) unsafe fn template_row(pixels: *const u16, starts: [usize; 4]) -> [F3
     }
 }
 
+/// Compute 4-lane bilinear stencil start offsets, fractional weights, and bounds mask using NEON.
+#[inline]
+pub(super) fn stencil(
+    image: U16View<'_>,
+    x: F32x4,
+    y: F32x4,
+) -> ([usize; 4], F32x4, F32x4, [bool; 4]) {
+    if image.width.max(image.height) <= 1 << 24 && image.pixels.len() <= i32::MAX as usize {
+        // SAFETY: NEON is baseline. Each vector spans exactly four lanes.
+        unsafe {
+            let axis = |p: F32x4, limit: usize| {
+                let v = vld1q_f32(p.0.as_ptr());
+                let valid = vandq_u32(
+                    vcgeq_f32(v, vdupq_n_f32(2.)),
+                    vcltq_f32(v, vdupq_n_f32(limit as f32 - 3.)),
+                );
+                let i = vcvtq_u32_f32(v);
+                (i, vsubq_f32(v, vcvtq_f32_u32(i)), valid)
+            };
+            let (ix, dx, mx) = axis(x, image.width);
+            let (iy, dy, my) = axis(y, image.height);
+            let mask = vandq_u32(mx, my);
+            let indices = vaddq_u32(ix, vmulq_n_u32(iy, image.width as u32));
+            let starts = vandq_u32(
+                mask,
+                vsubq_u32(indices, vdupq_n_u32(image.width as u32 + 1)),
+            );
+            let mut offsets = [0; 4];
+            let mut flags = [0; 4];
+            let mut delta = [F32x4::ZERO; 2];
+            vst1q_u32(offsets.as_mut_ptr(), starts);
+            vst1q_u32(flags.as_mut_ptr(), mask);
+            vst1q_f32(delta[0].0.as_mut_ptr(), dx);
+            vst1q_f32(delta[1].0.as_mut_ptr(), dy);
+            return (
+                offsets.map(|v| v as usize),
+                delta[0],
+                delta[1],
+                flags.map(|v| v != 0),
+            );
+        }
+    }
+    super::scalar::stencil(image, x, y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

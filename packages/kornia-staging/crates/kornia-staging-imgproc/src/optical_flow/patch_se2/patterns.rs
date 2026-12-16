@@ -14,13 +14,19 @@ pub(super) mod sealed {
 }
 
 /// Built-in compile-time sampling pattern, with finite offsets in sampling order.
-/// The trait is sealed to keep the fixed-size patch buffers valid.
+/// The trait is sealed and every built-in pattern has exactly `MAX_PATTERN_SIZE` (52) taps.
 pub trait Pattern: sealed::Sealed + Copy + Clone + Send + Sync + 'static {
     /// Number of sampling taps.
     const SIZE: usize;
     /// Tap offsets in sampling order.
     const OFFSETS: &'static [[f32; 2]];
 }
+
+const _: () = {
+    assert!(Pattern51::SIZE == MAX_PATTERN_SIZE);
+    assert!(Pattern52::SIZE == MAX_PATTERN_SIZE);
+    assert!(MAX_PATTERN_SIZE.is_multiple_of(4));
+};
 
 /// Invalid patch centre.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

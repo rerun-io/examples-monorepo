@@ -36,6 +36,9 @@ pub enum MarginalizationError {
         /// The offending index.
         index: usize,
     },
+    /// An index slice is unsorted or contains duplicates.
+    #[error("index slice must be strictly increasing without duplicates")]
+    UnsortedOrDuplicateIndices,
     /// The residual length differs from the Jacobian row count.
     #[error("the system has {rows} rows and the right-hand side {rhs}")]
     RhsLengthMismatch {
@@ -260,8 +263,10 @@ fn check_indices(
             return Err(MarginalizationError::IndexOutOfRange { index, total });
         }
     }
-    debug_assert!(idx_to_keep.windows(2).all(|w| w[0] < w[1]));
-    debug_assert!(idx_to_marg.windows(2).all(|w| w[0] < w[1]));
+    if !idx_to_keep.windows(2).all(|w| w[0] < w[1]) || !idx_to_marg.windows(2).all(|w| w[0] < w[1])
+    {
+        return Err(MarginalizationError::UnsortedOrDuplicateIndices);
+    }
     let (mut i, mut j) = (0usize, 0usize);
     while i < keep_size && j < marg_size {
         match idx_to_keep[i].cmp(&idx_to_marg[j]) {
@@ -280,26 +285,14 @@ fn check_indices(
 /// Marginalize `idx_to_marg` columns from `(q2jp, q2r)` via rank-revealing Householder QR
 /// (`|beta| > sqrt(epsilon)`).
 pub fn marginalize<S: Scalar>(
-    q2jp: DMatrix<S>,
-    q2r: DVector<S>,
-    idx_to_keep: &BTreeSet<usize>,
-    idx_to_marg: &BTreeSet<usize>,
-) -> Result<ReducedSystem<S>, MarginalizationError> {
-    marginalize_with_pool(q2jp, q2r, idx_to_keep, idx_to_marg, None)
-}
-
-/// Marginalize `idx_to_marg` columns from `(q2jp, q2r)` with optional parallel Householder
-/// column reflections across `pool`. Results are bit-for-bit identical to [`marginalize`].
-pub fn marginalize_with_pool<S: Scalar>(
     mut q2jp: DMatrix<S>,
     mut q2r: DVector<S>,
     idx_to_keep: &BTreeSet<usize>,
     idx_to_marg: &BTreeSet<usize>,
-    pool: Option<&rayon::ThreadPool>,
 ) -> Result<ReducedSystem<S>, MarginalizationError> {
     let keep: Vec<usize> = idx_to_keep.iter().copied().collect();
     let marg: Vec<usize> = idx_to_marg.iter().copied().collect();
-    ReducedSystem::from_stacked(&mut q2jp, &mut q2r, &keep, &marg, pool)
+    ReducedSystem::from_stacked(&mut q2jp, &mut q2r, &keep, &marg, None)
 }
 
 // Reuse the QR kernel's eight-lane order for both norms. Both divisions
@@ -835,6 +828,64 @@ mod tests {
         // zero, so the prior says nothing about it.
         for i in 0..reduced.h.nrows() {
             assert_eq!(reduced.h[(i, 1)], 0.0);
+        }
+    }
+
+    #[test]
+    fn from_stacked_refuses_unsorted_or_duplicate_indices() {
+        let mut j: DMatrix<f64> = DMatrix::identity(3, 3);
+        let mut r: DVector<f64> = DVector::zeros(3);
+        assert_eq!(
+            ReducedSystem::from_stacked(&mut j, &mut r, &[0, 0], &[1], None),
+            Err(MarginalizationError::UnsortedOrDuplicateIndices)
+        );
+        assert_eq!(
+            ReducedSystem::from_stacked(&mut j, &mut r, &[2, 0], &[1], None),
+            Err(MarginalizationError::UnsortedOrDuplicateIndices)
+        );
+        assert_eq!(
+            ReducedSystem::from_stacked(&mut j, &mut r, &[0], &[2, 1], None),
+            Err(MarginalizationError::UnsortedOrDuplicateIndices)
+        );
+    }
+
+    #[test]
+    fn make_axis_matches_make_householder_unchecked_bits_across_tiers() {
+        use crate::linalg::simd::{supported_simd_tiers, with_simd_tier_cap};
+        let mut ref_axis = Vec::new();
+        let mut got_axis = Vec::new();
+        for n in (1usize..=72).chain(297usize..=313) {
+            let col: Vec<f32> = (0..n)
+                .map(|i| {
+                    let x = (i as f32 * 0.37 + n as f32 * 0.13).sin();
+                    if i == 0 && n % 2 == 0 {
+                        -x.abs() - 0.1
+                    } else {
+                        x
+                    }
+                })
+                .collect();
+            ref_axis.resize(n, 0.0);
+            let (ref_active, ref_beta) = make_householder_unchecked(&col, &mut ref_axis);
+            for tier in supported_simd_tiers() {
+                with_simd_tier_cap(tier, || {
+                    got_axis.resize(n, 0.0);
+                    let (got_active, got_beta) = make_axis(&col, &mut got_axis);
+                    assert_eq!(got_active, ref_active, "n={n} tier={tier:?}");
+                    assert_eq!(
+                        got_beta.to_bits(),
+                        ref_beta.to_bits(),
+                        "n={n} tier={tier:?}"
+                    );
+                    for i in 0..n {
+                        assert_eq!(
+                            got_axis[i].to_bits(),
+                            ref_axis[i].to_bits(),
+                            "n={n} i={i} tier={tier:?}"
+                        );
+                    }
+                });
+            }
         }
     }
 }

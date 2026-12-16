@@ -204,3 +204,42 @@ pub(super) unsafe fn template_row(pixels: *const u16, starts: [usize; 4]) -> [F3
         })
     }
 }
+
+/// Compute 4-lane bilinear stencil start offsets, fractional weights, and bounds mask using SSE2.
+#[inline]
+pub(super) fn stencil(
+    image: U16View<'_>,
+    x: F32x4,
+    y: F32x4,
+) -> ([usize; 4], F32x4, F32x4, [bool; 4]) {
+    if image.width.max(image.height) <= 1 << 24 && image.pixels.len() <= i32::MAX as usize {
+        // SAFETY: SSE2 is baseline. Every load and store spans four lanes.
+        unsafe {
+            let axis = |p: F32x4, limit: usize| {
+                let v = _mm_loadu_ps(p.0.as_ptr());
+                let valid = _mm_and_ps(
+                    _mm_cmpge_ps(v, _mm_set1_ps(2.)),
+                    _mm_cmplt_ps(v, _mm_set1_ps(limit as f32 - 3.)),
+                );
+                let i = _mm_cvttps_epi32(v);
+                let mut indices = [0i32; 4];
+                let mut delta = F32x4::ZERO;
+                _mm_storeu_si128(indices.as_mut_ptr().cast(), i);
+                _mm_storeu_ps(delta.0.as_mut_ptr(), _mm_sub_ps(v, _mm_cvtepi32_ps(i)));
+                (indices, delta, _mm_movemask_ps(valid))
+            };
+            let (ix, dx, mx) = axis(x, image.width);
+            let (iy, dy, my) = axis(y, image.height);
+            let valid = std::array::from_fn(|lane| mx & my & (1 << lane) != 0);
+            let starts = std::array::from_fn(|lane| {
+                if valid[lane] {
+                    (iy[lane] as usize - 1) * image.width + ix[lane] as usize - 1
+                } else {
+                    0
+                }
+            });
+            return (starts, dx, dy, valid);
+        }
+    }
+    super::scalar::stencil(image, x, y)
+}
