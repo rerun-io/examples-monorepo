@@ -3,7 +3,7 @@ use crate::{
     camera::build_brush_camera,
     dataset::{DatasetManifest, load_frame},
 };
-use crate::{dataset::FrameSplit, photometric::PhotometricModel};
+use crate::{dataset::FrameSplit, photometric::PhotometricModel, ppisp::PpispModel};
 use anyhow::{Result, ensure};
 use brush_render::{TextureMode, gaussian_splats::Splats, render_splats};
 use burn::tensor::{Tensor, TensorData, s};
@@ -92,11 +92,37 @@ pub async fn evaluate(
     evaluate_with_lpips(m, root, splats, photometric, save, log, true).await
 }
 
+pub enum EvalSensor<'a> {
+    Legacy(&'a PhotometricModel),
+    Ppisp(&'a PpispModel),
+}
+
 pub async fn evaluate_with_lpips(
     m: &DatasetManifest,
     root: &Path,
     splats: &Splats,
     photometric: Option<&PhotometricModel>,
+    save: Option<&Path>,
+    log: Option<&rerun::RecordingStream>,
+    with_lpips: bool,
+) -> Result<Evaluation> {
+    evaluate_with_sensor(
+        m,
+        root,
+        splats,
+        photometric.map(EvalSensor::Legacy),
+        save,
+        log,
+        with_lpips,
+    )
+    .await
+}
+
+pub async fn evaluate_with_sensor(
+    m: &DatasetManifest,
+    root: &Path,
+    splats: &Splats,
+    sensor: Option<EvalSensor<'_>>,
     save: Option<&Path>,
     log: Option<&rerun::RecordingStream>,
     with_lpips: bool,
@@ -126,8 +152,9 @@ pub async fn evaluate_with_lpips(
         )
         .await;
         let rgb = image.slice(s![.., .., 0..3]);
-        let pred = match photometric {
-            Some(sensor) => sensor.eval_render_aligned(rgb),
+        let pred = match sensor {
+            Some(EvalSensor::Legacy(s)) => s.eval_render_aligned(rgb),
+            Some(EvalSensor::Ppisp(s)) => s.eval_render_aligned(rgb),
             None => rgb.clamp(0., 1.),
         };
         let gt: Vec<_> = frame.rgb.iter().map(|&v| v as f32 / 255.).collect();

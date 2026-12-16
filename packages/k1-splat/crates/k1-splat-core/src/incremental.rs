@@ -7,6 +7,7 @@ use crate::{
     },
     photometric::{PhotometricMode, PhotometricModel},
     pose_opt::PoseRefiner,
+    ppisp::{PpispConfig, PpispModel},
     seeding::{Occupancy, Seed, seed, seed_with_stride_and_mask, warp_depth_to_raw_inv_depth},
     thermal::{ThermalBand, ThermalBudgetConfig, ThermalGovernor, read_gpu_temp_c},
 };
@@ -48,6 +49,7 @@ pub struct IncrementalConfig {
     pub photometric_mode: PhotometricMode,
     pub photometric_lr: f32,
     pub eval_vignette: bool,
+    pub ppisp: PpispConfig,
     pub mask_path: Option<std::path::PathBuf>,
     pub pose_opt: bool,
     pub lr_pose_opt: f32,
@@ -89,6 +91,7 @@ impl Default for IncrementalConfig {
             photometric_mode: PhotometricMode::Off,
             photometric_lr: 0.001,
             eval_vignette: true,
+            ppisp: PpispConfig::default(),
             mask_path: None,
             pose_opt: false,
             lr_pose_opt: 1e-4,
@@ -666,6 +669,7 @@ pub struct IncrementalTrainer {
     dense_lens_mask: Option<Tensor<3>>,
     lens_mask: Option<Vec<u8>>,
     photometric: Option<PhotometricModel>,
+    ppisp: Option<PpispModel>,
     pose_refiner: Option<PoseRefiner>,
     thermal: Option<ThermalSchedule>,
     rng: StdRng,
@@ -720,6 +724,7 @@ impl IncrementalTrainer {
             dense_lens_mask: None,
             lens_mask: None,
             photometric: None,
+            ppisp: None,
             pose_refiner: None,
             config,
             device,
@@ -865,7 +870,17 @@ impl IncrementalTrainer {
         }
         let out = brush_render::bwd::render_splats(render_splat, &view.camera, size, Vec3::ZERO)
             .await;
-        let pred = if let Some(model) = &mut self.photometric {
+        let pred = if let Some(model) = &mut self.ppisp {
+            let every = model.config().spatial_update_every.max(1);
+            let update_spatial =
+                self.steps >= 40 && (self.steps < 160 || self.steps.is_multiple_of(every));
+            let rgb = model.apply_to_render_cached(
+                out.img.clone().slice(s![.., .., 0..3]),
+                index,
+                update_spatial,
+            );
+            Tensor::cat(vec![rgb, out.img.clone().slice(s![.., .., 3..4])], 2)
+        } else if let Some(model) = &mut self.photometric {
             let update_vig = model.mode() == PhotometricMode::Full
                 || (self.steps >= 40 && (self.steps < 160 || self.steps.is_multiple_of(8)));
             let rgb = model.apply_to_render_cached(
@@ -884,7 +899,11 @@ impl IncrementalTrainer {
             self.config.ssim_weight,
             self.lens_mask.is_some(),
         );
-        if let Some(model) = &self.photometric
+        if let Some(model) = &self.ppisp
+            && let Some(reg) = model.regularization_loss_active(self.views.len())
+        {
+            loss = loss + reg * 1e-2;
+        } else if let Some(model) = &self.photometric
             && model.mode() == PhotometricMode::Full
         {
             loss = loss + model.regularization_loss_active(self.views.len(), true);
@@ -958,7 +977,19 @@ impl IncrementalTrainer {
                     * self.config.max_cov_scale_weight;
         }
         let mut grads = diff.bwd_validate(loss).await;
-        if let Some(model) = &mut self.photometric {
+        if let Some(model) = &mut self.ppisp {
+            if self.steps >= 40 {
+                model.step_optimizer(&mut grads, 1.0);
+            }
+            if model.config().controller
+                && self.steps >= 160
+                && self.views.len() >= 4
+                && self.steps.is_multiple_of(4)
+            {
+                let rgb_det = out.img.clone().slice(s![.., .., 0..3]).without_autodiff();
+                model.distill_controller(&rgb_det, index);
+            }
+        } else if let Some(model) = &mut self.photometric {
             let warmup = if self.config.photometric_mode == PhotometricMode::Vignette {
                 40
             } else {
@@ -1045,7 +1076,15 @@ impl IncrementalTrainer {
         };
         self.config.photometric_mode = pmode;
         self.config.photometric = pmode != PhotometricMode::Off;
-        if pmode != PhotometricMode::Off {
+        if self.config.ppisp.any_enabled() {
+            self.ppisp = Some(PpispModel::new(
+                count,
+                self.config.ppisp,
+                Some((m.height as usize, m.width as usize)),
+                Some((m.cx as f32, m.cy as f32)),
+                &self.device,
+            ));
+        } else if pmode != PhotometricMode::Off {
             self.photometric = Some(PhotometricModel::with_mode(
                 count,
                 pmode,
@@ -1107,7 +1146,15 @@ impl IncrementalTrainer {
         self.map = None;
         self.steps = 0;
         self.step_seconds = 0.;
-        if self.config.photometric_mode != PhotometricMode::Off {
+        if self.config.ppisp.any_enabled() {
+            self.ppisp = Some(PpispModel::new(
+                m.train_records().len(),
+                self.config.ppisp,
+                Some((m.height as usize, m.width as usize)),
+                Some((m.cx as f32, m.cy as f32)),
+                &self.device,
+            ));
+        } else if self.config.photometric_mode != PhotometricMode::Off {
             self.photometric = Some(PhotometricModel::with_mode(
                 m.train_records().len(),
                 self.config.photometric_mode,
@@ -1134,17 +1181,28 @@ impl IncrementalTrainer {
         self.photometric.as_ref()
     }
 
+    pub(crate) fn ppisp(&self) -> Option<&PpispModel> {
+        self.ppisp.as_ref()
+    }
+
     pub(crate) async fn evaluate(
         &self,
         m: &DatasetManifest,
         root: &Path,
     ) -> Result<crate::metrics::Evaluation> {
         self.device.sync()?;
-        let score = crate::metrics::evaluate_with_lpips(
+        let sensor = if let Some(p) = self.ppisp.as_ref() {
+            Some(crate::metrics::EvalSensor::Ppisp(p))
+        } else {
+            self.photometric
+                .as_ref()
+                .map(crate::metrics::EvalSensor::Legacy)
+        };
+        let score = crate::metrics::evaluate_with_sensor(
             m,
             root,
             self.splats()?,
-            self.photometric.as_ref(),
+            sensor,
             None,
             None,
             false,
@@ -1471,6 +1529,7 @@ impl IncrementalTrainer {
         Ok(TrainingResult {
             progress: run.progress,
             photometric: self.photometric,
+            ppisp: self.ppisp,
             splats: map.splats,
             anchor_ids: map.ids,
             stats,
@@ -1500,6 +1559,20 @@ pub async fn bench_step(
     warmup: usize,
     preset: FastTrainPreset,
 ) -> Result<Vec<StepBenchmark>> {
+    bench_step_with_ppisp(m, root, device, counts, steps, warmup, preset, PpispConfig::default())
+        .await
+}
+
+pub async fn bench_step_with_ppisp(
+    m: &DatasetManifest,
+    root: &Path,
+    device: Device,
+    counts: &[usize],
+    steps: usize,
+    warmup: usize,
+    preset: FastTrainPreset,
+    ppisp: PpispConfig,
+) -> Result<Vec<StepBenchmark>> {
     ensure!(
         steps > 0 && !counts.is_empty() && !counts.contains(&0),
         "positive step and Gaussian counts required"
@@ -1507,8 +1580,18 @@ pub async fn bench_step(
     let mut cfg = IncrementalConfig::for_preset(Some(preset));
     cfg.max_gaussians = *counts.iter().max().unwrap();
     cfg.use_pyramid = false; // No preparatory burst in a fixed-size benchmark.
+    cfg.ppisp = ppisp;
     let mut trainer = IncrementalTrainer::new(cfg.clone(), device)?;
     trainer.init_masks(uvec2(m.width, m.height));
+    if ppisp.any_enabled() {
+        trainer.ppisp = Some(PpispModel::new(
+            m.train_records().len().max(1),
+            ppisp,
+            Some((m.height as usize, m.width as usize)),
+            Some((m.cx as f32, m.cy as f32)),
+            &trainer.device,
+        ));
+    }
     let mut grid = Occupancy::new(cfg.voxel_size);
     let mut seeds = Vec::new();
     for record in m.train_records() {
@@ -1585,6 +1668,7 @@ pub async fn bench_step(
 pub struct TrainingResult {
     pub progress: Progress,
     pub photometric: Option<PhotometricModel>,
+    pub ppisp: Option<PpispModel>,
     pub splats: Splats,
     pub anchor_ids: Vec<u32>,
     pub stats: TrainingStats,

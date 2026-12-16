@@ -110,3 +110,21 @@ by step latency for 10%, 15% and 20% duty. These continuous averages assume
 fixed resolution and linear cost. Whole-step limits, shared memory contention
 and thermal deferral can lower realized rates. The 50k projection exceeds
 the default live map limit.
+
+## Sensor calibration and holdout poses
+
+For a wide-angle camera, use `--mask-path lens_mask.png` to exclude the hood
+(black pixels) from training. To model attenuation near the rim, enable
+`--ppisp-rim-falloff`. On colour cameras, `--ppisp-full` combines this with
+exposure, chromatic vignetting, white balance and camera response.
+Add `--ppisp-controller` to predict exposure and white balance from the
+rendered view at evaluation time.
+
+The EuRoC comparison uses two sets of evaluation poses. First, align the
+reference trajectory to the SLAM map with a position-only similarity fit.
+For the separate hand-eye evaluation, use only paired training rotations
+in that common frame. Project the sum of `R_refᵀ R_slam` onto SO(3) to get
+one fixed rotation. Right-multiply each aligned reference orientation by
+that rotation and keep its position unchanged. Prepare these poses before
+evaluation. The CLI reads `world_T_cam` from the manifest. No holdout image
+or pose contributes to the hand-eye fit.
