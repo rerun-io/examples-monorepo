@@ -1823,7 +1823,7 @@ description = "Launch MASt3R-SLAM Gradio web UI"
 platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 
 [feature.k1-splat.dependencies]
-brush-src = { path = "recipes/brush-src" }
+brush-94ee-src = { path = "recipes/brush-94ee-src" }
 python = "3.12.*"
 rust = "1.98.*"
 numpy = "*"
@@ -1845,6 +1845,20 @@ PYREFLY_TARGET = "k1_splat tools tests"
 CARGO_PROFILE_DEV_DEBUG = "0"
 CARGO_PROFILE_TEST_DEBUG = "0"
 CARGO_INCREMENTAL = "0"
+
+[feature.k1-splat.target.linux-64.dependencies]
+# cubecl-common (Brush 94ee1d8f) links gettid (glibc >= 2.30).
+sysroot_linux-64 = ">=2.34"
+
+[feature.k1-splat.target.linux-aarch64.dependencies]
+sysroot_linux-aarch64 = ">=2.34"
+
+[feature.k1-splat.target.linux-64.activation.env]
+# Compile C deps (aws-lc-sys via rerun 0.46) against the same conda sysroot that links them.
+CC_x86_64_unknown_linux_gnu = "x86_64-conda-linux-gnu-cc"
+
+[feature.k1-splat.target.linux-aarch64.activation.env]
+CC_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-cc"
 
 [feature.k1-splat.tasks.k1-splat-build]
 cmd = "cargo build --release --locked -p k1-splat-cli"

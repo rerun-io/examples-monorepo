@@ -1,0 +1,31 @@
+# Pinned Brush 94ee1d8f (SnugBox/AccuTile + native CubeCL Metal) source for k1-splat only.
+# recipes/brush-src stays on 1388f74c for gsplat-rust-renderer and canonical-viewer.
+package:
+  name: brush-94ee-src
+  version: "1.0.0"
+
+source:
+  git: https://github.com/ArthurBrussee/brush.git
+  rev: 94ee1d8fdf540fcb2eae984ac993d9699cf6594b
+  patches:
+    - patches/brush-94ee1d8f-process-observer.patch
+    - patches/brush-94ee1d8f-rt8-corner-cull.patch
+    - patches/brush-94ee1d8f-rt8-gradient.patch
+    - patches/brush-94ee1d8f-stbn-skip.patch
+    - patches/brush-94ee1d8f-fused-loss.patch
+    - patches/brush-94ee1d8f-raster-10x.patch
+    - patches/brush-94ee1d8f-zero-readback.patch
+    - patches/brush-94ee1d8f-sparse-raster-ssim.patch
+
+build:
+  number: 0
+  noarch: generic
+  script:
+    - rm -rf "$PREFIX/share/brush-94ee-src"
+    - mkdir -p "$PREFIX/share/brush-94ee-src"
+    # Rattler build scripts and logs are generated beside the checkout, not source.
+    - tar --exclude=build_env.sh --exclude=conda_build.* --exclude=.source_info.json --exclude=.ok --exclude=.git --exclude=apps --exclude=.github --exclude=.zed -cf - . | tar -xf - -C "$PREFIX/share/brush-94ee-src"
+
+about:
+  license: Apache-2.0
+  license_file: LICENSE
