@@ -16,11 +16,15 @@ const UNTRACKABLE: [f32; 2] = [-1.0e6; 2];
 
 fn temporal_transform(
     prediction: &PosePrediction,
-    t_i_c_prev: Se3<f32>,
-    t_i_c_curr: Se3<f32>,
+    calib_t_i_c: &[Se3<f32>],
+    prev_t_i_c: Option<&[Se3<f32>]>,
+    curr_t_i_c: Option<&[Se3<f32>]>,
+    camera: usize,
 ) -> Se3<f32> {
-    let previous = prediction.t_w_i_previous * t_i_c_prev;
-    let current = prediction.t_w_i_current * t_i_c_curr;
+    let t_prev = prev_t_i_c.map_or(calib_t_i_c[camera], |v| v[camera]);
+    let t_curr = curr_t_i_c.map_or(calib_t_i_c[camera], |v| v[camera]);
+    let previous = prediction.t_w_i_previous * t_prev;
+    let current = prediction.t_w_i_current * t_curr;
     (previous.inverse() * current).inverse()
 }
 
@@ -40,9 +44,13 @@ impl<P: crate::frontend::patterns::ConfiguredPattern>
         let depth = self.depth_guess;
         self.stages.validate_prediction(depth, prediction, || {
             passes.iter().enumerate().all(|(camera, pass)| {
-                let t_prev = prev_t_i_c.as_ref().map_or(calib.t_i_c[camera], |v| v[camera]);
-                let t_curr = curr_t_i_c.as_ref().map_or(calib.t_i_c[camera], |v| v[camera]);
-                let pose_inv = temporal_transform(prediction, t_prev, t_curr);
+                let pose_inv = temporal_transform(
+                    prediction,
+                    &calib.t_i_c,
+                    prev_t_i_c.as_deref(),
+                    curr_t_i_c.as_deref(),
+                    camera,
+                );
                 (0..pass.positions.len()).all(|i| {
                     let expected =
                         temporal_seed(&cameras[camera], rays[camera][i], depth, &pose_inv);
@@ -104,15 +112,13 @@ impl<P: crate::frontend::patterns::ConfiguredPattern>
         };
         let outcome = executor.run(|| {
             for (camera, pass) in self.passes.iter_mut().enumerate() {
-                let t_prev = self
-                    .prev_t_i_c
-                    .as_ref()
-                    .map_or(self.calib.t_i_c[camera], |v| v[camera]);
-                let t_curr = self
-                    .curr_t_i_c
-                    .as_ref()
-                    .map_or(self.calib.t_i_c[camera], |v| v[camera]);
-                let pose_inv = temporal_transform(prediction, t_prev, t_curr);
+                let pose_inv = temporal_transform(
+                    prediction,
+                    &self.calib.t_i_c,
+                    self.prev_t_i_c.as_deref(),
+                    self.curr_t_i_c.as_deref(),
+                    camera,
+                );
                 for (i, ray) in self.hint_rays[camera].iter().enumerate() {
                     let mut guess = pass.guesses.get(i);
                     guess.translation =
@@ -203,12 +209,11 @@ impl<
             }
         };
         if let Some(prediction) = prediction {
-            let prev_t_i_c = &self.prev_t_i_c;
-            let curr_t_i_c = &self.curr_t_i_c;
+            let prev_t_i_c = self.prev_t_i_c.as_deref();
+            let curr_t_i_c = self.curr_t_i_c.as_deref();
             let prepare = |(camera, pass): (usize, &mut TrackInput)| {
-                let t_prev = prev_t_i_c.as_ref().map_or(calib.t_i_c[camera], |v| v[camera]);
-                let t_curr = curr_t_i_c.as_ref().map_or(calib.t_i_c[camera], |v| v[camera]);
-                let pose_inv = temporal_transform(prediction, t_prev, t_curr);
+                let pose_inv =
+                    temporal_transform(prediction, &calib.t_i_c, prev_t_i_c, curr_t_i_c, camera);
                 pass.ids.clear();
                 pass.positions.clear();
                 pass.guesses.clear();

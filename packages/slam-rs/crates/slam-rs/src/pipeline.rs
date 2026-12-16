@@ -938,9 +938,7 @@ impl<S: Scalar> Vio<S> {
             for (camera, pose) in ext.iter().enumerate() {
                 let q = pose.rotation.quaternion_xyzw();
                 let t = pose.translation;
-                if !q.iter().all(|v| v.is_finite())
-                    || !t.as_slice().iter().all(|v| v.is_finite())
-                {
+                if q.iter().chain(t.as_slice()).any(|v| !v.is_finite()) {
                     return Err(VioError::NonFiniteExtrinsic { camera });
                 }
             }

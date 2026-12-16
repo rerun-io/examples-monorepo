@@ -711,8 +711,16 @@ impl<
     /// Update per-frame camera-to-IMU extrinsics for temporal KLT prediction on articulated rigs.
     pub(crate) fn set_frame_extrinsics(&mut self, t_i_c: Option<&[Se3<f32>]>) {
         if let Some(ext) = t_i_c {
-            self.prev_t_i_c = self.curr_t_i_c.take().or_else(|| Some(ext.to_vec()));
-            self.curr_t_i_c = Some(ext.to_vec());
+            if self.curr_t_i_c.is_some() {
+                std::mem::swap(&mut self.prev_t_i_c, &mut self.curr_t_i_c);
+            } else {
+                let prev = self.prev_t_i_c.get_or_insert_with(Vec::new);
+                prev.clear();
+                prev.extend_from_slice(ext);
+            }
+            let curr = self.curr_t_i_c.get_or_insert_with(Vec::new);
+            curr.clear();
+            curr.extend_from_slice(ext);
         } else {
             self.prev_t_i_c = self.curr_t_i_c.take();
         }

@@ -418,10 +418,12 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         );
         let states = &self.frame_states;
         let get_cam = |tcid: TimeCamId| -> Result<&Se3<S>, LinearizeError> {
-            estimator.extrinsic(tcid).map_err(|_| LinearizeError::UnknownCamera {
-                cam_id: tcid.cam_id,
-                camera_count: estimator.calib.t_i_c.len(),
-            })
+            estimator
+                .extrinsic(tcid)
+                .map_err(|_| LinearizeError::UnknownCamera {
+                    cam_id: tcid.cam_id,
+                    camera_count: estimator.calib.t_i_c.len(),
+                })
         };
         for (i, ((tcid_h, tcid_t, h_slot, t_slot), rpl)) in self
             .rel_pose_pairs

@@ -136,15 +136,11 @@ fn per_frame_extrinsics_tracks_articulated_head_without_body_drift() {
 fn constant_per_frame_extrinsics_match_static_track_bit_for_bit() {
     let calib = common::calibration();
     let cfg = common::config();
-    let mut vio_static = Vio::<f32>::with_backend(
-        cfg.clone(),
-        calib.clone(),
-        Default::default(),
-        Backend::Cpu,
-    )
-    .unwrap();
-    let mut vio_ext = Vio::<f32>::with_backend(cfg, calib.clone(), Default::default(), Backend::Cpu)
-        .unwrap();
+    let mut vio_static =
+        Vio::<f32>::with_backend(cfg.clone(), calib.clone(), Default::default(), Backend::Cpu)
+            .unwrap();
+    let mut vio_ext =
+        Vio::<f32>::with_backend(cfg, calib.clone(), Default::default(), Backend::Cpu).unwrap();
 
     let (w, h) = (
         calib.resolution[0][0] as usize,
@@ -193,13 +189,19 @@ fn constant_per_frame_extrinsics_match_static_track_bit_for_bit() {
 
     for k in 0..=40 {
         let t = k * 5_000_000;
-        vio_static.push_imu(t, [0.0; 3], [0.0, 0.0, calib.gravity_ms2]).unwrap();
-        vio_ext.push_imu(t, [0.0; 3], [0.0, 0.0, calib.gravity_ms2]).unwrap();
+        vio_static
+            .push_imu(t, [0.0; 3], [0.0, 0.0, calib.gravity_ms2])
+            .unwrap();
+        vio_ext
+            .push_imu(t, [0.0; 3], [0.0, 0.0, calib.gravity_ms2])
+            .unwrap();
     }
     for i in 1..=5 {
         let t_ns = i * 33_000_000;
         let a = vio_static.track(t_ns, &views).unwrap();
-        let b = vio_ext.track_with_extrinsics(t_ns, &views, &calib.t_i_c).unwrap();
+        let b = vio_ext
+            .track_with_extrinsics(t_ns, &views, &calib.t_i_c)
+            .unwrap();
         assert_eq!(a.status, b.status);
         assert_eq!(a.pose, b.pose);
     }
@@ -207,10 +209,7 @@ fn constant_per_frame_extrinsics_match_static_track_bit_for_bit() {
 
 #[test]
 fn read_frame_extrinsics_parses_and_validates_csv() {
-    let dir = std::env::temp_dir().join(format!(
-        "slam_rs_frame_ext_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("slam_rs_frame_ext_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("extrinsics.csv");
     std::fs::write(

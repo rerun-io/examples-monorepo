@@ -334,6 +334,10 @@ pub fn read_frame_extrinsics(
     frame_t_ns: &[i64],
     num_cameras: usize,
 ) -> Result<Vec<Vec<crate::lie::Se3<f64>>>, String> {
+    fn line_err(path: &Path, line_no: usize, msg: impl std::fmt::Display) -> String {
+        format!("{}:{}: {msg}", path.display(), line_no + 1)
+    }
+
     let text = read_text(path)?;
     let mut by_t: HashMap<i64, Vec<Option<crate::lie::Se3<f64>>>> =
         HashMap::with_capacity(frame_t_ns.len());
@@ -344,31 +348,30 @@ pub fn read_frame_extrinsics(
         }
         let fields: Vec<&str> = line.split(',').map(str::trim).collect();
         if fields.len() < 9 {
-            return Err(format!("{}:{}: expected 9 fields", path.display(), line_no + 1));
+            return Err(line_err(path, line_no, "expected 9 fields"));
         }
         let t_ns: i64 = fields[0]
             .parse()
-            .map_err(|_| format!("{}:{}: bad t_ns", path.display(), line_no + 1))?;
+            .map_err(|_| line_err(path, line_no, "bad t_ns"))?;
         let cam: usize = fields[1]
             .parse()
-            .map_err(|_| format!("{}:{}: bad cam_idx", path.display(), line_no + 1))?;
+            .map_err(|_| line_err(path, line_no, "bad cam_idx"))?;
         if cam >= num_cameras {
-            return Err(format!(
-                "{}:{}: cam_idx {cam} >= {num_cameras}",
-                path.display(),
-                line_no + 1
+            return Err(line_err(
+                path,
+                line_no,
+                format_args!("cam_idx {cam} >= {num_cameras}"),
             ));
         }
         let mut v = [0.0f64; 7];
         for (dst, s) in v.iter_mut().zip(&fields[2..9]) {
             *dst = s
                 .parse()
-                .map_err(|_| format!("{}:{}: bad float {s:?}", path.display(), line_no + 1))?;
+                .map_err(|_| line_err(path, line_no, format_args!("bad float {s:?}")))?;
         }
         let pose = crate::pose_from_xyzw(&v)
-            .ok_or_else(|| format!("{}:{}: invalid quaternion", path.display(), line_no + 1))?;
-        by_t.entry(t_ns)
-            .or_insert_with(|| vec![None; num_cameras])[cam] = Some(pose);
+            .ok_or_else(|| line_err(path, line_no, "invalid quaternion"))?;
+        by_t.entry(t_ns).or_insert_with(|| vec![None; num_cameras])[cam] = Some(pose);
     }
     let mut out = Vec::with_capacity(frame_t_ns.len());
     for (frame, &t_ns) in frame_t_ns.iter().enumerate() {
@@ -781,9 +784,7 @@ pub fn run_replay(
                 next_bytes.as_ref(),
             )
         });
-        let ext = frame_extrinsics
-            .as_deref()
-            .map(|all| all[frame].as_slice());
+        let ext = frame_extrinsics.as_deref().map(|all| all[frame].as_slice());
         let call = Instant::now();
         let mut result: VioResult = vio
             .track_frameset_with_extrinsics(
