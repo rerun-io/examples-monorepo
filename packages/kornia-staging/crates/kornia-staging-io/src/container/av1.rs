@@ -3,9 +3,13 @@
 /// Parsed AV1 Sequence Header metadata plus the ISO-BMFF `av1C` configuration box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Av1Config {
+    /// Maximum frame width declared by the sequence header, in pixels.
     pub width: u32,
+    /// Maximum frame height declared by the sequence header, in pixels.
     pub height: u32,
+    /// Whether the sequence header declares full-range luma (0–255).
     pub full_range: bool,
+    /// Four-byte `av1C` header followed by the raw Sequence Header OBU.
     pub av1c: Vec<u8>,
 }
 
@@ -70,6 +74,9 @@ fn read_leb128(data: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// Extract the Sequence Header OBU from an AV1 temporal unit and build an ISO/IEC 14496-12 `av1C` box.
+///
+/// # Errors
+/// Returns an error string when no Sequence Header OBU is present or the header is truncated.
 pub fn parse_av1_config(packet: &[u8]) -> Result<Av1Config, String> {
     let mut pos = 0usize;
     let mut seq_obu: Option<(&[u8], &[u8])> = None;
@@ -259,7 +266,6 @@ pub fn parse_av1_config(packet: &[u8]) -> Result<Av1Config, String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

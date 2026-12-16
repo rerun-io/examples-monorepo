@@ -1,7 +1,7 @@
 //! Direct `rerun+http` catalog loading for iOS over a plain HTTP/2 channel with streaming decode.
 
-use crate::catalog_decode::{DecoderPref, spawn_streaming_decoder};
 use crate::defaults;
+use slam_rs::catalog::decode::{DecoderPref, spawn_streaming_decoder};
 use slam_rs::catalog::reader::{self, CatalogRequest};
 use slam_rs::replay::{PixelSource, ReplayInput};
 use std::time::Instant;

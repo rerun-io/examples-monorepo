@@ -3399,6 +3399,7 @@ dependencies = [
  "kornia-staging-3d",
  "libc",
  "openh264",
+ "re_rav1d",
  "thiserror",
 ]
 
@@ -6881,6 +6882,7 @@ dependencies = [
  "kornia-staging-bow",
  "kornia-staging-gpu",
  "kornia-staging-imgproc",
+ "kornia-staging-io",
  "kornia-staging-sensors",
  "kornia-staging-slam",
  "libc",
@@ -6907,8 +6909,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "kornia-image",
- "kornia-staging-io",
  "serde",
  "serde_json",
  "slam-rs",
@@ -6918,15 +6918,11 @@ dependencies = [
 name = "slam-rs-ios"
 version = "0.1.0"
 dependencies = [
- "cc",
- "kornia-image",
  "kornia-staging-imgproc",
- "kornia-staging-io",
  "kornia-staging-sensors",
  "libc",
  "log",
  "nalgebra",
- "re_rav1d",
  "rerun",
  "serde",
  "serde_json",
