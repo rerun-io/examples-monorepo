@@ -1,0 +1,213 @@
+Subject: [PATCH] Compute RT8 fold angle in max_render_theta and extract half_max_render_fov
+
+What: Compute the RT8 polynomial fold angle in max_render_theta (first r in (0, 16]
+where denominator <= 0 or d/dr[r*radial(r)] <= 0, mirroring kb4_fold_theta) and extract
+half_max_render_fov(camera, img_size) so wide RT8 lenses (Booster X5 80.38 deg corners)
+widen without letting folded rays pass (e.g. k1=-0.2, k2=0.012 folding at 55.48 deg;
+garden-rt8 folding at 75.53 deg). Also falls back to the fold angle when the 15% margin
+exceeds the fold (lim_r == f32::MAX).
+Validated: CPU unit tests (B2/S1/core_camera parity), garden-rt8 golden (>= 40 dB),
+Booster X5 25/25 corner splat test on RTX 5090 Vulkan.
+
+diff --git a/crates/brush-render/src/camera.rs b/crates/brush-render/src/camera.rs
+index 5af6aa7..b4d84b8 100644
+--- a/crates/brush-render/src/camera.rs
++++ b/crates/brush-render/src/camera.rs
+@@ -159,7 +159,8 @@ fn kb4_dd_dtheta(theta: f64, p: &KannalaBrandt4Params) -> f64 {
+ // let them through the angular cull. Returns π for models without a fold.
+ pub fn max_render_theta(model: &CameraModel) -> f64 {
+     match model {
+-        Pinhole | RadialTangential8(_) => PI,
++        Pinhole => PI,
++        RadialTangential8(p) => rt8_fold_theta(p),
+         KannalaBrandt4(p) => kb4_fold_theta(p),
+         ThinPrismFisheye(p) => kb4_fold_theta(&p.kb4),
+     }
+@@ -230,6 +231,83 @@ fn kb4_invert_d(target: f64, p: &KannalaBrandt4Params) -> f64 {
+     0.5 * (lo + hi)
+ }
+ 
++// Derivative d/dr [r * rt8_radial(r, p)] along with the denominator sign.
++#[inline]
++fn rt8_ddistort_dr(r: f64, p: &RadialTangential8Params) -> (f64, f64) {
++    let r2 = r * r;
++    let r4 = r2 * r2;
++    let r6 = r4 * r2;
++    let num = 1.0 + p.k1 as f64 * r2 + p.k2 as f64 * r4 + p.k3 as f64 * r6;
++    let den = 1.0 + p.k4 as f64 * r2 + p.k5 as f64 * r4 + p.k6 as f64 * r6;
++    let r_num_d = 1.0 + 3.0 * p.k1 as f64 * r2 + 5.0 * p.k2 as f64 * r4 + 7.0 * p.k3 as f64 * r6;
++    let den_d_over_r = 2.0 * p.k4 as f64 + 4.0 * p.k5 as f64 * r2 + 6.0 * p.k6 as f64 * r4;
++    let deriv = (r_num_d * den - r2 * num * den_d_over_r) / (den * den);
++    (den, deriv)
++}
++
++// Largest polar angle in (0, pi/2] where r * rt8_radial(r) stays strictly
++// increasing and the rational denominator stays positive. Mirrors kb4_fold_theta
++// on the same r <= 16 range used by rt8_undistort_corner_radius.
++fn rt8_fold_theta(p: &RadialTangential8Params) -> f64 {
++    const R_MAX: f64 = 16.0;
++    const STEPS: usize = 4096;
++    let step = R_MAX / STEPS as f64;
++
++    let mut lo = 0.0;
++    let mut hi = None;
++    for i in 1..=STEPS {
++        let r = i as f64 * step;
++        let (den, deriv) = rt8_ddistort_dr(r, p);
++        if den <= 0.0 || deriv <= 0.0 {
++            hi = Some(r);
++            break;
++        }
++        lo = r;
++    }
++    let Some(mut hi) = hi else {
++        return std::f64::consts::FRAC_PI_2;
++    };
++
++    for _ in 0..64 {
++        let mid = 0.5 * (lo + hi);
++        let (den, deriv) = rt8_ddistort_dr(mid, p);
++        if den > 0.0 && deriv > 0.0 {
++            lo = mid;
++        } else {
++            hi = mid;
++        }
++        if hi - lo < 1e-12 {
++            break;
++        }
++    }
++    (0.5 * (lo + hi)).atan()
++}
++
++/// Half the angular cull cone used by projection. Wide RT8 lenses can reach
++/// sensor corners beyond `hypot(fov_x, fov_y) * 1.05 / 2`, so RT8 widens to
++/// the undistorted corner angle (or the fold angle when the 15% margin exceeds
++/// the fold), always capped at `max_render_theta`.
++pub fn half_max_render_fov(camera: &Camera, img_size: glam::UVec2) -> f32 {
++    let pinhole_params = camera.build_pinhole_params(img_size);
++    let limits = calculate_jacobian_clamp_limits(img_size, pinhole_params, camera.camera_model);
++    half_max_render_fov_with_limits(camera, limits.lim_r)
++}
++
++pub(crate) fn half_max_render_fov_with_limits(camera: &Camera, lim_r: f32) -> f32 {
++    let fold = max_render_theta(&camera.camera_model) as f32;
++    let diag = ((camera.fov_x as f32).hypot(camera.fov_y as f32) * 1.05)
++        .min(2.0 * std::f32::consts::PI - 1e-6)
++        * 0.5;
++    let corner = if lim_r < f32::MAX {
++        lim_r.atan()
++    } else if matches!(camera.camera_model, RadialTangential8(_)) {
++        fold
++    } else {
++        0.0
++    };
++    diag.max(corner).min(fold)
++}
++
+ // Radial distortion factor for RadTan8: (1 + k1·r² + k2·r⁴ + k3·r⁶) / (1 + k4·r² + k5·r⁴ + k6·r⁶)
+ #[inline]
+ fn rt8_radial(r: f64, p: &RadialTangential8Params) -> f64 {
+@@ -586,4 +664,54 @@ mod tests {
+             assert!((kb4_invert_d(theta, &ident) - theta).abs() < 1e-12);
+         }
+     }
++
++    #[test]
++    fn rt8_fold_caps_half_max_render_fov() {
++        // k1 = -0.2, k2 = 0.012 folds at r ~= 1.4537 (55.48 deg) and rises again
++        // past the fold so a 15% margin crossing can land at ~73.5 deg.
++        let p = RadialTangential8Params {
++            k1: -0.2,
++            k2: 0.012,
++            k3: 0.0,
++            k4: 0.0,
++            k5: 0.0,
++            k6: 0.0,
++            p1: 0.0,
++            p2: 0.0,
++        };
++        let model = CameraModel::RadialTangential8(p);
++        let fold = max_render_theta(&model);
++        assert!(
++            (fold.to_degrees() - 55.48).abs() < 0.1,
++            "expected ~55.48 deg fold, got {}",
++            fold.to_degrees()
++        );
++        let cam = Camera::new(
++            glam::Vec3::ZERO,
++            glam::Quat::IDENTITY,
++            1.6,
++            1.2,
++            glam::vec2(0.5, 0.5),
++            model,
++        );
++        let half = half_max_render_fov(&cam, glam::uvec2(1280, 720));
++        assert!(
++            half <= fold as f32 + 1e-6,
++            "folded rays must be culled: half={} > fold={}",
++            half.to_degrees(),
++            fold.to_degrees()
++        );
++        // S1: when the 15% margin exceeds the fold (lim_r = f32::MAX), RT8 still
++        // widens up to the rising-branch fold rather than clipping visible corners.
++        let cam_narrow = Camera::new(
++            glam::Vec3::ZERO,
++            glam::Quat::IDENTITY,
++            0.8,
++            0.6,
++            glam::vec2(0.5, 0.5),
++            model,
++        );
++        let widened = half_max_render_fov_with_limits(&cam_narrow, f32::MAX);
++        assert!((widened - fold as f32).abs() < 1e-6);
++    }
+ }
+diff --git a/crates/brush-render/src/render.rs b/crates/brush-render/src/render.rs
+index 89d9105..5df78e4 100644
+--- a/crates/brush-render/src/render.rs
++++ b/crates/brush-render/src/render.rs
+@@ -1,4 +1,4 @@
+-use crate::camera::{calculate_jacobian_clamp_limits, max_render_theta};
++use crate::camera::{calculate_jacobian_clamp_limits, half_max_render_fov_with_limits};
+ use crate::{
+     RenderAuxInner, SplatOps,
+     camera::Camera,
+@@ -24,7 +24,6 @@ use burn_cubecl::CubeBackend;
+ use burn_cubecl::kernel::into_contiguous;
+ use glam::{Vec3, uvec2};
+ use kernels::types::RasterizeUniformsLaunch;
+-use std::f32::consts::PI;
+ 
+ #[doc(hidden)]
+ pub fn calc_tile_bounds(img_size: glam::UVec2) -> glam::UVec2 {
+@@ -72,13 +71,11 @@ impl SplatOps for CubeBackend {
+         let sh_degree = sh_degree_from_coeffs(sh_coeffs.shape()[1] as u32);
+         let mip_splat = matches!(render_mode, SplatRenderMode::Mip);
+ 
+-        // Cull splats beyond the lens' diagonal fov with some margin, but never
+-        // past the angle where the distortion polynomial folds back on itself:
+-        // those would project mirrored into the image with huge radii.
+-        let half_max_render_fov =
+-            (((camera.fov_x as f32).hypot(camera.fov_y as f32) * 1.05).min(2.0 * PI - 1e-6) * 0.5)
+-                .min(max_render_theta(&camera.camera_model) as f32);
+         let pinhole_params = camera.build_pinhole_params(img_size);
++        let jacobian_clamp_limits =
++            calculate_jacobian_clamp_limits(img_size, pinhole_params, camera.camera_model);
++        let half_max_render_fov =
++            half_max_render_fov_with_limits(camera, jacobian_clamp_limits.lim_r);
+ 
+         let mut project_uniforms = shaders::helpers::ProjectUniforms {
+             viewmat: glam::Mat4::from(camera.world_to_local()).to_cols_array_2d(),
+@@ -92,11 +89,7 @@ impl SplatOps for CubeBackend {
+             total_splats,
+             num_visible: 0, // num_visible — not yet known.
+             log_scale_offset,
+-            jacobian_clamp_limits: calculate_jacobian_clamp_limits(
+-                img_size,
+-                pinhole_params,
+-                camera.camera_model,
+-            ),
++            jacobian_clamp_limits,
+         };
+ 
+         let device = transforms.device.clone();

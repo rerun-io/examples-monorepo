@@ -540,6 +540,7 @@ pub struct IncrementalTrainer {
     pub(crate) rng: StdRng,
     pub(crate) steps: usize,
     peak: usize,
+    render_budgets: crate::render_budget::RenderBudgetCache,
     stage_accum: StageAccum,
 }
 impl IncrementalTrainer {
@@ -614,6 +615,7 @@ impl IncrementalTrainer {
             rng: StdRng::seed_from_u64(seed),
             steps: 0,
             peak: 0,
+            render_budgets: crate::render_budget::RenderBudgetCache::new(),
             stage_accum: StageAccum::default(),
         })
     }
@@ -760,8 +762,12 @@ impl IncrementalTrainer {
         } else {
             0.0
         };
+        let tile_bounds = brush_render::render::calc_tile_bounds(size);
+        let num_tiles = tile_bounds.x * tile_bounds.y;
+        let total_splats = render_splat.num_splats();
+        let budget = self.render_budgets.prepare(num_tiles, total_splats);
         // SSIM needs dense halo samples and controller distillation consumes the full image.
-        let pass = if ssim == 0.
+        let mut pass = if ssim == 0.
             && mask.prefer_sparse_raster(size)
             && !self
                 .ppisp
@@ -770,8 +776,11 @@ impl IncrementalTrainer {
         {
             mask.l1_pass(gt.clone(), self.steps)
         } else {
-            brush_render::gaussian_splats::RasterPass::BackwardImage
+            brush_render::gaussian_splats::RasterPass::backward_image()
         };
+        if let Some(handle) = &budget {
+            pass = pass.with_budget(handle.clone());
+        }
         let out = brush_render::bwd::render_splats_with_pass(
             render_splat,
             &view.camera,
@@ -780,6 +789,9 @@ impl IncrementalTrainer {
             pass,
         )
         .await;
+        if let Some(handle) = &budget {
+            self.render_budgets.finish(num_tiles, handle);
+        }
         if let Some(stream) = stream {
             stream.complete_pending();
         }

@@ -38,8 +38,7 @@ fn fused_loss_matches_cached_ppisp_and_masked_gradients() {
             &device.clone().autodiff(),
         )
         .require_grad();
-        let rgb =
-            (pred.clone().slice(s![.., .., 0..3]) * gain.clone().autodiff()).clamp(0., 1.);
+        let rgb = (pred.clone().slice(s![.., .., 0..3]) * gain.clone().autodiff()).clamp(0., 1.);
         let proxy = Tensor::cat(vec![rgb, pred.clone().slice(s![.., .., 3..4])], 2);
         let mut weights = stbn_weights(h, w, 37, Density::Quarter);
         for (v, &a) in weights.iter_mut().zip(&lens) {
@@ -245,8 +244,7 @@ async fn check_single_pixel(cull_first: bool) {
         assert_eq!(out.num_visible, expected_rows);
         let mut mask = vec![0.0; 33 * 31];
         mask[15 * 33 + 16] = weight;
-        let weights =
-            Tensor::<3>::from_data(TensorData::new(mask, [31, 33, 1]), &out.img.device());
+        let weights = Tensor::<3>::from_data(TensorData::new(mask, [31, 33, 1]), &out.img.device());
         let g = (out.img.clone() * weights).sum().backward();
         let mut values = Vec::new();
         for t in [
@@ -273,10 +271,27 @@ async fn check_single_pixel(cull_first: bool) {
     let visible = if cull_first { 34 } else { 35 };
     let reference = run(RasterPass::Backward, 1., visible).await;
     assert!(reference.1.iter().any(|v| *v != 0.));
-    assert_eq!(run(RasterPass::BackwardImage, 1., visible).await, reference);
-    // Cached dispatches include padding when the first splat is culled.
-    assert_eq!(run(RasterPass::BackwardImage, 1., 35).await, reference);
-    let (image, grads) = run(RasterPass::BackwardImage, 0., 35).await;
+    let tile_bounds = brush_render::render::calc_tile_bounds(glam::uvec2(33, 31));
+    let num_tiles = tile_bounds.x * tile_bounds.y;
+    let mut budgets = crate::render_budget::RenderBudgetCache::with_exact_counts(false);
+    // Cold budgeted dispatch performs an exact readback and populates the cache.
+    let cold_budget = budgets.prepare(num_tiles, 35).unwrap();
+    assert_eq!(
+        run(RasterPass::backward_image().with_budget(cold_budget.clone()), 1., visible).await,
+        reference
+    );
+    budgets.finish(num_tiles, &cold_budget);
+    // Warm cached dispatches include padding when the first splat is culled.
+    let warm_budget = budgets.prepare(num_tiles, 35).unwrap();
+    assert_eq!(
+        run(RasterPass::backward_image().with_budget(warm_budget.clone()), 1., 35).await,
+        reference
+    );
+    budgets.finish(num_tiles, &warm_budget);
+    let zero_budget = budgets.prepare(num_tiles, 35).unwrap();
+    let (image, grads) =
+        run(RasterPass::backward_image().with_budget(zero_budget.clone()), 0., 35).await;
+    budgets.finish(num_tiles, &zero_budget);
     assert_eq!(image, reference.0);
     assert!(grads.iter().all(|v| *v == 0.));
 }
@@ -345,7 +360,7 @@ async fn image_only_pass_matches_full_render_and_parameter_gradients() {
     };
     for density in [Density::Full, Density::Quarter] {
         let (image, grads) = run(RasterPass::Backward, density).await;
-        let (actual, optimized) = run(RasterPass::BackwardImage, density).await;
+        let (actual, optimized) = run(RasterPass::backward_image(), density).await;
         assert_eq!(image, actual);
         for (reference, candidate) in grads.into_iter().zip(optimized) {
             let scale = reference.clone().abs().max().into_scalar::<f32>();
@@ -431,7 +446,7 @@ async fn sparse_l1_matches_dense_raster_gradients() {
                 ],
             )
         };
-        let (image, reference) = run(RasterPass::BackwardImage).await;
+        let (image, reference) = run(RasterPass::backward_image()).await;
         let (sparse, actual) = run(mask.l1_pass(gt.clone(), step)).await;
         assert_ne!(image, sparse);
         for (i, weight) in stbn_weights(h, w, step, density).into_iter().enumerate() {

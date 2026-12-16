@@ -14,6 +14,7 @@ pub mod metrics;
 pub mod photometric;
 pub mod pose_opt;
 pub mod ppisp;
+pub mod render_budget;
 pub mod rerun_log;
 pub mod seeding;
 pub mod sog;

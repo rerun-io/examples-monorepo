@@ -1,5 +1,5 @@
 # Pinned Brush 94ee1d8f (SnugBox/AccuTile + native CubeCL Metal) source for k1-splat only.
-# recipes/brush-src stays on 1388f74c for gsplat-rust-renderer and canonical-viewer.
+# Switch [feature.k1-splat] to shared recipes/brush-src and drop this directory once #1061 merges.
 package:
   name: brush-94ee-src
   version: "1.0.0"
@@ -8,17 +8,19 @@ source:
   git: https://github.com/ArthurBrussee/brush.git
   rev: 94ee1d8fdf540fcb2eae984ac993d9699cf6594b
   patches:
-    - patches/brush-94ee1d8f-process-observer.patch
-    - patches/brush-94ee1d8f-rt8-corner-cull.patch
-    - patches/brush-94ee1d8f-rt8-gradient.patch
-    - patches/brush-94ee1d8f-stbn-skip.patch
-    - patches/brush-94ee1d8f-fused-loss.patch
-    - patches/brush-94ee1d8f-raster-10x.patch
-    - patches/brush-94ee1d8f-zero-readback.patch
-    - patches/brush-94ee1d8f-sparse-raster-ssim.patch
+    - patches/01-brush-94ee1d8f-process-observer.patch
+    - patches/02-brush-94ee1d8f-rt8-corner-cull.patch
+    - patches/03-brush-94ee1d8f-rt8-gradient.patch
+    - patches/04-brush-94ee1d8f-bwd-compact-adjoints.patch
+    - patches/05-brush-94ee1d8f-fused-loss.patch
+    - patches/06-brush-94ee1d8f-sort-8bit.patch
+    - patches/07-brush-94ee1d8f-backward-image-pass.patch
+    - patches/08-brush-94ee1d8f-zero-readback.patch
+    - patches/09-brush-94ee1d8f-ssim-backward-2x.patch
+    - patches/10-brush-94ee1d8f-sampled-image-pass.patch
 
 build:
-  number: 0
+  number: 1
   noarch: generic
   script:
     - rm -rf "$PREFIX/share/brush-94ee-src"
