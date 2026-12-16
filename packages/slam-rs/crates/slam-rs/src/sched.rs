@@ -1,26 +1,37 @@
-//! Big.LITTLE thread affinity and `uclamp.min` on Linux ARM SoCs.
+//! Thread affinity, big.LITTLE capacity partitioning, `uclamp.min`, and platform thread defaults.
 //!
-//! `SLAM_RS_RESERVED_CPUS` (for example `4,5` or `4-5`) lists CPUs that this
-//! process must never pin to, such as cores a robot reserves for its real-time
-//! control. `SLAM_RS_NO_PIN=1` turns off affinity pinning; the `uclamp.min`
-//! boost does not depend on it.
+//! Environment knobs:
+//! - `SLAM_RS_RESERVED_CPUS` (for example `4,5` or `4-5`): CPUs this process must never pin to,
+//!   such as cores reserved for a robot's real-time control loop.
+//! - `SLAM_RS_NO_PIN=1`: disables Linux affinity pinning; `uclamp.min` boosting still applies.
+//!
+//! On Linux big.LITTLE ARM SoCs, [`detect_big_little`] partitions CPUs with a 75% capacity cutoff
+//! ([`partition_by_capacity`]) and [`tune_worker_thread`] / [`tune_little_worker_thread`] pin and
+//! boost threads inside the process's initial affinity mask minus [`reserved_cpus`]. On Apple
+//! Silicon, thread counts read `hw.perflevel{0,1}.physicalcpu` and tuning sets Darwin QoS classes.
 
 use std::sync::OnceLock;
 
-#[cfg(any(not(target_vendor = "apple"), test))]
-pub(crate) struct CoreLayout {
-    pub(crate) big: Vec<usize>,
-    #[cfg_attr(not(any(feature = "backend", test)), allow(dead_code))]
-    pub(crate) little: Vec<usize>,
+/// Big and little CPU index sets on a heterogeneous Linux system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreLayout {
+    /// High-capacity ("big") CPU indices.
+    pub big: Vec<usize>,
+    /// Low-capacity ("little") CPU indices.
+    pub little: Vec<usize>,
 }
 
-#[cfg(any(not(target_vendor = "apple"), test))]
-pub(crate) fn detect_big_little() -> Option<&'static CoreLayout> {
+/// Detect Linux big.LITTLE CPU clusters once per process from sysfs `cpu_capacity`.
+///
+/// Returns `None` on homogeneous systems and on non-Linux targets (including Darwin, which routes
+/// threads via QoS rather than CPU affinity indices).
+pub fn detect_big_little() -> Option<&'static CoreLayout> {
     static LAYOUT: OnceLock<Option<CoreLayout>> = OnceLock::new();
     LAYOUT.get_or_init(detect_uncached).as_ref()
 }
 
-pub(crate) fn big_core_count() -> Option<usize> {
+/// Number of usable big / performance cores available to this process, if heterogeneous.
+pub fn big_core_count() -> Option<usize> {
     #[cfg(target_vendor = "apple")]
     {
         darwin_perflevels().map(|(big, _)| big)
@@ -33,8 +44,8 @@ pub(crate) fn big_core_count() -> Option<usize> {
     }
 }
 
-#[cfg(feature = "backend")]
-pub(crate) fn little_core_count() -> Option<usize> {
+/// Number of usable little / efficiency cores available to this process, if heterogeneous.
+pub fn little_core_count() -> Option<usize> {
     #[cfg(target_vendor = "apple")]
     {
         darwin_perflevels().map(|(_, little)| little)
@@ -47,9 +58,30 @@ pub(crate) fn little_core_count() -> Option<usize> {
     }
 }
 
+/// Default worker count for the GPU-lane estimator pool.
+pub fn default_estimator_threads() -> usize {
+    big_core_count().unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(2, |n| {
+            #[cfg(target_os = "linux")]
+            {
+                // High-core homogeneous desktops scale cleanly to 6 VIO workers;
+                // Apple Silicon / smaller CPUs stay capped at 4 (P-core cluster).
+                if n.get() >= 12 {
+                    6
+                } else {
+                    n.get().clamp(2, 4)
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                n.get().clamp(2, 4)
+            }
+        })
+    })
+}
+
 /// Default worker count for global BA when the user left `gba_threads` at its 2-thread default.
-#[cfg(feature = "backend")]
-pub(crate) fn default_gba_threads() -> usize {
+pub fn default_gba_threads() -> usize {
     // On Linux big.LITTLE ARM SoCs (e.g. RK3588 with 4 big A76 cores), promote the default
     // 2-thread GBA pool to big cores without touching slow LITTLE cores; on Apple Silicon
     // E-cores contribute real offline GBA throughput (M4: 8 threads beats 4 P-cores by ~15%),
@@ -64,8 +96,7 @@ pub(crate) fn default_gba_threads() -> usize {
 }
 
 /// Default worker count for async loop closing when `LoopClosingConfig::threads` is unset.
-#[cfg(feature = "backend")]
-pub(crate) fn default_loop_closing_threads() -> usize {
+pub fn default_loop_closing_threads() -> usize {
     // Two Apple E-cores keep loop closing off the critical path without contending with
     // live P-core tracking for shared cache bandwidth.
     let little = little_core_count().map(|n| {
@@ -99,8 +130,7 @@ fn allowed_subset(target: &[usize]) -> Vec<usize> {
 }
 
 /// Parse a CPU list such as `4,5` or `0-2,6`. Malformed items are skipped with a warning.
-#[cfg(any(not(target_vendor = "apple"), test))]
-fn parse_cpu_list(text: &str) -> Vec<usize> {
+pub fn parse_cpu_list(text: &str) -> Vec<usize> {
     let mut cpus: Vec<usize> = Vec::new();
     for item in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let range: Option<(usize, usize)> = match item.split_once('-') {
@@ -109,7 +139,7 @@ fn parse_cpu_list(text: &str) -> Vec<usize> {
         };
         match range {
             Some((a, b)) if a <= b => cpus.extend(a..=b),
-            _ => log::warn!("slam-rs: ignoring malformed SLAM_RS_RESERVED_CPUS item {item:?}"),
+            _ => log::warn!("slam-rs: ignoring malformed CPU list item {item:?}"),
         }
     }
     cpus.sort_unstable();
@@ -117,8 +147,8 @@ fn parse_cpu_list(text: &str) -> Vec<usize> {
     cpus
 }
 
-#[cfg(not(target_vendor = "apple"))]
-fn reserved_cpus() -> &'static [usize] {
+/// CPUs excluded from pinning, parsed once per process from `SLAM_RS_RESERVED_CPUS`.
+pub fn reserved_cpus() -> &'static [usize] {
     static RESERVED: OnceLock<Vec<usize>> = OnceLock::new();
     RESERVED.get_or_init(|| {
         std::env::var("SLAM_RS_RESERVED_CPUS")
@@ -167,8 +197,7 @@ fn current_affinity_cpus() -> Option<Vec<usize>> {
 /// Split `(cpu, capacity)` entries into big (`>= 75%` of max) and little clusters.
 /// A 50% cutoff misses heterogeneous ARM SoCs like Grace/GB10 where little A725 cores
 /// report ~70% of big X925 capacity (`718..731` vs `997..1024`).
-#[cfg(any(target_os = "linux", test))]
-fn partition_by_capacity(caps: &[(usize, u32)]) -> Option<CoreLayout> {
+pub fn partition_by_capacity(caps: &[(usize, u32)]) -> Option<CoreLayout> {
     let max = caps.iter().map(|&(_, c)| c).max()?;
     let (big, little): (Vec<_>, Vec<_>) =
         caps.iter().copied().partition(|&(_, c)| 4 * c >= 3 * max);
@@ -235,13 +264,16 @@ fn darwin_perflevels() -> Option<(usize, usize)> {
     })
 }
 
-#[cfg(all(not(target_os = "linux"), any(not(target_vendor = "apple"), test)))]
+#[cfg(not(target_os = "linux"))]
 fn detect_uncached() -> Option<CoreLayout> {
     None
 }
 
+/// Pin the calling thread to the intersection of `target` and `allowed` (if any), excluding nothing else.
+///
+/// Returns `false` without calling `sched_setaffinity` if the intersection is empty.
 #[cfg(target_os = "linux")]
-fn pin_cpus_within(target: &[usize], allowed: Option<&[usize]>) -> bool {
+pub fn pin_cpus_within(target: &[usize], allowed: Option<&[usize]>) -> bool {
     let effective = filter_cpus(target, allowed, &[]);
     if effective.is_empty() {
         log::warn!(
@@ -271,7 +303,7 @@ fn pin_cpus_within(target: &[usize], allowed: Option<&[usize]>) -> bool {
 /// this to unprivileged processes; the call then has no effect, and pinning is what
 /// keeps the thread on a big core.
 #[cfg(target_os = "linux")]
-fn boost_calling_thread() {
+pub fn boost_calling_thread() {
     #[repr(C)]
     #[derive(Default)]
     struct SchedAttr {
@@ -337,7 +369,12 @@ fn set_darwin_qos(class: u32) {
     }
 }
 
-pub(crate) fn tune_worker_thread() {
+/// Tune the calling thread for latency-critical VIO / frontend / GBA work.
+///
+/// On Linux big.LITTLE SoCs, pins to allowed big cores (excluding [`reserved_cpus`]) unless
+/// `SLAM_RS_NO_PIN` is set, and requests `uclamp.min` via [`boost_calling_thread`]. On macOS/iOS,
+/// sets `QOS_CLASS_USER_INTERACTIVE`.
+pub fn tune_worker_thread() {
     #[cfg(target_os = "linux")]
     pin_and_boost(|l| &l.big, |l| &l.little, true);
     // QOS_CLASS_USER_INTERACTIVE (0x21) keeps VIO/frontend/GBA on Apple Silicon P-cores.
@@ -345,8 +382,11 @@ pub(crate) fn tune_worker_thread() {
     set_darwin_qos(0x21);
 }
 
-#[cfg(feature = "backend")]
-pub(crate) fn tune_little_worker_thread() {
+/// Tune the calling thread for background work (async loop closing) off the big-core critical path.
+///
+/// On Linux big.LITTLE SoCs, pins to allowed little cores (excluding [`reserved_cpus`]). On
+/// macOS/iOS, sets `QOS_CLASS_UTILITY`.
+pub fn tune_little_worker_thread() {
     // Unpinned, a boost would pull these background workers onto the big cores.
     #[cfg(target_os = "linux")]
     pin_and_boost(|l| &l.little, |l| &l.big, false);
@@ -381,6 +421,17 @@ mod tests {
             assert_eq!(layout.little, want_little);
         }
         assert!(partition_by_capacity(&[(0, 1024), (1, 1024)]).is_none());
+    }
+
+    #[test]
+    fn default_thread_counts_are_at_least_two() {
+        let est = default_estimator_threads();
+        assert!(est >= 2, "estimator default {est}");
+        if let Some(big) = big_core_count() {
+            assert_eq!(est, big);
+        }
+        assert!(default_gba_threads() >= 2);
+        assert!(default_loop_closing_threads() >= 1);
     }
 
     #[test]
