@@ -11,7 +11,15 @@ pub mod decode;
 #[cfg(feature = "catalog")]
 pub mod luma;
 #[cfg(feature = "catalog")]
+mod extrinsics;
+#[cfg(feature = "catalog-decode")]
+mod raw_luma;
+#[cfg(feature = "catalog")]
 pub mod reader;
+#[cfg(feature = "catalog")]
+mod source;
+#[cfg(feature = "catalog")]
+mod statics;
 
 #[derive(Debug, PartialEq)]
 pub struct ImuRow {
@@ -193,6 +201,10 @@ impl RigLayout {
     pub fn video(camera: &str) -> String {
         format!("{camera}/pinhole/video")
     }
+
+    pub fn luma(camera: &str) -> String {
+        format!("{camera}/pinhole/luma")
+    }
 }
 
 fn indexed(part: &str, prefix: &str) -> Option<u32> {
@@ -246,6 +258,11 @@ pub fn rig_layout(
         }
         match parts.as_slice() {
             [_, _, _, cam, "pinhole", "video"] if column.component == "VideoStream:sample" => {
+                if let Some(i) = indexed(cam, "cam_") {
+                    cameras.entry(rig_index).or_default().insert(i);
+                }
+            }
+            [_, _, _, cam, "pinhole", "luma"] if column.component == "Image:buffer" => {
                 if let Some(i) = indexed(cam, "cam_") {
                     cameras.entry(rig_index).or_default().insert(i);
                 }

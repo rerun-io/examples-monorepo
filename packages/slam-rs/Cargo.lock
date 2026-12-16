@@ -2443,9 +2443,12 @@ checksum = "f70749695b063ecbf6b62949ccccde2e733ec3ecbbd71d467dca4e5c6c97cca0"
 
 [[package]]
 name = "glam"
-version = "0.33.6"
+version = "0.33.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21fef0953c54fd3de2f44b743fbf77e044c81a25faee03636dfccc0d35135e23"
+checksum = "37bfe73dc8ec21f54d181e5a60554327ec3f1c600c455a75ccbfc65d2106a6c4"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "glam"
@@ -3870,7 +3873,7 @@ dependencies = [
  "glam 0.30.10",
  "glam 0.31.1",
  "glam 0.32.1",
- "glam 0.33.6",
+ "glam 0.33.12",
  "matrixmultiply",
  "nalgebra-macros",
  "num-complex",
@@ -5227,6 +5230,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a43d535381711bcade7af22ffb7f54f6a12b2d55d616500b9c3efb149c025224"
 dependencies = [
  "arrow",
+ "glam 0.33.12",
  "half",
  "parking_lot",
  "re_byte_size_derive",
@@ -5697,6 +5701,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "re_math"
+version = "0.33.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "609679e93d655cdb9aed706a98319a3e3fc65eafff0862fa1f56e1be0474a439"
+dependencies = [
+ "glam 0.33.12",
+ "num-traits",
+]
+
+[[package]]
 name = "re_memory"
 version = "0.46.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5968,6 +5982,7 @@ dependencies = [
  "document-features",
  "ecolor",
  "emath",
+ "glam 0.33.12",
  "half",
  "infer",
  "itertools 0.15.0",
@@ -5981,6 +5996,7 @@ dependencies = [
  "re_format",
  "re_log",
  "re_log_types",
+ "re_math",
  "re_rvl",
  "re_tracing",
  "re_types_core",
@@ -6053,6 +6069,33 @@ checksum = "ac50d30ffdd9d2f39f91cf2e2947728ee4933aa062f9ba395b0085e12ff0d66d"
 dependencies = [
  "re_log",
  "re_workspace_hack",
+]
+
+[[package]]
+name = "re_tf"
+version = "0.46.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "843c66196a94a0607404d7619a18339469a198012dfce4296e6253881030a569"
+dependencies = [
+ "ahash",
+ "arrow",
+ "bitflags 2.13.1",
+ "glam 0.33.12",
+ "itertools 0.15.0",
+ "nohash-hasher",
+ "parking_lot",
+ "re_arrow_util",
+ "re_byte_size",
+ "re_chunk_index",
+ "re_chunk_store",
+ "re_entity_db",
+ "re_log",
+ "re_log_types",
+ "re_mutex",
+ "re_sdk_types",
+ "re_tracing",
+ "re_workspace_hack",
+ "thiserror",
 ]
 
 [[package]]
@@ -6892,8 +6935,15 @@ dependencies = [
  "rayon",
  "re_chunk",
  "re_chunk_index",
+ "re_chunk_store",
+ "re_entity_db",
+ "re_log_encoding",
+ "re_log_msg",
+ "re_log_types",
  "re_protos",
  "re_redap_client",
+ "re_sdk_types",
+ "re_tf",
  "re_uri",
  "serde",
  "serde_json",

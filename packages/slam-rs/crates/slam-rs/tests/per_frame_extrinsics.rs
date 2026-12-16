@@ -272,8 +272,7 @@ fn run_replay_rejects_mismatched_frame_extrinsics_len() {
         ReplayOptions {
             backend: Backend::Cpu,
             threads: 1,
-            pace_fps: None,
-            drop_late: false,
+            ..ReplayOptions::default()
         },
         None,
         |_| {},

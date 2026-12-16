@@ -110,8 +110,7 @@ fn mono_replay_reanchors_across_imu_shock_withholding() {
         ReplayOptions {
             backend: api::Backend::Cpu,
             threads: 2,
-            pace_fps: None,
-            drop_late: false,
+            ..ReplayOptions::default()
         },
         None,
         |_| {},

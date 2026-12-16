@@ -88,7 +88,7 @@ pub enum ErrorPolicy {
 /// Tracks the worst gyro rate and accelerometer gravity error across all IMU samples since the
 /// previous frame so a single calm sample between two footstep or handling shocks cannot open
 /// the gate.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct InitGate {
     gravity_ms2: f64,
     max_gyro_rad_s: Option<f64>,

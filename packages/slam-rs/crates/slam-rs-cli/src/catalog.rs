@@ -1,43 +1,36 @@
-//! A catalog segment as a replay input: `slam_rs::catalog::reader` reads it, `slam_rs::catalog::decode` decodes its frames to gray8.
+//! A catalog segment or local `.rrd` recording as a replay input: `slam_rs::catalog::reader` reads it,
+//! `SegmentParts::into_replay_input` decodes video or packs raw luma and attaches any per-frame extrinsics.
 use anyhow::Result;
-pub(super) use slam_rs::catalog::reader::CatalogRequest;
-use slam_rs::catalog::{
-    decode::{DecoderPref, decode_to_memory},
-    reader,
-};
+pub(super) use slam_rs::catalog::reader::{CatalogRequest, ReadOptions, RrdRequest};
+use slam_rs::catalog::{decode::DecoderPref, reader};
 
-use crate::{PixelSource, ReplayInput};
+use crate::ReplayInput;
 
 pub(super) fn load(request: &CatalogRequest) -> Result<ReplayInput> {
-    let parts = reader::read(request)?.into_parts(request.segment.clone());
-    let pixels = decode_to_memory(
-        &parts.videos,
-        &parts.framesets,
-        &parts.codecs,
-        &parts.clip.resolution_wh,
-        request.downscale,
-        DecoderPref::Auto,
-    )
-    .map_err(|e| anyhow::anyhow!("decode {}: {e}", request.segment))?;
+    finish(reader::read(request)?.into_parts(), request.options.downscale)
+}
+
+pub(super) fn load_rrd(request: &RrdRequest) -> Result<ReplayInput> {
+    finish(reader::read_rrd(request)?.into_parts(), request.options.downscale)
+}
+
+fn finish(parts: reader::SegmentParts, downscale: u32) -> Result<ReplayInput> {
+    let label = parts.clip.segment_id.clone();
+    let camera_names = parts
+        .cameras
+        .iter()
+        .map(|c| c.rsplit('/').next().unwrap_or(c))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let rig_cameras = parts.rig_cameras;
+    let framesets = parts.framesets.len();
+    let imu_len = parts.imu.len();
+    let has_dyn_ext = parts.frame_extrinsics.is_some();
+    let input = parts
+        .into_replay_input(downscale, DecoderPref::Auto, false)
+        .map_err(|e| anyhow::anyhow!("decode {label}: {e}"))?;
     eprintln!(
-        "catalog: {}: cameras {} of {}, {} framesets, {} IMU samples, {} MiB gray8 ready",
-        request.segment,
-        parts
-            .cameras
-            .iter()
-            .map(|c| c.rsplit('/').next().unwrap_or(c))
-            .collect::<Vec<_>>()
-            .join(" "),
-        parts.rig_cameras,
-        parts.framesets.len(),
-        parts.imu.len(),
-        pixels.len() / (1024 * 1024)
+        "catalog: {label}: cameras {camera_names} of {rig_cameras}, {framesets} framesets, {imu_len} IMU samples, dynamic_extrinsics={has_dyn_ext}"
     );
-    Ok(ReplayInput {
-        clip: parts.clip,
-        calibration: parts.calibration,
-        imu: parts.imu,
-        pixels: PixelSource::Memory(pixels),
-        frame_extrinsics: None,
-    })
+    Ok(input)
 }

@@ -59,6 +59,9 @@ pub struct ReplayRequest {
     #[cfg(feature = "catalog")]
     #[serde(default)]
     pub catalog: Option<catalog_stream::CatalogStreamRequest>,
+    #[cfg(feature = "catalog")]
+    #[serde(default)]
+    pub rrd: Option<catalog_stream::RrdStreamRequest>,
     pub config: PathBuf,
     #[serde(default = "defaults::cpu_backend")]
     pub backend: String,
@@ -293,6 +296,7 @@ pub(crate) fn into_c_string(text: String) -> *mut c_char {
 pub(crate) fn load_replay_input(
     clip_dir: Option<&Path>,
     #[cfg(feature = "catalog")] catalog: Option<&catalog_stream::CatalogStreamRequest>,
+    #[cfg(feature = "catalog")] rrd: Option<&catalog_stream::RrdStreamRequest>,
     max_frames: Option<usize>,
 ) -> Result<(ReplayInput, f64), String> {
     if let Some(clip_dir) = clip_dir {
@@ -302,8 +306,11 @@ pub(crate) fn load_replay_input(
     }
     #[cfg(feature = "catalog")]
     {
+        if let Some(rrd) = rrd {
+            return catalog_stream::load_rrd(rrd, max_frames);
+        }
         let Some(cat) = catalog else {
-            return Err("request: provide either clip_dir or catalog".into());
+            return Err("request: provide one of clip_dir, rrd, or catalog".into());
         };
         catalog_stream::load_catalog(cat, max_frames)
     }
@@ -321,6 +328,8 @@ pub fn run_request(
         request.clip_dir.as_deref(),
         #[cfg(feature = "catalog")]
         request.catalog.as_ref(),
+        #[cfg(feature = "catalog")]
+        request.rrd.as_ref(),
         request.max_frames,
     )?;
     let config = VioConfig::from_json_str(&read_text(&request.config)?)
@@ -336,7 +345,7 @@ pub fn run_request(
             backend,
             threads: request.threads,
             pace_fps: request.pace_fps,
-            drop_late: false,
+            ..ReplayOptions::default()
         },
         Some(&progress.stop),
         |step| {

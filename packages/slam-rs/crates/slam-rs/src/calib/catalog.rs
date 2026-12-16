@@ -32,6 +32,21 @@ pub struct ImuStatics {
     pub gravity_ms2: Option<f64>,
 }
 
+/// The row-major 4x4 pose of a column-major `Transform3D` `mat3x3` and `translation` (ChildFromParent).
+pub(crate) fn row_major_pose(mat3x3: &[f64; 9], translation: &[f64; 3]) -> [f64; 16] {
+    let mut pose = [0.0; 16];
+    for row in 0..3 {
+        for col in 0..3 {
+            pose[row * 4 + col] = mat3x3[row * 3 + col];
+        }
+        pose[row * 4 + 3] = -(0..3)
+            .map(|col| pose[row * 4 + col] * translation[col])
+            .sum::<f64>();
+    }
+    pose[15] = 1.0;
+    pose
+}
+
 impl CameraParts<f64> {
     /// Convert raw catalog matrices, intrinsics and distortion coefficients once.
     pub fn from_catalog_statics(
@@ -53,6 +68,7 @@ impl CameraParts<f64> {
             )));
         }
         let (model, count) = match raw.distortion_model.as_str() {
+            "pinhole" => ("pinhole", 0),
             "kannala_brandt" => ("kb4", 4),
             "brown_conrady" => ("radtan8", 8),
             // fx fy cx cy come from the pinhole matrix; the coefficients follow them.
@@ -89,16 +105,7 @@ impl CameraParts<f64> {
                 raw.transform_relation
             )));
         }
-        let mut pose = [0.0; 16];
-        for row in 0..3 {
-            for col in 0..3 {
-                pose[row * 4 + col] = raw.transform_mat3x3[row * 3 + col];
-            }
-            pose[row * 4 + 3] = -(0..3)
-                .map(|col| pose[row * 4 + col] * raw.transform_translation[col])
-                .sum::<f64>();
-        }
-        pose[15] = 1.0;
+        let pose = row_major_pose(&raw.transform_mat3x3, &raw.transform_translation);
         let d = downscale as f64;
         let k = raw.image_from_camera;
         let (fx, fy, first) = if unified {

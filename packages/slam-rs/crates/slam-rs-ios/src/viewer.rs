@@ -62,6 +62,9 @@ pub struct ViewerCatalogRequest {
     #[cfg(feature = "catalog")]
     #[serde(default)]
     pub catalog: Option<crate::catalog_stream::CatalogStreamRequest>,
+    #[cfg(feature = "catalog")]
+    #[serde(default)]
+    pub rrd: Option<crate::catalog_stream::RrdStreamRequest>,
     #[serde(default)]
     pub config: Option<String>,
     #[serde(default = "defaults::gpu_backend")]
@@ -183,7 +186,7 @@ fn run_visual_replay(
             backend,
             threads,
             pace_fps,
-            drop_late: false,
+            ..ReplayOptions::default()
         },
         Some(&PROGRESS.stop),
         |step| {
@@ -356,6 +359,8 @@ pub unsafe extern "C" fn slam_ios_viewer_catalog(request_json: *const c_char) ->
                         req.clip_dir.as_deref(),
                         #[cfg(feature = "catalog")]
                         req.catalog.as_ref(),
+                        #[cfg(feature = "catalog")]
+                        req.rrd.as_ref(),
                         req.max_frames,
                     )?;
                     let default_cfg = if input.clip.num_cameras > 1 {
