@@ -165,10 +165,14 @@ impl IncrementalTrainer {
         self.map = None;
         self.steps = 0;
         self.stage_accum = StageAccum::default();
-        if self.config.ppisp.any_enabled() {
+        let resolved_ppisp = self
+            .config
+            .ppisp
+            .resolved_for(&base_cam, self.config.force_rim_falloff);
+        if resolved_ppisp.any_enabled() {
             self.ppisp = Some(PpispModel::new(
                 self.train_count,
-                self.config.ppisp,
+                resolved_ppisp,
                 Some((h as usize, w as usize)),
                 Some((cx as f32, cy as f32)),
                 &self.device,

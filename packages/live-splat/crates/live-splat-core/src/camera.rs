@@ -281,7 +281,14 @@ impl FrameCamera {
         let write = |out: &mut [u64; 21], tag: u64, slice: &[f64]| {
             out[2] = tag;
             for (i, &v) in slice.iter().take(18).enumerate() {
-                out[3 + i] = v.to_bits();
+                // Quantize focal/principal point to 0.5 px and distortion to 1e-4 so minor
+                // autofocus jitter hits SeedRayCache instead of rebuilding ray LUTs every frame.
+                let q = if i < 4 {
+                    (v * 2.0).round() as i64 as u64
+                } else {
+                    (v * 1e4).round() as i64 as u64
+                };
+                out[3 + i] = q;
             }
         };
         match self.model {

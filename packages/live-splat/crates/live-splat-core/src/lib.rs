@@ -3,6 +3,7 @@
 pub(crate) mod adam;
 pub mod bench;
 pub mod camera;
+pub mod exoego;
 pub mod fast_schedule;
 pub mod fast_train;
 pub mod frame;
@@ -13,6 +14,7 @@ pub mod live;
 mod live_stream;
 mod map;
 pub mod metrics;
+pub mod moge2;
 pub mod pose_opt;
 pub mod ppisp;
 pub mod render_budget;
