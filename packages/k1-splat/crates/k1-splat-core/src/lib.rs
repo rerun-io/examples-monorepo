@@ -1,5 +1,6 @@
 //! Core modules for Booster K1 real-time stereo Gaussian splatting SLAM on Brush (wgpu).
 
+pub(crate) mod adam;
 pub mod camera;
 pub mod dataset;
 pub mod fast_train;

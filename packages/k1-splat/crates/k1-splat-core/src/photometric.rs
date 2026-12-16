@@ -1,5 +1,6 @@
 //! Stipple v2 online radial vignette and per-image affine exposure calibration.
 
+use crate::adam::AdamBuf;
 use burn::{
     Tensor,
     backend::{AutodiffBackend, Dispatch},
@@ -29,9 +30,7 @@ pub struct PhotometricModel<B: AutodiffBackend = Dispatch> {
     cached_grid: Option<(usize, usize, Tensor<3>, Tensor<3>)>,
     /// Detached cached radial vignette image `[h, w, 1]` reused on non-update steps.
     cached_vignette: Option<(usize, usize, Tensor<3>)>,
-    first: Tensor<1>,
-    second: Tensor<1>,
-    step: i32,
+    opt: AdamBuf<1>,
     backend: PhantomData<B>,
 }
 
@@ -54,14 +53,12 @@ impl<B: AutodiffBackend> PhotometricModel<B> {
             (h, w, xg, yg)
         });
         Self {
-            params: zeros.clone().autodiff().require_grad(),
+            params: zeros.autodiff().require_grad(),
             views,
             mode,
             cached_grid,
             cached_vignette: None,
-            first: zeros.clone(),
-            second: zeros,
-            step: 0,
+            opt: AdamBuf::zeros([5 + 2 * views], &inner),
             backend: PhantomData,
         }
     }
@@ -179,9 +176,7 @@ impl<B: AutodiffBackend> PhotometricModel<B> {
             mode: self.mode,
             cached_grid: self.cached_grid.clone(),
             cached_vignette: self.cached_vignette.clone(),
-            first: self.first.clone(),
-            second: self.second.clone(),
-            step: self.step,
+            opt: self.opt.clone_detached(),
             backend: PhantomData,
         }
     }
@@ -216,12 +211,7 @@ impl<B: AutodiffBackend> PhotometricModel<B> {
         let Some(g) = self.params.grad_remove(grads) else {
             return;
         };
-        self.step += 1;
-        self.first = self.first.clone() * 0.9 + g.clone() * 0.1;
-        self.second = self.second.clone() * 0.999 + g.square() * 0.001;
-        let m = self.first.clone() / (1. - 0.9_f32.powi(self.step));
-        let v = self.second.clone() / (1. - 0.999_f32.powi(self.step));
-        let updated = self.params.clone().without_autodiff() - m * lr / (v.sqrt() + 1e-8);
+        let updated = self.opt.update(self.params.clone().without_autodiff(), g, lr);
         let vig = updated.clone().slice([0..3]).clamp(-1.0, 0.5);
         let ctr = updated.clone().slice([3..5]).clamp(-0.25, 0.25);
         let next = match self.mode {

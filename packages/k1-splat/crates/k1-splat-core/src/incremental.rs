@@ -1550,19 +1550,6 @@ pub struct StepBenchmark {
 }
 
 /// Fixed topology, full resolution. Each count starts from a fresh map and Adam state.
-pub async fn bench_step(
-    m: &DatasetManifest,
-    root: &Path,
-    device: Device,
-    counts: &[usize],
-    steps: usize,
-    warmup: usize,
-    preset: FastTrainPreset,
-) -> Result<Vec<StepBenchmark>> {
-    bench_step_with_ppisp(m, root, device, counts, steps, warmup, preset, PpispConfig::default())
-        .await
-}
-
 pub async fn bench_step_with_ppisp(
     m: &DatasetManifest,
     root: &Path,

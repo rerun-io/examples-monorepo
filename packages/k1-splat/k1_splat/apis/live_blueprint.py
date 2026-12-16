@@ -7,9 +7,11 @@ telemetry (`training`, bottom-right) on the right.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from simplecv.rerun_log_utils import RerunTyroConfig
 
 if TYPE_CHECKING:
     import rerun.blueprint as rrb
@@ -19,12 +21,12 @@ if TYPE_CHECKING:
 class LiveBlueprintConfig:
     """Configuration for sending or saving the `k1-splat` live canonical blueprint."""
 
-    connect_url: str | None = None
-    """Live gRPC viewer URL (e.g. `rerun+http://192.168.1.72:9879/proxy`)."""
+    rr_config: RerunTyroConfig = field(
+        default_factory=lambda: RerunTyroConfig(application_id="k1-splat", connect=True)
+    )
+    """Shared Rerun viewer/sink configuration."""
     save_rbl: Path | None = None
     """Optional `.rbl` output path to save the blueprint alongside an `.rrd`."""
-    application_id: str = "k1-splat"
-    """Must match the `RecordingStreamBuilder::new(...)` application ID."""
 
 
 def build_blueprint() -> rrb.Blueprint:
@@ -62,17 +64,18 @@ def build_blueprint() -> rrb.Blueprint:
 
 
 def main(config: LiveBlueprintConfig) -> None:
-    """Send the blueprint to a live Rerun viewer and/or write it to `.rbl`."""
+    """Send the blueprint to the configured Rerun stream and/or write it to `.rbl`."""
     import rerun as rr
 
     bp = build_blueprint()
     if config.save_rbl is not None:
         config.save_rbl.parent.mkdir(parents=True, exist_ok=True)
-        bp.save(config.application_id, str(config.save_rbl))
+        bp.save(config.rr_config.application_id, str(config.save_rbl))
         print(f"Saved blueprint -> {config.save_rbl}")
-    if config.connect_url is not None:
-        rr.init(config.application_id)
-        rr.connect_grpc(config.connect_url)
+    if (
+        config.rr_config.connect
+        or config.rr_config.serve
+        or config.rr_config.save is not None
+        or not config.rr_config.headless
+    ):
         rr.send_blueprint(bp, make_active=True, make_default=True)
-        rr.disconnect()
-        print(f"Sent blueprint -> {config.connect_url}")

@@ -11,12 +11,17 @@
 //! All five stages plus the novel-view controller can be toggled independently for
 //! one-by-one A/B ablations or enabled together for full-colour cameras (iPad / ARKitScenes).
 
+mod controller;
+mod spatial;
+
 use burn::{
     Tensor,
-    backend::{AutodiffBackend, Dispatch},
-    tensor::{Device, Gradients, Int, TensorData, s},
+    tensor::{Device, Gradients, s},
 };
-use std::marker::PhantomData;
+
+use crate::adam::AdamBuf;
+
+use self::{controller::PpispController, spatial::SpatialCache};
 
 /// Number of outer-radius monotonic hinge knots for GOFish `w(rho)` on `rho in [0.5, 1.0]`.
 pub const RIM_KNOTS: usize = 8;
@@ -59,11 +64,11 @@ pub struct PpispConfig {
     pub crf: bool,
     /// Enable lightweight online-distilled novel-view AE/AWB controller.
     pub controller: bool,
-    /// Base Adam learning rate for PPISP parameters (default `0.002`).
+    /// Base Adam learning rate for PPISP parameters.
     pub lr: f32,
-    /// Adam learning rate for controller distillation (default `0.001`).
+    /// Adam learning rate for controller distillation.
     pub controller_lr: f32,
-    /// Step interval for refreshing camera-fixed spatial attenuation cache `V_c * W` (default `8`).
+    /// Step interval for refreshing camera-fixed spatial attenuation cache `V_c * W`.
     pub spatial_update_every: usize,
 }
 
@@ -106,6 +111,15 @@ fn softplus_inv(x: f32, min_val: f32) -> f32 {
     v.exp_m1().ln()
 }
 
+fn crf_identity_row() -> [f32; 4] {
+    [
+        softplus_inv(1.0, 0.3),
+        softplus_inv(1.0, 0.3),
+        softplus_inv(1.0, 0.1),
+        0.0,
+    ]
+}
+
 fn stable_softplus<const D: usize>(x: Tensor<D>) -> Tensor<D> {
     let pos = x.clone().clamp_min(0.0);
     let neg_exp = x.abs().neg().exp();
@@ -116,342 +130,7 @@ fn stable_sigmoid<const D: usize>(x: Tensor<D>) -> Tensor<D> {
     (x.neg().exp() + 1.0).recip()
 }
 
-struct AdamBuf<const D: usize> {
-    m: Tensor<D>,
-    v: Tensor<D>,
-    step: i32,
-}
-
-impl<const D: usize> AdamBuf<D> {
-    fn zeros(shape: [usize; D], device: &Device) -> Self {
-        Self {
-            m: Tensor::zeros(shape, device),
-            v: Tensor::zeros(shape, device),
-            step: 0,
-        }
-    }
-
-    fn update(&mut self, param: Tensor<D>, grad: Tensor<D>, lr: f32) -> Tensor<D> {
-        self.step += 1;
-        self.m = self.m.clone() * 0.9 + grad.clone() * 0.1;
-        self.v = self.v.clone() * 0.999 + grad.square() * 0.001;
-        let m_hat = self.m.clone() / (1.0 - 0.9_f32.powi(self.step));
-        let v_hat = self.v.clone() / (1.0 - 0.999_f32.powi(self.step));
-        param - m_hat * lr / (v_hat.sqrt() + 1e-8)
-    }
-
-    fn clone_detached(&self) -> Self {
-        Self {
-            m: self.m.clone(),
-            v: self.v.clone(),
-            step: self.step,
-        }
-    }
-}
-
-/// Precomputed spatial coordinate and separable interpolation grids for `[h, w]`.
-#[derive(Clone)]
-struct SpatialCache {
-    h: usize,
-    w: usize,
-    /// `[1, w, 1]` and `[h, 1, 1]` normalized by `max(w, h)` (PPISP convention).
-    u_grid: Tensor<3>,
-    v_grid: Tensor<3>,
-    /// Outer-half normalized radius `t = clamp((rho - 0.5) / 0.5, 0, 1)` of shape `[h, w, 1]`.
-    t_outer: Tensor<3>,
-    /// Binary outer-half mask `(rho > 0.5)` of shape `[h, w, 1]`.
-    outer_mask: Tensor<3>,
-    /// Separable bilinear upsampling matrices `[h, FLAT_GRID]` and `[FLAT_GRID, w]`.
-    flat_wy: Tensor<2>,
-    flat_wx: Tensor<2>,
-    /// Separable box-average pooling matrices `[CTRL_GRID, h]` and `[w, CTRL_GRID]` for controller.
-    pool_y: Tensor<2>,
-    pool_x: Tensor<2>,
-}
-
-impl SpatialCache {
-    fn build(h: usize, w: usize, cx_px: f32, cy_px: f32, device: &Device) -> Self {
-        let max_dim = (w.max(h) as f32).max(1.0);
-        let u_grid = ((Tensor::<1, Int>::arange(0..w as i64, device).float() + 0.5
-            - w as f32 * 0.5)
-            / max_dim)
-            .reshape([1, w, 1]);
-        let v_grid = ((Tensor::<1, Int>::arange(0..h as i64, device).float() + 0.5
-            - h as f32 * 0.5)
-            / max_dim)
-            .reshape([h, 1, 1]);
-
-        // Distance from principal point to farthest image corner (GOFish Appendix A.4).
-        let max_r = [
-            (0.0 - cx_px).hypot(0.0 - cy_px),
-            (w as f32 - cx_px).hypot(0.0 - cy_px),
-            (0.0 - cx_px).hypot(h as f32 - cy_px),
-            (w as f32 - cx_px).hypot(h as f32 - cy_px),
-        ]
-        .into_iter()
-        .fold(1.0f32, f32::max);
-
-        let mut t_data = Vec::with_capacity(h * w);
-        let mut mask_data = Vec::with_capacity(h * w);
-        for y in 0..h {
-            let dy = (y as f32 + 0.5) - cy_px;
-            for x in 0..w {
-                let dx = (x as f32 + 0.5) - cx_px;
-                let rho = dx.hypot(dy) / max_r;
-                let t = ((rho - 0.5) * 2.0).clamp(0.0, 1.0);
-                t_data.push(t);
-                mask_data.push(if rho > 0.5 { 1.0f32 } else { 0.0f32 });
-            }
-        }
-        let t_outer = Tensor::from_data(TensorData::new(t_data, [h, w, 1]), device);
-        let outer_mask = Tensor::from_data(TensorData::new(mask_data, [h, w, 1]), device);
-
-        let flat_wy = build_linear_upsample(h, FLAT_GRID, device);
-        let flat_wx = build_linear_upsample(w, FLAT_GRID, device).transpose();
-        let pool_y = build_box_pool(CTRL_GRID, h, device);
-        let pool_x = build_box_pool(CTRL_GRID, w, device).transpose();
-
-        Self {
-            h,
-            w,
-            u_grid,
-            v_grid,
-            t_outer,
-            outer_mask,
-            flat_wy,
-            flat_wx,
-            pool_y,
-            pool_x,
-        }
-    }
-}
-
-fn build_linear_upsample(out_len: usize, grid_len: usize, device: &Device) -> Tensor<2> {
-    let mut data = vec![0.0f32; out_len * grid_len];
-    let denom = (out_len.max(2) - 1) as f32;
-    for i in 0..out_len {
-        let pos = (i as f32 / denom) * (grid_len - 1) as f32;
-        let lo = (pos.floor() as usize).min(grid_len - 1);
-        let hi = (lo + 1).min(grid_len - 1);
-        let frac = pos - lo as f32;
-        data[i * grid_len + lo] += 1.0 - frac;
-        data[i * grid_len + hi] += frac;
-    }
-    Tensor::from_data(TensorData::new(data, [out_len, grid_len]), device)
-}
-
-fn build_box_pool(bins: usize, in_len: usize, device: &Device) -> Tensor<2> {
-    let mut data = vec![0.0f32; bins * in_len];
-    for b in 0..bins {
-        let start = (b * in_len) / bins;
-        let end = (((b + 1) * in_len) / bins).max(start + 1).min(in_len);
-        let w = 1.0 / (end - start) as f32;
-        for i in start..end {
-            data[b * in_len + i] = w;
-        }
-    }
-    Tensor::from_data(TensorData::new(data, [bins, in_len]), device)
-}
-
-/// Compact 2-layer MLP predicting novel-view `(exposure, color_params[8])` from
-/// detached rendered radiance statistics (online-distilled from per-frame PPISP params).
-struct PpispController {
-    w1: Tensor<2>,
-    b1: Tensor<1>,
-    w2: Tensor<2>,
-    b2: Tensor<1>,
-    w3: Tensor<2>,
-    b3: Tensor<1>,
-    opt_w1: AdamBuf<2>,
-    opt_b1: AdamBuf<1>,
-    opt_w2: AdamBuf<2>,
-    opt_b2: AdamBuf<1>,
-    opt_w3: AdamBuf<2>,
-    opt_b3: AdamBuf<1>,
-    trained_steps: usize,
-}
-
-impl PpispController {
-    fn new(inner: &Device) -> Self {
-        let init_mat = |rows: usize, cols: usize, seed_offset: u64| -> Tensor<2> {
-            let scale = (2.0 / rows as f32).sqrt() * 0.35;
-            let mut vals = Vec::with_capacity(rows * cols);
-            let mut s = 0x9e3779b97f4a7c15u64 ^ seed_offset;
-            for _ in 0..(rows * cols) {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let u = ((s >> 33) as f32 / (u32::MAX as f32)) * 2.0 - 1.0;
-                vals.push(u * scale);
-            }
-            Tensor::from_data(TensorData::new(vals, [rows, cols]), inner)
-        };
-        let w1 = init_mat(CTRL_IN, CTRL_HID, 1);
-        let b1 = Tensor::<1>::zeros([CTRL_HID], inner);
-        let w2 = init_mat(CTRL_HID, CTRL_HID, 2);
-        let b2 = Tensor::<1>::zeros([CTRL_HID], inner);
-        // Zero-initialize output layer so untrained controller outputs exact identity (0).
-        let w3 = Tensor::<2>::zeros([CTRL_HID, CTRL_OUT], inner);
-        let b3 = Tensor::<1>::zeros([CTRL_OUT], inner);
-        Self {
-            w1: w1.autodiff().require_grad(),
-            b1: b1.autodiff().require_grad(),
-            w2: w2.autodiff().require_grad(),
-            b2: b2.autodiff().require_grad(),
-            w3: w3.autodiff().require_grad(),
-            b3: b3.autodiff().require_grad(),
-            opt_w1: AdamBuf::zeros([CTRL_IN, CTRL_HID], inner),
-            opt_b1: AdamBuf::zeros([CTRL_HID], inner),
-            opt_w2: AdamBuf::zeros([CTRL_HID, CTRL_HID], inner),
-            opt_b2: AdamBuf::zeros([CTRL_HID], inner),
-            opt_w3: AdamBuf::zeros([CTRL_HID, CTRL_OUT], inner),
-            opt_b3: AdamBuf::zeros([CTRL_OUT], inner),
-            trained_steps: 0,
-        }
-    }
-
-    fn extract_features(rgb_det: &Tensor<3>, cache: &SpatialCache) -> Tensor<2> {
-        let [h, w, _] = rgb_det.dims();
-        let clamped = rgb_det.clone().clamp(0.0, 2.0);
-        // Separable 4x4 RGB spatial average pool -> [48]
-        let mut pooled_channels = Vec::with_capacity(3);
-        for c in 0..3 {
-            let ch = clamped.clone().slice(s![.., .., c..c + 1]).reshape([h, w]);
-            let p = cache
-                .pool_y
-                .clone()
-                .matmul(ch)
-                .matmul(cache.pool_x.clone())
-                .reshape([CTRL_GRID * CTRL_GRID]);
-            pooled_channels.push(p);
-        }
-        let spatial = Tensor::cat(pooled_channels, 0); // [48]
-
-        // 12 global photometric summary descriptors
-        let r = clamped.clone().slice(s![.., .., 0..1]);
-        let g = clamped.clone().slice(s![.., .., 1..2]);
-        let b = clamped.clone().slice(s![.., .., 2..3]);
-        let rm = r.clone().mean();
-        let gm = g.clone().mean();
-        let bm = b.clone().mean();
-        let rs = (r.clone() - rm.clone().reshape([1, 1, 1])).square().mean().clamp_min(1e-6).sqrt();
-        let gs = (g.clone() - gm.clone().reshape([1, 1, 1])).square().mean().clamp_min(1e-6).sqrt();
-        let bs = (b.clone() - bm.clone().reshape([1, 1, 1])).square().mean().clamp_min(1e-6).sqrt();
-
-        let lum = (r.clone() * 0.299 + g.clone() * 0.587 + b.clone() * 0.114).clamp_min(1e-4);
-        let log_lum = lum.log();
-        let llm = log_lum.clone().mean();
-        let lls = (log_lum - llm.clone().reshape([1, 1, 1])).square().mean().clamp_min(1e-6).sqrt();
-
-        let sum_rgb = (r + g + b).clamp_min(1e-4);
-        let cr = (clamped.clone().slice(s![.., .., 0..1]) / sum_rgb.clone()).mean();
-        let cg = (clamped.clone().slice(s![.., .., 1..2]) / sum_rgb).mean();
-        let hi = (clamped.clone() - 0.8).clamp_min(0.0).mean();
-        let lo = (clamped.neg() + 0.2).clamp_min(0.0).mean();
-
-        let global = Tensor::cat(vec![rm, gm, bm, rs, gs, bs, llm, lls, cr, cg, hi, lo], 0);
-        Tensor::cat(vec![spatial, global], 0).reshape([1, CTRL_IN])
-    }
-
-    fn forward_ad(&self, feat_det: Tensor<2>) -> Tensor<2> {
-        let x = feat_det.autodiff();
-        let h1 = (x.matmul(self.w1.clone()) + self.b1.clone().reshape([1, CTRL_HID])).clamp_min(0.0);
-        let h2 = (h1.matmul(self.w2.clone()) + self.b2.clone().reshape([1, CTRL_HID])).clamp_min(0.0);
-        h2.matmul(self.w3.clone()) + self.b3.clone().reshape([1, CTRL_OUT])
-    }
-
-    fn predict_detached(&self, rgb_det: &Tensor<3>, cache: &SpatialCache) -> (Tensor<1>, Tensor<1>) {
-        let x = Self::extract_features(rgb_det, cache);
-        let h1 = (x.matmul(self.w1.clone().without_autodiff())
-            + self.b1.clone().without_autodiff().reshape([1, CTRL_HID]))
-        .clamp_min(0.0);
-        let h2 = (h1.matmul(self.w2.clone().without_autodiff())
-            + self.b2.clone().without_autodiff().reshape([1, CTRL_HID]))
-        .clamp_min(0.0);
-        let out = (h2.matmul(self.w3.clone().without_autodiff())
-            + self.b3.clone().without_autodiff().reshape([1, CTRL_OUT]))
-        .reshape([CTRL_OUT]);
-        let exp = out.clone().slice([0..1]).clamp(-2.5, 2.5);
-        let col = out.slice([1..CTRL_OUT]).clamp(-4.0, 4.0);
-        (exp, col)
-    }
-
-    fn distill_step(
-        &mut self,
-        rgb_det: &Tensor<3>,
-        cache: &SpatialCache,
-        target_exp: Tensor<1>,
-        target_col: Tensor<1>,
-        lr: f32,
-    ) {
-        let feat = Self::extract_features(rgb_det, cache);
-        let pred = self.forward_ad(feat).reshape([CTRL_OUT]);
-        let target = Tensor::cat(vec![target_exp, target_col], 0).autodiff();
-        let loss = (pred - target).square().mean();
-        let mut grads = loss.backward();
-        if let Some(g) = self.w1.grad_remove(&mut grads) {
-            self.w1 = self
-                .opt_w1
-                .update(self.w1.clone().without_autodiff(), g, lr)
-                .autodiff()
-                .require_grad();
-        }
-        if let Some(g) = self.b1.grad_remove(&mut grads) {
-            self.b1 = self
-                .opt_b1
-                .update(self.b1.clone().without_autodiff(), g, lr)
-                .autodiff()
-                .require_grad();
-        }
-        if let Some(g) = self.w2.grad_remove(&mut grads) {
-            self.w2 = self
-                .opt_w2
-                .update(self.w2.clone().without_autodiff(), g, lr)
-                .autodiff()
-                .require_grad();
-        }
-        if let Some(g) = self.b2.grad_remove(&mut grads) {
-            self.b2 = self
-                .opt_b2
-                .update(self.b2.clone().without_autodiff(), g, lr)
-                .autodiff()
-                .require_grad();
-        }
-        if let Some(g) = self.w3.grad_remove(&mut grads) {
-            self.w3 = self
-                .opt_w3
-                .update(self.w3.clone().without_autodiff(), g, lr)
-                .autodiff()
-                .require_grad();
-        }
-        if let Some(g) = self.b3.grad_remove(&mut grads) {
-            self.b3 = self
-                .opt_b3
-                .update(self.b3.clone().without_autodiff(), g, lr)
-                .autodiff()
-                .require_grad();
-        }
-        self.trained_steps += 1;
-    }
-
-    fn clone_detached(&self) -> Self {
-        Self {
-            w1: self.w1.clone().without_autodiff(),
-            b1: self.b1.clone().without_autodiff(),
-            w2: self.w2.clone().without_autodiff(),
-            b2: self.b2.clone().without_autodiff(),
-            w3: self.w3.clone().without_autodiff(),
-            b3: self.b3.clone().without_autodiff(),
-            opt_w1: self.opt_w1.clone_detached(),
-            opt_b1: self.opt_b1.clone_detached(),
-            opt_w2: self.opt_w2.clone_detached(),
-            opt_b2: self.opt_b2.clone_detached(),
-            opt_w3: self.opt_w3.clone_detached(),
-            opt_b3: self.opt_b3.clone_detached(),
-            trained_steps: self.trained_steps,
-        }
-    }
-}
-
-pub struct PpispModel<B: AutodiffBackend = Dispatch> {
+pub struct PpispModel {
     cfg: PpispConfig,
     views: usize,
     cx_px: f32,
@@ -460,9 +139,9 @@ pub struct PpispModel<B: AutodiffBackend = Dispatch> {
     exposure: Tensor<1>,
     /// Per-camera chromatic vignetting `[3, 5]`: `[cx, cy, a0, a1, a2]` per channel.
     vignetting: Tensor<2>,
-    /// GOFish monotonic outer-radius hinge decrements `[RIM_KNOTS]` (initialized to `-12.0`).
+    /// GOFish monotonic outer-radius hinge decrements `[RIM_KNOTS]` (initialized to `-10.0`).
     rim_knots: Tensor<1>,
-    /// GOFish low-res flat-field log-attenuation grid `[FLAT_GRID, FLAT_GRID]` (`-12.0`).
+    /// GOFish low-res flat-field log-attenuation grid `[FLAT_GRID, FLAT_GRID]` (initialized to `-10.0`).
     flat_grid: Tensor<2>,
     /// Per-frame ZCA color-correction offsets `[views, 8]`.
     color: Tensor<2>,
@@ -481,10 +160,9 @@ pub struct PpispModel<B: AutodiffBackend = Dispatch> {
     opt_col: AdamBuf<2>,
     opt_crf: AdamBuf<2>,
     controller: Option<PpispController>,
-    backend: PhantomData<B>,
 }
 
-impl<B: AutodiffBackend> PpispModel<B> {
+impl PpispModel {
     pub fn new(
         views: usize,
         cfg: PpispConfig,
@@ -513,12 +191,7 @@ impl<B: AutodiffBackend> PpispModel<B> {
             .autodiff()
             .require_grad();
 
-        let crf_row = [
-            softplus_inv(1.0, 0.3),
-            softplus_inv(1.0, 0.3),
-            softplus_inv(1.0, 0.1),
-            0.0,
-        ];
+        let crf_row = crf_identity_row();
         let crf = Tensor::<2>::from_floats([crf_row, crf_row, crf_row], &inner)
             .autodiff()
             .require_grad();
@@ -548,7 +221,6 @@ impl<B: AutodiffBackend> PpispModel<B> {
             opt_col: AdamBuf::zeros([views, COLOR_PARAMS], &inner),
             opt_crf: AdamBuf::zeros([3, 4], &inner),
             controller,
-            backend: PhantomData,
         }
     }
 
@@ -564,35 +236,59 @@ impl<B: AutodiffBackend> PpispModel<B> {
             return c.clone();
         }
         let inner = device.clone().without_autodiff();
-        let cx = if self.cx_px > 0.0 { self.cx_px } else { w as f32 * 0.5 };
-        let cy = if self.cy_px > 0.0 { self.cy_px } else { h as f32 * 0.5 };
+        let cx = if self.cx_px > 0.0 {
+            self.cx_px
+        } else {
+            w as f32 * 0.5
+        };
+        let cy = if self.cy_px > 0.0 {
+            self.cy_px
+        } else {
+            h as f32 * 0.5
+        };
         let cache = SpatialCache::build(h, w, cx, cy, &inner);
         self.spatial = Some(cache.clone());
         cache
     }
 
     fn compute_vw(&self, cache: &SpatialCache, autodiff: bool) -> Tensor<3> {
+        let lift3 = |t: &Tensor<3>| {
+            if autodiff {
+                t.clone().autodiff()
+            } else {
+                t.clone()
+            }
+        };
+        let lift2 = |t: &Tensor<2>| {
+            if autodiff {
+                t.clone().autodiff()
+            } else {
+                t.clone()
+            }
+        };
+        let param1 = |t: &Tensor<1>| {
+            if autodiff {
+                t.clone()
+            } else {
+                t.clone().without_autodiff()
+            }
+        };
+        let param2 = |t: &Tensor<2>| {
+            if autodiff {
+                t.clone()
+            } else {
+                t.clone().without_autodiff()
+            }
+        };
         let device = if autodiff {
             self.vignetting.device()
         } else {
             self.vignetting.device().without_autodiff()
         };
         let mut atten = if self.cfg.vignette {
-            let vig = if autodiff {
-                self.vignetting.clone()
-            } else {
-                self.vignetting.clone().without_autodiff()
-            };
-            let u = if autodiff {
-                cache.u_grid.clone().autodiff()
-            } else {
-                cache.u_grid.clone()
-            };
-            let v = if autodiff {
-                cache.v_grid.clone().autodiff()
-            } else {
-                cache.v_grid.clone()
-            };
+            let vig = param2(&self.vignetting);
+            let u = lift3(&cache.u_grid);
+            let v = lift3(&cache.v_grid);
             let q = |j: usize| vig.clone().slice(s![.., j..j + 1]).reshape([1, 1, 3]);
             let cx = q(0);
             let cy = q(1);
@@ -606,36 +302,12 @@ impl<B: AutodiffBackend> PpispModel<B> {
         };
 
         if self.cfg.rim_falloff {
-            let knots = if autodiff {
-                self.rim_knots.clone()
-            } else {
-                self.rim_knots.clone().without_autodiff()
-            };
-            let flat = if autodiff {
-                self.flat_grid.clone()
-            } else {
-                self.flat_grid.clone().without_autodiff()
-            };
-            let t_outer = if autodiff {
-                cache.t_outer.clone().autodiff()
-            } else {
-                cache.t_outer.clone()
-            };
-            let outer_mask = if autodiff {
-                cache.outer_mask.clone().autodiff()
-            } else {
-                cache.outer_mask.clone()
-            };
-            let wy = if autodiff {
-                cache.flat_wy.clone().autodiff()
-            } else {
-                cache.flat_wy.clone()
-            };
-            let wx = if autodiff {
-                cache.flat_wx.clone().autodiff()
-            } else {
-                cache.flat_wx.clone()
-            };
+            let knots = param1(&self.rim_knots);
+            let flat = param2(&self.flat_grid);
+            let t_outer = lift3(&cache.t_outer);
+            let outer_mask = lift3(&cache.outer_mask);
+            let wy = lift2(&cache.flat_wy);
+            let wx = lift2(&cache.flat_wx);
 
             // Monotonic non-increasing outer-half radial profile:
             // log w(t) = -sum_k softplus(delta_k) * relu(t - k/K), so w(rho <= 0.5) == 1.
@@ -727,7 +399,7 @@ impl<B: AutodiffBackend> PpispModel<B> {
         ]
     }
 
-    fn apply_ccm(&self, rgb: Tensor<3>, cp: Tensor<1>, _autodiff: bool) -> Tensor<3> {
+    fn apply_ccm(&self, rgb: Tensor<3>, cp: Tensor<1>) -> Tensor<3> {
         let [h00, h01, h02, h10, h11, h12, h20, h21, h22] =
             self.homography_entries(cp).map(|t| t.reshape([1, 1, 1]));
         let r = rgb.clone().slice(s![.., .., 0..1]);
@@ -783,7 +455,11 @@ impl<B: AutodiffBackend> PpispModel<B> {
 
         // 1. Per-frame exposure: 2^{e_i}
         if self.cfg.exposure {
-            let e = self.exposure.clone().slice([view_idx..view_idx + 1]).reshape([1, 1, 1]);
+            let e = self
+                .exposure
+                .clone()
+                .slice([view_idx..view_idx + 1])
+                .reshape([1, 1, 1]);
             rgb = rgb * (e * std::f32::consts::LN_2).exp();
         }
 
@@ -808,8 +484,12 @@ impl<B: AutodiffBackend> PpispModel<B> {
 
         // 3. Per-frame ZCA chromaticity homography (CCM / WB)
         if self.cfg.ccm {
-            let cp = self.color.clone().slice(s![view_idx..view_idx + 1, ..]).reshape([COLOR_PARAMS]);
-            rgb = self.apply_ccm(rgb, cp, true);
+            let cp = self
+                .color
+                .clone()
+                .slice(s![view_idx..view_idx + 1, ..])
+                .reshape([COLOR_PARAMS]);
+            rgb = self.apply_ccm(rgb, cp);
         }
 
         // 4. Per-camera non-linear CRF
@@ -830,8 +510,16 @@ impl<B: AutodiffBackend> PpispModel<B> {
         let cache = match &self.spatial {
             Some(c) if c.h == h && c.w == w => c.clone(),
             _ => {
-                let cx = if self.cx_px > 0.0 { self.cx_px } else { w as f32 * 0.5 };
-                let cy = if self.cy_px > 0.0 { self.cy_px } else { h as f32 * 0.5 };
+                let cx = if self.cx_px > 0.0 {
+                    self.cx_px
+                } else {
+                    w as f32 * 0.5
+                };
+                let cy = if self.cy_px > 0.0 {
+                    self.cy_px
+                } else {
+                    h as f32 * 0.5
+                };
                 SpatialCache::build(h, w, cx, cy, &inner)
             }
         };
@@ -857,7 +545,7 @@ impl<B: AutodiffBackend> PpispModel<B> {
         if self.cfg.ccm
             && let Some((_, ref col_pred)) = ctrl_pred
         {
-            rgb = self.apply_ccm(rgb, col_pred.clone(), false);
+            rgb = self.apply_ccm(rgb, col_pred.clone());
         }
 
         if self.cfg.crf {
@@ -897,7 +585,8 @@ impl<B: AutodiffBackend> PpispModel<B> {
             let k = stable_softplus(self.rim_knots.clone());
             let dk = k.clone().slice([1..RIM_KNOTS]) - k.slice([0..RIM_KNOTS - 1]);
             let f = stable_softplus(self.flat_grid.clone());
-            let dy = f.clone().slice(s![1..FLAT_GRID, ..]) - f.clone().slice(s![0..FLAT_GRID - 1, ..]);
+            let dy =
+                f.clone().slice(s![1..FLAT_GRID, ..]) - f.clone().slice(s![0..FLAT_GRID - 1, ..]);
             let dx = f.clone().slice(s![.., 1..FLAT_GRID]) - f.slice(s![.., 0..FLAT_GRID - 1]);
             add((dk.square().mean() + dy.square().mean() + dx.square().mean()) * 1e-4);
         }
@@ -910,12 +599,7 @@ impl<B: AutodiffBackend> PpispModel<B> {
         }
         if self.cfg.crf {
             let mean_ch = self.crf.clone().mean_dim(0);
-            let crf_row = [
-                softplus_inv(1.0, 0.3),
-                softplus_inv(1.0, 0.3),
-                softplus_inv(1.0, 0.1),
-                0.0,
-            ];
+            let crf_row = crf_identity_row();
             let init = Tensor::<2>::from_floats(
                 [crf_row, crf_row, crf_row],
                 &self.crf.device().without_autodiff(),
@@ -958,7 +642,11 @@ impl<B: AutodiffBackend> PpispModel<B> {
             if let Some(g) = self.rim_knots.grad_remove(grads) {
                 let next = self
                     .opt_rim
-                    .update(self.rim_knots.clone().without_autodiff(), g, spatial_lr * 2.0)
+                    .update(
+                        self.rim_knots.clone().without_autodiff(),
+                        g,
+                        spatial_lr * 2.0,
+                    )
                     .clamp(-12.0, 2.0);
                 self.rim_knots = next.autodiff().require_grad();
                 spatial_dirty = true;
@@ -966,7 +654,11 @@ impl<B: AutodiffBackend> PpispModel<B> {
             if let Some(g) = self.flat_grid.grad_remove(grads) {
                 let next = self
                     .opt_flat
-                    .update(self.flat_grid.clone().without_autodiff(), g, spatial_lr * 2.0)
+                    .update(
+                        self.flat_grid.clone().without_autodiff(),
+                        g,
+                        spatial_lr * 2.0,
+                    )
                     .clamp(-12.0, 2.0);
                 self.flat_grid = next.autodiff().require_grad();
                 spatial_dirty = true;
@@ -1004,7 +696,10 @@ impl<B: AutodiffBackend> PpispModel<B> {
         let cache = self.ensure_spatial(h, w, &render_rgb_det.device());
         let inner = render_rgb_det.device();
         let target_exp = if self.cfg.exposure {
-            self.exposure.clone().without_autodiff().slice([view_idx..view_idx + 1])
+            self.exposure
+                .clone()
+                .without_autodiff()
+                .slice([view_idx..view_idx + 1])
         } else {
             Tensor::<1>::zeros([1], &inner)
         };
@@ -1044,8 +739,10 @@ impl<B: AutodiffBackend> PpispModel<B> {
             opt_flat: self.opt_flat.clone_detached(),
             opt_col: self.opt_col.clone_detached(),
             opt_crf: self.opt_crf.clone_detached(),
-            controller: self.controller.as_ref().map(PpispController::clone_detached),
-            backend: PhantomData,
+            controller: self
+                .controller
+                .as_ref()
+                .map(PpispController::clone_detached),
         }
     }
 }
@@ -1053,11 +750,12 @@ impl<B: AutodiffBackend> PpispModel<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use burn::tensor::TensorData;
 
     #[test]
     fn ppisp_full_init_is_near_identity() {
         let device: Device = burn::backend::wgpu::WgpuDevice::default().into();
-        let mut model = PpispModel::<Dispatch>::new(
+        let mut model = PpispModel::new(
             4,
             PpispConfig::full(true),
             Some((32, 32)),
@@ -1101,17 +799,14 @@ mod tests {
     #[test]
     fn gofish_rim_is_unit_inside_inner_half_and_monotone_outside() {
         let device: Device = burn::backend::wgpu::WgpuDevice::default().into();
-        let mut cfg = PpispConfig::default();
-        cfg.rim_falloff = true;
-        let mut model = PpispModel::<Dispatch>::new(
-            2,
-            cfg,
-            Some((64, 64)),
-            Some((32.0, 32.0)),
-            &device,
-        );
+        let cfg = PpispConfig {
+            rim_falloff: true,
+            ..PpispConfig::default()
+        };
+        let mut model = PpispModel::new(2, cfg, Some((64, 64)), Some((32.0, 32.0)), &device);
         // Set strong positive rim decrements so outer half darkens monotonically.
-        model.rim_knots = Tensor::<1>::full([RIM_KNOTS], 0.5, &device.clone().autodiff()).require_grad();
+        model.rim_knots =
+            Tensor::<1>::full([RIM_KNOTS], 0.5, &device.clone().autodiff()).require_grad();
         let white = Tensor::<3>::ones([64, 64, 3], &device);
         let out = model
             .eval_render_aligned(white)
@@ -1125,14 +820,20 @@ mod tests {
         // Corner pixel (0, 0) is at rho = 1.0 -> strictly < mid.
         let corner = out[0];
         assert!(center > 0.999, "inner half must stay unit, got {center}");
-        assert!(mid < center - 0.05, "outer rim should darken: mid={mid}, center={center}");
-        assert!(corner < mid - 0.05, "corner should be darker than mid: corner={corner}, mid={mid}");
+        assert!(
+            mid < center - 0.05,
+            "outer rim should darken: mid={mid}, center={center}"
+        );
+        assert!(
+            corner < mid - 0.05,
+            "corner should be darker than mid: corner={corner}, mid={mid}"
+        );
     }
 
     #[test]
     fn ppisp_all_stages_receive_gradients_and_controller_distills() {
         let device: Device = burn::backend::wgpu::WgpuDevice::default().into();
-        let mut model = PpispModel::<Dispatch>::new(
+        let mut model = PpispModel::new(
             2,
             PpispConfig::full(true),
             Some((32, 32)),
@@ -1188,6 +889,9 @@ mod tests {
         let cache = model.spatial.as_ref().unwrap();
         let (e_pred, _) = ctrl.predict_detached(&img, cache);
         let e_val = e_pred.into_data().try_into_vec::<f32>().unwrap()[0];
-        assert!(e_val.abs() > 1e-3, "distilled controller should predict non-zero exposure, got {e_val}");
+        assert!(
+            e_val.abs() > 1e-3,
+            "distilled controller should predict non-zero exposure, got {e_val}"
+        );
     }
 }

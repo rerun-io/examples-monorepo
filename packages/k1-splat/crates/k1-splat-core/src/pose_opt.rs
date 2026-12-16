@@ -5,18 +5,16 @@
 //! calling Brush's rasterizer, so gradients flow back into per-view poses via
 //! Burn autodiff without modifying any WGSL/CubeCL kernel.
 
-use brush_render::camera::Camera;
+use crate::adam::AdamBuf;
 use burn::tensor::{Device, Gradients, Tensor, s};
-use glam::{Quat, Vec3};
+use glam::Vec3;
 
 /// Per-view learnable SE(3) camera corrections `[max_views, 6]`:
 /// columns `0..3` = SO(3) axis-angle rotation `w`, columns `3..6` = translation `t`.
 pub struct PoseRefiner {
     deltas: Tensor<2>,
-    first: Tensor<2>,
-    second: Tensor<2>,
+    opt: AdamBuf<2>,
     views: usize,
-    step: i32,
     max_rot_rad: f32,
     max_trans_m: f32,
 }
@@ -84,11 +82,9 @@ impl PoseRefiner {
         let inner = device.clone().without_autodiff();
         let zeros = Tensor::<2>::zeros([views, 6], &inner);
         Self {
-            deltas: zeros.clone().autodiff().require_grad(),
-            first: zeros.clone(),
-            second: zeros,
+            deltas: zeros.autodiff().require_grad(),
+            opt: AdamBuf::zeros([views, 6], &inner),
             views,
-            step: 0,
             max_rot_rad: 0.08,
             max_trans_m: 0.10,
         }
@@ -132,12 +128,7 @@ impl PoseRefiner {
         let Some(g) = self.deltas.grad_remove(grads) else {
             return;
         };
-        self.step += 1;
-        self.first = self.first.clone() * 0.9 + g.clone() * 0.1;
-        self.second = self.second.clone() * 0.999 + g.square() * 0.001;
-        let m = self.first.clone() / (1.0 - 0.9_f32.powi(self.step));
-        let v = self.second.clone() / (1.0 - 0.999_f32.powi(self.step));
-        let updated = self.deltas.clone().without_autodiff() - m * lr / (v.sqrt() + 1e-8);
+        let updated = self.opt.update(self.deltas.clone().without_autodiff(), g, lr);
         let rot = updated
             .clone()
             .slice(s![.., 0..3])
@@ -153,7 +144,7 @@ impl PoseRefiner {
         if indices.is_empty() {
             return;
         }
-        let inner = self.first.device();
+        let inner = self.opt.device();
         let mut mask = vec![1.0_f32; self.views];
         for &idx in indices {
             if idx < self.views {
@@ -161,32 +152,10 @@ impl PoseRefiner {
             }
         }
         let m = Tensor::<1>::from_floats(mask.as_slice(), &inner).reshape([self.views, 1]);
-        self.first = self.first.clone() * m.clone();
-        self.second = self.second.clone() * m.clone();
+        self.opt.mask_moments(m.clone());
         self.deltas = (self.deltas.clone().without_autodiff() * m)
             .autodiff()
             .require_grad();
-    }
-
-    /// Return the equivalent corrected camera for `view_idx` (for inspection / tests).
-    pub async fn corrected_camera(&self, base: &Camera, view_idx: usize) -> Camera {
-        let data: Vec<f32> = self
-            .deltas
-            .clone()
-            .without_autodiff()
-            .slice(s![view_idx..view_idx + 1, 0..6])
-            .into_data_async()
-            .await
-            .expect("read pose delta")
-            .try_into_vec()
-            .expect("f32");
-        let w = Vec3::new(data[0], data[1], data[2]);
-        let t = Vec3::new(data[3], data[4], data[5]);
-        let qd_inv = Quat::from_scaled_axis(w).conjugate();
-        let mut cam = *base;
-        cam.position = base.position - qd_inv * t;
-        cam.rotation = (qd_inv * base.rotation).normalize();
-        cam
     }
 }
 
