@@ -1,45 +1,79 @@
-//! Read any `exoego:v2` segment from a Rerun catalog via `GetRrdManifest` + `FetchChunks`.
-use std::collections::BTreeMap;
-use std::str::FromStr as _;
+//! Read any `exoego:v2` segment from a Rerun catalog (`GetRrdManifest` + `FetchChunks`) or local
+//! `.rrd` recording(s), resolving static and articulated named-frame camera-to-IMU extrinsics.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use super::extrinsics::{load_extrinsics, se3_to_row_major, tf_components};
+use super::source::{LocalRrd, Segment, chunk_span};
+use super::statics::{
+    Statics, WORLD, applied_imu_shift_ns, flat_values, gravity_ms2, imu_t_rig, numbers,
+    optional_number, optional_string, stored_transform,
+};
 use super::{
-    Frameset, ImuRow, LayoutColumn, RigLayout, StoredTransform, VideoCodec, frameset_tolerance_ns,
-    imu_t_cam, match_framesets, median_rows, pair_imu, rig_layout, select_cameras,
+    Frameset, ImuRow, LayoutColumn, RigLayout, VideoCodec, frameset_tolerance_ns, imu_t_cam,
+    match_framesets, median_rows, pair_imu, rig_layout, select_cameras,
 };
 use crate::calib::{
     Calibration, CameraParts, ImuParts,
-    catalog::{CameraStatics, ImuStatics},
+    catalog::{CameraStatics, ImuStatics, row_major_pose},
 };
+use crate::lie::Se3;
 use anyhow::{Context, Result, bail, ensure};
-use arrow::array::{
-    Array, ArrayRef, FixedSizeListArray, Float64Array, Int64Array, ListArray, RecordBatch,
-    StringArray, UInt8Array, UInt32Array,
-};
-use arrow::compute::{cast, take_record_batch};
-use arrow::datatypes::DataType;
-use re_chunk::{Chunk, ChunkId, ComponentIdentifier, EntityPath, TimelineName};
-use re_chunk_index::RrdManifest;
-use re_redap_client::{ConnectionClient, ConnectionRegistry, FetchedPayloads, RedapClient};
-use tokio_stream::StreamExt as _;
+use arrow::array::{Array, ArrayRef, Float64Array, ListArray, UInt8Array};
+use re_chunk::{Chunk, ChunkId, ComponentIdentifier, EntityPath};
+use re_entity_db::EntityDb;
+use re_log_types::{StoreId, StoreKind};
 
-const WORLD: &str = "/world";
-const TIMELINE: &str = "video_time";
-type Statics = BTreeMap<String, ArrayRef>;
-type IndexedChunk = (i64, i64, u64, ChunkId);
+const DEFAULT_TIMELINE: &str = "video_time";
+const FALLBACK_TIMELINE: &str = "robot_time";
 
+/// Reading options shared by catalog segments and local `.rrd` recordings.
+#[derive(Debug, Clone)]
+pub struct ReadOptions {
+    pub cameras: Option<Vec<String>>,
+    pub downscale: u32,
+    pub rig: Option<String>,
+    pub imu: Option<String>,
+    /// Timeline of a local `.rrd` (defaults to `video_time`, falling back to `robot_time`). A catalog segment is
+    /// always read on `video_time`.
+    pub timeline: Option<String>,
+    /// Noise model override: gyro/accel noise densities, then gyro/accel bias random walks.
+    pub imu_noise: Option<[f64; 4]>,
+    pub imu_time_shift_ns: Option<i64>,
+    pub limit: Option<usize>,
+}
+
+impl Default for ReadOptions {
+    fn default() -> Self {
+        Self {
+            cameras: None,
+            downscale: 1,
+            rig: None,
+            imu: None,
+            timeline: None,
+            imu_noise: None,
+            imu_time_shift_ns: None,
+            limit: None,
+        }
+    }
+}
+
+/// Read one `exoego:v2` segment of a Rerun catalog dataset.
 #[derive(Debug, Clone)]
 pub struct CatalogRequest {
     pub url: String,
     pub dataset: String,
     pub segment: String,
-    pub cameras: Option<Vec<String>>,
-    pub downscale: u32,
-    pub rig: Option<String>,
-    pub imu: Option<String>,
-    /// Noise model override: gyro/accel noise densities, then gyro/accel bias random walks.
-    pub imu_noise: Option<[f64; 4]>,
-    pub imu_time_shift_ns: Option<i64>,
-    pub limit: Option<usize>,
+    pub options: ReadOptions,
+}
+
+/// Read an `exoego:v2` recording from one or more local `.rrd` files (stacked layers).
+#[derive(Debug, Clone)]
+pub struct RrdRequest {
+    pub paths: Vec<PathBuf>,
+    pub options: ReadOptions,
 }
 
 pub struct Packet {
@@ -48,14 +82,21 @@ pub struct Packet {
 }
 
 pub struct SegmentRead {
+    /// The catalog segment id, or the first `.rrd` file's stem.
+    pub segment_id: String,
     pub cameras: Vec<String>,
     pub rig_cameras: usize,
     pub calibration: Calibration<f64>,
     pub imu: Vec<ImuRow>,
     pub framesets: Vec<Frameset>,
     pub frame_t_ns: Vec<i64>,
+    /// Encoded video packets per camera (empty when [`Self::raw_luma`] is `Some`).
     pub videos: Vec<Vec<Packet>>,
     pub codecs: Vec<VideoCodec>,
+    /// Lossless raw 8-bit luma frames per camera (`cam_NN/pinhole/luma`), when present.
+    pub raw_luma: Option<Vec<Vec<Packet>>>,
+    /// Per-frameset `T_imu_cam` (`framesets x cameras`) when the rig has articulated/temporal extrinsics.
+    pub frame_extrinsics: Option<Vec<Vec<Se3<f64>>>>,
 }
 
 /// Decomposed [`SegmentRead`] ready for callers to attach a decoded [`crate::replay::PixelSource`].
@@ -64,15 +105,17 @@ pub struct SegmentParts {
     pub calibration: Calibration<f64>,
     pub imu: Vec<ImuRow>,
     pub videos: Vec<Vec<Packet>>,
+    pub raw_luma: Option<Vec<Vec<Packet>>>,
     pub framesets: Vec<Frameset>,
     pub codecs: Vec<VideoCodec>,
     pub cameras: Vec<String>,
     pub rig_cameras: usize,
+    pub frame_extrinsics: Option<Vec<Vec<Se3<f64>>>>,
 }
 
 impl SegmentRead {
-    /// Convert into a replay [`crate::replay::Clip`] plus raw videos and calibration so callers only attach pixel decoding.
-    pub fn into_parts(self, segment_id: String) -> SegmentParts {
+    /// Convert into a replay [`crate::replay::Clip`] plus raw tracks, calibration, and any per-frame extrinsics.
+    pub fn into_parts(self) -> SegmentParts {
         let resolution_wh: Vec<(usize, usize)> = self
             .calibration
             .resolution
@@ -80,7 +123,7 @@ impl SegmentRead {
             .map(|&[w, h]| (w as usize, h as usize))
             .collect();
         let clip = crate::replay::Clip {
-            segment_id,
+            segment_id: self.segment_id,
             num_cameras: self.cameras.len(),
             framesets: self.frame_t_ns.len(),
             frame_t_ns: self.frame_t_ns,
@@ -91,238 +134,215 @@ impl SegmentRead {
             calibration: self.calibration,
             imu: self.imu,
             videos: self.videos,
+            raw_luma: self.raw_luma,
             framesets: self.framesets,
             codecs: self.codecs,
             cameras: self.cameras,
             rig_cameras: self.rig_cameras,
+            frame_extrinsics: self.frame_extrinsics,
         }
+    }
+}
+
+impl SegmentParts {
+    /// Build a [`crate::replay::ReplayInput`] from raw luma or encoded video packets.
+    #[cfg(feature = "catalog-decode")]
+    pub fn into_replay_input(
+        self,
+        downscale: u32,
+        pref: super::decode::DecoderPref,
+        streaming: bool,
+    ) -> std::result::Result<crate::replay::ReplayInput, String> {
+        let frameset_bytes = self.clip.frameset_bytes();
+        let pixels = if let Some(luma) = self.raw_luma {
+            super::raw_luma::pack_raw_luma(&luma, &self.framesets, &self.clip.resolution_wh, downscale)?
+        } else if streaming {
+            let reader = super::decode::spawn_streaming_decoder(
+                self.videos,
+                self.framesets,
+                self.codecs,
+                self.clip.resolution_wh.clone(),
+                downscale,
+                pref,
+            )?;
+            crate::replay::PixelSource::from_reader(reader, frameset_bytes)
+        } else {
+            let bytes = super::decode::decode_to_memory(
+                &self.videos,
+                &self.framesets,
+                &self.codecs,
+                &self.clip.resolution_wh,
+                downscale,
+                pref,
+            )?;
+            crate::replay::PixelSource::Memory(bytes)
+        };
+        Ok(crate::replay::ReplayInput {
+            clip: self.clip,
+            calibration: self.calibration,
+            imu: self.imu,
+            pixels,
+            frame_extrinsics: self.frame_extrinsics,
+        })
     }
 }
 
 pub fn read(request: &CatalogRequest) -> Result<SegmentRead> {
-    ensure!(request.limit != Some(0), "--max-framesets must be positive");
-    ensure!(request.downscale >= 1, "--downscale must be at least 1");
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?
-        .block_on(read_async(request))
+    read_from(Location::Catalog(request), &request.options)
 }
 
-enum Client {
-    Registry(ConnectionClient),
-    // 0.46's registry channel always loads the system's TLS roots, even for plain HTTP, and iOS exposes none.
-    Plain(RedapClient<tonic::transport::Channel>),
+/// Read an `exoego:v2` recording from one or more local `.rrd` files (stacked layers).
+pub fn read_rrd(request: &RrdRequest) -> Result<SegmentRead> {
+    ensure!(!request.paths.is_empty(), "at least one .rrd path is required");
+    read_from(Location::Rrd(&request.paths), &request.options)
 }
 
-macro_rules! on_client {
-    ($client:expr, |$c:ident| $body:expr) => {
-        match $client {
-            Client::Registry($c) => $body,
-            Client::Plain($c) => $body,
+enum Location<'a> {
+    Catalog(&'a CatalogRequest),
+    Rrd(&'a [PathBuf]),
+}
+
+fn read_from(location: Location<'_>, options: &ReadOptions) -> Result<SegmentRead> {
+    ensure!(options.limit != Some(0), "--max-framesets must be positive");
+    ensure!(options.downscale >= 1, "--downscale must be at least 1");
+    let mut runtime = match location {
+        Location::Catalog(_) => {
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.worker_threads(2);
+            builder
         }
+        Location::Rrd(_) => tokio::runtime::Builder::new_current_thread(),
     };
-}
-
-struct Segment {
-    client: Client,
-    manifest: RrdManifest,
-}
-
-impl Segment {
-    async fn open(request: &CatalogRequest) -> Result<Self> {
-        let origin = re_uri::Origin::from_str(&request.url)
-            .with_context(|| format!("{}: expected rerun+http(s)://host:port", request.url))?;
-        let mut client = if origin.scheme == re_uri::Scheme::RerunHttp {
-            let channel = tonic::transport::Endpoint::new(origin.as_url())?
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .connect()
-                .await?;
-            let service =
-                re_protos::cloud::v1alpha1::rerun_cloud_service_client::RerunCloudServiceClient::new(
-                    channel,
-                )
-                .max_decoding_message_size(re_redap_client::MAX_DECODING_MESSAGE_SIZE);
-            Client::Plain(RedapClient::new(origin, service, None))
-        } else {
-            Client::Registry(
-                ConnectionRegistry::new_without_stored_credentials()
-                    .connection_handle(origin)
-                    .client()
-                    .await?,
-            )
+    runtime.enable_all().build()?.block_on(async {
+        let (mut segment, context, segment_id) = match location {
+            Location::Catalog(request) => (
+                Segment::open_remote(&request.url, &request.dataset, &request.segment).await?,
+                format!("{}/{}", request.dataset, request.segment),
+                request.segment.clone(),
+            ),
+            Location::Rrd(paths) => (
+                Segment::Local(LocalRrd::open(paths).await?),
+                paths[0].display().to_string(),
+                paths[0]
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("rrd")
+                    .to_owned(),
+            ),
         };
-        let raw = on_client!(&mut client, |c| {
-            let entries = c
-                .find_entries(re_protos::cloud::v1alpha1::EntryFilter {
-                    name: Some(request.dataset.clone()),
-                    ..Default::default()
-                })
-                .await?;
-            let [entry] = entries.as_slice() else {
-                bail!(
-                    "{}: {} catalog entries have this name",
-                    request.dataset,
-                    entries.len()
-                );
-            };
-            c.get_rrd_manifest(entry.id, request.segment.as_str().into())
-                .await
-                .with_context(|| {
-                    format!("{}/{}: segment index", request.dataset, request.segment)
-                })?
-        });
-        Ok(Self {
-            client,
-            manifest: RrdManifest::try_new(&raw)?,
-        })
-    }
-
-    fn columns(&self) -> Vec<(String, String)> {
-        let mut columns: Vec<(String, String)> = self
-            .manifest
-            .static_map()
-            .iter()
-            .flat_map(|(e, cs)| cs.keys().map(move |c| (e.to_string(), c.to_string())))
-            .chain(self.manifest.temporal_map().iter().flat_map(|(e, ts)| {
-                ts.values()
-                    .flat_map(move |cs| cs.keys().map(move |c| (e.to_string(), c.to_string())))
-            }))
-            .collect();
-        columns.sort();
-        columns.dedup();
-        columns
-    }
-
-    fn static_chunks(&self, entities: &[String]) -> Vec<ChunkId> {
-        let mut ids: Vec<ChunkId> = entities
-            .iter()
-            .filter_map(|e| {
-                self.manifest
-                    .static_map()
-                    .get(&EntityPath::from(e.as_str()))
-            })
-            .flat_map(|components| components.values().copied())
-            .collect();
-        ids.sort();
-        ids.dedup();
-        ids
-    }
-
-    fn temporal_chunks(&self, entity: &str, component: &'static str) -> Vec<IndexedChunk> {
-        let Some(entries) = self
-            .manifest
-            .temporal_map()
-            .get(&EntityPath::from(entity))
-            .and_then(|ts| ts.iter().find(|(t, _)| t.name().as_str() == TIMELINE))
-            .and_then(|(_, cs)| cs.get(&ComponentIdentifier::from(component)))
-        else {
-            return Vec::new();
-        };
-        let mut chunks: Vec<IndexedChunk> = entries
-            .iter()
-            .map(|(id, e)| {
-                (
-                    e.time_range.min.as_i64(),
-                    e.time_range.max.as_i64(),
-                    e.num_rows,
-                    *id,
-                )
-            })
-            .collect();
-        chunks.sort();
-        chunks
-    }
-
-    fn temporal_ids_in(
-        &self,
-        queries: &[(&str, &'static str)],
-        (low, high): (i64, i64),
-    ) -> Vec<ChunkId> {
-        let mut ids: Vec<ChunkId> = queries
-            .iter()
-            .flat_map(|&(entity, comp)| self.temporal_chunks(entity, comp))
-            .filter(|(start, end, _, _)| *end >= low && *start <= high)
-            .map(|(_, _, _, id)| id)
-            .collect();
-        ids.sort();
-        ids.dedup();
-        ids
-    }
-
-    async fn fetch(
-        &mut self,
-        ids: &[ChunkId],
-        mut consume: impl FnMut(Chunk) -> Result<()>,
-    ) -> Result<()> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let rows: Vec<u32> = ids
-            .iter()
-            .map(|id| {
-                self.manifest
-                    .chunk_row(*id)
-                    .and_then(|row| u32::try_from(row).ok())
-                    .context("chunk missing from the segment index")
-            })
-            .collect::<Result<_>>()?;
-        let batch: RecordBatch =
-            take_record_batch(self.manifest.chunk_fetcher_rb(), &UInt32Array::from(rows))?;
-        let response = on_client!(&mut self.client, |c| {
-            c.fetch_segment_chunks_by_id(&batch).await?
-        });
-        let mut chunks = re_redap_client::fetch_chunks_response_to_chunks(
-            response,
-            FetchedPayloads::Shared,
-            None,
-        );
-        while let Some(part) = chunks.next().await {
-            for chunk in part? {
-                consume(chunk)?;
-            }
-        }
-        Ok(())
-    }
+        read_segment(&mut segment, options, &context, segment_id).await
+    })
 }
 
-async fn read_async(request: &CatalogRequest) -> Result<SegmentRead> {
-    let segment_id = &request.segment;
-    let mut segment = Segment::open(request).await?;
+fn choose_timeline(segment: &Segment, entity: &str, component: &'static str, requested: Option<&str>) -> Result<String> {
+    if let Some(tl) = requested {
+        return Ok(tl.to_owned());
+    }
+    if !segment.temporal_chunks(entity, DEFAULT_TIMELINE, component).is_empty() {
+        return Ok(DEFAULT_TIMELINE.to_owned());
+    }
+    if !segment.temporal_chunks(entity, FALLBACK_TIMELINE, component).is_empty() {
+        return Ok(FALLBACK_TIMELINE.to_owned());
+    }
+    bail!("{entity}: no {component} samples on {DEFAULT_TIMELINE} or {FALLBACK_TIMELINE}");
+}
+
+async fn read_segment(
+    segment: &mut Segment,
+    options: &ReadOptions,
+    context: &str,
+    segment_id: String,
+) -> Result<SegmentRead> {
     let columns = segment.columns();
     let layout = rig_layout(
         &columns
             .iter()
             .map(|(entity, component)| LayoutColumn { entity, component })
             .collect::<Vec<_>>(),
-        request.rig.as_deref(),
-        request.imu.as_deref(),
+        options.rig.as_deref(),
+        options.imu.as_deref(),
     )?;
-    let statics = load_statics(&mut segment, &layout).await?;
+    let (statics, mut tf_db) = load_statics(segment, &layout).await?;
     let names: Vec<Option<String>> = layout
         .cameras
         .iter()
         .map(|camera| optional_string(&statics, &format!("{camera}:name")))
         .collect::<Result<_>>()?;
-    let fed: Vec<String> = select_cameras(&layout.cameras, &names, request.cameras.as_deref())?
+    let fed: Vec<String> = select_cameras(&layout.cameras, &names, options.cameras.as_deref())?
         .into_iter()
         .map(|i| layout.cameras[i].clone())
         .collect();
+
+    let luma_paths: Vec<String> = fed.iter().map(|c| RigLayout::luma(c)).collect();
     let video_paths: Vec<String> = fed.iter().map(|c| RigLayout::video(c)).collect();
-    let codecs = video_paths
-        .iter()
-        .map(|path| {
-            let fourcc = numbers::<1>(&statics, &format!("{path}:VideoStream:codec"))?[0] as u32;
-            VideoCodec::from_fourcc(fourcc).with_context(|| path.clone())
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let (videos, sets) = load_videos(&mut segment, &video_paths, request.limit).await?;
+    let use_luma = luma_paths.iter().all(|p| {
+        columns
+            .iter()
+            .any(|(e, c)| e == p && c == "Image:buffer")
+    });
+    let (track_paths, track_component) = if use_luma {
+        (&luma_paths, "Image:buffer")
+    } else {
+        (&video_paths, "VideoStream:sample")
+    };
+    let requested_timeline = match segment {
+        Segment::Remote { .. } => Some(DEFAULT_TIMELINE),
+        Segment::Local(_) => options.timeline.as_deref(),
+    };
+    let timeline = choose_timeline(segment, &track_paths[0], track_component, requested_timeline)?;
+    let codecs = if use_luma {
+        Vec::new()
+    } else {
+        video_paths
+            .iter()
+            .map(|path| {
+                let fourcc = numbers::<1>(&statics, &format!("{path}:VideoStream:codec"))?[0] as u32;
+                VideoCodec::from_fourcc(fourcc).with_context(|| path.clone())
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    let (mut tracks, sets) =
+        load_packet_tracks(segment, track_paths, track_component, &timeline, options.limit).await?;
     let window = (sets[0].0, sets[sets.len() - 1].0);
-    let intrinsics = load_intrinsics(&mut segment, &statics, &fed, window).await?;
-    let imu_rate_hz = imu_rate_hz(&segment, &statics, &layout.imu)?;
-    let calibration = calibration(&statics, &layout, &fed, &intrinsics, imu_rate_hz, request)
-        .with_context(|| format!("{}/{segment_id}: catalog calibration", request.dataset))?;
-    let imu = load_imu(&mut segment, &layout.imu, &sets, &calibration, &video_paths).await?;
+    let intrinsics = load_intrinsics(segment, &statics, &fed, &timeline, window).await?;
+    let imu_rate_hz = imu_rate_hz(segment, &statics, &layout.imu, &timeline)?;
+
+    let raw_frame_t_ns: Vec<i64> = sets.iter().map(|s| s.0).collect();
+    let resolved = load_extrinsics(
+        segment,
+        &statics,
+        &mut tf_db,
+        &layout,
+        &fed,
+        &timeline,
+        &raw_frame_t_ns,
+    )
+    .await?;
+    let (resolved_static_t_i_c, frame_extrinsics) = match resolved {
+        Some(r) => (Some(r.static_t_i_c), r.per_frame_t_i_c),
+        None => (None, None),
+    };
+
+    let calibration = calibration(
+        &statics,
+        &layout,
+        &intrinsics,
+        resolved_static_t_i_c.as_deref(),
+        imu_rate_hz,
+        options,
+    )
+    .with_context(|| format!("{context}: catalog calibration"))?;
+    let imu = load_imu(
+        segment,
+        &layout.imu,
+        &sets,
+        &calibration,
+        track_paths,
+        track_component,
+        &timeline,
+    )
+    .await?;
     let frame_t_ns = sets
         .iter()
         .map(|s| {
@@ -330,12 +350,16 @@ async fn read_async(request: &CatalogRequest) -> Result<SegmentRead> {
                 .context("camera timestamp overflow")
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut videos = videos;
-    for (camera, video) in videos.iter_mut().enumerate() {
-        // Decoding always starts at the first sample (a keyframe); only the unused tail goes.
-        video.truncate(sets[sets.len() - 1].1[camera] + 1);
+    for (camera, track) in tracks.iter_mut().enumerate() {
+        track.truncate(sets[sets.len() - 1].1[camera] + 1);
     }
+    let (videos, raw_luma) = if use_luma {
+        (Vec::new(), Some(tracks))
+    } else {
+        (tracks, None)
+    };
     Ok(SegmentRead {
+        segment_id,
         cameras: fed,
         rig_cameras: layout.cameras.len(),
         calibration,
@@ -344,10 +368,12 @@ async fn read_async(request: &CatalogRequest) -> Result<SegmentRead> {
         frame_t_ns,
         videos,
         codecs,
+        raw_luma,
+        frame_extrinsics,
     })
 }
 
-async fn load_statics(segment: &mut Segment, layout: &RigLayout) -> Result<Statics> {
+async fn load_statics(segment: &mut Segment, layout: &RigLayout) -> Result<(Statics, EntityDb)> {
     let mut entities = vec![WORLD.to_owned(), layout.rig.clone(), layout.imu.clone()];
     for camera in &layout.cameras {
         entities.extend([
@@ -356,8 +382,12 @@ async fn load_statics(segment: &mut Segment, layout: &RigLayout) -> Result<Stati
             RigLayout::video(camera),
         ]);
     }
+    entities.extend(segment.entities_under(&layout.rig, None, &tf_components()));
+    entities.sort();
+    entities.dedup();
     let ids = segment.static_chunks(&entities);
     let mut statics = Statics::new();
+    let mut db = EntityDb::new(StoreId::random(StoreKind::Recording, "slam_rs_tf"));
     segment
         .fetch(&ids, |chunk| {
             for column in chunk.components().values() {
@@ -374,63 +404,53 @@ async fn load_statics(segment: &mut Segment, layout: &RigLayout) -> Result<Stati
                     ensure!(previous == value, "conflicting static {key}");
                 }
             }
+            db.add_chunk(&Arc::new(chunk))
+                .context("insert static chunk into re_tf EntityDb")?;
             Ok(())
         })
         .await?;
-    Ok(statics)
+    Ok((statics, db))
 }
 
-async fn load_videos(
+async fn load_packet_tracks(
     segment: &mut Segment,
-    video_paths: &[String],
+    track_paths: &[String],
+    component: &'static str,
+    timeline: &str,
     limit: Option<usize>,
 ) -> Result<(Vec<Vec<Packet>>, Vec<Frameset>)> {
     let mut index: Vec<(i64, ChunkId)> = Vec::new();
-    for path in video_paths {
-        let chunks = segment.temporal_chunks(path, "VideoStream:sample");
-        ensure!(!chunks.is_empty(), "{path}: no video samples on {TIMELINE}");
+    for path in track_paths {
+        let chunks = segment.temporal_chunks(path, timeline, component);
+        ensure!(!chunks.is_empty(), "{path}: no {component} samples on {timeline}");
         index.extend(chunks.into_iter().map(|(start, _, _, id)| (start, id)));
     }
     index.sort();
-    // Fetch chunks in start order and stop once the prefix is final (no sample precedes its chunk's start,
-    // and the last requested frameset only depends on samples within two tolerances of its time).
-    let video_entities: Vec<EntityPath> = video_paths
+    let track_entities: Vec<EntityPath> = track_paths
         .iter()
         .map(|p| EntityPath::from(p.as_str()))
         .collect();
-    let mut videos: Vec<Vec<Packet>> = video_paths.iter().map(|_| Vec::new()).collect();
+    let mut tracks: Vec<Vec<Packet>> = track_paths.iter().map(|_| Vec::new()).collect();
     let mut sets = Vec::new();
     for start in (0..index.len()).step_by(64) {
         let end = (start + 64).min(index.len());
         let ids: Vec<ChunkId> = index[start..end].iter().map(|(_, id)| *id).collect();
         segment
             .fetch(&ids, |chunk| {
-                let camera = video_entities
+                let camera = track_entities
                     .iter()
                     .position(|p| p == chunk.entity_path())
-                    .context("unexpected video entity")?;
-                for (t, samples) in rows(&chunk, "VideoStream:sample")? {
-                    let samples = samples
-                        .as_any()
-                        .downcast_ref::<ListArray>()
-                        .context("video samples must be a list")?;
-                    ensure!(samples.len() == 1, "expected one video sample per row");
-                    let bytes = samples.value(0);
-                    let bytes = bytes
-                        .as_any()
-                        .downcast_ref::<UInt8Array>()
-                        .context("video sample must contain bytes")?;
-                    videos[camera].push(Packet {
-                        t,
-                        data: bytes.values().clone(),
-                    });
+                    .context("unexpected camera track entity")?;
+                for (t, samples) in rows(&chunk, timeline, component)? {
+                    let bytes = extract_bytes(&samples)?;
+                    tracks[camera].push(Packet { t, data: bytes });
                 }
                 Ok(())
             })
             .await?;
         if let Some(n) = limit {
             let tolerance;
-            (sets, tolerance) = sorted_framesets(&mut videos)?;
+            (sets, tolerance) = sorted_framesets(&mut tracks)?;
             let horizon = sets.get(n - 1).map(|set| set.0 + 2 * tolerance);
             if horizon.is_some_and(|h| end == index.len() || index[end].0 > h) {
                 break;
@@ -440,24 +460,45 @@ async fn load_videos(
     if let Some(n) = limit {
         sets.truncate(n);
     } else {
-        (sets, _) = sorted_framesets(&mut videos)?;
+        (sets, _) = sorted_framesets(&mut tracks)?;
     }
     ensure!(!sets.is_empty(), "no complete framesets");
-    Ok((videos, sets))
+    Ok((tracks, sets))
+}
+
+fn extract_bytes(value: &ArrayRef) -> Result<arrow::buffer::ScalarBuffer<u8>> {
+    if let Some(bytes) = value.as_any().downcast_ref::<UInt8Array>() {
+        return Ok(bytes.values().clone());
+    }
+    if let Some(list) = value.as_any().downcast_ref::<ListArray>() {
+        ensure!(list.len() == 1, "expected one byte buffer per row");
+        let inner = list.value(0);
+        let bytes = inner
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .context("sample must contain uint8 bytes")?;
+        return Ok(bytes.values().clone());
+    }
+    bail!("expected uint8 buffer or list of uint8 buffers, got {:?}", value.data_type());
+}
+
+
+/// One camera's pinhole intrinsics and distortion, as read by [`load_intrinsics`].
+struct Intrinsics {
+    camera: String,
+    image_from_camera: [f64; 9],
+    resolution_wh: [f64; 2],
+    distortion_model: String,
+    coefficients: Vec<f64>,
 }
 
 /// Per camera: `Pinhole:image_from_camera`, `Pinhole:resolution` and `DistortionCoefficients`, static or, for a
 /// camera that ships them per frame, the median over the replayed frames (`slam_rs::catalog::median_rows`).
-struct Intrinsics {
-    image_from_camera: [f64; 9],
-    resolution_wh: [f64; 2],
-    coefficients: Vec<f64>,
-}
-
 async fn load_intrinsics(
     segment: &mut Segment,
     statics: &Statics,
     cameras: &[String],
+    timeline: &str,
     window: (i64, i64),
 ) -> Result<Vec<Intrinsics>> {
     const K: &str = "Pinhole:image_from_camera";
@@ -466,18 +507,33 @@ async fn load_intrinsics(
     let mut result = Vec::with_capacity(cameras.len());
     for camera in cameras {
         let pinhole = format!("{camera}/pinhole");
+        let distortion_model =
+            match optional_string(statics, &format!("{pinhole}:simplecv.components.DistortionModel"))? {
+                Some(model) => model,
+                None => match optional_string(statics, &format!("{camera}:camera_model"))? {
+                    Some(model) => model,
+                    None => bail!(
+                        "missing static {pinhole}:simplecv.components.DistortionModel"
+                    ),
+                },
+            };
         let static_of = |c: &str| statics.contains_key(&format!("{pinhole}:{c}"));
-        let temporal: Vec<&str> = [K, RESOLUTION, COEFFICIENTS]
-            .into_iter()
-            .filter(|c| !static_of(c))
+        let has_coefficients = distortion_model != "pinhole" || static_of(COEFFICIENTS);
+        let mut needed: Vec<&str> = vec![K, RESOLUTION];
+        if has_coefficients {
+            needed.push(COEFFICIENTS);
+        }
+        let temporal: Vec<&str> = needed.into_iter().filter(|c| !static_of(c)).collect();
+        let queries: Vec<_> = temporal
+            .iter()
+            .map(|&c| (pinhole.as_str(), ComponentIdentifier::from(c)))
             .collect();
-        let queries: Vec<_> = temporal.iter().map(|&c| (pinhole.as_str(), c)).collect();
-        let ids = segment.temporal_ids_in(&queries, window);
+        let ids = segment.temporal_ids_in(&queries, timeline, window);
         let mut per_frame: BTreeMap<&str, Vec<Vec<f64>>> = BTreeMap::new();
         segment
             .fetch(&ids, |chunk| {
                 for &component in &temporal {
-                    for (t, value) in rows(&chunk, component)? {
+                    for (t, value) in rows(&chunk, timeline, component)? {
                         if (window.0..=window.1).contains(&t) {
                             per_frame
                                 .entry(component)
@@ -510,31 +566,34 @@ async fn load_intrinsics(
             k.len() == 9 && resolution.len() == 2,
             "{pinhole}: malformed intrinsics"
         );
+        let coefficients = if has_coefficients {
+            value(COEFFICIENTS)?
+        } else {
+            Vec::new()
+        };
         result.push(Intrinsics {
+            camera: camera.clone(),
             image_from_camera: std::array::from_fn(|i| k[i]),
             resolution_wh: [resolution[0], resolution[1]],
-            coefficients: value(COEFFICIENTS)?,
+            distortion_model,
+            coefficients,
         });
     }
     Ok(result)
 }
 
-fn chunk_span(chunks: &[IndexedChunk]) -> Option<(i64, u64)> {
-    let rows: u64 = chunks.iter().map(|c| c.2).sum();
-    Some((
-        chunks.iter().map(|c| c.1).max()? - chunks.iter().map(|c| c.0).min()?,
-        rows,
-    ))
-}
 
-fn imu_rate_hz(segment: &Segment, statics: &Statics, imu: &str) -> Result<f64> {
+fn imu_rate_hz(segment: &Segment, statics: &Statics, imu: &str, timeline: &str) -> Result<f64> {
     if let Some(rate) = optional_number(statics, &format!("{imu}:simplecv.ImuCalibration:rate_hz"))?
     {
         return Ok(rate);
     }
-    let (span, rows) =
-        chunk_span(&segment.temporal_chunks(&format!("{imu}/gyro"), "Scalars:scalars"))
-            .context("IMU has no gyro samples")?;
+    let (span, rows) = chunk_span(&segment.temporal_chunks(
+        &format!("{imu}/gyro"),
+        timeline,
+        "Scalars:scalars",
+    ))
+    .context("IMU has no gyro samples")?;
     ensure!(
         rows > 1 && span > 0,
         "{imu}: too few gyro samples to tell their rate"
@@ -547,7 +606,9 @@ async fn load_imu(
     imu: &str,
     sets: &[Frameset],
     calibration: &Calibration<f64>,
-    video_paths: &[String],
+    track_paths: &[String],
+    track_component: &'static str,
+    timeline: &str,
 ) -> Result<Vec<ImuRow>> {
     let (first, last) = (sets[0].0, sets[sets.len() - 1].0);
     // The Python feed reads two frame periods and two IMU periods either side.
@@ -556,7 +617,7 @@ async fn load_imu(
             / (((sets.len() - 1) as f64 * 1e9 / (last - first) as f64).round() as i64).max(1)
     } else {
         let (span, rows) =
-            chunk_span(&segment.temporal_chunks(&video_paths[0], "VideoStream:sample"))
+            chunk_span(&segment.temporal_chunks(&track_paths[0], timeline, track_component))
                 .unwrap_or((0, 0));
         ensure!(
             rows > 1 && span > 0,
@@ -570,9 +631,10 @@ async fn load_imu(
     let gyro_entity = EntityPath::from(gyro_path.as_str());
     let ids = segment.temporal_ids_in(
         &[
-            (&gyro_path, "Scalars:scalars"),
-            (&accel_path, "Scalars:scalars"),
+            (&gyro_path, ComponentIdentifier::from("Scalars:scalars")),
+            (&accel_path, ComponentIdentifier::from("Scalars:scalars")),
         ],
+        timeline,
         (low, high),
     );
     let (mut gyro, mut accel) = (Vec::new(), Vec::new());
@@ -583,7 +645,7 @@ async fn load_imu(
             } else {
                 &mut accel
             };
-            for (t, values) in rows(&chunk, "Scalars:scalars")? {
+            for (t, values) in rows(&chunk, timeline, "Scalars:scalars")? {
                 if !(low..=high).contains(&t) {
                     continue;
                 }
@@ -613,12 +675,15 @@ async fn load_imu(
 
 fn rows<'a>(
     chunk: &'a Chunk,
+    timeline: &str,
     component: &'static str,
 ) -> Result<impl Iterator<Item = (i64, ArrayRef)> + 'a> {
     let times = chunk
         .timelines()
-        .get(&TimelineName::from_static_str(TIMELINE))
-        .with_context(|| format!("chunk missing {TIMELINE}"))?
+        .iter()
+        .find(|(t, _)| t.as_str() == timeline)
+        .map(|(_, col)| col)
+        .with_context(|| format!("chunk missing {timeline}"))?
         .times_raw();
     let comp = ComponentIdentifier::from(component);
     Ok(chunk
@@ -655,200 +720,49 @@ fn sorted_framesets(videos: &mut [Vec<Packet>]) -> Result<(Vec<Frameset>, i64)> 
     Ok((match_framesets(&cameras, tolerance)?, tolerance))
 }
 
-fn unwrap_lists(mut array: ArrayRef) -> ArrayRef {
-    loop {
-        if let Some(list) = array.as_any().downcast_ref::<FixedSizeListArray>() {
-            array = list.values().clone();
-        } else if let Some(list) = array.as_any().downcast_ref::<ListArray>() {
-            // `values()` is the whole child buffer; one row's list is only its offsets' span of it.
-            let offsets = list.value_offsets();
-            let (start, end) = (offsets[0] as usize, offsets[list.len()] as usize);
-            array = list.values().slice(start, end - start);
-        } else {
-            return array;
-        }
-    }
-}
-fn flat(statics: &Statics, key: &str) -> Result<ArrayRef> {
-    let array = unwrap_lists(
-        statics
-            .get(key)
-            .with_context(|| format!("missing static {key}"))?
-            .clone(),
-    );
-    ensure!(array.null_count() == 0, "null static {key}");
-    Ok(array)
-}
-fn flat_values(value: &ArrayRef) -> Result<Vec<f64>> {
-    let array = cast(&unwrap_lists(value.clone()), &DataType::Float64)?;
-    let values = array
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .context("expected numbers")?;
-    ensure!(
-        values.null_count() == 0 && values.values().iter().all(|v| v.is_finite()),
-        "expected finite numbers"
-    );
-    Ok(values.values().to_vec())
-}
-fn numbers<const N: usize>(statics: &Statics, key: &str) -> Result<[f64; N]> {
-    let value = statics
-        .get(key)
-        .with_context(|| format!("missing static {key}"))?;
-    flat_values(value)?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("{key}: expected {N} finite values"))
-}
-fn optional_number(statics: &Statics, key: &str) -> Result<Option<f64>> {
-    statics
-        .contains_key(key)
-        .then(|| numbers::<1>(statics, key).map(|v| v[0]))
-        .transpose()
-}
-fn typed_scalar<A: Array + 'static, T>(
-    statics: &Statics,
-    key: &str,
-    expected: &str,
-    extract: impl FnOnce(&A) -> Result<T>,
-) -> Result<T> {
-    let array = flat(statics, key)?;
-    let typed = array
-        .as_any()
-        .downcast_ref::<A>()
-        .with_context(|| format!("{key}: expected {expected}"))?;
-    ensure!(typed.len() == 1, "{key}: expected one {expected}");
-    extract(typed)
-}
-fn string(statics: &Statics, key: &str) -> Result<String> {
-    typed_scalar::<StringArray, _>(statics, key, "string", |a| Ok(a.value(0).into()))
-}
-fn optional_string(statics: &Statics, key: &str) -> Result<Option<String>> {
-    statics
-        .contains_key(key)
-        .then(|| string(statics, key))
-        .transpose()
-}
-fn refuse_untyped(statics: &Statics, typed: &str, untyped: &[String]) -> Result<bool> {
-    if statics.contains_key(typed) {
-        return Ok(true);
-    }
-    if let Some(column) = untyped.iter().find(|c| statics.contains_key(*c)) {
-        bail!(
-            "{column} is an untyped column from before {}; rewrite this segment's sensor_metadata layer (or reconvert it) to carry the typed record",
-            typed.rsplit_once(':').map_or(typed, |(a, _)| a)
-        );
-    }
-    Ok(false)
-}
-fn gravity_ms2(statics: &Statics, imu: &str) -> Result<Option<f64>> {
-    let key = format!("{WORLD}:simplecv.Gravity:magnitude_ms2");
-    if !refuse_untyped(statics, &key, &[format!("{imu}:gravity_ms2")])? {
-        return Ok(None);
-    }
-    // float64 m/s², as Python reads it; a cast would accept an integer column.
-    typed_scalar::<Float64Array, _>(statics, &key, "float64 m/s²", |a| {
-        let v = a.value(0);
-        ensure!(
-            v.is_finite() && v > 0.0,
-            "{key}: expected one finite, positive gravity magnitude"
-        );
-        Ok(Some(v))
-    })
-}
-fn applied_imu_shift_ns(statics: &Statics, imu: &str) -> Result<Option<i64>> {
-    let key = format!("{imu}:simplecv.ImuTimeShift:applied_ns");
-    let legacy = [
-        "applied_time_shift_ns",
-        "time_shift_source",
-        "time_shift_spread_ns",
-    ]
-    .map(|c| format!("{imu}:{c}"));
-    if !refuse_untyped(statics, &key, &legacy)? {
-        return Ok(None);
-    }
-    // int64 nanoseconds; a cast would round a float or turn a bad value into null.
-    typed_scalar::<Int64Array, _>(statics, &key, "int64 nanoseconds", |a| Ok(Some(a.value(0))))
-}
-/// A node's static `Transform3D` as stored, or None when it states none.
-fn stored_transform(statics: &Statics, entity: &str) -> Result<Option<StoredTransform>> {
-    let field = |name: &str, n: usize| -> Result<Option<Vec<f64>>> {
-        let key = format!("{entity}:Transform3D:{name}");
-        let Some(value) = statics.get(&key) else {
-            return Ok(None);
-        };
-        let values = flat_values(value)?;
-        ensure!(values.len() == n, "{key}: expected {n} values");
-        Ok(Some(values))
-    };
-    let mat3x3 = field("mat3x3", 9)?;
-    let quaternion = field("quaternion", 4)?;
-    let translation = field("translation", 3)?;
-    if mat3x3.is_none() && quaternion.is_none() && translation.is_none() {
-        return Ok(None);
-    }
-    let translation = translation.unwrap_or_else(|| vec![0.0; 3]);
-    Ok(Some(StoredTransform {
-        // A transform that states no rotation has none.
-        mat3x3: match (&mat3x3, &quaternion) {
-            (Some(m), _) => Some(std::array::from_fn(|i| m[i])),
-            (None, Some(_)) => None,
-            (None, None) => Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
-        },
-        quaternion_xyzw: quaternion.map(|q| std::array::from_fn(|i| q[i])),
-        translation: std::array::from_fn(|i| translation[i]),
-        relation: field("relation", 1)?.map(|r| r[0] as i64),
-    }))
-}
-fn imu_t_rig(statics: &Statics, layout: &RigLayout) -> Result<[f64; 16]> {
-    let imu = &layout.imu;
-    let Some(stored) = stored_transform(statics, imu)? else {
-        let reference = optional_string(statics, &format!("{}:reference", layout.rig))?;
-        let id = imu.rsplit('/').next().unwrap_or(imu);
-        ensure!(
-            reference.as_deref() == Some(id),
-            "{imu} has no Transform3D and the rig's reference is {reference:?}, so the IMU cannot be placed"
-        );
-        return Ok(super::IDENTITY);
-    };
-    Ok(stored.sensor_t_rig()?)
-}
 fn calibration(
     statics: &Statics,
     layout: &RigLayout,
-    cameras: &[String],
     intrinsics: &[Intrinsics],
+    resolved_t_i_c: Option<&[Se3<f64>]>,
     imu_rate_hz: f64,
-    request: &CatalogRequest,
+    options: &ReadOptions,
 ) -> Result<Calibration<f64>> {
-    let imu_t_rig = imu_t_rig(statics, layout)?;
+    let static_imu_t_rig = match resolved_t_i_c {
+        None => imu_t_rig(statics, layout)?,
+        Some(_) => super::IDENTITY,
+    };
     let mut parts = Vec::new();
-    for (index, (entity, intrinsics)) in cameras.iter().zip(intrinsics).enumerate() {
-        let pinhole = format!("{entity}/pinhole");
-        let (r, t) = stored_transform(statics, entity)?
-            .with_context(|| format!("{entity} has no Transform3D (rig_T_cam)"))?
-            .child_from_parent()?;
-        let model = string(
-            statics,
-            &format!("{pinhole}:simplecv.components.DistortionModel"),
-        )?;
+    for (index, intrinsics) in intrinsics.iter().enumerate() {
+        let entity = &intrinsics.camera;
+        let camera_imu_t_cam = match resolved_t_i_c {
+            Some(resolved) => se3_to_row_major(&resolved[index]),
+            None => {
+                let (r, t) = stored_transform(statics, entity)?
+                    .with_context(|| format!("{entity} has no Transform3D (rig_T_cam)"))?
+                    .child_from_parent()?;
+                imu_t_cam(&static_imu_t_rig, &row_major_pose(&r, &t))
+            }
+        };
         let radius = optional_number(statics, &format!("{entity}:distortion_valid_radius"))?;
         let readout = optional_number(statics, &format!("{entity}:rolling_shutter_readout_s"))?;
+        // The pose is `camera_imu_t_cam`, set below; the statics carry an identity in its place.
         let mut camera = CameraParts::from_catalog_statics(
             index,
             &CameraStatics {
                 resolution_wh: intrinsics.resolution_wh,
                 image_from_camera: intrinsics.image_from_camera,
-                transform_mat3x3: r,
-                transform_translation: t,
+                transform_mat3x3: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                transform_translation: [0.0; 3],
                 transform_relation: 2,
-                distortion_model: model,
+                distortion_model: intrinsics.distortion_model.clone(),
                 distortion_coefficients: intrinsics.coefficients.clone(),
                 distortion_valid_radius: radius,
                 rolling_shutter_readout_s: readout,
             },
-            i64::from(request.downscale),
+            i64::from(options.downscale),
         )?;
-        camera.imu_t_cam_row_major = imu_t_cam(&imu_t_rig, &camera.imu_t_cam_row_major);
+        camera.imu_t_cam_row_major = camera_imu_t_cam;
         parts.push(camera);
     }
     let imu = &layout.imu;
@@ -861,7 +775,7 @@ fn calibration(
     let (mut noise, mut missing) = ([0.0; 4], Vec::new());
     for (i, name) in noise_fields.iter().enumerate() {
         let key = format!("{imu}:simplecv.ImuCalibration:{name}");
-        match optional_number(statics, &key)?.or_else(|| request.imu_noise.map(|g| g[i])) {
+        match optional_number(statics, &key)?.or_else(|| options.imu_noise.map(|g| g[i])) {
             Some(v) => noise[i] = v,
             None => missing.push(*name),
         }
@@ -871,13 +785,12 @@ fn calibration(
         "{imu} states no {}: the segment has no complete noise model; state one with --imu-noise <gyro_noise_density>,<accel_noise_density>,<gyro_bias_random_walk>,<accel_bias_random_walk>",
         missing.join(", ")
     );
-    let shift = applied_imu_shift_ns(statics, imu)?
-        .or(request.imu_time_shift_ns)
-        .with_context(|| {
-            format!(
-                "{imu} states no applied time shift ({imu}:simplecv.ImuTimeShift:applied_ns); state the one its conversion applied with --imu-time-shift-ns (0 when none was)"
-            )
-        })?;
+    let shift = match applied_imu_shift_ns(statics, imu)?.or(options.imu_time_shift_ns) {
+        Some(shift) => shift,
+        None => bail!(
+            "{imu} states no applied time shift ({imu}:simplecv.ImuTimeShift:applied_ns); state the one its conversion applied with --imu-time-shift-ns (0 when none was)"
+        ),
+    };
     let imu_parts = ImuParts::from_catalog_statics(&ImuStatics {
         rate_hz: Some(imu_rate_hz),
         gyro_noise_density: Some(noise[0]),
@@ -892,111 +805,188 @@ fn calibration(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::path::Path;
+
+    use arrow::array::{Int64Array, StringArray};
+    use nalgebra::Vector3;
+    use re_chunk::TimeInt;
+    use re_log_msg::LogMsg;
 
     use super::*;
+    use crate::lie::So3;
 
-    const IMU: &str = "/world/rig_00/imu_00";
+    fn write_synthetic_rrd(path: &Path, include_imu_shift: bool) -> Result<()> {
+        use re_chunk::{RowId, TimePoint, Timeline};
+        use re_log_encoding::Encoder;
+        use re_log_types::external::re_types_core::ComponentDescriptor;
+        use re_sdk_types::archetypes::{Image, Pinhole, Scalars, Transform3D};
+        use re_sdk_types::encodings::Quaternion as RrQuat;
 
-    /// The message of an error the reader must return.
-    fn refusal<T: std::fmt::Debug>(result: Result<T>) -> String {
-        match result {
-            Ok(value) => panic!("accepted {value:?}"),
-            Err(error) => error.to_string(),
+        let desc = ComponentDescriptor::partial;
+        let f64_arr = |v: &[f64]| -> ArrayRef { Arc::new(Float64Array::from(v.to_vec())) };
+        let str_arr = |v: &[&str]| -> ArrayRef { Arc::new(StringArray::from(v.to_vec())) };
+        let i64_arr = |v: &[i64]| -> ArrayRef { Arc::new(Int64Array::from(v.to_vec())) };
+        let timeline = Timeline::new_duration("robot_time");
+        let tp = |t_ns: i64| TimePoint::from([(timeline, TimeInt::new_temporal(t_ns))]);
+
+        let mut imu_cols: Vec<(ComponentDescriptor, ArrayRef)> = vec![
+            (desc("simplecv.ImuCalibration:gyro_noise_density"), f64_arr(&[5e-4])),
+            (desc("simplecv.ImuCalibration:accel_noise_density"), f64_arr(&[1.5e-2])),
+            (desc("simplecv.ImuCalibration:gyro_bias_random_walk"), f64_arr(&[2.5e-4])),
+            (desc("simplecv.ImuCalibration:accel_bias_random_walk"), f64_arr(&[2e-3])),
+        ];
+        if include_imu_shift {
+            imu_cols.push((desc("simplecv.ImuTimeShift:applied_ns"), i64_arr(&[0])));
         }
-    }
 
-    fn statics_with(column: &str, value: i64) -> Statics {
-        let shift: ArrayRef = Arc::new(Int64Array::from(vec![value]));
-        BTreeMap::from([(format!("{IMU}:{column}"), shift)])
-    }
-
-    #[test]
-    fn the_typed_shift_is_read() -> Result<()> {
-        let statics = statics_with("simplecv.ImuTimeShift:applied_ns", -1_221_003);
-        assert_eq!(applied_imu_shift_ns(&statics, IMU)?, Some(-1_221_003));
-        Ok(())
-    }
-
-    #[test]
-    fn the_untyped_shift_of_an_unmigrated_layer_is_refused_with_the_fix() -> Result<()> {
-        let statics = statics_with("applied_time_shift_ns", -14_902_432);
-        let error = refusal(applied_imu_shift_ns(&statics, IMU));
-        assert!(
-            error.contains("applied_time_shift_ns") && error.contains("rewrite"),
-            "{error}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_typed_shift_wins_over_the_untyped_column_a_base_keeps() -> Result<()> {
-        let mut statics = statics_with("simplecv.ImuTimeShift:applied_ns", 0);
-        statics.extend(statics_with("applied_time_shift_ns", -14_902_432));
-        assert_eq!(applied_imu_shift_ns(&statics, IMU)?, Some(0));
-        Ok(())
-    }
-
-    #[test]
-    fn gravity_is_read_from_the_world_and_an_untyped_imu_column_is_refused() -> Result<()> {
-        let number = |value: f64| -> ArrayRef { Arc::new(Float64Array::from(vec![value])) };
-        let typed = BTreeMap::from([(
-            format!("{WORLD}:simplecv.Gravity:magnitude_ms2"),
-            number(9.8),
-        )]);
-        let untyped = BTreeMap::from([(format!("{IMU}:gravity_ms2"), number(9.79))]);
-        assert_eq!(gravity_ms2(&typed, IMU)?, Some(9.8));
-        for invalid in [0.0, -9.8] {
-            let stated = BTreeMap::from([(
-                format!("{WORLD}:simplecv.Gravity:magnitude_ms2"),
-                number(invalid),
-            )]);
-            assert!(
-                gravity_ms2(&stated, IMU).is_err(),
-                "accepted gravity {invalid}"
+        let mut chunks: Vec<Chunk> = vec![
+            Chunk::builder("/world")
+                .with_row(RowId::new(), TimePoint::STATIC, [(desc("simplecv.Gravity:magnitude_ms2"), f64_arr(&[9.794]))])
+                .build()?,
+            Chunk::builder("/world/rig_00")
+                .with_row(RowId::new(), TimePoint::STATIC, [(desc("reference"), str_arr(&["imu_00"]))])
+                .build()?,
+            Chunk::builder("/world/rig_00/imu_00")
+                .with_row(RowId::new(), TimePoint::STATIC, imu_cols)
+                .build()?,
+            Chunk::builder("/world/rig_00/urdf")
+                .with_archetype_auto_row(
+                    TimePoint::STATIC,
+                    &Transform3D::from_translation([0.0, 0.0, 0.0])
+                        .with_parent_frame("tf#/world/rig_00")
+                        .with_child_frame("Trunk"),
+                )
+                .build()?,
+        ];
+        for (idx, tx) in [(0usize, 0.03_f32), (1usize, -0.03_f32)] {
+            let cam = format!("/world/rig_00/cam_{idx:02}");
+            chunks.push(
+                Chunk::builder(cam.as_str())
+                    .with_archetype_auto_row(
+                        TimePoint::STATIC,
+                        &Transform3D::from_translation([tx, 0.0, 0.1])
+                            .with_parent_frame("Head_2")
+                            .with_child_frame(format!("tf#{cam}")),
+                    )
+                    .build()?,
+            );
+            chunks.push(
+                Chunk::builder(cam.as_str())
+                    .with_row(RowId::new(), TimePoint::STATIC, [(desc("camera_model"), str_arr(&["pinhole"]))])
+                    .build()?,
+            );
+            chunks.push(
+                Chunk::builder(format!("{cam}/pinhole"))
+                    .with_archetype_auto_row(
+                        TimePoint::STATIC,
+                        &Pinhole::from_focal_length_and_resolution([16.0, 16.0], [16.0, 12.0]),
+                    )
+                    .build()?,
             );
         }
-        assert!(refusal(gravity_ms2(&untyped, IMU)).contains("rewrite"));
-        assert_eq!(gravity_ms2(&Statics::new(), IMU)?, None);
+        let mut joint_b = Chunk::builder("/world/rig_00/urdf/joints");
+        for &(t_ns, yaw) in &[(0_i64, 0.0_f64), (100_000_000_i64, 0.4_f64)] {
+            let (s, c) = (yaw * 0.5).sin_cos();
+            joint_b = joint_b.with_archetype_auto_row(
+                tp(t_ns),
+                &Transform3D::from_translation_rotation([0.0, 0.0, 0.25], RrQuat::from_xyzw([0.0, 0.0, s as f32, c as f32]))
+                    .with_parent_frame("Trunk")
+                    .with_child_frame("Head_2"),
+            );
+        }
+        chunks.push(joint_b.build()?);
+
+        let (mut gyro_b, mut accel_b) = (Chunk::builder("/world/rig_00/imu_00/gyro"), Chunk::builder("/world/rig_00/imu_00/accel"));
+        for step in 0..=30_i64 {
+            let t = tp(step * 5_000_000);
+            gyro_b = gyro_b.with_archetype_auto_row(t.clone(), &Scalars::new([0.0, 0.0, 0.01]));
+            accel_b = accel_b.with_archetype_auto_row(t, &Scalars::new([0.0, 0.0, 9.794]));
+        }
+        chunks.extend([gyro_b.build()?, accel_b.build()?]);
+
+        for cam_idx in 0..2_usize {
+            let mut img_b = Chunk::builder(format!("/world/rig_00/cam_{cam_idx:02}/pinhole/luma"));
+            for (fi, &t_ns) in [0_i64, 50_000_000, 100_000_000].iter().enumerate() {
+                let px = (fi * 30 + cam_idx * 7 + 10) as u8;
+                img_b = img_b.with_archetype_auto_row(tp(t_ns), &Image::from_l8([px; 16 * 12].as_slice(), [16, 12]));
+            }
+            chunks.push(img_b.build()?);
+        }
+
+        let store_id = StoreId::recording("slam_rs_test", "synthetic_rrd");
+        let mut encoder = Encoder::local()?;
+        for chunk in &chunks {
+            encoder.append(&LogMsg::ArrowMsg(store_id.clone(), chunk.to_arrow_msg()?))?;
+        }
+        encoder.finish()?;
+        std::fs::write(path, encoder.into_inner()?)?;
         Ok(())
     }
 
     #[test]
-    fn a_shift_that_is_not_one_valid_int64_is_refused() -> Result<()> {
-        let float: ArrayRef = Arc::new(Float64Array::from(vec![1.5]));
-        let null: ArrayRef = Arc::new(Int64Array::from(vec![None::<i64>]));
-        for value in [float, null] {
-            let statics =
-                BTreeMap::from([(format!("{IMU}:simplecv.ImuTimeShift:applied_ns"), value)]);
-            assert!(applied_imu_shift_ns(&statics, IMU).is_err());
+    fn read_rrd_round_trips_pinhole_luma_and_re_tf_latest_at_extrinsics() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("slam_rs_rrd_roundtrip_{}.rrd", std::process::id()));
+        write_synthetic_rrd(&path, true)?;
+        let result = read_rrd(&RrdRequest {
+            paths: vec![path.clone()],
+            options: ReadOptions::default(),
+        });
+        let _ = std::fs::remove_file(&path);
+
+        let read = result?;
+        assert_eq!(read.frame_t_ns, vec![0, 50_000_000, 100_000_000]);
+        assert_eq!(read.cameras.len(), 2);
+        assert_eq!(read.raw_luma.as_ref().map(Vec::len), Some(2));
+        assert!((read.calibration.gravity_ms2 - 9.794).abs() < 1e-12);
+        let Some(per_frame) = read.frame_extrinsics.as_ref() else {
+            panic!("expected per-frame extrinsics for articulated RRD");
+        };
+        assert_eq!(per_frame.len(), 3);
+        // Rerun latest-at semantics: at t = 50 ms (between 0 and 100 ms), holds t = 0 (yaw = 0.0);
+        // at t = 100 ms, reflects yaw = 0.4 rad.
+        let t0 = Vector3::new(0.03, 0.0, 0.35);
+        assert!((per_frame[0][0].translation - t0).norm() < 1e-6);
+        assert!((per_frame[1][0].translation - t0).norm() < 1e-6);
+        let t100 = So3::exp(&Vector3::new(0.0, 0.0, 0.4)) * Vector3::new(0.03, 0.0, 0.1) + Vector3::new(0.0, 0.0, 0.25);
+        assert!((per_frame[2][0].translation - t100).norm() < 1e-6);
+
+        #[cfg(feature = "catalog-decode")]
+        {
+            let input = read
+                .into_parts()
+                .into_replay_input(1, crate::catalog::decode::DecoderPref::Auto, false)
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(input.clip.framesets, 3);
+            assert!(input.frame_extrinsics.is_some());
         }
         Ok(())
     }
 
     #[test]
-    fn any_untyped_shift_column_is_refused_with_the_fix() -> Result<()> {
-        let source: ArrayRef = Arc::new(StringArray::from(vec!["legacy"]));
-        let statics = BTreeMap::from([(format!("{IMU}:time_shift_source"), source)]);
-        let error = refusal(applied_imu_shift_ns(&statics, IMU));
+    fn read_rrd_refuses_missing_imu_time_shift_unless_explicitly_stated() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("slam_rs_rrd_no_shift_{}.rrd", std::process::id()));
+        write_synthetic_rrd(&path, false)?;
+        let err = match read_rrd(&RrdRequest {
+            paths: vec![path.clone()],
+            options: ReadOptions::default(),
+        }) {
+            Ok(_) => panic!("local .rrd without ImuTimeShift must be refused"),
+            Err(err) => format!("{err:#}"),
+        };
         assert!(
-            error.contains("time_shift_source") && error.contains("rewrite"),
-            "{error}"
+            err.contains("simplecv.ImuTimeShift:applied_ns") && err.contains("--imu-time-shift-ns"),
+            "unexpected error: {err}"
         );
-        Ok(())
-    }
 
-    #[test]
-    fn an_integer_gravity_is_refused() -> Result<()> {
-        let integer: ArrayRef = Arc::new(Int64Array::from(vec![10]));
-        let statics =
-            BTreeMap::from([(format!("{WORLD}:simplecv.Gravity:magnitude_ms2"), integer)]);
-        assert!(gravity_ms2(&statics, IMU).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn an_imu_without_a_shift_states_none() -> Result<()> {
-        assert_eq!(applied_imu_shift_ns(&Statics::new(), IMU)?, None);
+        let ok = read_rrd(&RrdRequest {
+            paths: vec![path.clone()],
+            options: ReadOptions {
+                imu_time_shift_ns: Some(0),
+                ..ReadOptions::default()
+            },
+        });
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(ok?.frame_t_ns.len(), 3);
         Ok(())
     }
 }

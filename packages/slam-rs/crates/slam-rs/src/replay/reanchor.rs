@@ -266,7 +266,10 @@ impl PosePublisher {
     ) -> Option<Divergence> {
         #[cfg(feature = "backend")]
         let est_pose: Option<[f64; 7]> = result.pose.as_ref().map(|p| p.world_from_rig);
-        let diverged = self.recovery.as_mut().and_then(|g| g.inspect(result));
+        let diverged = self
+            .recovery
+            .as_mut()
+            .and_then(|guard| guard.inspect(result));
         if diverged.is_some() {
             #[cfg(feature = "backend")]
             if reset_epoch && let Some(epoch) = &mut self.mono_epoch {
@@ -290,21 +293,24 @@ impl PosePublisher {
 
     #[cfg(feature = "backend")]
     pub(super) fn into_parts(self) -> (PublishedPoses, ReplayAnchor, Vec<(i64, Divergence)>) {
+        let resets = self
+            .recovery
+            .map_or_else(Vec::new, |g| g.resets);
         (
             PublishedPoses::from(self.raw),
             ReplayAnchor {
                 mono_epoch: self.mono_epoch,
             },
-            self.recovery.map_or_else(Vec::new, |g| g.resets),
+            resets,
         )
     }
 
     #[cfg(not(feature = "backend"))]
     pub(super) fn into_parts(self) -> (PublishedPoses, Vec<(i64, Divergence)>) {
-        (
-            PublishedPoses::from(self.raw),
-            self.recovery.map_or_else(Vec::new, |g| g.resets),
-        )
+        let resets = self
+            .recovery
+            .map_or_else(Vec::new, |g| g.resets);
+        (PublishedPoses::from(self.raw), resets)
     }
 }
 

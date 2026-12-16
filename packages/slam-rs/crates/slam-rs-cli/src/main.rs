@@ -6,8 +6,6 @@
 
 mod replay;
 use replay::replay;
-#[cfg(feature = "catalog")]
-use slam_rs::replay::PixelSource;
 #[cfg(all(test, feature = "catalog"))]
 use slam_rs::replay::{Clip, read_imu};
 use slam_rs::replay::{ReplayInput, load_clip, read_frame_extrinsics, write_clip};
@@ -63,8 +61,15 @@ enum Command {
     /// Replay a catalog segment or local clip, with every frame already in memory before timing.
     Replay {
         /// The clip directory (`clip.json`, `calib.json`, `imu.csv`, `frame_NNN_camK.pgm`).
-        #[arg(long, required_unless_present = "catalog", conflicts_with = "catalog")]
+        #[arg(
+            long,
+            required_unless_present_any = ["catalog", "rrd"],
+            conflicts_with_all = ["catalog", "rrd", "cameras", "rig", "imu", "timeline", "imu_noise", "imu_time_shift_ns"]
+        )]
         clip: Option<PathBuf>,
+        /// Read an `exoego:v2` recording from one or more local `.rrd` file(s) (requires the catalog build feature).
+        #[arg(long, conflicts_with_all = ["clip", "catalog", "frames"])]
+        rrd: Vec<PathBuf>,
         /// Read an `exoego:v2` segment from this Rerun catalog, `rerun+http://host:port` (requires the catalog build
         /// feature).
         #[arg(long, requires_all = ["segment", "dataset"])]
@@ -135,24 +140,27 @@ pub(crate) struct CatalogArgs {
     /// Catalog dataset that holds the segment.
     #[arg(long, requires = "catalog")]
     pub(crate) dataset: Option<String>,
-    /// Cameras to feed, by `name` static or `cam_NN` id, in this order (default: every video camera, rig order).
-    #[arg(long, value_delimiter = ',', requires = "catalog")]
+    /// Cameras to feed, by `name` static or `cam_NN` id, in this order (default: every video/luma camera, rig order).
+    #[arg(long, value_delimiter = ',')]
     pub(crate) cameras: Option<Vec<String>>,
     /// Integer area downscale of the frames and intrinsics.
-    #[arg(long, default_value_t = 1, requires = "catalog")]
+    #[arg(long, default_value_t = 1)]
     pub(crate) downscale: u32,
-    /// The rig (`rig_NN`) when the segment has more than one with video cameras and an IMU.
-    #[arg(long, requires = "catalog")]
+    /// The rig (`rig_NN`) when the segment has more than one with cameras and an IMU.
+    #[arg(long)]
     pub(crate) rig: Option<String>,
     /// The IMU (`imu_NN`) when the rig has more than one.
-    #[arg(long, requires = "catalog")]
+    #[arg(long)]
     pub(crate) imu: Option<String>,
+    /// Optional timeline name for `--rrd` (defaults to `video_time`, falling back to `robot_time`).
+    #[arg(long)]
+    pub(crate) timeline: Option<String>,
     /// IMU noise model for a segment that states none: gyro and accel noise densities, gyro and accel bias random
     /// walks. The segment's own values win.
-    #[arg(long, value_delimiter = ',', requires = "catalog")]
+    #[arg(long, value_delimiter = ',')]
     pub(crate) imu_noise: Option<Vec<f64>>,
     /// The IMU time shift the conversion applied, for a segment that states none. The segment's own value wins.
-    #[arg(long, allow_hyphen_values = true, requires = "catalog")]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) imu_time_shift_ns: Option<i64>,
 }
 
@@ -182,6 +190,7 @@ fn main() -> ExitCode {
         }
         Command::Replay {
             clip,
+            rrd,
             catalog,
             segment,
             read,
@@ -198,12 +207,22 @@ fn main() -> ExitCode {
             outputs,
         } => {
             let started = Instant::now();
-            let input = match (clip.as_deref(), catalog.as_deref(), segment.as_deref()) {
-                (Some(path), None, None) => {
+            let input = match (
+                clip.as_deref(),
+                rrd.is_empty(),
+                catalog.as_deref(),
+                segment.as_deref(),
+            ) {
+                (Some(path), true, None, None) => {
                     load_clip(path, max_framesets, frames.as_deref(), stream_frames)
                 }
-                (None, Some(url), Some(segment)) => load_catalog(url, segment, read, max_framesets),
-                _ => Err("choose either --clip or --catalog with --segment".into()),
+                (None, false, None, None) => {
+                    load_recording(Recording::Rrd(rrd), read, max_framesets)
+                }
+                (None, true, Some(url), Some(segment)) => {
+                    load_recording(Recording::Catalog { url, segment }, read, max_framesets)
+                }
+                _ => Err("choose one of --clip, --rrd, or --catalog with --segment".into()),
             }
             .and_then(|mut input| {
                 if let Some(ext_path) = extrinsics.as_deref() {
@@ -244,7 +263,14 @@ fn main() -> ExitCode {
             read,
             max_framesets,
             out,
-        } => match load_catalog(&catalog, &segment, read, max_framesets)
+        } => match load_recording(
+            Recording::Catalog {
+                url: &catalog,
+                segment: &segment,
+            },
+            read,
+            max_framesets,
+        )
             .and_then(|input| write_clip(&input, &out))
         {
             Ok(()) => ExitCode::SUCCESS,
@@ -256,33 +282,50 @@ fn main() -> ExitCode {
     }
 }
 
-/// Read one catalog segment into memory with the caller's reading options.
-fn load_catalog(
-    url: &str,
-    segment: &str,
+/// Where `replay` and `clip` read a recording from.
+#[cfg_attr(not(feature = "catalog"), allow(dead_code))]
+enum Recording<'a> {
+    Rrd(Vec<PathBuf>),
+    Catalog { url: &'a str, segment: &'a str },
+}
+
+/// Read local `.rrd` files or one catalog segment into memory with the caller's reading options.
+fn load_recording(
+    recording: Recording<'_>,
     read: CatalogArgs,
     limit: Option<usize>,
 ) -> Result<ReplayInput, String> {
     #[cfg(feature = "catalog")]
-    match read.imu_noise.as_deref().map(<[f64; 4]>::try_from) {
-        Some(Err(_)) => Err("--imu-noise takes four comma-separated numbers".into()),
-        imu_noise => catalog::load(&catalog::CatalogRequest {
-            url: url.into(),
-            dataset: read.dataset.unwrap_or_default(),
-            segment: segment.into(),
+    {
+        let imu_noise = match read.imu_noise.as_deref().map(<[f64; 4]>::try_from) {
+            Some(Err(_)) => return Err("--imu-noise takes four comma-separated numbers".into()),
+            imu_noise => imu_noise.and_then(Result::ok),
+        };
+        let options = catalog::ReadOptions {
             cameras: read.cameras,
             downscale: read.downscale,
             rig: read.rig,
             imu: read.imu,
-            imu_noise: imu_noise.and_then(Result::ok),
+            timeline: read.timeline,
+            imu_noise,
             imu_time_shift_ns: read.imu_time_shift_ns,
             limit,
-        })
-        .map_err(|error| format!("catalog: {error:#}")),
+        };
+        match recording {
+            Recording::Rrd(paths) => catalog::load_rrd(&catalog::RrdRequest { paths, options })
+                .map_err(|error| format!("rrd: {error:#}")),
+            Recording::Catalog { url, segment } => catalog::load(&catalog::CatalogRequest {
+                url: url.into(),
+                dataset: read.dataset.unwrap_or_default(),
+                segment: segment.into(),
+                options,
+            })
+            .map_err(|error| format!("catalog: {error:#}")),
+        }
     }
     #[cfg(not(feature = "catalog"))]
     {
-        let _ = (url, segment, read, limit);
+        let _ = (recording, read, limit);
         Err("rebuild slam-rs-cli with --features catalog".into())
     }
 }
@@ -392,6 +435,12 @@ mod tests {
                 "rerun+http://localhost:51235",
                 "--segment",
                 "msd-g2__clip",
+            ],
+            vec![
+                "--clip",
+                "fixture",
+                "--rrd",
+                "take.rrd",
             ],
             vec![
                 "--catalog",
