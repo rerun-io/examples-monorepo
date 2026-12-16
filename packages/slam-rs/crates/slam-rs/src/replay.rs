@@ -617,6 +617,13 @@ impl MonoReanchorEpoch {
         if published.is_empty() {
             return Ok(out);
         }
+        let decode = |arr: &[f64; 7], t_ns: i64| {
+            crate::pose_from_xyzw(arr).ok_or(crate::backend::AnchorError::NoRotation { t_ns })
+        };
+        let apply_correction =
+            |est: crate::lie::Se3<f64>, anc: crate::lie::Se3<f64>, held: crate::lie::Se3<f64>| {
+                crate::pose_to_xyzw(&((anc * est.inverse()) * held))
+            };
         // `MonoRecovery` aligns from the first valid estimate of the epoch (before any shock
         // withholding); anchoring from `anchored[0]` preserves motion during a shock-hidden prefix.
         let epoch_align: Option<(crate::lie::Se3<f64>, crate::lie::Se3<f64>)> = match self.anchor {
@@ -626,10 +633,8 @@ impl MonoReanchorEpoch {
                         t_ns: published[0].0,
                     });
                 };
-                let first_est = crate::pose_from_xyzw(&first_est_arr)
-                    .ok_or(crate::backend::AnchorError::NoRotation { t_ns: first_t })?;
-                let first_anchored = crate::pose_from_xyzw(&anchored[0])
-                    .ok_or(crate::backend::AnchorError::NoRotation { t_ns: first_t })?;
+                let first_est = decode(&first_est_arr, first_t)?;
+                let first_anchored = decode(&anchored[0], first_t)?;
                 Some((
                     anchor * first_est.inverse(),
                     anchor * first_anchored.inverse(),
@@ -646,39 +651,31 @@ impl MonoReanchorEpoch {
             {
                 cursor += 1;
             }
-            let Some(&(est_t, est_arr)) = self.estimator_raw.get(cursor) else {
+            let Some(&(_, est_arr)) = self
+                .estimator_raw
+                .get(cursor)
+                .filter(|&&(est_t, _)| est_t == t_ns)
+            else {
                 return Err(ReplayAnchorError::PublishedFrameNotEstimated { t_ns });
             };
-            if est_t != t_ns {
-                return Err(ReplayAnchorError::PublishedFrameNotEstimated { t_ns });
-            }
             let anchored_arr = anchored[cursor];
             let pose: [f64; 7] = match epoch_align {
                 None if pub_arr == est_arr => anchored_arr,
                 None => {
                     // Preserve stationary holds by applying the rigid correction `T_anc · T_est⁻¹`.
-                    let est = crate::pose_from_xyzw(&est_arr)
-                        .ok_or(crate::backend::AnchorError::NoRotation { t_ns })?;
-                    let anc = crate::pose_from_xyzw(&anchored_arr)
-                        .ok_or(crate::backend::AnchorError::NoRotation { t_ns })?;
-                    let held = crate::pose_from_xyzw(&pub_arr)
-                        .ok_or(crate::backend::AnchorError::NoRotation { t_ns })?;
-                    crate::pose_to_xyzw(&((anc * est.inverse()) * held))
+                    apply_correction(
+                        decode(&est_arr, t_ns)?,
+                        decode(&anchored_arr, t_ns)?,
+                        decode(&pub_arr, t_ns)?,
+                    )
                 }
                 Some((raw_align, post_align)) => {
-                    let est = crate::pose_from_xyzw(&est_arr)
-                        .ok_or(crate::backend::AnchorError::NoRotation { t_ns })?;
-                    let anc = crate::pose_from_xyzw(&anchored_arr)
-                        .ok_or(crate::backend::AnchorError::NoRotation { t_ns })?;
-                    let expected_unheld = crate::pose_to_xyzw(&(raw_align * est));
-                    if pub_arr == expected_unheld {
-                        crate::pose_to_xyzw(&(post_align * anc))
+                    let est_w1 = raw_align * decode(&est_arr, t_ns)?;
+                    let anc_w1 = post_align * decode(&anchored_arr, t_ns)?;
+                    if pub_arr == crate::pose_to_xyzw(&est_w1) {
+                        crate::pose_to_xyzw(&anc_w1)
                     } else {
-                        let held = crate::pose_from_xyzw(&pub_arr)
-                            .ok_or(crate::backend::AnchorError::NoRotation { t_ns })?;
-                        let est_w1 = raw_align * est;
-                        let anc_w1 = post_align * anc;
-                        crate::pose_to_xyzw(&((anc_w1 * est_w1.inverse()) * held))
+                        apply_correction(est_w1, anc_w1, decode(&pub_arr, t_ns)?)
                     }
                 }
             };
@@ -1234,15 +1231,10 @@ mod tests {
             gba_failure: None,
         };
         let published = PublishedPoses::from(raw.clone());
-        let anchored_id = ReplayAnchor {
-            mono_epoch: Some(MonoReanchorEpoch {
-                estimator_raw: epoch.estimator_raw.clone(),
-                raw_start: 0,
-                anchor: None,
-            }),
-        }
-        .reanchor(&published, &identity_map)
-        .unwrap();
+        let anchor = ReplayAnchor {
+            mono_epoch: Some(epoch),
+        };
+        let anchored_id = anchor.reanchor(&published, &identity_map).unwrap();
         assert!((anchored_id[0][0] - 0.0).abs() < 1e-12);
         assert!((anchored_id[1][0] - 0.0).abs() < 1e-12);
         assert!((anchored_id[2][0] - 3.0).abs() < 1e-12);
@@ -1262,11 +1254,7 @@ mod tests {
             shifted_map.reanchor(&raw),
             Err(AnchorError::KeyframeNotAFrame { t_ns: 20 })
         );
-        let anchored = ReplayAnchor {
-            mono_epoch: Some(epoch),
-        }
-        .reanchor(&published, &shifted_map)
-        .unwrap();
+        let anchored = anchor.reanchor(&published, &shifted_map).unwrap();
         assert_eq!(anchored.len(), 4);
         assert!((anchored[0][0] - 0.0).abs() < 1e-12);
         assert!((anchored[1][0] - 0.25).abs() < 1e-12);
@@ -1318,15 +1306,10 @@ mod tests {
             gba_failure: None,
         };
         let published = PublishedPoses::from(raw.clone());
-        let anchored_id = ReplayAnchor {
-            mono_epoch: Some(MonoReanchorEpoch {
-                estimator_raw: epoch.estimator_raw.clone(),
-                raw_start: 2,
-                anchor: Some(anchor_w1),
-            }),
-        }
-        .reanchor(&published, &identity_map)
-        .unwrap();
+        let anchor = ReplayAnchor {
+            mono_epoch: Some(epoch),
+        };
+        let anchored_id = anchor.reanchor(&published, &identity_map).unwrap();
         assert_eq!(anchored_id.len(), 4);
         assert!((anchored_id[0][0] - 9.0).abs() < 1e-12);
         assert!((anchored_id[1][0] - 10.0).abs() < 1e-12);
@@ -1348,11 +1331,7 @@ mod tests {
             gba: None,
             gba_failure: None,
         };
-        let anchored_gba = ReplayAnchor {
-            mono_epoch: Some(epoch),
-        }
-        .reanchor(&published, &gba_map)
-        .unwrap();
+        let anchored_gba = anchor.reanchor(&published, &gba_map).unwrap();
         let expected_40 = raw_align * opt40;
         let expected_40_arr = arr(expected_40);
         for (got, expected) in anchored_gba[2].iter().zip(&expected_40_arr) {

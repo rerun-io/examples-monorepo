@@ -12,7 +12,6 @@ use slam_rs::replay::{Clip, PixelSource, ReplayInput, ReplayOptions, run_replay}
 #[allow(dead_code)]
 mod fixture;
 
-const IMU_NS: i64 = 5_000_000;
 /// Two smooth vertical bounces: the first excites the inertial bootstrap so it commits early,
 /// and the second (after tracking has started) triggers `MonoRecovery` shock withholding
 /// (`accel_std > 3.0 m/s^2`) while keeping images and IMU physically consistent.
@@ -51,35 +50,7 @@ fn vertical_az(t_s: f64) -> f64 {
 }
 
 fn render_mono(t_s: f64) -> Vec<u8> {
-    let centre = fixture::position(t_s) + Vector3::new(0.0, 0.0, vertical_z(t_s));
-    let depth = 3.0 - centre.z;
-    let mut pixels = vec![0u8; fixture::WIDTH * fixture::HEIGHT];
-    let cell_m = 0.06;
-    let focal = 300.0;
-    for (v, row) in pixels
-        .as_chunks_mut::<{ fixture::WIDTH }>()
-        .0
-        .iter_mut()
-        .enumerate()
-    {
-        for (u, pixel) in row.iter_mut().enumerate() {
-            let x = centre.x + depth * (u as f64 - fixture::WIDTH as f64 / 2.0) / focal;
-            let y = centre.y + depth * (v as f64 - fixture::HEIGHT as f64 / 2.0) / focal;
-            let (gx, gy) = (x / cell_m, y / cell_m);
-            let (ix, iy) = (gx.floor(), gy.floor());
-            let (fx, fy) = (gx - ix, gy - iy);
-            let value = |i: f64, j: f64| {
-                let hash = ((i as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                    ^ (j as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
-                .wrapping_mul(0x1656_67B1_9E37_79F9);
-                30.0 + (hash >> 56) as f64 * (195.0 / 255.0)
-            };
-            let top = value(ix, iy) * (1.0 - fx) + value(ix + 1.0, iy) * fx;
-            let bottom = value(ix, iy + 1.0) * (1.0 - fx) + value(ix + 1.0, iy + 1.0) * fx;
-            *pixel = (top * (1.0 - fy) + bottom * fy).round() as u8;
-        }
-    }
-    pixels
+    fixture::render_at(fixture::position(t_s) + Vector3::new(0.0, 0.0, vertical_z(t_s)))
 }
 
 #[test]
@@ -103,7 +74,7 @@ fn mono_replay_reanchors_across_imu_shock_withholding() {
 
     let mut imu = Vec::new();
     let mut imu_t = t0 - 100_000_000;
-    while imu_t <= last_t_ns + 2 * IMU_NS {
+    while imu_t <= last_t_ns + 2 * fixture::IMU_NS {
         let t_s = ((imu_t - t0) as f64 * 1e-9).max(0.0);
         let a = fixture::acceleration(t_s) + Vector3::new(0.0, 0.0, 9.81 + vertical_az(t_s));
         imu.push(ImuRow {
@@ -111,7 +82,7 @@ fn mono_replay_reanchors_across_imu_shock_withholding() {
             gyro: [0.0; 3],
             accel: [a.x, a.y, a.z],
         });
-        imu_t += IMU_NS;
+        imu_t += fixture::IMU_NS;
     }
 
     let mut pixels = Vec::with_capacity(n_frames * fixture::WIDTH * fixture::HEIGHT);

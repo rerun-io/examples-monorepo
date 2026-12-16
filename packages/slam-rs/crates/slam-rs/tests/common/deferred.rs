@@ -14,7 +14,7 @@ const CEILING_M: f64 = 3.0;
 /// Texture lattice pitch on the ceiling, metres (6 px at 3 m).
 const CELL_M: f64 = 0.06;
 pub const FRAME_NS: i64 = 33_333_333;
-const IMU_NS: i64 = 5_000_000;
+pub const IMU_NS: i64 = 5_000_000;
 pub const FRAMES: i64 = 180;
 /// Sideways excursion and period: `x(t) = A (1 - cos(2 pi t / T))`, from rest.
 const AMPLITUDE_M: [f64; 2] = [0.6, 0.25];
@@ -83,8 +83,7 @@ fn texture(x: f64, y: f64) -> u8 {
     (top * (1.0 - fy) + bottom * fy).round() as u8
 }
 
-pub fn render(t_s: f64, camera: usize) -> Vec<u8> {
-    let centre = position(t_s) + Vector3::new(camera as f64 * 0.08, 0.0, 0.0);
+pub fn render_at(centre: Vector3<f64>) -> Vec<u8> {
     let depth = CEILING_M - centre.z;
     let mut pixels = vec![0u8; WIDTH * HEIGHT];
     for (v, row) in pixels.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
@@ -95,6 +94,10 @@ pub fn render(t_s: f64, camera: usize) -> Vec<u8> {
         }
     }
     pixels
+}
+
+pub fn render(t_s: f64, camera: usize) -> Vec<u8> {
+    render_at(position(t_s) + Vector3::new(camera as f64 * 0.08, 0.0, 0.0))
 }
 
 pub struct Run {
