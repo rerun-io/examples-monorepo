@@ -4,10 +4,13 @@ use clap::{Args, Parser, Subcommand};
 use k1_splat_core::{
     dataset::DatasetManifest,
     fast_train::FastTrainPreset,
-    incremental::{IncrementalConfig, IncrementalTrainer, bench_step, load_map, save_map},
+    incremental::{
+        IncrementalConfig, IncrementalTrainer, bench_step_with_ppisp, load_map, save_map,
+    },
     live::{LiveConfig, LoopClosureMode, SyntheticDrift, live, load_manifest},
-    metrics::evaluate,
+    metrics::{EvalSensor, evaluate_with_sensor},
     photometric::PhotometricMode,
+    ppisp::PpispConfig,
     rerun_log,
 };
 use std::path::PathBuf;
@@ -101,6 +104,31 @@ struct TrainOptions<const LIVE: bool> {
     photometric_mode: Option<PhotometricMode>,
     #[arg(long, default_value_t=IncrementalConfig::default().photometric_lr)]
     photometric_lr: f32,
+    /// Enable full NVIDIA PPISP + GOFish rim falloff (exposure + chromatic vignette + rim + CCM + CRF).
+    #[arg(long)]
+    ppisp_full: bool,
+    /// Enable PPISP per-frame EV exposure offset `2^{e_i}`.
+    #[arg(long)]
+    ppisp_exposure: bool,
+    /// Enable PPISP per-camera 3-channel chromatic radial vignetting.
+    #[arg(long)]
+    ppisp_vignette: bool,
+    /// Enable GOFish wide-angle rim falloff `W(u) = w(rho) * exp(-a(u))` on `rho > 0.5`.
+    #[arg(long)]
+    ppisp_rim_falloff: bool,
+    /// Enable PPISP per-frame 8-param ZCA color-correction / white-balance homography.
+    #[arg(long)]
+    ppisp_ccm: bool,
+    /// Enable PPISP per-camera non-linear toe-shoulder-gamma CRF.
+    #[arg(long)]
+    ppisp_crf: bool,
+    /// Enable PPISP online-distilled novel-view AE/AWB controller.
+    #[arg(long)]
+    ppisp_controller: bool,
+    #[arg(long, default_value_t=PpispConfig::default().lr)]
+    ppisp_lr: f32,
+    #[arg(long, default_value_t=PpispConfig::default().controller_lr)]
+    ppisp_controller_lr: f32,
 }
 
 impl<const LIVE: bool> TrainOptions<LIVE> {
@@ -137,6 +165,17 @@ impl<const LIVE: bool> TrainOptions<LIVE> {
             max_cov_scale_weight: self.max_cov_scale_weight,
             photometric_mode: self.photometric_mode.unwrap_or(defaults.photometric_mode),
             photometric_lr: self.photometric_lr,
+            ppisp: PpispConfig {
+                exposure: self.ppisp_full || self.ppisp_exposure,
+                vignette: self.ppisp_full || self.ppisp_vignette,
+                rim_falloff: self.ppisp_full || self.ppisp_rim_falloff,
+                ccm: self.ppisp_full || self.ppisp_ccm,
+                crf: self.ppisp_full || self.ppisp_crf,
+                controller: self.ppisp_controller,
+                lr: self.ppisp_lr,
+                controller_lr: self.ppisp_controller_lr,
+                ..PpispConfig::default()
+            },
             ..defaults
         }
     }
@@ -240,6 +279,10 @@ enum Command {
         #[arg(long, value_enum)]
         preset: FastTrainPreset,
         #[arg(long)]
+        ppisp_full: bool,
+        #[arg(long)]
+        ppisp_controller: bool,
+        #[arg(long)]
         output_json: PathBuf,
     },
     /// Score a saved PLY on every holdout.
@@ -328,11 +371,21 @@ async fn main() -> Result<()> {
             steps,
             warmup,
             preset,
+            ppisp_full,
+            ppisp_controller,
             output_json,
         } => {
             let m = DatasetManifest::load(dataset)?;
             let device = brush_process::burn_init_setup().await;
-            let rows = bench_step(&m, dataset, device, gaussians, *steps, *warmup, *preset).await?;
+            let ppisp_cfg = if *ppisp_full {
+                PpispConfig::full(*ppisp_controller)
+            } else {
+                PpispConfig::default()
+            };
+            let rows = bench_step_with_ppisp(
+                &m, dataset, device, gaussians, *steps, *warmup, *preset, ppisp_cfg,
+            )
+            .await?;
             std::fs::write(
                 output_json,
                 format!("{}\n", serde_json::to_string_pretty(&rows)?),
@@ -362,7 +415,7 @@ async fn main() -> Result<()> {
     let start = Instant::now();
     let mut progress = k1_splat_core::incremental::Progress::default();
     let mut log = None;
-    let (splats, training, config, photometric) = match &command {
+    let (splats, training, config, photometric, ppisp) = match &command {
         Command::Train {
             options,
             save_rrd,
@@ -399,21 +452,28 @@ async fn main() -> Result<()> {
                 Some(result.stats),
                 Some(cfg),
                 result.photometric,
+                result.ppisp,
             )
         }
-        Command::Eval { map, .. } => (load_map(map, &device).await?, None, None, None),
+        Command::Eval { map, .. } => (load_map(map, &device).await?, None, None, None, None),
         Command::Live { .. } | Command::Inspect { .. } | Command::BenchStep { .. } => {
             unreachable!()
         }
     };
     splats.device().sync()?;
-    let holdout = evaluate(
+    let eval_sensor = if let Some(p) = ppisp.as_ref() {
+        Some(EvalSensor::Ppisp(p))
+    } else {
+        photometric.as_ref().map(EvalSensor::Legacy)
+    };
+    let holdout = evaluate_with_sensor(
         &m,
         &output.dataset,
         &splats,
-        photometric.as_ref(),
+        eval_sensor,
         output.save_renders.as_deref(),
         log.as_ref(),
+        true,
     )
     .await?;
     splats.device().sync()?;

@@ -1,8 +1,8 @@
 {
-  "updated_at": "2026-12-15T16:44:26-06:00",
+  "updated_at": "2026-12-15T18:50:37-06:00",
   "elapsed_minutes": 453.0,
   "budget_minutes": 390,
-  "phase": "STIPPLE STEP 1 + STEP 2 + STEP 3 COMPLETE — Pure-Rust Stipple ports (lens-hood training mask, autodiff pose_opt.rs, detached-alpha inv-depth L1 + anti-needle + max-cov-scale, cached 5-param radial vignette V(x) + SH1) verified with 49/49 Rust tests (0 warnings on both pinned Brush 1388f74c aarch64 and Brush 94ee1d8f x86_64) + 3-seed 6-group live benchmark on idle RTX 3060 & RTX 5090 (LAS2-S depth). On idle RTX 3060, TR (25.55 dB / 0.888 / 0.155 Alex) and MO (21.52 dB / 0.833 / 0.234 Alex, 1.21 GB) beat Stipple Table 2 on ALL 3 metrics; all 6/6 groups beat Stipple on AlexNet LPIPS and all 4/4 wide-FOV/fisheye groups beat Stipple on SSIM (MI +1.84 dB masked -> 26.49 dB / s42 26.77 dB; MG +1.34 dB -> 19.94 dB). On RTX 5090, TR hits 26.58 dB (TR2 27.21 dB / 0.900 / 0.099 Alex), MI 28.35 dB (s42) / 0.941 / 0.101 Alex, MG 20.51 dB, EMH 18.21 dB (s42 18.24 dB).",
+  "phase": "PPISP + GOFISH + STATIC COLOUR VALIDATION COMPLETE \u2014 Full pure-Rust NVIDIA PPISP (exposure, chromatic vignetting, 8-param GEMM-free ZCA CCM, toe-shoulder-gamma CRF, online-distilled novel-view AE/AWB controller) + GOFish wide-angle rim falloff W(u) verified with 52/52 Rust unit tests (0 warnings) on aarch64 dgx-spark. Per-step full-PPISP+controller overhead: +3.07 ms/step on Apple M4 Metal (15.05 ms, 66.5 st/s) and +12.99 ms/step on RTX 3060 Vulkan (19.76 ms, 50.6 st/s). GOFish rim falloff + AE controller + training-only EuRoC R_hand_eye now beat Stipple Table 2 on PSNR, SSIM, AND AlexNet LPIPS on 5/6 groups (EV 21.50 vs 19.16, EMH 19.53 vs 18.25, MG 20.71 msk / 21.00 unm vs 20.59, MO 21.86 msk vs 21.40, TR 26.58 vs 24.82) and bring MI within 0.69 dB (29.23 vs 29.92 dB, 0.945 vs 0.93 SSIM, 0.089 vs 0.17 AlexNet LPIPS; +4.58 dB unmasked / +1.53 dB masked / -2.04 GB VRAM on RTX 3060). On static people-free iPad Pro colour ARKitScenes 40753679 (equal 3,890 steps, RTX 3060), full 5-stage PPISP beats ISP-Off on all 3 metrics (24.29 vs 24.09 dB, 0.896 vs 0.893 SSIM, 0.261 vs 0.266 AlexNet; camera-fixed Vig+CRF 24.32 dB).",
   "branch": "k1/stereo-splat-slam",
   "runtime_language": "pure_rust_wgpu_no_python_no_cuda",
   "papers": {
@@ -10,7 +10,7 @@
     "perf_gs": "github.com/electronicarts/perf-gs (Stefano Scolari, EA SEED, Vulkan/D3D12 Slang 3DGS)"
   },
   "gates": {
-    "rust_core_unit_tests": "PASS (48/48 k1-splat-core + 1/1 k1-splat-cli = 49/49 on aarch64 dgx-spark pinned Brush 1388f74c, 0 warnings)",
+    "rust_core_unit_tests": "PASS (51/51 k1-splat-core + 1/1 k1-splat-cli = 52/52 on aarch64 dgx-spark pinned Brush 1388f74c, 0 warnings)",
     "rust_probe_tests": "PASS (2/2, 0 warnings)",
     "rust_gpu_fisheye_tests": "PASS (6/6 on Vulkan)",
     "brush_94ee1d8f_suite": "PASS (48/48 + 1/1 = 49/49 on pablo-alienware Vulkan + 42-run Step 3 6-group live sweep on idle 3060 & 5090)",
@@ -164,5 +164,31 @@
       "MO": 0.25,
       "TR": 0.115
     }
+  },
+  "ppisp_gofish_validation": {
+    "updated_at": "2026-12-15T18:50:37-06:00",
+    "apple_m4_metal_full_ctrl_ms": 15.05,
+    "apple_m4_metal_overhead_ms": 3.07,
+    "rtx3060_vulkan_full_ctrl_ms": 19.76,
+    "rtx3060_vulkan_overhead_ms": 12.99,
+    "mio07_rtx5090_gofish_fast_masked_psnr": 29.23,
+    "mio07_rtx5090_gofish_fast_masked_alex": 0.089,
+    "mio07_rtx3060_gofish_masked_psnr": 28.3,
+    "mio07_rtx3060_gofish_unmasked_gain_db": 4.58,
+    "mio07_rtx3060_gofish_vram_gb": 3.26,
+    "moo07_rtx5090_gofish_masked_psnr": 21.86,
+    "moo07_rtx3060_gofish_masked_psnr": 21.63,
+    "mgo07_rtx5090_ppisp_ctrl_masked_psnr": 20.71,
+    "mgo07_rtx5090_ppisp_ctrl_unmasked_psnr": 21.0,
+    "ev201_rtx5090_train_handeye_psnr": 21.5,
+    "emh02_rtx5090_train_handeye_psnr": 19.53,
+    "arkit_40753679_rtx3060_eq_off_psnr": 24.09,
+    "arkit_40753679_rtx3060_eq_full_psnr": 24.29,
+    "arkit_40753679_rtx3060_eq_vig_crf_psnr": 24.32,
+    "arkit_40753679_rtx5090_live_exp_ctrl_gain_db": 0.54,
+    "stills": [
+      "media/ppisp_mio07_gofish_before_after.png",
+      "media/ppisp_arkit_before_after.png"
+    ]
   }
 }

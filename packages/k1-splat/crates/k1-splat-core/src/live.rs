@@ -6,8 +6,9 @@ use crate::{
     incremental::{
         Admission, IncrementalConfig, IncrementalTrainer, PoseRevisionStats, Run, save_map,
     },
-    metrics::Evaluation,
+    metrics::{EvalSensor, Evaluation},
     photometric::PhotometricModel,
+    ppisp::PpispModel,
 };
 use anyhow::{Context, Result, ensure};
 use brush_render::gaussian_splats::Splats;
@@ -262,6 +263,7 @@ struct Checkpoint {
 struct Snapshot {
     splats: Splats,
     photometric: Option<PhotometricModel>,
+    ppisp: Option<PpispModel>,
     admitted: usize,
     steps: usize,
 }
@@ -304,6 +306,7 @@ impl Stream {
             Snapshot {
                 splats: splats.clone(),
                 photometric: trainer.photometric().map(PhotometricModel::clone_detached),
+                ppisp: trainer.ppisp().map(PpispModel::clone_detached),
                 admitted: self.admitted,
                 steps: trainer.steps,
             },
@@ -343,18 +346,23 @@ async fn checkpoint(run: &mut Run<'_>, terminal: bool) -> Result<Option<Evaluati
         let before = Instant::now();
         (before, pool.end.unwrap_or(before) - run.start - run.eval)
     };
-    let eval_photo = snapshot
-        .photometric
-        .as_ref()
-        .filter(|_| stream.eval_vignette);
+    let eval_sensor = if let Some(p) = snapshot.ppisp.as_ref() {
+        Some(EvalSensor::Ppisp(p))
+    } else {
+        snapshot
+            .photometric
+            .as_ref()
+            .filter(|_| stream.eval_vignette)
+            .map(EvalSensor::Legacy)
+    };
     let save_dir = terminal
         .then_some(stream.save_renders.as_deref())
         .flatten();
-    let score = crate::metrics::evaluate_with_lpips(
+    let score = crate::metrics::evaluate_with_sensor(
         run.manifest,
         run.root,
         splats,
-        eval_photo,
+        eval_sensor,
         save_dir,
         None,
         terminal,
@@ -784,12 +792,19 @@ pub async fn live(
         extra_train_steps = trainer.steps - steps_before;
         let extra_splats = trainer.splats()?;
         extra_splats.device().sync()?;
-        let extra_photo = trainer.photometric().filter(|_| opts.eval_vignette);
-        let extra_score = crate::metrics::evaluate_with_lpips(
+        let extra_sensor = if let Some(p) = trainer.ppisp() {
+            Some(EvalSensor::Ppisp(p))
+        } else {
+            trainer
+                .photometric()
+                .filter(|_| opts.eval_vignette)
+                .map(EvalSensor::Legacy)
+        };
+        let extra_score = crate::metrics::evaluate_with_sensor(
             m,
             root,
             extra_splats,
-            extra_photo,
+            extra_sensor,
             None,
             None,
             true,

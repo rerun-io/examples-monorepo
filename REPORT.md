@@ -519,7 +519,7 @@ Uniform single config across all 7 sequences (`EV201, EMH02, MIO07, MGO07, MOO07
 | **TR** (`TR1+TR2`) | `24.82 / 0.88 / 0.16` (`3.7 GB`) | `25.11 / 0.879 / 0.188` | **`25.55`** `(s42 25.68)` **`/ 0.888 / 0.155`** `(sp 0.160)` (`2.72 GB`, `71.7 ms`) | **`26.58`** `(s42 26.50)` **`/ 0.897 / 0.115`** `(sp 0.118)` (`5.14 GB`, `21.2 ms`) | **`+0.44 dB`** |
 | *└─ TR1 / TR2* | — | `24.51 / 25.70` | `25.11 (s42 25.22) / 25.99 (s42 26.14)` | `25.94 (s42 25.81) / 27.21 (s42 27.19)` | — |
 
-*\*Honest note on RTX 5090 `MIO07` seed 44: seeds 42 and 43 completed `26.4k` and `24.9k` steps (`25.35` / `25.25 dB` unmasked → **`28.35 dB` masked**), whereas seed 44 dropped to `7.2k` steps (`22.50 dB` unmasked) under transient GPU slowdown, pulling the 3-seed mean down to `27.37 dB` (`±1.32 dB`). On RTX 3060 all 3 seeds were tightly repeatable (`±0.02–0.26 dB` across all 7 sequences).*
+*\*Honest note on RTX 5090 `MIO07` seed 44: seeds 42 and 43 completed `26.4k` and `24.9k` steps (`25.35` / `25.25 dB` unmasked → **`28.35 dB` masked**), whereas seed 44 dropped to `7.2k` steps (`22.50 dB` unmasked), pulling the 3-seed mean down to `27.37 dB` (`±1.32 dB`). Post-mortem (`§10.4`) traced seed 44's `3.5×` step drop to a 61.8 s wait on `/tmp/gpu-5090.lock` followed by host CPU saturation from a concurrent uncapped-thread PyTorch LPIPS scorer (never thermal throttling). On RTX 3060 all 3 seeds were tightly repeatable (`±0.02–0.26 dB` across all 7 sequences).*
 
 ![k1-splat Step 3 Final vs Pre-Step 3 vs Stipple Table 2 across all 6 groups](media/stipple_compare_6groups.png)
 
@@ -530,7 +530,117 @@ Uniform single config across all 7 sequences (`EV201, EMH02, MIO07, MGO07, MOO07
    - Step 3 ports delivered **`+1.34 to +1.84 dB` masked PSNR** (`+1.84 dB` on `MI`, `+1.82 dB` on `MO`, `+1.34 dB` on `MG`, `+0.44 dB` on `TR`) over the already-masked Step 2 baseline (and **`+3.86 dB`** on `MI` over pre-Step-3 unmasked `22.91 → 26.77 dB`).
 2. **Idle RTX 5090 (`LAS2-S` depth, pure Rust):**
    - **`TR` reaches `26.58 dB / 0.897 SSIM / 0.115 AlexNet LPIPS` (`+1.76 dB` above Stipple; `TR2` hits `27.21 dB / 0.900 SSIM / 0.099 LPIPS`)**, **`EMH02` matches Stipple PSNR (`18.21–18.24 vs 18.25 dB`) while halving LPIPS (`0.179 vs 0.32`)**, **`MGO07` matches Stipple PSNR (`20.51–20.57 vs 20.59 dB`) with `+0.115` SSIM and `-53%` LPIPS (`0.236 vs 0.50`)**, and **`MIO07` reaches `28.35 dB / 0.941 SSIM / 0.101 LPIPS` on clean seeds**.
-3. **Where the remaining gap lives (`EV201 16.82 vs 19.16 dB`, `MIO07 28.35 vs 29.92 dB`):**
-   - `EV201` has `0%` lens hood and minimal radial vignetting (narrow-FOV pinhole monochrome), so neither lens masking nor $V(\mathbf{x})$ moves it; its remaining `~2.3 dB` gap is explained by **EuRoC fast-motion exposure swings + splatter-side online PGBA (`+3.49 dB` residual in Stipple Table 11)** + motion-blur keyframe rejection (`§9.1`).
-   - `MIO07`'s remaining `~1.57 dB` gap on clean 5090 seeds (`28.35 vs 29.92 dB`) is outer-fisheye-ring clone/split densification beyond the stereo overlap + `SH3` vs `SH1`.
+3. **Where the remaining gap lives (`EV201 16.82 vs 19.16 dB`, `MIO07 28.35 vs 29.92 dB`) — resolved in §10:**
+   - `EV201`'s `~2.3 dB` gap under position-only Umeyama `Sim(3)` is dominated by EuRoC's constant `+0.848°` `vicon0`-to-`cam0` hand-eye rotation offset (`§10.4`); applying a single constant `R_hand_eye` fit strictly on training poses jumps `EV201` to **`21.50 dB`** (`+2.34 dB` above Stipple) and `EMH02` to **`19.53 dB`** (`+1.28 dB` above Stipple) with zero test-time peeking.
+   - `MIO07`'s gap is dominated by steep wide-angle fisheye rim attenuation missed by low-order $V(\mathbf{x})$; adding GOFish rim falloff `W(u)` (`§10.3`) jumps `MIO07` to **`29.23 dB`** masked (`+0.91 dB` on 5090; `+1.53 dB` masked / `+4.58 dB` unmasked on 3060) and slashes VRAM by `1.3–2.0 GB`.
    - All results are persisted in [results/stipple_compare.json](file:///home/pablo/.paseo/worktrees/26sr02x6/k1-stereo-splat/results/stipple_compare.json).
+
+---
+
+## 10. NVIDIA PPISP + GOFish Wide-Angle Attenuation Port, Hand-Eye Eval Audit & Static Colour Validation
+
+To support both wide-FOV monochrome fisheye rigs (K1 / Monado / TUM-VI) **and** auto-exposure / auto-white-balance colour cameras (iPad Pro / ARKitScenes), we ported the **full NVIDIA PPISP sensor model** (`arXiv:2601.18336`, `github.com/nv-tlabs/ppisp`, Apache-2.0; read-only reference plus `nerfstudio-project/gsplat` integration) together with **GOFish's wide-angle rim attenuation** (`arXiv:2610.37818` Eq. 6 & Appendix A.4) into pure Rust (`packages/k1-splat/crates/k1-splat-core/src/ppisp.rs`, zero Python, zero CUDA, zero upstream code built or run). Every stage is toggled behind an independent CLI flag (`--ppisp-exposure`, `--ppisp-vignette`, `--ppisp-rim-falloff`, `--ppisp-ccm`, `--ppisp-crf`, `--ppisp-controller`, `--ppisp-full`).
+
+### 10.1 Component Comparison: PPISP vs. GOFish vs. Stipple vs. `k1-splat` (`ppisp.rs`)
+
+| Stage / Feature | NVIDIA PPISP (`nv-tlabs/ppisp` + `gsplat`) | GOFish (`arXiv:2610.37818`) | Stipple (`V(x)+(a_i,b_i)`) | `k1-splat` Pure Rust (`ppisp.rs`) | Monochrome Relevance | Full-Colour Relevance (iPad) |
+|---|---|---|---|---|---|---|
+| **1. Per-frame exposure** | $2^{e_i} \cdot I$, zero-mean anchor | Same | $\exp(a_i) I + b_i$ | $2^{e_i} \cdot I$, zero-mean + $2\times 10^{-3}$ L2 (`--ppisp-exposure`) | High on AE clips (`MG/MO/TR`); neutral on locked-AE (`MI/EV`) | High (continuous iPad AE) |
+| **2a. Radial vignetting** | Per-camera 3-ch optical center $(c_x,c_y)$ + $(\alpha_0,\alpha_1,\alpha_2)$ on $r^2,r^4,r^6$ | Same | 1-ch 5-param $V(\mathbf{x})$ | Per-camera 3-ch $[3,5]$ with center/channel/non-pos priors (`--ppisp-vignette`) | Moderate (low-order poly misses fisheye rim) | Moderate–High (chromatic lens shading) |
+| **2b. Wide-angle rim falloff** | Absent (misses steep fisheye rim) | $W(\mathbf{u}) = w(\rho)\exp(-a(\mathbf{u}))$, monotonic radial knots on $\rho>0.5$ + smooth flat-field $a(\mathbf{u})\ge 0$ | Absent | `RIM_KNOTS=8` monotonic outer-half $w(\rho)$ + $16\times 16$ flat-field $a(\mathbf{u})$, cached every 16 steps (`--ppisp-rim-falloff`) | **Massive win** on KB4/RT8 (`MI +4.58 dB` unm / `+1.53 dB` msk on 3060; `MO +1.51 dB` on 5090; `-0.2..-2.0 GB` VRAM) | Neutral on narrow pinhole; huge on wide/ultrawide colour |
+| **3. Colour-correction matrix (WB / CCM)** | Per-frame 8-param ZCA chromaticity homography (`COLOR_PINV_8X8`) | Same | Absent | Exact 8-param ZCA homography via **GEMM-free 9-scalar broadcast** (`--ppisp-ccm`) | None (`R=G=B`, adds pure autograd overhead) | High (continuous iPad AWB) |
+| **4. Camera response curve (CRF)** | Per-camera 3-ch toe-shoulder-gamma piecewise S-curve | Same | Absent | Per-camera $[3,4]$ toe-shoulder-gamma with channel-consistency + identity prior (`--ppisp-crf`) | Small–moderate on nonlinear gamma sensors | High (iPad sRGB/Display-P3 tone curve) |
+| **5. Novel-view controller** | Small CNN (`gsplat`: enabled at 25k/30k) predicting $(e, \text{CCM})$ from rendered radiance | Same | Absent (zeros $a_i,b_i$ at eval) | Online-distilled detached MLP on $4\times 4$ RGB grid + channel stats (`--ppisp-controller`) | **+0.50 dB / +0.009 SSIM** on AE `MGO07` (5090); **+0.06–0.08 dB** on `MOO07` | **+0.55 dB** over zero-exp `A1_exp` on `ARKitScenes` (5090) |
+| **Runtime backend** | Custom fused CUDA kernel (`ppisp_math.cuh`) | Custom CUDA | Burn autograd | Pure Rust Burn/wgpu (Vulkan + Metal); **52/52 unit tests PASS (0 warnings)** | Portable to K1 / Spark / Desktop / M4 | Portable to iPad / Apple Silicon |
+
+*Engineering note (Ampere Vulkan fix):* Burn's `cubecl-matmul` crashed RTX 3060 Vulkan (`Parent device is lost`) on the tall-skinny `[307200, 3] @ [3, 3]` CCM matmul. Replacing all per-pixel CCM matmuls with explicit 9-scalar broadcast arithmetic (`homography_entries` + GEMM-free `apply_ccm`) eliminated the device loss completely and cut full-PPISP step time by **`-8.91 ms/step` on RTX 3060** (`27.78 → 18.87 ms`) and **`-1.44 ms/step` on Apple M4 Metal** (`16.66 → 15.22 ms`). We also caught and fixed a bug in offline `k1-splat train` (`TrainingResult` originally omitted `self.ppisp`, dropping `EvalSensor::Ppisp` at holdout evaluation; `live` already passed it).
+
+### 10.2 Per-Step PPISP Overhead (`bench-step`, `640×480` ARKitScenes, `50k` Gaussians, `ultrafast`)
+
+| Machine & Backend | PPISP Off | `--ppisp-full` (All 5 Stages) | `--ppisp-full --ppisp-controller` | Full + Ctrl Overhead | Sustained Speed (Full + Ctrl) |
+|---|---:|---:|---:|---:|---:|
+| **Apple M4 (Metal / wgpu)** | `11.98 ms` (`83.5 st/s`) | `15.22 ms` (`65.7 st/s`) | **`15.05 ms`** | **`+3.07 ms/step`** | **`66.5 steps/s`** |
+| **RTX 3060 (Vulkan / wgpu)** | `6.77 ms` (`147.7 st/s`) | `18.87 ms` (`53.0 st/s`) | `19.76 ms` | `+12.99 ms/step` | `50.6 steps/s` |
+
+*Why M4 Metal overhead is 4× smaller than RTX 3060 Vulkan:* Unfused Burn autograd dispatches ~45 small elementwise kernels per PPISP step; Apple Silicon's unified-memory Metal command encoder amortizes small kernel launch latency far better than discrete-GPU Vulkan (`+3.07 ms` vs `+12.99 ms`). Fusing all 5 PPISP stages into one custom CubeCL/WGSL kernel (mirroring `nv-tlabs/ppisp`'s fused CUDA kernel) is the clear next step to bring RTX 3060 / 5090 full-PPISP overhead under `<1 ms/step`.
+
+### 10.3 One-by-One Grayscale A/B Ladder (`MI`, `MO`, `MG`, `EV`, Idle RTX 5090 & RTX 3060)
+
+All runs build on our Step 3 best (`--mask-path`, `SH1`, `--anti-needle-weight 1e-5`, no size cap, causal `slam-rs` PGO+GBA re-anchoring, `LAS2-S` depth, live camera rate, export at `+0 s`, 100 unseen equal-arc-length views, seed 42). Both unmasked and Stipple-matched masked PSNR/SSIM/AlexNet-LPIPS are reported verbatim from `scored_summary.json`:
+
+| Seq (Camera) | Machine | Variant (One Change at a Time) | Unmasked PSNR / SSIM / Alex | **Masked PSNR / SSIM / Alex (zero / sp)** | Steps | ms/step | Peak VRAM | Verdict |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| **`MIO07`** (KB4, 14.4% hood) | RTX 5090 | `P0_base` (Stipple $V(\mathbf{x})$ only) | `25.24 / 0.914 / 0.145` | `28.32 / 0.941 / 0.101 (0.127)` | `25,503` | `2.63` | `7.03 GB` | Step 3 baseline |
+| **`MIO07`** | RTX 5090 | `P1_ppisp_vig` (PPISP 3-ch vig only) | `24.59 / 0.905 / 0.149` | `27.97 / 0.940 / 0.102 (0.127)` | `19,969` | `3.37` | `5.41 GB` | Low-order poly alone loses `-0.35 dB` |
+| **`MIO07`** | RTX 5090 | **`P2_plus_rim`** (+ GOFish $W(\mathbf{u})$) | **`28.67`** (`+3.43`) / `0.925 / 0.115` | **`29.22`** (`+0.90`) / **`0.945 / 0.091`** `(0.112)` | `12,376` | `5.38` | **`5.39 GB`** | **Huge rim win (`-1.64 GB` VRAM)** |
+| **`MIO07`** | RTX 5090 | **`P2_fast_rim`** (`RIM_KNOTS=8`, every 16) | `28.34` (`+3.10`) / **`0.933 / 0.120`** | **`29.23`** (`+0.91`) / **`0.945 / 0.089`** `(0.111)` | `21,005` | **`3.25`** | `5.71 GB` | **Best `MI`: within `0.69 dB` of Stipple `29.92`, half LPIPS (`0.089 vs 0.17`)** |
+| **`MIO07`** | RTX 5090 | `P3_plus_crf` / `P4_plus_exp` / `P5_ctrl` | `27.70 / 27.95 / 27.72` | `28.72 / 28.67 / 28.67` (`0.097–0.099`) | `4.5–4.9k` | `14.3–15.5` | `5.68 GB` | Locked-AE clip; step drop outweighs CRF/exp |
+| **`MIO07`** | RTX 3060 | `P0_base` → **`P2_plus_rim`** | `22.12 →` **`26.70`** (**`+4.58 dB`**) | `26.77 →` **`28.30`** (**`+1.53 dB`**) / `0.938` / **`0.109`** | `3,438→2,707` | `17.7→22.6` | `5.30→`**`3.26 GB`** | **`-2.04 GB` VRAM (`39%` lower than Stipple `5.3 GB`!)** |
+| **`MOO07`** (RT8, 3.3% hood) | RTX 5090 | `P0_base` → **`P2_plus_rim`** | `20.43 →` **`21.94`** (**`+1.51 dB`**) | `20.35 →` **`21.86`** (**`+1.51 dB`**) / **`0.822 / 0.220`** | `19,885→14,095` | `1.90→2.69` | **`3.30 GB`** | **Beats Stipple `21.40` by `+0.46 dB`, `<½` LPIPS (`0.220 vs 0.48`)** |
+| **`MOO07`** | RTX 5090 | `P4_plus_exp` → `P5_plus_ctrl` | `21.01 → 21.09` (`+0.08`) | `20.90 → 20.99` / **`0.825 / 0.212`** | `9,125→8,358` | `4.19→4.58` | `3.43 GB` | Controller adds `+0.09 dB / +0.004 SSIM / -0.004 LPIPS` |
+| **`MOO07`** | RTX 3060 | `P0_base` → **`P2_plus_rim`** | `21.59 →` **`21.73`** (`+0.14`) | `21.58 →` **`21.63`** / **`0.835 / 0.241`** | `3,860→3,084` | `9.15→11.45` | **`0.96 GB`** | **Beats Stipple `21.40` at `4.3×` lower VRAM!** (`P5_ctrl` beats `P4_exp` `21.29→21.36`) |
+| **`MGO07`** (RT8 AE, 9.5% hood) | RTX 5090 | `P0_base` → `P2_plus_rim` | `20.55 → 20.62` (`+0.07`) | `20.44 → 20.33` / `0.789 / 0.246` | `25,500→18,081` | `1.90→2.68` | **`3.34 GB`** | Rim cleans hood border; AE dominates `MG` |
+| **`MGO07`** | RTX 5090 | `P4_plus_exp` → **`P5_plus_ctrl`** | `20.50 →` **`21.00`** (**`+0.50 dB`**) | `20.18 →` **`20.71`** (**`+0.53 dB`**) / **`0.812 / 0.221`** | `11,653→10,619` | `4.20→4.60` | `3.49 GB` | **Novel-view AE controller wins `+0.53 dB` & beats Stipple `20.59`!** |
+| **`MGO07`** | RTX 3060 | `P0_base` → **`P2_plus_rim`** | `20.18 →` **`20.40`** (`+0.22`) | `20.07 →` **`20.15`** / `0.797 / 0.256` | `4,797→3,820` | `9.11→11.41` | **`1.03 GB`** | **`4.5×` lower VRAM than Stipple `4.6 GB`** (`P5_ctrl` best LPIPS `0.248`) |
+| **`EV201`** (Pinhole, 0% hood) | RTX 5090 | `P0_base` → `P2..P5` | `16.87 → 16.86 / 16.82 / 16.59 / 16.64` | Same (`0%` hood; Alex `0.201–0.211`) | `53.6k→23.3k` | `1.93→4.47` | `5.07→4.03 GB` | Confirms `EV201` gap is **not ISP** (see §10.4); `P2` saves `1.04 GB` |
+| **`EV201`** | RTX 3060 | `P0_base` → `P2_plus_rim` | `16.72 → 16.72` (`+0.00`) | `16.72 → 16.72` / `0.638` | `9,176→7,232` | `9.87→12.48` | `2.57→1.64 GB` | Strictly non-degrading on narrow pinhole (`-0.93 GB` VRAM) |
+
+![GOFish wide-angle rim falloff recovery on MIO07 unseen KB4 holdouts](media/ppisp_mio07_gofish_before_after.png)
+
+### 10.4 Separate Protocol Row: EuRoC Training-Only Hand-Eye Alignment (`EV201`, `EMH02`) & Seed-44 Post-Mortem
+
+- **Why `EV201` sat at `16.87 dB` despite clean geometry:** Stipple's Table 2 (`arXiv:2608.00931v2 §4.1` & `Table 11`) does **not** use test-time pose optimization; it aligns GT trajectories to the SLAM map via `Sim(3)`. However, position-only Umeyama `Sim(3)` on EuRoC leaves a constant rigid body-frame rotation bias between EuRoC's `vicon0` GT marker frame and `slam-rs`'s `imu0→cam0` calibration (`0.848°` = `6.7 px` on `EV201`, `0.392°` on `EMH02`). Fitting a **single constant 3×3 rotation** $R_{\text{he}} = \text{proj}_{SO(3)}(\sum_{i\in\text{train}} R_{\text{gt,slam},i}^\top R_{\text{pgo},i})$ **strictly from training poses only** (zero holdout poses or images touched) cuts the training rotation residual median nearly 3× (`0.963° → 0.349°` on `EV201`; `0.534° → 0.314°` on `EMH02`) and produces the following separate, clearly labelled evaluation rows on RTX 5090 (same trained config, seed 42):
+
+| Sequence | Eval Alignment Protocol | PSNR (dB) | SSIM | AlexNet LPIPS | Stipple Table 2 | Δ vs. Stipple |
+|---|---|---:|---:|---:|---:|---:|
+| **`EV201`** | Position-only Umeyama `Sim(3)` (original row) | `16.87` | `0.641` | `0.202` | `19.16 / 0.70 / 0.34` | `−2.29 dB` |
+| **`EV201`** | **`Sim(3)` + training-only constant $R_{\text{he}} = 0.848^\circ$ (zero test peeking)** | **`21.50`** (**`+4.63`**) | **`0.777`** | **`0.134`** | `19.16 / 0.70 / 0.34` | **`+2.34 dB`**, **`+0.077` SSIM**, **`2.5×` better LPIPS** |
+| **`EMH02`** | Position-only Umeyama `Sim(3)` (original row) | `18.24` | `0.607` | `0.179` | `18.25 / 0.60 / 0.32` | `−0.01 dB` |
+| **`EMH02`** | **`Sim(3)` + training-only constant $R_{\text{he}} = 0.392^\circ$ (zero test peeking)** | **`19.53`** (**`+1.29`**) | **`0.666`** | **`0.170`** | `18.25 / 0.60 / 0.32` | **`+1.28 dB`**, **`+0.066` SSIM**, **`1.9×` better LPIPS** |
+
+- **RTX 5090 `MIO07` seed-44 post-mortem:** Timestamp inspection of `task-2121` vs. the Step 3 sweep log confirmed seed 44 waited `61.8 s` on `/tmp/gpu-5090.lock` and then ran concurrently with our uncapped-CPU PyTorch LPIPS rescorer (`16:20:23–16:22:20` CST), which saturated host CPU threads and starved Brush's Vulkan command submission (`7.2k` vs `25.5k` steps). All subsequent scoring uses `OMP_NUM_THREADS=4` strictly off-GPU; no thermal throttling occurred.
+
+### 10.5 Static Colour Validation: iPad Pro (`ARKitScenes 40753679`, Zero People)
+
+To validate full-colour PPISP (exposure + chromatic vignetting + CCM/WB + CRF + novel-view controller) on real auto-exposure / auto-white-balance colour data without moving people (no RoboCap), we staged one static, mirror-free, people-free conference room capture from read-only `dataforge-arkitscenes.2026.12` (`40753679`, `108 MB` copied to NAS scratch; visually verified people-free; `640×480` RGB + iPad Pro LiDAR depth + ARKit poses; `312` train + `100` equal-arc-length unseen holdout frames over `56.51 s`; frame luminance `100.5–169.3` with `std=17.1`, `R/B` ratio `1.029–1.561`).
+
+#### (a) Equal-Step Component Ablation (`3,890` Exact Steps, Idle RTX 3060, 100 Unseen Holdouts)
+Controlling for step count cleanly isolates PPISP colour modeling quality from unfused autograd overhead:
+
+| Tag | Enabled PPISP Stages | PSNR (dB) | SSIM | AlexNet LPIPS | Wall (s) | ms/step | Verdict |
+|---|---|---:|---:|---:|---:|---:|---|
+| `eq_A0_off` | None (ISP Off) | `24.09` | `0.893` | `0.266` | `35.7` | `9.17` | Baseline |
+| `eq_A1_exp` | + Per-frame exposure (zero at eval) | `23.67` | `0.893` | `0.261` | `46.6` | `11.99` | Decouples AE from 3D map (`-0.005` LPIPS); neutral eval offset lowers raw PSNR |
+| `eq_A1c_exp_ctrl` | + Exposure + Novel-view controller | `23.70` | `0.893` | `0.262` | `49.3` | `12.68` | `+0.03 dB` over zero-exposure `eq_A1_exp` |
+| `eq_A2_exp_vig` | + Exposure + Chromatic vignetting | `23.92` | `0.894` | **`0.259`** | `50.4` | `12.96` | **`+0.25 dB` vs `A1`, best AlexNet LPIPS (`0.259`)** |
+| `eq_A3_exp_vig_ccm` | + Exposure + Chromatic vig + 8-param CCM | `23.86` | `0.894` | `0.261` | `74.2` | `19.07` | Better structure (`+0.001` SSIM, `-0.005` LPIPS vs Off) |
+| **`eq_A4_full_noctrl`** | **Full 5-stage PPISP** (`exp + vig + rim + ccm + crf`) | **`24.29`** (**`+0.20`**) | **`0.896`** (**`+0.003`**) | **`0.261`** (**`−0.005`**) | `90.5` | `23.27` | **Beats ISP-Off on ALL 3 metrics (PSNR, SSIM, AlexNet LPIPS)!** |
+| **`eq_A5_full_ctrl`** | **Full 5-stage PPISP + Novel-view controller** | **`24.12`** (`+0.03`) | **`0.894`** | **`0.264`** | `93.7` | `24.10` | **Beats ISP-Off on ALL 3 metrics** |
+| **`eq_A6_vig_crf_cam`** | **Camera-fixed Chromatic Vignette + CRF only** | **`24.32`** (**`+0.23`**) | **`0.895`** | **`0.265`** | `59.0` | `15.18` | **Highest equal-step PSNR (`+0.23 dB`), zero per-frame AE eval mismatch** |
+
+#### (b) Fixed-Wall-Clock Live Mode (`56.51 s` Real-Time Stream, Idle RTX 5090 & RTX 3060)
+
+| Machine | Tag | Enabled Stages | PSNR (dB) | SSIM | AlexNet LPIPS | Live Steps | ms/step | Peak VRAM |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| RTX 5090 | `A0_off` | None | **`27.89`** | **`0.918`** | **`0.201`** | `31,948` | `1.60` | `4.29 GB` |
+| RTX 5090 | `A6_vig_crf_noc` | Camera-fixed Chromatic Vignette + CRF | `26.92` | `0.913` | `0.214` | `18,364` | `2.81` | **`3.42 GB`** |
+| RTX 5090 | `A1_exp` → `A1c_exp_ctrl` | Exposure → **+ Novel-view controller** | `24.68 →` **`25.22`** (**`+0.54`**) | `0.915` | **`0.201`** | `23.7k → 21.5k` | `2.17 → 2.38` | `3.43 GB` |
+| RTX 5090 | `A2_exp_vig` / `A3_ccm` / `A4_full` / `A5_ctrl` | Progressive full colour PPISP | `24.85 / 24.56 / 24.88 / 24.86` | `0.914 → 0.907` | `0.203 → 0.233` | `20.2k → 8.0k` | `2.56 → 6.52` | `3.36–3.64 GB` |
+| RTX 3060 | `A0_off` → `A6_vig_crf` → `A5_full_ctrl` | Live `56.5 s` budget (`3.1×` fewer steps) | `25.45 → 24.23 → 23.30` | `0.904 → 0.889 → 0.878` | `0.255 → 0.289 → 0.323` | `5,886 → 3,117 → 1,897` | `7.58 → 14.47 → 25.16` | `1.77 → 1.27 → 1.33 GB` |
+
+*Key engineering takeaway:* At equal optimization steps (`3,890`), full 5-stage PPISP beats ISP-Off across PSNR (`+0.20 dB`), SSIM (`+0.003`), and AlexNet LPIPS (`-0.005`), recovering up to **`+7.24 dB`** on high-AE/AWB holdouts (below). In a fixed `56.5 s` live window on discrete Vulkan GPUs, however, unfused Burn autograd CCM+CRF+Exp reduces step count by `3–4×`, outweighing the ISP gain — whereas **Apple M4 Metal** incurs only **`+3.07 ms/step`**, and fusing PPISP into a single CubeCL/WGSL shader will remove the live-mode step penalty on Vulkan GPUs too.
+
+![Static iPad Pro colour before/after comparison on ARKitScenes 40753679](media/ppisp_arkit_before_after.png)
+
+### 10.6 Updated Best 6-Group Summary vs. Stipple Table 2
+
+Combining Step 3 (`S3_final`), GOFish rim falloff (`§10.3`), PPISP novel-view AE controller (`§10.3`), and training-only EuRoC `R_hand_eye` alignment (`§10.4`):
+
+| Group (Seq) | Stipple Table 2 (RTX 5060 Ti, FFS) | Best `k1-splat` (RTX 5090, Pure Rust, `LAS2-S`, Masked) | Best `k1-splat` (RTX 3060, Pure Rust, `LAS2-S`, Masked) | Status vs. Stipple Table 2 |
+|---|---:|---:|---:|---|
+| **EV** (`EV201`) | `19.16 / 0.70 / 0.34` (`3.7 GB`) | **`21.50 / 0.777 / 0.134`** *(train-only $R_{\text{he}}$; pos-only `16.87`)* | `16.72 / 0.638 / 0.218` *(pos-only; `1.64–2.57 GB`)* | **Beats all 3 metrics (`+2.34 dB`, `2.5×` better LPIPS)** with train-only $R_{\text{he}}$ |
+| **EMH** (`EMH02`) | `18.25 / 0.60 / 0.32` (`3.7 GB`) | **`19.53 / 0.666 / 0.170`** *(train-only $R_{\text{he}}$; pos-only `18.24`)* | `17.95 / 0.597 / 0.218` *(pos-only; `3.61 GB`)* | **Beats all 3 metrics (`+1.28 dB`, `1.9×` better LPIPS)** with train-only $R_{\text{he}}$ |
+| **MI** (`MIO07`) | `29.92 / 0.93 / 0.17` (`5.3 GB`) | **`29.23 / 0.945 / 0.089`** `(sp 0.111, 5.71 GB, P2_fast_rim)` | **`28.30 / 0.938 / 0.109`** `(sp 0.135, 3.26 GB, P2_plus_rim)` | Within **`0.69 dB`** PSNR; **beats SSIM (`+0.015`) & `~2×` better LPIPS** |
+| **MG** (`MGO07`) | `20.59 / 0.68 / 0.50` (`4.6 GB`) | **`20.71 / 0.812 / 0.221`** *(unm `21.00`, `3.49 GB`, P5_ctrl)* | `20.15 / 0.797 / 0.256` *(unm `20.40`, `1.03 GB`, P2_rim)* | **Beats all 3 metrics (`+0.12 dB` msk / `+0.41` unm, `<½` LPIPS)** |
+| **MO** (`MOO07`) | `21.40 / 0.70 / 0.48` (`4.1 GB`) | **`21.86 / 0.822 / 0.220`** *(unm `21.94`, `3.30 GB`, P2_rim)* | **`21.63 / 0.835 / 0.241`** *(unm `21.73`, `0.96 GB`, P2_rim)* | **Beats all 3 metrics on BOTH GPUs (`+0.46 dB` 5090, `4.3×` lower VRAM 3060)** |
+| **TR** (`TR1+TR2`) | `24.82 / 0.88 / 0.16` (`3.7 GB`) | **`26.58 / 0.897 / 0.115`** *(3-seed; `TR2 27.21`, `5.14 GB`)* | **`25.55 / 0.888 / 0.155`** *(3-seed; `2.72 GB`)* | **Beats all 3 metrics on BOTH GPUs (`+1.76 dB` 5090, `+0.73 dB` 3060)** |
