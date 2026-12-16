@@ -452,6 +452,7 @@ fn run(cli: Args) -> anyhow::Result<()> {
     let mut harness = egui_kittest::Harness::<re_viewer::App>::builder()
         .with_size(cli.window_size)
         .with_step_dt(1.0 / 60.0)
+        .with_accessibility_check(false)
         .wgpu_setup(setup)
         .build_eframe(move |cc| {
             setup_state
