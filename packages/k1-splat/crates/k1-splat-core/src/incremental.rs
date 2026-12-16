@@ -2,26 +2,28 @@
 use crate::{
     camera::build_brush_camera,
     dataset::{DatasetManifest, LoadedFrame, load_frame},
-    fast_train::{
-        Density, FastTrainPreset, StbnMask, masked_image_loss_with_alpha, morton_sort_permutation,
-    },
+    fast_train::{Density, FastTrainPreset, StbnMask, morton_sort_permutation},
     photometric::{PhotometricMode, PhotometricModel},
     pose_opt::PoseRefiner,
     ppisp::{PpispConfig, PpispModel},
-    seeding::{Occupancy, Seed, seed, seed_with_stride_and_mask, warp_depth_to_raw_inv_depth},
+    seeding::{
+        Occupancy, Seed, SeedRays, seed, seed_with_stride_and_mask, warp_depth_to_raw_inv_depth,
+    },
     thermal::{ThermalBand, ThermalBudgetConfig, ThermalGovernor, read_gpu_temp_c},
 };
 use anyhow::{Context, Result, ensure};
 use brush_render::{
-    AlphaMode, TextureMode,
+    TextureMode,
     camera::Camera,
     gaussian_splats::{SplatRenderMode, Splats},
     render_splats,
     shaders::SH_C0,
 };
+#[cfg(test)]
+use burn::optim::{AdamConfig, Optimizer};
 use burn::{
     module::{Module, Param, ParamId},
-    optim::{Adam, AdamConfig, AdamState, Optimizer},
+    optim::{AdamState, AdaptiveMomentumState},
     tensor::{Device, Gradients, Int, Tensor, TensorData, s},
 };
 use glam::{Mat4, Quat, UVec2, Vec3, uvec2};
@@ -35,6 +37,7 @@ use std::{
 
 #[derive(Clone, Serialize)]
 pub struct IncrementalConfig {
+    pub schedule: crate::fast_schedule::FastSchedule,
     pub prune: bool,
     pub max_steps: Option<usize>,
     pub eval_every_steps: usize,
@@ -42,6 +45,7 @@ pub struct IncrementalConfig {
     pub preset: Option<FastTrainPreset>,
     pub pixel_density: f32,
     pub ssim_weight: f32,
+    pub ssim_every: usize,
     pub use_morton: bool,
     pub morton_every_batches: usize,
     pub use_pyramid: bool,
@@ -73,10 +77,12 @@ pub struct IncrementalConfig {
     pub post_seed_steps: usize,
     pub post_prune_steps: usize,
     pub lambda_aniso: f32,
+    pub profile_stages: bool,
 }
 impl Default for IncrementalConfig {
     fn default() -> Self {
         Self {
+            schedule: Default::default(),
             prune: true,
             max_steps: None,
             eval_every_steps: 0,
@@ -84,6 +90,7 @@ impl Default for IncrementalConfig {
             preset: None,
             pixel_density: 1.,
             ssim_weight: 0.2,
+            ssim_every: 1,
             use_morton: false,
             morton_every_batches: 1,
             use_pyramid: false,
@@ -115,6 +122,7 @@ impl Default for IncrementalConfig {
             post_seed_steps: 12,
             post_prune_steps: 24,
             lambda_aniso: 0.001,
+            profile_stages: false,
         }
     }
 }
@@ -254,6 +262,15 @@ impl<'a> Run<'a> {
     }
 }
 
+pub(crate) fn pack_pixels(rgb: &[u8], w: u32, h: u32, mask: Option<&[u8]>) -> TensorData {
+    let pixels = rgb
+        .chunks_exact(3)
+        .enumerate()
+        .map(|(i, p)| i32::from_le_bytes([p[0], p[1], p[2], mask.map_or(255, |m| m[i])]))
+        .collect::<Vec<_>>();
+    TensorData::new(pixels, [h as usize, w as usize])
+}
+
 struct View {
     frame_id: u32,
     position: Vec3,
@@ -269,9 +286,10 @@ impl View {
     fn new(
         m: &DatasetManifest,
         frame: &LoadedFrame,
+        packed: Option<TensorData>,
         pyramid: bool,
         lens_mask: Option<&[u8]>,
-        want_depth: bool,
+        depth_rays: Option<&SeedRays>,
         device: &Device,
     ) -> Result<Self> {
         ensure!(
@@ -286,25 +304,10 @@ impl View {
             (frame.depth_width, frame.depth_height) == depth_size,
             "depth dimensions inconsistent with calibration"
         );
-        let pack_rgb_or_rgba = |rgb_buf: &[u8], w: u32, h: u32, mask: Option<&[u8]>| -> Result<Tensor<2, Int>> {
-            let dyn_img: image::DynamicImage = if let Some(mask) = mask {
-                let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-                for (px, &a) in rgb_buf.chunks_exact(3).zip(mask.iter()) {
-                    rgba.extend_from_slice(&[px[0], px[1], px[2], a]);
-                }
-                image::RgbaImage::from_raw(w, h, rgba)
-                    .context("invalid RGBA buffer")?
-                    .into()
-            } else {
-                image::RgbImage::from_raw(w, h, rgb_buf.to_vec())
-                    .context("invalid RGB buffer")?
-                    .into()
-            };
-            let (packed, _) =
-                brush_dataset::scene::view_to_packed_data(dyn_img, AlphaMode::Masked);
-            Ok(Tensor::from_data(packed, device))
-        };
-        let gt = pack_rgb_or_rgba(&frame.rgb, m.width, m.height, lens_mask)?;
+        let gt = Tensor::from_data(
+            packed.unwrap_or_else(|| pack_pixels(&frame.rgb, m.width, m.height, lens_mask)),
+            device,
+        );
         let half = if pyramid {
             let rgb = image::RgbImage::from_raw(m.width, m.height, frame.rgb.clone())
                 .context("invalid RGB buffer")?;
@@ -315,8 +318,8 @@ impl View {
                 image::imageops::FilterType::Triangle,
             );
             let half_mask = lens_mask.map(|lm| {
-                let mask_img = image::GrayImage::from_raw(m.width, m.height, lm.to_vec())
-                    .expect("valid mask");
+                let mask_img =
+                    image::GrayImage::from_raw(m.width, m.height, lm.to_vec()).expect("valid mask");
                 image::imageops::resize(
                     &mask_img,
                     m.width / 2,
@@ -325,17 +328,20 @@ impl View {
                 )
                 .into_raw()
             });
-            Some(pack_rgb_or_rgba(
-                resized.as_raw(),
-                m.width / 2,
-                m.height / 2,
-                half_mask.as_deref(),
-            )?)
+            Some(Tensor::from_data(
+                pack_pixels(
+                    resized.as_raw(),
+                    m.width / 2,
+                    m.height / 2,
+                    half_mask.as_deref(),
+                ),
+                device,
+            ))
         } else {
             None
         };
-        let inv_depth = if want_depth {
-            let inv = warp_depth_to_raw_inv_depth(m, frame, lens_mask);
+        let inv_depth = if let Some(rays) = depth_rays {
+            let inv = warp_depth_to_raw_inv_depth(rays, frame, lens_mask);
             Some(Tensor::<2>::from_data(
                 TensorData::new(inv, [m.height as usize, m.width as usize]),
                 device,
@@ -463,27 +469,34 @@ impl<const D: usize> Slots<D> {
             m.moment_2 = change(m.moment_2.clone(), true);
         }
     }
-    fn step(
+    fn take(
+        &mut self,
+        param: &Param<Tensor<D>>,
+        grads: &mut Gradients,
+    ) -> (usize, crate::splat_adam::Input<D>) {
+        let t = param.val();
+        let grad = t.grad_remove(grads).expect("missing splat gradient");
+        let value = t.inner();
+        let (time, first, second) = if let Some(state) = self.0.take() {
+            let m = state.momentum;
+            (m.time + 1, m.moment_1, m.moment_2)
+        } else {
+            (1, Tensor::zeros_like(&value), Tensor::zeros_like(&value))
+        };
+        (time, (value, first, second, grad))
+    }
+    fn put(
         &mut self,
         param: &mut Param<Tensor<D>>,
-        adam: &Adam,
-        grads: &mut Gradients,
-        lr: f64,
-        scale: Option<Tensor<D>>,
+        time: usize,
+        (value, first, second): crate::splat_adam::State<D>,
     ) {
-        *param = param.clone().map(|t| {
-            let grad = t.grad_remove(grads).expect("missing splat gradient");
-            let value = t.inner();
-            // Adam on zeros yields the signed update for per-column scaling.
-            let (update, state) = adam.step(lr, value.zeros_like(), grad, self.0.take());
-            self.0 = state;
-            let delta = if let Some(scale) = scale {
-                update * scale
-            } else {
-                update
-            };
-            Tensor::from_inner(value + delta).require_grad()
-        });
+        self.0 = Some(AdamState::new(AdaptiveMomentumState::new(
+            time, first, second,
+        )));
+        *param = param
+            .clone()
+            .map(|_| Tensor::from_inner(value).require_grad());
     }
 }
 
@@ -501,6 +514,7 @@ impl Map {
         seeds: Vec<Seed>,
         batch: usize,
         degree: u32,
+        wide: bool,
         device: &Device,
     ) {
         let n = seeds.len();
@@ -510,9 +524,12 @@ impl Map {
         let new = Splats::from_raw(
             seeds.iter().flat_map(|s| s.mean.to_array()).collect(),
             [1., 0., 0., 0.].repeat(n),
-            seeds.iter().flat_map(|s| [s.log_scale; 3]).collect(),
+            seeds
+                .iter()
+                .flat_map(|s| [s.log_scale + if wide { 1.8_f32.ln() } else { 0. }; 3])
+                .collect(),
             seeds.iter().flat_map(|s| s.dc.to_array()).collect(),
-            vec![0.; n],
+            vec![if wide { 0.8473 } else { 0. }; n],
             SplatRenderMode::Default,
             device,
         )
@@ -559,16 +576,17 @@ impl Map {
                 .await?
                 .try_into_vec::<f32>()?;
             indices.retain(|&i| {
-                alpha[i] >= 0.01
-                    || protect_since_batch.is_some_and(|b| self.born_batch[i] >= b)
+                alpha[i] >= 0.01 || protect_since_batch.is_some_and(|b| self.born_batch[i] >= b)
             });
             ensure!(!indices.is_empty(), "all splats transparent");
             if indices.len() > budget {
                 if let Some(b_min) = protect_since_batch {
-                    let (mut fresh, mut old): (Vec<_>, Vec<_>) =
-                        indices.into_iter().partition(|&i| self.born_batch[i] >= b_min);
+                    let (mut fresh, mut old): (Vec<_>, Vec<_>) = indices
+                        .into_iter()
+                        .partition(|&i| self.born_batch[i] >= b_min);
                     if fresh.len() >= budget {
-                        fresh.select_nth_unstable_by(budget, |&a, &b| alpha[b].total_cmp(&alpha[a]));
+                        fresh
+                            .select_nth_unstable_by(budget, |&a, &b| alpha[b].total_cmp(&alpha[a]));
                         fresh.truncate(budget);
                         indices = fresh;
                     } else {
@@ -624,7 +642,7 @@ impl Map {
     }
 }
 
-/// Stage boundaries on the synchronized stream clock, excluding evaluation.
+/// Host stage boundaries on the stream clock, excluding evaluation.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Admission {
     pub start: Duration,
@@ -656,29 +674,86 @@ fn live_replay_index(step: usize, views: usize) -> usize {
     ((phase as u128 * views as u128) >> 64) as usize
 }
 
+#[derive(Clone, Default, Serialize)]
+pub struct StageProfile {
+    pub steps_profiled: usize,
+    pub render_fwd_ms: f64,
+    pub ppisp_fwd_ms: f64,
+    pub loss_fwd_ms: f64,
+    pub reg_fwd_ms: f64,
+    pub backward_ms: f64,
+    pub ppisp_opt_ms: f64,
+    pub splat_opt_ms: f64,
+    pub total_step_ms: f64,
+}
+
+#[derive(Default)]
+struct StageAccum {
+    steps: usize,
+    render_fwd_s: f64,
+    ppisp_fwd_s: f64,
+    loss_fwd_s: f64,
+    reg_fwd_s: f64,
+    backward_s: f64,
+    ppisp_opt_s: f64,
+    splat_opt_s: f64,
+    total_s: f64,
+}
+
+impl StageAccum {
+    fn summarize(&self) -> Option<StageProfile> {
+        if self.steps == 0 {
+            return None;
+        }
+        let inv = 1000.0 / self.steps as f64;
+        Some(StageProfile {
+            steps_profiled: self.steps,
+            render_fwd_ms: self.render_fwd_s * inv,
+            ppisp_fwd_ms: self.ppisp_fwd_s * inv,
+            loss_fwd_ms: self.loss_fwd_s * inv,
+            reg_fwd_ms: self.reg_fwd_s * inv,
+            backward_ms: self.backward_s * inv,
+            ppisp_opt_ms: self.ppisp_opt_s * inv,
+            splat_opt_ms: self.splat_opt_s * inv,
+            total_step_ms: self.total_s * inv,
+        })
+    }
+}
+
 pub struct IncrementalTrainer {
+    train_count: usize,
+    losses: Vec<f32>,
+    polish: Option<StbnMask>,
     batches: usize,
     live_replays: usize,
+    last_seed_step: usize,
     config: IncrementalConfig,
     device: Device,
-    adam: Adam,
+    mean_columns: Tensor<2>,
+    fast_rot_scale: Tensor<2>,
     lr: Tensor<2>,
     map: Option<Map>,
     views: Vec<View>,
     masks: [Option<StbnMask>; 2],
-    dense_lens_mask: Option<Tensor<3>>,
-    lens_mask: Option<Vec<u8>>,
+    pub(crate) lens_mask: Option<Vec<u8>>,
+    rays: Option<SeedRays>,
+    depth_rays: Option<SeedRays>,
+    occupancy: Option<(usize, Occupancy)>,
     photometric: Option<PhotometricModel>,
     ppisp: Option<PpispModel>,
     pose_refiner: Option<PoseRefiner>,
     thermal: Option<ThermalSchedule>,
     rng: StdRng,
     pub(crate) steps: usize,
-    pub(crate) step_seconds: f64,
     peak: usize,
+    stage_accum: StageAccum,
 }
 impl IncrementalTrainer {
     pub fn new(config: IncrementalConfig, device: Device) -> Result<Self> {
+        let mut config = config;
+        if config.schedule.lean_map {
+            config.max_gaussians = config.max_gaussians.saturating_mul(7) / 10;
+        }
         ensure!(
             config.max_gaussians > 0
                 && config.max_gaussians <= i32::MAX as usize
@@ -686,6 +761,7 @@ impl IncrementalTrainer {
                 && config.max_steps != Some(0)
                 && config.target_psnr.iter().all(|x| x.is_finite())
                 && matches!(config.pixel_density, 0.25 | 0.5 | 1.)
+                && config.ssim_every > 0
                 && (0.0..=1.0).contains(&config.ssim_weight)
                 && config
                     .thermal_duty
@@ -698,10 +774,18 @@ impl IncrementalTrainer {
                 && config.max_seed_per_anchor > 0,
             "invalid incremental config"
         );
+        let (mean, rot, scale) = if config.lr_schedule {
+            (0., 0.0015, 0.005)
+        } else {
+            (0.001, 0.003, 0.015)
+        };
         let lr = Tensor::from_floats(
-            [[
-                0.001, 0.001, 0.001, 0.003, 0.003, 0.003, 0.003, 0.015, 0.015, 0.015,
-            ]],
+            [[mean, mean, mean, rot, rot, rot, rot, scale, scale, scale]],
+            &device,
+        );
+        let mean_columns = Tensor::from_floats([[1., 1., 1., 0., 0., 0., 0., 0., 0., 0.]], &device);
+        let fast_rot_scale = Tensor::from_floats(
+            [[0., 0., 0., 0.003, 0.003, 0.003, 0.003, 0.015, 0.015, 0.015]],
             &device,
         );
         let thermal = config.thermal_duty.map(|duty| ThermalSchedule {
@@ -718,46 +802,46 @@ impl IncrementalTrainer {
         let seed = config.seed;
         Ok(Self {
             batches: 0,
+            train_count: 1,
+            losses: vec![],
+            polish: None,
             live_replays: 0,
+            last_seed_step: 0,
             thermal,
             masks: [None, None],
-            dense_lens_mask: None,
             lens_mask: None,
+            rays: None,
+            depth_rays: None,
+            occupancy: None,
             photometric: None,
             ppisp: None,
             pose_refiner: None,
             config,
             device,
-            adam: AdamConfig::new().with_epsilon(1e-10).build(),
+            mean_columns,
+            fast_rot_scale,
             lr,
             map: None,
             views: vec![],
             rng: StdRng::seed_from_u64(seed),
             steps: 0,
-            step_seconds: 0.,
             peak: 0,
+            stage_accum: StageAccum::default(),
         })
     }
     fn init_masks(&mut self, size: UVec2) {
+        if self.config.schedule.stbn_polish && self.config.pixel_density == 0.25 {
+            self.polish = Some(StbnMask::new_with_lens_mask(
+                size,
+                Density::Half,
+                self.lens_mask.as_deref(),
+                &self.device,
+            ));
+        }
         let density = match self.config.pixel_density {
             0.25 => Density::Quarter,
             0.5 => Density::Half,
-            _ => {
-                if let Some(lm) = &self.lens_mask {
-                    let (w, h) = (size.x as usize, size.y as usize);
-                    let valid = lm.iter().filter(|&&v| v > 0).count().max(1);
-                    let scale = (w * h) as f32 / valid as f32;
-                    let weights: Vec<f32> = lm
-                        .iter()
-                        .map(|&v| if v > 0 { scale } else { 0.0 })
-                        .collect();
-                    self.dense_lens_mask = Some(Tensor::from_data(
-                        TensorData::new(weights, [h, w, 1]),
-                        &self.device,
-                    ));
-                }
-                return;
-            }
+            _ => Density::Full,
         };
         self.masks[0] = Some(StbnMask::new_with_lens_mask(
             size,
@@ -765,7 +849,7 @@ impl IncrementalTrainer {
             self.lens_mask.as_deref(),
             &self.device,
         ));
-        if self.config.use_pyramid {
+        if self.config.use_pyramid || self.config.schedule.coarse_first {
             let half_mask = self.lens_mask.as_ref().map(|lm| {
                 let img = image::GrayImage::from_raw(size.x, size.y, lm.clone())
                     .expect("valid lens mask");
@@ -792,21 +876,20 @@ impl IncrementalTrainer {
         indices: &[usize],
         steps: usize,
         half: bool,
+        idle: bool,
     ) -> Result<()> {
         if self.map.is_none() || steps == 0 {
             return Ok(());
         }
-        self.device.sync()?;
         for &index in indices.iter().cycle().take(steps) {
             if self.config.max_steps == Some(self.steps) {
                 break;
             }
             loop {
-                if run.stream.is_some() {
-                    crate::live::checkpoint_if_due(run).await?;
-                    if run.stream.as_ref().unwrap().finished() {
-                        return Ok(());
-                    }
+                if let Some(stream) = &run.stream
+                    && (stream.finished() || (idle && stream.capture_ready()))
+                {
+                    return Ok(());
                 }
                 if let Some(t) = &mut self.thermal
                     && !t.ready()?
@@ -815,9 +898,14 @@ impl IncrementalTrainer {
                 }
                 break;
             }
-            let elapsed = self.step(index, half).await?;
+            let half = half || (self.config.schedule.coarse_first && self.progress() < 0.5);
+            let elapsed = self
+                .step_in_stream(index, half, run.stream.as_mut())
+                .await?;
             if let Some(stream) = &mut run.stream {
-                stream.publish(self)?;
+                if self.steps.is_multiple_of(32) && !stream.inserting {
+                    stream.publish(self)?;
+                }
             }
             if let Some(t) = &mut self.thermal {
                 t.governor.record_step(elapsed);
@@ -844,9 +932,33 @@ impl IncrementalTrainer {
         Ok(())
     }
 
+    fn progress(&self) -> f32 {
+        self.config.max_steps.map_or_else(
+            || self.views.len() as f32 / self.train_count as f32,
+            |n| self.steps as f32 / n as f32,
+        )
+    }
+
     async fn step(&mut self, index: usize, half: bool) -> Result<Duration> {
-        self.device.sync()?;
+        self.step_in_stream(index, half, None).await
+    }
+
+    async fn step_in_stream(
+        &mut self,
+        index: usize,
+        half: bool,
+        stream: Option<&mut crate::live::Stream>,
+    ) -> Result<Duration> {
+        if self.masks[half as usize].is_none() {
+            self.init_masks(self.views[index].size);
+        }
+        let prof = self.config.profile_stages;
+        let progress = self.progress();
+        if prof {
+            self.device.sync()?;
+        }
         let start = Instant::now();
+        let mut t_mark = start;
         let map = self.map.as_mut().context("missing training map")?;
         let view = &self.views[index];
         // Brush scales focal length and principal point from normalized camera parameters.
@@ -858,28 +970,97 @@ impl IncrementalTrainer {
         } else {
             (view.size, &view.gt)
         };
-        let mask = self.masks[half as usize]
+        let mask = self
+            .polish
             .as_ref()
-            .map(|m| m.at(self.steps))
-            .or_else(|| (!half).then(|| self.dense_lens_mask.clone()).flatten());
+            .filter(|_| !half && progress >= 0.85)
+            .or(self.masks[half as usize].as_ref())
+            .context("missing pixel sampler")?;
         let mut diff = map.splats.clone().train();
         let mut render_splat = diff.clone();
+        if self.config.schedule.sh_ramp && progress < 1. / 3. {
+            render_splat.sh_coeffs =
+                Param::initialized(ParamId::new(), diff.sh_coeffs.val().slice(s![.., 0..1, ..]));
+        }
         if let Some(refiner) = &self.pose_refiner {
             let corrected = refiner.apply(diff.transforms.val(), index, view.position);
             render_splat.transforms = Param::initialized(ParamId::new(), corrected);
         }
-        let out = brush_render::bwd::render_splats(render_splat, &view.camera, size, Vec3::ZERO)
-            .await;
-        let pred = if let Some(model) = &mut self.ppisp {
+        // Keep the L1 coefficient fixed. Only the intermittent SSIM term
+        // needs inverse-frequency weighting.
+        let every = self.config.schedule.ssim_interval(
+            self.config.ssim_every,
+            u64::from(size.x) * u64::from(size.y),
+            progress,
+        );
+        let ssim = if self.steps.is_multiple_of(every) {
+            self.config.ssim_weight * every as f32
+        } else {
+            0.0
+        };
+        // SSIM needs dense halo samples. Replay reads the dense scalar loss,
+        // and controller distillation consumes the full rendered image.
+        let pass = if ssim == 0.
+            && mask.prefer_sparse_raster(size)
+            && !self.config.schedule.weighted_replay
+            && !self
+                .ppisp
+                .as_ref()
+                .is_some_and(|model| model.config().controller)
+        {
+            mask.l1_pass(gt.clone(), self.steps)
+        } else {
+            brush_render::gaussian_splats::RasterPass::BackwardImage
+        };
+        let out = brush_render::bwd::render_splats_with_pass(
+            render_splat,
+            &view.camera,
+            size,
+            Vec3::ZERO,
+            pass,
+        )
+        .await;
+        if let Some(stream) = stream {
+            stream.complete_pending();
+        }
+        if prof {
+            self.device.sync()?;
+            self.stage_accum.render_fwd_s += t_mark.elapsed().as_secs_f64();
+            t_mark = Instant::now();
+        }
+        // PPISP rim calibration is in full-resolution pixels. Fit it at full resolution.
+        let fit_sensor = !half || !self.config.schedule.coarse_first;
+        let mut ppisp_active = false;
+        let mut gain = None;
+        let mut update_spatial = false;
+        let pred = if !fit_sensor {
+            out.img.clone()
+        } else if let Some(model) = &mut self.ppisp {
             let every = model.config().spatial_update_every.max(1);
-            let update_spatial =
-                self.steps >= 40 && (self.steps < 160 || self.steps.is_multiple_of(every));
-            let rgb = model.apply_to_render_cached(
-                out.img.clone().slice(s![.., .., 0..3]),
-                index,
-                update_spatial,
-            );
-            Tensor::cat(vec![rgb, out.img.clone().slice(s![.., .., 3..4])], 2)
+            let start_step = if self.config.schedule.early_sensor {
+                16
+            } else {
+                40
+            };
+            update_spatial =
+                self.steps >= start_step && (self.steps < 160 || self.steps.is_multiple_of(every));
+            let cfg = model.config();
+            ppisp_active =
+                self.steps >= start_step && (update_spatial || cfg.exposure || cfg.ccm || cfg.crf);
+            if !update_spatial
+                && (cfg.vignette || cfg.rim_falloff)
+                && !(cfg.exposure || cfg.ccm || cfg.crf)
+            {
+                gain = Some(model.cached_gain(size.y as usize, size.x as usize, &self.device));
+                out.img.clone()
+            } else {
+                let rgb = model.apply_to_render_cached(
+                    out.img.clone().slice(s![.., .., 0..3]),
+                    index,
+                    update_spatial,
+                );
+                Tensor::cat(vec![rgb, out.img.clone().slice(s![.., .., 3..4])], 2)
+            }
         } else if let Some(model) = &mut self.photometric {
             let update_vig = model.mode() == PhotometricMode::Full
                 || (self.steps >= 40 && (self.steps < 160 || self.steps.is_multiple_of(8)));
@@ -892,18 +1073,31 @@ impl IncrementalTrainer {
         } else {
             out.img.clone()
         };
-        let mut loss = masked_image_loss_with_alpha(
+        if prof {
+            self.device.sync()?;
+            self.stage_accum.ppisp_fwd_s += t_mark.elapsed().as_secs_f64();
+            t_mark = Instant::now();
+        }
+        let mut loss = mask.loss(
             pred,
             gt.clone(),
-            mask,
-            self.config.ssim_weight,
-            self.lens_mask.is_some(),
+            gain,
+            self.steps,
+            1.0 - self.config.ssim_weight,
+            ssim,
         );
-        if let Some(model) = &self.ppisp
-            && let Some(reg) = model.regularization_loss_active(self.views.len())
+        if prof {
+            self.device.sync()?;
+            self.stage_accum.loss_fwd_s += t_mark.elapsed().as_secs_f64();
+            t_mark = Instant::now();
+        }
+        if fit_sensor
+            && let Some(model) = &self.ppisp
+            && ppisp_active
+            && let Some(reg) = model.regularization_for_step(self.views.len(), update_spatial)
         {
             loss = loss + reg * 1e-2;
-        } else if let Some(model) = &self.photometric
+        } else if let Some(model) = self.photometric.as_ref().filter(|_| fit_sensor)
             && model.mode() == PhotometricMode::Full
         {
             loss = loss + model.regularization_loss_active(self.views.len(), true);
@@ -930,14 +1124,10 @@ impl IncrementalTrainer {
                 .unsqueeze_dim::<3>(2)
                 .repeat_dim(2, 3);
             let mut depth_splats = diff.clone();
-            depth_splats.transforms = Param::initialized(
-                ParamId::new(),
-                diff.transforms.val().detach(),
-            );
-            depth_splats.raw_opacities = Param::initialized(
-                ParamId::new(),
-                diff.raw_opacities.val().detach(),
-            );
+            depth_splats.transforms =
+                Param::initialized(ParamId::new(), diff.transforms.val().detach());
+            depth_splats.raw_opacities =
+                Param::initialized(ParamId::new(), diff.raw_opacities.val().detach());
             depth_splats.sh_coeffs = Param::initialized(ParamId::new(), dc);
             let d_out =
                 brush_render::bwd::render_splats(depth_splats, &view.camera, size, Vec3::ZERO)
@@ -957,15 +1147,18 @@ impl IncrementalTrainer {
             let depth_l1 = ((pred_inv_d - gt_d).abs() * valid).sum() / valid_sum;
             loss = loss + depth_l1 * self.config.depth_loss_weight;
         }
-        if self.config.anti_needle_weight > 0.0 {
+        const NEEDLE_INTERVAL: usize = 8;
+        if self.config.anti_needle_weight > 0.0 && self.steps.is_multiple_of(NEEDLE_INTERVAL) {
             // Stipple anti-needle regularizer: max/median - 1 leaves flat planar surfs unpenalized.
             let logs = diff.log_scales();
             let log_max = logs.clone().max_dim(1);
             let log_min = logs.clone().min_dim(1);
             let log_med = logs.sum_dim(1) - log_max.clone() - log_min;
             let ratio = (log_max - log_med).exp();
-            loss = loss + (ratio - 1.).clamp_min(0.0).mean() * self.config.anti_needle_weight;
-        } else if self.config.lambda_aniso > 0. {
+            loss = loss
+                + (ratio - 1.).clamp_min(0.0).mean()
+                    * (self.config.anti_needle_weight * NEEDLE_INTERVAL as f32);
+        } else if self.config.anti_needle_weight <= 0. && self.config.lambda_aniso > 0. {
             let logs = diff.log_scales();
             let ratio = (logs.clone().max_dim(1) - logs.min_dim(1)).exp();
             loss = loss + (ratio - 1.).mean() * self.config.lambda_aniso;
@@ -976,9 +1169,24 @@ impl IncrementalTrainer {
                 + (max_s - self.config.max_cov_scale).clamp_min(0.0).mean()
                     * self.config.max_cov_scale_weight;
         }
+        if prof {
+            self.device.sync()?;
+            self.stage_accum.reg_fwd_s += t_mark.elapsed().as_secs_f64();
+            t_mark = Instant::now();
+        }
+        let sample = self
+            .config
+            .schedule
+            .weighted_replay
+            .then(|| loss.clone().inner());
         let mut grads = diff.bwd_validate(loss).await;
-        if let Some(model) = &mut self.ppisp {
-            if self.steps >= 40 {
+        if prof {
+            self.device.sync()?;
+            self.stage_accum.backward_s += t_mark.elapsed().as_secs_f64();
+            t_mark = Instant::now();
+        }
+        if let Some(model) = self.ppisp.as_mut().filter(|_| fit_sensor) {
+            if ppisp_active {
                 model.step_optimizer(&mut grads, 1.0);
             }
             if model.config().controller
@@ -989,7 +1197,7 @@ impl IncrementalTrainer {
                 let rgb_det = out.img.clone().slice(s![.., .., 0..3]).without_autodiff();
                 model.distill_controller(&rgb_det, index);
             }
-        } else if let Some(model) = &mut self.photometric {
+        } else if let Some(model) = self.photometric.as_mut().filter(|_| fit_sensor) {
             let warmup = if self.config.photometric_mode == PhotometricMode::Vignette {
                 40
             } else {
@@ -1004,49 +1212,68 @@ impl IncrementalTrainer {
         {
             refiner.step_optimizer(&mut grads, self.config.lr_pose_opt);
         }
-        let (transform_lr, sh_lr, opacity_lr) = if self.config.lr_schedule {
+        if prof {
+            self.device.sync()?;
+            self.stage_accum.ppisp_opt_s += t_mark.elapsed().as_secs_f64();
+            t_mark = Instant::now();
+        }
+        let (transform_lr, sh_lr, opacity_lr) = if self.config.schedule.fast_lr {
+            let (mean_lr, gain, sh, opacity) = self.config.schedule.rates(progress);
+            (
+                self.mean_columns.clone() * mean_lr + self.fast_rot_scale.clone() * gain,
+                sh,
+                opacity,
+            )
+        } else if self.config.lr_schedule {
             let frac = (self.steps as f32 / 15_000.0).min(1.0);
             let mean_lr = 0.0006 * 0.12_f32.powf(frac);
             (
-                Tensor::from_floats(
-                    [[
-                        mean_lr, mean_lr, mean_lr, 0.0015, 0.0015, 0.0015, 0.0015, 0.005, 0.005,
-                        0.005,
-                    ]],
-                    &self.device,
-                ),
-                0.003,
-                0.025,
+                self.lr.clone() + self.mean_columns.clone() * mean_lr,
+                0.003_f32,
+                0.025_f32,
             )
         } else {
-            (self.lr.clone(), 0.008, 0.05)
+            (self.lr.clone(), 0.008_f32, 0.05_f32)
         };
-        map.transforms.step(
-            &mut diff.transforms,
-            &self.adam,
-            &mut grads,
-            1.,
-            Some(transform_lr),
-        );
-        map.sh
-            .step(&mut diff.sh_coeffs, &self.adam, &mut grads, sh_lr, None);
-        map.opacity.step(
-            &mut diff.raw_opacities,
-            &self.adam,
-            &mut grads,
+        let betas = self.config.schedule.betas();
+        let (time, transforms) = map.transforms.take(&diff.transforms, &mut grads);
+        let (sh_time, sh) = map.sh.take(&diff.sh_coeffs, &mut grads);
+        let (opacity_time, opacity) = map.opacity.take(&diff.raw_opacities, &mut grads);
+        assert_eq!((sh_time, opacity_time), (time, time));
+        let (transforms, sh, opacity) = crate::splat_adam::step_all(
+            transforms,
+            sh,
+            opacity,
+            transform_lr,
+            sh_lr,
             opacity_lr,
-            None,
+            time as i32,
+            betas,
         );
+        map.transforms.put(&mut diff.transforms, time, transforms);
+        map.sh.put(&mut diff.sh_coeffs, time, sh);
+        map.opacity.put(&mut diff.raw_opacities, time, opacity);
         map.splats = diff.valid();
-        self.device.sync()?;
+        if let Some(sample) = sample {
+            self.losses.resize(self.views.len(), 0.);
+            self.losses[index] = sample.into_data_async().await?.try_into_vec::<f32>()?[0];
+        }
+        if prof {
+            self.device.sync()?;
+        }
         let elapsed = start.elapsed();
+        if prof {
+            self.stage_accum.splat_opt_s += t_mark.elapsed().as_secs_f64();
+            self.stage_accum.total_s += elapsed.as_secs_f64();
+            self.stage_accum.steps += 1;
+        }
         self.steps += 1;
-        self.step_seconds += elapsed.as_secs_f64();
         Ok(elapsed)
     }
 
     pub(crate) fn init(&mut self, m: &DatasetManifest) -> Result<()> {
         let count = m.train_records().len();
+        self.train_count = count.max(1);
         ensure!(count > 0, "no training records");
         crate::live::validate_holdout(m)?;
         if let Some(t) = &mut self.thermal {
@@ -1067,6 +1294,10 @@ impl IncrementalTrainer {
             self.lens_mask = Some(mask_img.into_raw());
         }
         self.init_masks(uvec2(m.width, m.height));
+        self.rays = Some(SeedRays::new(m, self.config.seed_stride));
+        if self.config.depth_loss_weight > 0. && self.config.seed_stride > 1 {
+            self.depth_rays = Some(SeedRays::new(m, 1));
+        }
         let pmode = if self.config.photometric_mode != PhotometricMode::Off {
             self.config.photometric_mode
         } else if self.config.photometric {
@@ -1117,35 +1348,140 @@ impl IncrementalTrainer {
             camera: build_brush_camera(m, Vec3::ZERO, glam::Quat::IDENTITY),
             size,
             gt: black(size),
-            half: self.config.use_pyramid.then(|| black(size / 2)),
-            inv_depth: (self.config.depth_loss_weight > 0.0).then(|| {
-                Tensor::<2>::full([size.y as usize, size.x as usize], 0.5, &self.device)
-            }),
+            half: (self.config.use_pyramid || self.config.schedule.coarse_first)
+                .then(|| black(size / 2)),
+            inv_depth: (self.config.depth_loss_weight > 0.0)
+                .then(|| Tensor::<2>::full([size.y as usize, size.x as usize], 0.5, &self.device)),
         });
-        // Warm multi-block radix-sort and tile-prefix-sum shaders before frame 0 arrives.
-        let warmup_n = self.config.max_gaussians.min(4096).max(256);
+        // Warm full-budget sort, raster, fused loss, cached-PPISP, append, and prune
+        // pipelines before the live stream clock starts so a cold binary/cache path
+        // pays zero shader compilation or autotuning inside the stream window.
+        let warmup_n = self.config.max_gaussians.max(256);
+        // Step through the paced growth buckets (30%, 50% when >65k, 100%) so CubeCL
+        // autotuning never triggers mid-stream as a paced live map crosses size buckets.
+        let first_n = crate::fast_schedule::paced_capacity(warmup_n, 0.0)
+            .min(warmup_n)
+            .max(128);
         let side = (warmup_n as f32).sqrt().ceil() as usize;
-        let seeds = (0..warmup_n)
-            .map(|i| Seed {
-                mean: Vec3::new(
-                    (i % side) as f32 / side as f32 - 0.5,
-                    (i / side) as f32 / side as f32 - 0.5,
-                    2.,
-                ),
-                log_scale: -4.,
-                dc: Vec3::ZERO,
+        // Spread synthetic warmup splats across a realistic 3D frustum with small
+        // scales so intersection counts mirror real scenes instead of piling 50k
+        // splats onto a tiny central patch.
+        let make_seed = |i: usize| {
+            // Irrational-like offset 0.37 keeps every seed off the (0,0) KB4
+            // optical axis for both even and odd grid widths.
+            let u = ((i % side) as f32 + 0.37) / side.max(1) as f32 - 0.5;
+            let v = ((i / side) as f32 + 0.37) / side.max(1) as f32 - 0.5;
+            let z = 1.5 + (i % 32) as f32 * 0.15;
+            Seed {
+                mean: Vec3::new(u * 2.5 * z, v * 2.5 * z, z),
+                log_scale: -5.5,
+                dc: Vec3::splat(0.1),
                 anchor_id: 0,
-            })
-            .collect();
-        Map::append(&mut self.map, seeds, 0, self.config.sh_degree, &self.device);
+            }
+        };
+        let mut seeded = first_n;
+        Map::append(
+            &mut self.map,
+            (0..seeded).map(make_seed).collect(),
+            0,
+            self.config.sh_degree,
+            false,
+            &self.device,
+        );
+        // Step 0 warms initial render + SSIM + anti-needle + Adam allocation at 30% bucket.
         self.step(0, false).await?;
-        if self.config.use_pyramid {
+        if warmup_n > 65_536 {
+            let mid_n = (warmup_n / 2).max(seeded);
+            if mid_n > seeded {
+                Map::append(
+                    &mut self.map,
+                    (seeded..mid_n).map(make_seed).collect(),
+                    1,
+                    self.config.sh_degree,
+                    false,
+                    &self.device,
+                );
+                seeded = mid_n;
+                self.step(0, false).await?;
+            }
+        }
+        // Append onto an existing map with live Adam moments to warm Rows::Append
+        // and reach the full max_gaussians autotune/sort bucket.
+        if warmup_n > seeded {
+            Map::append(
+                &mut self.map,
+                (seeded..warmup_n).map(make_seed).collect(),
+                2,
+                self.config.sh_degree,
+                false,
+                &self.device,
+            );
+        }
+        // Two steps at full budget warm both cold-capacity and cached-capacity
+        // render kernels as well as L1-only (ssim == 0) + non-anti-needle paths.
+        self.steps = 1;
+        self.step(0, false).await?;
+        self.step(0, false).await?;
+        if self.config.use_pyramid || self.config.schedule.coarse_first {
             self.step(0, true).await?;
         }
+        if self.ppisp.is_some() {
+            let spatial_every = self.config.ppisp.spatial_update_every.max(1);
+            let ssim_every = self
+                .config
+                .schedule
+                .ssim_interval(
+                    self.config.ssim_every,
+                    u64::from(size.x) * u64::from(size.y),
+                    0.0,
+                )
+                .max(1);
+            // Warm active spatial PPISP (both SSIM and L1-only).
+            let active_step = 40usize.div_ceil(ssim_every) * ssim_every;
+            self.steps = active_step;
+            self.step(0, false).await?;
+            if ssim_every > 1 {
+                self.steps = active_step + 1;
+                self.step(0, false).await?;
+            }
+            // Warm post-160 hot-loop branches: spatial-refresh step, cached-gain
+            // L1-only step, and cached-gain SSIM step (non-multiple of spatial_every).
+            let post_spatial = 160usize.div_ceil(spatial_every) * spatial_every;
+            self.steps = post_spatial;
+            self.step(0, false).await?;
+            self.steps = post_spatial + 1;
+            self.step(0, false).await?;
+            if ssim_every > 1 && spatial_every > ssim_every {
+                self.steps = post_spatial + ssim_every;
+                self.step(0, false).await?;
+            }
+        } else {
+            self.step(0, false).await?;
+        }
+        // Warm opacity/means readback, Morton permutation, and Rows::Keep gather
+        // across transforms, SH, opacity, and Adam moments.
+        if (self.config.prune || self.config.use_morton)
+            && let Some(map) = &mut self.map
+        {
+            let keep_budget = map.ids.len().saturating_sub(1).max(1);
+            map.prune(keep_budget, self.config.use_morton, self.config.prune, None)
+                .await?;
+        }
+        let (error_map, _) = render_splats(
+            self.splats()?.clone(),
+            &self.views[0].camera,
+            (size / 4).max(UVec2::ONE),
+            Vec3::ZERO,
+            None,
+            TextureMode::Float,
+        )
+        .await;
+        error_map.into_data_async().await?;
         self.views.clear();
+        self.losses.clear();
         self.map = None;
         self.steps = 0;
-        self.step_seconds = 0.;
+        self.stage_accum = StageAccum::default();
         if self.config.ppisp.any_enabled() {
             self.ppisp = Some(PpispModel::new(
                 m.train_records().len(),
@@ -1183,6 +1519,10 @@ impl IncrementalTrainer {
 
     pub(crate) fn ppisp(&self) -> Option<&PpispModel> {
         self.ppisp.as_ref()
+    }
+
+    pub(crate) fn stage_profile(&self) -> Option<StageProfile> {
+        self.stage_accum.summarize()
     }
 
     pub(crate) async fn evaluate(
@@ -1246,6 +1586,7 @@ impl IncrementalTrainer {
             && !deltas.is_empty()
             && let Some(map) = self.map.as_mut()
         {
+            self.occupancy = None;
             let param = &mut map.splats.transforms;
             let mut data = param.val().into_data_async().await?.try_into_vec::<f32>()?;
             // Brush stores [xyz, wxyz, log_scale_xyz]. Leave the last three columns intact.
@@ -1270,7 +1611,8 @@ impl IncrementalTrainer {
             refiner.reset_views(&revised);
         }
         if !revised.is_empty() && repair_steps > 0 {
-            self.burst(run, &revised, repair_steps, false).await?;
+            self.burst(run, &revised, repair_steps, false, false)
+                .await?;
         }
         self.device.sync()?;
         Ok(PoseRevisionStats {
@@ -1281,44 +1623,68 @@ impl IncrementalTrainer {
     }
 
     pub(crate) async fn refine(&mut self, run: &mut Run<'_>, steps: usize) -> Result<()> {
+        if run.stream.is_some() {
+            let indices: Vec<_> = (0..steps)
+                .map(|i| {
+                    let u = live_replay_index(self.live_replays + i, self.views.len());
+                    if self.config.schedule.recent_replay
+                        && (self.live_replays + i).is_multiple_of(3)
+                    {
+                        let n = self.views.len();
+                        n - 1 - live_replay_index((self.live_replays + i) / 3, n.min(20))
+                    } else if self.config.schedule.weighted_replay {
+                        self.losses.resize(self.views.len(), 0.);
+                        crate::fast_schedule::replay(self.live_replays + i, u, &self.losses)
+                    } else {
+                        u
+                    }
+                })
+                .collect();
+            let before = self.steps;
+            self.burst(run, &indices, steps, false, true).await?;
+            self.live_replays += self.steps - before;
+            return Ok(());
+        }
         if steps == 1 {
-            let index = if run.stream.is_some() {
-                let index = live_replay_index(self.live_replays, self.views.len());
-                self.live_replays += 1;
-                index
-            } else {
-                self.steps % self.views.len()
-            };
-            return self.burst(run, &[index], 1, false).await;
+            return self
+                .burst(run, &[self.steps % self.views.len()], 1, false, false)
+                .await;
         }
         let indices: Vec<_> = (0..self.views.len())
             .map(|i| (i + self.steps) % self.views.len())
             .collect();
-        self.burst(run, &indices, steps, false).await
+        self.burst(run, &indices, steps, false, false).await
     }
 
     pub(crate) async fn admit(
         &mut self,
         run: &mut Run<'_>,
         pool: &[LoadedFrame],
+        mut packed: impl Iterator<Item = TensorData>,
     ) -> Result<Admission> {
-        let boundary = |run: &Run<'_>, device: &Device| -> Result<Duration> {
-            if run.stream.is_some() {
-                device.sync()?;
-            }
-            Ok(run.elapsed())
-        };
         let mut timing = Admission {
-            start: boundary(run, &self.device)?,
+            start: run.elapsed(),
             ..Default::default()
         };
         self.batches += 1;
         let cfg = self.config.clone();
         let m = run.manifest;
-        let budget = if cfg.prune {
-            cfg.max_gaussians + cfg.max_gaussians / 20
+        // Limit growth before rendering candidates. Once full, allow the normal
+        // temporary 5% overflow so pruning can replace low-opacity splats.
+        let live_progress = run
+            .stream
+            .as_ref()
+            .map(|_| (self.views.len() + pool.len()) as f32 / self.train_count as f32);
+        let cap = match live_progress {
+            Some(t) if cfg.schedule.paced_seed => {
+                crate::fast_schedule::paced_capacity(cfg.max_gaussians, t)
+            }
+            _ => cfg.max_gaussians,
+        };
+        let budget = if cap < cfg.max_gaussians {
+            cap
         } else {
-            cfg.max_gaussians
+            cfg.schedule.seed_budget(cap, live_progress, cfg.prune)
         };
         let base = self.views.len();
         for frame in pool {
@@ -1329,44 +1695,85 @@ impl IncrementalTrainer {
             self.views.push(View::new(
                 m,
                 frame,
-                cfg.use_pyramid,
+                packed.next(),
+                cfg.use_pyramid || (cfg.schedule.coarse_first && self.progress() < 0.5),
                 self.lens_mask.as_deref(),
-                cfg.depth_loss_weight > 0.0,
+                if cfg.depth_loss_weight > 0. {
+                    self.depth_rays.as_ref().or(self.rays.as_ref())
+                } else {
+                    None
+                },
                 &self.device,
             )?);
         }
-        timing.uploaded = boundary(run, &self.device)?;
+        timing.uploaded = run.elapsed();
         let positions: Vec<_> = pool.iter().map(|f| f.position).collect();
         let selected: Vec<_> = anchors(&positions, cfg.anchors_per_batch)
             .into_iter()
             .map(|i| i + base)
             .collect();
-        self.burst(run, &selected, cfg.prep_steps, cfg.use_pyramid)
+        self.burst(run, &selected, cfg.prep_steps, cfg.use_pyramid, false)
             .await?;
         if cfg.max_steps == Some(self.steps) {
             return Ok(timing);
         }
-        timing.prepared = boundary(run, &self.device)?;
-        for view in &mut self.views[base..] {
-            view.half = None;
-        }
-        if self.map.as_ref().is_none_or(|map| map.ids.len() < budget) {
-            // Rebuild after optimization so pruned and displaced rows leave no stale cells.
-            let mut grid = Occupancy::new(cfg.voxel_size);
-            if let Some(map) = &self.map {
-                let means = map
-                    .splats
-                    .means()
-                    .into_data_async()
-                    .await?
-                    .try_into_vec::<f32>()?;
-                for p in means.chunks_exact(3) {
-                    grid.insert(Vec3::from_slice(p));
-                }
+        timing.prepared = run.elapsed();
+        if !cfg.schedule.coarse_first || self.progress() >= 0.5 {
+            let first = if cfg.schedule.coarse_first { 0 } else { base };
+            for view in &mut self.views[first..] {
+                view.half = None;
             }
+        }
+        let count = self.map.as_ref().map_or(0, |map| map.ids.len());
+        let live = run.stream.is_some();
+        // A long replay window can afford fresh candidates even at capacity.
+        // Accumulate small increases in capacity between error-map readbacks.
+        let seed_due = !live
+            || count == 0
+            || (count < cap
+                && (cap == cfg.max_gaussians || cap - count >= cfg.max_seed_per_anchor))
+            || self.batches.is_multiple_of(6)
+            || self.steps - self.last_seed_step >= 48;
+        if seed_due && count < budget {
+            self.last_seed_step = self.steps;
+            // Reuse cells for short stretches. Bound drift and stale pruned cells
+            // with periodic rebuilds, and invalidate immediately on reanchor.
+            if !live
+                || self
+                    .occupancy
+                    .as_ref()
+                    .is_none_or(|(born, _)| self.batches - born >= 16)
+            {
+                let mut grid = Occupancy::new(cfg.voxel_size);
+                if let Some(map) = &self.map {
+                    let means = map
+                        .splats
+                        .means()
+                        .into_data_async()
+                        .await?
+                        .try_into_vec::<f32>()?;
+                    for p in means.chunks_exact(3) {
+                        grid.insert(Vec3::from_slice(p));
+                    }
+                }
+                self.occupancy = Some((self.batches, grid));
+            }
+            let (_, grid) = self.occupancy.as_mut().unwrap();
             for (j, &i) in selected.iter().enumerate() {
                 let view = &self.views[i];
                 let mut limit = cfg.max_seed_per_anchor;
+                let size = if live {
+                    (view.size / 4).max(UVec2::ONE)
+                } else {
+                    view.size
+                };
+                if cfg.schedule.dense_seed {
+                    limit = crate::fast_schedule::seed_limit(
+                        limit,
+                        self.map.as_ref().map_or(0, |m| m.ids.len()),
+                        cfg.max_gaussians,
+                    );
+                }
                 let rgba = if let Some(map) = &self.map {
                     limit = limit.min((budget - map.ids.len()).div_ceil(selected.len() - j));
                     if limit == 0 {
@@ -1375,7 +1782,7 @@ impl IncrementalTrainer {
                     let (img, _) = render_splats(
                         map.splats.clone(),
                         &view.camera,
-                        view.size,
+                        size,
                         Vec3::ZERO,
                         None,
                         TextureMode::Float,
@@ -1387,13 +1794,12 @@ impl IncrementalTrainer {
                     None
                 };
                 let added = seed_with_stride_and_mask(
-                    m,
+                    self.rays.as_ref().context("missing seed calibration")?,
                     &pool[i - base],
-                    rgba.as_deref(),
+                    rgba.as_deref().map(|pixels| (pixels, size.x, size.y)),
                     self.lens_mask.as_deref(),
-                    &mut grid,
+                    grid,
                     limit,
-                    cfg.seed_stride,
                     &mut self.rng,
                 );
                 Map::append(
@@ -1401,18 +1807,19 @@ impl IncrementalTrainer {
                     added,
                     self.batches,
                     cfg.sh_degree,
+                    cfg.schedule.wide_seed,
                     &self.device,
                 );
             }
         }
-        timing.seeded = boundary(run, &self.device)?;
+        timing.seeded = run.elapsed();
         // Candidates stay private until the requested steps and budget pass finish.
         if let Some(stream) = &mut run.stream {
             stream.inserting = true;
         }
-        self.burst(run, &selected, cfg.post_seed_steps, false)
+        self.burst(run, &selected, cfg.post_seed_steps, false, false)
             .await?;
-        timing.trained = boundary(run, &self.device)?;
+        timing.trained = run.elapsed();
         let Some(map) = self.map.as_mut() else {
             ensure!(run.stream.is_none(), "batch did not seed a visible map");
             return Ok(timing);
@@ -1426,7 +1833,7 @@ impl IncrementalTrainer {
         if morton || prune {
             map.prune(cfg.max_gaussians, morton, prune, protect_since)
                 .await?;
-            timing.pruned = boundary(run, &self.device)?;
+            timing.pruned = run.elapsed();
         } else {
             timing.pruned = timing.trained;
         }
@@ -1443,10 +1850,9 @@ impl IncrementalTrainer {
         let mut replay: Vec<_> = (0..base).collect();
         replay.shuffle(&mut self.rng);
         let active: Vec<_> = (base..self.views.len()).chain(replay).collect();
-        self.burst(run, &active, cfg.post_prune_steps, false)
+        self.burst(run, &active, cfg.post_prune_steps, false, false)
             .await?;
 
-        self.device.sync()?;
         Ok(timing)
     }
 
@@ -1462,6 +1868,7 @@ impl IncrementalTrainer {
         let cfg = self.config.clone();
         let mut records = m.train_records();
         records.truncate(max_frames.unwrap_or(usize::MAX));
+        self.train_count = records.len().max(1);
         let mut run = Run {
             progress: Progress {
                 time_to_target_psnr: targets(&cfg.target_psnr),
@@ -1474,7 +1881,7 @@ impl IncrementalTrainer {
                 .iter()
                 .map(|f| load_frame(root, f, htp))
                 .collect::<Result<Vec<_>>>()?;
-            self.admit(&mut run, &pool).await?;
+            self.admit(&mut run, &pool, std::iter::empty()).await?;
             if self.map.is_none() {
                 continue;
             }
@@ -1484,7 +1891,7 @@ impl IncrementalTrainer {
                     m,
                     pool.last().unwrap(),
                     &self.map.as_ref().unwrap().splats,
-                    self.step_seconds * 1000. / self.steps.max(1) as f64,
+                    run.elapsed().as_secs_f64() * 1000. / self.steps.max(1) as f64,
                 )
                 .await?;
             }
@@ -1520,7 +1927,7 @@ impl IncrementalTrainer {
                 .map_or(0., |t| t.slept.as_secs_f64() * 1000.),
             train_frames,
             train_steps: self.steps,
-            train_ms_per_step: self.step_seconds * 1000. / self.steps.max(1) as f64,
+            train_ms_per_step: wall_seconds * 1000. / self.steps.max(1) as f64,
             wall_seconds,
             map_fps: train_frames as f64 / wall_seconds,
             peak_gaussians: self.peak,
@@ -1583,9 +1990,15 @@ pub async fn bench_step_with_ppisp(
     let mut seeds = Vec::new();
     for record in m.train_records() {
         let frame = load_frame(root, record, false)?;
-        trainer
-            .views
-            .push(View::new(m, &frame, false, None, false, &trainer.device)?);
+        trainer.views.push(View::new(
+            m,
+            &frame,
+            None,
+            false,
+            None,
+            None,
+            &trainer.device,
+        )?);
         seeds.extend(seed(
             m,
             &frame,
@@ -1601,9 +2014,15 @@ pub async fn bench_step_with_ppisp(
     for &n in counts {
         trainer.map = None;
         trainer.steps = 0;
-        trainer.step_seconds = 0.;
         let exact = seeds.iter().copied().cycle().take(n).collect();
-        Map::append(&mut trainer.map, exact, 0, cfg.sh_degree, &trainer.device);
+        Map::append(
+            &mut trainer.map,
+            exact,
+            0,
+            cfg.sh_degree,
+            false,
+            &trainer.device,
+        );
         let map = trainer.map.as_mut().unwrap();
         if cfg.use_morton {
             map.prune(n, true, true, None).await?;
@@ -1617,9 +2036,13 @@ pub async fn bench_step_with_ppisp(
         for index in views.by_ref().take(warmup) {
             trainer.step(index, false).await?;
         }
+        trainer.device.sync()?;
         let mut times = Vec::with_capacity(steps);
         for index in views.take(steps) {
-            times.push(trainer.step(index, false).await?.as_secs_f64() * 1000.);
+            let start = Instant::now();
+            trainer.step(index, false).await?;
+            trainer.device.sync()?;
+            times.push(start.elapsed().as_secs_f64() * 1000.);
         }
         let splats = &trainer.map.as_ref().unwrap().splats;
         let mut intersections = 0u64;
@@ -1710,7 +2133,7 @@ async fn morton_keeps_splats_moments_and_anchors_aligned() {
         anchor_id: id,
     });
     let mut map = None;
-    Map::append(&mut map, seeds.into(), 0, 1, &device);
+    Map::append(&mut map, seeds.into(), 0, 1, false, &device);
     let mut map = map.unwrap();
     map.splats.raw_opacities = map
         .splats

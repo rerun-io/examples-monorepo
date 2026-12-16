@@ -36,12 +36,17 @@ struct Output {
 
 #[derive(Args)]
 struct TrainOptions<const LIVE: bool> {
+    #[command(flatten)]
+    schedule: k1_splat_core::fast_schedule::FastSchedule,
     #[arg(long, value_enum)]
     preset: Option<FastTrainPreset>,
     #[arg(long,value_parser=clap::value_parser!(u32).range(0..=3))]
     sh_degree: Option<u32>,
     #[arg(long)]
     ssim_weight: Option<f32>,
+    /// Evaluate SSIM every N steps with N times its usual coefficient.
+    #[arg(long, default_value_t = 1)]
+    ssim_every: usize,
     /// Supported sampling densities are 0.25, 0.5 and 1.0.
     #[arg(long = "stbn-ratio", visible_alias = "pixel-density")]
     pixel_density: Option<f32>,
@@ -57,7 +62,7 @@ struct TrainOptions<const LIVE: bool> {
     thermal_duty: Option<f32>,
     #[arg(long, default_value = if LIVE { "0" } else { "6" })]
     prep_steps: usize,
-    #[arg(long, default_value = if LIVE { "2" } else { "12" })]
+    #[arg(long, default_value = if LIVE { "2" } else { "12" }, default_value_if("fast_converge", "true", if LIVE { "0" } else { "12" }))]
     post_seed_steps: usize,
     #[arg(long, default_value = if LIVE { "0" } else { "24" })]
     post_prune_steps: usize,
@@ -127,18 +132,36 @@ struct TrainOptions<const LIVE: bool> {
     ppisp_controller: bool,
     #[arg(long, default_value_t=PpispConfig::default().lr)]
     ppisp_lr: f32,
+    /// Replace the default PPISP rate when early sensor fitting is enabled.
+    #[arg(long, default_value_t = 0.004)]
+    early_sensor_lr: f32,
     #[arg(long, default_value_t=PpispConfig::default().controller_lr)]
     ppisp_controller_lr: f32,
+    /// Enable GPU-synchronized per-stage timing breakdown inside each training step.
+    #[arg(long)]
+    profile_stages: bool,
 }
 
 impl<const LIVE: bool> TrainOptions<LIVE> {
     fn config(&self) -> IncrementalConfig {
         let defaults = IncrementalConfig::for_preset(self.preset);
+        let schedule = self.schedule.resolved();
+        // Live runners often supply the defaults explicitly. Preserve custom
+        // rates and sort intervals when composing them with the preset.
+        let default_interval = if LIVE { 4 } else { 1 };
         IncrementalConfig {
+            schedule,
             sh_degree: self.sh_degree.unwrap_or(defaults.sh_degree),
             pixel_density: self.pixel_density.unwrap_or(defaults.pixel_density),
             ssim_weight: self.ssim_weight.unwrap_or(defaults.ssim_weight),
-            morton_every_batches: self.morton_every_batches,
+            ssim_every: self.ssim_every,
+            morton_every_batches: if schedule.sparse_morton
+                && self.morton_every_batches == default_interval
+            {
+                16
+            } else {
+                self.morton_every_batches
+            },
             use_morton: self.morton.unwrap_or(defaults.use_morton),
             use_pyramid: self.pyramid.unwrap_or(defaults.use_pyramid),
             prune: self.prune.unwrap_or(defaults.prune),
@@ -172,10 +195,19 @@ impl<const LIVE: bool> TrainOptions<LIVE> {
                 ccm: self.ppisp_full || self.ppisp_ccm,
                 crf: self.ppisp_full || self.ppisp_crf,
                 controller: self.ppisp_controller,
-                lr: self.ppisp_lr,
+                lr: if schedule.early_sensor && self.ppisp_lr == PpispConfig::default().lr {
+                    self.early_sensor_lr
+                } else {
+                    self.ppisp_lr
+                },
+                spatial_update_every: if schedule.early_sensor {
+                    8
+                } else {
+                    PpispConfig::default().spatial_update_every
+                },
                 controller_lr: self.ppisp_controller_lr,
-                ..PpispConfig::default()
             },
+            profile_stages: self.profile_stages,
             ..defaults
         }
     }
@@ -201,6 +233,9 @@ enum Command {
         rate_hz: Option<f64>,
         #[arg(long)]
         use_timestamps: bool,
+        /// Replay speed multiplier for timestamps / rate_hz (1.0 = 1x real time, 10.0 = 10x).
+        #[arg(long, default_value_t = 1.0)]
+        rate_scale: f64,
         #[arg(long, default_value_t = 1)]
         min_batch_frames: usize,
         #[arg(long, default_value_t = 80)]
@@ -316,6 +351,7 @@ async fn main() -> Result<()> {
             options,
             rate_hz,
             use_timestamps,
+            rate_scale,
             min_batch_frames,
             max_wait_ms,
             synthetic_drift,
@@ -361,6 +397,7 @@ async fn main() -> Result<()> {
                 LiveConfig {
                     rate_hz: *rate_hz,
                     use_timestamps: *use_timestamps,
+                    rate_scale: *rate_scale,
                     min_batch_frames: *min_batch_frames,
                     max_wait_ms: *max_wait_ms,
                     synthetic_drift: *synthetic_drift,
@@ -600,4 +637,55 @@ fn live_and_train_defaults_and_overrides() {
         ),
         (7, 13)
     );
+}
+
+#[test]
+fn fast_convergence_is_opt_in_and_composes_with_overrides() {
+    let Command::Live {
+        options,
+        min_batch_frames,
+        max_wait_ms,
+        ..
+    } = Cli::parse_from([
+        "k1-splat",
+        "live",
+        "--dataset",
+        ".",
+        "--fast-converge",
+        "--morton-every-batches",
+        "4",
+        "--ppisp-lr",
+        "0.002",
+        "--ppisp-vignette",
+        "--stbn-polish",
+        "--sh-degree",
+        "2",
+        "--max-gaussians",
+        "70000",
+    ])
+    .command
+    else {
+        panic!()
+    };
+    let c = options.config();
+    assert_eq!(
+        (min_batch_frames, max_wait_ms, c.post_seed_steps),
+        (1, 80, 0)
+    );
+    assert!(c.schedule.fast_lr && c.schedule.dense_seed && c.schedule.stbn_polish);
+    assert_eq!(c.morton_every_batches, 16);
+    assert_eq!(c.ppisp.lr, 0.004);
+    assert_eq!(c.ppisp.spatial_update_every, 8);
+    assert!(c.schedule.ssim_polish && c.schedule.early_sensor && c.schedule.paced_seed);
+    assert_eq!((c.sh_degree, c.max_gaussians), (2, 70000));
+    let Command::Live { options, .. } =
+        Cli::parse_from(["k1-splat", "live", "--dataset", "."]).command
+    else {
+        panic!()
+    };
+    let c = options.config();
+    assert_eq!(c.ppisp.lr, PpispConfig::default().lr);
+    assert_eq!(c.ppisp.spatial_update_every, 16);
+    assert!(!c.schedule.paced_seed && !c.schedule.early_sensor && !c.schedule.ssim_polish);
+    assert!(!c.schedule.fast_lr && !c.schedule.dense_seed && !c.schedule.stbn_polish);
 }

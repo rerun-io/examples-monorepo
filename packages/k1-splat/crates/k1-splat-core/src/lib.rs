@@ -3,6 +3,7 @@
 pub(crate) mod adam;
 pub mod camera;
 pub mod dataset;
+pub mod fast_schedule;
 pub mod fast_train;
 pub mod fisheye_eval;
 pub mod incremental;
@@ -14,4 +15,5 @@ pub mod ppisp;
 pub mod rerun_log;
 pub mod seeding;
 pub mod sog;
+mod splat_adam;
 pub mod thermal;
