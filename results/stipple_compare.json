@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-15T18:50:37-06:00",
+  "generated_at": "2026-12-15T19:45:38-06:00",
   "codebase_and_brush_audit": {
     "stipple_final_repo_public": false,
     "stipple_prerelease_branches_public": true,
@@ -8211,7 +8211,7 @@
     }
   },
   "ppisp_gofish_and_colour_validation": {
-    "updated_at": "2026-12-15T18:50:37-06:00",
+    "updated_at": "2026-12-15T19:45:38-06:00",
     "references_read_only": {
       "ppisp": "arXiv:2601.18336 / github.com/nv-tlabs/ppisp (Apache-2.0) + nerfstudio-project/gsplat integration",
       "gofish": "arXiv:2610.37818 Eq. 6 & Appendix A.4 (wide-angle attenuation W(u)=w(rho)*exp(-a(u)))"
@@ -9538,6 +9538,360 @@
         "vgg_lpips": 0.0,
         "machine": "rtx3060",
         "seq": "ARKIT"
+      },
+      "rtx5090_MIO07_P3_fast_crf_s42": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 27.97,
+          "ssim": 0.93,
+          "lpips_alex": 0.126
+        },
+        "masked": {
+          "psnr": 29.06,
+          "ssim": 0.943,
+          "lpips_alex_zero": 0.093,
+          "lpips_alex_spatial": 0.115
+        },
+        "machine": "rtx5090",
+        "seq": "MIO07",
+        "peak_vram_gb": 5.91,
+        "mode": "live",
+        "steps": 12550,
+        "mean_step_ms": 5.43,
+        "kf_median_ms": 27.9
+      },
+      "rtx5090_MIO07_P4_fast_exp_s42": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 27.1,
+          "ssim": 0.927,
+          "lpips_alex": 0.131
+        },
+        "masked": {
+          "psnr": 28.66,
+          "ssim": 0.943,
+          "lpips_alex_zero": 0.094,
+          "lpips_alex_spatial": 0.117
+        },
+        "machine": "rtx5090",
+        "seq": "MIO07",
+        "peak_vram_gb": 6.81,
+        "mode": "live",
+        "steps": 9944,
+        "mean_step_ms": 6.8,
+        "kf_median_ms": 31.3
+      },
+      "rtx5090_MIO07_P5_fast_ctrl_s42": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 27.54,
+          "ssim": 0.929,
+          "lpips_alex": 0.127
+        },
+        "masked": {
+          "psnr": 28.89,
+          "ssim": 0.943,
+          "lpips_alex_zero": 0.092,
+          "lpips_alex_spatial": 0.115
+        },
+        "machine": "rtx5090",
+        "seq": "MIO07",
+        "peak_vram_gb": 6.03,
+        "mode": "live",
+        "steps": 11114,
+        "mean_step_ms": 6.22,
+        "kf_median_ms": 28.8
+      },
+      "rtx5090_MIO07_P0_eq_base_s42": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 24.13,
+          "ssim": 0.907,
+          "lpips_alex": 0.148
+        },
+        "masked": {
+          "psnr": 27.7,
+          "ssim": 0.939,
+          "lpips_alex_zero": 0.099,
+          "lpips_alex_spatial": 0.125
+        },
+        "machine": "rtx5090",
+        "seq": "MIO07",
+        "peak_vram_gb": 6.92,
+        "mode": "equal_step_train",
+        "steps": 11980,
+        "mean_step_ms": 2.52
+      },
+      "rtx5090_MIO07_P2_eq_rim_s42": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 28.05,
+          "ssim": 0.932,
+          "lpips_alex": 0.121
+        },
+        "masked": {
+          "psnr": 28.94,
+          "ssim": 0.944,
+          "lpips_alex_zero": 0.089,
+          "lpips_alex_spatial": 0.111
+        },
+        "machine": "rtx5090",
+        "seq": "MIO07",
+        "peak_vram_gb": 5.41,
+        "mode": "equal_step_train",
+        "steps": 11980,
+        "mean_step_ms": 4.02
+      },
+      "rtx5090_MIO07_P3_eq_crf_s42": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 27.61,
+          "ssim": 0.93,
+          "lpips_alex": 0.124
+        },
+        "masked": {
+          "psnr": 28.84,
+          "ssim": 0.943,
+          "lpips_alex_zero": 0.089,
+          "lpips_alex_spatial": 0.111
+        },
+        "machine": "rtx5090",
+        "seq": "MIO07",
+        "peak_vram_gb": 5.65,
+        "mode": "equal_step_train",
+        "steps": 11980,
+        "mean_step_ms": 5.42
+      },
+      "rtx5090_MIO07_P4_eq_exp_s42": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 26.86,
+          "ssim": 0.926,
+          "lpips_alex": 0.127
+        },
+        "masked": {
+          "psnr": 28.53,
+          "ssim": 0.942,
+          "lpips_alex_zero": 0.089,
+          "lpips_alex_spatial": 0.111
+        },
+        "machine": "rtx5090",
+        "seq": "MIO07",
+        "peak_vram_gb": 8.34,
+        "mode": "equal_step_train",
+        "steps": 11980,
+        "mean_step_ms": 6.53
+      },
+      "rtx5090_MIO07_P5_eq_ctrl_s42": {
+        "n_frames": 100,
+        "unmasked": {
+          "psnr": 27.06,
+          "ssim": 0.927,
+          "lpips_alex": 0.125
+        },
+        "masked": {
+          "psnr": 28.68,
+          "ssim": 0.943,
+          "lpips_alex_zero": 0.088,
+          "lpips_alex_spatial": 0.11
+        },
+        "machine": "rtx5090",
+        "seq": "MIO07",
+        "peak_vram_gb": 7.0,
+        "mode": "equal_step_train",
+        "steps": 11980,
+        "mean_step_ms": 6.25
+      }
+    },
+    "mio07_unconfounded_controls": {
+      "fast_live_rtx5090": {
+        "P2_fast_rim": {
+          "n_frames": 100,
+          "unmasked": {
+            "psnr": 28.34,
+            "ssim": 0.933,
+            "lpips_alex": 0.12
+          },
+          "masked": {
+            "psnr": 29.23,
+            "ssim": 0.945,
+            "lpips_alex_zero": 0.089,
+            "lpips_alex_spatial": 0.111
+          },
+          "mode": "live",
+          "steps": 21005,
+          "mean_step_ms": 3.25,
+          "kf_median_ms": 23.0,
+          "peak_vram_gb": 5.71,
+          "vgg_lpips": 0.292,
+          "machine": "rtx5090",
+          "seq": "MIO07"
+        },
+        "P3_fast_crf": {
+          "n_frames": 100,
+          "unmasked": {
+            "psnr": 27.97,
+            "ssim": 0.93,
+            "lpips_alex": 0.126
+          },
+          "masked": {
+            "psnr": 29.06,
+            "ssim": 0.943,
+            "lpips_alex_zero": 0.093,
+            "lpips_alex_spatial": 0.115
+          },
+          "machine": "rtx5090",
+          "seq": "MIO07",
+          "peak_vram_gb": 5.91,
+          "mode": "live",
+          "steps": 12550,
+          "mean_step_ms": 5.43,
+          "kf_median_ms": 27.9
+        },
+        "P4_fast_exp": {
+          "n_frames": 100,
+          "unmasked": {
+            "psnr": 27.1,
+            "ssim": 0.927,
+            "lpips_alex": 0.131
+          },
+          "masked": {
+            "psnr": 28.66,
+            "ssim": 0.943,
+            "lpips_alex_zero": 0.094,
+            "lpips_alex_spatial": 0.117
+          },
+          "machine": "rtx5090",
+          "seq": "MIO07",
+          "peak_vram_gb": 6.81,
+          "mode": "live",
+          "steps": 9944,
+          "mean_step_ms": 6.8,
+          "kf_median_ms": 31.3
+        },
+        "P5_fast_ctrl": {
+          "n_frames": 100,
+          "unmasked": {
+            "psnr": 27.54,
+            "ssim": 0.929,
+            "lpips_alex": 0.127
+          },
+          "masked": {
+            "psnr": 28.89,
+            "ssim": 0.943,
+            "lpips_alex_zero": 0.092,
+            "lpips_alex_spatial": 0.115
+          },
+          "machine": "rtx5090",
+          "seq": "MIO07",
+          "peak_vram_gb": 6.03,
+          "mode": "live",
+          "steps": 11114,
+          "mean_step_ms": 6.22,
+          "kf_median_ms": 28.8
+        }
+      },
+      "equal_step_11980_rtx5090": {
+        "P0_eq_base": {
+          "n_frames": 100,
+          "unmasked": {
+            "psnr": 24.13,
+            "ssim": 0.907,
+            "lpips_alex": 0.148
+          },
+          "masked": {
+            "psnr": 27.7,
+            "ssim": 0.939,
+            "lpips_alex_zero": 0.099,
+            "lpips_alex_spatial": 0.125
+          },
+          "machine": "rtx5090",
+          "seq": "MIO07",
+          "peak_vram_gb": 6.92,
+          "mode": "equal_step_train",
+          "steps": 11980,
+          "mean_step_ms": 2.52
+        },
+        "P2_eq_rim": {
+          "n_frames": 100,
+          "unmasked": {
+            "psnr": 28.05,
+            "ssim": 0.932,
+            "lpips_alex": 0.121
+          },
+          "masked": {
+            "psnr": 28.94,
+            "ssim": 0.944,
+            "lpips_alex_zero": 0.089,
+            "lpips_alex_spatial": 0.111
+          },
+          "machine": "rtx5090",
+          "seq": "MIO07",
+          "peak_vram_gb": 5.41,
+          "mode": "equal_step_train",
+          "steps": 11980,
+          "mean_step_ms": 4.02
+        },
+        "P3_eq_crf": {
+          "n_frames": 100,
+          "unmasked": {
+            "psnr": 27.61,
+            "ssim": 0.93,
+            "lpips_alex": 0.124
+          },
+          "masked": {
+            "psnr": 28.84,
+            "ssim": 0.943,
+            "lpips_alex_zero": 0.089,
+            "lpips_alex_spatial": 0.111
+          },
+          "machine": "rtx5090",
+          "seq": "MIO07",
+          "peak_vram_gb": 5.65,
+          "mode": "equal_step_train",
+          "steps": 11980,
+          "mean_step_ms": 5.42
+        },
+        "P4_eq_exp": {
+          "n_frames": 100,
+          "unmasked": {
+            "psnr": 26.86,
+            "ssim": 0.926,
+            "lpips_alex": 0.127
+          },
+          "masked": {
+            "psnr": 28.53,
+            "ssim": 0.942,
+            "lpips_alex_zero": 0.089,
+            "lpips_alex_spatial": 0.111
+          },
+          "machine": "rtx5090",
+          "seq": "MIO07",
+          "peak_vram_gb": 8.34,
+          "mode": "equal_step_train",
+          "steps": 11980,
+          "mean_step_ms": 6.53
+        },
+        "P5_eq_ctrl": {
+          "n_frames": 100,
+          "unmasked": {
+            "psnr": 27.06,
+            "ssim": 0.927,
+            "lpips_alex": 0.125
+          },
+          "masked": {
+            "psnr": 28.68,
+            "ssim": 0.943,
+            "lpips_alex_zero": 0.088,
+            "lpips_alex_spatial": 0.11
+          },
+          "machine": "rtx5090",
+          "seq": "MIO07",
+          "peak_vram_gb": 7.0,
+          "mode": "equal_step_train",
+          "steps": 11980,
+          "mean_step_ms": 6.25
+        }
       }
     }
   }

@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-15T18:50:37-06:00",
+  "updated_at": "2026-12-15T19:45:38-06:00",
   "elapsed_minutes": 453.0,
   "budget_minutes": 390,
   "phase": "PPISP + GOFISH + STATIC COLOUR VALIDATION COMPLETE \u2014 Full pure-Rust NVIDIA PPISP (exposure, chromatic vignetting, 8-param GEMM-free ZCA CCM, toe-shoulder-gamma CRF, online-distilled novel-view AE/AWB controller) + GOFish wide-angle rim falloff W(u) verified with 52/52 Rust unit tests (0 warnings) on aarch64 dgx-spark. Per-step full-PPISP+controller overhead: +3.07 ms/step on Apple M4 Metal (15.05 ms, 66.5 st/s) and +12.99 ms/step on RTX 3060 Vulkan (19.76 ms, 50.6 st/s). GOFish rim falloff + AE controller + training-only EuRoC R_hand_eye now beat Stipple Table 2 on PSNR, SSIM, AND AlexNet LPIPS on 5/6 groups (EV 21.50 vs 19.16, EMH 19.53 vs 18.25, MG 20.71 msk / 21.00 unm vs 20.59, MO 21.86 msk vs 21.40, TR 26.58 vs 24.82) and bring MI within 0.69 dB (29.23 vs 29.92 dB, 0.945 vs 0.93 SSIM, 0.089 vs 0.17 AlexNet LPIPS; +4.58 dB unmasked / +1.53 dB masked / -2.04 GB VRAM on RTX 3060). On static people-free iPad Pro colour ARKitScenes 40753679 (equal 3,890 steps, RTX 3060), full 5-stage PPISP beats ISP-Off on all 3 metrics (24.29 vs 24.09 dB, 0.896 vs 0.893 SSIM, 0.261 vs 0.266 AlexNet; camera-fixed Vig+CRF 24.32 dB).",
@@ -166,7 +166,7 @@
     }
   },
   "ppisp_gofish_validation": {
-    "updated_at": "2026-12-15T18:50:37-06:00",
+    "updated_at": "2026-12-15T19:45:38-06:00",
     "apple_m4_metal_full_ctrl_ms": 15.05,
     "apple_m4_metal_overhead_ms": 3.07,
     "rtx3060_vulkan_full_ctrl_ms": 19.76,
@@ -189,6 +189,64 @@
     "stills": [
       "media/ppisp_mio07_gofish_before_after.png",
       "media/ppisp_arkit_before_after.png"
-    ]
+    ],
+    "mio07_unconfounded_fast_live": {
+      "P2_fast_rim": {
+        "steps": 21005,
+        "masked_psnr": 29.23,
+        "unmasked_psnr": 28.34,
+        "alex_zero": 0.089
+      },
+      "P3_fast_crf": {
+        "steps": 12550,
+        "masked_psnr": 29.06,
+        "unmasked_psnr": 27.97,
+        "alex_zero": 0.093
+      },
+      "P4_fast_exp": {
+        "steps": 9944,
+        "masked_psnr": 28.66,
+        "unmasked_psnr": 27.1,
+        "alex_zero": 0.094
+      },
+      "P5_fast_ctrl": {
+        "steps": 11114,
+        "masked_psnr": 28.89,
+        "unmasked_psnr": 27.54,
+        "alex_zero": 0.092
+      }
+    },
+    "mio07_equal_step_11980": {
+      "P0_eq_base": {
+        "steps": 11980,
+        "masked_psnr": 27.7,
+        "unmasked_psnr": 24.13,
+        "alex_zero": 0.099
+      },
+      "P2_eq_rim": {
+        "steps": 11980,
+        "masked_psnr": 28.94,
+        "unmasked_psnr": 28.05,
+        "alex_zero": 0.089
+      },
+      "P3_eq_crf": {
+        "steps": 11980,
+        "masked_psnr": 28.84,
+        "unmasked_psnr": 27.61,
+        "alex_zero": 0.089
+      },
+      "P4_eq_exp": {
+        "steps": 11980,
+        "masked_psnr": 28.53,
+        "unmasked_psnr": 26.86,
+        "alex_zero": 0.089
+      },
+      "P5_eq_ctrl": {
+        "steps": 11980,
+        "masked_psnr": 28.68,
+        "unmasked_psnr": 27.06,
+        "alex_zero": 0.088
+      }
+    }
   }
 }
