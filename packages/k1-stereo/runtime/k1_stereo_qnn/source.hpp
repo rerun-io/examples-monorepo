@@ -61,17 +61,28 @@ struct Clip {
         char tag;
         uint8_t b[56];
         while (file.get(tag)) {
-            if (tag == 'I') {
+            switch (tag) {
+            case 'I':
                 read(b, 56);
                 continue;
+            case 'H':
+                read(b, 24);
+                continue;
+            case 'F':
+                read(b, 8);
+                p.timestamp = field<uint64_t>(b, 0);
+                for (auto &eye : p.eye) {
+                    read(eye.data(), c.pixels());
+                }
+                return true;
+            default: {
+                auto off = static_cast<long long>(file.tellg());
+                char msg[96];
+                snprintf(msg, sizeof msg, "unknown clip tag 0x%02x at offset %lld",
+                         unsigned(uint8_t(tag)), off > 0 ? off - 1 : -1LL);
+                throw std::runtime_error(msg);
             }
-            require(tag == 'F', "bad clip tag");
-            read(b, 8);
-            p.timestamp = field<uint64_t>(b, 0);
-            for (auto &eye : p.eye) {
-                read(eye.data(), c.pixels());
             }
-            return true;
         }
         require(file.eof(), "clip read error");
         return false;

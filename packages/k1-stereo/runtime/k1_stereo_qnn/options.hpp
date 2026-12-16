@@ -109,12 +109,17 @@ struct Options {
             duration = integer(get("--duration", "15"));
             require(!x5.empty() && duration <= 86400,
                     "live requires --x5 and --duration 0..86400 seconds (0 runs until SIGINT/SIGTERM)");
-            stride = integer(get("--stride", "1"));
-            require(stride >= 1, "--stride must be >= 1");
+            if (auto s = get("--stride"); !s.empty()) {
+                stride = integer(s);
+                require(stride >= 1, "--stride must be >= 1");
+            }
             depthConnect = get("--depth-connect");
-            double m = real(get("--depth-meter", "125"), "invalid --depth-meter");
-            require(m > 0 && m <= 1e6, "invalid --depth-meter");
-            depthMeter = float(m);
+            if (auto dm = get("--depth-meter"); !dm.empty()) {
+                require(!depthConnect.empty(), "--depth-meter requires --depth-connect");
+                double m = real(dm, "invalid --depth-meter");
+                require(m > 0 && m <= 1e6, "invalid --depth-meter");
+                depthMeter = float(m);
+            }
             color = get("--luma-only").empty();
         } else {
             clip = get("--clip");

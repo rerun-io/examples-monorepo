@@ -1,8 +1,8 @@
 #pragma once
 #include "engine.hpp"
-#include "depth_stream.hpp"
 #include "options.hpp"
 #include <fcntl.h>
+#include <functional>
 #include <unistd.h>
 
 inline void save(const std::string &path, const void *data, size_t n) {
@@ -45,11 +45,10 @@ struct Stats {
     size_t received = 0, selected = 0, packets = 0, teePackets = 0, teeClients = 0;
     bool estimated = false;
     double wall = 0;
-    bool growable;  // capacity 0: samples grow (live --duration 0)
-    k1dep::Sender *depthOut = nullptr;
+    std::function<void(const float *, size_t, int64_t)> onDepth;
     Stats(const Options &options, Engine &engine, Engine &output, size_t capacity)
         : opt(options), first(engine), e(output), floatBins(output.prompted || output.lookup.empty()),
-          hist(floatBins ? 1 << 20 : output.lookup.size() * omp_get_max_threads()), growable(!capacity) {
+          hist(floatBins ? 1 << 20 : output.lookup.size() * omp_get_max_threads()) {
         samples.reserve(capacity ? capacity : 4096);
         if (&first != &e) {
             auto l = first.tensors[2]->shape;
@@ -85,16 +84,15 @@ struct Stats {
         if (auto it = opt.dumps.find(samples.size()); it != opt.dumps.end()) {
             save(it->second, e.depth.data(), e.depth.size() * 4);
         }
-        if (depthOut) {
-            depthOut->submit(e.depth.data(), e.depth.size(), frame.t_ns);
+        if (onDepth) {
+            onDepth(e.depth.data(), e.depth.size(), frame.t_ns);
         }
-        require(growable || samples.size() < samples.capacity(), "frame capacity exceeded");
         auto end = now();
         samples.push_back({frame.pre / 1e6, frame.infer / 1e6, (end - post) / 1e6, (end - frame.start) / 1e6,
                            (depthTime - frame.camera) / 1e6, frame.stage1 / 1e6, frame.bridge / 1e6,
                            frame.stage2 / 1e6});
     }
-    std::string summary() {
+    std::string summary(const std::string &extraJson = "") {
         const size_t n = samples.size();
         require(n > 0 && wall > 0, "no stereo frames processed");
         auto pct = [&](double Sample::*member, double q) {
@@ -163,12 +161,8 @@ struct Stats {
               << R"(,"camera_to_depth_p50_ms":)" << pct(&Sample::camera, .5)
               << R"(,"camera_to_depth_p95_ms":)" << pct(&Sample::camera, .95)
               << R"(,"camera_clock_estimated":)" << (estimated ? "true" : "false");
-            if (depthOut) {
-                s << R"(,"depth_meter":)" << opt.depthMeter << R"(,"depth_frames_sent":)" << depthOut->sent
-                  << R"(,"depth_frames_dropped":)" << depthOut->dropped;
-            }
         }
-        s << "}\n";
+        s << extraJson << "}\n";
         return s.str();
     }
 };

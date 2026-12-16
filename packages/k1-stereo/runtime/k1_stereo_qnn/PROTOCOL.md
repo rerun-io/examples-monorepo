@@ -21,7 +21,7 @@ calibration.
 | 32 | `f32` | `cy` | Rectified left principal point y, scaled to `height` |
 | 36 | `f32` | `baseline_m` | Stereo baseline in metres |
 | 40 | `f32` | `meter` | Codes per metre (default 125: 1 code = 8 mm) |
-| 44 | `u32` | `flags` | Bit 0: LZ4 block compression. `k1_stereo_qnn` always sends 0. |
+| 44 | `u32` | `flags` | Reserved, must be 0; receivers reject non-zero. |
 
 Intrinsics scale with pixel-center alignment, as the runner resamples images:
 `fx' = fx * W / w` and `cx' = (cx + 0.5) * W / w - 0.5`. The same applies to
@@ -44,12 +44,9 @@ A frame is row-major `uint16[width * height]`, for example
 |---:|---|---|---|
 | 0 | `i64` | `t_ns` | X5 pair time in nanoseconds (see below) |
 | 8 | `u32` | `frame_idx` | 0, 1, 2 … on this connection |
-| 12 | `u32` | `flags` | Bit 0: LZ4 block. `k1_stereo_qnn` always sends 0 (raw codes). |
+| 12 | `u32` | `flags` | Reserved, must be 0; receivers reject non-zero. |
 | 16 | `u32` | `payload_len` | Payload bytes (`width * height * 2` for raw codes) |
 | 20 | `u8[payload_len]` | `payload` | Raw little-endian `uint16` codes |
-
-A receiver that also supports bit 0 decodes an LZ4 raw block
-(`LZ4_decompress_safe`, or `lz4.block.decompress(payload, uncompressed_size=width * height * 2)`).
 
 ## Timestamps
 
@@ -66,7 +63,7 @@ carry.
 A sender thread takes frames from a one-slot mailbox. A newer frame replaces
 an unsent one, so a slow or absent receiver never stalls inference or
 `--tee-listen`. The sender retries the connection every 0.5 s and drops a
-connection whose send makes no progress for 2 s. Each new connection starts
+connection whose frame send does not complete within 2 s. Each new connection starts
 with a new header and `frame_idx` 0. The run summary counts
 `depth_frames_sent` and `depth_frames_dropped`. Frames produced while no
 receiver is connected count as dropped.

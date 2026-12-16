@@ -161,9 +161,9 @@ tee forwarding. Replay total latency starts before the clip read. Camera-to-dept
 runs from the midpoint of the two hardware stamps through depth conversion.
 For unsynchronized clocks, camera_clock_estimated is true and the estimate
 uses a rolling minimum offset and the X5 reference's assumed 4 ms pipeline.
-The loopback tee sends calibration and complete packets from client attachment.
-A slow client can delay capture by up to 1 s. A client that closes, resets
-or stalls for 1 s is dropped with a warning. Capture and inference continue,
+The loopback tee serves one client at a time and sends calibration and complete packets from client attachment.
+A slow client can delay capture by up to 1 s per packet. A client that closes, resets
+or misses the 1 s packet deadline is dropped with a warning. Capture and inference continue,
 and the next client gets a fresh header and calibration. k1-slam-rs connects
 once for the calibration only, then again to stream.
 

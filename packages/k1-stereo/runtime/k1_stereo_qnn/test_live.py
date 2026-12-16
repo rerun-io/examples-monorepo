@@ -6,13 +6,14 @@ runner forwards every packet and emits depth for every stride-th pair with the
 exact k1-slam-rs pair time. The QNN CPU subtraction graph (test_graph.so)
 gives left - right luma as disparity, so depth codes are recomputed exactly.
 
-Usage: python3 test_live.py RUNNER MODEL_LIB  (stdlib only; LD_LIBRARY_PATH must reach the QNN CPU backend)
+Usage: python3 test_live.py RUNNER MODEL_LIB [CAPTURE]  (stdlib only; LD_LIBRARY_PATH must reach the QNN CPU backend)
 """
 
 from __future__ import annotations
 
 import json
 import math
+import os
 import signal
 import socket
 import struct
@@ -24,8 +25,8 @@ from array import array
 from dataclasses import dataclass, field
 from pathlib import Path
 
-CAPTURE: Path = Path("/home/pablo/work/k1-stereo/captures/live_k1_20pairs.bin")
 FRAME_PERIOD_NS: int = 16_666_667
+X5_CALIB_MAGIC: int = 0xCA11B42E
 X5_FRAME_MAGIC: int = 0xC0FFEE42
 
 
@@ -70,6 +71,46 @@ def load_capture(path: Path) -> Capture:
         cap.eyes[channel].append(data[pos + 25 : pos + 25 + length])
         pos += 25 + length
     return cap
+
+
+def synthetic_capture() -> Capture:
+    """Build a valid 544x448 X5 calibration payload and synthetic NV12 stereo frames."""
+    width: int = 544
+    height: int = 448
+    fx: float = 207.543
+    fy: float = 207.543
+    cx: float = 232.8936
+    cy: float = 228.9288
+    baseline_m: float = 0.0698242
+    calib_buf: bytearray = bytearray(490)
+    struct.pack_into("<HH", calib_buf, 318, width, height)
+    struct.pack_into("<5d", calib_buf, 322, fx, fy, cx, cy, baseline_m)
+    head: bytes = struct.pack("<II", X5_CALIB_MAGIC, len(calib_buf))
+    calib: bytes = bytes(calib_buf)
+    cap: Capture = Capture(head, calib, width, height, fx, fy, cx, cy, baseline_m)
+    pixels: int = width * height
+    chroma: bytes = bytes([128]) * (pixels // 2)
+    row_base: bytes = bytes((x * 7 + 20) % 220 + 20 for x in range(width))
+    for k in range(6):
+        left_y: bytearray = bytearray(pixels)
+        right_y: bytearray = bytearray(pixels)
+        shift: int = 4 + (k % 3) * 6
+        for y in range(height):
+            offset: int = y * width
+            val: int = (y + k * 13) & 0x1F
+            left_y[offset : offset + width] = bytes((b + val) & 0xFF for b in row_base)
+            right_y[offset : offset + width] = bytes(max(0, ((b + val) & 0xFF) - shift) for b in row_base)
+        cap.eyes[0].append(bytes(left_y) + chroma)
+        cap.eyes[1].append(bytes(right_y) + chroma)
+    return cap
+
+
+def resolve_capture(argv: list[str]) -> Capture:
+    """Load capture from argv[3] or K1_CAPTURE when given, else build a synthetic capture."""
+    capture_arg: str | None = argv[3] if len(argv) > 3 else os.environ.get("K1_CAPTURE")
+    if capture_arg:
+        return load_capture(Path(capture_arg))
+    return synthetic_capture()
 
 
 def pair_time(left_ns: int, right_ns: int) -> int:
@@ -158,7 +199,9 @@ class X5Server:
     sock: socket.socket = field(default_factory=socket.socket)
     """Listening socket."""
     thread: threading.Thread | None = None
-    """Streaming thread."""
+    """Background streaming thread."""
+    error: BaseException | None = None
+    """First uncaught exception from the background streaming thread."""
 
     def start(self) -> None:
         """Listen on an ephemeral port and serve one runner connection in the background."""
@@ -170,36 +213,41 @@ class X5Server:
 
     def serve(self) -> None:
         """Send calibration, wait for the tee client, then stream pairs at 60 fps."""
-        conn, _ = self.sock.accept()
-        conn.sendall(self.cap.head + self.cap.calib)
-        assert self.go.wait(20), "tee client never attached"
-        frame_id: int = 0
-        k: int = 0
-        next_send: float = time.monotonic()
+        conn: socket.socket | None = None
         try:
-            while self.pairs is None or k < self.pairs:
-                right_ns: int = time.time_ns() - 25_000_000
-                # Odd skews with both orders: left later by 1001 ns, or earlier by 7 ns.
-                left_ns: int = right_ns + 1001 if k % 2 == 0 else right_ns - 7
-                left: Packet = Packet(0, left_ns, self.cap.eyes[0][k % len(self.cap.eyes[0])])
-                right: Packet = Packet(1, right_ns, self.cap.eyes[1][(k + 1) % len(self.cap.eyes[1])])
-                ordered: list[Packet] = [right, left] if k % 2 == 0 else [left, right]
-                if self.stray_after is not None and k == self.stray_after + 1:
-                    ordered.insert(0, Packet(0, right_ns - 8_000_000, self.cap.eyes[0][0]))
-                for packet in ordered:
-                    conn.sendall(packet.encode(frame_id, self.cap.width, self.cap.height))
-                    self.sent.append(packet)
-                    frame_id += 1
-                self.expected_times.append(pair_time(left_ns, right_ns))
-                self.left_payloads.append(left.payload)
-                self.right_payloads.append(right.payload)
-                k += 1
-                next_send += FRAME_PERIOD_NS / 1e9
-                time.sleep(max(0.0, next_send - time.monotonic()))
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+            conn, _ = self.sock.accept()
+            conn.sendall(self.cap.head + self.cap.calib)
+            assert self.go.wait(20), "tee client never attached"
+            frame_id: int = 0
+            k: int = 0
+            next_send: float = time.monotonic()
+            try:
+                while self.pairs is None or k < self.pairs:
+                    right_ns: int = time.time_ns() - 25_000_000
+                    # Odd skews with both orders: left later by 1001 ns, or earlier by 7 ns.
+                    left_ns: int = right_ns + 1001 if k % 2 == 0 else right_ns - 7
+                    left: Packet = Packet(0, left_ns, self.cap.eyes[0][k % len(self.cap.eyes[0])])
+                    right: Packet = Packet(1, right_ns, self.cap.eyes[1][(k + 1) % len(self.cap.eyes[1])])
+                    ordered: list[Packet] = [right, left] if k % 2 == 0 else [left, right]
+                    if self.stray_after is not None and k == self.stray_after + 1:
+                        ordered.insert(0, Packet(0, right_ns - 8_000_000, self.cap.eyes[0][0]))
+                    for packet in ordered:
+                        conn.sendall(packet.encode(frame_id, self.cap.width, self.cap.height))
+                        self.sent.append(packet)
+                        frame_id += 1
+                    self.expected_times.append(pair_time(left_ns, right_ns))
+                    self.left_payloads.append(left.payload)
+                    self.right_payloads.append(right.payload)
+                    k += 1
+                    next_send += FRAME_PERIOD_NS / 1e9
+                    time.sleep(max(0.0, next_send - time.monotonic()))
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        except BaseException as exc:
+            self.error = exc
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
             self.sock.close()
 
 
@@ -225,16 +273,21 @@ class TeeClient:
     data: bytearray = field(default_factory=bytearray)
     """Everything received."""
     thread: threading.Thread | None = None
-    """Receive thread."""
+    """Background receive thread."""
+    error: BaseException | None = None
+    """First uncaught exception from the background receive thread."""
 
     def attach(self, timeout_s: float = 30.0) -> None:
         """Connect once the runner listens, then receive in the background."""
         sock: socket.socket = connect_tee(self.port, timeout_s)
 
         def receive() -> None:
-            with sock:
-                while chunk := sock.recv(1 << 20):
-                    self.data += chunk
+            try:
+                with sock:
+                    while chunk := sock.recv(1 << 20):
+                        self.data += chunk
+            except BaseException as exc:
+                self.error = exc
 
         self.thread = threading.Thread(target=receive, daemon=True)
         self.thread.start()
@@ -267,7 +320,9 @@ class DepthServer:
     sock: socket.socket = field(default_factory=socket.socket)
     """Listening socket."""
     thread: threading.Thread | None = None
-    """Receive thread."""
+    """Background receive thread."""
+    error: BaseException | None = None
+    """First uncaught exception from the background receive thread."""
 
     def start(self) -> None:
         """Listen on an ephemeral port and parse one connection in the background."""
@@ -279,16 +334,20 @@ class DepthServer:
 
     def serve(self) -> None:
         """Read the stream header, then frames until EOF."""
-        conn, _ = self.sock.accept()
-        with conn:
-            self.header = recv_exact(conn, 48)
-            while len(head := recv_exact(conn, 20)) == 20:
-                t_ns, index, flags, length = struct.unpack("<qIII", head)
-                payload: bytes = recv_exact(conn, length)
-                assert len(payload) == length, "truncated depth payload"
-                self.frames.append(DepthFrame(t_ns, index, flags, payload))
-            assert not head, "truncated depth frame header"
-        self.sock.close()
+        try:
+            conn, _ = self.sock.accept()
+            with conn:
+                self.header = recv_exact(conn, 48)
+                while len(head := recv_exact(conn, 20)) == 20:
+                    t_ns, index, flags, length = struct.unpack("<qIII", head)
+                    payload: bytes = recv_exact(conn, length)
+                    assert len(payload) == length, "truncated depth payload"
+                    self.frames.append(DepthFrame(t_ns, index, flags, payload))
+                assert not head, "truncated depth frame header"
+        except BaseException as exc:
+            self.error = exc
+        finally:
+            self.sock.close()
 
 
 @dataclass(slots=True)
@@ -359,9 +418,12 @@ def run_runner(
     elapsed_s: float = time.monotonic() - start
     if proc.returncode != 0:
         sys.exit(f"FAIL runner exit {proc.returncode}\n{' '.join(args)}\n{err}")
-    for t in (x5.thread, depth.thread, tee.thread):
-        assert t is not None
-        t.join(10)
+    for name, worker in (("x5", x5), ("depth", depth), ("tee", tee)):
+        assert worker.thread is not None
+        worker.thread.join(10)
+        assert not worker.thread.is_alive(), f"{name} thread hung after runner exit"
+        if worker.error is not None:
+            raise worker.error
     summary: dict[str, object] = json.loads(out)
     return Run(summary, x5, tee, depth, elapsed_s, err)
 
@@ -405,7 +467,7 @@ def check_depth(run: Run, cap: Capture, stride: int, meter: float, every_selecte
 def main() -> None:
     """Run the four live scenarios and print PASS lines."""
     runner, model_lib = sys.argv[1], sys.argv[2]
-    cap: Capture = load_capture(CAPTURE)
+    cap: Capture = resolve_capture(sys.argv)
 
     for mode in ([], ["--pipeline"]):
         name: str = "pipeline" if mode else "serial"
@@ -448,8 +510,12 @@ def main() -> None:
     data: bytes = bytes(run.tee.data)
     assert data.startswith(cap.head + cap.calib), "second tee client got no fresh calibration"
     stream: bytes = data[len(cap.head) + len(cap.calib) :]
-    first: int = next((j for j in range(received) if b"".join(encoded[j:]) == stream), -1)
-    assert first > 0, "second tee client stream is not every packet from its attach to the end"
+    packet_size: int = len(encoded[0])
+    assert len(stream) > 0 and len(stream) % packet_size == 0, (len(stream), packet_size)
+    first: int = received - len(stream) // packet_size
+    assert first > 0 and b"".join(encoded[first:]) == stream, (
+        "second tee client stream is not every packet from its attach to the end"
+    )
     assert received - first >= 100 and s["tee_clients"] == 2, (received, first, s)
     assert "tee client disconnected; waiting for reconnect" in run.stderr and "k1_stereo_qnn:" not in run.stderr
     assert s["frames"] == s["depth_frames_sent"] > 20 and s["depth_frames_dropped"] == 0, s

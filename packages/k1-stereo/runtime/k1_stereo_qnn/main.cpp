@@ -11,6 +11,7 @@ std::string replay(const Options &o, Engine &first, Engine &e) {
         e.prepare(c, true, o.refineNorm, o.pipeline, o.logits);
     auto offset = clip.file.tellg();
     clip.file.seekg(0, std::ios::end);
+    // Reserve hint (upper bound on 'F' records; 'I' and 'H' records only add bytes).
     size_t capacity = (clip.file.tellg() - offset) / (2 * c.pixels() + 9);
     clip.file.seekg(offset);
     Stats s(o, first, e, o.limit ? std::min(size_t(o.limit), capacity) : capacity);
