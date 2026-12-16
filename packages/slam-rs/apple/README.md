@@ -10,10 +10,11 @@ Two native iOS apps (`project.yml`, generated with XcodeGen) powered by `crates/
 
 ## Requirements
 
-- macOS with Xcode, `xcodegen` (`/opt/homebrew/bin/xcodegen`), and rustup 1.98+ with `aarch64-apple-ios` and `aarch64-apple-ios-sim`.
+- macOS with Xcode, `xcodegen` on `PATH`, and rustup 1.98+ with `aarch64-apple-ios` and `aarch64-apple-ios-sim`.
 - Patched kornia crates (`pixi run -e kornia-staging kornia-staging-patch-deps`).
-- `apple/Signing.local.xcconfig` (`DEVELOPMENT_TEAM = <team id>`, git-ignored).
-- Canonical `librerun_ios.a` for `SlamViewer` (`RERUN_IOS_LIB=<path>`, or default prebuilt path on the Mac mini).
+- `apple/Signing.local.xcconfig` (`DEVELOPMENT_TEAM = <team id>`, git-ignored; or set `SLAM_SIGNING_XCCONFIG=<path>`).
+- For signed device builds over SSH: `PASEO_WS=<macOS GUI Paseo workspace id>`.
+- Canonical `librerun_ios.a` for `SlamViewer` (set `RERUN_IOS_LIB=<path>`).
 
 ## Build and install
 
@@ -43,12 +44,12 @@ scripts/build-install.sh sim <booted simulator udid> gpu-wgpu,backend,catalog
 
    # Direct rerun+http catalog streaming (+ optional external viewer)
    xcrun devicectl device process launch --terminate-existing --device <udid> com.emve.SlamViewer -- \
-     -auto catalog -preset euroc -catalog pablo-dl-server.ilish-ruler.ts.net:51235 \
-     -external_viewer pablo-dl-server.ilish-ruler.ts.net:9879 -backend gpu -threads 1 -pace 60
+     -auto catalog -preset euroc -catalog <host>:51235 \
+     -external_viewer <host>:9879 -backend gpu -threads 1 -pace 60
 
    # Headless SlamNative direct catalog benchmark
    xcrun devicectl device process launch --console --device <udid> com.emve.SlamNative -- \
-     -catalog pablo-dl-server.ilish-ruler.ts.net:51235 -dataset dataforge-euroc-small \
+     -catalog <host>:51235 -dataset dataforge-euroc-small \
      -segment euroc__MH_01_easy -downscale 1 -config euroc_config.json \
      -backend gpu -threads 1 -pace max -autoquit 1
    ```

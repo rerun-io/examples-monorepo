@@ -43,7 +43,7 @@ final class RunModel: ObservableObject {
     @Published var source: Source = .live
     @Published var withARKit = false
     @Published var preset: CatalogPreset = .euroc
-    @Published var catalogHost = "pablo-dl-server.ilish-ruler.ts.net:51235"
+    @Published var catalogHost = ProcessInfo.processInfo.environment["SLAM_CATALOG_HOST"] ?? ""
     @Published var dataset = "dataforge-euroc-small"
     @Published var segment = "euroc__MH_01_easy"
     @Published var cameras = ""
@@ -122,9 +122,14 @@ final class RunModel: ObservableObject {
     }
 
     private func startCatalog() {
+        let url = normalizeRerunUrl(catalogHost)
+        guard !url.isEmpty else {
+            line = "error: set catalog host in Settings or -catalog"
+            return
+        }
         layoutForMode?(false)
         var cat: [String: Any] = [
-            "url": normalizeRerunUrl(catalogHost),
+            "url": url,
             "dataset": dataset,
             "segment": segment,
             "downscale": max(1, downscale),
@@ -382,7 +387,7 @@ struct SettingsSheet: View {
         NavigationStack {
             Form {
                 Section("Catalog (direct rerun+http)") {
-                    TextField("Host:Port", text: $model.catalogHost)
+                    TextField("Host:Port (e.g. <host>:51235)", text: $model.catalogHost)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                     TextField("Dataset", text: $model.dataset)

@@ -19,8 +19,6 @@ LIB="${CARGO_TARGET_DIR:-$ROOT/target}/$TARGET/release/libslam_rs_ios.a"
 
 if [ -n "${RERUN_IOS_LIB:-}" ]; then
   RERUN_LIB="$RERUN_IOS_LIB"
-elif [ -f "/Volumes/External macOS/ipad-live-build/canonical-target/$TARGET/release/librerun_ios.a" ]; then
-  RERUN_LIB="/Volumes/External macOS/ipad-live-build/canonical-target/$TARGET/release/librerun_ios.a"
 else
   echo "error: set RERUN_IOS_LIB to canonical librerun_ios.a for $TARGET" >&2
   exit 1
@@ -43,10 +41,14 @@ find "$APPLE/Resources" -maxdepth 1 -name '*.rbl' -delete
 cp "$APPLE/../configs/mono_phone_config.json" "$APPLE/Resources/"
 [ -f "$APPLE/../configs/euroc_config.json" ] && cp "$APPLE/../configs/euroc_config.json" "$APPLE/Resources/"
 cp "$APPLE/blueprints/"*.rbl "$APPLE/Resources/"
-if [ ! -f "$APPLE/Signing.local.xcconfig" ] && [ -f /Volumes/cvbuild/robocap-ipad/ios/Signing.local.xcconfig ]; then
-  cp /Volumes/cvbuild/robocap-ipad/ios/Signing.local.xcconfig "$APPLE/Signing.local.xcconfig"
+if [ ! -f "$APPLE/Signing.local.xcconfig" ] && [ -n "${SLAM_SIGNING_XCCONFIG:-}" ] && [ -f "$SLAM_SIGNING_XCCONFIG" ]; then
+  cp "$SLAM_SIGNING_XCCONFIG" "$APPLE/Signing.local.xcconfig"
 fi
-(cd "$APPLE" && /opt/homebrew/bin/xcodegen generate -q)
+if [ $SIM = 0 ] && [ ! -f "$APPLE/Signing.local.xcconfig" ]; then
+  echo "error: create $APPLE/Signing.local.xcconfig with DEVELOPMENT_TEAM = <team id> (or set SLAM_SIGNING_XCCONFIG)" >&2
+  exit 1
+fi
+(cd "$APPLE" && xcodegen generate -q)
 DERIVED="$APPLE/build/dd-viewer-$TARGET"
 LOG="$DERIVED/xcodebuild.log"; DONE="$DERIVED/xcodebuild.rc"
 mkdir -p "$DERIVED"; rm -f "$LOG" "$DONE"

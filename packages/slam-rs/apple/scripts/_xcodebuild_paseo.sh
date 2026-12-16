@@ -26,7 +26,8 @@ rm -f "$LOG" "$DONE"
 } > "$DERIVED/run.sh"
 chmod +x "$DERIVED/run.sh"
 
-TID=$("$PASEO" terminal create --workspace "${PASEO_WS:-wks_c1fef150a386a9c4}" --name "$TERM_NAME" --json \
+: "${PASEO_WS:?set PASEO_WS to the macOS GUI Paseo workspace id}"
+TID=$("$PASEO" terminal create --workspace "$PASEO_WS" --name "$TERM_NAME" --json \
   | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
 trap '"$PASEO" terminal kill "$TID" >/dev/null 2>&1 || true' EXIT
 "$PASEO" terminal send-keys "$TID" "zsh \"$DERIVED/run.sh\"" Enter
