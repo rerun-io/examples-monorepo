@@ -137,7 +137,7 @@ struct VioInputs {
 }
 
 pub use lag::OverlapTimings;
-pub(crate) use lookahead::Frameset;
+pub use lookahead::Frameset;
 use lookahead::Overlap;
 
 /// A validated frameset whose pixels are owned by the pipeline.
@@ -843,10 +843,7 @@ impl<S: Scalar> Vio<S> {
         images: &[ImageView<'_>],
         t_i_c: &[crate::lie::Se3<f64>],
     ) -> Result<VioResult, VioError> {
-        self.track_frameset(
-            Frameset::borrowed(t_ns, images).with_extrinsics(Some(t_i_c)),
-            None,
-        )
+        self.track_frameset(Frameset::new(t_ns, images).with_extrinsics(t_i_c), None)
     }
 
     /// Track this frame and prepare the next frame's pixels. With IMU coverage
@@ -868,8 +865,8 @@ impl<S: Scalar> Vio<S> {
         lookahead: Option<(i64, &[ImageView<'_>])>,
     ) -> Result<VioResult, VioError> {
         self.track_frameset(
-            Frameset::borrowed(t_ns, images),
-            lookahead.map(|(next_t, next_views)| Frameset::borrowed(next_t, next_views)),
+            Frameset::new(t_ns, images),
+            lookahead.map(|(next_t, next_views)| Frameset::new(next_t, next_views)),
         )
     }
 
@@ -922,7 +919,7 @@ impl<S: Scalar> Vio<S> {
         t_ns: i64,
         images: &[ImageView<'_>],
     ) -> Result<PreparedTrack<'_, S>, VioError> {
-        let (prepared, _) = self.prepare_track_for(Frameset::borrowed(t_ns, images), None)?;
+        let (prepared, _) = self.prepare_track_for(Frameset::new(t_ns, images), None)?;
         if prepared.prediction.is_some() {
             prepared.vio.frontend.discard_lookahead();
         }

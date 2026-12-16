@@ -714,7 +714,7 @@ pub fn run_replay(
                 next_views.as_slice(),
                 next_bytes.as_ref(),
             )
-            .with_extrinsics(
+            .with_optional_extrinsics(
                 frame_extrinsics
                     .as_deref()
                     .map(|all| all[frame + 1].as_slice()),
@@ -725,7 +725,7 @@ pub fn run_replay(
         let mut result: VioResult = vio
             .track_frameset(
                 crate::pipeline::Frameset::with_owner(t_ns, &views, Some(&cur_bytes))
-                    .with_extrinsics(ext),
+                    .with_optional_extrinsics(ext),
                 lookahead,
             )
             .map_err(|error| format!("frameset {frame}: {error}"))?;
