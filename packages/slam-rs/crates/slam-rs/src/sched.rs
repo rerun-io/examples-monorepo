@@ -7,28 +7,44 @@
 
 use std::sync::OnceLock;
 
+#[cfg(any(not(target_vendor = "apple"), test))]
 pub(crate) struct CoreLayout {
     pub(crate) big: Vec<usize>,
-    #[cfg_attr(not(feature = "backend"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "backend", test)), allow(dead_code))]
     pub(crate) little: Vec<usize>,
 }
 
+#[cfg(any(not(target_vendor = "apple"), test))]
 pub(crate) fn detect_big_little() -> Option<&'static CoreLayout> {
     static LAYOUT: OnceLock<Option<CoreLayout>> = OnceLock::new();
     LAYOUT.get_or_init(detect_uncached).as_ref()
 }
 
 pub(crate) fn big_core_count() -> Option<usize> {
-    let layout = detect_big_little()?;
-    let n = allowed_subset(&layout.big).len();
-    (n > 0).then_some(n)
+    #[cfg(target_vendor = "apple")]
+    {
+        darwin_perflevels().map(|(big, _)| big)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let layout = detect_big_little()?;
+        let n = allowed_subset(&layout.big).len();
+        (n > 0).then_some(n)
+    }
 }
 
 #[cfg(feature = "backend")]
 pub(crate) fn little_core_count() -> Option<usize> {
-    let layout = detect_big_little()?;
-    let n = allowed_subset(&layout.little).len();
-    (n > 0).then_some(n)
+    #[cfg(target_vendor = "apple")]
+    {
+        darwin_perflevels().map(|(_, little)| little)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let layout = detect_big_little()?;
+        let n = allowed_subset(&layout.little).len();
+        (n > 0).then_some(n)
+    }
 }
 
 /// Default worker count for global BA when the user left `gba_threads` at its 2-thread default.
@@ -38,35 +54,33 @@ pub(crate) fn default_gba_threads() -> usize {
     // 2-thread GBA pool to big cores without touching slow LITTLE cores; on Apple Silicon
     // E-cores contribute real offline GBA throughput (M4: 8 threads beats 4 P-cores by ~15%),
     // so keep the 2..=8 clamp.
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    if let Some(big) = big_core_count() {
+    if !cfg!(target_vendor = "apple")
+        && let Some(big) = big_core_count()
+    {
         return big.max(2);
     }
-    std::thread::available_parallelism().map_or(2, |n| {
-        #[cfg(target_os = "linux")]
-        {
-            n.get().clamp(2, 12)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            n.get().clamp(2, 8)
-        }
-    })
+    let cap = if cfg!(target_os = "linux") { 12 } else { 8 };
+    std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, cap))
 }
 
 /// Default worker count for async loop closing when `LoopClosingConfig::threads` is unset.
 #[cfg(feature = "backend")]
 pub(crate) fn default_loop_closing_threads() -> usize {
-    let little = little_core_count();
     // Two Apple E-cores keep loop closing off the critical path without contending with
     // live P-core tracking for shared cache bandwidth.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    let little = little.map(|n| n.min(2));
+    let little = little_core_count().map(|n| {
+        if cfg!(target_vendor = "apple") {
+            n.min(2)
+        } else {
+            n
+        }
+    });
     little.unwrap_or_else(|| {
         std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 4))
     })
 }
 
+#[cfg(any(not(target_vendor = "apple"), test))]
 fn filter_cpus(target: &[usize], allowed: Option<&[usize]>, reserved: &[usize]) -> Vec<usize> {
     target
         .iter()
@@ -75,6 +89,7 @@ fn filter_cpus(target: &[usize], allowed: Option<&[usize]>, reserved: &[usize]) 
         .collect()
 }
 
+#[cfg(not(target_vendor = "apple"))]
 fn allowed_subset(target: &[usize]) -> Vec<usize> {
     #[cfg(target_os = "linux")]
     let allowed = initial_affinity_cpus();
@@ -84,6 +99,7 @@ fn allowed_subset(target: &[usize]) -> Vec<usize> {
 }
 
 /// Parse a CPU list such as `4,5` or `0-2,6`. Malformed items are skipped with a warning.
+#[cfg(any(not(target_vendor = "apple"), test))]
 fn parse_cpu_list(text: &str) -> Vec<usize> {
     let mut cpus: Vec<usize> = Vec::new();
     for item in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -101,6 +117,7 @@ fn parse_cpu_list(text: &str) -> Vec<usize> {
     cpus
 }
 
+#[cfg(not(target_vendor = "apple"))]
 fn reserved_cpus() -> &'static [usize] {
     static RESERVED: OnceLock<Vec<usize>> = OnceLock::new();
     RESERVED.get_or_init(|| {
@@ -179,7 +196,7 @@ fn detect_uncached() -> Option<CoreLayout> {
     partition_by_capacity(&caps)
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(target_vendor = "apple")]
 fn sysctl_u32(name: &std::ffi::CStr) -> Option<usize> {
     unsafe extern "C" {
         fn sysctlbyname(
@@ -205,20 +222,20 @@ fn sysctl_u32(name: &std::ffi::CStr) -> Option<usize> {
     (rc == 0 && size == std::mem::size_of::<u32>() && val > 0).then_some(val as usize)
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn detect_uncached() -> Option<CoreLayout> {
-    // Apple Silicon exposes P-cores as perflevel0 and E-cores as perflevel1; homogeneous Macs
-    // lack perflevel1 and return `None`. Darwin routes threads via QoS rather than CPU affinity
-    // masks, so synthetic index ranges carry only cluster sizes for `big_core_count`/`little_core_count`.
-    let big = sysctl_u32(c"hw.perflevel0.physicalcpu")?;
-    let little = sysctl_u32(c"hw.perflevel1.physicalcpu")?;
-    Some(CoreLayout {
-        big: (0..big).collect(),
-        little: (big..big + little).collect(),
+/// Apple Silicon exposes P-cores as `perflevel0` and E-cores as `perflevel1`; homogeneous Macs
+/// lack `perflevel1` and return `None`. Kept separate from `CoreLayout` because Darwin routes
+/// threads via QoS rather than Linux CPU affinity indices.
+#[cfg(target_vendor = "apple")]
+fn darwin_perflevels() -> Option<(usize, usize)> {
+    static COUNTS: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    *COUNTS.get_or_init(|| {
+        let big = sysctl_u32(c"hw.perflevel0.physicalcpu")?;
+        let little = sysctl_u32(c"hw.perflevel1.physicalcpu")?;
+        Some((big, little))
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+#[cfg(all(not(target_os = "linux"), any(not(target_vendor = "apple"), test)))]
 fn detect_uncached() -> Option<CoreLayout> {
     None
 }
@@ -457,9 +474,13 @@ mod tests {
         assert!(handle.join().is_ok());
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn darwin_perflevel_detection_matches_hardware() {
+        assert!(
+            detect_big_little().is_none(),
+            "Darwin must not populate Linux CoreLayout with synthetic CPU indices"
+        );
         let total = std::thread::available_parallelism().map_or(1, usize::from);
         if sysctl_u32(c"hw.perflevel1.physicalcpu").is_some() {
             let Some(big) = big_core_count() else {

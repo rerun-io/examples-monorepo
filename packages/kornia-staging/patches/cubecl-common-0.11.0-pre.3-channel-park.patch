@@ -4,7 +4,7 @@
 # 
 # Test publication across the check/park boundary, parked shutdown draining, and eight concurrent producers. Extend the timeout only in these tests so polling cannot mask missing notifications.
 # Reduced server spin/yield budgets (8192/64 -> 64/0) now that wake_server() unparks directly,
-# preventing DSD-4-0 from burning a P-core during CPU estimator phases on Apple/mobile SoCs.
+# preventing the CubeCL compute server thread from burning a P-core during CPU estimator phases on Apple/mobile SoCs.
 
 diff --git a/src/device/handle/channel.rs b/src/device/handle/channel.rs
 index b5893c2..c703681 100644
