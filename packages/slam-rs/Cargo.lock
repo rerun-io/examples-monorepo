@@ -6926,8 +6926,6 @@ dependencies = [
  "libc",
  "log",
  "nalgebra",
- "openh264",
- "re_chunk",
  "re_rav1d",
  "rerun",
  "serde",

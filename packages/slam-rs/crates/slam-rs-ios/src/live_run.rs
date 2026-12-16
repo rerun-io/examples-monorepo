@@ -1,12 +1,12 @@
 //! Live tracking run on the iPad's own rear wide camera + CoreMotion 100 Hz IMU,
 //! alone (`AVFoundation`) or side by side with `ARKit`.
 
-use crate::layers::{ImuNoise, Layers, integer, number, text};
+use crate::layers::{ImuNoise, Layers, integer, number, text, vec3_f32};
 use crate::live::{
-    Drift, DriftReport, ImuPairer, Intrinsics, calibration_json, specific_force_from_coremotion,
+    Alignment, Drift, DriftReport, ImuPairer, Intrinsics, calibration,
+    specific_force_from_coremotion,
 };
 use nalgebra::{Isometry3, Quaternion, Translation3, UnitQuaternion, Vector3};
-use slam_rs::calib::Calibration;
 use slam_rs::catalog::ImuRow;
 use slam_rs::config::VioConfig;
 use slam_rs::frontend::flow::FrontendOptions;
@@ -298,6 +298,29 @@ impl LiveRun {
     }
 }
 
+#[derive(Default)]
+struct Counters {
+    tracked: u64,
+    dropped_imu: u64,
+    resets: u64,
+    processed: u64,
+}
+
+fn align_pose(world_from_camera: &Isometry3<f64>, alignment: Option<&Alignment>) -> Isometry3<f64> {
+    match alignment {
+        Some(a) => {
+            let rotation = UnitQuaternion::from_matrix(&a.rotation);
+            Isometry3::from_parts(
+                Translation3::from(
+                    a.rotation * world_from_camera.translation.vector + a.translation,
+                ),
+                rotation * world_from_camera.rotation,
+            )
+        }
+        None => *world_from_camera,
+    }
+}
+
 struct Worker {
     config: VioConfig,
     request: LiveRequest,
@@ -314,8 +337,7 @@ struct Worker {
     track_ms: SampleWindow,
     latency_ms: SampleWindow,
     started: Option<Instant>,
-    /// `[tracked, dropped_imu, resets, processed]`
-    counters: [u64; 4],
+    counters: Counters,
     tracked_in_world: bool,
     k_spread: Arc<Mutex<(Option<[f64; 4]>, f64)>>,
 }
@@ -348,16 +370,14 @@ impl Worker {
             track_ms: SampleWindow::new(600),
             latency_ms: SampleWindow::new(600),
             started: None,
-            counters: [0; 4],
+            counters: Counters::default(),
             tracked_in_world: false,
             k_spread,
         }
     }
 
     fn build(&mut self, frame: &Frame) -> Result<(), String> {
-        let calib_text = calibration_json(frame.k, frame.width, frame.height, IMU_RATE_HZ);
-        let calibration: Calibration<f64> =
-            Calibration::from_json_str(&calib_text).map_err(|e| format!("calib: {e:?}"))?;
+        let calibration = calibration(frame.k, frame.width, frame.height, IMU_RATE_HZ)?;
         let backend = select_backend(self.request.backend.parse::<BackendRequest>()?)
             .map_err(|e| format!("backend: {e}"))?;
         let recovery = (self.config.vio_bootstrap == slam_rs::config::VioBootstrap::Inertial)
@@ -405,7 +425,7 @@ impl Worker {
                     }
                 });
             if !covered {
-                self.counters[1] += 1;
+                self.counters.dropped_imu += 1;
                 continue;
             }
             let view = ImageView {
@@ -428,9 +448,9 @@ impl Worker {
             self.track_ms.push(call.elapsed().as_secs_f64() * 1e3);
             self.latency_ms
                 .push(frame.enqueued_at.elapsed().as_secs_f64() * 1e3);
-            self.counters[3] += 1;
+            self.counters.processed += 1;
 
-            if self.counters[3].is_multiple_of(TRACKS_EVERY)
+            if self.counters.processed.is_multiple_of(TRACKS_EVERY)
                 && let Some(kpts) = vio.frontend().frame().cameras.first()
             {
                 let scale = frame.downscale as f32;
@@ -450,7 +470,7 @@ impl Worker {
 
             if reset {
                 self.tracked_in_world = false;
-                self.counters[2] += 1;
+                self.counters.resets += 1;
                 self.drift.clear();
                 self.poses.clear();
                 self.map_landmarks.clear();
@@ -467,7 +487,7 @@ impl Worker {
                     crate::orientation::world_from_camera(&world_from_imu, &self.imu_t_cam);
                 let camera = world_from_camera.translation.vector;
                 self.tracked_in_world = true;
-                self.counters[0] += 1;
+                self.counters.tracked += 1;
                 if let Some(a) = frame.arkit {
                     self.drift.push(camera, a);
                 }
@@ -476,16 +496,16 @@ impl Worker {
                     t_ns: result.t_ns,
                     world_from_camera,
                 });
-                let shown = self.shown();
-                let from = previous.map(|w| shown(&w).translation.vector);
+                let alignment = self.drift.se3();
+                let from = previous.map(|w| align_pose(&w, alignment.as_ref()).translation.vector);
                 self.layers.slam_pose(
                     result.t_ns,
-                    &shown(&world_from_camera),
+                    &align_pose(&world_from_camera, alignment.as_ref()),
                     from,
                     !self.request.arkit,
                 );
             }
-            if self.counters[3].is_multiple_of(PUBLISH_EVERY) {
+            if self.counters.processed.is_multiple_of(PUBLISH_EVERY) {
                 let state = status_name(result.status, self.tracked_in_world);
                 self.publish(state);
             }
@@ -493,23 +513,7 @@ impl Worker {
         Ok(())
     }
 
-    fn shown(&self) -> impl Fn(&Isometry3<f64>) -> Isometry3<f64> + use<> {
-        let alignment = self.drift.report().map(|(_, a)| a);
-        move |world_from_camera: &Isometry3<f64>| match &alignment {
-            Some(a) => {
-                let rotation = UnitQuaternion::from_matrix(&a.rotation);
-                Isometry3::from_parts(
-                    Translation3::from(
-                        a.rotation * world_from_camera.translation.vector + a.translation,
-                    ),
-                    rotation * world_from_camera.rotation,
-                )
-            }
-            None => *world_from_camera,
-        }
-    }
-
-    fn landmarks(&mut self) -> Vec<[f32; 3]> {
+    fn landmarks(&mut self, alignment: Option<&Alignment>) -> Vec<[f32; 3]> {
         if let Some((vio, _)) = &self.vio {
             for l in &vio.estimator().snapshot().landmarks {
                 if self.map_landmarks.len() < 8_000 || self.map_landmarks.contains_key(&l.id.0) {
@@ -520,27 +524,28 @@ impl Worker {
                 }
             }
         }
-        let alignment = self.drift.report().map(|(_, a)| a);
         self.map_landmarks
             .values()
             .map(|&p| {
-                let p = alignment
-                    .as_ref()
-                    .map_or(p, |a| a.rotation * p + a.translation);
-                [p.x as f32, p.y as f32, p.z as f32]
+                let p = alignment.map_or(p, |a| a.rotation * p + a.translation);
+                vec3_f32(p)
             })
             .collect()
     }
 
-    fn publish(&mut self, state: &str) -> Option<DriftReport> {
-        let report = self.drift.report().map(|(drift, _)| drift);
-        let shown = self.shown();
+    fn publish(&mut self, state: &str) -> Option<(DriftReport, Alignment)> {
+        let drift_and_align = self.drift.report();
+        let alignment = drift_and_align.as_ref().map(|(_, a)| a);
         let path: Vec<Vector3<f64>> = self
             .poses
             .iter()
-            .map(|p| shown(&p.world_from_camera).translation.vector)
+            .map(|p| {
+                align_pose(&p.world_from_camera, alignment)
+                    .translation
+                    .vector
+            })
             .collect();
-        let landmarks = self.landmarks();
+        let landmarks = self.landmarks(alignment);
         self.layers.slam_path(&path, &landmarks, self.request.arkit);
         let seconds = self.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
         let q = self.track_ms.percentiles([0.5, 0.95]);
@@ -548,14 +553,14 @@ impl Worker {
         let mut status = lock(&self.status);
         state.clone_into(&mut status.state);
         status.frames_in = self.frames_in.load(Ordering::Relaxed);
-        status.processed = self.counters[3];
-        status.tracked = self.counters[0];
-        status.dropped_imu = self.counters[1];
-        status.resets = self.counters[2];
+        status.processed = self.counters.processed;
+        status.tracked = self.counters.tracked;
+        status.dropped_imu = self.counters.dropped_imu;
+        status.resets = self.counters.resets;
         status.dropped_busy = self.dropped_busy.load(Ordering::Relaxed);
         status.seconds = seconds;
         status.fps = if seconds > 0.0 {
-            self.counters[3] as f64 / seconds
+            self.counters.processed as f64 / seconds
         } else {
             0.0
         };
@@ -563,16 +568,17 @@ impl Worker {
         status.track_ms_p95 = q[1];
         status.latency_ms_p50 = lq[0];
         status.latency_ms_p95 = lq[1];
-        status.drift = report;
-        report
+        status.drift = drift_and_align.map(|(report, _)| report);
+        drift_and_align
     }
 
     fn finish(mut self) -> serde_json::Value {
-        let drift = self.publish("stopped");
-        let shown = self.shown();
+        let drift_and_align = self.publish("stopped");
+        let alignment = drift_and_align.as_ref().map(|(_, a)| a);
+        let drift = drift_and_align.map(|(report, _)| report);
         let mut previous = None;
         for pose in &self.poses {
-            let world_from_camera = shown(&pose.world_from_camera);
+            let world_from_camera = align_pose(&pose.world_from_camera, alignment);
             self.layers
                 .slam_pose(pose.t_ns, &world_from_camera, previous, !self.request.arkit);
             previous = Some(world_from_camera.translation.vector);

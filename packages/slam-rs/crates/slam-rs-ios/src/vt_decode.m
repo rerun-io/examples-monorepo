@@ -142,6 +142,35 @@ static int slam_vt_create_session(SlamVtDecoder *dec, int32_t *out_status) {
     return 0;
 }
 
+static SlamVtDecoder *slam_vt_finish_create(
+    int codec,
+    int color_range_hint,
+    CMVideoFormatDescriptionRef format,
+    OSStatus format_status,
+    int32_t *out_status
+) {
+    if (format_status != noErr || !format) {
+        if (format) CFRelease(format);
+        if (out_status) *out_status = (int32_t)format_status;
+        return NULL;
+    }
+    SlamVtDecoder *dec = (SlamVtDecoder *)calloc(1, sizeof(SlamVtDecoder));
+    if (!dec) {
+        CFRelease(format);
+        if (out_status) *out_status = -100;
+        return NULL;
+    }
+    dec->codec = codec;
+    dec->color_range_hint = color_range_hint;
+    dec->format = format;
+    if (slam_vt_create_session(dec, out_status) != 0) {
+        CFRelease(dec->format);
+        free(dec);
+        return NULL;
+    }
+    return dec;
+}
+
 SlamVtDecoder *slam_vt_create_av1(
     int32_t width,
     int32_t height,
@@ -151,38 +180,21 @@ SlamVtDecoder *slam_vt_create_av1(
     int32_t *out_status
 ) {
     @autoreleasepool {
-        SlamVtDecoder *dec = (SlamVtDecoder *)calloc(1, sizeof(SlamVtDecoder));
-        if (!dec) {
-            if (out_status) *out_status = -100;
-            return NULL;
-        }
-        dec->codec = SLAM_VT_CODEC_AV1;
-        dec->color_range_hint = color_range_hint;
         NSData *av1c = [NSData dataWithBytes:av1c_ptr length:av1c_len];
-        NSDictionary *atoms = @{ @"av1C": av1c };
         NSDictionary *exts = @{
-            (id)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: atoms,
+            (id)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: @{ @"av1C": av1c },
             (id)kCMFormatDescriptionExtension_FullRangeVideo: @(color_range_hint != 0),
         };
+        CMVideoFormatDescriptionRef format = NULL;
         OSStatus st = CMVideoFormatDescriptionCreate(
             kCFAllocatorDefault,
             kCMVideoCodecType_AV1,
             width,
             height,
             (__bridge CFDictionaryRef)exts,
-            &dec->format
+            &format
         );
-        if (st != noErr || !dec->format) {
-            if (out_status) *out_status = (int32_t)st;
-            free(dec);
-            return NULL;
-        }
-        if (slam_vt_create_session(dec, out_status) != 0) {
-            CFRelease(dec->format);
-            free(dec);
-            return NULL;
-        }
-        return dec;
+        return slam_vt_finish_create(SLAM_VT_CODEC_AV1, color_range_hint, format, st, out_status);
     }
 }
 
@@ -194,32 +206,16 @@ SlamVtDecoder *slam_vt_create_h264(
     int32_t *out_status
 ) {
     @autoreleasepool {
-        SlamVtDecoder *dec = (SlamVtDecoder *)calloc(1, sizeof(SlamVtDecoder));
-        if (!dec) {
-            if (out_status) *out_status = -100;
-            return NULL;
-        }
-        dec->codec = SLAM_VT_CODEC_H264;
-        dec->color_range_hint = color_range_hint;
+        CMVideoFormatDescriptionRef format = NULL;
         OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
             kCFAllocatorDefault,
             param_count,
             param_ptrs,
             param_lens,
             4,
-            &dec->format
+            &format
         );
-        if (st != noErr || !dec->format) {
-            if (out_status) *out_status = (int32_t)st;
-            free(dec);
-            return NULL;
-        }
-        if (slam_vt_create_session(dec, out_status) != 0) {
-            CFRelease(dec->format);
-            free(dec);
-            return NULL;
-        }
-        return dec;
+        return slam_vt_finish_create(SLAM_VT_CODEC_H264, color_range_hint, format, st, out_status);
     }
 }
 
@@ -231,13 +227,7 @@ SlamVtDecoder *slam_vt_create_h265(
     int32_t *out_status
 ) {
     @autoreleasepool {
-        SlamVtDecoder *dec = (SlamVtDecoder *)calloc(1, sizeof(SlamVtDecoder));
-        if (!dec) {
-            if (out_status) *out_status = -100;
-            return NULL;
-        }
-        dec->codec = SLAM_VT_CODEC_H265;
-        dec->color_range_hint = color_range_hint;
+        CMVideoFormatDescriptionRef format = NULL;
         OSStatus st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
             kCFAllocatorDefault,
             param_count,
@@ -245,19 +235,9 @@ SlamVtDecoder *slam_vt_create_h265(
             param_lens,
             4,
             NULL,
-            &dec->format
+            &format
         );
-        if (st != noErr || !dec->format) {
-            if (out_status) *out_status = (int32_t)st;
-            free(dec);
-            return NULL;
-        }
-        if (slam_vt_create_session(dec, out_status) != 0) {
-            CFRelease(dec->format);
-            free(dec);
-            return NULL;
-        }
-        return dec;
+        return slam_vt_finish_create(SLAM_VT_CODEC_H265, color_range_hint, format, st, out_status);
     }
 }
 

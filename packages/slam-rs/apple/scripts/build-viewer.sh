@@ -61,26 +61,10 @@ if [ $SIM = 1 ]; then
       exit 1
     }
 else
-  PASEO="${PASEO_BIN:-$HOME/.pixi/bin/paseo}"
-  cat > "$DERIVED/run.sh" <<EOS
-#!/bin/zsh
-cd "$APPLE"
-xcodebuild -project SlamNative.xcodeproj -scheme SlamViewer -configuration Release \
-  -destination "$DEST" -derivedDataPath "$DERIVED" -allowProvisioningUpdates \
-  SLAM_VIEWER_OBJ="$OUTDIR/slam_rs_ios_viewer.o" RERUN_IOS_LIB="$RERUN_LIB" build > "$LOG" 2>&1
-echo \$? > "$DONE"
-EOS
-  chmod +x "$DERIVED/run.sh"
-  TID=$("$PASEO" terminal create --workspace "${PASEO_WS:-wks_c1fef150a386a9c4}" --name slam-viewer-build --json | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
-  trap '"$PASEO" terminal kill "$TID" >/dev/null 2>&1 || true' EXIT
-  "$PASEO" terminal send-keys "$TID" "zsh \"$DERIVED/run.sh\"" Enter
-  while [ ! -f "$DONE" ]; do sleep 2; done
-  RC=$(cat "$DONE")
-  if [ "$RC" != 0 ]; then
-    grep -E "error:|duplicate symbol|BUILD FAILED|Undefined" "$LOG" | sort | uniq -c | sort -rn | head -30
-    echo "RESULT: build failed rc=$RC log=$LOG" >&2
-    exit 1
-  fi
+  "$APPLE/scripts/_xcodebuild_paseo.sh" "$APPLE" "$DERIVED" slam-viewer-build \
+    -project SlamNative.xcodeproj -scheme SlamViewer -configuration Release \
+    -destination "$DEST" -derivedDataPath "$DERIVED" -allowProvisioningUpdates \
+    SLAM_VIEWER_OBJ="$OUTDIR/slam_rs_ios_viewer.o" RERUN_IOS_LIB="$RERUN_LIB" build
 fi
 
 APP="$DERIVED/Build/Products/$PRODUCTS/SlamViewer.app"

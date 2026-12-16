@@ -23,10 +23,12 @@ pub mod viz;
 
 use slam_rs::config::VioConfig;
 use slam_rs::live::Quantiles;
-use slam_rs::replay::{ReplayOptions, load_clip, read_text, run_replay, trajectory_csv};
+use slam_rs::replay::{
+    ReplayInput, ReplayOptions, load_clip, read_text, run_replay, trajectory_csv,
+};
 use slam_rs::{Backend, BackendRequest, select_backend};
 use std::ffi::{CStr, CString, c_char};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -196,37 +198,58 @@ pub fn summary_line(report: &IosReplayReport) -> String {
     )
 }
 
+pub(crate) unsafe fn c_str_to_string(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+pub(crate) fn into_c_string(text: String) -> *mut c_char {
+    CString::new(text).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+pub(crate) fn load_replay_input(
+    clip_dir: Option<&Path>,
+    #[cfg(feature = "catalog")] catalog: Option<&catalog_stream::CatalogStreamRequest>,
+    max_frames: Option<usize>,
+) -> Result<(ReplayInput, f64), String> {
+    if let Some(clip_dir) = clip_dir {
+        let frames_path = clip_dir.join("frames.u8");
+        let input = load_clip(clip_dir, max_frames, Some(&frames_path), true)?;
+        return Ok((input, 0.0_f64));
+    }
+    #[cfg(feature = "catalog")]
+    {
+        let Some(cat) = catalog else {
+            return Err("request: provide either clip_dir or catalog".into());
+        };
+        let mut cat_req = cat.clone();
+        if cat_req.limit.is_none() {
+            cat_req.limit = max_frames;
+        }
+        let loaded = catalog_stream::load_catalog(&cat_req)?;
+        Ok((loaded.input, loaded.fetch_s))
+    }
+    #[cfg(not(feature = "catalog"))]
+    {
+        Err("request: clip_dir is required (built without `catalog` feature)".into())
+    }
+}
+
 pub fn run_request(
     request: &ReplayRequest,
     progress: &Progress,
 ) -> Result<IosReplayReport, String> {
-    let (input, catalog_fetch_s) = match &request.clip_dir {
-        Some(clip_dir) => {
-            let frames_path = clip_dir.join("frames.u8");
-            let input = load_clip(clip_dir, request.max_frames, Some(&frames_path), true)?;
-            (input, 0.0_f64)
-        }
-        None => {
-            #[cfg(feature = "catalog")]
-            {
-                let Some(cat) = &request.catalog else {
-                    return Err("request: provide either clip_dir or catalog".into());
-                };
-                let mut cat_req = cat.clone();
-                if cat_req.limit.is_none() {
-                    cat_req.limit = request.max_frames;
-                }
-                let loaded = catalog_stream::load_catalog(&cat_req)?;
-                (loaded.input, loaded.fetch_s)
-            }
-            #[cfg(not(feature = "catalog"))]
-            {
-                return Err(
-                    "request: clip_dir is required (built without `catalog` feature)".into(),
-                );
-            }
-        }
-    };
+    let (input, catalog_fetch_s) = load_replay_input(
+        request.clip_dir.as_deref(),
+        #[cfg(feature = "catalog")]
+        request.catalog.as_ref(),
+        request.max_frames,
+    )?;
     let config = VioConfig::from_json_str(&read_text(&request.config)?)
         .map_err(|error| format!("config: {error:?}"))?;
     let backend_request: BackendRequest = request.backend.parse()?;
@@ -338,16 +361,10 @@ pub fn run_json(request_json: &str) -> String {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn slam_ios_replay(request_json: *const c_char) -> *mut c_char {
-    let request = if request_json.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(request_json) }
-            .to_string_lossy()
-            .into_owned()
-    };
+    let request = unsafe { c_str_to_string(request_json) };
     let text = std::panic::catch_unwind(|| run_json(&request))
         .unwrap_or_else(|_| serde_json::json!({ "error": "panic in the replay" }).to_string());
-    CString::new(text).map_or(std::ptr::null_mut(), CString::into_raw)
+    into_c_string(text)
 }
 
 #[unsafe(no_mangle)]

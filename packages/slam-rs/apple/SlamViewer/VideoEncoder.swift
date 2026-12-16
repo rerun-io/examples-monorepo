@@ -57,7 +57,7 @@ final class VideoEncoder {
             var turned: CVPixelBuffer?
             guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &turned) == kCVReturnSuccess, let turned,
                   VTPixelRotationSessionRotateImage(rotation, sensor, turned) == noErr else {
-                failures += 1
+                queue.async { [weak self] in self?.failures += 1 }
                 return
             }
             buffer = turned
@@ -74,7 +74,7 @@ final class VideoEncoder {
                 slam_live_push_video(tNs, raw.bindMemory(to: UInt8.self).baseAddress, annexB.count)
             }
         }
-        if status != noErr { failures += 1 }
+        if status != noErr { queue.async { [weak self] in self?.failures += 1 } }
     }
 
     func finish() {

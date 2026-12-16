@@ -1,7 +1,8 @@
 //! Live Rerun visualization for Catalog Streaming and local Replay runs, matching the `ipad-live` blueprint
 //! entity layout so the exact same portrait/landscape blueprints work across Live and Catalog modes.
 
-use crate::layers::{self, open_stream_with_sinks};
+use crate::layers::{self, SLAM_COLOR, open_stream_with_sinks};
+use nalgebra::Vector3;
 use rerun::RecordingStream;
 use rerun::RecordingStreamBuilder;
 use slam_rs::Vio;
@@ -15,16 +16,10 @@ const MAP_EVERY: usize = 10;
 /// Cap accumulated map landmarks so long runs stay bounded in memory.
 const MAX_MAP_LANDMARKS: usize = 8_000;
 
-const SLAM_COLOR: [u8; 3] = [80, 200, 255];
-
 pub mod paths {
-    pub const TIMELINE: &str = "video_time";
+    pub use crate::layers::{CAMERA, PINHOLE, RIG, TIMELINE, TRACKS};
     pub const WORLD: &str = "/world";
-    pub const RIG: &str = "/world/rig_00";
-    pub const CAMERA: &str = "/world/rig_00/cam_00";
-    pub const PINHOLE: &str = "/world/rig_00/cam_00/pinhole";
     pub const IMAGE: &str = "/world/rig_00/cam_00/pinhole/image";
-    pub const TRACKS: &str = "/world/rig_00/cam_00/pinhole/tracks";
     pub const GYRO: &str = "/world/rig_00/imu_00/gyro";
     pub const ACCEL: &str = "/world/rig_00/imu_00/accel";
     pub const SLAM_TRAJECTORY: &str = "/world/runs/slam_rs/trajectory";
@@ -48,31 +43,31 @@ pub struct CameraModel {
 
 impl CameraModel {
     pub fn from_calibration(calib: &Calibration<f64>) -> Result<Self, String> {
-        let json = calib
-            .to_json_string()
-            .map_err(|e| format!("calib json: {e:?}"))?;
-        Self::from_calib_json(&json)
-    }
-
-    pub fn from_calib_json(text: &str) -> Result<Self, String> {
-        let doc: serde_json::Value =
-            serde_json::from_str(text).map_err(|e| format!("calib: {e}"))?;
-        let v = &doc["value0"];
-        let k = &v["intrinsics"][0]["intrinsics"];
-        let t = &v["T_imu_cam"][0];
-        let r = &v["resolution"][0];
-        let f = |x: &serde_json::Value| -> Result<f32, String> {
-            x.as_f64()
-                .map(|val| val as f32)
-                .ok_or_else(|| "calib: camera 0 lacks a field the viewer needs".to_owned())
-        };
+        let cam = calib
+            .intrinsics
+            .first()
+            .ok_or("calib: camera 0 lacks intrinsics")?;
+        let params = cam.params();
+        if params.len() < 4 {
+            return Err("calib: camera 0 lacks [fx, fy, cx, cy]".into());
+        }
+        let &[w, h] = calib
+            .resolution
+            .first()
+            .ok_or("calib: camera 0 lacks resolution")?;
+        let t_i_c = calib
+            .t_i_c
+            .first()
+            .ok_or("calib: camera 0 lacks T_imu_cam")?;
+        let t = Vector3::from(t_i_c.translation);
+        let q = t_i_c.rotation.quaternion();
         Ok(Self {
-            focal: [f(&k["fx"])?, f(&k["fy"])?],
-            center: [f(&k["cx"])?, f(&k["cy"])?],
-            resolution: [f(&r[0])?, f(&r[1])?],
+            focal: [params[0] as f32, params[1] as f32],
+            center: [params[2] as f32, params[3] as f32],
+            resolution: [w as f32, h as f32],
             imu_from_camera: (
-                [f(&t["px"])?, f(&t["py"])?, f(&t["pz"])?],
-                [f(&t["qx"])?, f(&t["qy"])?, f(&t["qz"])?, f(&t["qw"])?],
+                [t.x as f32, t.y as f32, t.z as f32],
+                [q.i as f32, q.j as f32, q.k as f32, q.w as f32],
             ),
         })
     }
@@ -319,8 +314,14 @@ mod tests {
     #[test]
     fn camera_model_reads_camera_zero() {
         let text = r#"{"value0":{"T_imu_cam":[{"px":0.1,"py":0,"pz":0,"qx":0,"qy":0,"qz":0,"qw":1}],
-            "intrinsics":[{"camera_type":"pinhole","intrinsics":{"fx":500,"fy":501,"cx":320,"cy":240}}],"resolution":[[640,480]]}}"#;
-        let camera = CameraModel::from_calib_json(text).unwrap();
+            "intrinsics":[{"camera_type":"pinhole","intrinsics":{"fx":500,"fy":501,"cx":320,"cy":240}}],
+            "resolution":[[640,480]],"vignette":[],"calib_accel_bias":[0,0,0,0,0,0,0,0,0],
+            "calib_gyro_bias":[0,0,0,0,0,0,0,0,0,0,0,0],"imu_update_rate":100.0,
+            "gyro_noise_std":[0.01,0.01,0.01],"accel_noise_std":[0.01,0.01,0.01],
+            "gyro_bias_std":[0.001,0.001,0.001],"accel_bias_std":[0.001,0.001,0.001],
+            "cam_time_offset_ns":0}}"#;
+        let calib = Calibration::from_json_str(text).unwrap();
+        let camera = CameraModel::from_calibration(&calib).unwrap();
         assert_eq!(camera.focal, [500.0, 501.0]);
         assert_eq!(camera.center, [320.0, 240.0]);
         assert_eq!(camera.resolution, [640.0, 480.0]);

@@ -33,8 +33,6 @@ fn one_u32() -> u32 {
 pub struct CatalogLoaded {
     pub input: ReplayInput,
     pub fetch_s: f64,
-    pub calibration_json: String,
-    pub camera_names: Vec<String>,
 }
 
 pub fn load_catalog(request: &CatalogStreamRequest) -> Result<CatalogLoaded, String> {
@@ -60,14 +58,10 @@ pub fn load_catalog(request: &CatalogStreamRequest) -> Result<CatalogLoaded, Str
         .map(|&[w, h]| (w as usize, h as usize))
         .collect();
     let frameset_bytes: usize = resolution_wh.iter().map(|&(w, h)| w * h).sum();
-    let calibration_json = read
-        .calibration
-        .to_json_string()
-        .map_err(|e| format!("calib json: {e:?}"))?;
-    let camera_names: Vec<String> = read
+    let camera_names: Vec<&str> = read
         .cameras
         .iter()
-        .map(|c| c.rsplit('/').next().unwrap_or(c).to_owned())
+        .map(|c| c.rsplit('/').next().unwrap_or(c))
         .collect();
     eprintln!(
         "SLAMIOS catalog fetched={}/{} cameras={:?} framesets={} imu={} fetch_s={:.2}",
@@ -98,10 +92,5 @@ pub fn load_catalog(request: &CatalogStreamRequest) -> Result<CatalogLoaded, Str
         imu: read.imu,
         pixels: PixelSource::from_reader(decoder, frameset_bytes),
     };
-    Ok(CatalogLoaded {
-        input,
-        fetch_s,
-        calibration_json,
-        camera_names,
-    })
+    Ok(CatalogLoaded { input, fetch_s })
 }

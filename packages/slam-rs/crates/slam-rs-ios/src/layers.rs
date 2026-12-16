@@ -21,8 +21,12 @@ pub const IMU: &str = "/world/rig_00/imu_00";
 pub const RIG_TRAIL: &str = "/world/runs/rig_00/trail";
 pub const RUN: &str = "/world/runs/slam_rs";
 pub const CONVERT_VERSION: &str = "1";
-const SLAM_COLOR: [u8; 3] = [80, 200, 255];
+pub const SLAM_COLOR: [u8; 3] = [80, 200, 255];
 const ARKIT_COLOR: [u8; 3] = [255, 150, 40];
+
+pub(crate) fn vec3_f32(v: Vector3<f64>) -> [f32; 3] {
+    [v.x as f32, v.y as f32, v.z as f32]
+}
 
 pub fn recording_id(sequence: &str) -> String {
     format!("{DATASET}__{sequence}")
@@ -353,10 +357,9 @@ impl Layers {
 
     pub fn rig_trail(&self, t_ns: i64, from: Vector3<f64>, to: Vector3<f64>) {
         self.set_time(&self.trail, t_ns, None);
-        let p = |v: Vector3<f64>| [v.x as f32, v.y as f32, v.z as f32];
         let _ = self.trail.log(
             RIG_TRAIL,
-            &rerun::LineStrips3D::new([[p(from), p(to)]]).with_colors([ARKIT_COLOR]),
+            &rerun::LineStrips3D::new([[vec3_f32(from), vec3_f32(to)]]).with_colors([ARKIT_COLOR]),
         );
     }
 
@@ -376,10 +379,10 @@ impl Layers {
             let _ = self.slam.log(RIG, &pose);
         }
         if let Some(from) = previous {
-            let p = |v: Vector3<f64>| [v.x as f32, v.y as f32, v.z as f32];
             let _ = self.slam.log(
                 format!("{RUN}/trail"),
-                &rerun::LineStrips3D::new([[p(from), p(t)]]).with_colors([SLAM_COLOR]),
+                &rerun::LineStrips3D::new([[vec3_f32(from), vec3_f32(t)]])
+                    .with_colors([SLAM_COLOR]),
             );
         }
     }
@@ -399,10 +402,7 @@ impl Layers {
     }
 
     pub fn slam_path(&self, positions: &[Vector3<f64>], landmarks: &[[f32; 3]], with_arkit: bool) {
-        let points: Vec<[f32; 3]> = positions
-            .iter()
-            .map(|v| [v.x as f32, v.y as f32, v.z as f32])
-            .collect();
+        let points: Vec<[f32; 3]> = positions.iter().copied().map(vec3_f32).collect();
         if points.len() >= 2 {
             let _ = self.slam.log_static(
                 format!("{RUN}/trajectory"),

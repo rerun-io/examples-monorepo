@@ -5,7 +5,7 @@ use kornia_image::ImageSize;
 use slam_rs::catalog::reader::Packet;
 use slam_rs::catalog::{Frameset, VideoCodec};
 use std::io;
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 /// Studio-range (16..235) -> full-range (0..255) LUT matching `slam-rs-cli/src/decode.rs`.
 const STUDIO_RANGE: [u8; 256] = {
@@ -393,18 +393,25 @@ pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
     nals
 }
 
+fn nal_type(nal: &[u8], is_h265: bool) -> Option<u8> {
+    let first = *nal.first()?;
+    Some(if is_h265 {
+        (first >> 1) & 0x3f
+    } else {
+        first & 0x1f
+    })
+}
+
 /// Convert Annex-B NAL units to 4-byte length-prefixed AVCC/HVCC, dropping parameter sets and AUDs.
 pub fn annex_b_to_length_prefixed(data: &[u8], is_h265: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 16);
     for nal in split_annex_b(data) {
-        if nal.is_empty() {
+        let Some(t) = nal_type(nal, is_h265) else {
             continue;
-        }
+        };
         let skip = if is_h265 {
-            let t = (nal[0] >> 1) & 0x3f;
             matches!(t, 32..=35)
         } else {
-            let t = nal[0] & 0x1f;
             matches!(t, 7..=9)
         };
         if skip {
@@ -421,14 +428,13 @@ pub fn extract_param_sets(data: &[u8], is_h265: bool) -> Vec<&[u8]> {
     split_annex_b(data)
         .into_iter()
         .filter(|nal| {
-            if nal.is_empty() {
-                return false;
-            }
-            if is_h265 {
-                matches!((nal[0] >> 1) & 0x3f, 32..=34)
-            } else {
-                matches!(nal[0] & 0x1f, 7 | 8)
-            }
+            nal_type(nal, is_h265).is_some_and(|t| {
+                if is_h265 {
+                    matches!(t, 32..=34)
+                } else {
+                    matches!(t, 7 | 8)
+                }
+            })
         })
         .collect()
 }
@@ -684,19 +690,12 @@ impl Rav1dCameraDecoder {
     }
 
     fn decode_one(&mut self, packet: &Packet, mut dst: Option<&mut [u8]>) -> Result<(), String> {
-        let data = packet.data.as_ref().to_vec();
-        let mut sent = false;
+        let mut pending = Some(packet.data.as_ref().to_vec());
         let mut got_picture = false;
         while !got_picture {
-            if !sent {
-                match self
-                    .decoder
-                    .send_data(data.clone(), None, Some(packet.t), None)
-                {
-                    Ok(()) => sent = true,
-                    Err(re_rav1d::Error::Again) => {
-                        sent = true;
-                    }
+            if let Some(data) = pending.take() {
+                match self.decoder.send_data(data, None, Some(packet.t), None) {
+                    Ok(()) | Err(re_rav1d::Error::Again) => {}
                     Err(e) => return Err(format!("re_rav1d send_data: {e:?}")),
                 }
             } else {
@@ -724,7 +723,7 @@ impl Rav1dCameraDecoder {
                     got_picture = true;
                 }
                 Err(re_rav1d::Error::Again) => {
-                    if sent {
+                    if pending.is_none() {
                         // A temporal unit with no visible output frame should not occur in Rerun VideoStream,
                         // but avoid spinning indefinitely if one does.
                         return Err("re_rav1d returned Again after full packet".into());
@@ -740,6 +739,7 @@ impl Rav1dCameraDecoder {
 /// Bounded-memory streaming reader that feeds decoded framesets (`cam_0 || cam_1 || ...`) to `PixelSource::Stream`.
 pub struct ChannelReader {
     rx: Receiver<Result<Vec<u8>, String>>,
+    recycle: Option<SyncSender<Vec<u8>>>,
     current: Vec<u8>,
     offset: usize,
     _worker: Option<std::thread::JoinHandle<()>>,
@@ -748,6 +748,12 @@ pub struct ChannelReader {
 impl io::Read for ChannelReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         while self.offset >= self.current.len() {
+            if !self.current.is_empty()
+                && let Some(recycle) = &self.recycle
+            {
+                let old = std::mem::take(&mut self.current);
+                let _ = recycle.try_send(old);
+            }
             match self.rx.recv() {
                 Ok(Ok(next)) => {
                     self.current = next;
@@ -844,12 +850,17 @@ pub fn spawn_streaming_decoder(
             decoders.push(dec);
         }
         let (tx, rx) = sync_channel::<Result<Vec<u8>, String>>(4);
+        let (recycle_tx, recycle_rx) = sync_channel::<Vec<u8>>(5);
         let worker = std::thread::Builder::new()
             .name("slam-vt-decode".into())
             .spawn(move || {
                 let mut pkt_cursors = vec![0usize; videos.len()];
                 for set in &framesets {
-                    let mut buf = vec![0u8; frame_bytes];
+                    let mut buf = recycle_rx
+                        .try_recv()
+                        .ok()
+                        .filter(|v| v.len() == frame_bytes)
+                        .unwrap_or_else(|| vec![0u8; frame_bytes]);
                     let mut cam_off = 0usize;
                     let mut failed = None;
                     for (cam, &(w, h)) in resolution_wh.iter().enumerate() {
@@ -887,6 +898,7 @@ pub fn spawn_streaming_decoder(
             .map_err(|e| format!("spawn vt decoder: {e}"))?;
         Ok(ChannelReader {
             rx,
+            recycle: Some(recycle_tx),
             current: Vec::new(),
             offset: 0,
             _worker: Some(worker),
@@ -1002,6 +1014,7 @@ fn spawn_cpu_decoder(
         .map_err(|e| format!("spawn cpu decoder: {e}"))?;
     Ok(ChannelReader {
         rx,
+        recycle: None,
         current: Vec::new(),
         offset: 0,
         _worker: Some(worker),
@@ -1046,5 +1059,26 @@ mod tests {
         assert_eq!(params[1][0] & 0x1f, 8);
         let avcc = annex_b_to_length_prefixed(&pkt, false);
         assert_eq!(avcc, vec![0, 0, 0, 3, 0x65, 0xaa, 0xbb]);
+    }
+
+    #[test]
+    fn channel_reader_recycles_buffers_across_reads() {
+        use std::io::Read as _;
+        let (tx, rx) = sync_channel(2);
+        let (recycle_tx, recycle_rx) = sync_channel(2);
+        tx.send(Ok(vec![1, 2, 3, 4])).unwrap();
+        tx.send(Ok(vec![5, 6, 7, 8])).unwrap();
+        drop(tx);
+        let mut reader = ChannelReader {
+            rx,
+            recycle: Some(recycle_tx),
+            current: Vec::new(),
+            offset: 0,
+            _worker: None,
+        };
+        let mut out = [0u8; 8];
+        reader.read_exact(&mut out).unwrap();
+        assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(recycle_rx.try_recv().unwrap().len(), 4);
     }
 }

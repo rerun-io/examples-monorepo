@@ -17,7 +17,7 @@ gpu-wgpu = ["slam-rs/gpu-wgpu"]
 backend = ["slam-rs/backend"]
 catalog = ["slam-rs/catalog", "dep:kornia-image", "dep:kornia-staging-imgproc", "dep:re_rav1d"]
 catalog-cpu-decode = ["catalog", "dep:kornia-staging-io"]
-viewer = ["dep:rerun", "dep:libc", "dep:nalgebra"]
+viewer = ["dep:rerun", "dep:libc", "dep:nalgebra", "dep:kornia-staging-imgproc"]
 
 [dependencies]
 slam-rs.workspace = true
@@ -34,7 +34,3 @@ re_rav1d = { version = "0.1.3", default-features = false, features = ["bitdepth_
 
 [target.'cfg(target_vendor = "apple")'.build-dependencies]
 cc.workspace = true
-
-[dev-dependencies]
-re_chunk.workspace = true
-openh264 = { version = "=0.9.8", default-features = false, features = ["source"] }

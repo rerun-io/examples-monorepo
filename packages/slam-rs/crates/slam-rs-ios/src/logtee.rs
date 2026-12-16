@@ -16,7 +16,7 @@ pub fn start(app_log: &Path) -> Result<(), String> {
     let mut app = File::create(app_log).map_err(|e| format!("{}: {e}", app_log.display()))?;
     let mut fds = [0i32; 2];
     // SAFETY: plain POSIX calls on descriptors owned by this function; all failures are checked.
-    let original = unsafe {
+    let mut original = unsafe {
         if libc::pipe(fds.as_mut_ptr()) != 0 {
             return Err("pipe failed".into());
         }
@@ -36,7 +36,6 @@ pub fn start(app_log: &Path) -> Result<(), String> {
         File::from_raw_fd(saved)
     };
     let mut reader = unsafe { File::from_raw_fd(fds[0]) };
-    let mut original = original;
     std::thread::Builder::new()
         .name("slam-logtee".into())
         .spawn(move || {

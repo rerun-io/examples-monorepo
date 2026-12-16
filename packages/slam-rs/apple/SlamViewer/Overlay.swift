@@ -12,6 +12,11 @@ private func log(_ line: String) {
     FileHandle.standardError.write(Data((line + "\n").utf8))
 }
 
+private func flagValue(_ args: [String], _ flag: String) -> String? {
+    guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
+    return args[i + 1]
+}
+
 private func normalizeRerunUrl(_ raw: String, suffix: String = "") -> String {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return "" }
@@ -61,6 +66,8 @@ final class RunModel: ObservableObject {
     var layoutForMode: ((Bool) -> Void)?
     var runEnded: (() -> Void)?
     private var quarterTurns: UInt8 = 0
+    private var autoStart = false
+    private var autoDurationS: Double? = nil
 
     private let motion = MotionSource()
     private var camera: CameraSource?
@@ -325,47 +332,42 @@ final class RunModel: ObservableObject {
     /// Bare `host:port` values are accepted for `-catalog` and `-external_viewer` so `rerun_ios_main`
     /// does not treat them as viewer URLs.
     func configure(_ args: [String]) {
-        func value(_ flag: String) -> String? {
-            guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
-            return args[i + 1]
-        }
-        if let p = value("-preset") {
+        if let p = flagValue(args, "-preset") {
             switch p.lowercased() {
             case "euroc": applyPreset(.euroc)
             case "arkitscenes", "arkit": applyPreset(.arkitscenes)
             default: preset = .custom
             }
         }
-        if let h = value("-catalog") { catalogHost = h }
-        if let d = value("-dataset") { dataset = d }
-        if let s = value("-segment") { segment = s }
-        if let c = value("-cameras") { cameras = c }
-        if let ds = value("-downscale").flatMap(Int.init) { downscale = ds }
-        if let n = value("-imu_noise") { imuNoise = n }
-        if let sh = value("-imu_time_shift_ns").flatMap(Int64.init) { imuTimeShiftNs = sh }
-        if let cfg = value("-config") { configName = cfg }
-        if let b = value("-backend") { backend = b }
-        if let t = value("-threads").flatMap(Int.init) { threads = t }
-        if let p = value("-pace") {
+        if let h = flagValue(args, "-catalog") { catalogHost = h }
+        if let d = flagValue(args, "-dataset") { dataset = d }
+        if let s = flagValue(args, "-segment") { segment = s }
+        if let c = flagValue(args, "-cameras") { cameras = c }
+        if let ds = flagValue(args, "-downscale").flatMap(Int.init) { downscale = ds }
+        if let n = flagValue(args, "-imu_noise") { imuNoise = n }
+        if let sh = flagValue(args, "-imu_time_shift_ns").flatMap(Int64.init) { imuTimeShiftNs = sh }
+        if let cfg = flagValue(args, "-config") { configName = cfg }
+        if let b = flagValue(args, "-backend") { backend = b }
+        if let t = flagValue(args, "-threads").flatMap(Int.init) { threads = t }
+        if let p = flagValue(args, "-pace") {
             paceFps = (p == "max") ? nil : Double(p)
         }
-        if let mf = value("-max_frames").flatMap(Int.init) { maxFrames = mf }
-        if let ext = value("-external_viewer") { externalViewerHost = ext }
-        if let ar = value("-arkit") { withARKit = ar == "1" }
-        if let auto = value("-auto") {
+        if let mf = flagValue(args, "-max_frames").flatMap(Int.init) { maxFrames = mf }
+        if let ext = flagValue(args, "-external_viewer") { externalViewerHost = ext }
+        if let ar = flagValue(args, "-arkit") { withARKit = ar == "1" }
+        if let auto = flagValue(args, "-auto") {
             source = (auto == "catalog" || auto == "replay") ? .catalog : .live
+            autoStart = true
+            autoDurationS = flagValue(args, "-duration_s").flatMap(Double.init)
         }
     }
 
-    func scheduleAutostart(_ args: [String]) {
-        func value(_ flag: String) -> String? {
-            guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
-            return args[i + 1]
-        }
-        guard value("-auto") != nil else { return }
+    func scheduleAutostart() {
+        guard autoStart else { return }
+        let duration = autoDurationS
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             self?.start()
-            if let duration = value("-duration_s").flatMap(Double.init) {
+            if let duration {
                 DispatchQueue.main.asyncAfter(deadline: .now() + duration) { self?.stop() }
             }
         }
@@ -579,6 +581,6 @@ final class SlamOverlay: NSObject {
         model.runEnded = { [weak root] in root?.runEnded() }
         root.applyLayout(tall: scene.coordinateSpace.bounds.size.height > scene.coordinateSpace.bounds.size.width,
                          withARKit: model.source == .live && model.withARKit)
-        model.scheduleAutostart(args)
+        model.scheduleAutostart()
     }
 }

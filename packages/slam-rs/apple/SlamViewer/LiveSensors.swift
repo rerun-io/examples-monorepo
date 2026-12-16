@@ -177,12 +177,13 @@ final class CameraSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         output.setSampleBufferDelegate(self, queue: queue)
         guard session.canAddOutput(output) else { return "camera output refused" }
         session.addOutput(output)
-        if let connection = output.connection(with: .video), connection.isCameraIntrinsicMatrixDeliverySupported {
-            connection.isCameraIntrinsicMatrixDeliveryEnabled = true
+        let connection = output.connection(with: .video)
+        let supported = connection?.isCameraIntrinsicMatrixDeliverySupported ?? false
+        if supported {
+            connection?.isCameraIntrinsicMatrixDeliveryEnabled = true
         }
         let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
         if dims.width == 1920 && dims.height == 1440 { savedK = SavedIntrinsics.value }
-        let supported = output.connection(with: .video)?.isCameraIntrinsicMatrixDeliverySupported ?? false
         FileHandle.standardError.write(Data("SLAMIOS camera \(dims.width)x\(dims.height) intrinsic_delivery=\(supported) saved_arkit_k=\(savedK.map { "\($0)" } ?? "none")\n".utf8))
         session.commitConfiguration()
         queue.async { self.session.startRunning() }
@@ -218,7 +219,6 @@ final class CameraSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
         if !reported {
             reported = true
-            let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
             FileHandle.standardError.write(Data("SLAMIOS camera first frame k=\(k.map { "\($0)" } ?? "none") source=\(source) exposure_s=\(device?.exposureDuration.seconds ?? -1) iso=\(device?.iso ?? -1)\n".utf8))
         }
         // Without intrinsics the frame cannot be used; the probe before start makes this rare.

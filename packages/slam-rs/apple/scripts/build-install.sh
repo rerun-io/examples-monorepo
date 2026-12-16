@@ -101,27 +101,10 @@ PY
   fi
 elif [ -n "${SSH_CONNECTION:-}" ] && [ -x "$PASEO" ]; then
   # SSH cannot unlock the data-protection keychain; dispatch xcodebuild inside the GUI Paseo daemon session.
-  LOG="$DERIVED/xcodebuild.log"; DONE="$DERIVED/xcodebuild.rc"
-  mkdir -p "$DERIVED"; rm -f "$LOG" "$DONE"
-  cat > "$DERIVED/run.sh" <<EOS
-#!/bin/zsh
-cd "$APPLE"
-xcodebuild -project SlamNative.xcodeproj -scheme SlamNative -configuration Release \
-  -destination "$DEST" -derivedDataPath "$DERIVED" -allowProvisioningUpdates \
-  SLAM_LIB_DIR="$LIB_DIR" build > "$LOG" 2>&1
-echo \$? > "$DONE"
-EOS
-  chmod +x "$DERIVED/run.sh"
-  TID=$("$PASEO" terminal create --workspace "${PASEO_WS:-wks_c1fef150a386a9c4}" --name slam-native-build --json | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
-  trap '"$PASEO" terminal kill "$TID" >/dev/null 2>&1 || true' EXIT
-  "$PASEO" terminal send-keys "$TID" "zsh \"$DERIVED/run.sh\"" Enter
-  while [ ! -f "$DONE" ]; do sleep 2; done
-  RC=$(cat "$DONE")
-  if [ "$RC" != 0 ]; then
-    grep -E "error:|BUILD FAILED|Undefined" "$LOG" | tail -30
-    echo "RESULT: build failed rc=$RC log=$LOG" >&2
-    exit 1
-  fi
+  "$APPLE/scripts/_xcodebuild_paseo.sh" "$APPLE" "$DERIVED" slam-native-build \
+    -project SlamNative.xcodeproj -scheme SlamNative -configuration Release \
+    -destination "$DEST" -derivedDataPath "$DERIVED" -allowProvisioningUpdates \
+    SLAM_LIB_DIR="$LIB_DIR" build
 else
   xcodebuild -project "$APPLE/SlamNative.xcodeproj" -scheme SlamNative -configuration Release \
     -destination "$DEST" -derivedDataPath "$DERIVED" -allowProvisioningUpdates \

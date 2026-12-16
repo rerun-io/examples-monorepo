@@ -4,18 +4,19 @@
 //!
 //! Both modes stream live into the in-app viewer and optionally to an external Rerun viewer URL.
 
-use crate::PROGRESS;
 use crate::live::Intrinsics;
 use crate::live_run::{LiveRequest, LiveRun};
 use crate::viz::{CameraModel, FrameEvent, Viz};
+use crate::{IosReplayReport, PROGRESS, ResetEvent, c_str_to_string, into_c_string};
 use slam_rs::config::VioConfig;
 use slam_rs::frontend::flow::FrontendOptions;
 use slam_rs::live::Quantiles;
 use slam_rs::replay::{
-    ReplayInput, feed_imu_through, load_clip, read_text, slice_views, trajectory_csv,
+    EstimatorMsMean, FrontendMsMean, GpuPathFrames, ReplayInput, ReplayTimingSummary,
+    feed_imu_through, read_text, slice_views, trajectory_csv,
 };
 use slam_rs::{Backend, BackendRequest, MonoRecovery, Vio, VioStatus, select_backend};
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::c_char;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -105,8 +106,62 @@ fn stamp() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveStartArgs {
+    #[serde(default)]
+    arkit: bool,
+    start_ns: i64,
+    #[serde(default)]
+    config: Option<String>,
+    #[serde(default = "default_gpu")]
+    backend: String,
+    #[serde(default = "default_threads")]
+    threads: usize,
+    #[serde(default)]
+    quarter_turns: u8,
+    #[serde(default)]
+    external_viewer_url: Option<String>,
+}
+
 fn c_json(value: &serde_json::Value) -> *mut c_char {
-    CString::new(value.to_string()).map_or(std::ptr::null_mut(), CString::into_raw)
+    into_c_string(value.to_string())
+}
+
+fn empty_timing(backend: Backend, processed: usize) -> ReplayTimingSummary {
+    ReplayTimingSummary {
+        gpu_path_frames: GpuPathFrames {
+            total: if backend == Backend::Gpu {
+                processed
+            } else {
+                0
+            },
+            lookahead: 0,
+            one_wait: 0,
+        },
+        frontend_ms_mean: FrontendMsMean {
+            pyramid: 0.0,
+            detect: 0.0,
+            track: 0.0,
+            stereo: 0.0,
+            imu: 0.0,
+        },
+        estimator_ms_mean: EstimatorMsMean {
+            predict: 0.0,
+            keyframe: 0.0,
+            optimize: 0.0,
+            linearize: 0.0,
+            solver: 0.0,
+            back_substitution: 0.0,
+            error: 0.0,
+            marginalize: 0.0,
+            measure: 0.0,
+            overlap_estimator: 0.0,
+            overlap_wait: 0.0,
+            keyframes: 0,
+            lm_iters: 0,
+        },
+    }
 }
 
 fn set_catalog_status(update: impl FnOnce(&mut CatalogRunStatus)) {
@@ -126,7 +181,8 @@ fn run_visual_replay(
     fetch_s: f64,
     viz: &mut Viz,
     out_csv: &Path,
-) -> Result<serde_json::Value, String> {
+) -> Result<IosReplayReport, String> {
+    let setup_started = Instant::now();
     let config =
         VioConfig::from_json_str(&read_text(config_file)?).map_err(|e| format!("config: {e:?}"))?;
     let backend_req: BackendRequest = backend_str.parse()?;
@@ -155,12 +211,13 @@ fn run_visual_replay(
     };
     let mut vio = Vio::with_backend(config.clone(), input.calibration, options, backend)
         .map_err(|e| format!("Vio: {e}"))?;
+    let setup_s = setup_started.elapsed().as_secs_f64();
     let mut recovery = (config.vio_bootstrap == slam_rs::config::VioBootstrap::Inertial)
         .then(|| MonoRecovery::for_config(&config));
     let mut imu_cursor = 0usize;
     let mut published: Vec<(i64, [f64; 7])> = Vec::with_capacity(framesets);
     let mut track_ms_samples: Vec<f64> = Vec::with_capacity(framesets);
-    let mut resets = 0usize;
+    let mut resets: Vec<ResetEvent> = Vec::new();
     let mut processed = 0usize;
     let period = pace_fps.map(|fps| Duration::from_secs_f64(1.0 / fps.max(1e-3)));
 
@@ -196,12 +253,11 @@ fn run_visual_replay(
             .track(t_ns, &views)
             .map_err(|e| format!("track {frame}: {e}"))?;
         let t_ms = call.elapsed().as_secs_f64() * 1e3;
-        let reset = recovery
-            .as_mut()
-            .and_then(|r| r.inspect(&mut result))
-            .is_some();
-        if reset {
-            resets += 1;
+        if let Some(reason) = recovery.as_mut().and_then(|r| r.inspect(&mut result)) {
+            resets.push(ResetEvent {
+                t_ns,
+                reason: reason.to_string(),
+            });
             vio.reset().map_err(|e| format!("reset: {e}"))?;
         }
         let pose_pair = if result.status == VioStatus::Tracking {
@@ -255,10 +311,11 @@ fn run_visual_replay(
 
     set_catalog_status(|s| s.state = "finishing_map".into());
     #[cfg(feature = "backend")]
-    let (finish_map_s, final_rows) = {
+    let (finish_map_s, gba, final_rows) = {
         let fin_start = Instant::now();
         let map = vio.finish_map(true);
         let finish_map_s = fin_start.elapsed().as_secs_f64();
+        let (gba, _) = slam_rs::replay::GbaSummary::from_map(map.as_ref());
         let rows: Vec<(i64, [f64; 7])> = if let Some(map) = &map
             && resolution_wh.len() > 1
         {
@@ -269,10 +326,10 @@ fn run_visual_replay(
         } else {
             published.clone()
         };
-        (finish_map_s, rows)
+        (finish_map_s, gba, rows)
     };
     #[cfg(not(feature = "backend"))]
-    let (finish_map_s, final_rows) = (0.0_f64, published.clone());
+    let (finish_map_s, gba, final_rows) = (0.0_f64, None, published.clone());
 
     viz.final_trajectory(&final_rows);
     std::fs::write(out_csv, trajectory_csv(final_rows))
@@ -282,6 +339,10 @@ fn run_visual_replay(
     let fps = processed as f64 / wall_s.max(1e-9);
     let e2e_fps = processed as f64 / e2e_wall_s.max(1e-9);
     let track_q = Quantiles::of(&track_ms_samples);
+    let first_track_s = published
+        .first()
+        .zip(frame_t_ns.first())
+        .map(|((t, _), t0)| (t - t0) as f64 / 1e9);
     set_catalog_status(|s| {
         s.state = "done".into();
         s.frames = processed;
@@ -295,26 +356,45 @@ fn run_visual_replay(
             s.track_ms_p95 = q.p95;
         }
     });
-    Ok(serde_json::json!({
-        "segment_id": segment_id,
-        "lane": backend.name(),
-        "adapter": adapter,
-        "threads": threads.max(1),
-        "framesets": framesets,
-        "processed_frames": processed,
-        "tracked": published.len(),
-        "clip_duration_s": clip_duration_s,
-        "catalog_fetch_s": fetch_s,
-        "io_read_s": input.pixels.read_s(),
-        "wall_s": wall_s,
-        "finish_map_s": finish_map_s,
-        "e2e_wall_s": e2e_wall_s,
-        "fps": fps,
-        "e2e_fps": e2e_fps,
-        "resets": resets,
-        "track_ms": track_q,
-        "pace_fps": pace_fps,
-    }))
+    Ok(IosReplayReport {
+        segment_id,
+        lane: backend.name(),
+        adapter,
+        threads: threads.max(1),
+        framesets,
+        processed_frames: processed,
+        tracked: published.len(),
+        clip_duration_s,
+        catalog_fetch_s: fetch_s,
+        io_read_s: input.pixels.read_s(),
+        setup_s,
+        first_frame_t_ns: frame_t_ns.first().copied(),
+        first_tracking_t_ns: published.first().map(|p| p.0),
+        first_track_s,
+        resets,
+        wall_s,
+        total_wall_s: setup_s + wall_s,
+        fps,
+        real_time_factor: if wall_s > 0.0 {
+            clip_duration_s / wall_s
+        } else {
+            0.0
+        },
+        wall_ms_per_frameset: wall_s * 1e3 / processed.max(1) as f64,
+        track_ms: track_q,
+        frontend_ms: None,
+        timing: empty_timing(backend, processed),
+        pace_fps,
+        finish_map_s,
+        e2e_wall_s,
+        e2e_fps,
+        e2e_real_time_factor: if e2e_wall_s > 0.0 {
+            clip_duration_s / e2e_wall_s
+        } else {
+            0.0
+        },
+        gba,
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -366,13 +446,7 @@ pub extern "C" fn slam_ios_quarter_turns(x: f64, y: f64, z: f64) -> u8 {
 /// Returns `{"ok": "<run_dir>"}` or `{"error": ...}`. Free with `slam_ios_free`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn slam_ios_viewer_catalog(request_json: *const c_char) -> *mut c_char {
-    let text = if request_json.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(request_json) }
-            .to_string_lossy()
-            .into_owned()
-    };
+    let text = unsafe { c_str_to_string(request_json) };
     let req: ViewerCatalogRequest = match serde_json::from_str(&text) {
         Ok(r) => r,
         Err(e) => return c_json(&serde_json::json!({"error": format!("request: {e}")})),
@@ -408,46 +482,22 @@ pub unsafe extern "C" fn slam_ios_viewer_catalog(request_json: *const c_char) ->
         });
     }
     let run_name_ret = run_name.clone();
-    std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("slam-viewer-catalog".into())
         .spawn(move || {
             crate::logtee::set_run_log(Some(&run_dir.join("log.txt")));
             eprintln!("SLAMIOS viewer catalog start run_dir={run_name}");
-            let outcome = (|| -> Result<(Viz, serde_json::Value), String> {
-                let (input, fetch_s, default_cfg) = match &req.clip_dir {
-                    Some(dir) => {
-                        let frames = dir.join("frames.u8");
-                        let inp = load_clip(dir, req.max_frames, Some(&frames), true)?;
-                        let cfg = if inp.clip.num_cameras > 1 {
-                            "euroc_config.json"
-                        } else {
-                            "mono_phone_config.json"
-                        };
-                        (inp, 0.0, cfg)
-                    }
-                    None => {
-                        #[cfg(feature = "catalog")]
-                        {
-                            let Some(cat) = &req.catalog else {
-                                return Err("catalog or clip_dir required".into());
-                            };
-                            let mut cat_req = cat.clone();
-                            if cat_req.limit.is_none() {
-                                cat_req.limit = req.max_frames;
-                            }
-                            let loaded = crate::catalog_stream::load_catalog(&cat_req)?;
-                            let cfg = if loaded.input.clip.num_cameras > 1 {
-                                "euroc_config.json"
-                            } else {
-                                "mono_phone_config.json"
-                            };
-                            (loaded.input, loaded.fetch_s, cfg)
-                        }
-                        #[cfg(not(feature = "catalog"))]
-                        {
-                            return Err("built without `catalog` feature".into());
-                        }
-                    }
+            let outcome = (|| -> Result<(Viz, IosReplayReport), String> {
+                let (input, fetch_s) = crate::load_replay_input(
+                    req.clip_dir.as_deref(),
+                    #[cfg(feature = "catalog")]
+                    req.catalog.as_ref(),
+                    req.max_frames,
+                )?;
+                let default_cfg = if input.clip.num_cameras > 1 {
+                    "euroc_config.json"
+                } else {
+                    "mono_phone_config.json"
                 };
                 let cfg_name = req.config.as_deref().unwrap_or(default_cfg);
                 let cfg_path = config_path(cfg_name)?;
@@ -493,7 +543,14 @@ pub unsafe extern "C" fn slam_ios_viewer_catalog(request_json: *const c_char) ->
             }
             crate::logtee::set_run_log(None);
         })
-        .ok();
+    {
+        let msg = format!("spawn catalog worker: {err}");
+        set_catalog_status(|s| {
+            s.state = "error".into();
+            s.error = Some(msg.clone());
+        });
+        return c_json(&serde_json::json!({"error": msg}));
+    }
     c_json(&serde_json::json!({"ok": run_name_ret}))
 }
 
@@ -510,21 +567,15 @@ pub extern "C" fn slam_ios_catalog_status() -> *mut c_char {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn slam_live_start(request_json: *const c_char) -> *mut c_char {
-    let text = if request_json.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(request_json) }
-            .to_string_lossy()
-            .into_owned()
-    };
+    let text = unsafe { c_str_to_string(request_json) };
     let outcome = (|| -> Result<String, String> {
-        let options: serde_json::Value =
+        let options: LiveStartArgs =
             serde_json::from_str(&text).map_err(|e| format!("request: {e}"))?;
-        let arkit = options["arkit"].as_bool().unwrap_or(false);
-        let start_ns = options["start_ns"]
-            .as_i64()
-            .ok_or("request: start_ns (system uptime, ns) is required")?;
-        let sequence = format!("live-{}-{}", if arkit { "arkit" } else { "slam" }, stamp());
+        let sequence = format!(
+            "live-{}-{}",
+            if options.arkit { "arkit" } else { "slam" },
+            stamp()
+        );
         let run_dir = documents()?.join("runs").join(&sequence);
         std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
         crate::logtee::set_run_log(Some(&run_dir.join("log.txt")));
@@ -534,29 +585,34 @@ pub unsafe extern "C" fn slam_live_start(request_json: *const c_char) -> *mut c_
         );
         let request = LiveRequest {
             config: config_path(
-                options["config"]
-                    .as_str()
+                options
+                    .config
+                    .as_deref()
                     .unwrap_or("mono_phone_config.json"),
             )?,
             run_dir,
-            arkit,
-            backend: options["backend"].as_str().unwrap_or("gpu").to_owned(),
-            threads: options["threads"].as_u64().unwrap_or(2) as usize,
+            arkit: options.arkit,
+            backend: options.backend,
+            threads: options.threads,
             proxy_url: Some(proxy_url()),
-            external_viewer_url: options["external_viewer_url"]
-                .as_str()
+            external_viewer_url: options
+                .external_viewer_url
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
-            start_ns,
-            quarter_turns: options["quarter_turns"].as_u64().unwrap_or(0) as u8 % 4,
+            start_ns: options.start_ns,
+            quarter_turns: options.quarter_turns % 4,
         };
         let run = LiveRun::start(request)?;
-        let mut live = LIVE.write().unwrap_or_else(|p| p.into_inner());
-        if let Some(previous) = live.take() {
+        // Swap under the write lock, then stop the previous run outside the lock so sensor callbacks never block on join/flush.
+        let previous = {
+            let mut live = LIVE.write().unwrap_or_else(|p| p.into_inner());
+            live.replace(Arc::new(run))
+        };
+        if let Some(previous) = previous {
             previous.stop();
         }
-        *live = Some(Arc::new(run));
         Ok(sequence)
     })();
     match outcome {

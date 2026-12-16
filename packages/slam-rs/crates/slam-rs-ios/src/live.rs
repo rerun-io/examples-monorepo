@@ -1,6 +1,7 @@
 //! Live sensor helpers: CoreMotion gyro/accel pairing, 3x area downscale, live mono calibration, and Umeyama drift.
 
-use nalgebra::{Matrix3, Vector3};
+use nalgebra::{Matrix3, Quaternion, UnitQuaternion, Vector3};
+use slam_rs::calib::{Calibration, CameraParts, ImuParts};
 use slam_rs::catalog::ImuRow;
 use std::collections::VecDeque;
 
@@ -64,7 +65,8 @@ impl ImuPairer {
     }
 }
 
-/// Area (box) downscale of an 8-bit luma plane by an integer factor, matching catalog AREA downscaling.
+/// Area (box) downscale of an 8-bit luma plane by an integer factor, reusing `kornia-staging-imgproc`'s
+/// NEON-accelerated 3x3 area kernel when `factor > 1`.
 pub fn downscale_area(
     plane: &[u8],
     width: usize,
@@ -79,20 +81,20 @@ pub fn downscale_area(
         ));
     }
     let (w, h) = (width / factor, height / factor);
-    let area = (factor * factor) as u32;
     let mut out = vec![0u8; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let mut sum = 0u32;
-            for dy in 0..factor {
-                let row = (y * factor + dy) * stride + x * factor;
-                sum += plane[row..row + factor]
-                    .iter()
-                    .map(|&v| u32::from(v))
-                    .sum::<u32>();
-            }
-            out[y * w + x] = ((sum + area / 2) / area) as u8;
+    if factor == 1 {
+        for (src, dst) in plane.chunks(stride).take(h).zip(out.chunks_exact_mut(w)) {
+            dst.copy_from_slice(&src[..w]);
         }
+    } else {
+        kornia_staging_imgproc::resize::resize_area_u8_into::<1>(
+            plane,
+            (w * factor, h * factor),
+            stride,
+            &mut out,
+            (w, h),
+        )
+        .map_err(|e| format!("downscale: {e}"))?;
     }
     Ok(out)
 }
@@ -145,25 +147,56 @@ pub const IMU_FROM_CAMERA_Q0: [f64; 4] = [
     0.0,
 ];
 
-/// Basalt calibration JSON for one live wide camera; translation is zero so `vio_mono_camera_offset_m` applies.
-pub fn calibration_json(k: Intrinsics, width: usize, height: usize, imu_rate_hz: f64) -> String {
+/// Typed Basalt calibration for one live wide camera; translation is zero so `vio_mono_camera_offset_m` applies.
+pub fn calibration(
+    k: Intrinsics,
+    width: usize,
+    height: usize,
+    imu_rate_hz: f64,
+) -> Result<Calibration<f64>, String> {
     let [qx, qy, qz, qw] = IMU_FROM_CAMERA_Q0;
-    serde_json::json!({"value0": {
-        "T_imu_cam": [{"px": 0.0, "py": 0.0, "pz": 0.0, "qx": qx, "qy": qy, "qz": qz, "qw": qw}],
-        "intrinsics": [{"camera_type": "pinhole", "intrinsics": {"fx": k.fx, "fy": k.fy, "cx": k.cx, "cy": k.cy}}],
-        "resolution": [[width, height]],
-        "vignette": [],
-        "calib_accel_bias": vec![0.0; 9],
-        "calib_gyro_bias": vec![0.0; 12],
-        "imu_update_rate": imu_rate_hz,
-        "gyro_noise_std": vec![GYRO_NOISE; 3],
-        "accel_noise_std": vec![ACCEL_NOISE; 3],
-        "gyro_bias_std": vec![GYRO_BIAS; 3],
-        "accel_bias_std": vec![ACCEL_BIAS; 3],
-        "cam_time_offset_ns": 0,
-        "gravity_ms2": 9.81,
-    }})
-    .to_string()
+    let r = UnitQuaternion::from_quaternion(Quaternion::new(qw, qx, qy, qz)).to_rotation_matrix();
+    let m = r.matrix();
+    let camera = CameraParts {
+        width: width as u32,
+        height: height as u32,
+        fx: k.fx,
+        fy: k.fy,
+        cx: k.cx,
+        cy: k.cy,
+        model: "pinhole".to_owned(),
+        distortion: Vec::new(),
+        distortion_valid_radius: None,
+        readout_s: None,
+        imu_t_cam_row_major: [
+            m[(0, 0)],
+            m[(0, 1)],
+            m[(0, 2)],
+            0.0,
+            m[(1, 0)],
+            m[(1, 1)],
+            m[(1, 2)],
+            0.0,
+            m[(2, 0)],
+            m[(2, 1)],
+            m[(2, 2)],
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        ],
+    };
+    let imu = ImuParts {
+        frequency_hz: imu_rate_hz,
+        gyro_noise_std: GYRO_NOISE,
+        accel_noise_std: ACCEL_NOISE,
+        gyro_bias_std: GYRO_BIAS,
+        accel_bias_std: ACCEL_BIAS,
+        cam_time_offset_ns: 0,
+        gravity_ms2: Some(9.81),
+    };
+    Calibration::from_catalog_parts(&[camera], &imu).map_err(|e| format!("calib: {e:?}"))
 }
 
 /// Rigid (SE(3)) or similarity (Sim(3)) alignment of `src` onto `dst`: `dst ~ s * R * src + t`.
@@ -255,8 +288,12 @@ impl Drift {
         self.arkit.clear();
     }
 
+    pub fn se3(&self) -> Option<Alignment> {
+        umeyama(&self.slam, &self.arkit, false)
+    }
+
     pub fn report(&self) -> Option<(DriftReport, Alignment)> {
-        let se3 = umeyama(&self.slam, &self.arkit, false)?;
+        let se3 = self.se3()?;
         let sim3 = umeyama(&self.slam, &self.arkit, true)?;
         let arkit_path_m = self.arkit.windows(2).map(|w| (w[1] - w[0]).norm()).sum();
         Some((
@@ -318,7 +355,7 @@ mod tests {
 
     #[test]
     fn live_calibration_loads_and_matches_mount_rule() {
-        let text = calibration_json(
+        let calib = calibration(
             Intrinsics {
                 fx: 500.0,
                 fy: 500.0,
@@ -328,10 +365,16 @@ mod tests {
             640,
             480,
             100.0,
-        );
-        let calib: slam_rs::calib::Calibration<f64> =
-            slam_rs::calib::Calibration::from_json_str(&text).unwrap();
+        )
+        .unwrap();
         assert_eq!(calib.camera_count(), 1);
+        assert_eq!(calib.resolution[0], [640, 480]);
+        let q = calib.t_i_c[0].rotation.quaternion();
+        let dot = q.i * IMU_FROM_CAMERA_Q0[0]
+            + q.j * IMU_FROM_CAMERA_Q0[1]
+            + q.k * IMU_FROM_CAMERA_Q0[2]
+            + q.w * IMU_FROM_CAMERA_Q0[3];
+        assert!((dot.abs() - 1.0).abs() < 1e-12);
     }
 
     #[test]
