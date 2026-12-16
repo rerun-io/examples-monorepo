@@ -398,7 +398,7 @@ impl Layers {
         );
     }
 
-    pub fn slam_path(&self, positions: &[Vector3<f64>], landmarks: &[[f32; 3]]) {
+    pub fn slam_path(&self, positions: &[Vector3<f64>], landmarks: &[[f32; 3]], with_arkit: bool) {
         let points: Vec<[f32; 3]> = positions
             .iter()
             .map(|v| [v.x as f32, v.y as f32, v.z as f32])
@@ -412,11 +412,17 @@ impl Layers {
             );
         }
         if !landmarks.is_empty() {
+            // Yellow when ARKit's orange rig trail is shown; orange in slam-rs-only mode.
+            let color = if with_arkit {
+                rerun::Color::from_rgb(255, 210, 70)
+            } else {
+                rerun::Color::from_rgb(255, 130, 50)
+            };
             let _ = self.slam.log_static(
                 format!("{RUN}/landmarks"),
                 &rerun::Points3D::new(landmarks.to_vec())
-                    .with_radii([0.015])
-                    .with_colors([rerun::Color::from_rgb(255, 120, 60)]),
+                    .with_radii([0.02])
+                    .with_colors([color]),
             );
         }
     }

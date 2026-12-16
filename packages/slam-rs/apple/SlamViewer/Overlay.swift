@@ -57,7 +57,8 @@ final class RunModel: ObservableObject {
     @Published var line = "Live: rear wide + 100 Hz IMU. Catalog: direct rerun+http stream."
     @Published var orientation: String?
 
-    var layoutForRun: ((Bool) -> Void)?
+    var layoutForRun: ((Bool, Bool) -> Void)?
+    var layoutForMode: ((Bool) -> Void)?
     var runEnded: (() -> Void)?
     private var quarterTurns: UInt8 = 0
 
@@ -114,6 +115,7 @@ final class RunModel: ObservableObject {
     }
 
     private func startCatalog() {
+        layoutForMode?(false)
         var cat: [String: Any] = [
             "url": normalizeRerunUrl(catalogHost),
             "dataset": dataset,
@@ -182,7 +184,7 @@ final class RunModel: ObservableObject {
             line = "error: \(error)"
             return
         }
-        layoutForRun?(quarterTurns % 2 == 1)
+        layoutForRun?(quarterTurns % 2 == 1, withARKit)
         if !withARKit && SavedIntrinsics.value == nil {
             line = "reading camera intrinsics from ARKit..."
             let probe = IntrinsicsProbe()
@@ -318,10 +320,11 @@ final class RunModel: ObservableObject {
         return text
     }
 
-    /// Launch arguments for unattended device and simulator runs.
+    /// Parse launch arguments before the initial blueprint is chosen so the viewer opens
+    /// the right mode-specific layout on the first frame.
     /// Bare `host:port` values are accepted for `-catalog` and `-external_viewer` so `rerun_ios_main`
     /// does not treat them as viewer URLs.
-    func autostart(_ args: [String]) {
+    func configure(_ args: [String]) {
         func value(_ flag: String) -> String? {
             guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
             return args[i + 1]
@@ -348,10 +351,18 @@ final class RunModel: ObservableObject {
         }
         if let mf = value("-max_frames").flatMap(Int.init) { maxFrames = mf }
         if let ext = value("-external_viewer") { externalViewerHost = ext }
+        if let ar = value("-arkit") { withARKit = ar == "1" }
+        if let auto = value("-auto") {
+            source = (auto == "catalog" || auto == "replay") ? .catalog : .live
+        }
+    }
 
-        guard let auto = value("-auto") else { return }
-        source = (auto == "catalog" || auto == "replay") ? .catalog : .live
-        withARKit = value("-arkit") == "1"
+    func scheduleAutostart(_ args: [String]) {
+        func value(_ flag: String) -> String? {
+            guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
+            return args[i + 1]
+        }
+        guard value("-auto") != nil else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             self?.start()
             if let duration = value("-duration_s").flatMap(Double.init) {
@@ -460,6 +471,12 @@ struct ControlBar: View {
         .padding(.horizontal, 10)
         .frame(height: 46)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .onChange(of: model.source) { _, _ in
+            if !model.running { model.layoutForMode?(model.source == .live && model.withARKit) }
+        }
+        .onChange(of: model.withARKit) { _, _ in
+            if !model.running { model.layoutForMode?(model.source == .live && model.withARKit) }
+        }
     }
 }
 
@@ -474,13 +491,17 @@ final class PassthroughWindow: UIWindow {
 
 final class OverlayRoot: UIViewController {
     private var tall: Bool?
+    private var withARKit: Bool?
     private var pendingSize: CGSize?
     var isRunning: () -> Bool = { false }
 
-    func applyLayout(tall newTall: Bool) {
-        guard newTall != tall else { return }
+    func applyLayout(tall newTall: Bool, withARKit newARKit: Bool) {
+        guard newTall != tall || newARKit != withARKit else { return }
         tall = newTall
-        let name = newTall ? "slam_viewer_portrait.rbl" : "slam_viewer_landscape.rbl"
+        withARKit = newARKit
+        let mode = newARKit ? "arkit" : "slam"
+        let orient = newTall ? "portrait" : "landscape"
+        let name = "slam_viewer_\(mode)_\(orient).rbl"
         rerun_ios_open_url("bundle:\(name)")
         let port = slam_ios_viewer_port()
         if port != 0 {
@@ -489,8 +510,13 @@ final class OverlayRoot: UIViewController {
         log("SLAMIOS layout \(name)")
     }
 
+    func applyLayout(withARKit newARKit: Bool) {
+        let currentTall = tall ?? (view.bounds.height > view.bounds.width)
+        applyLayout(tall: currentTall, withARKit: newARKit)
+    }
+
     func applyLayout(for size: CGSize) {
-        applyLayout(tall: size.height > size.width)
+        applyLayout(tall: size.height > size.width, withARKit: withARKit ?? false)
     }
 
     func runEnded() {
@@ -523,6 +549,8 @@ final class SlamOverlay: NSObject {
 
     @objc func attach(to scene: UIWindowScene) {
         guard window == nil else { return }
+        let args = Array(CommandLine.arguments.dropFirst())
+        model.configure(args)
         let window = PassthroughWindow(windowScene: scene)
         window.windowLevel = .normal + 1
         window.backgroundColor = .clear
@@ -546,9 +574,11 @@ final class SlamOverlay: NSObject {
         self.window = window
         rerun_ios_set_extra_insets(Self.barInset, 0)
         root.isRunning = { [weak model] in model?.running ?? false }
-        model.layoutForRun = { [weak root] tall in root?.applyLayout(tall: tall) }
+        model.layoutForRun = { [weak root] tall, arkit in root?.applyLayout(tall: tall, withARKit: arkit) }
+        model.layoutForMode = { [weak root] arkit in root?.applyLayout(withARKit: arkit) }
         model.runEnded = { [weak root] in root?.runEnded() }
-        root.applyLayout(for: scene.coordinateSpace.bounds.size)
-        model.autostart(Array(CommandLine.arguments.dropFirst()))
+        root.applyLayout(tall: scene.coordinateSpace.bounds.size.height > scene.coordinateSpace.bounds.size.width,
+                         withARKit: model.source == .live && model.withARKit)
+        model.scheduleAutostart(args)
     }
 }

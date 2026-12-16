@@ -39,6 +39,7 @@ xcrun -sdk "$SDK" ld -r -arch arm64 -platform_version "$PLATFORM" 17.0 27.2 -all
 ls -lh "$OUTDIR/slam_rs_ios_viewer.o"
 
 mkdir -p "$APPLE/Resources"
+find "$APPLE/Resources" -maxdepth 1 -name '*.rbl' -delete
 cp "$APPLE/../configs/mono_phone_config.json" "$APPLE/Resources/"
 [ -f "$APPLE/../configs/euroc_config.json" ] && cp "$APPLE/../configs/euroc_config.json" "$APPLE/Resources/"
 cp "$APPLE/blueprints/"*.rbl "$APPLE/Resources/"

@@ -541,7 +541,7 @@ impl Worker {
             .map(|p| shown(&p.world_from_camera).translation.vector)
             .collect();
         let landmarks = self.landmarks();
-        self.layers.slam_path(&path, &landmarks);
+        self.layers.slam_path(&path, &landmarks, self.request.arkit);
         let seconds = self.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
         let q = self.track_ms.percentiles([0.5, 0.95]);
         let lq = self.latency_ms.percentiles([0.5, 0.95]);
