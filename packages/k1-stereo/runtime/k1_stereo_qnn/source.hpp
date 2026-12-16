@@ -43,51 +43,6 @@ struct Pair {
     uint64_t timestamp = 0;
     explicit Pair(int n) : eye{Bytes(n), Bytes(n)} {}
 };
-struct Clip {
-    std::ifstream file;
-    Calib c;
-    explicit Clip(const char *path) : file(path, std::ios::binary) {
-        uint8_t b[72];
-        read(b, sizeof b);
-        require(!memcmp(b, "K1CLIP01", 8), "invalid clip magic");
-        c = {field<int32_t>(b, 8),  field<int32_t>(b, 12), field<double>(b, 16), field<double>(b, 48),
-             field<double>(b, 24), field<double>(b, 32), field<double>(b, 40)};
-        c.pixels();
-    }
-    void read(uint8_t *p, int n) {
-        require(bool(file.read(reinterpret_cast<char *>(p), n)), "cannot read clip or truncated record");
-    }
-    bool next(Pair &p) {
-        char tag;
-        uint8_t b[56];
-        while (file.get(tag)) {
-            switch (tag) {
-            case 'I':
-                read(b, 56);
-                continue;
-            case 'H':
-                read(b, 24);
-                continue;
-            case 'F':
-                read(b, 8);
-                p.timestamp = field<uint64_t>(b, 0);
-                for (auto &eye : p.eye) {
-                    read(eye.data(), c.pixels());
-                }
-                return true;
-            default: {
-                auto off = static_cast<long long>(file.tellg());
-                char msg[96];
-                snprintf(msg, sizeof msg, "unknown clip tag 0x%02x at offset %lld",
-                         unsigned(uint8_t(tag)), off > 0 ? off - 1 : -1LL);
-                throw std::runtime_error(msg);
-            }
-            }
-        }
-        require(file.eof(), "clip read error");
-        return false;
-    }
-};
 
 inline int calib_size(const uint8_t *header) {
     auto n = field<uint32_t>(header, 4);

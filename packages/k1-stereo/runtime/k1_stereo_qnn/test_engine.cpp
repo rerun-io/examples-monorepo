@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "rrd.hpp"
 #include <cassert>
 int main(int argc, char **argv) {
     assert(argc == 2 && "usage: test_engine K1_CLIP");
@@ -40,17 +41,17 @@ int main(int argc, char **argv) {
             assert(std::abs(logits.depth[i] - expected[i]) < 1e-6f);
         puts("PASS sigmoid LUT for negative, zero and positive quantized prompt logits");
     }
-    Clip clip(argv[1]);
-    Pair p(clip.c.pixels());
+    RrdSource rrd(argv[1]);
+    Pair p(rrd.c.pixels());
     Engine e;
     e.load("cpu", "", "./test_graph.so");
-    e.prepare(clip.c, true);
+    e.prepare(rrd.c, true);
     for (int i = 0; i < 9; i++) {
-        assert(clip.next(p));
+        assert(rrd.next(p));
         e.preprocess(p, false);
         e.execute();
         e.postprocess();
-        for (int j = 0; j < clip.c.pixels(); j++) {
+        for (int j = 0; j < rrd.c.pixels(); j++) {
             assert(e.depth[j] == std::max(0, p.eye[0][j] - p.eye[1][j]));
         }
     }
@@ -86,14 +87,14 @@ int main(int argc, char **argv) {
         attempts = 0;
         rejects = rejected;
         Profile profile;
-        assert(clip.next(p));
+        assert(rrd.next(p));
         e.preprocess(p, false);
         e.execute(0, &profile);
         assert(attempts == rejected + 1 && !handles);
         const char *level = rejected == 1 ? "basic" : "disabled";
         assert(profile.json().find(std::string("\"level\":\"") + level + "\"") != std::string::npos);
         e.postprocess();
-        for (int j = 0; j < clip.c.pixels(); ++j)
+        for (int j = 0; j < rrd.c.pixels(); ++j)
             assert(e.depth[j] == std::max(0, p.eye[0][j] - p.eye[1][j]));
     }
     failure = QNN_GRAPH_ERROR_INVALID_TENSOR;

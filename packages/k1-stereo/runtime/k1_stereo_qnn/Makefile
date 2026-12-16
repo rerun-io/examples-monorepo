@@ -56,7 +56,7 @@ verify: k1_stereo_qnn
 test-pipeline: runner-host test_graph.so
 	@set -eu; dir=$$(mktemp -d); \
 	export LD_LIBRARY_PATH=$(QNN_LIBS); \
-	set -- replay --clip $(K1_CLIP) \
+	set -- replay --rrd /mnt/nas/ssd-8tb/scratch/slam-rs-anneal-2x/k1-walk-repro/walk.rrd \
 	  --backend cpu --model-lib ./test_graph.so --max-frames 13 --warmup 3 \
 	  --dump-frames 0,1,2,3,4,5,6,7,8,9,10,11,12; \
 	./runner-host "$$@" --dump-dir "$$dir/serial" > "$$dir/serial.json"; \
@@ -72,7 +72,7 @@ test-pipeline: runner-host test_graph.so
 test-arm: test.cpp Makefile $(wildcard *.hpp)
 	$(CROSS) $(FLAGS) $(ARM_FLAGS) -static -s $< -o $@
 
-test_chain: test_chain.cpp source.hpp
+test_chain: test_chain.cpp source.hpp rrd.hpp test_rrd_writer.hpp
 	$(CXX) $(FLAGS) $< -o $@
 
 .PHONY: test-chain
@@ -80,7 +80,7 @@ test-chain: runner-host test_coarse.so test_prompt.so test_chain
 	@set -eu; dir=$$(mktemp -d); trap 'rm -r "$$dir"' EXIT; \
 	export LD_LIBRARY_PATH=$(QNN_LIBS); \
 	./test_chain "$$dir" generate; \
-	set -- replay --clip "$$dir/scene.clip" --backend cpu --warmup 2 --dump-frames 0,1,2,3,4,5; \
+	set -- replay --rrd "$$dir/scene.rrd" --backend cpu --warmup 2 --dump-frames 0,1,2,3,4,5; \
 	./runner-host "$$@" --model-lib ./test_coarse.so --output-mode depth --pipeline \
 	  --profile-json "$$dir/profile" --refine-model-lib ./test_prompt.so --refine-input-norm unit01 --dump-dir "$$dir/maps" > "$$dir/stats"; \
 	jq -e '.frame == 0 and (.ops | length > 0 and length <= 30) and ([.ops[].stage] | unique == [1,2]) and all(.ops[]; (.identifier | type == "string") and .type == 404 and .unit == 1 and (.value_us | type == "number"))' "$$dir/profile"; \

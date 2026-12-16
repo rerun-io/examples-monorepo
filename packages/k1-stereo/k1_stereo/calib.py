@@ -1,4 +1,4 @@
-"""K1 clip and X5 stereo calibration in pixels and metres."""
+"""K1 RRD and X5 stereo calibration in pixels and metres."""
 
 import math
 import struct
@@ -72,25 +72,63 @@ class RectifiedStereoCalib:
         return np.minimum(depth, max_depth_m)
 
 
-@serde(deny_unknown_fields=True)
-@dataclass(frozen=True, slots=True)
-class ClipHeader(RectifiedStereoCalib):
-    """Geometry and head pose at the start of a K1CLIP01 recording."""
+def read_rrd_calib(path: Path) -> RectifiedStereoCalib:
+    """Read rectified stereo pinhole calibration and baseline from an ``exoego:v2`` ``.rrd`` recording.
 
-    head_yaw_rad: float
-    """Head yaw in radians."""
-    head_pitch_rad: float
-    """Head pitch in radians."""
+    Args:
+        path: Path to an ``.rrd`` recording containing static ``Pinhole`` on
+            ``/world/rig_00/cam_00/pinhole`` and static ``Transform3D`` on
+            ``/world/rig_00/cam_00`` and ``/world/rig_00/cam_01``.
 
+    Raises:
+        ValueError: If the file cannot be read as an ``.rrd`` or lacks required calibration.
+    """
+    import rerun.chunk as rc
 
-def read_clip_header(path: Path) -> ClipHeader:
-    """Read the first 72 bytes, rejecting truncated or unsupported clips."""
-    layout: struct.Struct = struct.Struct("<8sII7d")
-    with path.open("rb") as stream:
-        header: bytes = stream.read(layout.size)
-    if len(header) != layout.size or not header.startswith(b"K1CLIP01"):
-        raise ValueError(f"{path}: expected a 72-byte K1CLIP01 header")
-    return ClipHeader(*layout.unpack(header)[1:])
+    k_mat: list[float] | None = None
+    resolution: list[float] | None = None
+    cam0_t: list[float] | None = None
+    cam1_t: list[float] | None = None
+    try:
+        reader = rc.RrdReader(path)
+        for chunk in reader.stream():
+            if not chunk.is_static:
+                continue
+            ep: str = chunk.entity_path
+            if ep == "/world/rig_00/cam_00/pinhole":
+                cols: dict[str, list[object]] = chunk.to_record_batch().to_pydict()
+                k_rows = cols.get("Pinhole:image_from_camera")
+                if k_rows and k_rows[0]:
+                    k_mat = [float(x) for x in k_rows[0][0]]
+                r_rows = cols.get("Pinhole:resolution")
+                if r_rows and r_rows[0]:
+                    resolution = [float(x) for x in r_rows[0][0]]
+            elif ep == "/world/rig_00/cam_00":
+                cols = chunk.to_record_batch().to_pydict()
+                t_rows = cols.get("Transform3D:translation")
+                if t_rows and t_rows[0]:
+                    cam0_t = [float(x) for x in t_rows[0][0]]
+            elif ep == "/world/rig_00/cam_01":
+                cols = chunk.to_record_batch().to_pydict()
+                t_rows = cols.get("Transform3D:translation")
+                if t_rows and t_rows[0]:
+                    cam1_t = [float(x) for x in t_rows[0][0]]
+    except Exception as exc:
+        raise ValueError(f"{path}: failed to read RRD calibration: {exc}") from exc
+
+    if k_mat is None or resolution is None or cam0_t is None or cam1_t is None:
+        raise ValueError(f"{path}: missing static Pinhole or cam_00/cam_01 Transform3D calibration")
+    baseline_m: float = math.dist(cam0_t, cam1_t)
+    # Column-major Mat3x3: [fx, 0, 0, 0, fy, 0, cx, cy, 1].
+    return RectifiedStereoCalib(
+        width=round(resolution[0]),
+        height=round(resolution[1]),
+        fx=k_mat[0],
+        fy=k_mat[4],
+        cx=k_mat[6],
+        cy=k_mat[7],
+        baseline_m=baseline_m,
+    )
 
 
 @serde(deny_unknown_fields=True)

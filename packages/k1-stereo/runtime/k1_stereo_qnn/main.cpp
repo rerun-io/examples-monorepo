@@ -1,34 +1,30 @@
 #include "live.hpp"
+#include "rrd.hpp"
 
 #include <sys/stat.h>
 
 std::string replay(const Options &o, Engine &first, Engine &e) {
-    Clip clip(o.clip.c_str());
-    auto c = clip.c;
+    RrdSource rrd(o.rrd.c_str());
+    auto c = rrd.c;
     Pair p(c.pixels());
     first.prepare(c, o.depth, o.norm, o.pipeline, first.prompted && o.logits);
     if (&first != &e)
         e.prepare(c, true, o.refineNorm, o.pipeline, o.logits);
-    auto offset = clip.file.tellg();
-    clip.file.seekg(0, std::ios::end);
-    // Reserve hint (upper bound on 'F' records; 'I' and 'H' records only add bytes).
-    size_t capacity = (clip.file.tellg() - offset) / (2 * c.pixels() + 9);
-    clip.file.seekg(offset);
+    size_t capacity = rrd.estimatedPairs;
     Stats s(o, first, e, o.limit ? std::min(size_t(o.limit), capacity) : capacity);
     if (!o.dir.empty()) {
         require(!mkdir(o.dir.c_str(), 0755) || errno == EEXIST, "mkdir failed");
     }
     Pipeline pipeline(s);
-    for (int i = 0; i < o.warmup && clip.next(p); i++) {
+    for (int i = 0; i < o.warmup && rrd.next(p); i++) {
         pipeline.warmup(p);
     }
-    clip.file.clear();
-    clip.file.seekg(offset);
+    rrd.rewind();
     size_t submitted = 0;
     auto start = now();
     while (!o.limit || submitted < size_t(o.limit)) {
         auto begin = now();
-        if (!clip.next(p)) {
+        if (!rrd.next(p)) {
             break;
         }
         pipeline.submit(p, begin);

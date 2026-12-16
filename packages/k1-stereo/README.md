@@ -7,7 +7,7 @@ converts disparity to metres with `Z = fx * baseline_m / disparity`.
 Use `RectifiedStereoCalib.scaled_for` when the model runs at another resolution.
 Disparities at or below 0.5 pixels give zero depth. Depth saturates at 20 m.
 
-`read_clip_header` reads a 72-byte K1CLIP01 header. `parse_x5_calib_payload`
+`read_rrd_calib` reads rectified stereo calibration from an `exoego:v2` `.rrd` recording. `parse_x5_calib_payload`
 accepts the 490-byte calibration body or the 498-byte TCP record. The prefix
 contains little-endian magic `0xCA11B42E` and the body size. The captured
 format has no separate version field.

@@ -1,4 +1,4 @@
-#include "source.hpp"
+#include "test_rrd_writer.hpp"
 #include <cassert>
 #include <string>
 
@@ -7,26 +7,18 @@ int main(int argc, char **argv) {
     constexpr int n = 544 * 448;
     std::string dir = argv[1];
     if (std::string(argv[2]) == "generate") {
-        std::ofstream file(dir + "/scene.clip", std::ios::binary);
-        Bytes header(72);
-        memcpy(header.data(), "K1CLIP01", 8);
-        int w = 544, h = 448;
-        double fx = 200, baseline = .07;
-        memcpy(header.data() + 8, &w, 4);
-        memcpy(header.data() + 12, &h, 4);
-        memcpy(header.data() + 16, &fx, 8);
-        memcpy(header.data() + 48, &baseline, 8);
-        file.write((char *)header.data(), header.size());
+        rrd_test::Writer w(dir + "/scene.rrd");
+        w.write_calib({544, 448, 200., .07, 200., 272., 224.});
         std::vector<float> prompt(256 * 192);
         for (int i = 0; i < 6; ++i) {
-            file.write("F\0\0\0\0\0\0\0\0", 9);
             Bytes left(n, 85), right(n);
             for (int j = 0; j < n; ++j)
                 right[j] = 85 - (1 + i + (j >= n / 2 ? 3 : 0));
-            file.write((char *)left.data(), n);
-            file.write((char *)right.data(), n);
+            int64_t tNs = int64_t(i + 1) * 33333333LL;
+            w.write_luma(RrdSource::kCam0Luma, tNs, left);
+            w.write_luma(RrdSource::kCam1Luma, tNs, right);
         }
-        assert(file);
+        w.finish();
         for (int j = 0; j < int(prompt.size()); ++j)
             prompt[j] = j < int(prompt.size() / 2) ? 1 : 4;
         std::ofstream out(dir + "/prompt.f32", std::ios::binary);
