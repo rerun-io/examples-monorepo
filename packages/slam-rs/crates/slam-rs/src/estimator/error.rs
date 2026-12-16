@@ -195,6 +195,9 @@ pub enum EstimatorError {
     /// The window or the error computation refused an input.
     #[error("bundle adjustment: {0}")]
     BundleAdjustment(#[from] BaError),
+    /// Per-frame extrinsics did not match the rig or contained non-finite values.
+    #[error(transparent)]
+    Extrinsic(#[from] crate::ba_base::ExtrinsicError),
     /// The landmark database refused an observation.
     #[error("landmark database: {0}")]
     Landmark(#[from] LandmarkError),

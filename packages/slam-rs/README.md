@@ -57,6 +57,11 @@ the video, and each frame takes the latest one at or before it (`slam_rs.frame_m
 its keypoint masks. The frontend neither detects in nor keeps a track in a detection cell that holds a masked pixel
 (Basalt's per-frame `img->masks`). Without `--mask-entity` nothing changes.
 
+Articulated rigs (e.g. a pan/tilt stereo head above a body-mounted IMU) can pass per-frame camera-to-IMU extrinsics
+through `Vio::track_with_extrinsics` or `slam-rs replay --extrinsics <csv>` (`#t_ns,cam_idx,px,py,pz,qx,qy,qz,qw`).
+Lookahead overlap is disabled on articulated frames; when the persistent map backend is enabled, the map, GBA, and loop
+closure currently continue to use static `calib.t_i_c` (logged once as a warning).
+
 Every task builds the core first, so no manual build step is needed. Decoding
 follows the same rule as the frontend: NVDEC when CUDA is available, otherwise
 the CPU decoder (PyAV with dav1d). Only the `slam-rs-cuda` environment carries

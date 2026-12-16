@@ -417,14 +417,6 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                 .map(|(id, _, _)| estimator.get_pose_state_with_lin(id)),
         );
         let states = &self.frame_states;
-        let get_cam = |tcid: TimeCamId| -> Result<&Se3<S>, LinearizeError> {
-            estimator
-                .extrinsic(tcid)
-                .map_err(|_| LinearizeError::UnknownCamera {
-                    cam_id: tcid.cam_id,
-                    camera_count: estimator.calib.t_i_c.len(),
-                })
-        };
         for (i, ((tcid_h, tcid_t, h_slot, t_slot), rpl)) in self
             .rel_pose_pairs
             .iter()
@@ -439,8 +431,8 @@ impl<S: Scalar> LinearizationAbsQR<S> {
             }
             let state_h = states[*h_slot].as_ref().map_err(|e| *e)?;
             let state_t = states[*t_slot].as_ref().map_err(|e| *e)?;
-            let t_i_c_h = get_cam(*tcid_h)?;
-            let t_i_c_t = get_cam(*tcid_t)?;
+            let t_i_c_h = estimator.extrinsic(*tcid_h)?;
+            let t_i_c_t = estimator.extrinsic(*tcid_t)?;
 
             // When both endpoints have frozen linearization points and no dynamic fixed-frame
             // override is active, `d_rel_d_h`/`d_rel_d_t` are invariant across LM iterations.

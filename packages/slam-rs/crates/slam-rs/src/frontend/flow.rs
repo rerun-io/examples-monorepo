@@ -96,9 +96,9 @@ pub struct FrameToFrameOpticalFlow<
     config: VioConfig,
     options: FrontendOptions,
     calib: Calibration<f32>,
-    /// Previous and current per-frame `T_i_c` overrides for articulated rigs (`None` on rigid rigs).
-    prev_t_i_c: Option<Vec<Se3<f32>>>,
-    curr_t_i_c: Option<Vec<Se3<f32>>>,
+    /// Previous and current per-frame `T_i_c` for temporal KLT prediction (equal to `calib.t_i_c` on rigid rigs).
+    prev_t_i_c: Vec<Se3<f32>>,
+    curr_t_i_c: Vec<Se3<f32>>,
     cameras: Vec<RigCamera<f32>>,
     /// `E`, one 4x4 essential matrix per camera.
     essential: Vec<Matrix4<f32>>,
@@ -520,9 +520,9 @@ impl<
             frame_counter: 0,
             config,
             options,
+            prev_t_i_c: calib.t_i_c.clone(),
+            curr_t_i_c: calib.t_i_c.clone(),
             calib,
-            prev_t_i_c: None,
-            curr_t_i_c: None,
             cameras,
             essential,
             matched,
@@ -709,20 +709,16 @@ impl<
     }
 
     /// Update per-frame camera-to-IMU extrinsics for temporal KLT prediction on articulated rigs.
-    pub(crate) fn set_frame_extrinsics(&mut self, t_i_c: Option<&[Se3<f32>]>) {
-        if let Some(ext) = t_i_c {
-            if self.curr_t_i_c.is_some() {
-                std::mem::swap(&mut self.prev_t_i_c, &mut self.curr_t_i_c);
-            } else {
-                let prev = self.prev_t_i_c.get_or_insert_with(Vec::new);
-                prev.clear();
-                prev.extend_from_slice(ext);
+    pub(crate) fn set_frame_extrinsics(&mut self, t_i_c: Option<&[Se3<f64>]>) {
+        std::mem::swap(&mut self.prev_t_i_c, &mut self.curr_t_i_c);
+        match t_i_c {
+            Some(ext) => {
+                debug_assert_eq!(ext.len(), self.curr_t_i_c.len());
+                for (dst, src) in self.curr_t_i_c.iter_mut().zip(ext) {
+                    *dst = src.cast();
+                }
             }
-            let curr = self.curr_t_i_c.get_or_insert_with(Vec::new);
-            curr.clear();
-            curr.extend_from_slice(ext);
-        } else {
-            self.prev_t_i_c = self.curr_t_i_c.take();
+            None => self.curr_t_i_c.copy_from_slice(&self.calib.t_i_c),
         }
     }
 
@@ -1040,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn set_frame_extrinsics_clears_previous_after_two_static_frames() {
+    fn set_frame_extrinsics_tracks_symmetric_transitions() {
         let calibration =
             Calibration::from_json_str(include_str!("../../tests/fixtures/msdmi_calib.json"))
                 .unwrap();
@@ -1050,21 +1046,24 @@ mod tests {
             FrontendOptions::default(),
         )
         .unwrap();
-        let mut moved = calibration.cast::<f32>().t_i_c;
+        let base = calibration.cast::<f32>().t_i_c;
+        let mut moved = calibration.t_i_c.clone();
         moved[0].translation.x += 0.25;
+        let moved_f32: Vec<Se3<f32>> = moved.iter().map(Se3::cast).collect();
 
+        // First articulated frame after static frames keeps the static rig as `prev`.
         flow.set_frame_extrinsics(Some(&moved));
-        assert_eq!(flow.prev_t_i_c.as_deref(), Some(moved.as_slice()));
-        assert_eq!(flow.curr_t_i_c.as_deref(), Some(moved.as_slice()));
+        assert_eq!(flow.prev_t_i_c, base);
+        assert_eq!(flow.curr_t_i_c, moved_f32);
 
         // First static frame keeps the last articulated pose as `prev` for the transition step.
         flow.set_frame_extrinsics(None);
-        assert_eq!(flow.prev_t_i_c.as_deref(), Some(moved.as_slice()));
-        assert!(flow.curr_t_i_c.is_none());
+        assert_eq!(flow.prev_t_i_c, moved_f32);
+        assert_eq!(flow.curr_t_i_c, base);
 
-        // Second static frame must clear `prev` so subsequent frames stay purely static.
+        // Second static frame restores both buffers to the static calibration.
         flow.set_frame_extrinsics(None);
-        assert!(flow.prev_t_i_c.is_none());
-        assert!(flow.curr_t_i_c.is_none());
+        assert_eq!(flow.prev_t_i_c, base);
+        assert_eq!(flow.curr_t_i_c, base);
     }
 }

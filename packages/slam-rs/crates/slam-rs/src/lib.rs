@@ -14,6 +14,7 @@ pub use pipeline::{
     pose_from_xyzw, pose_to_xyzw, select_backend,
 };
 
+pub use ba_base::ExtrinsicError;
 pub mod ba_base;
 // The persistent keyframe map (and, in later PRs, loop closing and the global
 // BA): host only. wasm, iOS and embedded builds leave it out and stay threadless;

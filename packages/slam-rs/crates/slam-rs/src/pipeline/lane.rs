@@ -221,7 +221,7 @@ impl FrontendLane {
     }
 
     /// Update per-frame camera-to-IMU extrinsics for temporal KLT prediction.
-    pub(crate) fn set_frame_extrinsics(&mut self, t_i_c: Option<&[crate::lie::Se3<f32>]>) {
+    pub(crate) fn set_frame_extrinsics(&mut self, t_i_c: Option<&[crate::lie::Se3<f64>]>) {
         on_lane!(self, |flow| flow.set_frame_extrinsics(t_i_c));
     }
 

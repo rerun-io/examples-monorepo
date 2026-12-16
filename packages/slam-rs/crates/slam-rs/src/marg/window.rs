@@ -464,7 +464,6 @@ pub(crate) fn marginalize_with_scratch<S: Scalar>(
 
     for id in &schedule.states_to_marg_all {
         estimator.frame_states.remove(id);
-        estimator.frame_t_i_c.remove(id);
         imu_meas.remove(id);
     }
 
@@ -485,8 +484,8 @@ pub(crate) fn marginalize_with_scratch<S: Scalar>(
 
     for id in &schedule.poses_to_marg {
         estimator.frame_poses.remove(id);
-        estimator.frame_t_i_c.remove(id);
     }
+    estimator.prune_frame_extrinsics();
 
     let lost = if inputs.options.marg_lost_landmarks {
         inputs.lost_landmarks

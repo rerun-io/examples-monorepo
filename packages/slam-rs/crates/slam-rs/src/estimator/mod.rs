@@ -526,20 +526,24 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         t_ns: FrameId,
         t_i_c: &[Se3<S>],
     ) -> Result<(), EstimatorError> {
-        let expected = self.ba.calib.t_i_c.len();
-        if t_i_c.len() != expected {
-            return Err(EstimatorError::CameraCountMismatch {
-                expected,
-                actual: t_i_c.len(),
-            });
-        }
-        self.ba.frame_t_i_c.insert(t_ns, t_i_c.to_vec());
+        crate::ba_base::check_frame_extrinsics(self.ba.calib.t_i_c.len(), t_i_c)?;
+        self.ba.insert_frame_extrinsics(t_ns, t_i_c.to_vec());
+        Ok(())
+    }
+
+    pub(crate) fn set_frame_extrinsics_owned(
+        &mut self,
+        t_ns: FrameId,
+        t_i_c: Vec<Se3<S>>,
+    ) -> Result<(), EstimatorError> {
+        crate::ba_base::check_frame_extrinsics(self.ba.calib.t_i_c.len(), &t_i_c)?;
+        self.ba.insert_frame_extrinsics(t_ns, t_i_c);
         Ok(())
     }
 
     /// Number of active per-frame extrinsic entries currently held in the sliding window.
     pub fn frame_extrinsics_len(&self) -> usize {
-        self.ba.frame_t_i_c.len()
+        self.ba.frame_extrinsics_len()
     }
 
     /// Process one frameset synchronously.
@@ -651,7 +655,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                     // takes the measured acceleration onto +Z.
                     let initial_pose = Se3::new(gravity_from_first_accel(&accel), Vector3::zeros());
                     if self.count_initial_landmarks(&frame, initial_pose)? < MIN_LANDMARK_SUPPORT {
-                        self.ba.frame_t_i_c.remove(&frame.t_ns);
+                        self.ba.prune_frame_extrinsics();
                         self.frame_count += 1;
                         self.prev_frame = Some(frame);
                         return Ok(FramePhase::Done(FrameOutcome::NoVisualFeatures));

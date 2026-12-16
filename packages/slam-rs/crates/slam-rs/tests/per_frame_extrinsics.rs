@@ -6,19 +6,19 @@ use std::sync::Arc;
 use kornia_staging_sensors::imu::CombinedImuSample;
 use nalgebra::{Matrix2x4, Vector2, Vector3, Vector4};
 use slam_rs::camera::SlamCamera;
-use slam_rs::estimator::{FlowObservations, FrameOutcome, SqrtKeypointVio};
+use slam_rs::estimator::{EstimatorError, FlowObservations, FrameOutcome, SqrtKeypointVio};
 use slam_rs::lie::{Se3, So3};
 use slam_rs::replay::{
     Clip, PixelSource, ReplayInput, ReplayOptions, read_frame_extrinsics, run_replay,
 };
 use slam_rs::types::KeypointId;
-use slam_rs::{Backend, ImageView, Vio, VioError};
+use slam_rs::{Backend, ExtrinsicError, ImageView, Vio, VioError};
 
 mod common;
 
 fn head_extrinsics(base: &[Se3<f64>], yaw: f64, pitch: f64) -> Vec<Se3<f64>> {
     let r_head = So3::exp(&Vector3::new(0.0, 0.0, yaw)) * So3::exp(&Vector3::new(0.0, pitch, 0.0));
-    let pivot = Vector3::new(0.0056, 0.0, 0.2149);
+    let pivot = Vector3::new(0.0, 0.0, 0.2);
     let t_head = Se3::new(r_head, pivot - r_head * pivot);
     base.iter().map(|t_i_c| t_head * *t_i_c).collect()
 }
@@ -175,16 +175,23 @@ fn constant_per_frame_extrinsics_match_static_track_bit_for_bit() {
     // Wrong camera count and non-finite extrinsics are refused before any mutation.
     assert!(matches!(
         vio_ext.track_with_extrinsics(10_000_000, &views, &calib.t_i_c[..1]),
-        Err(VioError::CameraCountMismatch {
+        Err(VioError::Extrinsic(ExtrinsicError::CameraCountMismatch {
             expected: 2,
             actual: 1
-        })
+        }))
     ));
     let mut bad = calib.t_i_c.clone();
     bad[0].translation.x = f64::NAN;
     assert!(matches!(
         vio_ext.track_with_extrinsics(10_000_000, &views, &bad),
-        Err(VioError::NonFiniteExtrinsic { camera: 0 })
+        Err(VioError::Extrinsic(ExtrinsicError::NonFinite { camera: 0 }))
+    ));
+    let mut est = SqrtKeypointVio::<f64>::new(calib.clone(), common::config()).unwrap();
+    assert!(matches!(
+        est.set_frame_extrinsics(10_000_000, &bad),
+        Err(EstimatorError::Extrinsic(ExtrinsicError::NonFinite {
+            camera: 0
+        }))
     ));
 
     for k in 0..=40 {
@@ -228,8 +235,11 @@ fn read_frame_extrinsics_parses_and_validates_csv() {
     assert!((parsed[1][0].translation.x - 0.2).abs() < 1e-12);
     assert!((parsed[0][1].translation.y + 0.07).abs() < 1e-12);
 
-    // Missing frame timestamp is an error.
+    // Missing frame timestamp and extra trailing columns are errors.
     assert!(read_frame_extrinsics(&path, &[100, 200, 300], 2).is_err());
+    let extra = dir.join("extra.csv");
+    std::fs::write(&extra, "100,0,0.1,0.2,0.3,0.0,0.0,0.0,1.0,extra\n").unwrap();
+    assert!(read_frame_extrinsics(&extra, &[100], 1).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
