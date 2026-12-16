@@ -2,7 +2,7 @@
 
 The Rust core contains an Adreno 740 burst governor. Python provides a matching
 budget calculator, camera references, and a Tyro wrapper for the Rust CLI.
-The Rust CLI supports `inspect`, `train`, `eval`, and `bench-step`.
+The Rust CLI supports `inspect`, `train`, `live`, `eval`, and `bench-step`.
 
 ## Train and benchmark
 
@@ -128,3 +128,23 @@ one fixed rotation. Right-multiply each aligned reference orientation by
 that rotation and keep its position unchanged. Prepare these poses before
 evaluation. The CLI reads `world_T_cam` from the manifest. No holdout image
 or pose contributes to the hand-eye fit.
+
+## Replay a K1 exoego:v2 recording
+
+Run the Python tools from the repository root in `simplecv-dev`, which
+provides Rerun, OpenCV and PyAV. Use `--depth-source logged` for CPU decoding
+of the recorded depth stream. The default LAS2-S path needs `monoprior`.
+Start the canonical viewer with a gRPC server and set `viewer` to its proxy URL.
+
+```sh
+viewer=rerun+http://127.0.0.1:9879/proxy
+export PYTHONPATH=packages/k1-splat
+python packages/k1-splat/tools/adapt_exoego_rrd.py \
+  --rrd-path input.rrd --out-dir replay --depth-source logged
+python packages/k1-splat/tools/send_live_blueprint.py --connect-url "$viewer"
+k1-splat live --dataset replay --use-timestamps --connect-rrd "$viewer" \
+  --snapshot-every-secs 1 --log-depth false --z-up true
+```
+
+The viewer shows the growing SOG map, left camera and training metrics.
+Add `--out-rrd replay.rrd` to save the same stream while viewing it.

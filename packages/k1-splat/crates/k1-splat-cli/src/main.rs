@@ -230,12 +230,24 @@ enum Command {
         out_ply: Option<PathBuf>,
         #[arg(long)]
         out_rrd: Option<PathBuf>,
+        /// Live-stream to a Rerun gRPC viewer URL (e.g. rerun+http://127.0.0.1:9879/proxy).
+        #[arg(long)]
+        connect_rrd: Option<String>,
         /// Save side-by-side holdout RGB and predicted RGB at terminal evaluation.
         #[arg(long)]
         save_renders: Option<PathBuf>,
-        /// Log raw GaussianSplats3D instead of SogSplats3D in --out-rrd (for size A/B).
+        /// Log raw GaussianSplats3D instead of SogSplats3D in --out-rrd/--connect-rrd.
         #[arg(long)]
         raw_rrd: bool,
+        /// Log depth images to Rerun (disable for canonical viewer live streaming).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        log_depth: bool,
+        /// Minimum seconds between SOG splat map snapshots in Rerun (0 = every admitted batch).
+        #[arg(long, default_value_t = 0.0)]
+        snapshot_every_secs: f64,
+        /// Log static ViewCoordinates::RIGHT_HAND_Z_UP on `/` (K1 exoego:v2 world convention).
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        z_up: bool,
     },
     /// Map training frames in order, then evaluate every holdout.
     Train {
@@ -316,8 +328,12 @@ async fn main() -> Result<()> {
             thermal_guard,
             out_ply,
             out_rrd,
+            connect_rrd,
             save_renders,
             raw_rrd,
+            log_depth,
+            snapshot_every_secs,
+            z_up,
         } => {
             let m = load_manifest(dataset)?;
             let mut cfg = options.config();
@@ -355,8 +371,12 @@ async fn main() -> Result<()> {
                     extra_train_secs: *extra_train_secs,
                     out_ply: out_ply.clone(),
                     out_rrd: out_rrd.clone(),
+                    connect_rrd: connect_rrd.clone(),
                     save_renders: save_renders.clone(),
                     sog_rrd: !*raw_rrd,
+                    log_depth: *log_depth,
+                    snapshot_every_secs: *snapshot_every_secs,
+                    z_up: *z_up,
                 },
             )
             .await?;
