@@ -6908,7 +6908,6 @@ dependencies = [
  "anyhow",
  "clap",
  "kornia-image",
- "kornia-staging-imgproc",
  "kornia-staging-io",
  "serde",
  "serde_json",

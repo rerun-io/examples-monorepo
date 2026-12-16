@@ -7,6 +7,8 @@ use nalgebra::{Matrix3, Matrix4, Quaternion, UnitQuaternion, Vector3};
 use crate::calib::catalog::CatalogError;
 
 #[cfg(feature = "catalog")]
+pub mod luma;
+#[cfg(feature = "catalog")]
 pub mod reader;
 
 #[derive(Debug, PartialEq)]

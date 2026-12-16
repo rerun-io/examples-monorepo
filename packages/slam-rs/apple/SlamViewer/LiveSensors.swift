@@ -160,8 +160,8 @@ final class CameraSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
                 device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
             }
-            // Focus once on the scene; captureOutput locks the lens there before any frame reaches slam-rs (focus moves
-            // K by up to 2 %, walk-1, and the estimator keeps the first frame's K).
+            // Focus once on the scene; captureOutput locks the lens there before any frame reaches slam-rs
+            // (autofocus shifts K by up to 2 %, and the estimator keeps the first frame's K).
             if device.isFocusModeSupported(.autoFocus) { device.focusMode = .autoFocus }
             self.device = device
             focusStarted = nil

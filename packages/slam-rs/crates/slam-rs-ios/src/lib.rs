@@ -24,12 +24,39 @@ pub mod viz;
 use slam_rs::config::VioConfig;
 use slam_rs::live::Quantiles;
 use slam_rs::replay::{
-    ReplayInput, ReplayOptions, load_clip, read_text, run_replay, trajectory_csv,
+    FinishedReplay, ReplayInput, ReplayOptions, ReplayRun, load_clip, read_text, run_replay,
+    trajectory_csv,
 };
 use slam_rs::{Backend, BackendRequest, select_backend};
 use std::ffi::{CStr, CString, c_char};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+/// Shared serde defaults for iOS request structs.
+pub(crate) mod defaults {
+    pub(crate) fn cpu_backend() -> String {
+        "cpu".to_owned()
+    }
+
+    #[cfg(feature = "viewer")]
+    pub(crate) fn gpu_backend() -> String {
+        "gpu".to_owned()
+    }
+
+    pub(crate) const fn one_thread() -> usize {
+        1
+    }
+
+    #[cfg(feature = "viewer")]
+    pub(crate) const fn viewer_threads() -> usize {
+        2
+    }
+
+    #[cfg(feature = "catalog")]
+    pub(crate) const fn one_u32() -> u32 {
+        1
+    }
+}
 
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,9 +67,9 @@ pub struct ReplayRequest {
     #[serde(default)]
     pub catalog: Option<catalog_stream::CatalogStreamRequest>,
     pub config: PathBuf,
-    #[serde(default = "default_backend")]
+    #[serde(default = "defaults::cpu_backend")]
     pub backend: String,
-    #[serde(default = "one")]
+    #[serde(default = "defaults::one_thread")]
     pub threads: usize,
     #[serde(default)]
     pub max_frames: Option<usize>,
@@ -50,14 +77,6 @@ pub struct ReplayRequest {
     pub pace_fps: Option<f64>,
     #[serde(default)]
     pub out_csv: Option<PathBuf>,
-}
-
-fn default_backend() -> String {
-    "cpu".to_owned()
-}
-
-fn one() -> usize {
-    1
 }
 
 /// Live counters polled from Swift while a replay runs.
@@ -178,6 +197,72 @@ pub struct IosReplayReport {
     pub gba: Option<slam_rs::replay::GbaSummary>,
 }
 
+impl IosReplayReport {
+    pub fn from_run(
+        run: &ReplayRun,
+        finished: &FinishedReplay,
+        backend: Backend,
+        threads: usize,
+        catalog_fetch_s: f64,
+        pace_fps: Option<f64>,
+    ) -> Self {
+        let denom = run.processed_frames.max(1) as f64;
+        let first_track_s = run
+            .published
+            .first()
+            .zip(run.clip.frame_t_ns.first())
+            .map(|((t, _), t0)| (t - t0) as f64 / 1e9);
+        let resets: Vec<ResetEvent> = run
+            .resets
+            .iter()
+            .map(|(t_ns, reason)| ResetEvent {
+                t_ns: *t_ns,
+                reason: reason.to_string(),
+            })
+            .collect();
+        let e2e_wall_s = run.wall_s + finished.finish_map_s;
+        Self {
+            segment_id: run.clip.segment_id.clone(),
+            lane: backend.name(),
+            adapter: adapter_name(backend),
+            threads,
+            framesets: run.clip.framesets,
+            processed_frames: run.processed_frames,
+            tracked: run.published.len(),
+            clip_duration_s: run.clip_duration_s,
+            catalog_fetch_s,
+            io_read_s: run.io_read_s,
+            setup_s: run.setup_s,
+            first_frame_t_ns: run.clip.frame_t_ns.first().copied(),
+            first_tracking_t_ns: run.published.first().map(|p| p.0),
+            first_track_s,
+            resets,
+            wall_s: run.wall_s,
+            total_wall_s: run.total_wall_s,
+            fps: run.processed_frames as f64 / run.wall_s.max(1e-9),
+            real_time_factor: if run.wall_s > 0.0 {
+                run.clip_duration_s / run.wall_s
+            } else {
+                0.0
+            },
+            wall_ms_per_frameset: run.wall_s * 1e3 / denom,
+            track_ms: Quantiles::of(&run.track_ms),
+            frontend_ms: Quantiles::of(&run.frontend_ms),
+            timing: run.timing_summary(backend),
+            pace_fps,
+            finish_map_s: finished.finish_map_s,
+            e2e_wall_s,
+            e2e_fps: run.processed_frames as f64 / e2e_wall_s.max(1e-9),
+            e2e_real_time_factor: if e2e_wall_s > 0.0 {
+                run.clip_duration_s / e2e_wall_s
+            } else {
+                0.0
+            },
+            gba: finished.gba.clone(),
+        }
+    }
+}
+
 pub fn summary_line(report: &IosReplayReport) -> String {
     format!(
         "SLAMIOS lane={} adapter={:?} tracked={}/{} wall_s={:.2} finish_map_s={:.2} e2e_fps={:.1} fps={:.1} first_track_s={:.2} track_ms p50={:.2} p95={:.2} frontend_ms mean={:.2} p95={:.2} est_ms={:.2}",
@@ -227,12 +312,7 @@ pub(crate) fn load_replay_input(
         let Some(cat) = catalog else {
             return Err("request: provide either clip_dir or catalog".into());
         };
-        let mut cat_req = cat.clone();
-        if cat_req.limit.is_none() {
-            cat_req.limit = max_frames;
-        }
-        let loaded = catalog_stream::load_catalog(&cat_req)?;
-        Ok((loaded.input, loaded.fetch_s))
+        catalog_stream::load_catalog(cat, max_frames)
     }
     #[cfg(not(feature = "catalog"))]
     {
@@ -274,71 +354,24 @@ pub fn run_request(
                 .store((step.track_ms * 1e3) as u64, Ordering::Relaxed);
         },
     )?;
-    let denom = run.processed_frames.max(1) as f64;
-    let first_track_s = run
-        .published
-        .first()
-        .zip(run.clip.frame_t_ns.first())
-        .map(|((t, _), t0)| (t - t0) as f64 / 1e9);
-    let resets: Vec<ResetEvent> = run
-        .resets
-        .iter()
-        .map(|(t_ns, reason)| ResetEvent {
-            t_ns: *t_ns,
-            reason: reason.to_string(),
-        })
-        .collect();
-    let timing = run.timing_summary(backend);
     let finished = run.finish(true)?;
     if let Some(path) = &request.out_csv {
         let final_rows = run
             .published
             .iter()
             .map(|&(t_ns, _)| t_ns)
-            .zip(finished.final_poses);
+            .zip(finished.final_poses.iter().copied());
         std::fs::write(path, trajectory_csv(final_rows))
             .map_err(|error| format!("{}: {error}", path.display()))?;
     }
-    let e2e_wall_s = run.wall_s + finished.finish_map_s;
-    Ok(IosReplayReport {
-        segment_id: run.clip.segment_id,
-        lane: backend.name(),
-        adapter: adapter_name(backend),
-        threads: request.threads,
-        framesets: run.clip.framesets,
-        processed_frames: run.processed_frames,
-        tracked: run.published.len(),
-        clip_duration_s: run.clip_duration_s,
+    Ok(IosReplayReport::from_run(
+        &run,
+        &finished,
+        backend,
+        request.threads,
         catalog_fetch_s,
-        io_read_s: run.io_read_s,
-        setup_s: run.setup_s,
-        first_frame_t_ns: run.clip.frame_t_ns.first().copied(),
-        first_tracking_t_ns: run.published.first().map(|p| p.0),
-        first_track_s,
-        resets,
-        wall_s: run.wall_s,
-        total_wall_s: run.total_wall_s,
-        fps: run.processed_frames as f64 / run.wall_s.max(1e-9),
-        real_time_factor: if run.wall_s > 0.0 {
-            run.clip_duration_s / run.wall_s
-        } else {
-            0.0
-        },
-        wall_ms_per_frameset: run.wall_s * 1e3 / denom,
-        track_ms: Quantiles::of(&run.track_ms),
-        frontend_ms: Quantiles::of(&run.frontend_ms),
-        timing,
-        pace_fps: request.pace_fps,
-        finish_map_s: finished.finish_map_s,
-        e2e_wall_s,
-        e2e_fps: run.processed_frames as f64 / e2e_wall_s.max(1e-9),
-        e2e_real_time_factor: if e2e_wall_s > 0.0 {
-            run.clip_duration_s / e2e_wall_s
-        } else {
-            0.0
-        },
-        gba: finished.gba,
-    })
+        request.pace_fps,
+    ))
 }
 
 /// Run one replay; returns `{"ok": <summary>}` or `{"error": "<reason>"}` as JSON. Free with [`slam_ios_free`].

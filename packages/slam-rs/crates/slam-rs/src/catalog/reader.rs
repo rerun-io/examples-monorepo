@@ -58,6 +58,47 @@ pub struct SegmentRead {
     pub codecs: Vec<VideoCodec>,
 }
 
+/// Decomposed [`SegmentRead`] ready for callers to attach a decoded [`crate::replay::PixelSource`].
+pub struct SegmentParts {
+    pub clip: crate::replay::Clip,
+    pub calibration: Calibration<f64>,
+    pub imu: Vec<ImuRow>,
+    pub videos: Vec<Vec<Packet>>,
+    pub framesets: Vec<Frameset>,
+    pub codecs: Vec<VideoCodec>,
+    pub cameras: Vec<String>,
+    pub rig_cameras: usize,
+}
+
+impl SegmentRead {
+    /// Convert into a replay [`crate::replay::Clip`] plus raw videos and calibration so callers only attach pixel decoding.
+    pub fn into_parts(self, segment_id: String) -> SegmentParts {
+        let resolution_wh: Vec<(usize, usize)> = self
+            .calibration
+            .resolution
+            .iter()
+            .map(|&[w, h]| (w as usize, h as usize))
+            .collect();
+        let clip = crate::replay::Clip {
+            segment_id,
+            num_cameras: self.cameras.len(),
+            framesets: self.frame_t_ns.len(),
+            frame_t_ns: self.frame_t_ns,
+            resolution_wh,
+        };
+        SegmentParts {
+            clip,
+            calibration: self.calibration,
+            imu: self.imu,
+            videos: self.videos,
+            framesets: self.framesets,
+            codecs: self.codecs,
+            cameras: self.cameras,
+            rig_cameras: self.rig_cameras,
+        }
+    }
+}
+
 pub fn read(request: &CatalogRequest) -> Result<SegmentRead> {
     ensure!(request.limit != Some(0), "--max-framesets must be positive");
     ensure!(request.downscale >= 1, "--downscale must be at least 1");

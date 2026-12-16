@@ -10,12 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum {
-    SLAM_VT_CODEC_AV1 = 1,
-    SLAM_VT_CODEC_H264 = 2,
-    SLAM_VT_CODEC_H265 = 3,
-};
-
 typedef int (*SlamVtFrameCb)(
     void *ctx,
     const uint8_t *y_plane,
@@ -26,7 +20,6 @@ typedef int (*SlamVtFrameCb)(
 );
 
 typedef struct {
-    int codec;
     CMVideoFormatDescriptionRef format;
     VTDecompressionSessionRef session;
     int color_range_hint; // 0 = limited, 1 = full, -1 = unknown
@@ -143,7 +136,6 @@ static int slam_vt_create_session(SlamVtDecoder *dec, int32_t *out_status) {
 }
 
 static SlamVtDecoder *slam_vt_finish_create(
-    int codec,
     int color_range_hint,
     CMVideoFormatDescriptionRef format,
     OSStatus format_status,
@@ -160,7 +152,6 @@ static SlamVtDecoder *slam_vt_finish_create(
         if (out_status) *out_status = -100;
         return NULL;
     }
-    dec->codec = codec;
     dec->color_range_hint = color_range_hint;
     dec->format = format;
     if (slam_vt_create_session(dec, out_status) != 0) {
@@ -194,7 +185,7 @@ SlamVtDecoder *slam_vt_create_av1(
             (__bridge CFDictionaryRef)exts,
             &format
         );
-        return slam_vt_finish_create(SLAM_VT_CODEC_AV1, color_range_hint, format, st, out_status);
+        return slam_vt_finish_create(color_range_hint, format, st, out_status);
     }
 }
 
@@ -215,7 +206,7 @@ SlamVtDecoder *slam_vt_create_h264(
             4,
             &format
         );
-        return slam_vt_finish_create(SLAM_VT_CODEC_H264, color_range_hint, format, st, out_status);
+        return slam_vt_finish_create(color_range_hint, format, st, out_status);
     }
 }
 
@@ -237,7 +228,7 @@ SlamVtDecoder *slam_vt_create_h265(
             NULL,
             &format
         );
-        return slam_vt_finish_create(SLAM_VT_CODEC_H265, color_range_hint, format, st, out_status);
+        return slam_vt_finish_create(color_range_hint, format, st, out_status);
     }
 }
 

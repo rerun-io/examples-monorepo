@@ -92,7 +92,7 @@ pub struct Viz {
 
 impl Viz {
     /// Start the in-app gRPC proxy server on `127.0.0.1:<port>` with bounded history for iOS memory headroom.
-    pub fn serve(port: u16, name: &str) -> Result<Self, String> {
+    pub fn serve(port: u16, name: &str) -> Result<RecordingStream, String> {
         let server_options = rerun::ServerOptions {
             playback_behavior: rerun::PlaybackBehavior::OldestFirst,
             memory_limit: rerun::MemoryLimit::from_bytes(128 * 1024 * 1024),
@@ -103,12 +103,7 @@ impl Viz {
             .serve_grpc_opts("127.0.0.1", port, server_options)
             .map_err(|e| format!("rerun serve :{port}: {e}"))?;
         eprintln!("SLAMIOS rerun gRPC server listening on 127.0.0.1:{port}");
-        Ok(Self {
-            rec,
-            t0_ns: None,
-            trajectory: Vec::new(),
-            landmarks: std::collections::HashMap::new(),
-        })
+        Ok(rec)
     }
 
     /// Open a recording stream for one catalog/replay run: in-app gRPC + optional external Rerun viewer + local `.rrd`.

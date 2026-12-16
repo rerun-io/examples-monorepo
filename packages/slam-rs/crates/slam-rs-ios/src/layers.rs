@@ -7,7 +7,7 @@ use rerun::external::arrow::array::{ArrayRef, Float64Array, Int64Array, StringAr
 use rerun::{RecordingStream, RecordingStreamBuilder};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 pub const DATASET: &str = "ipad-live";
 pub const TIMELINE: &str = "video_time";
@@ -131,6 +131,7 @@ pub struct Layers {
     pub start_ns: i64,
     video_frames: AtomicI64,
     base_frames: AtomicI64,
+    log_errors: AtomicU64,
     pub quarter_turns: u8,
 }
 
@@ -164,8 +165,21 @@ impl Layers {
             start_ns,
             video_frames: AtomicI64::new(0),
             base_frames: AtomicI64::new(0),
+            log_errors: AtomicU64::new(0),
             quarter_turns,
         })
+    }
+
+    pub fn log_errors(&self) -> u64 {
+        self.log_errors.load(Ordering::Relaxed)
+    }
+
+    fn log_or_count<E: std::fmt::Display>(&self, res: Result<(), E>) {
+        if let Err(err) = res
+            && self.log_errors.fetch_add(1, Ordering::Relaxed) == 0
+        {
+            log::warn!("slam-rs live rerun log error (counting subsequent): {err}");
+        }
     }
 
     /// Clear thread-local cursor before every write so shared GCD threads never leak `frame_index` onto IMU rows.
@@ -308,7 +322,7 @@ impl Layers {
         } else {
             format!("{IMU}/gyro")
         };
-        let _ = self.base.log(path, &rerun::Scalars::new(values));
+        self.log_or_count(self.base.log(path, &rerun::Scalars::new(values)));
     }
 
     pub fn frame(
@@ -325,10 +339,12 @@ impl Layers {
         self.set_time(&self.base, t_ns, Some(index));
         let (k, resolution) = orientation::upright_intrinsics(k, resolution, self.quarter_turns);
         let [fx, fy, cx, cy] = k.map(|v| v as f32);
-        let _ = self.base.log(
-            PINHOLE,
-            &rerun::Pinhole::new([[fx, 0.0, 0.0], [0.0, fy, 0.0], [cx, cy, 1.0]])
-                .with_resolution([resolution[0] as f32, resolution[1] as f32]),
+        self.log_or_count(
+            self.base.log(
+                PINHOLE,
+                &rerun::Pinhole::new([[fx, 0.0, 0.0], [0.0, fy, 0.0], [cx, cy, 1.0]])
+                    .with_resolution([resolution[0] as f32, resolution[1] as f32]),
+            ),
         );
         let pose = arkit.map(arkit_world_t_rig);
         if let Some((t, rotation)) = &pose {
@@ -336,9 +352,10 @@ impl Layers {
                 &Isometry3::from_parts(Translation3::from(*t), *rotation),
                 self.quarter_turns,
             );
-            let _ = self
-                .base
-                .log(RIG, &transform([t.x, t.y, t.z], &rig.rotation));
+            self.log_or_count(
+                self.base
+                    .log(RIG, &transform([t.x, t.y, t.z], &rig.rotation)),
+            );
         }
         pose
     }
@@ -349,18 +366,18 @@ impl Layers {
         }
         let index = self.video_frames.fetch_add(1, Ordering::Relaxed);
         self.set_time(&self.video, t_ns, Some(index));
-        let _ = self.video.log(
+        self.log_or_count(self.video.log(
             VIDEO,
             &rerun::VideoStream::update_fields().with_sample(sample.to_vec()),
-        );
+        ));
     }
 
     pub fn rig_trail(&self, t_ns: i64, from: Vector3<f64>, to: Vector3<f64>) {
         self.set_time(&self.trail, t_ns, None);
-        let _ = self.trail.log(
+        self.log_or_count(self.trail.log(
             RIG_TRAIL,
             &rerun::LineStrips3D::new([[vec3_f32(from), vec3_f32(to)]]).with_colors([ARKIT_COLOR]),
-        );
+        ));
     }
 
     pub fn slam_pose(
@@ -374,15 +391,17 @@ impl Layers {
         let rig = orientation::world_from_rig(world_from_camera, self.quarter_turns);
         let t = rig.translation.vector;
         let pose = transform([t.x, t.y, t.z], &rig.rotation);
-        let _ = self.slam.log(format!("{RUN}/rig"), &pose);
+        self.log_or_count(self.slam.log(format!("{RUN}/rig"), &pose));
         if animate_rig {
-            let _ = self.slam.log(RIG, &pose);
+            self.log_or_count(self.slam.log(RIG, &pose));
         }
         if let Some(from) = previous {
-            let _ = self.slam.log(
-                format!("{RUN}/trail"),
-                &rerun::LineStrips3D::new([[vec3_f32(from), vec3_f32(t)]])
-                    .with_colors([SLAM_COLOR]),
+            self.log_or_count(
+                self.slam.log(
+                    format!("{RUN}/trail"),
+                    &rerun::LineStrips3D::new([[vec3_f32(from), vec3_f32(t)]])
+                        .with_colors([SLAM_COLOR]),
+                ),
             );
         }
     }
@@ -393,22 +412,26 @@ impl Layers {
             return;
         }
         self.set_time(&self.slam, t_ns, None);
-        let _ = self.slam.log(
-            TRACKS,
-            &rerun::Points2D::new(points)
-                .with_radii([5.0])
-                .with_colors([rerun::Color::from_rgb(255, 210, 40)]),
+        self.log_or_count(
+            self.slam.log(
+                TRACKS,
+                &rerun::Points2D::new(points)
+                    .with_radii([5.0])
+                    .with_colors([rerun::Color::from_rgb(255, 210, 40)]),
+            ),
         );
     }
 
     pub fn slam_path(&self, positions: &[Vector3<f64>], landmarks: &[[f32; 3]], with_arkit: bool) {
         let points: Vec<[f32; 3]> = positions.iter().copied().map(vec3_f32).collect();
         if points.len() >= 2 {
-            let _ = self.slam.log_static(
-                format!("{RUN}/trajectory"),
-                &rerun::LineStrips3D::new([points])
-                    .with_colors([SLAM_COLOR])
-                    .with_labels(["slam-rs"]),
+            self.log_or_count(
+                self.slam.log_static(
+                    format!("{RUN}/trajectory"),
+                    &rerun::LineStrips3D::new([points])
+                        .with_colors([SLAM_COLOR])
+                        .with_labels(["slam-rs"]),
+                ),
             );
         }
         if !landmarks.is_empty() {
@@ -418,18 +441,20 @@ impl Layers {
             } else {
                 rerun::Color::from_rgb(255, 130, 50)
             };
-            let _ = self.slam.log_static(
-                format!("{RUN}/landmarks"),
-                &rerun::Points3D::new(landmarks.to_vec())
-                    .with_radii([0.02])
-                    .with_colors([color]),
+            self.log_or_count(
+                self.slam.log_static(
+                    format!("{RUN}/landmarks"),
+                    &rerun::Points3D::new(landmarks.to_vec())
+                        .with_radii([0.02])
+                        .with_colors([color]),
+                ),
             );
         }
     }
 
     pub fn slam_summary(&self, run_node: &rerun::AnyValues, numbers: &rerun::AnyValues) {
-        let _ = self.slam.log_static(RUN, run_node);
-        let _ = self.slam.send_property("slam_rs", numbers);
+        self.log_or_count(self.slam.log_static(RUN, run_node));
+        self.log_or_count(self.slam.send_property("slam_rs", numbers));
     }
 
     pub fn flush(&self) {

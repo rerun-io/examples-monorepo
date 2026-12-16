@@ -25,32 +25,18 @@ const FRAME_QUEUE: usize = 3;
 const IMU_RATE_HZ: f64 = 100.0;
 const IMU_QUEUE_CAPACITY: usize = 4096;
 
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct LiveRequest {
     pub config: PathBuf,
     pub run_dir: PathBuf,
     pub arkit: bool,
-    #[serde(default = "default_gpu")]
     pub backend: String,
-    #[serde(default = "default_threads")]
     pub threads: usize,
-    #[serde(default)]
     pub proxy_url: Option<String>,
     /// Optional external Rerun viewer URI (e.g. `rerun+http://<host>:9876/proxy`).
-    #[serde(default)]
     pub external_viewer_url: Option<String>,
     pub start_ns: i64,
-    #[serde(default)]
     pub quarter_turns: u8,
-}
-
-fn default_gpu() -> String {
-    "gpu".to_owned()
-}
-
-fn default_threads() -> usize {
-    2
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -65,6 +51,7 @@ pub struct LiveStatus {
     pub dropped_busy: u64,
     pub dropped_imu: u64,
     pub resets: u64,
+    pub log_errors: u64,
     pub fps: f64,
     pub track_ms_p50: f64,
     pub track_ms_p95: f64,
@@ -106,16 +93,33 @@ fn noise() -> ImuNoise {
     }
 }
 
+#[derive(Default)]
+struct KSpread {
+    first: Option<[f64; 4]>,
+    max_pct: f64,
+}
+
+impl KSpread {
+    fn observe(&mut self, k: [f64; 4]) {
+        let first = *self.first.get_or_insert(k);
+        self.max_pct = self.max_pct.max(crate::live::k_spread_pct(&first, &k));
+    }
+}
+
+struct Shared {
+    status: Mutex<LiveStatus>,
+    frames_in: AtomicU64,
+    dropped_busy: AtomicU64,
+    k_spread: Mutex<KSpread>,
+}
+
 pub struct LiveRun {
     layers: Arc<Layers>,
     imu: Arc<ImuQueue<ImuRow>>,
     pairer: Mutex<ImuPairer>,
     frames: Mutex<Option<SyncSender<Frame>>>,
-    status: Arc<Mutex<LiveStatus>>,
-    frames_in: Arc<AtomicU64>,
-    dropped_busy: Arc<AtomicU64>,
+    shared: Arc<Shared>,
     arkit_last: Mutex<Option<Vector3<f64>>>,
-    k_spread: Arc<Mutex<(Option<[f64; 4]>, f64)>>,
     worker: Mutex<Option<std::thread::JoinHandle<serde_json::Value>>>,
 }
 
@@ -146,40 +150,26 @@ impl LiveRun {
         )?);
         layers.statics(&noise(), mode)?;
         let imu = Arc::new(ImuQueue::new(IMU_QUEUE_CAPACITY));
-        let status = Arc::new(Mutex::new(LiveStatus {
-            mode,
-            orientation: crate::orientation::describe(request.quarter_turns),
-            state: "waiting for frames".to_owned(),
-            ..LiveStatus::default()
-        }));
-        let frames_in = Arc::new(AtomicU64::new(0));
-        let dropped_busy = Arc::new(AtomicU64::new(0));
-        let k_spread = Arc::new(Mutex::new((None, 0.0)));
+        let shared = Arc::new(Shared {
+            status: Mutex::new(LiveStatus {
+                mode,
+                orientation: crate::orientation::describe(request.quarter_turns),
+                state: "waiting for frames".to_owned(),
+                ..LiveStatus::default()
+            }),
+            frames_in: AtomicU64::new(0),
+            dropped_busy: AtomicU64::new(0),
+            k_spread: Mutex::new(KSpread::default()),
+        });
         let (frames, rx) = sync_channel(FRAME_QUEUE);
         let worker = {
-            let (imu, status, frames_in, dropped_busy, layers, k_spread) = (
-                imu.clone(),
-                status.clone(),
-                frames_in.clone(),
-                dropped_busy.clone(),
-                layers.clone(),
-                k_spread.clone(),
-            );
+            let (imu, shared, layers) = (imu.clone(), shared.clone(), layers.clone());
             std::thread::Builder::new()
                 .name("slam-live".to_owned())
                 .spawn(move || {
-                    let mut worker = Worker::new(
-                        config,
-                        request,
-                        layers,
-                        imu,
-                        status.clone(),
-                        frames_in,
-                        dropped_busy,
-                        k_spread,
-                    );
+                    let mut worker = Worker::new(config, request, layers, imu, shared.clone());
                     if let Err(error) = worker.run(rx) {
-                        lock(&status).error = Some(error.clone());
+                        lock(&shared.status).error = Some(error.clone());
                         log::warn!("slam-rs live: {error}");
                     }
                     worker.finish()
@@ -191,11 +181,8 @@ impl LiveRun {
             imu,
             pairer: Mutex::new(ImuPairer::default()),
             frames: Mutex::new(Some(frames)),
-            status,
-            frames_in,
-            dropped_busy,
+            shared,
             arkit_last: Mutex::new(None),
-            k_spread,
             worker: Mutex::new(Some(worker)),
         })
     }
@@ -230,14 +217,8 @@ impl LiveRun {
         arkit: Option<[f32; 16]>,
     ) -> Result<bool, String> {
         let enqueued_at = Instant::now();
-        self.frames_in.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut spread = lock(&self.k_spread);
-            let first = *spread.0.get_or_insert([k.fx, k.fy, k.cx, k.cy]);
-            spread.1 = spread
-                .1
-                .max(crate::live::k_spread_pct(&first, &[k.fx, k.fy, k.cx, k.cy]));
-        }
+        self.shared.frames_in.fetch_add(1, Ordering::Relaxed);
+        lock(&self.shared.k_spread).observe([k.fx, k.fy, k.cx, k.cy]);
         let pose = self.layers.frame(
             t_ns,
             [k.fx, k.fy, k.cx, k.cy],
@@ -271,7 +252,7 @@ impl LiveRun {
         match sender.try_send(frame) {
             Ok(()) => Ok(true),
             Err(TrySendError::Full(_)) => {
-                self.dropped_busy.fetch_add(1, Ordering::Relaxed);
+                self.shared.dropped_busy.fetch_add(1, Ordering::Relaxed);
                 Ok(false)
             }
             Err(TrySendError::Disconnected(_)) => Ok(false),
@@ -279,9 +260,10 @@ impl LiveRun {
     }
 
     pub fn status(&self) -> LiveStatus {
-        let mut s = lock(&self.status).clone();
-        s.frames_in = self.frames_in.load(Ordering::Relaxed);
-        s.dropped_busy = self.dropped_busy.load(Ordering::Relaxed);
+        let mut s = lock(&self.shared.status).clone();
+        s.frames_in = self.shared.frames_in.load(Ordering::Relaxed);
+        s.dropped_busy = self.shared.dropped_busy.load(Ordering::Relaxed);
+        s.log_errors = self.layers.log_errors();
         s
     }
 
@@ -302,6 +284,7 @@ impl LiveRun {
 struct Counters {
     tracked: u64,
     dropped_imu: u64,
+    imu_push_errors: u64,
     resets: u64,
     processed: u64,
 }
@@ -326,9 +309,7 @@ struct Worker {
     request: LiveRequest,
     layers: Arc<Layers>,
     imu: Arc<ImuQueue<ImuRow>>,
-    status: Arc<Mutex<LiveStatus>>,
-    frames_in: Arc<AtomicU64>,
-    dropped_busy: Arc<AtomicU64>,
+    shared: Arc<Shared>,
     vio: Option<(Vio<f64>, Option<MonoRecovery>)>,
     imu_t_cam: Isometry3<f64>,
     drift: Drift,
@@ -339,29 +320,22 @@ struct Worker {
     started: Option<Instant>,
     counters: Counters,
     tracked_in_world: bool,
-    k_spread: Arc<Mutex<(Option<[f64; 4]>, f64)>>,
 }
 
 impl Worker {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         config: VioConfig,
         request: LiveRequest,
         layers: Arc<Layers>,
         imu: Arc<ImuQueue<ImuRow>>,
-        status: Arc<Mutex<LiveStatus>>,
-        frames_in: Arc<AtomicU64>,
-        dropped_busy: Arc<AtomicU64>,
-        k_spread: Arc<Mutex<(Option<[f64; 4]>, f64)>>,
+        shared: Arc<Shared>,
     ) -> Self {
         Self {
             config,
             request,
             layers,
             imu,
-            status,
-            frames_in,
-            dropped_busy,
+            shared,
             vio: None,
             imu_t_cam: Isometry3::identity(),
             drift: Drift::default(),
@@ -372,7 +346,6 @@ impl Worker {
             started: None,
             counters: Counters::default(),
             tracked_in_world: false,
-            k_spread,
         }
     }
 
@@ -400,7 +373,7 @@ impl Worker {
                 f64::from(q.k),
             )),
         );
-        lock(&self.status).adapter = crate::adapter_name(backend).to_owned();
+        lock(&self.shared.status).adapter = crate::adapter_name(backend).to_owned();
         self.vio = Some((vio, recovery));
         Ok(())
     }
@@ -414,6 +387,7 @@ impl Worker {
             let Some((vio, recovery)) = self.vio.as_mut() else {
                 break;
             };
+            let imu_errors = &mut self.counters.imu_push_errors;
             let covered = self
                 .imu
                 .feed_until_covers(vio, frame.t_ns, IMU_WAIT, |v, row| {
@@ -421,7 +395,10 @@ impl Worker {
                         r.push_imu(row.t_ns, row.gyro, row.accel);
                     }
                     if let Err(error) = v.push_imu(row.t_ns, row.gyro, row.accel) {
-                        log::warn!("slam-rs live: imu: {error}");
+                        if *imu_errors == 0 {
+                            log::warn!("slam-rs live: imu (counting subsequent): {error}");
+                        }
+                        *imu_errors += 1;
                     }
                 });
             if !covered {
@@ -550,14 +527,15 @@ impl Worker {
         let seconds = self.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
         let q = self.track_ms.percentiles([0.5, 0.95]);
         let lq = self.latency_ms.percentiles([0.5, 0.95]);
-        let mut status = lock(&self.status);
+        let mut status = lock(&self.shared.status);
         state.clone_into(&mut status.state);
-        status.frames_in = self.frames_in.load(Ordering::Relaxed);
+        status.frames_in = self.shared.frames_in.load(Ordering::Relaxed);
         status.processed = self.counters.processed;
         status.tracked = self.counters.tracked;
         status.dropped_imu = self.counters.dropped_imu;
         status.resets = self.counters.resets;
-        status.dropped_busy = self.dropped_busy.load(Ordering::Relaxed);
+        status.dropped_busy = self.shared.dropped_busy.load(Ordering::Relaxed);
+        status.log_errors = self.layers.log_errors();
         status.seconds = seconds;
         status.fps = if seconds > 0.0 {
             self.counters.processed as f64 / seconds
@@ -583,7 +561,7 @@ impl Worker {
                 .slam_pose(pose.t_ns, &world_from_camera, previous, !self.request.arkit);
             previous = Some(world_from_camera.translation.vector);
         }
-        let status = lock(&self.status).clone();
+        let status = lock(&self.shared.status).clone();
         let world = if drift.is_some() {
             "ARKit's (base) world, SE(3)-aligned over the run"
         } else {
@@ -596,13 +574,14 @@ impl Worker {
             .with_component_from_data("dropped_busy", integer(status.dropped_busy as i64))
             .with_component_from_data("dropped_imu", integer(status.dropped_imu as i64))
             .with_component_from_data("resets", integer(status.resets as i64))
+            .with_component_from_data("log_errors", integer(status.log_errors as i64))
             .with_component_from_data("fps", number(status.fps))
             .with_component_from_data("track_ms_p50", number(status.track_ms_p50))
             .with_component_from_data("track_ms_p95", number(status.track_ms_p95))
             .with_component_from_data("latency_ms_p50", number(status.latency_ms_p50))
             .with_component_from_data("latency_ms_p95", number(status.latency_ms_p95))
             .with_component_from_data("seconds", number(status.seconds))
-            .with_component_from_data("k_spread_pct", number(lock(&self.k_spread).1));
+            .with_component_from_data("k_spread_pct", number(lock(&self.shared.k_spread).max_pct));
         if let Some(d) = &drift {
             numbers = numbers
                 .with_component_from_data("arkit_pairs", integer(d.pairs as i64))

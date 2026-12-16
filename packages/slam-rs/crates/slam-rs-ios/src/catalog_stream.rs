@@ -1,8 +1,9 @@
-//! Direct `rerun+http` catalog loading for iOS (PR #1034 plain channel + streaming hardware decode).
+//! Direct `rerun+http` catalog loading for iOS over a plain HTTP/2 channel with streaming decode.
 
-use crate::catalog_decode::spawn_streaming_decoder;
+use crate::catalog_decode::{DecoderPref, spawn_streaming_decoder};
+use crate::defaults;
 use slam_rs::catalog::reader::{self, CatalogRequest};
-use slam_rs::replay::{Clip, PixelSource, ReplayInput};
+use slam_rs::replay::{PixelSource, ReplayInput};
 use std::time::Instant;
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -13,29 +14,20 @@ pub struct CatalogStreamRequest {
     pub segment: String,
     #[serde(default)]
     pub cameras: Option<Vec<String>>,
-    #[serde(default = "one_u32")]
+    #[serde(default = "defaults::one_u32")]
     pub downscale: u32,
     #[serde(default)]
     pub imu_noise: Option<[f64; 4]>,
     #[serde(default)]
     pub imu_time_shift_ns: Option<i64>,
     #[serde(default)]
-    pub limit: Option<usize>,
-    /// Video decoder preference: `"auto"` (VideoToolbox HW with `re_rav1d` SW fallback), `"hw"`, or `"sw"`.
-    #[serde(default)]
-    pub decoder: Option<String>,
+    pub decoder: DecoderPref,
 }
 
-fn one_u32() -> u32 {
-    1
-}
-
-pub struct CatalogLoaded {
-    pub input: ReplayInput,
-    pub fetch_s: f64,
-}
-
-pub fn load_catalog(request: &CatalogStreamRequest) -> Result<CatalogLoaded, String> {
+pub fn load_catalog(
+    request: &CatalogStreamRequest,
+    max_frames: Option<usize>,
+) -> Result<(ReplayInput, f64), String> {
     let started = Instant::now();
     let req = CatalogRequest {
         url: request.url.clone(),
@@ -47,18 +39,14 @@ pub fn load_catalog(request: &CatalogStreamRequest) -> Result<CatalogLoaded, Str
         imu: None,
         imu_noise: request.imu_noise,
         imu_time_shift_ns: request.imu_time_shift_ns,
-        limit: request.limit,
+        limit: max_frames,
     };
-    let read = reader::read(&req).map_err(|e| format!("catalog read: {e:#}"))?;
+    let parts = reader::read(&req)
+        .map_err(|e| format!("catalog read: {e:#}"))?
+        .into_parts(request.segment.clone());
     let fetch_s = started.elapsed().as_secs_f64();
-    let resolution_wh: Vec<(usize, usize)> = read
-        .calibration
-        .resolution
-        .iter()
-        .map(|&[w, h]| (w as usize, h as usize))
-        .collect();
-    let frameset_bytes: usize = resolution_wh.iter().map(|&(w, h)| w * h).sum();
-    let camera_names: Vec<&str> = read
+    let frameset_bytes = parts.clip.frameset_bytes();
+    let camera_names: Vec<&str> = parts
         .cameras
         .iter()
         .map(|c| c.rsplit('/').next().unwrap_or(c))
@@ -68,29 +56,23 @@ pub fn load_catalog(request: &CatalogStreamRequest) -> Result<CatalogLoaded, Str
         request.dataset,
         request.segment,
         camera_names,
-        read.framesets.len(),
-        read.imu.len(),
+        parts.framesets.len(),
+        parts.imu.len(),
         fetch_s
     );
     let decoder = spawn_streaming_decoder(
-        read.videos,
-        read.framesets,
-        read.codecs,
-        resolution_wh.clone(),
+        parts.videos,
+        parts.framesets,
+        parts.codecs,
+        parts.clip.resolution_wh.clone(),
         req.downscale,
-        request.decoder.as_deref().unwrap_or("auto"),
+        request.decoder,
     )?;
     let input = ReplayInput {
-        clip: Clip {
-            segment_id: request.segment.clone(),
-            num_cameras: read.cameras.len(),
-            framesets: read.frame_t_ns.len(),
-            frame_t_ns: read.frame_t_ns,
-            resolution_wh,
-        },
-        calibration: read.calibration,
-        imu: read.imu,
+        clip: parts.clip,
+        calibration: parts.calibration,
+        imu: parts.imu,
         pixels: PixelSource::from_reader(decoder, frameset_bytes),
     };
-    Ok(CatalogLoaded { input, fetch_s })
+    Ok((input, fetch_s))
 }

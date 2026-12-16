@@ -5,7 +5,7 @@ use slam_rs::calib::{Calibration, CameraParts, ImuParts};
 use slam_rs::catalog::ImuRow;
 use std::collections::VecDeque;
 
-/// CoreMotion reports acceleration in g with the opposite sign of specific force (ARKitScenes fix #1031).
+/// CoreMotion reports acceleration in g with the opposite sign of specific force.
 pub const STANDARD_GRAVITY: f64 = 9.80665;
 
 pub fn specific_force_from_coremotion(accel_g: [f64; 3]) -> [f64; 3] {
@@ -209,7 +209,8 @@ pub struct Alignment {
     pub last_m: f64,
 }
 
-pub fn umeyama(src: &[Vector3<f64>], dst: &[Vector3<f64>], with_scale: bool) -> Option<Alignment> {
+#[cfg(test)]
+fn umeyama(src: &[Vector3<f64>], dst: &[Vector3<f64>], with_scale: bool) -> Option<Alignment> {
     let n = src.len();
     if n < 3 || dst.len() != n {
         return None;
@@ -260,11 +261,19 @@ pub fn umeyama(src: &[Vector3<f64>], dst: &[Vector3<f64>], with_scale: bool) -> 
     })
 }
 
-/// Online slam-rs vs ARKit camera trajectory comparison.
+/// Online slam-rs vs ARKit camera trajectory comparison in O(1) memory and O(1) time per frame.
+/// Running sums are shifted by the first pair `(s0, d0)` to avoid catastrophic cancellation.
 #[derive(Default)]
 pub struct Drift {
-    pub slam: Vec<Vector3<f64>>,
-    pub arkit: Vec<Vector3<f64>>,
+    n: usize,
+    origin: Option<(Vector3<f64>, Vector3<f64>)>,
+    sum_s: Vector3<f64>,
+    sum_d: Vector3<f64>,
+    sum_ds_t: Matrix3<f64>,
+    sum_s2: f64,
+    sum_d2: f64,
+    arkit_path_m: f64,
+    last: Option<(Vector3<f64>, Vector3<f64>)>,
 }
 
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
@@ -279,27 +288,78 @@ pub struct DriftReport {
 
 impl Drift {
     pub fn push(&mut self, slam_camera: Vector3<f64>, arkit_camera: Vector3<f64>) {
-        self.slam.push(slam_camera);
-        self.arkit.push(arkit_camera);
+        let (s0, d0) = *self.origin.get_or_insert((slam_camera, arkit_camera));
+        if let Some((_, prev_d)) = self.last {
+            self.arkit_path_m += (arkit_camera - prev_d).norm();
+        }
+        let ds = slam_camera - s0;
+        let dd = arkit_camera - d0;
+        self.n += 1;
+        self.sum_s += ds;
+        self.sum_d += dd;
+        self.sum_ds_t += dd * ds.transpose();
+        self.sum_s2 += ds.norm_squared();
+        self.sum_d2 += dd.norm_squared();
+        self.last = Some((slam_camera, arkit_camera));
     }
 
     pub fn clear(&mut self) {
-        self.slam.clear();
-        self.arkit.clear();
+        *self = Self::default();
+    }
+
+    fn align(&self, with_scale: bool) -> Option<Alignment> {
+        if self.n < 3 {
+            return None;
+        }
+        let (s0, d0) = self.origin?;
+        let (last_s, last_d) = self.last?;
+        let inv_n = 1.0 / self.n as f64;
+        let ms_rel = self.sum_s * inv_n;
+        let md_rel = self.sum_d * inv_n;
+        let ms = s0 + ms_rel;
+        let md = d0 + md_rel;
+        let cov = self.sum_ds_t * inv_n - md_rel * ms_rel.transpose();
+        let var_s = (self.sum_s2 * inv_n - ms_rel.norm_squared()).max(0.0);
+        let var_d = (self.sum_d2 * inv_n - md_rel.norm_squared()).max(0.0);
+        let svd = cov.svd(true, true);
+        let (Some(u), Some(v_t)) = (svd.u, svd.v_t) else {
+            return None;
+        };
+        let mut sign = Matrix3::<f64>::identity();
+        if (u * v_t).determinant() < 0.0 {
+            sign[(2, 2)] = -1.0;
+        }
+        let rotation = u * sign * v_t;
+        let trace = (Matrix3::from_diagonal(&svd.singular_values) * sign).trace();
+        let scale = if with_scale && var_s > 1e-12 {
+            trace / var_s
+        } else {
+            1.0
+        };
+        let translation = md - scale * rotation * ms;
+        let mse = (scale * scale * var_s + var_d - 2.0 * scale * trace).max(0.0);
+        let rmse_m = mse.sqrt();
+        let last_m = (scale * rotation * last_s + translation - last_d).norm();
+        Some(Alignment {
+            rotation,
+            translation,
+            scale,
+            rmse_m,
+            last_m,
+        })
     }
 
     pub fn se3(&self) -> Option<Alignment> {
-        umeyama(&self.slam, &self.arkit, false)
+        self.align(false)
     }
 
     pub fn report(&self) -> Option<(DriftReport, Alignment)> {
-        let se3 = self.se3()?;
-        let sim3 = umeyama(&self.slam, &self.arkit, true)?;
-        let arkit_path_m = self.arkit.windows(2).map(|w| (w[1] - w[0]).norm()).sum();
+        let se3 = self.align(false)?;
+        let sim3 = self.align(true)?;
         Some((
             DriftReport {
-                pairs: self.slam.len(),
-                arkit_path_m,
+                pairs: self.n,
+                arkit_path_m: self.arkit_path_m,
                 se3_rmse_m: se3.rmse_m,
                 se3_last_m: se3.last_m,
                 sim3_rmse_m: sim3.rmse_m,
@@ -389,5 +449,49 @@ mod tests {
             .collect();
         let sim = umeyama(&src, &dst, true).unwrap();
         assert!((sim.scale - 2.0).abs() < 1e-9 && sim.rmse_m < 1e-9);
+    }
+
+    #[test]
+    fn running_drift_matches_batch_umeyama() {
+        let r = Rotation3::from_euler_angles(0.3, -0.2, 1.1).into_inner();
+        let offset = Vector3::new(1000.0, -500.0, 250.0);
+        let src: Vec<Vector3<f64>> = (0..50)
+            .map(|i| {
+                let f = i as f64;
+                offset + Vector3::new(f * 0.1, f.sin(), (i % 5) as f64 * 0.25)
+            })
+            .collect();
+        let dst: Vec<Vector3<f64>> = src
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let noise = Vector3::new(
+                    ((i * 7) % 11) as f64 * 0.003,
+                    ((i * 3) % 13) as f64 * -0.002,
+                    ((i * 5) % 7) as f64 * 0.004,
+                );
+                1.35 * r * p + Vector3::new(1.0, 2.0, 3.0) + noise
+            })
+            .collect();
+        let mut drift = Drift::default();
+        for (&s, &d) in src.iter().zip(&dst) {
+            drift.push(s, d);
+        }
+        let (report, running_se3) = drift.report().unwrap();
+        let batch_se3 = umeyama(&src, &dst, false).unwrap();
+        let batch_sim3 = umeyama(&src, &dst, true).unwrap();
+        let batch_path: f64 = dst.windows(2).map(|w| (w[1] - w[0]).norm()).sum();
+
+        assert_eq!(report.pairs, src.len());
+        assert!((report.arkit_path_m - batch_path).abs() < 1e-11);
+        assert!((report.se3_rmse_m - batch_se3.rmse_m).abs() < 1e-11);
+        assert!((report.se3_last_m - batch_se3.last_m).abs() < 1e-11);
+        assert!((report.sim3_rmse_m - batch_sim3.rmse_m).abs() < 1e-11);
+        assert!((report.sim3_scale - batch_sim3.scale).abs() < 1e-11);
+        assert!((running_se3.rotation - batch_se3.rotation).norm() < 1e-11);
+        assert!((running_se3.translation - batch_se3.translation).norm() < 1e-9);
+
+        drift.clear();
+        assert!(drift.report().is_none());
     }
 }

@@ -4,10 +4,12 @@
 //!
 //! Both modes stream live into the in-app viewer and optionally to an external Rerun viewer URL.
 
+use crate::defaults;
 use crate::live::Intrinsics;
 use crate::live_run::{LiveRequest, LiveRun};
 use crate::viz::{CameraModel, FrameEvent, Viz};
 use crate::{IosReplayReport, PROGRESS, ResetEvent, c_str_to_string, into_c_string};
+use rerun::RecordingStream;
 use slam_rs::config::VioConfig;
 use slam_rs::frontend::flow::FrontendOptions;
 use slam_rs::live::Quantiles;
@@ -22,14 +24,25 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-static SERVER: OnceLock<Viz> = OnceLock::new();
+static SERVER: OnceLock<RecordingStream> = OnceLock::new();
 static PORT: AtomicU16 = AtomicU16::new(0);
 static LIVE: RwLock<Option<Arc<LiveRun>>> = RwLock::new(None);
 static CATALOG_STATUS: Mutex<Option<CatalogRunStatus>> = Mutex::new(None);
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogState {
+    #[default]
+    Fetching,
+    Running,
+    FinishingMap,
+    Done,
+    Error,
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct CatalogRunStatus {
-    pub state: String,
+    pub state: CatalogState,
     pub segment: String,
     pub adapter: String,
     pub frames: usize,
@@ -56,9 +69,9 @@ pub struct ViewerCatalogRequest {
     pub catalog: Option<crate::catalog_stream::CatalogStreamRequest>,
     #[serde(default)]
     pub config: Option<String>,
-    #[serde(default = "default_gpu")]
+    #[serde(default = "defaults::gpu_backend")]
     pub backend: String,
-    #[serde(default = "default_threads")]
+    #[serde(default = "defaults::viewer_threads")]
     pub threads: usize,
     #[serde(default)]
     pub pace_fps: Option<f64>,
@@ -66,14 +79,6 @@ pub struct ViewerCatalogRequest {
     pub max_frames: Option<usize>,
     #[serde(default)]
     pub external_viewer_url: Option<String>,
-}
-
-fn default_gpu() -> String {
-    "gpu".to_owned()
-}
-
-fn default_threads() -> usize {
-    2
 }
 
 fn proxy_url() -> String {
@@ -114,9 +119,9 @@ struct LiveStartArgs {
     start_ns: i64,
     #[serde(default)]
     config: Option<String>,
-    #[serde(default = "default_gpu")]
+    #[serde(default = "defaults::gpu_backend")]
     backend: String,
-    #[serde(default = "default_threads")]
+    #[serde(default = "defaults::viewer_threads")]
     threads: usize,
     #[serde(default)]
     quarter_turns: u8,
@@ -199,7 +204,7 @@ fn run_visual_replay(
     let segment_id = input.clip.segment_id.clone();
 
     set_catalog_status(|s| {
-        s.state = "running".into();
+        s.state = CatalogState::Running;
         s.adapter = adapter.to_owned();
         s.framesets = framesets;
         s.fetch_s = fetch_s;
@@ -309,7 +314,7 @@ fn run_visual_replay(
     }
     let wall_s = started.elapsed().as_secs_f64();
 
-    set_catalog_status(|s| s.state = "finishing_map".into());
+    set_catalog_status(|s| s.state = CatalogState::FinishingMap);
     #[cfg(feature = "backend")]
     let (finish_map_s, gba, final_rows) = {
         let fin_start = Instant::now();
@@ -344,7 +349,7 @@ fn run_visual_replay(
         .zip(frame_t_ns.first())
         .map(|((t, _), t0)| (t - t0) as f64 / 1e9);
     set_catalog_status(|s| {
-        s.state = "done".into();
+        s.state = CatalogState::Done;
         s.frames = processed;
         s.tracked = published.len();
         s.wall_s = wall_s;
@@ -476,7 +481,7 @@ pub unsafe extern "C" fn slam_ios_viewer_catalog(request_json: *const c_char) ->
     }
     if let Ok(mut guard) = CATALOG_STATUS.lock() {
         *guard = Some(CatalogRunStatus {
-            state: "fetching".into(),
+            state: CatalogState::Fetching,
             segment: segment_label.clone(),
             ..CatalogRunStatus::default()
         });
@@ -485,68 +490,77 @@ pub unsafe extern "C" fn slam_ios_viewer_catalog(request_json: *const c_char) ->
     if let Err(err) = std::thread::Builder::new()
         .name("slam-viewer-catalog".into())
         .spawn(move || {
-            crate::logtee::set_run_log(Some(&run_dir.join("log.txt")));
-            eprintln!("SLAMIOS viewer catalog start run_dir={run_name}");
-            let outcome = (|| -> Result<(Viz, IosReplayReport), String> {
-                let (input, fetch_s) = crate::load_replay_input(
-                    req.clip_dir.as_deref(),
-                    #[cfg(feature = "catalog")]
-                    req.catalog.as_ref(),
-                    req.max_frames,
-                )?;
-                let default_cfg = if input.clip.num_cameras > 1 {
-                    "euroc_config.json"
-                } else {
-                    "mono_phone_config.json"
-                };
-                let cfg_name = req.config.as_deref().unwrap_or(default_cfg);
-                let cfg_path = config_path(cfg_name)?;
-                let mut viz = Viz::for_run(
-                    &proxy_url(),
-                    req.external_viewer_url.as_deref(),
-                    &run_name,
-                    &run_dir.join("run.rrd"),
-                )?;
-                let summary = run_visual_replay(
-                    input,
-                    &cfg_path,
-                    &req.backend,
-                    req.threads,
-                    req.pace_fps,
-                    fetch_s,
-                    &mut viz,
-                    &run_dir.join("poses.csv"),
-                )?;
-                let _ = std::fs::write(
-                    run_dir.join("result.json"),
-                    serde_json::json!({"ok": summary}).to_string(),
-                );
-                Ok((viz, summary))
-            })();
-            match outcome {
-                Ok((viz, summary)) => {
-                    let line = crate::summary_line(&summary);
-                    eprintln!("{line}");
-                    viz.readout(&format!(
-                        "| catalog | done |\n|---|---|\n| summary | {} |",
-                        line.trim_start_matches("SLAMIOS ")
-                    ));
-                    viz.summary(&line);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::logtee::set_run_log(Some(&run_dir.join("log.txt")));
+                eprintln!("SLAMIOS viewer catalog start run_dir={run_name}");
+                let outcome = (|| -> Result<(Viz, IosReplayReport), String> {
+                    let (input, fetch_s) = crate::load_replay_input(
+                        req.clip_dir.as_deref(),
+                        #[cfg(feature = "catalog")]
+                        req.catalog.as_ref(),
+                        req.max_frames,
+                    )?;
+                    let default_cfg = if input.clip.num_cameras > 1 {
+                        "euroc_config.json"
+                    } else {
+                        "mono_phone_config.json"
+                    };
+                    let cfg_name = req.config.as_deref().unwrap_or(default_cfg);
+                    let cfg_path = config_path(cfg_name)?;
+                    let mut viz = Viz::for_run(
+                        &proxy_url(),
+                        req.external_viewer_url.as_deref(),
+                        &run_name,
+                        &run_dir.join("run.rrd"),
+                    )?;
+                    let summary = run_visual_replay(
+                        input,
+                        &cfg_path,
+                        &req.backend,
+                        req.threads,
+                        req.pace_fps,
+                        fetch_s,
+                        &mut viz,
+                        &run_dir.join("poses.csv"),
+                    )?;
+                    let _ = std::fs::write(
+                        run_dir.join("result.json"),
+                        serde_json::json!({"ok": summary}).to_string(),
+                    );
+                    Ok((viz, summary))
+                })();
+                match outcome {
+                    Ok((viz, summary)) => {
+                        let line = crate::summary_line(&summary);
+                        eprintln!("{line}");
+                        viz.readout(&format!(
+                            "| catalog | done |\n|---|---|\n| summary | {} |",
+                            line.trim_start_matches("SLAMIOS ")
+                        ));
+                        viz.summary(&line);
+                    }
+                    Err(error) => {
+                        eprintln!("SLAMIOS error {error}");
+                        set_catalog_status(|s| {
+                            s.state = CatalogState::Error;
+                            s.error = Some(error);
+                        });
+                    }
                 }
-                Err(error) => {
-                    eprintln!("SLAMIOS error {error}");
-                    set_catalog_status(|s| {
-                        s.state = "error".into();
-                        s.error = Some(error);
-                    });
-                }
+            }));
+            if result.is_err() {
+                eprintln!("SLAMIOS error panic in catalog worker");
+                set_catalog_status(|s| {
+                    s.state = CatalogState::Error;
+                    s.error = Some("panic in catalog worker".into());
+                });
             }
             crate::logtee::set_run_log(None);
         })
     {
         let msg = format!("spawn catalog worker: {err}");
         set_catalog_status(|s| {
-            s.state = "error".into();
+            s.state = CatalogState::Error;
             s.error = Some(msg.clone());
         });
         return c_json(&serde_json::json!({"error": msg}));
@@ -568,7 +582,7 @@ pub extern "C" fn slam_ios_catalog_status() -> *mut c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn slam_live_start(request_json: *const c_char) -> *mut c_char {
     let text = unsafe { c_str_to_string(request_json) };
-    let outcome = (|| -> Result<String, String> {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let options: LiveStartArgs =
             serde_json::from_str(&text).map_err(|e| format!("request: {e}"))?;
         let sequence = format!(
@@ -613,8 +627,9 @@ pub unsafe extern "C" fn slam_live_start(request_json: *const c_char) -> *mut c_
         if let Some(previous) = previous {
             previous.stop();
         }
-        Ok(sequence)
-    })();
+        Ok::<String, String>(sequence)
+    }))
+    .unwrap_or_else(|_| Err("panic in slam_live_start".into()));
     match outcome {
         Ok(sequence) => c_json(&serde_json::json!({ "ok": sequence })),
         Err(error) => {
@@ -698,11 +713,15 @@ pub extern "C" fn slam_live_status() -> *mut c_char {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn slam_live_stop() -> *mut c_char {
-    let run = LIVE.write().unwrap_or_else(|p| p.into_inner()).take();
-    let summary = run.map_or(serde_json::json!({"error": "no live run"}), |run| {
-        run.stop()
-    });
-    eprintln!("SLAMIOS live stop {summary}");
+    let summary = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let run = LIVE.write().unwrap_or_else(|p| p.into_inner()).take();
+        let summary = run.map_or(serde_json::json!({"error": "no live run"}), |run| {
+            run.stop()
+        });
+        eprintln!("SLAMIOS live stop {summary}");
+        summary
+    }))
+    .unwrap_or_else(|_| serde_json::json!({"error": "panic in slam_live_stop"}));
     crate::logtee::set_run_log(None);
     c_json(&summary)
 }
