@@ -1,8 +1,6 @@
 //! Bounded-memory streaming channel reader and pipelined decoder worker.
 
-#[cfg(target_vendor = "apple")]
 use super::CameraDecoder;
-#[cfg(target_vendor = "apple")]
 use super::rav1d::Rav1dCameraDecoder;
 #[cfg(target_vendor = "apple")]
 use super::vt::VtCameraDecoder;
@@ -11,9 +9,7 @@ use slam_rs::catalog::luma::LumaConverter;
 use slam_rs::catalog::reader::Packet;
 use slam_rs::catalog::{Frameset, VideoCodec};
 use std::io;
-#[cfg(target_vendor = "apple")]
-use std::sync::mpsc::sync_channel;
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 /// Video decoder selection for catalog streaming.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
@@ -38,10 +34,6 @@ pub struct ChannelReader {
 }
 
 impl ChannelReader {
-    #[cfg_attr(
-        all(not(target_vendor = "apple"), not(feature = "catalog-cpu-decode")),
-        allow(dead_code)
-    )]
     pub(crate) fn new(
         rx: Receiver<Result<Vec<u8>, String>>,
         recycle: Option<SyncSender<Vec<u8>>>,
@@ -82,8 +74,7 @@ impl io::Read for ChannelReader {
     }
 }
 
-#[cfg(target_vendor = "apple")]
-fn open_apple_decoders(
+fn open_decoders(
     videos: &[Vec<Packet>],
     codecs: &[VideoCodec],
     converters: &[LumaConverter],
@@ -94,36 +85,61 @@ fn open_apple_decoders(
         let first = video
             .first()
             .ok_or_else(|| format!("camera {cam} has no video packets"))?;
-        let dec: Box<dyn CameraDecoder> = if codecs[cam] == VideoCodec::Av1
-            && pref == DecoderPref::Sw
-        {
-            eprintln!("SLAMIOS catalog decoder cam={cam} codec=Av1 backend=re_rav1d");
-            Box::new(Rav1dCameraDecoder::new(converters[cam])?)
-        } else {
-            match VtCameraDecoder::new(codecs[cam], first.data.as_ref(), converters[cam]) {
-                Ok(vt) => {
-                    eprintln!(
-                        "SLAMIOS catalog decoder cam={cam} codec={:?} vt_hw={}",
-                        codecs[cam],
-                        vt.using_hw()
-                    );
-                    Box::new(vt)
-                }
-                Err(err) if codecs[cam] == VideoCodec::Av1 && pref != DecoderPref::Hw => {
-                    eprintln!(
-                        "SLAMIOS catalog decoder cam={cam} codec=Av1 vt_failed=({err}) fallback=re_rav1d"
-                    );
-                    Box::new(Rav1dCameraDecoder::new(converters[cam])?)
-                }
-                Err(err) => return Err(err),
-            }
-        };
+        let dec =
+            open_camera_decoder(cam, codecs[cam], first.data.as_ref(), converters[cam], pref)?;
         decoders.push(dec);
     }
     Ok(decoders)
 }
 
 #[cfg(target_vendor = "apple")]
+fn open_camera_decoder(
+    cam: usize,
+    codec: VideoCodec,
+    first_packet: &[u8],
+    converter: LumaConverter,
+    pref: DecoderPref,
+) -> Result<Box<dyn CameraDecoder>, String> {
+    if codec == VideoCodec::Av1 && pref == DecoderPref::Sw {
+        eprintln!("SLAMIOS catalog decoder cam={cam} codec=Av1 backend=re_rav1d");
+        return Ok(Box::new(Rav1dCameraDecoder::new(converter)?));
+    }
+    match VtCameraDecoder::new(codec, first_packet, converter) {
+        Ok(vt) => {
+            eprintln!(
+                "SLAMIOS catalog decoder cam={cam} codec={codec:?} vt_hw={}",
+                vt.using_hw()
+            );
+            Ok(Box::new(vt))
+        }
+        Err(err) if codec == VideoCodec::Av1 && pref != DecoderPref::Hw => {
+            eprintln!(
+                "SLAMIOS catalog decoder cam={cam} codec=Av1 vt_failed=({err}) fallback=re_rav1d"
+            );
+            Ok(Box::new(Rav1dCameraDecoder::new(converter)?))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn open_camera_decoder(
+    cam: usize,
+    codec: VideoCodec,
+    _first_packet: &[u8],
+    converter: LumaConverter,
+    pref: DecoderPref,
+) -> Result<Box<dyn CameraDecoder>, String> {
+    if codec == VideoCodec::Av1 && pref != DecoderPref::Hw {
+        eprintln!("SLAMIOS catalog decoder cam={cam} codec=Av1 backend=re_rav1d");
+        Ok(Box::new(Rav1dCameraDecoder::new(converter)?))
+    } else {
+        Err(format!(
+            "catalog {codec:?} decode requires Apple VideoToolbox (only AV1 via re_rav1d is available on this host)"
+        ))
+    }
+}
+
 fn spawn_decoder_worker(
     mut decoders: Vec<Box<dyn CameraDecoder>>,
     videos: Vec<Vec<Packet>>,
@@ -134,7 +150,7 @@ fn spawn_decoder_worker(
     let (tx, rx) = sync_channel::<Result<Vec<u8>, String>>(4);
     let (recycle_tx, recycle_rx) = sync_channel::<Vec<u8>>(5);
     let worker = std::thread::Builder::new()
-        .name("slam-vt-decode".into())
+        .name("slam-catalog-decode".into())
         .spawn(move || {
             let mut pkt_cursors = vec![0usize; videos.len()];
             for set in &framesets {
@@ -177,7 +193,7 @@ fn spawn_decoder_worker(
                 }
             }
         })
-        .map_err(|e| format!("spawn vt decoder: {e}"))?;
+        .map_err(|e| format!("spawn catalog decoder: {e}"))?;
     Ok(ChannelReader::new(rx, Some(recycle_tx), Some(worker)))
 }
 
@@ -208,41 +224,8 @@ pub fn spawn_streaming_decoder(
         })
         .collect::<Result<_, _>>()?;
     let frame_bytes: usize = resolution_wh.iter().map(|&(w, h)| w * h).sum();
-
-    #[cfg(target_vendor = "apple")]
-    {
-        let decoders = open_apple_decoders(&videos, &codecs, &converters, decoder_pref)?;
-        spawn_decoder_worker(decoders, videos, framesets, resolution_wh, frame_bytes)
-    }
-
-    #[cfg(all(not(target_vendor = "apple"), feature = "catalog-cpu-decode"))]
-    {
-        let _ = decoder_pref;
-        super::cpu::spawn_cpu_decoder(
-            videos,
-            framesets,
-            codecs,
-            resolution_wh,
-            converters,
-            frame_bytes,
-        )
-    }
-
-    #[cfg(all(not(target_vendor = "apple"), not(feature = "catalog-cpu-decode")))]
-    {
-        let _ = (
-            videos,
-            framesets,
-            codecs,
-            converters,
-            frame_bytes,
-            decoder_pref,
-        );
-        Err(
-            "catalog video decoding requires Apple VideoToolbox or feature `catalog-cpu-decode`"
-                .into(),
-        )
-    }
+    let decoders = open_decoders(&videos, &codecs, &converters, decoder_pref)?;
+    spawn_decoder_worker(decoders, videos, framesets, resolution_wh, frame_bytes)
 }
 
 #[cfg(test)]
@@ -250,7 +233,6 @@ pub fn spawn_streaming_decoder(
 mod tests {
     use super::*;
     use std::io::Read as _;
-    use std::sync::mpsc::sync_channel;
 
     #[test]
     fn channel_reader_recycles_buffers_across_reads() {

@@ -3,8 +3,6 @@
 
 pub mod annex_b;
 pub mod av1_config;
-#[cfg(all(not(target_vendor = "apple"), feature = "catalog-cpu-decode"))]
-mod cpu;
 mod rav1d;
 pub mod stream;
 #[cfg(target_vendor = "apple")]
@@ -17,7 +15,6 @@ pub use stream::{ChannelReader, DecoderPref, spawn_streaming_decoder};
 use slam_rs::catalog::reader::Packet;
 
 /// Uniform single-packet decoder implemented by Apple VideoToolbox and pure-Rust `re_rav1d`.
-#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) trait CameraDecoder: Send {
     fn decode_one(&mut self, packet: &Packet, dst: Option<&mut [u8]>) -> Result<(), String>;
 }

@@ -6,13 +6,11 @@ use kornia_image::ImageSize;
 use slam_rs::catalog::luma::LumaConverter;
 use slam_rs::catalog::reader::Packet;
 
-#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) struct Rav1dCameraDecoder {
     decoder: re_rav1d::Decoder,
     converter: LumaConverter,
 }
 
-#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 impl Rav1dCameraDecoder {
     pub(crate) fn new(converter: LumaConverter) -> Result<Self, String> {
         let mut settings = re_rav1d::Settings::new();

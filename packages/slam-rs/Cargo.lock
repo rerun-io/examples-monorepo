@@ -6921,7 +6921,6 @@ dependencies = [
  "cc",
  "kornia-image",
  "kornia-staging-imgproc",
- "kornia-staging-io",
  "libc",
  "log",
  "nalgebra",
