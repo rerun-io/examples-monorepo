@@ -546,6 +546,12 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         self.ba.frame_extrinsics_len()
     }
 
+    /// Effective camera-to-IMU extrinsic (`T_i_c`) for `(frame_id, cam_id)`: per-frame override
+    /// when present, otherwise static `calibration.t_i_c`.
+    pub fn frame_extrinsic(&self, tcid: TimeCamId) -> Result<&Se3<S>, crate::ba_base::BaError> {
+        self.ba.extrinsic(tcid)
+    }
+
     /// Process one frameset synchronously.
     /// Initialize from the first accelerometer sample only when the first
     /// keyframe hosts at least ten stereo landmarks; otherwise consume the
@@ -655,7 +661,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                     // takes the measured acceleration onto +Z.
                     let initial_pose = Se3::new(gravity_from_first_accel(&accel), Vector3::zeros());
                     if self.count_initial_landmarks(&frame, initial_pose)? < MIN_LANDMARK_SUPPORT {
-                        self.ba.prune_frame_extrinsics();
+                        self.ba.prune_frame_extrinsics(frame.t_ns);
                         self.frame_count += 1;
                         self.prev_frame = Some(frame);
                         return Ok(FramePhase::Done(FrameOutcome::NoVisualFeatures));

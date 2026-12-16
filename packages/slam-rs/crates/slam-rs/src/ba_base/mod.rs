@@ -238,11 +238,15 @@ impl<S: Scalar> BundleAdjustmentBase<S> {
         self.frame_t_i_c.insert(t_ns, t_i_c);
     }
 
-    /// Drop any per-frame extrinsics whose frame is no longer in the sliding window.
-    pub(crate) fn prune_frame_extrinsics(&mut self) {
+    /// Drop per-frame extrinsics up through `through_t_ns` that are no longer in the sliding
+    /// window. Entries strictly after `through_t_ns` belong to queued frames (frontend lag or a
+    /// deferred keyframe solve) that have not yet entered the estimator.
+    pub(crate) fn prune_frame_extrinsics(&mut self, through_t_ns: FrameId) {
         if !self.frame_t_i_c.is_empty() {
-            self.frame_t_i_c.retain(|id, _| {
-                self.frame_states.contains_key(id) || self.frame_poses.contains_key(id)
+            self.frame_t_i_c.retain(|&id, _| {
+                id > through_t_ns
+                    || self.frame_states.contains_key(&id)
+                    || self.frame_poses.contains_key(&id)
             });
         }
     }
