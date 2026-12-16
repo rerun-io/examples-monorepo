@@ -17,6 +17,7 @@ brush-serde.workspace = true
 brush-train.workspace = true
 burn.workspace = true
 clap.workspace = true
+exoego-reader.workspace = true
 glam.workspace = true
 gsplat-core.workspace = true
 image.workspace = true

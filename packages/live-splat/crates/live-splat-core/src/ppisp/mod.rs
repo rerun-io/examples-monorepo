@@ -11,6 +11,7 @@
 //! All five stages plus the novel-view controller can be toggled independently for
 //! one-by-one A/B ablations or enabled together for full-colour cameras (iPad / ARKitScenes).
 
+mod color_kernel;
 mod controller;
 mod spatial;
 
@@ -161,8 +162,6 @@ pub struct PpispModel {
     color: Tensor<2>,
     /// Per-camera CRF `[3, 4]`: `[toe_raw, shoulder_raw, gamma_raw, center_raw]`.
     crf: Tensor<2>,
-    /// Constant 8x8 ZCA pinv block-diagonal on inner device.
-    color_pinv: Tensor<2>,
     /// Cached spatial grids for `[h, w]`.
     spatial: Option<SpatialCache>,
     /// Cached detached `[h, w, 3]` composite attenuation `V_c(u, v) * W(u, v)`.
@@ -211,7 +210,6 @@ impl PpispModel {
         let crf = Tensor::<2>::from_floats([crf_row, crf_row, crf_row], &inner)
             .autodiff()
             .require_grad();
-        let color_pinv = Tensor::<2>::from_floats(COLOR_PINV_8X8, &inner);
 
         let spatial = image_hw.map(|(h, w)| SpatialCache::build(h, w, cx_px, cy_px, &inner));
         let controller = cfg.controller.then(|| PpispController::new(&inner));
@@ -227,7 +225,6 @@ impl PpispModel {
             flat_grid,
             color,
             crf,
-            color_pinv,
             spatial,
             cached_vw: None,
             opt_exp: AdamBuf::zeros([views], &inner),
@@ -488,6 +485,66 @@ impl PpispModel {
         gain
     }
 
+    /// Single-kernel detached full-colour PPISP on `[H, W, 4]` with exact analytical splat gradients.
+    pub fn apply_to_render_fused_detached(
+        &mut self,
+        img_rgba: Tensor<3>,
+        view_idx: usize,
+    ) -> Tensor<3> {
+        assert!(view_idx < self.views);
+        let [h, w, c] = img_rgba.dims();
+        assert_eq!(c, 4);
+        let inner = img_rgba.device().without_autodiff();
+        let use_gain = self.cfg.vignette || self.cfg.rim_falloff;
+        let gain = if use_gain {
+            self.cached_gain(h, w, &img_rgba.device())
+        } else {
+            Tensor::<3>::ones([1, 1, 3], &inner)
+        };
+        let exp_t = if self.cfg.exposure {
+            let e = self
+                .exposure
+                .clone()
+                .without_autodiff()
+                .slice(view_idx..view_idx + 1);
+            (e * std::f32::consts::LN_2).exp()
+        } else {
+            Tensor::<1>::ones([1], &inner)
+        };
+        let ccm_t = if self.cfg.ccm {
+            let cp = self
+                .color
+                .clone()
+                .without_autodiff()
+                .slice(s![view_idx..view_idx + 1, ..])
+                .reshape([COLOR_PARAMS]);
+            let [h00, h01, h02, h10, h11, h12, h20, h21, h22] = self.homography_entries(cp);
+            Tensor::cat(vec![exp_t, h00, h01, h02, h10, h11, h12, h20, h21, h22], 0)
+        } else {
+            Tensor::cat(vec![exp_t, Tensor::<1>::zeros([9], &inner)], 0)
+        };
+        let crf_t = if self.cfg.crf {
+            let crf = self.crf.clone().without_autodiff();
+            let p = |j: usize| crf.clone().slice(s![.., j..j + 1]);
+            let toe = stable_softplus(p(0)) + 0.3;
+            let shoulder = stable_softplus(p(1)) + 0.3;
+            let gamma = stable_softplus(p(2)) + 0.1;
+            let center = stable_sigmoid(p(3)).clamp(0.05, 0.95);
+            Tensor::cat(vec![toe, shoulder, gamma, center], 1)
+        } else {
+            Tensor::<2>::zeros([3, 4], &inner)
+        };
+        color_kernel::apply_color_detached_fused(
+            img_rgba,
+            gain.autodiff(),
+            ccm_t.autodiff(),
+            crf_t.autodiff(),
+            use_gain,
+            self.cfg.ccm,
+            self.cfg.crf,
+        )
+    }
+
     /// Forward pass during training with optional cached camera-fixed attenuation (`V_c * W`).
     pub fn apply_to_render_cached(
         &mut self,
@@ -594,13 +651,16 @@ impl PpispModel {
     }
 
     // Regularizing detached spatial parameters would still feed Adam and
-    // invalidate the gain cache on every step.
+    // invalidate the gain cache on every step. All terms stay fixed-shape
+    // (`[self.views, ...]`) and GEMM-free so growing `active_views` never
+    // triggers CubeCL kernel recompilation or matmul autotuning.
     pub(crate) fn regularization_for_step(
         &self,
         active_views: usize,
         update_spatial: bool,
     ) -> Option<Tensor<1>> {
-        let n = active_views.clamp(1, self.views);
+        let n = active_views.clamp(1, self.views) as f32;
+        let inv_n = 1.0 / n;
         let mut total: Option<Tensor<1>> = None;
         let mut add = |term: Tensor<1>| {
             total = Some(match total.take() {
@@ -610,9 +670,12 @@ impl PpispModel {
         };
 
         if self.cfg.exposure {
-            let e = self.exposure.clone().slice(0..n);
-            // Zero-mean exposure anchor + gentle L2 drift damping
-            add(e.clone().mean().square() * 1.0 + e.square().mean() * 0.002);
+            // Unadmitted views stay at 0.0, so sum * inv_n equals the active-view mean
+            // with fixed tensor shape [self.views].
+            let e = self.exposure.clone();
+            let mean_e = e.clone().sum() * inv_n;
+            let mean_sq = e.square().sum() * inv_n;
+            add(mean_e.square() * 1.0 + mean_sq * 0.002);
         }
         if update_spatial && self.cfg.vignette {
             let centers = self.vignetting.clone().slice(s![.., 0..2]);
@@ -634,11 +697,36 @@ impl PpispModel {
             add((dk.square().mean() + dy.square().mean() + dx.square().mean()) * 1e-4);
         }
         if self.cfg.ccm {
-            let active = self.color.clone().slice(s![0..n, ..]);
-            let pinv = self.color_pinv.clone().autodiff();
-            let offsets = active.matmul(pinv); // [n, 8]
-            let mean_off = offsets.clone().mean_dim(0);
-            add(mean_off.square().mean() * 1.0 + offsets.square().mean() * 0.002);
+            // Fixed-shape, GEMM-free 4x(2x2) block-diagonal ZCA transform on self.color [V, 8].
+            let c = self.color.clone();
+            let mut sum_mean_sq: Option<Tensor<1>> = None;
+            let mut sum_l2: Option<Tensor<1>> = None;
+            for blk in 0..4 {
+                let i0 = blk * 2;
+                let i1 = i0 + 1;
+                let a = COLOR_PINV_8X8[i0][i0];
+                let b = COLOR_PINV_8X8[i0][i1];
+                let d = COLOR_PINV_8X8[i1][i1];
+                let c0 = c.clone().slice(s![.., i0..i0 + 1]);
+                let c1 = c.clone().slice(s![.., i1..i1 + 1]);
+                let o0 = c0.clone() * a + c1.clone() * b;
+                let o1 = c0 * b + c1 * d;
+                let m0 = o0.clone().sum() * inv_n;
+                let m1 = o1.clone().sum() * inv_n;
+                let ms = m0.square() + m1.square();
+                let l2 = (o0.square().sum() + o1.square().sum()) * inv_n;
+                sum_mean_sq = Some(match sum_mean_sq {
+                    Some(acc) => acc + ms,
+                    None => ms,
+                });
+                sum_l2 = Some(match sum_l2 {
+                    Some(acc) => acc + l2,
+                    None => l2,
+                });
+            }
+            if let (Some(ms), Some(l2)) = (sum_mean_sq, sum_l2) {
+                add(ms * (1.0 / 8.0) + l2 * (0.002 / 8.0));
+            }
         }
         if self.cfg.crf {
             let mean_ch = self.crf.clone().mean_dim(0);
@@ -773,7 +861,6 @@ impl PpispModel {
             flat_grid: self.flat_grid.clone().without_autodiff(),
             color: self.color.clone().without_autodiff(),
             crf: self.crf.clone().without_autodiff(),
-            color_pinv: self.color_pinv.clone(),
             spatial: self.spatial.clone(),
             cached_vw: self.cached_vw.clone(),
             opt_exp: self.opt_exp.clone_detached(),
@@ -791,150 +878,4 @@ impl PpispModel {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use burn::tensor::TensorData;
-
-    #[test]
-    fn ppisp_full_init_is_near_identity() {
-        let device: Device = burn::backend::wgpu::WgpuDevice::default().into();
-        let mut model = PpispModel::new(
-            4,
-            PpispConfig::full(true),
-            Some((32, 32)),
-            Some((16.0, 16.0)),
-            &device,
-        );
-        let mut data = Vec::with_capacity(32 * 32 * 3);
-        for y in 0..32 {
-            for x in 0..32 {
-                data.push(0.15 + 0.7 * (x as f32 / 31.0));
-                data.push(0.2 + 0.6 * (y as f32 / 31.0));
-                data.push(0.35);
-            }
-        }
-        let img = Tensor::<3>::from_data(TensorData::new(data.clone(), [32, 32, 3]), &device);
-        let out_train = model
-            .apply_to_render_cached(img.clone(), 0, true)
-            .without_autodiff()
-            .into_data()
-            .try_into_vec::<f32>()
-            .unwrap();
-        let out_eval = model
-            .eval_render_aligned(img)
-            .into_data()
-            .try_into_vec::<f32>()
-            .unwrap();
-        let max_err_train = data
-            .iter()
-            .zip(out_train.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        let max_err_eval = data
-            .iter()
-            .zip(out_eval.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(max_err_train < 2e-3, "train identity err={max_err_train}");
-        assert!(max_err_eval < 2e-3, "eval identity err={max_err_eval}");
-    }
-
-    #[test]
-    fn gofish_rim_is_unit_inside_inner_half_and_monotone_outside() {
-        let device: Device = burn::backend::wgpu::WgpuDevice::default().into();
-        let cfg = PpispConfig {
-            rim_falloff: true,
-            ..PpispConfig::default()
-        };
-        let mut model = PpispModel::new(2, cfg, Some((64, 64)), Some((32.0, 32.0)), &device);
-        // Set strong positive rim decrements so outer half darkens monotonically.
-        model.rim_knots =
-            Tensor::<1>::full([RIM_KNOTS], 0.5, &device.clone().autodiff()).require_grad();
-        let white = Tensor::<3>::ones([64, 64, 3], &device);
-        let out = model
-            .eval_render_aligned(white)
-            .into_data()
-            .try_into_vec::<f32>()
-            .unwrap();
-        // Center pixel (32, 32) is strictly inside rho <= 0.5 -> must be ~1.0.
-        let center = out[(32 * 64 + 32) * 3];
-        // Mid-rim pixel (32, 58) is outside rho > 0.5 -> strictly < center.
-        let mid = out[(32 * 64 + 58) * 3];
-        // Corner pixel (0, 0) is at rho = 1.0 -> strictly < mid.
-        let corner = out[0];
-        assert!(center > 0.999, "inner half must stay unit, got {center}");
-        assert!(
-            mid < center - 0.05,
-            "outer rim should darken: mid={mid}, center={center}"
-        );
-        assert!(
-            corner < mid - 0.05,
-            "corner should be darker than mid: corner={corner}, mid={mid}"
-        );
-    }
-
-    #[test]
-    fn ppisp_all_stages_receive_gradients_and_controller_distills() {
-        let device: Device = burn::backend::wgpu::WgpuDevice::default().into();
-        let mut model = PpispModel::new(
-            2,
-            PpispConfig::full(true),
-            Some((32, 32)),
-            Some((16.0, 16.0)),
-            &device,
-        );
-        let mut inp = Vec::with_capacity(32 * 32 * 3);
-        let mut tgt = Vec::with_capacity(32 * 32 * 3);
-        for y in 0..32 {
-            for x in 0..32 {
-                let r = 0.2 + 0.5 * (x as f32 / 31.0);
-                let g = 0.25 + 0.4 * (y as f32 / 31.0);
-                let b = 0.3;
-                inp.extend_from_slice(&[r, g, b]);
-                // Synthetic target with warmer white balance, +0.3 EV, and darker rim
-                let rho = ((x as f32 - 16.0).hypot(y as f32 - 16.0)) / 22.63;
-                let vig = (1.0 - 0.4 * rho * rho).clamp(0.1, 1.0);
-                tgt.extend_from_slice(&[
-                    (r * 1.25 * vig).powf(0.85).clamp(0.0, 1.0),
-                    (g * 1.08 * vig).powf(0.90).clamp(0.0, 1.0),
-                    (b * 0.85 * vig).powf(0.95).clamp(0.0, 1.0),
-                ]);
-            }
-        }
-        let img = Tensor::<3>::from_data(TensorData::new(inp, [32, 32, 3]), &device);
-        let target = Tensor::<3>::from_data(TensorData::new(tgt, [32, 32, 3]), &device).autodiff();
-        let mut first_loss = 0.0f32;
-        let mut last_loss = 0.0f32;
-        for step in 0..40 {
-            let pred = model.apply_to_render_cached(img.clone(), 0, true);
-            let mut loss = (pred - target.clone()).square().mean();
-            if let Some(reg) = model.regularization_for_step(1, true) {
-                loss = loss + reg * 1e-3;
-            }
-            let val = loss.clone().without_autodiff().into_scalar::<f32>();
-            if step == 0 {
-                first_loss = val;
-            }
-            last_loss = val;
-            let mut grads = loss.backward();
-            model.step_optimizer(&mut grads, 10.0);
-            if step >= 15 {
-                model.distill_controller(&img, 0);
-            }
-        }
-        assert!(
-            last_loss < first_loss * 0.25,
-            "PPISP should reduce synthetic colour loss: {first_loss} -> {last_loss}"
-        );
-        // Verify controller learned non-zero exposure prediction after distillation.
-        let ctrl = model.controller.as_ref().unwrap();
-        assert!(ctrl.trained_steps >= 20);
-        let cache = model.spatial.as_ref().unwrap();
-        let (e_pred, _) = ctrl.predict_detached(&img, cache);
-        let e_val = e_pred.into_data().try_into_vec::<f32>().unwrap()[0];
-        assert!(
-            e_val.abs() > 1e-3,
-            "distilled controller should predict non-zero exposure, got {e_val}"
-        );
-    }
-}
+mod tests;
