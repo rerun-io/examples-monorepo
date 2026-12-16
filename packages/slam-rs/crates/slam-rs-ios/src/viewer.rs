@@ -66,7 +66,7 @@ pub struct ViewerCatalogRequest {
     pub config: Option<String>,
     #[serde(default = "defaults::gpu_backend")]
     pub backend: String,
-    #[serde(default = "defaults::viewer_threads")]
+    #[serde(default = "defaults::threads")]
     pub threads: usize,
     #[serde(default)]
     pub pace_fps: Option<f64>,
@@ -116,7 +116,7 @@ struct LiveStartArgs {
     config: Option<String>,
     #[serde(default = "defaults::gpu_backend")]
     backend: String,
-    #[serde(default = "defaults::viewer_threads")]
+    #[serde(default = "defaults::threads")]
     threads: usize,
     #[serde(default)]
     quarter_turns: u8,

@@ -11,7 +11,7 @@ struct Launch {
     var imuNoise: [Double]? = nil
     var imuTimeShiftNs: Int64? = nil
     var backend = "gpu"
-    var threads = 2
+    var threads: Int? = nil
     var paceFps: Double? = nil
     var maxFrames: Int? = nil
     var config = "mono_phone_config.json"

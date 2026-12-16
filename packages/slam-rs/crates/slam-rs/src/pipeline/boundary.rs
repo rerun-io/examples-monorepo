@@ -113,7 +113,7 @@ impl Default for DivergenceLimits {
 }
 
 impl DivergenceLimits {
-    pub(super) fn handheld() -> Self {
+    pub fn handheld() -> Self {
         // A short moving start can hide a real bias. Allow three bootstrap
         // standard deviations before attributing the offset to divergence.
         let prior = kornia_staging_slam::init::inertial::InertialInitOptions::default();

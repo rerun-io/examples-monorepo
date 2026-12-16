@@ -30,9 +30,9 @@ final class Runner: ObservableObject {
         var request: [String: Any] = [
             "config": config?.path ?? docsConfig.path,
             "backend": launch.backend,
-            "threads": launch.threads,
             "out_csv": runDir.appendingPathComponent("poses.csv").path,
         ]
+        if let t = launch.threads { request["threads"] = t }
         if let url = launch.catalogUrl, let ds = launch.dataset, let seg = launch.segment {
             var cat: [String: Any] = [
                 "url": url,
@@ -52,7 +52,7 @@ final class Runner: ObservableObject {
         if let n = launch.maxFrames { request["max_frames"] = n }
         guard let data = try? JSONSerialization.data(withJSONObject: request), let json = String(data: data, encoding: .utf8) else { return }
         let thermalStart = Device.thermal()
-        log("SLAMIOS start target=\(label) backend=\(launch.backend) threads=\(launch.threads) pace=\(launch.paceFps.map { String($0) } ?? "max") metal_device=\"\(Device.gpuName())\" thermal=\(thermalStart)")
+        log("SLAMIOS start target=\(label) backend=\(launch.backend) threads=\(launch.threads.map(String.init) ?? "auto") pace=\(launch.paceFps.map { String($0) } ?? "max") metal_device=\"\(Device.gpuName())\" thermal=\(thermalStart)")
         running = true
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }

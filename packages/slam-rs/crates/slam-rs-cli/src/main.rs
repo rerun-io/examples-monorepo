@@ -87,7 +87,7 @@ enum Command {
         #[arg(long)]
         no_gba: bool,
         /// Frontend worker threads (any count gives the same trajectory, D31).
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = slam_rs::sched::default_estimator_threads())]
         threads: usize,
         /// Stop after this many framesets.
         #[arg(long)]
@@ -364,6 +364,14 @@ mod tests {
         };
         assert!(!no_gba(&[]));
         assert!(no_gba(&["--no-gba"]));
+    }
+
+    #[test]
+    fn replay_defaults_threads_to_sched_default() {
+        let Command::Replay { threads, .. } = parse_replay(&[]) else {
+            panic!("expected Replay command");
+        };
+        assert_eq!(threads, slam_rs::sched::default_estimator_threads());
     }
 
     #[test]

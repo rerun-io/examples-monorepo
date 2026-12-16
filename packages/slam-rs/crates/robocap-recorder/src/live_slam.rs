@@ -3,10 +3,14 @@ use anyhow::{Context, Result, ensure};
 use kornia_staging_sensors::imu::{GapPolicy, ImuCombiner, ImuCombinerConfig};
 use serde::{Deserialize, Serialize};
 use slam_rs::{
-    ImageView, Vio, VioStatus, calib::Calibration, config::VioConfig,
+    ImageView, Vio, VioStatus,
+    calib::Calibration,
+    config::VioConfig,
     frontend::flow::FrontendOptions,
+    live::{GuardedVio, Step, Tracked},
+    sched,
 };
-use std::{collections::VecDeque, time::Instant};
+use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImuChannel {
@@ -78,11 +82,10 @@ pub struct LiveSlamOptions {
 }
 
 pub struct LiveSlam {
-    vio: Vio<f32>,
+    vio: GuardedVio<f32>,
     resolution: [[u32; 2]; 4],
     frames: [VecDeque<Frame>; 4],
     imu: ImuCombiner,
-    last_imu: Option<i64>,
     last_frame: Option<i64>,
     updates: u64,
     profile: bool,
@@ -123,13 +126,13 @@ impl LiveSlam {
             config,
             calibration,
             FrontendOptions {
-                threads: 4,
+                threads: sched::default_estimator_threads(),
                 ..Default::default()
             },
             slam_rs::Backend::Cpu,
         )?;
         Ok(Self {
-            vio,
+            vio: GuardedVio::for_rig(vio),
             resolution,
             frames: std::array::from_fn(|_| VecDeque::new()),
             imu: ImuCombiner::new(ImuCombinerConfig {
@@ -137,7 +140,6 @@ impl LiveSlam {
                 max_queue_len: 512,
                 gap_policy: GapPolicy::Error,
             })?,
-            last_imu: None,
             last_frame: None,
             updates: 0,
             profile: options.profile,
@@ -207,9 +209,9 @@ impl LiveSlam {
             if dropped {
                 continue;
             }
-            // Interpolate accelerometer samples onto each gyro timestamp. Keep
-            // the bracketing sample, and only advance the estimator just past t.
-            while self.last_imu.is_none_or(|last| last <= t) {
+            // Interpolate accelerometer samples onto each gyro timestamp and feed
+            // strictly in order until the estimator covers frame timestamp `t`.
+            while !self.vio.vio().imu_covers_frame(t) {
                 let Some(sample) = self.imu.pop()? else {
                     return Ok(None);
                 };
@@ -218,7 +220,6 @@ impl LiveSlam {
                     sample.gyro.to_array(),
                     sample.accel.to_array(),
                 )?;
-                self.last_imu = Some(sample.timestamp_ns);
             }
             let frames = self
                 .frames
@@ -235,66 +236,91 @@ impl LiveSlam {
                     data: &f.pixels,
                 })
                 .collect::<Vec<_>>();
-            let start = Instant::now();
-            let result = self.vio.track(t, &views)?;
-            let processing_ms = start.elapsed().as_secs_f64() * 1000.0;
-            if self.profile {
-                let frontend = self.vio.frontend_timings();
-                let stages = self.vio.last_stats().map(|stats| &stats.timings);
-                eprintln!(
-                    "slam_profile={}",
-                    serde_json::json!({
-                        "timestamp_ns": t,
-                        "input_age_ms": (now_ns - t) as f64 / 1e6,
-                        "processing_ms": processing_ms,
-                        "took_keyframe": self.vio.last_stats().map(|s| s.took_keyframe),
-                        "pyramid_ns": frontend.flow.pyramid_ns,
-                        "detect_ns": frontend.flow.detect_ns,
-                        "track_ns": frontend.flow.track_ns,
-                        "stereo_ns": frontend.flow.stereo_ns,
-                        "imu_ns": frontend.imu_ns,
-                        "predict_ns": stages.map(|s| s.predict_ns),
-                        "keyframe_ns": stages.map(|s| s.keyframe_ns),
-                        "optimize_ns": stages.map(|s| s.optimize_ns),
-                        "linearize_ns": stages.map(|s| s.linearize_ns),
-                        "solver_ns": stages.map(|s| s.solver_ns),
-                        "back_substitution_ns": stages.map(|s| s.back_substitution_ns),
-                        "error_ns": stages.map(|s| s.error_ns),
-                        "marginalize_ns": stages.map(|s| s.marginalize_ns),
-                        "measure_ns": stages.map(|s| s.measure_ns),
-                    })
-                );
-            }
-            let landmarks = self.vio.last_stats().map_or(0, |s| s.num_landmarks);
-            let tracked_observations = self
-                .vio
-                .last_stats()
-                .map_or(0, |s| s.connected.iter().sum());
-            let optimization_started = self.vio.last_stats().is_some_and(|s| s.opt_started);
-            let supported = result.status == VioStatus::Tracking
-                && self.vio.last_stats().is_some_and(|s| s.visually_supported);
+            let step = self.vio.track(t, &views)?;
             self.last_frame = Some(t);
-            self.updates += 1;
-            return Ok(Some(SlamReport {
-                timestamp_ns: t,
-                pose: result
-                    .pose
-                    .filter(|_| supported)
-                    .map(|pose| pose.world_from_rig),
-                status: if result.status == VioStatus::NeedMoreImu {
-                    SlamStatus::WaitingForImu
-                } else if !supported {
-                    SlamStatus::NoVisualFeatures
-                } else {
-                    SlamStatus::TrackingProvisional
-                },
-                processing_ms,
-                latency_ms: (now_ns - t) as f64 / 1e6 + processing_ms,
-                landmarks,
-                tracked_observations,
-                optimization_started,
+            return Ok(Some(self.report_from_step(step, now_ns)));
+        }
+    }
+
+    /// Flush any pending lagged pose on stream shutdown.
+    pub fn flush(&mut self, now_ns: i64) -> Result<Option<SlamReport>> {
+        Ok(self
+            .vio
+            .flush()?
+            .map(|step| self.report_from_step(step, now_ns)))
+    }
+
+    fn report_from_step(&mut self, step: Step, now_ns: i64) -> SlamReport {
+        self.updates += 1;
+        match step {
+            Step::Reset { t_ns, reason } => SlamReport {
+                timestamp_ns: t_ns,
+                pose: None,
+                status: SlamStatus::Failed(format!("divergence reset: {reason}")),
+                processing_ms: 0.0,
+                latency_ms: (now_ns - t_ns) as f64 / 1e6,
+                landmarks: 0,
+                tracked_observations: 0,
+                optimization_started: false,
                 updates: self.updates,
-            }));
+            },
+            Step::Tracked(Tracked {
+                t_ns,
+                status,
+                pose,
+                track_ms: processing_ms,
+                num_landmarks: landmarks,
+                visually_supported,
+                opt_started: optimization_started,
+                connected_obs: tracked_observations,
+                ..
+            }) => {
+                if self.profile {
+                    let frontend = self.vio.vio().frontend_timings();
+                    let stages = self.vio.vio().last_stats().map(|stats| &stats.timings);
+                    eprintln!(
+                        "slam_profile={}",
+                        serde_json::json!({
+                            "timestamp_ns": t_ns,
+                            "input_age_ms": (now_ns - t_ns) as f64 / 1e6,
+                            "processing_ms": processing_ms,
+                            "took_keyframe": self.vio.vio().last_stats().map(|s| s.took_keyframe),
+                            "pyramid_ns": frontend.flow.pyramid_ns,
+                            "detect_ns": frontend.flow.detect_ns,
+                            "track_ns": frontend.flow.track_ns,
+                            "stereo_ns": frontend.flow.stereo_ns,
+                            "imu_ns": frontend.imu_ns,
+                            "predict_ns": stages.map(|s| s.predict_ns),
+                            "keyframe_ns": stages.map(|s| s.keyframe_ns),
+                            "optimize_ns": stages.map(|s| s.optimize_ns),
+                            "linearize_ns": stages.map(|s| s.linearize_ns),
+                            "solver_ns": stages.map(|s| s.solver_ns),
+                            "back_substitution_ns": stages.map(|s| s.back_substitution_ns),
+                            "error_ns": stages.map(|s| s.error_ns),
+                            "marginalize_ns": stages.map(|s| s.marginalize_ns),
+                            "measure_ns": stages.map(|s| s.measure_ns),
+                        })
+                    );
+                }
+                let supported = status == Some(VioStatus::Tracking) && visually_supported;
+                SlamReport {
+                    timestamp_ns: t_ns,
+                    pose: pose.filter(|_| supported).map(|p| p.world_from_rig),
+                    status: if status == Some(VioStatus::NeedMoreImu) {
+                        SlamStatus::WaitingForImu
+                    } else if !supported {
+                        SlamStatus::NoVisualFeatures
+                    } else {
+                        SlamStatus::TrackingProvisional
+                    },
+                    processing_ms,
+                    latency_ms: (now_ns - t_ns) as f64 / 1e6 + processing_ms,
+                    landmarks,
+                    tracked_observations,
+                    optimization_started,
+                    updates: self.updates,
+                }
+            }
         }
     }
 }
