@@ -1868,6 +1868,7 @@ xorg-libxrandr = "*"
 clang = "*"
 libudev = "257.*"
 libxkbcommon = "*"
+# cubecl-common (Brush 94ee1d8f) links gettid (glibc >= 2.30).
 sysroot_linux-aarch64 = ">=2.34"
 wayland = "*"
 xorg-libx11 = "*"

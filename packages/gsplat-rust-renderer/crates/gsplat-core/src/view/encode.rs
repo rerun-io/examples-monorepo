@@ -125,7 +125,7 @@ impl Uniforms {
                 kind: camera.model.kind(),
                 padding: 0,
                 padding2: [0; 2],
-                half_max_render_fov: camera.half_max_render_fov(),
+                half_max_render_fov: camera.half_max_render_fov(radial_limit),
                 radial_limit,
                 padding3: [0.0; 2],
             },

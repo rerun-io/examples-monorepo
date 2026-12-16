@@ -46,6 +46,8 @@ def test_brush_recipe_revision() -> None:
         "patches/09-brush-94ee1d8f-ssim-backward-2x.patch",
         "patches/10-brush-94ee1d8f-sampled-image-pass.patch",
     ]
+    assert recipe.source.patches == sorted(recipe.source.patches)
+    assert sorted(f"patches/{p.name}" for p in (source / "patches").glob("*.patch")) == recipe.source.patches
     for patch_rel in recipe.source.patches:
         assert (source / patch_rel).is_file()
 

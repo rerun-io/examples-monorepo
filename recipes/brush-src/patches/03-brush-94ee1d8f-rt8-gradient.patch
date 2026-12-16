@@ -1,4 +1,4 @@
-Subject: [PATCH 2/2] Differentiate the RT8 mean and covariance separately
+Subject: [PATCH] Differentiate the RT8 mean and covariance separately
 
 After the cull fix, render the K1 X5 ray at (1271.2, 9.7) at range
 3 m as in brush_projection_and_backward. The red-channel derivative

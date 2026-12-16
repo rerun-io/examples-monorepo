@@ -45,6 +45,8 @@ def test_rust_gpu_dependency_pins() -> None:
     pins: dict[str, str] = {
         "burn": "bb4d9ddd57e5c4905061d8fe3c25d84e9811613b",
         "cubecl": "303a491e6901907e5310fb84fb67b42d287630fd",
+        "wgpu": "de4d137a5303486913156e094ccf68491fe745af",
+        "naga": "de4d137a5303486913156e094ccf68491fe745af",
     }
     seen: set[str] = set()
     for package in lock.package:
