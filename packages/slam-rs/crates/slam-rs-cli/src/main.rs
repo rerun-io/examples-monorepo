@@ -6,10 +6,10 @@
 
 mod replay;
 use replay::replay;
-#[cfg(all(test, feature = "catalog"))]
-use slam_rs::replay::read_imu;
 #[cfg(feature = "catalog")]
-use slam_rs::replay::{Clip, PixelSource};
+use slam_rs::replay::PixelSource;
+#[cfg(all(test, feature = "catalog"))]
+use slam_rs::replay::{Clip, read_imu};
 use slam_rs::replay::{ReplayInput, load_clip, read_frame_extrinsics, write_clip};
 
 #[cfg(feature = "catalog")]
