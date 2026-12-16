@@ -5,7 +5,7 @@ use crate::{
     dataset::{DatasetManifest, LoadedFrame, mat4_from_row_major},
 };
 use brush_render::{kernels::camera_model::CameraModel, sh::rgb_to_sh};
-use rand::Rng;
+use rand::{Rng, RngExt};
 
 use glam::{Mat4, Quat, Vec2, Vec3};
 use std::collections::HashSet;
@@ -115,97 +115,154 @@ pub(crate) fn seed(
     limit: usize,
     rng: &mut impl Rng,
 ) -> Vec<Seed> {
-    seed_with_stride(m, f, render, grid, limit, 1, rng)
+    let rays = SeedRays::new(m, 1);
+    seed_with_stride_and_mask(
+        &rays,
+        f,
+        render.map(|p| (p, f.width, f.height)),
+        None,
+        grid,
+        limit,
+        rng,
+    )
 }
 
-pub(crate) fn seed_with_stride(
-    m: &DatasetManifest,
-    f: &LoadedFrame,
-    render: Option<&[f32]>,
-    grid: &mut Occupancy,
-    limit: usize,
-    stride: usize,
-    rng: &mut impl Rng,
-) -> Vec<Seed> {
-    seed_with_stride_and_mask(m, f, render, None, grid, limit, stride, rng)
+struct Ray {
+    depth_index: usize,
+    direction: Vec3,
+    rgb_index: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct SeedRays {
+    rays: Vec<Ray>,
+    rgb: Lens,
+    translation: Vec3,
+    focal: f32,
+}
+
+impl SeedRays {
+    pub(crate) fn new(m: &DatasetManifest, stride: usize) -> Self {
+        let rgb = Lens {
+            focal: Vec2::new(m.fx as f32, m.fy as f32),
+            center: Vec2::new(m.cx as f32, m.cy as f32),
+            model: build_brush_camera(m, Vec3::ZERO, Quat::IDENTITY).camera_model,
+        };
+        let (depth, extrinsics) = if let Some(d) = &m.depth_camera {
+            // DepthCameraSpec carries no separate distortion coefficients.
+            let mut spec = m.clone();
+            spec.camera_model = d.camera_model;
+            (
+                Lens {
+                    focal: Vec2::new(d.fx as f32, d.fy as f32),
+                    center: Vec2::new(d.cx as f32, d.cy as f32),
+                    model: build_brush_camera(&spec, Vec3::ZERO, Quat::IDENTITY).camera_model,
+                },
+                mat4_from_row_major(&d.cam_t_depth_cam),
+            )
+        } else {
+            (rgb, Mat4::IDENTITY)
+        };
+
+        let translation = extrinsics.w_axis.truncate();
+        let (w, h) = m
+            .depth_camera
+            .as_ref()
+            .map_or((m.width, m.height), |d| (d.width, d.height));
+        let stride = stride.max(1);
+        let mut rays = Vec::new();
+        for y in (0..h).step_by(stride) {
+            for x in (0..w).step_by(stride) {
+                let Some(ray) = depth.unproject(Vec2::new(x as f32, y as f32), 1.) else {
+                    continue;
+                };
+                let direction = extrinsics.transform_vector3(ray);
+                let depth_index = (y * w + x) as usize;
+                // With coincident optical centers projection is independent of depth.
+                let rgb_index = if m.depth_camera.is_some() && translation == Vec3::ZERO {
+                    let Some(i) = rgb.project(direction, m.width, m.height) else {
+                        continue;
+                    };
+                    i
+                } else {
+                    depth_index
+                };
+                rays.push(Ray {
+                    depth_index,
+                    direction,
+                    rgb_index,
+                });
+            }
+        }
+        Self {
+            rays,
+            rgb,
+            translation,
+            focal: depth.focal.x,
+        }
+    }
+
+    fn samples<'a>(
+        &'a self,
+        f: &'a LoadedFrame,
+        mask: Option<&'a [u8]>,
+    ) -> impl Iterator<Item = (usize, Vec3, f32)> + 'a {
+        self.rays.iter().filter_map(move |r| {
+            let z = f.depth_m[r.depth_index];
+            if !(z > 0. && z.is_finite()) {
+                return None;
+            }
+            let cam = r.direction * z + self.translation;
+            if !cam.is_finite() || cam.z <= 0. {
+                return None;
+            }
+            let i = if self.translation == Vec3::ZERO {
+                r.rgb_index
+            } else {
+                self.rgb.project(cam, f.width, f.height)?
+            };
+            if mask.is_some_and(|m| m[i] == 0) {
+                return None;
+            }
+            Some((i, cam, z))
+        })
+    }
+}
+
+impl Lens {
+    fn project(self, cam: Vec3, w: u32, h: u32) -> Option<usize> {
+        let xy = (self.center + self.focal * self.distort(cam.truncate() / cam.z)).round();
+        if cam.z <= 0.
+            || !xy.is_finite()
+            || xy.min_element() < 0.
+            || xy.x >= w as f32
+            || xy.y >= h as f32
+        {
+            return None;
+        }
+        Some((xy.y as u32 * w + xy.x as u32) as usize)
+    }
+}
+
 pub(crate) fn seed_with_stride_and_mask(
-    m: &DatasetManifest,
+    rays: &SeedRays,
     f: &LoadedFrame,
-    render: Option<&[f32]>,
+    render: Option<(&[f32], u32, u32)>,
     lens_mask: Option<&[u8]>,
     grid: &mut Occupancy,
     limit: usize,
-    stride: usize,
     rng: &mut impl Rng,
 ) -> Vec<Seed> {
-    let stride = stride.max(1);
-    let rgb = Lens {
-        focal: Vec2::new(m.fx as f32, m.fy as f32),
-        center: Vec2::new(m.cx as f32, m.cy as f32),
-        model: build_brush_camera(m, f.position, f.rotation).camera_model,
-    };
-    let (depth, extrinsics) = if let Some(d) = &m.depth_camera {
-        // DepthCameraSpec carries no separate distortion coefficients.
-        let mut spec = m.clone();
-        spec.camera_model = d.camera_model;
-        (
-            Lens {
-                focal: Vec2::new(d.fx as f32, d.fy as f32),
-                center: Vec2::new(d.cx as f32, d.cy as f32),
-                model: build_brush_camera(&spec, f.position, f.rotation).camera_model,
-            },
-            mat4_from_row_major(&d.cam_t_depth_cam),
-        )
-    } else {
-        (rgb, Mat4::IDENTITY)
-    };
-    let mut candidates = Vec::new();
-    let dw = f.depth_width as usize;
-    let dh = f.depth_height as usize;
-    for y in (0..dh).step_by(stride) {
-        let row_off = y * dw;
-        for x in (0..dw).step_by(stride) {
-            let i = row_off + x;
-            let z = f.depth_m[i];
-            if !(z > 0. && z.is_finite()) {
-                continue;
-            }
-            let uv = Vec2::new(x as f32, y as f32);
-        let Some(point) = depth.unproject(uv, z) else {
-            continue;
-        };
-        let cam = extrinsics.transform_point3(point);
-        if !cam.is_finite() || cam.z <= 0. {
-            continue;
-        }
-        let index = if m.depth_camera.is_none() {
-            i
-        } else {
-            let xy = (rgb.center + rgb.focal * rgb.distort(cam.truncate() / cam.z)).round();
-            if !xy.is_finite()
-                || xy.min_element() < 0.
-                || xy.x >= f.width as f32
-                || xy.y >= f.height as f32
-            {
-                continue;
-            }
-            (xy.y as u32 * f.width + xy.x as u32) as usize
-        };
-        if let Some(mask) = lens_mask
-            && mask[index] == 0
-        {
-            continue;
-        }
+    let mut candidates = Vec::with_capacity(rays.rays.len());
+    for (index, cam, z) in rays.samples(f, lens_mask) {
         let color = Vec3::new(
             f.rgb[3 * index] as f32,
             f.rgb[3 * index + 1] as f32,
             f.rgb[3 * index + 2] as f32,
         ) / 255.;
-        let weight = render.map_or(1., |image| {
-            let pixel = &image[4 * index..];
+        let weight = render.map_or(1., |(image, w, h)| {
+            let x = index as u32 % f.width * w / f.width;
+            let y = index as u32 / f.width * h / f.height;
+            let pixel = &image[4 * (y * w + x) as usize..];
             let error = (Vec3::from_slice(pixel) - color).abs().element_sum() / 3.;
             error + if pixel[3] < 0.5 { 1. } else { 0. }
         });
@@ -214,94 +271,56 @@ pub(crate) fn seed_with_stride_and_mask(
         }
         // Exponential races sample without replacement proportional to error.
         let rank = -rng.random::<f32>().ln() / weight;
-            candidates.push((
-                rank,
-                Seed {
-                    mean: f.rotation * cam + f.position,
-                    dc: rgb_to_sh(color),
-                    log_scale: (1.5 * z / depth.focal.x).clamp(0.005, 0.25).ln(),
-                    anchor_id: f.record.frame_id,
-                },
-            ));
-        }
+
+        candidates.push((rank, cam, z, color));
     }
-    candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    candidates
-        .into_iter()
-        .map(|(_, s)| s)
-        .filter(|s| grid.insert(s.mean))
-        .take(limit)
-        .collect()
+    // Order only the prefix needed to fill the quota. Continue into the
+    // remainder when collisions reject too many of the best candidates.
+    let mut result = Vec::new();
+    let mut rest = candidates.as_mut_slice();
+    // Grow geometrically so a nearly occupied view cannot turn repeated
+    // partitioning of the tail into quadratic work.
+    let mut prefix_size = limit.saturating_mul(2).max(128);
+    while !rest.is_empty() && result.len() < limit {
+        let n = rest.len().min(prefix_size);
+        prefix_size = prefix_size.saturating_mul(2);
+        if n < rest.len() {
+            rest.select_nth_unstable_by(n, |a, b| a.0.total_cmp(&b.0));
+        }
+        let (prefix, tail) = rest.split_at_mut(n);
+        prefix.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        for &(_, cam, z, color) in prefix.iter() {
+            let mean = f.rotation * cam + f.position;
+            if grid.insert(mean) {
+                result.push(Seed {
+                    mean,
+                    dc: rgb_to_sh(color),
+                    log_scale: (1.5 * z / rays.focal).clamp(0.005, 0.25).ln(),
+                    anchor_id: f.record.frame_id,
+                });
+                if result.len() == limit {
+                    break;
+                }
+            }
+        }
+        rest = tail;
+    }
+    result
 }
 
 /// Warp rectified stereo depth into a raw-camera `[H * W]` inverse-depth (`1 / z`) map.
 /// Invalid or masked pixels carry `0.0`.
 pub(crate) fn warp_depth_to_raw_inv_depth(
-    m: &DatasetManifest,
+    rays: &SeedRays,
     f: &LoadedFrame,
     lens_mask: Option<&[u8]>,
 ) -> Vec<f32> {
-    let w = m.width as usize;
-    let h = m.height as usize;
+    let w = f.width as usize;
+    let h = f.height as usize;
     let mut inv_depth = vec![0.0_f32; w * h];
-    let rgb = Lens {
-        focal: Vec2::new(m.fx as f32, m.fy as f32),
-        center: Vec2::new(m.cx as f32, m.cy as f32),
-        model: build_brush_camera(m, f.position, f.rotation).camera_model,
-    };
-    let (depth, extrinsics) = if let Some(d) = &m.depth_camera {
-        let mut spec = m.clone();
-        spec.camera_model = d.camera_model;
-        (
-            Lens {
-                focal: Vec2::new(d.fx as f32, d.fy as f32),
-                center: Vec2::new(d.cx as f32, d.cy as f32),
-                model: build_brush_camera(&spec, f.position, f.rotation).camera_model,
-            },
-            mat4_from_row_major(&d.cam_t_depth_cam),
-        )
-    } else {
-        (rgb, Mat4::IDENTITY)
-    };
-    let dw = f.depth_width as usize;
-    let dh = f.depth_height as usize;
-    for y in 0..dh {
-        let row_off = y * dw;
-        for x in 0..dw {
-            let z = f.depth_m[row_off + x];
-            if !(z > 0.1 && z.is_finite()) {
-                continue;
-            }
-            let Some(point) = depth.unproject(Vec2::new(x as f32, y as f32), z) else {
-                continue;
-            };
-            let cam = extrinsics.transform_point3(point);
-            if !cam.is_finite() || cam.z <= 0.1 {
-                continue;
-            }
-            let index = if m.depth_camera.is_none() {
-                row_off + x
-            } else {
-                let xy = (rgb.center + rgb.focal * rgb.distort(cam.truncate() / cam.z)).round();
-                if !xy.is_finite()
-                    || xy.min_element() < 0.
-                    || xy.x >= m.width as f32
-                    || xy.y >= m.height as f32
-                {
-                    continue;
-                }
-                xy.y as usize * w + xy.x as usize
-            };
-            if let Some(mask) = lens_mask
-                && mask[index] == 0
-            {
-                continue;
-            }
-            let inv_z = 1.0 / cam.z;
-            // Keep nearest surface when multiple depth pixels project to the same raw pixel.
-            if inv_z > inv_depth[index] {
-                inv_depth[index] = inv_z;
-            }
+    for (index, cam, z) in rays.samples(f, lens_mask) {
+        if z > 0.1 && cam.z > 0.1 {
+            inv_depth[index] = f32::max(inv_depth[index], 1. / cam.z);
         }
     }
     inv_depth

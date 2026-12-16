@@ -52,7 +52,10 @@ pub fn log_frame_stream(
     trail: &[[f32; 3]],
     log_depth: bool,
 ) -> Result<()> {
-    rec.set_time("video_time", rerun::TimeCell::from_duration_nanos(elapsed_ns));
+    rec.set_time(
+        "video_time",
+        rerun::TimeCell::from_duration_nanos(elapsed_ns),
+    );
     rec.set_time_sequence("frame", f.record.seq_index as i64);
     rec.log(
         "world/camera",
@@ -121,6 +124,12 @@ pub fn log_frame_stream(
 
 /// Log only the growing splat map (`SogSplats3D` or raw `GaussianSplats3D`) + training scalars
 /// on the currently active Rerun timeline.
+pub(crate) struct SnapshotData {
+    transforms: Vec<f32>,
+    sh: Vec<f32>,
+    raw_opacities: Vec<f32>,
+}
+
 pub async fn log_splat_snapshot(
     rec: &RecordingStream,
     map: &Splats,
@@ -128,6 +137,10 @@ pub async fn log_splat_snapshot(
     steps: usize,
     sog: bool,
 ) -> Result<()> {
+    read_snapshot(map).await?.log(rec, step_ms, steps, sog)
+}
+
+pub(crate) async fn read_snapshot(map: &Splats) -> Result<SnapshotData> {
     let baked = map.clone().bake_min_scale();
     let transforms = baked
         .transforms
@@ -147,32 +160,53 @@ pub async fn log_splat_snapshot(
         .into_data_async()
         .await?
         .try_into_vec::<f32>()?;
-    let n = raw_opacities.len();
-    let mut means = Vec::with_capacity(3 * n);
-    let mut rotations = Vec::with_capacity(4 * n);
-    let mut log_scales = Vec::with_capacity(3 * n);
-    for t in transforms.chunks_exact(10) {
-        means.extend_from_slice(&t[0..3]);
-        rotations.extend_from_slice(&t[3..7]);
-        log_scales.extend_from_slice(&t[7..10]);
+    Ok(SnapshotData {
+        transforms,
+        sh,
+        raw_opacities,
+    })
+}
+
+impl SnapshotData {
+    pub(crate) fn log(
+        self,
+        rec: &RecordingStream,
+        step_ms: f64,
+        steps: usize,
+        sog: bool,
+    ) -> Result<()> {
+        let Self {
+            transforms,
+            sh,
+            raw_opacities,
+        } = self;
+        let n = raw_opacities.len();
+        let mut means = Vec::with_capacity(3 * n);
+        let mut rotations = Vec::with_capacity(4 * n);
+        let mut log_scales = Vec::with_capacity(3 * n);
+        for t in transforms.chunks_exact(10) {
+            means.extend_from_slice(&t[0..3]);
+            rotations.extend_from_slice(&t[3..7]);
+            log_scales.extend_from_slice(&t[7..10]);
+        }
+        let data = brush_serde::SplatData {
+            means,
+            rotations: Some(rotations),
+            log_scales: Some(log_scales),
+            sh_coeffs: Some(sh),
+            raw_opacities: Some(raw_opacities),
+        };
+        let scene = Scene::new(&data)?;
+        if sog {
+            log_splats_sog_at(rec, &scene, false)?;
+        } else {
+            log_splats_raw_gaussian_at(rec, &scene, false)?;
+        }
+        rec.log("training/splats", &Scalars::single(n as f64))?;
+        rec.log("training/step_ms", &Scalars::single(step_ms))?;
+        rec.log("training/steps", &Scalars::single(steps as f64))?;
+        Ok(())
     }
-    let data = brush_serde::SplatData {
-        means,
-        rotations: Some(rotations),
-        log_scales: Some(log_scales),
-        sh_coeffs: Some(sh),
-        raw_opacities: Some(raw_opacities),
-    };
-    let scene = Scene::new(&data)?;
-    if sog {
-        log_splats_sog_at(rec, &scene, false)?;
-    } else {
-        log_splats_raw_gaussian_at(rec, &scene, false)?;
-    }
-    rec.log("training/splats", &Scalars::single(n as f64))?;
-    rec.log("training/step_ms", &Scalars::single(step_ms))?;
-    rec.log("training/steps", &Scalars::single(steps as f64))?;
-    Ok(())
 }
 
 pub async fn snapshot(

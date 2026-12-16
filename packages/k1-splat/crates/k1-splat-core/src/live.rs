@@ -4,7 +4,8 @@ use crate::{
         DatasetManifest, FrameRecord, FrameSplit, LoadedFrame, load_frame, mat4_from_row_major,
     },
     incremental::{
-        Admission, IncrementalConfig, IncrementalTrainer, PoseRevisionStats, Run, save_map,
+        Admission, IncrementalConfig, IncrementalTrainer, PoseRevisionStats, Run, StageProfile,
+        save_map,
     },
     metrics::{EvalSensor, Evaluation},
     photometric::PhotometricModel,
@@ -12,9 +13,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use brush_render::gaussian_splats::Splats;
-use burn::tensor::Device;
+use burn::tensor::{Device, TensorData};
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -142,6 +144,8 @@ pub struct LiveConfig {
     pub eval_vignette: bool,
     pub rate_hz: Option<f64>,
     pub use_timestamps: bool,
+    /// Playback speed multiplier applied to capture timestamps / rate_hz (1.0 = 1x real time, 10.0 = 10x).
+    pub rate_scale: f64,
     pub min_batch_frames: usize,
     pub max_wait_ms: u64,
     pub checkpoint_every_secs: f64,
@@ -160,6 +164,7 @@ struct Arrival {
     arrival_instant: Instant,
     eval_at_arrival: Duration,
     frame: LoadedFrame,
+    packed: TensorData,
 }
 
 #[derive(Default)]
@@ -207,12 +212,20 @@ fn wait_for_capture(
     pool
 }
 
+#[derive(Default)]
+struct CaptureFlags {
+    ready: AtomicBool,
+    ended: AtomicBool,
+}
+
 fn produce(
     shared: Shared,
     root: PathBuf,
     records: Vec<(Duration, FrameRecord)>,
     start: Instant,
     loop_frame: Option<usize>,
+    mask: Option<Vec<u8>>,
+    flags: Arc<CaptureFlags>,
 ) {
     let n = records.len();
     for (i, (offset, record)) in records.into_iter().enumerate() {
@@ -227,6 +240,13 @@ fn produce(
                 return;
             }
         };
+        let packed = crate::incremental::pack_pixels(
+            &frame.rgb,
+            frame.width,
+            frame.height,
+            mask.as_deref()
+                .filter(|m| m.len() == (frame.width * frame.height) as usize),
+        );
         let mut pool = wait_for_capture(&shared, start, offset);
         // Fence the first post-loop arrival until all earlier batches are
         // admitted and both holdout evaluations have completed.
@@ -246,9 +266,12 @@ fn produce(
             arrival_instant,
             eval_at_arrival,
             frame,
+            packed,
         });
+        flags.ready.store(true, Ordering::Release);
         if i + 1 == n {
             pool.end = Some(arrival_instant);
+            flags.ended.store(true, Ordering::Release);
         }
         shared.1.notify_all();
     }
@@ -284,20 +307,16 @@ pub(crate) struct Stream {
     checkpoints: Vec<Checkpoint>,
     pub(crate) admitted: usize,
     pub(crate) inserting: bool,
-    completed_steps: usize,
-    step_seconds: f64,
+    flags: Arc<CaptureFlags>,
+    pending: Option<Snapshot>,
+    visible: Vec<Duration>,
+    start: Instant,
 }
 
 impl Stream {
     pub fn publish(&mut self, trainer: &IncrementalTrainer) -> Result<()> {
         let splats = trainer.splats()?;
-        splats.device().sync()?;
-        let pool = self.shared.0.lock().unwrap();
-        if pool.end.is_none() {
-            self.completed_steps = trainer.steps;
-            self.step_seconds = trainer.step_seconds;
-        }
-        if self.inserting {
+        if self.finished() || self.inserting {
             return Ok(());
         }
         // Extra candidates are private until the batch passes its budget prune.
@@ -305,21 +324,34 @@ impl Stream {
             return Ok(());
         }
 
-        pool.publish(
-            &mut self.published,
-            Snapshot {
-                splats: splats.clone(),
-                photometric: trainer.photometric().map(PhotometricModel::clone_detached),
-                ppisp: trainer.ppisp().map(PpispModel::clone_detached),
-                admitted: self.admitted,
-                steps: trainer.steps,
-            },
-        );
+        self.pending = Some(Snapshot {
+            splats: splats.clone(),
+            photometric: trainer.photometric().map(PhotometricModel::clone_detached),
+            ppisp: trainer.ppisp().map(PpispModel::clone_detached),
+            admitted: self.admitted,
+            steps: trainer.steps,
+        });
         Ok(())
     }
 
+    // Brush resolves all three parameter tensors and reads the GPU intersection
+    // count during the next render. Only that fence (or an explicit checkpoint
+    // or revision sync) can promote a staged snapshot before the last arrival.
+    pub fn complete_pending(&mut self) {
+        if let Some(snapshot) = self.pending.take() {
+            let pool = self.shared.0.lock().unwrap();
+            let elapsed = self.start.elapsed() - pool.eval;
+            self.visible.resize(snapshot.admitted, elapsed);
+            pool.publish(&mut self.published, snapshot);
+        }
+    }
+
+    pub fn capture_ready(&self) -> bool {
+        self.flags.ready.load(Ordering::Acquire)
+    }
+
     pub fn finished(&self) -> bool {
-        self.shared.0.lock().unwrap().end.is_some()
+        self.flags.ended.load(Ordering::Acquire)
     }
 }
 
@@ -359,9 +391,7 @@ async fn checkpoint(run: &mut Run<'_>, terminal: bool) -> Result<Option<Evaluati
             .filter(|_| stream.eval_vignette)
             .map(EvalSensor::Legacy)
     };
-    let save_dir = terminal
-        .then_some(stream.save_renders.as_deref())
-        .flatten();
+    let save_dir = terminal.then_some(stream.save_renders.as_deref()).flatten();
     let score = crate::metrics::evaluate_with_sensor(
         run.manifest,
         run.root,
@@ -393,9 +423,13 @@ async fn checkpoint(run: &mut Run<'_>, terminal: bool) -> Result<Option<Evaluati
     Ok(Some(score))
 }
 
-pub(crate) async fn checkpoint_if_due(run: &mut Run<'_>) -> Result<()> {
-    let stream = run.stream.as_ref().unwrap();
-    if run.elapsed() >= stream.next && stream.published.is_some() && !stream.finished() {
+async fn checkpoint_if_due(run: &mut Run<'_>, trainer: &IncrementalTrainer) -> Result<()> {
+    let elapsed = run.elapsed();
+    let stream = run.stream.as_mut().unwrap();
+    if elapsed >= stream.next && trainer.splats().is_ok() && !stream.finished() {
+        stream.publish(trainer)?;
+        trainer.splats()?.device().sync()?;
+        stream.complete_pending();
         checkpoint(run, false).await?;
     }
     Ok(())
@@ -449,6 +483,7 @@ async fn close_loop(
     };
     let stream = run.stream.as_mut().unwrap();
     stream.publish(trainer)?;
+    stream.complete_pending();
     let after = trainer.evaluate(m, run.root).await?;
     let mut pool = stream.shared.0.lock().unwrap();
     run.eval += start.elapsed();
@@ -510,7 +545,10 @@ pub struct LiveSummary {
     mode: &'static str,
     rate_hz: f64,
     use_timestamps: bool,
+    rate_scale: f64,
+    recording_duration_s: f64,
     stream_duration_s: f64,
+    effective_rtf: f64,
     warmup_secs: f64,
     train_wall_secs: f64,
     drain_secs: f64,
@@ -518,6 +556,7 @@ pub struct LiveSummary {
     total_train_steps: usize,
     sustained_steps_per_sec: f64,
     mean_step_ms: f64,
+    stage_profile: Option<StageProfile>,
     keyframe_latency_ms: LatencyStats,
     latency_breakdown_ms: LatencyBreakdown,
     loop_closure: Option<LoopClosureReport>,
@@ -585,15 +624,25 @@ pub async fn live(
         rate_hz.is_finite() && rate_hz > 0.,
         "positive finite rate required"
     );
+    ensure!(
+        opts.rate_scale.is_finite() && opts.rate_scale > 0.,
+        "positive finite rate_scale required"
+    );
+    let recording_duration_s = if use_timestamps {
+        records.last().unwrap().timestamp_ns.abs_diff(first) as f64 / 1e9
+    } else {
+        (records.len().saturating_sub(1)) as f64 / rate_hz
+    };
     let schedule = records
         .iter()
         .enumerate()
         .map(|(i, f)| {
-            let offset = if use_timestamps {
-                Duration::from_nanos(f.timestamp_ns.abs_diff(first))
+            let raw_s = if use_timestamps {
+                f.timestamp_ns.abs_diff(first) as f64 / 1e9
             } else {
-                Duration::try_from_secs_f64(i as f64 / rate_hz)?
+                i as f64 / rate_hz
             };
+            let offset = Duration::try_from_secs_f64(raw_s / opts.rate_scale)?;
             Ok((offset, (*f).clone()))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -601,10 +650,13 @@ pub async fn live(
     let shared = Shared::default();
     let tx = shared.clone();
     let dir = root.to_owned();
+    let flags = Arc::new(CaptureFlags::default());
+    let capture_flags = flags.clone();
+    let mask = trainer.lens_mask.clone();
     let start = Instant::now();
     let producer = thread::Builder::new()
         .name("capture".into())
-        .spawn(move || produce(tx, dir, schedule, start, loop_frame))?;
+        .spawn(move || produce(tx, dir, schedule, start, loop_frame, mask, capture_flags))?;
     let mut run = Run {
         manifest: m,
         root,
@@ -623,8 +675,10 @@ pub async fn live(
             checkpoints: vec![],
             admitted: 0,
             inserting: false,
-            completed_steps: 0,
-            step_seconds: 0.,
+            flags,
+            pending: None,
+            visible: vec![],
+            start,
         }),
     };
     let rec = crate::rerun_log::start_sinks(
@@ -632,18 +686,35 @@ pub async fn live(
         opts.connect_rrd.as_deref(),
         opts.z_up,
     )?;
+    let encoder = if let Some(rec) = rec.clone() {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<(crate::rerun_log::SnapshotData, i64, i64, f64, usize)>(1);
+        let sog = opts.sog_rrd;
+        let worker =
+            thread::Builder::new()
+                .name("splat-encoder".into())
+                .spawn(move || -> Result<()> {
+                    while let Some((data, ns, frame, ms, steps)) = rx.blocking_recv() {
+                        // Rerun timelines are thread-local.
+                        rec.set_time("video_time", rerun::TimeCell::from_duration_nanos(ns));
+                        rec.set_time_sequence("frame", frame);
+                        data.log(&rec, ms, steps, sog)?;
+                    }
+                    Ok(())
+                })?;
+        Some((tx, worker))
+    } else {
+        None
+    };
     let mut trail: Vec<[f32; 3]> = Vec::new();
     let mut last_sog_at: Option<Duration> = None;
-    let first_ts_ns = m
-        .train_records()
-        .first()
-        .map_or(0, |r| r.timestamp_ns);
+    let first_ts_ns = m.train_records().first().map_or(0, |r| r.timestamp_ns);
     let mut last_batch = Duration::ZERO;
     let mut latencies = Vec::new();
     let mut revisions = Vec::new();
     let mut loop_closure = None;
     let stream_duration_s = loop {
-        checkpoint_if_due(&mut run).await?;
+        checkpoint_if_due(&mut run, &trainer).await?;
         let batch = {
             let mut pool = shared.0.lock().unwrap();
             if let Some(error) = pool.error.take() {
@@ -668,6 +739,12 @@ pub async fn live(
                 );
                 continue;
             }
+            run.stream
+                .as_ref()
+                .unwrap()
+                .flags
+                .ready
+                .store(false, Ordering::Release);
             let age = run.elapsed() - last_batch;
             if ready(
                 pool.pending.len(),
@@ -677,7 +754,16 @@ pub async fn live(
                 pool.end.is_some() || pool.at_loop,
             ) {
                 last_batch = run.elapsed();
-                std::mem::take(&mut pool.pending)
+                // Apply each causal revision before admitting any later frames.
+                let n = scheduled_revisions
+                    .get(next_revision_idx)
+                    .and_then(|ev| {
+                        pool.pending
+                            .iter()
+                            .position(|a| a.frame.record.frame_id >= ev.at_frame_id)
+                    })
+                    .map_or(pool.pending.len(), |i| i + 1);
+                pool.pending.drain(..n).collect::<Vec<_>>()
             } else if trainer.splats().is_err() {
                 let wait = if pool.pending.is_empty() {
                     Duration::from_secs(1)
@@ -691,12 +777,16 @@ pub async fn live(
             }
         };
         if batch.is_empty() {
-            trainer.refine(&mut run, 1).await?;
+            trainer.refine(&mut run, 8).await?;
             continue;
         }
+        let mut packed = Vec::with_capacity(batch.len());
         let (arrivals, mut frames): (Vec<_>, Vec<_>) = batch
             .into_iter()
-            .map(|a| (a.arrival_instant - start - a.eval_at_arrival, a.frame))
+            .map(|a| {
+                packed.push(a.packed);
+                (a.arrival_instant - start - a.eval_at_arrival, a.frame)
+            })
             .unzip();
         if let Some(d) = opts.synthetic_drift {
             for (j, f) in frames.iter_mut().enumerate() {
@@ -713,7 +803,7 @@ pub async fn live(
                 }
             }
         }
-        let timing = trainer.admit(&mut run, &frames).await?;
+        let timing = trainer.admit(&mut run, &frames, packed.into_iter()).await?;
         latencies.extend(arrivals.into_iter().map(|arrival| (arrival, timing)));
         if let Some(last_id) = frames.last().map(|f| f.record.frame_id) {
             while next_revision_idx < scheduled_revisions.len()
@@ -746,6 +836,7 @@ pub async fn live(
                     rev_apply_ms_total += stats.apply_ms;
                     if let Some(stream) = &mut run.stream {
                         stream.publish(&trainer)?;
+                        stream.complete_pending();
                     }
                 }
             }
@@ -766,11 +857,6 @@ pub async fn live(
                 || last_sog_at.is_none_or(|prev| {
                     now_elapsed.saturating_sub(prev).as_secs_f64() >= opts.snapshot_every_secs
                 });
-            let before = Instant::now();
-            if do_splat {
-                let mut pool = shared.0.lock().unwrap();
-                pool.paused = true;
-            }
             crate::rerun_log::log_frame_stream(
                 stream_rec,
                 m,
@@ -779,39 +865,52 @@ pub async fn live(
                 &trail,
                 opts.log_depth,
             )?;
-            if do_splat {
-                let step_ms = trainer.step_seconds * 1000. / trainer.steps.max(1) as f64;
-                crate::rerun_log::log_splat_snapshot(
-                    stream_rec,
-                    splats,
+            if do_splat
+                && let Some((tx, _)) = &encoder
+                && let Ok(slot) = tx.try_reserve()
+            {
+                let data = crate::rerun_log::read_snapshot(splats).await?;
+                let step_ms = run.elapsed().as_secs_f64() * 1000. / trainer.steps.max(1) as f64;
+                slot.send((
+                    data,
+                    elapsed_ns,
+                    last_frame.record.seq_index as i64,
                     step_ms,
                     trainer.steps,
-                    opts.sog_rrd,
-                )
-                .await?;
+                ));
                 last_sog_at = Some(now_elapsed);
-                let mut pool = shared.0.lock().unwrap();
-                run.eval += before.elapsed();
-                pool.eval = run.eval;
-                pool.paused = false;
-                shared.1.notify_all();
             }
         }
     };
     // Pending insertions contribute latency only. Final scoring and PLY use
     // the immutable map published at the last capture, even if a step straddled it.
+    trainer.splats()?.device().sync()?;
+    let stream = run.stream.as_mut().unwrap();
+    stream.complete_pending();
+    stream
+        .visible
+        .resize(latencies.len(), start.elapsed() - run.eval);
+    for ((_, timing), &visible) in latencies.iter_mut().zip(&stream.visible) {
+        timing.visible = visible.max(timing.visible);
+    }
     let drain_secs = run.elapsed().as_secs_f64() - stream_duration_s;
     let score = checkpoint(&mut run, true).await?.unwrap();
     let stream = run.stream.as_mut().unwrap();
     let snapshot = stream.published.take().unwrap();
     let gaussians = snapshot.splats.num_splats();
+    if let Some((tx, worker)) = encoder {
+        drop(tx);
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("snapshot encoder panicked"))??;
+    }
     if let Some(stream_rec) = rec {
-        let step_ms = trainer.step_seconds * 1000. / trainer.steps.max(1) as f64;
+        let step_ms = stream_duration_s * 1000. / snapshot.steps.max(1) as f64;
         crate::rerun_log::log_splat_snapshot(
             &stream_rec,
             &snapshot.splats,
             step_ms,
-            trainer.steps,
+            snapshot.steps,
             opts.sog_rrd,
         )
         .await?;
@@ -830,10 +929,11 @@ pub async fn live(
         while extra_start.elapsed().as_secs_f64() < opts.extra_train_secs {
             trainer.refine(&mut run, 1).await?;
         }
-        extra_elapsed_s = extra_start.elapsed().as_secs_f64();
+
         extra_train_steps = trainer.steps - steps_before;
         let extra_splats = trainer.splats()?;
         extra_splats.device().sync()?;
+        extra_elapsed_s = extra_start.elapsed().as_secs_f64();
         let extra_sensor = if let Some(p) = trainer.ppisp() {
             Some(EvalSensor::Ppisp(p))
         } else {
@@ -867,14 +967,22 @@ pub async fn live(
         mode: "live_stream",
         rate_hz,
         use_timestamps,
+        rate_scale: opts.rate_scale,
+        recording_duration_s,
         stream_duration_s,
+        effective_rtf: if stream_duration_s > 0.0 {
+            recording_duration_s / stream_duration_s
+        } else {
+            0.0
+        },
         train_wall_secs: stream_duration_s,
         warmup_secs,
         drain_secs,
         eval_secs: run.eval.as_secs_f64(),
-        total_train_steps: stream.completed_steps,
-        sustained_steps_per_sec: stream.completed_steps as f64 / stream_duration_s,
-        mean_step_ms: stream.step_seconds * 1000. / stream.completed_steps.max(1) as f64,
+        total_train_steps: snapshot.steps,
+        sustained_steps_per_sec: snapshot.steps as f64 / stream_duration_s,
+        mean_step_ms: stream_duration_s * 1000. / snapshot.steps.max(1) as f64,
+        stage_profile: trainer.stage_profile(),
         keyframe_latency_ms: latency_breakdown_ms.total_insert_to_visible_ms,
         latency_breakdown_ms,
         loop_closure,
