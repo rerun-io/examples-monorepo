@@ -21,6 +21,9 @@ pub struct CatalogStreamRequest {
     pub imu_time_shift_ns: Option<i64>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Video decoder preference: `"auto"` (VideoToolbox HW with `re_rav1d` SW fallback), `"hw"`, or `"sw"`.
+    #[serde(default)]
+    pub decoder: Option<String>,
 }
 
 fn one_u32() -> u32 {
@@ -81,6 +84,7 @@ pub fn load_catalog(request: &CatalogStreamRequest) -> Result<CatalogLoaded, Str
         read.codecs,
         resolution_wh.clone(),
         req.downscale,
+        request.decoder.as_deref().unwrap_or("auto"),
     )?;
     let input = ReplayInput {
         clip: Clip {

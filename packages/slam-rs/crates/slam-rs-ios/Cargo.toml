@@ -15,7 +15,7 @@ workspace = true
 [features]
 gpu-wgpu = ["slam-rs/gpu-wgpu"]
 backend = ["slam-rs/backend"]
-catalog = ["slam-rs/catalog", "dep:kornia-image", "dep:kornia-staging-imgproc"]
+catalog = ["slam-rs/catalog", "dep:kornia-image", "dep:kornia-staging-imgproc", "dep:re_rav1d"]
 catalog-cpu-decode = ["catalog", "dep:kornia-staging-io"]
 viewer = ["dep:rerun", "dep:libc", "dep:nalgebra"]
 
@@ -30,6 +30,7 @@ rerun = { workspace = true, optional = true, features = ["sdk", "server"] }
 kornia-image = { workspace = true, optional = true }
 kornia-staging-imgproc = { workspace = true, optional = true }
 kornia-staging-io = { workspace = true, features = ["decoder"], optional = true }
+re_rav1d = { version = "0.1.3", default-features = false, features = ["bitdepth_8"], optional = true }
 
 [target.'cfg(target_vendor = "apple")'.build-dependencies]
 cc.workspace = true

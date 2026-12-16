@@ -664,6 +664,79 @@ mod apple_vt {
     }
 }
 
+/// Pure-Rust `re_rav1d` AV1 software decoder (used as automatic fallback when VideoToolbox lacks AV1,
+/// e.g. on iOS Simulator, or when `decoder = "sw"` is requested for bit-exact parity checks).
+#[allow(dead_code)]
+struct Rav1dCameraDecoder {
+    decoder: re_rav1d::Decoder,
+    converter: LumaConverter,
+}
+
+#[allow(dead_code)]
+impl Rav1dCameraDecoder {
+    fn new(converter: LumaConverter) -> Result<Self, String> {
+        let mut settings = re_rav1d::Settings::new();
+        settings.set_n_threads(2);
+        settings.set_max_frame_delay(1);
+        let decoder = re_rav1d::Decoder::with_settings(&settings)
+            .map_err(|e| format!("re_rav1d open: {e:?}"))?;
+        Ok(Self { decoder, converter })
+    }
+
+    fn decode_one(&mut self, packet: &Packet, mut dst: Option<&mut [u8]>) -> Result<(), String> {
+        let data = packet.data.as_ref().to_vec();
+        let mut sent = false;
+        let mut got_picture = false;
+        while !got_picture {
+            if !sent {
+                match self
+                    .decoder
+                    .send_data(data.clone(), None, Some(packet.t), None)
+                {
+                    Ok(()) => sent = true,
+                    Err(re_rav1d::Error::Again) => {
+                        sent = true;
+                    }
+                    Err(e) => return Err(format!("re_rav1d send_data: {e:?}")),
+                }
+            } else {
+                match self.decoder.send_pending_data() {
+                    Ok(()) | Err(re_rav1d::Error::Again) => {}
+                    Err(e) => return Err(format!("re_rav1d send_pending_data: {e:?}")),
+                }
+            }
+            match self.decoder.get_picture() {
+                Ok(pic) => {
+                    if let Some(out) = dst.as_deref_mut() {
+                        let plane = pic.plane(re_rav1d::PlanarImageComponent::Y);
+                        let stride = pic.stride(re_rav1d::PlanarImageComponent::Y) as usize;
+                        let full_range =
+                            matches!(pic.color_range(), re_rav1d::pixel::YUVRange::Full);
+                        self.converter.convert_into(
+                            plane.as_ref(),
+                            pic.width() as usize,
+                            pic.height() as usize,
+                            stride,
+                            full_range,
+                            out,
+                        )?;
+                    }
+                    got_picture = true;
+                }
+                Err(re_rav1d::Error::Again) => {
+                    if sent {
+                        // A temporal unit with no visible output frame should not occur in Rerun VideoStream,
+                        // but avoid spinning indefinitely if one does.
+                        return Err("re_rav1d returned Again after full packet".into());
+                    }
+                }
+                Err(e) => return Err(format!("re_rav1d get_picture: {e:?}")),
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Bounded-memory streaming reader that feeds decoded framesets (`cam_0 || cam_1 || ...`) to `PixelSource::Stream`.
 pub struct ChannelReader {
     rx: Receiver<Result<Vec<u8>, String>>,
@@ -699,6 +772,7 @@ pub fn spawn_streaming_decoder(
     codecs: Vec<VideoCodec>,
     resolution_wh: Vec<(usize, usize)>,
     downscale: u32,
+    decoder_pref: &str,
 ) -> Result<ChannelReader, String> {
     if videos.len() != codecs.len() || videos.len() != resolution_wh.len() {
         return Err("camera metadata length mismatch".into());
@@ -719,19 +793,54 @@ pub fn spawn_streaming_decoder(
 
     #[cfg(target_vendor = "apple")]
     {
-        // Probe/create decoders upfront on the calling thread so unsupported codecs fail immediately with a clear error.
-        let mut decoders: Vec<apple_vt::VtCameraDecoder> = Vec::with_capacity(videos.len());
+        enum AppleCameraDecoder {
+            Vt(apple_vt::VtCameraDecoder),
+            SwAv1(Rav1dCameraDecoder),
+        }
+        impl AppleCameraDecoder {
+            fn decode_one(
+                &mut self,
+                packet: &Packet,
+                dst: Option<&mut [u8]>,
+            ) -> Result<(), String> {
+                match self {
+                    Self::Vt(d) => d.decode_one(packet, dst),
+                    Self::SwAv1(d) => d.decode_one(packet, dst),
+                }
+            }
+        }
+
+        let mut decoders: Vec<AppleCameraDecoder> = Vec::with_capacity(videos.len());
         for (cam, video) in videos.iter().enumerate() {
             let first = video
                 .first()
                 .ok_or_else(|| format!("camera {cam} has no video packets"))?;
-            let dec =
-                apple_vt::VtCameraDecoder::new(codecs[cam], first.data.as_ref(), converters[cam])?;
-            eprintln!(
-                "SLAMIOS catalog decoder cam={cam} codec={:?} vt_hw={}",
-                codecs[cam],
-                dec.using_hw()
-            );
+            let dec = if codecs[cam] == VideoCodec::Av1 && decoder_pref == "sw" {
+                eprintln!("SLAMIOS catalog decoder cam={cam} codec=Av1 backend=re_rav1d");
+                AppleCameraDecoder::SwAv1(Rav1dCameraDecoder::new(converters[cam])?)
+            } else {
+                match apple_vt::VtCameraDecoder::new(
+                    codecs[cam],
+                    first.data.as_ref(),
+                    converters[cam],
+                ) {
+                    Ok(vt) => {
+                        eprintln!(
+                            "SLAMIOS catalog decoder cam={cam} codec={:?} vt_hw={}",
+                            codecs[cam],
+                            vt.using_hw()
+                        );
+                        AppleCameraDecoder::Vt(vt)
+                    }
+                    Err(err) if codecs[cam] == VideoCodec::Av1 && decoder_pref != "hw" => {
+                        eprintln!(
+                            "SLAMIOS catalog decoder cam={cam} codec=Av1 vt_failed=({err}) fallback=re_rav1d"
+                        );
+                        AppleCameraDecoder::SwAv1(Rav1dCameraDecoder::new(converters[cam])?)
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
             decoders.push(dec);
         }
         let (tx, rx) = sync_channel::<Result<Vec<u8>, String>>(4);
@@ -786,6 +895,7 @@ pub fn spawn_streaming_decoder(
 
     #[cfg(all(not(target_vendor = "apple"), feature = "catalog-cpu-decode"))]
     {
+        let _ = decoder_pref;
         spawn_cpu_decoder(
             videos,
             framesets,
@@ -798,7 +908,14 @@ pub fn spawn_streaming_decoder(
 
     #[cfg(all(not(target_vendor = "apple"), not(feature = "catalog-cpu-decode")))]
     {
-        let _ = (videos, framesets, codecs, converters, frame_bytes);
+        let _ = (
+            videos,
+            framesets,
+            codecs,
+            converters,
+            frame_bytes,
+            decoder_pref,
+        );
         Err(
             "catalog video decoding requires Apple VideoToolbox or feature `catalog-cpu-decode`"
                 .into(),
