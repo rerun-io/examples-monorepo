@@ -160,21 +160,6 @@ impl<K: Copy + Eq> StreamDecoder<K> {
         })
     }
 
-    fn can_continue(&self) -> bool {
-        if self.av1.is_some() {
-            return true;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if self
-            .hevc
-            .as_ref()
-            .is_some_and(crate::hevc::HevcDecoder::is_active)
-        {
-            return true;
-        }
-        false
-    }
-
     pub fn last(&self) -> Option<&LumaFrame> {
         self.last.as_ref().map(|(_, f)| f.as_ref())
     }
@@ -208,7 +193,7 @@ impl<K: Copy + Eq> StreamDecoder<K> {
             if start == 0 || target - start + 1 >= MAX_GOP {
                 return Err(DecodeError::NoKeyframe(target - start + 1));
             }
-            if self.can_continue() && Some(samples[start - 1].key) == last_key {
+            if Some(samples[start - 1].key) == last_key {
                 break false;
             }
             start -= 1;
@@ -507,8 +492,6 @@ mod tests {
         );
 
         let mut dec = StreamDecoder::new(Codec::H265).unwrap();
-        // Sequential playback across 3 GOPs must reuse one persistent ffmpeg process and return
-        // each frame immediately (never one frame late).
         let mut first_pid = None;
         for (f, exp) in raw.iter().enumerate() {
             let frame = dec.frame(&samples, f).unwrap();
@@ -520,13 +503,13 @@ mod tests {
             assert_eq!(*first_pid.get_or_insert(pid), pid);
         }
 
-        // Forward seeks, repeated frames, and backwards scrubs across GOPs stay bit-exact with no lag.
         for t in [15, 16, 19, 23, 3, 3, 12, 0, 9, 8, 7, 23, 1] {
             let frame = dec.frame(&samples, t).unwrap();
             assert_eq!(&frame.data[..], raw[t].as_slice(), "seek frame {t}");
         }
+        assert_eq!(dec.hevc.as_ref().unwrap().spawns(), 1);
 
-        // Non-IDR IRAPs (open-gop CRA) restart cleanly on keyframe boundaries and backwards scrubs.
+        // Open-GOP CRA restarts cleanly on keyframe boundaries and backwards scrubs.
         let open_gop = encode_hevc_with(
             "gray",
             "64x64",
@@ -540,8 +523,7 @@ mod tests {
         }
         assert!(open_dec.hevc.as_ref().unwrap().spawns() > 1);
 
-        // Changing SPS dimensions restarts ffmpeg so the new Y4M header is parsed.
-        let spawns_before = dec.hevc.as_ref().unwrap().spawns();
+        // SPS dimension change restarts ffmpeg for the new Y4M header and reuses it after.
         let small_raw = [vec![42_u8; 32 * 32], vec![99_u8; 32 * 32]];
         let small_refs: Vec<&[u8]> = small_raw.iter().map(Vec::as_slice).collect();
         let small = encode_hevc_with(
@@ -550,20 +532,13 @@ mod tests {
             "bframes=0:keyint=2:open-gop=0:repeat-headers=1",
             &small_refs,
         );
-        let s0 = dec.frame(&small, 0).unwrap();
-        assert_eq!(
-            (s0.width, s0.height, &s0.data[..]),
-            (32, 32, &small_raw[0][..])
-        );
-        assert_eq!(dec.hevc.as_ref().unwrap().spawns(), spawns_before + 1);
-        let s1 = dec.frame(&small, 1).unwrap();
-        assert_eq!(
-            (s1.width, s1.height, &s1.data[..]),
-            (32, 32, &small_raw[1][..])
-        );
-        assert_eq!(dec.hevc.as_ref().unwrap().spawns(), spawns_before + 1);
+        for (i, exp) in small_raw.iter().enumerate() {
+            let f = dec.frame(&small, i).unwrap();
+            assert_eq!((f.width, f.height, &f.data[..]), (32, 32, exp.as_slice()));
+            assert_eq!(dec.hevc.as_ref().unwrap().spawns(), 2);
+        }
 
-        // A corrupt sample fails without leaving a broken process behind; the next valid seek recovers.
+        // Corrupt sample fails cleanly and the next valid seek recovers.
         let corrupt = [
             Sample {
                 key: 100,
@@ -575,8 +550,10 @@ mod tests {
             },
         ];
         assert!(dec.frame(&corrupt, 1).is_err());
-        let recovered = dec.frame(&samples, 10).unwrap();
-        assert_eq!(&recovered.data[..], raw[10].as_slice());
+        assert_eq!(
+            &dec.frame(&samples, 10).unwrap().data[..],
+            raw[10].as_slice()
+        );
 
         #[cfg(target_os = "linux")]
         {
