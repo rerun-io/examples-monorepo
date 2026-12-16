@@ -3,21 +3,34 @@
 # On Apple M4, a diagnostic version reduced the two-camera frontend seam from 10.81 to 3.34 ms. On RTX 5090 Vulkan, the stereo stage fell from 0.378 to 0.231 ms with byte-identical trajectories. These measurements motivate the notification protocol; they are not portable latency guarantees.
 # 
 # Test publication across the check/park boundary, parked shutdown draining, and eight concurrent producers. Extend the timeout only in these tests so polling cannot mask missing notifications.
+# Reduced server spin/yield budgets (8192/64 -> 64/0) now that wake_server() unparks directly,
+# preventing DSD-4-0 from burning a P-core during CPU estimator phases on Apple/mobile SoCs.
 
 diff --git a/src/device/handle/channel.rs b/src/device/handle/channel.rs
-index b5893c23..2221842c 100644
+index b5893c2..c703681 100644
 --- a/src/device/handle/channel.rs
 +++ b/src/device/handle/channel.rs
-@@ -848,11 +848,13 @@ mod custom_channel {
-     /// Gives a hot window to absorb back-to-back submits without any syscall.
-     const SPIN_BUDGET_SERVER: u32 = 8192;
+@@ -844,15 +844,20 @@ mod custom_channel {
+     /// Maximum number of [`Task`] that can be queued.
+     pub const CHANNEL_MAX_TASK: usize = 32;
+ 
+-    /// Number of `spin_loop` iterations before the server starts yielding.
+-    /// Gives a hot window to absorb back-to-back submits without any syscall.
+-    const SPIN_BUDGET_SERVER: u32 = 8192;
++    /// Number of `spin_loop` iterations before the server parks.
++    /// Direct `unpark()` wakes the server on batch publish/flush, so a brief
++    /// hot window absorbs back-to-back submits without burning a P-core during
++    /// CPU estimator phases on mobile/Apple Silicon.
++    const SPIN_BUDGET_SERVER: u32 = 64;
      /// Number of `thread::yield_now` calls after the spin budget is exhausted,
 -    /// before the server drops to sleeping.
-+    /// before the server parks.
-     const YIELD_BUDGET_SERVER: u32 = 64;
+-    const YIELD_BUDGET_SERVER: u32 = 64;
 -    /// Sleep duration once both the spin and yield budgets are exhausted.
 -    /// Bounds the wake-up latency from a fully idle state.
 -    const SLEEP_STEP_SERVER: Duration = Duration::from_micros(150);
++    /// before the server parks. Zero because `wake_server()` unparks directly
++    /// and `yield_now()` (`swtch_pri` on Darwin) contends with VIO workers.
++    const YIELD_BUDGET_SERVER: u32 = 0;
 +    /// Safety net for last-client drops, which do not send a notification.
 +    /// Published batches wake the server directly; this is not a polling interval
 +    /// on the submission path. Ten milliseconds bounds unattended teardown
@@ -26,7 +39,20 @@ index b5893c23..2221842c 100644
  
      /// The client has the buffer to fill plus we add a factor of two to account for the double
      /// buffering approach.
-@@ -911,6 +913,9 @@ mod custom_channel {
+@@ -861,10 +866,10 @@ mod custom_channel {
+     /// Number of `spin_loop` iterations on the client before yielding when the
+     /// queue is full. Longer than the server budget because a producer stall is
+     /// expected to resolve quickly (the server only needs to swap buffers).
+-    const SPIN_BUDGET_CLIENT: u32 = SPIN_BUDGET_SERVER * CLIENT_BUDGET_FACTOR;
++    const SPIN_BUDGET_CLIENT: u32 = 8192 * CLIENT_BUDGET_FACTOR;
+     /// Number of `thread::yield_now` calls on the client after the spin budget
+     /// is exhausted, before dropping to sleeping.
+-    const YIELD_BUDGET_CLIENT: u32 = YIELD_BUDGET_SERVER * CLIENT_BUDGET_FACTOR;
++    const YIELD_BUDGET_CLIENT: u32 = 64 * CLIENT_BUDGET_FACTOR;
+     /// Sleep duration on the client once both budgets are exhausted. Kept short
+     /// to avoid stalling the producer's critical path.
+     const SLEEP_STEP_CLIENT: Duration = Duration::from_micros(75);
+@@ -911,6 +916,9 @@ mod custom_channel {
                  })
                  .unwrap();
  
@@ -36,7 +62,7 @@ index b5893c23..2221842c 100644
              (Self { state }, thread)
          }
  
-@@ -919,6 +924,7 @@ mod custom_channel {
+@@ -919,6 +927,7 @@ mod custom_channel {
          /// server keeps draining until the last one is gone.
          pub fn request_shutdown(&self) {
              self.state.shutdown.store(true, Ordering::Release);
@@ -44,7 +70,7 @@ index b5893c23..2221842c 100644
          }
  
          /// Atomically reserves a slot in the buffer and writes the task.
-@@ -940,7 +946,10 @@ mod custom_channel {
+@@ -940,7 +949,10 @@ mod custom_channel {
                  }
  
                  self.state.init_task_at(index, func);
@@ -56,7 +82,7 @@ index b5893c23..2221842c 100644
                  return Ok(());
              }
          }
-@@ -948,6 +957,7 @@ mod custom_channel {
+@@ -948,6 +960,7 @@ mod custom_channel {
          /// Forces a flush by filling the remaining buffer with no-op tasks.
          pub fn flush(&self) {
              self.state.pad_with_noops();
@@ -64,7 +90,7 @@ index b5893c23..2221842c 100644
          }
      }
  
-@@ -957,6 +967,8 @@ mod custom_channel {
+@@ -957,6 +970,8 @@ mod custom_channel {
          /// Written by the server thread (Release) after swapping buffers,
          /// read by client threads (Acquire) before writing tasks.
          queue_ptr: AtomicPtr<Task>,
@@ -73,7 +99,7 @@ index b5893c23..2221842c 100644
          /// Next available index for writing.
          available_index: AtomicU32,
          /// Number of tasks successfully written and ready for processing.
-@@ -969,6 +981,14 @@ mod custom_channel {
+@@ -969,6 +984,14 @@ mod custom_channel {
      }
  
      impl State {
@@ -88,7 +114,7 @@ index b5893c23..2221842c 100644
          /// Fills the rest of the current queue with no-op tasks so a partially
          /// filled buffer reaches [`CHANNEL_MAX_TASK`] and the server swaps it in.
          ///
-@@ -1046,6 +1066,10 @@ mod custom_channel {
+@@ -1046,6 +1069,10 @@ mod custom_channel {
          client_buf: usize,
          buffers: [TaskBuffer; 2],
          ready_to_execute: bool,
@@ -99,7 +125,7 @@ index b5893c23..2221842c 100644
      }
  
      impl Server {
-@@ -1054,6 +1078,7 @@ mod custom_channel {
+@@ -1054,6 +1081,7 @@ mod custom_channel {
  
              let state = Arc::new(State {
                  queue_ptr: AtomicPtr::new(buffers[0].tasks.as_mut_ptr()),
@@ -107,7 +133,7 @@ index b5893c23..2221842c 100644
                  available_index: AtomicU32::new(0),
                  enqueued_count: AtomicU32::new(0),
                  shutdown: AtomicBool::new(false),
-@@ -1065,6 +1090,10 @@ mod custom_channel {
+@@ -1065,6 +1093,10 @@ mod custom_channel {
                  client_buf: 0,
                  buffers,
                  ready_to_execute: false,
@@ -118,7 +144,7 @@ index b5893c23..2221842c 100644
              }
          }
  
-@@ -1098,10 +1127,27 @@ mod custom_channel {
+@@ -1098,10 +1130,27 @@ mod custom_channel {
                      {
                          return;
                      }
@@ -147,7 +173,7 @@ index b5893c23..2221842c 100644
                      }
                  }
                  idle_count = idle_count.saturating_add(1);
-@@ -1172,6 +1218,124 @@ mod custom_channel {
+@@ -1172,6 +1221,124 @@ mod custom_channel {
              self.state.available_index.store(0, Ordering::SeqCst);
          }
      }
@@ -272,6 +298,3 @@ index b5893c23..2221842c 100644
  }
  
  #[cfg(test)]
--- 
-2.55.0
-
