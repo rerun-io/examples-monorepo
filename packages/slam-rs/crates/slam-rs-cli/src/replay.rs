@@ -5,8 +5,7 @@ use slam_rs::backend::{BackendCounters, LoopCounts, MapResult};
 use slam_rs::config::VioConfig;
 use slam_rs::live::Quantiles;
 use slam_rs::replay::{
-    DriftStats, PublishedPoses, ReplayAnchor, ReplayInput, ReplayOptions, read_text, run_replay,
-    trajectory_csv,
+    DriftStats, PublishedPoses, ReplayInput, ReplayOptions, read_text, run_replay, trajectory_csv,
 };
 use slam_rs::{Backend, BackendRequest, select_backend};
 use std::path::Path;
@@ -104,7 +103,7 @@ pub(super) fn replay(
         .iter()
         .map(|(t, reason)| serde_json::json!({"t_ns": t, "reason": reason.to_string()}))
         .collect();
-    let tracked = run.published().len();
+    let tracked = run.published.len();
     let track_q: Option<Quantiles> = Quantiles::of(&run.track_ms);
     let denom = run.processed_frames.max(1);
     let per_frame = |ns: u64| ns as f64 / 1e6 / denom as f64;
@@ -161,7 +160,7 @@ pub(super) fn replay(
         },
         "backend": backend_json(backend_post_flush, Some(loop_counts_post.unwrap_or_default())),
         "online": online,
-        "drift": run.published().iter().fold(DriftStats::default(), |mut drift, (t_ns, pose)| {
+        "drift": run.published.iter().fold(DriftStats::default(), |mut drift, (t_ns, pose)| {
             drift.push(*t_ns, pose);
             drift
         }).summary(),
@@ -178,10 +177,24 @@ pub(super) fn replay(
                 .ok_or_else(|| format!("--out-camera {index} is outside the calibrated rig"))
         })
         .transpose()?;
-    let (vio, published, anchor) = run.finish_parts();
-    write_outputs(outputs, published, anchor, report, camera, || {
-        vio.finish_map(run_gba)
-    })?;
+    write_raw_and_summary(outputs, &run.published, &report)?;
+    let finish_started = Instant::now();
+    let map: Option<MapResult> = run.vio.finish_map(run_gba);
+    let finish_map_s: f64 = finish_started.elapsed().as_secs_f64();
+    let anchored: Option<Vec<[f64; 7]>> = map
+        .as_ref()
+        .map(|map| run.reanchor(map))
+        .transpose()
+        .map_err(|error| format!("re-anchoring: {error}"))?;
+    write_final_outputs(
+        outputs,
+        &run.published,
+        report,
+        camera,
+        map,
+        anchored,
+        finish_map_s,
+    )?;
     let q = track_q.unwrap_or(Quantiles {
         mean: 0.0,
         p50: f64::NAN,
@@ -205,30 +218,33 @@ pub(super) fn replay(
     Ok(())
 }
 
+fn write_summary(path: &Path, report: &serde_json::Value) -> Result<(), String> {
+    let text: String = serde_json::to_string_pretty(report).map_err(|error| error.to_string())?;
+    std::fs::write(path, text).map_err(|error| format!("{}: {error}", path.display()))
+}
+
 /// Write raw VIO and summary before finishing the map so a failing GBA or re-anchor still leaves tracked outputs.
-fn write_outputs(
+fn write_raw_and_summary(
     outputs: &ReplayOutputs,
     raw: &PublishedPoses,
-    anchor: &ReplayAnchor,
-    mut report: serde_json::Value,
-    camera: Option<slam_rs::lie::Se3<f64>>,
-    finish_map: impl FnOnce() -> Option<MapResult>,
+    report: &serde_json::Value,
 ) -> Result<(), String> {
-    let write_summary = |report: &serde_json::Value| -> Result<(), String> {
-        let text: String =
-            serde_json::to_string_pretty(report).map_err(|error| error.to_string())?;
-        std::fs::write(&outputs.summary, text)
-            .map_err(|error| format!("{}: {error}", outputs.summary.display()))
-    };
     if let Some(path) = &outputs.out_vio {
         std::fs::write(path, trajectory_csv(raw.iter().copied()))
             .map_err(|error| format!("{}: {error}", path.display()))?;
     }
-    write_summary(&report)?;
+    write_summary(&outputs.summary, report)
+}
 
-    let finish_started = Instant::now();
-    let map: Option<MapResult> = finish_map();
-    let finish_map_s: f64 = finish_started.elapsed().as_secs_f64();
+fn write_final_outputs(
+    outputs: &ReplayOutputs,
+    raw: &PublishedPoses,
+    mut report: serde_json::Value,
+    camera: Option<slam_rs::lie::Se3<f64>>,
+    map: Option<MapResult>,
+    anchored: Option<Vec<[f64; 7]>>,
+    finish_map_s: f64,
+) -> Result<(), String> {
     let gba_failure: Option<String> = map
         .as_ref()
         .and_then(|map| map.gba_failure.as_ref())
@@ -238,12 +254,8 @@ fn write_outputs(
             "slam-rs: warning: the global BA failed ({reason}); --out is re-anchored on the map as loops and PGO left it"
         );
     }
-    let mut final_poses: Vec<[f64; 7]> = match &map {
-        Some(map) => anchor
-            .reanchor(raw, map)
-            .map_err(|error| format!("re-anchoring: {error}"))?,
-        None => raw.iter().map(|&(_, pose)| pose).collect(),
-    };
+    let mut final_poses: Vec<[f64; 7]> =
+        anchored.unwrap_or_else(|| raw.iter().map(|&(_, pose)| pose).collect());
     if let Some(t_i_c) = camera {
         for row in &mut final_poses {
             let t_w_i = slam_rs::pose_from_xyzw(row).ok_or("invalid rig rotation")?;
@@ -273,7 +285,36 @@ fn write_outputs(
         report["e2e_real_time_factor"] = (if e2e_s > 0.0 { clip_s / e2e_s } else { 0.0 }).into();
     }
     report["gba"] = gba;
-    write_summary(&report)
+    write_summary(&outputs.summary, &report)
+}
+
+#[cfg(test)]
+fn write_outputs(
+    outputs: &ReplayOutputs,
+    raw: &[(i64, [f64; 7])],
+    report: serde_json::Value,
+    camera: Option<slam_rs::lie::Se3<f64>>,
+    finish_map: impl FnOnce() -> Option<MapResult>,
+) -> Result<(), String> {
+    let published = PublishedPoses::from(raw.to_vec());
+    write_raw_and_summary(outputs, &published, &report)?;
+    let finish_started = Instant::now();
+    let map = finish_map();
+    let finish_map_s = finish_started.elapsed().as_secs_f64();
+    let anchored = map
+        .as_ref()
+        .map(|map| map.reanchor(raw))
+        .transpose()
+        .map_err(|error| format!("re-anchoring: {error}"))?;
+    write_final_outputs(
+        outputs,
+        &published,
+        report,
+        camera,
+        map,
+        anchored,
+        finish_map_s,
+    )
 }
 
 #[cfg(test)]
@@ -281,7 +322,6 @@ mod tests {
     use super::{ReplayOutputs, trajectory_csv, write_outputs};
     use slam_rs::backend::{GbaDriverError, MapResult};
     use slam_rs::lie::Se3;
-    use slam_rs::replay::{PublishedPoses, ReplayAnchor};
     use std::path::{Path, PathBuf};
 
     const RAW: [(i64, [f64; 7]); 2] = [
@@ -326,15 +366,7 @@ mod tests {
         let mut camera = Se3::<f64>::identity();
         camera.translation.x = 0.07;
         let rig = [(10, [1., 0., 0., 0., 0., 1., 0.])];
-        write_outputs(
-            &outputs,
-            &PublishedPoses::from(rig.to_vec()),
-            &ReplayAnchor::default(),
-            serde_json::json!({}),
-            Some(camera),
-            || None,
-        )
-        .unwrap();
+        write_outputs(&outputs, &rig, serde_json::json!({}), Some(camera), || None).unwrap();
         let expected = [(10, [1. - 0.07, 0., 0., 0., 0., 1., 0.])];
         assert_eq!(
             std::fs::read_to_string(&outputs.out).unwrap(),
@@ -355,8 +387,7 @@ mod tests {
         };
         write_outputs(
             &outputs,
-            &PublishedPoses::from(RAW.to_vec()),
-            &ReplayAnchor::default(),
+            &RAW,
             serde_json::json!({"tracked": 2}),
             None,
             || Some(failed),
@@ -395,8 +426,7 @@ mod tests {
         };
         let error = write_outputs(
             &outputs,
-            &PublishedPoses::from(RAW.to_vec()),
-            &ReplayAnchor::default(),
+            &RAW,
             serde_json::json!({"tracked": 2}),
             None,
             || Some(stray),
@@ -414,14 +444,9 @@ mod tests {
     #[test]
     fn without_the_gba_the_summary_says_none() {
         let outputs = outputs("no-gba");
-        write_outputs(
-            &outputs,
-            &PublishedPoses::from(RAW.to_vec()),
-            &ReplayAnchor::default(),
-            serde_json::json!({}),
-            None,
-            || Some(lc_map()),
-        )
+        write_outputs(&outputs, &RAW, serde_json::json!({}), None, || {
+            Some(lc_map())
+        })
         .unwrap();
         assert!(summary(&outputs.summary)["gba"].is_null());
     }

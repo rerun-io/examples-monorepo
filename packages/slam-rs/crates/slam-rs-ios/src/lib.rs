@@ -165,13 +165,13 @@ pub fn run_request(
         },
     )?;
     if let Some(path) = &request.out_csv {
-        std::fs::write(path, trajectory_csv(run.published().iter().copied()))
+        std::fs::write(path, trajectory_csv(run.published.iter().copied()))
             .map_err(|error| format!("{}: {error}", path.display()))?;
     }
     let denom = run.processed_frames.max(1) as f64;
     let per_frame = |ns: u64| ns as f64 / 1e6 / denom;
     let first_track_s = run
-        .published()
+        .published
         .first()
         .zip(run.clip.frame_t_ns.first())
         .map(|((t, _), t0)| (t - t0) as f64 / 1e9);
@@ -187,12 +187,12 @@ pub fn run_request(
         "threads": request.threads,
         "framesets": run.clip.framesets,
         "processed_frames": run.processed_frames,
-        "tracked": run.published().len(),
+        "tracked": run.published.len(),
         "clip_duration_s": run.clip_duration_s,
         "io_read_s": run.io_read_s,
         "setup_s": run.setup_s,
         "first_frame_t_ns": run.clip.frame_t_ns.first(),
-        "first_tracking_t_ns": run.published().first().map(|p| p.0),
+        "first_tracking_t_ns": run.published.first().map(|p| p.0),
         "first_track_s": first_track_s,
         "resets": resets,
         "wall_s": run.wall_s,

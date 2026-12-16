@@ -1,5 +1,14 @@
 //! Shared input, clip I/O, replay loop, and timing conventions for native replay tools.
 
+mod reanchor;
+
+use reanchor::PosePublisher;
+pub use reanchor::PublishedPoses;
+#[cfg(feature = "backend")]
+use reanchor::ReplayAnchor;
+#[cfg(feature = "backend")]
+pub use reanchor::ReplayAnchorError;
+
 use crate::calib::Calibration;
 use crate::catalog::ImuRow;
 use crate::config::VioConfig;
@@ -473,249 +482,6 @@ pub struct ReplayStep {
     pub track_ms: f64,
 }
 
-/// Published (recovery-filtered) replay trajectory poses `(t_ns, [tx, ty, tz, qx, qy, qz, qw])`.
-///
-/// Distinct from `&[(i64, [f64; 7])]` so callers cannot accidentally pass a
-/// `MonoRecovery`-filtered trajectory directly to [`crate::backend::MapResult::reanchor`];
-/// use [`ReplayRun::reanchor`] or [`ReplayAnchor::reanchor`] instead.
-#[cfg_attr(
-    feature = "backend",
-    doc = r#"
-```compile_fail,E0308
-use slam_rs::backend::MapResult;
-use slam_rs::replay::PublishedPoses;
-
-fn must_not_reanchor_published_directly(map: &MapResult, poses: &PublishedPoses) {
-    let _ = map.reanchor(poses);
-}
-```
-
-```compile_fail,E0609
-use slam_rs::backend::MapResult;
-use slam_rs::replay::ReplayRun;
-
-fn must_not_access_private_raw_field(map: &MapResult, run: &ReplayRun) {
-    let _ = map.reanchor(&run.raw);
-}
-```
-
-```compile_fail,E0599
-use slam_rs::backend::MapResult;
-use slam_rs::replay::ReplayRun;
-
-fn must_not_leak_slice_via_iter(map: &MapResult, run: &ReplayRun) {
-    let _ = map.reanchor(run.published().iter().as_slice());
-}
-```
-"#
-)]
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct PublishedPoses(Vec<(i64, [f64; 7])>);
-
-impl PublishedPoses {
-    /// Wrap published `(t_ns, [tx, ty, tz, qx, qy, qz, qw])` rows.
-    pub fn new(rows: Vec<(i64, [f64; 7])>) -> Self {
-        Self(rows)
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn first(&self) -> Option<&(i64, [f64; 7])> {
-        self.0.first()
-    }
-
-    pub fn last(&self) -> Option<&(i64, [f64; 7])> {
-        self.0.last()
-    }
-
-    pub fn iter(
-        &self,
-    ) -> impl ExactSizeIterator<Item = &(i64, [f64; 7])> + DoubleEndedIterator + '_ {
-        self.0.iter()
-    }
-
-    #[cfg(feature = "backend")]
-    pub(crate) fn as_slice(&self) -> &[(i64, [f64; 7])] {
-        &self.0
-    }
-}
-
-impl From<Vec<(i64, [f64; 7])>> for PublishedPoses {
-    fn from(rows: Vec<(i64, [f64; 7])>) -> Self {
-        Self(rows)
-    }
-}
-
-/// Why [`ReplayAnchor::reanchor`] refused its inputs.
-#[cfg(feature = "backend")]
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ReplayAnchorError {
-    /// Underlying map re-anchoring error (bad timestamps, missing keyframe, or invalid quaternion).
-    #[error(transparent)]
-    Anchor(#[from] crate::backend::AnchorError),
-    /// The passed `raw` slice is shorter than the active epoch's start offset.
-    #[error("replay anchor expects at least {expected_min} raw poses, got {actual}")]
-    RawSliceTooShort {
-        /// Minimum number of rows required to reach the active epoch.
-        expected_min: usize,
-        /// Length of the `raw` slice that was supplied.
-        actual: usize,
-    },
-    /// A published pose timestamp in `raw` was not recorded in the active epoch's estimator poses.
-    #[error("published frame at {t_ns} ns is missing from the active epoch's estimator poses")]
-    PublishedFrameNotEstimated {
-        /// The unmatched published timestamp.
-        t_ns: i64,
-    },
-}
-
-/// Estimator-frame bookkeeping for the active mono `Vio` epoch.
-///
-/// `MonoRecovery` filters and transforms [`ReplayRun::published`] after `Vio` has already
-/// tracked a frame and submitted any keyframe stamp to `MapBackend` (withholding
-/// poses during IMU shocks without resetting `Vio`, clamping stationary
-/// translations, or resetting `Vio` into a new world frame). Re-anchoring must
-/// compute `T_opt · T_raw⁻¹` against the active `Vio` epoch's unmodified
-/// estimator poses so every map keyframe has its raw pose in the map's world
-/// frame, then apply the resulting rigid corrections onto [`ReplayRun::published`].
-#[cfg(feature = "backend")]
-#[derive(Debug, Default)]
-struct MonoReanchorEpoch {
-    estimator_raw: Vec<(i64, [f64; 7])>,
-    raw_start: usize,
-    anchor: Option<crate::lie::Se3<f64>>,
-}
-
-#[cfg(feature = "backend")]
-impl MonoReanchorEpoch {
-    fn reset(&mut self, raw_start: usize, anchor: Option<crate::lie::Se3<f64>>) {
-        self.estimator_raw.clear();
-        self.raw_start = raw_start;
-        self.anchor = anchor;
-    }
-
-    fn reanchor(
-        &self,
-        raw: &[(i64, [f64; 7])],
-        map: &crate::backend::MapResult,
-    ) -> Result<Vec<[f64; 7]>, ReplayAnchorError> {
-        let Some(published) = raw.get(self.raw_start..) else {
-            return Err(ReplayAnchorError::RawSliceTooShort {
-                expected_min: self.raw_start,
-                actual: raw.len(),
-            });
-        };
-        // Validate the active epoch unconditionally, even if shock withholding hid every published row.
-        let anchored: Vec<[f64; 7]> = map.reanchor(&self.estimator_raw)?;
-        let mut out: Vec<[f64; 7]> = raw.iter().map(|&(_, pose)| pose).collect();
-        if published.is_empty() {
-            return Ok(out);
-        }
-        let decode = |arr: &[f64; 7], t_ns: i64| {
-            crate::pose_from_xyzw(arr).ok_or(crate::backend::AnchorError::NoRotation { t_ns })
-        };
-        let apply_correction =
-            |est: crate::lie::Se3<f64>, anc: crate::lie::Se3<f64>, held: crate::lie::Se3<f64>| {
-                crate::pose_to_xyzw(&((anc * est.inverse()) * held))
-            };
-        // `MonoRecovery` aligns from the first valid estimate of the epoch (before any shock
-        // withholding); anchoring from `anchored[0]` preserves motion during a shock-hidden prefix.
-        let epoch_align: Option<(crate::lie::Se3<f64>, crate::lie::Se3<f64>)> = match self.anchor {
-            Some(anchor) => {
-                let Some(&(first_t, first_est_arr)) = self.estimator_raw.first() else {
-                    return Err(ReplayAnchorError::PublishedFrameNotEstimated {
-                        t_ns: published[0].0,
-                    });
-                };
-                let first_est = decode(&first_est_arr, first_t)?;
-                let first_anchored = decode(&anchored[0], first_t)?;
-                Some((
-                    anchor * first_est.inverse(),
-                    anchor * first_anchored.inverse(),
-                ))
-            }
-            None => None,
-        };
-        let mut cursor = 0usize;
-        for (offset, &(t_ns, pub_arr)) in published.iter().enumerate() {
-            while self
-                .estimator_raw
-                .get(cursor)
-                .is_some_and(|&(est_t, _)| est_t < t_ns)
-            {
-                cursor += 1;
-            }
-            let Some(&(_, est_arr)) = self
-                .estimator_raw
-                .get(cursor)
-                .filter(|&&(est_t, _)| est_t == t_ns)
-            else {
-                return Err(ReplayAnchorError::PublishedFrameNotEstimated { t_ns });
-            };
-            let anchored_arr = anchored[cursor];
-            let pose: [f64; 7] = match epoch_align {
-                None if pub_arr == est_arr => anchored_arr,
-                None => {
-                    // Preserve stationary holds by applying the rigid correction `T_anc · T_est⁻¹`.
-                    apply_correction(
-                        decode(&est_arr, t_ns)?,
-                        decode(&anchored_arr, t_ns)?,
-                        decode(&pub_arr, t_ns)?,
-                    )
-                }
-                Some((raw_align, post_align)) => {
-                    let est_w1 = raw_align * decode(&est_arr, t_ns)?;
-                    let anc_w1 = post_align * decode(&anchored_arr, t_ns)?;
-                    if pub_arr == crate::pose_to_xyzw(&est_w1) {
-                        crate::pose_to_xyzw(&anc_w1)
-                    } else {
-                        apply_correction(est_w1, anc_w1, decode(&pub_arr, t_ns)?)
-                    }
-                }
-            };
-            out[self.raw_start + offset] = pose;
-            cursor += 1;
-        }
-        Ok(out)
-    }
-}
-
-/// Re-anchors a replay's published trajectory ([`ReplayRun::published`]) onto its final map.
-///
-/// Stereo and multi-camera runs delegate directly to [`crate::backend::MapResult::reanchor`];
-/// mono runs re-anchor through the active `Vio` epoch's unmodified estimator poses.
-#[cfg(feature = "backend")]
-#[derive(Debug, Default)]
-pub struct ReplayAnchor {
-    mono_epoch: Option<MonoReanchorEpoch>,
-}
-
-#[cfg(feature = "backend")]
-impl ReplayAnchor {
-    /// Re-anchor `published` onto `map`, preserving the timestamps of `published`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ReplayAnchorError`] when `published` does not match the replay epoch or
-    /// [`crate::backend::MapResult::reanchor`] fails.
-    pub fn reanchor(
-        &self,
-        published: &PublishedPoses,
-        map: &crate::backend::MapResult,
-    ) -> Result<Vec<[f64; 7]>, ReplayAnchorError> {
-        match &self.mono_epoch {
-            None => Ok(map.reanchor(published.as_slice())?),
-            Some(epoch) => epoch.reanchor(published.as_slice(), map),
-        }
-    }
-}
-
 /// Completed replay state, published trajectory, and per-frame timing breakdown.
 pub struct ReplayRun {
     pub vio: Vio<f32>,
@@ -728,9 +494,9 @@ pub struct ReplayRun {
     pub processed_frames: usize,
     pub dropped_frames: usize,
     pub late_frames: usize,
-    published: PublishedPoses,
+    pub published: PublishedPoses,
     #[cfg(feature = "backend")]
-    pub anchor: ReplayAnchor,
+    anchor: ReplayAnchor,
     pub resets: Vec<(i64, Divergence)>,
     pub track_ms: Vec<f64>,
     pub frontend_ms: Vec<f64>,
@@ -752,22 +518,12 @@ pub struct ReplayRun {
 }
 
 impl ReplayRun {
-    /// Published (recovery-filtered) trajectory poses from this replay.
-    pub fn published(&self) -> &PublishedPoses {
-        &self.published
-    }
-
-    /// Borrow `vio` mutably alongside the read-only published trajectory and re-anchor state.
-    #[cfg(feature = "backend")]
-    pub fn finish_parts(&mut self) -> (&mut Vio<f32>, &PublishedPoses, &ReplayAnchor) {
-        (&mut self.vio, &self.published, &self.anchor)
-    }
-
     /// Re-anchor [`Self::published`] onto `map` (after [`Vio::finish_map`]).
     ///
     /// # Errors
     ///
-    /// Propagates [`ReplayAnchorError`] from [`ReplayAnchor::reanchor`].
+    /// Returns [`ReplayAnchorError`] when `published` does not match the replay epoch or
+    /// [`crate::backend::MapResult::reanchor`] fails.
     #[cfg(feature = "backend")]
     pub fn reanchor(
         &self,
@@ -830,11 +586,14 @@ pub fn run_replay(
         pixels,
     } = input;
     let mut pixels = ReplayPixels::from_source(pixels);
-    let mut recovery = (clip.num_cameras == 1).then(|| MonoRecovery::for_config(&config));
-    #[cfg(feature = "backend")]
-    let mut mono_epoch =
-        (recovery.is_some() && config.backend_enabled).then(MonoReanchorEpoch::default);
+    let recovery = (clip.num_cameras == 1).then(|| MonoRecovery::for_config(&config));
     let framesets = clip.framesets;
+    let mut publisher = PosePublisher::new(
+        recovery,
+        #[cfg(feature = "backend")]
+        config.backend_enabled,
+        framesets,
+    );
     let frameset_bytes = clip.frameset_bytes();
     let frontend_options = FrontendOptions {
         threads: options.threads,
@@ -850,7 +609,6 @@ pub fn run_replay(
     }
     let setup_s = setup_started.elapsed().as_secs_f64();
 
-    let mut raw: Vec<(i64, [f64; 7])> = Vec::with_capacity(framesets);
     let mut track_ms: Vec<f64> = Vec::with_capacity(framesets);
     let mut frontend_ms: Vec<f64> = Vec::with_capacity(framesets);
     let (mut call_latency_ms, mut pose_latency_ms) = (Vec::new(), Vec::new());
@@ -906,16 +664,14 @@ pub fn run_replay(
             &mut cursor,
             // A mono recovery reset would lose the next interval. Only the
             // synchronous multi-camera path can consume speculative stereo.
-            if gpu_hint && recovery.is_none() && !vio.frontend().config().port_frontend_lag {
+            if gpu_hint && !publisher.has_recovery() && !vio.frontend().config().port_frontend_lag {
                 clip.frame_t_ns[frame + 1]
             } else {
                 t_ns
             },
             |row| row.t_ns,
             |row| {
-                if let Some(guard) = &mut recovery {
-                    guard.push_imu(row.t_ns, row.gyro, row.accel);
-                }
+                publisher.push_imu(row.t_ns, row.gyro, row.accel);
                 vio.push_imu(row.t_ns, row.gyro, row.accel)
                     .map_err(|error| format!("imu: {error}"))
             },
@@ -947,26 +703,8 @@ pub fn run_replay(
                 lookahead,
             )
             .map_err(|error| format!("frameset {frame}: {error}"))?;
-        #[cfg(feature = "backend")]
-        let est_pose: Option<[f64; 7]> = result.pose.as_ref().map(|p| p.world_from_rig);
-        if recovery
-            .as_mut()
-            .and_then(|g| g.inspect(&mut result))
-            .is_some()
-        {
+        if publisher.publish(&mut result, true).is_some() {
             vio.reset().map_err(|e| e.to_string())?;
-            #[cfg(feature = "backend")]
-            if let Some(epoch) = &mut mono_epoch {
-                epoch.reset(
-                    raw.len(),
-                    raw.last().and_then(|(_, p)| crate::pose_from_xyzw(p)),
-                );
-            }
-        } else {
-            #[cfg(feature = "backend")]
-            if let (Some(epoch), Some(pose)) = (&mut mono_epoch, est_pose) {
-                epoch.estimator_raw.push((result.t_ns, pose));
-            }
         }
         let done = Instant::now();
         let elapsed_ms = done.duration_since(call).as_secs_f64() * 1e3;
@@ -1006,41 +744,33 @@ pub fn run_replay(
             estimator_timings += &def.timings;
             lm_iters += def.lm.len();
         }
-        if let Some(estimate) = &result.pose {
-            raw.push((result.t_ns, estimate.world_from_rig));
-            if let Some(pose_arrival) = arrival_by_t_ns.remove(&result.t_ns) {
-                pose_latency_ms.push(done.duration_since(pose_arrival).as_secs_f64() * 1e3);
-            }
+        if result.pose.is_some()
+            && let Some(pose_arrival) = arrival_by_t_ns.remove(&result.t_ns)
+        {
+            pose_latency_ms.push(done.duration_since(pose_arrival).as_secs_f64() * 1e3);
         }
         on_step(ReplayStep {
             frames: frame + 1,
-            tracked: raw.len(),
+            tracked: publisher.tracked(),
             track_ms: elapsed_ms,
         });
         frame += 1;
     }
-    if let Some(mut result) = vio.flush().map_err(|error| format!("flush: {error}"))? {
-        #[cfg(feature = "backend")]
-        let est_pose: Option<[f64; 7]> = result.pose.as_ref().map(|p| p.world_from_rig);
-        let diverged = recovery
-            .as_mut()
-            .and_then(|g| g.inspect(&mut result))
-            .is_some();
-        #[cfg(feature = "backend")]
-        if !diverged && let (Some(epoch), Some(pose)) = (&mut mono_epoch, est_pose) {
-            epoch.estimator_raw.push((result.t_ns, pose));
-        }
-        if !diverged && let Some(estimate) = &result.pose {
-            raw.push((result.t_ns, estimate.world_from_rig));
-            if let Some(pose_arrival) = arrival_by_t_ns.remove(&result.t_ns) {
-                pose_latency_ms.push(pose_arrival.elapsed().as_secs_f64() * 1e3);
-            }
-        }
+    if let Some(mut result) = vio.flush().map_err(|error| format!("flush: {error}"))?
+        && publisher.publish(&mut result, false).is_none()
+        && result.pose.is_some()
+        && let Some(pose_arrival) = arrival_by_t_ns.remove(&result.t_ns)
+    {
+        pose_latency_ms.push(pose_arrival.elapsed().as_secs_f64() * 1e3);
     }
     let total_wall_s = started.elapsed().as_secs_f64();
     let io_read_s = pixels.read_s();
     let wall_s = (total_wall_s - io_read_s).max(0.0);
     let clip_duration_s = clip.duration_s();
+    #[cfg(feature = "backend")]
+    let (published, anchor, resets) = publisher.into_parts();
+    #[cfg(not(feature = "backend"))]
+    let (published, resets) = publisher.into_parts();
     Ok(ReplayRun {
         vio,
         clip,
@@ -1052,10 +782,10 @@ pub fn run_replay(
         processed_frames,
         dropped_frames,
         late_frames,
-        published: PublishedPoses::new(raw),
+        published,
         #[cfg(feature = "backend")]
-        anchor: ReplayAnchor { mono_epoch },
-        resets: recovery.map_or_else(Vec::new, |g| g.resets),
+        anchor,
+        resets,
         track_ms,
         frontend_ms,
         call_latency_ms,
@@ -1186,221 +916,5 @@ mod tests {
     fn trajectory_csv_is_written_w_first() {
         let text = trajectory_csv([(5, [1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0])]);
         assert_eq!(text.lines().nth(1), Some("5,1.0,2.0,3.0,1.0,0.0,0.0,0.0"));
-    }
-
-    #[cfg(feature = "backend")]
-    #[test]
-    fn mono_anchor_handles_shock_withholding_and_preserves_stationary_holds() {
-        use crate::backend::{AnchorError, MapResult};
-        use crate::lie::Se3;
-
-        let pose_x = |x: f64| [x, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
-        let se3_x = |x: f64| {
-            let mut p = Se3::<f64>::identity();
-            p.translation.x = x;
-            p
-        };
-
-        // Estimator produced t=10, 15, 20, 30, 40; MonoRecovery held t=10 and non-keyframe t=15
-        // at x=0.0 (estimator drifted to 0.01 and 0.02) and withheld t=20 during an IMU shock.
-        let epoch = MonoReanchorEpoch {
-            estimator_raw: vec![
-                (10, pose_x(0.01)),
-                (15, pose_x(0.02)),
-                (20, pose_x(2.0)),
-                (30, pose_x(3.0)),
-                (40, pose_x(4.0)),
-            ],
-            raw_start: 0,
-            anchor: None,
-        };
-        let raw = vec![
-            (10, pose_x(0.0)),
-            (15, pose_x(0.0)),
-            (30, pose_x(3.0)),
-            (40, pose_x(4.0)),
-        ];
-
-        // With identity map corrections, stationary holds on both keyframe (t=10) and
-        // non-keyframe (t=15) survive intact instead of restoring estimator drift.
-        let identity_map = MapResult {
-            keyframe_t_ns: vec![10, 20],
-            keyframe_poses_before_gba: vec![se3_x(0.01), se3_x(2.0)],
-            keyframe_poses: vec![se3_x(0.01), se3_x(2.0)],
-            gba: None,
-            gba_failure: None,
-        };
-        let published = PublishedPoses::from(raw.clone());
-        let anchor = ReplayAnchor {
-            mono_epoch: Some(epoch),
-        };
-        let anchored_id = anchor.reanchor(&published, &identity_map).unwrap();
-        assert!((anchored_id[0][0] - 0.0).abs() < 1e-12);
-        assert!((anchored_id[1][0] - 0.0).abs() < 1e-12);
-        assert!((anchored_id[2][0] - 3.0).abs() < 1e-12);
-        assert!((anchored_id[3][0] - 4.0).abs() < 1e-12);
-
-        // With t=20 (the withheld shock keyframe) shifted +0.5 m:
-        // t=10 stays held at 0.0, t=15 (halfway 10->20) gets +0.25 m on top of its hold,
-        // and t=30, 40 get t=20's full +0.5 m correction.
-        let shifted_map = MapResult {
-            keyframe_t_ns: vec![10, 20],
-            keyframe_poses_before_gba: vec![se3_x(0.01), se3_x(2.5)],
-            keyframe_poses: vec![se3_x(0.01), se3_x(2.5)],
-            gba: None,
-            gba_failure: None,
-        };
-        assert_eq!(
-            shifted_map.reanchor(&raw),
-            Err(AnchorError::KeyframeNotAFrame { t_ns: 20 })
-        );
-        let anchored = anchor.reanchor(&published, &shifted_map).unwrap();
-        assert_eq!(anchored.len(), 4);
-        assert!((anchored[0][0] - 0.0).abs() < 1e-12);
-        assert!((anchored[1][0] - 0.25).abs() < 1e-12);
-        assert!((anchored[2][0] - 3.5).abs() < 1e-12);
-        assert!((anchored[3][0] - 4.5).abs() < 1e-12);
-    }
-
-    #[cfg(feature = "backend")]
-    #[test]
-    fn mono_anchor_post_reset_aligns_from_first_estimate_through_shock_prefix() {
-        use crate::backend::MapResult;
-        use crate::lie::{Se3, So3};
-
-        let se3_xy_yaw = |x: f64, y: f64, yaw: f64| {
-            Se3::new(
-                So3::exp(&Vector3::new(0.0, 0.0, yaw)),
-                Vector3::new(x, y, 0.0),
-            )
-        };
-        let arr = |p: Se3<f64>| crate::pose_to_xyzw(&p);
-
-        // Pre-reset W1 ends at x=10, y=0, yaw=0.
-        let anchor_w1 = se3_xy_yaw(10.0, 0.0, 0.0);
-        // Post-reset epoch starts at t=30 (withheld by shock!) with non-identity local yaw=0.5,
-        // then moves +1 m along local x and rotates +pi/2 by t=40 (first published), then moves
-        // to (1, 1) at t=50. MonoRecovery aligned from estimator_raw[0] before shock suppression.
-        let yaw0 = 0.5_f64;
-        let est30 = se3_xy_yaw(0.0, 0.0, yaw0);
-        let est40 = se3_xy_yaw(1.0, 0.0, yaw0 + std::f64::consts::FRAC_PI_2);
-        let est50 = se3_xy_yaw(1.0, 1.0, yaw0 + std::f64::consts::FRAC_PI_2);
-        let raw_align = anchor_w1 * est30.inverse();
-
-        let raw = vec![
-            (10, arr(se3_xy_yaw(9.0, 0.0, 0.0))),
-            (20, arr(anchor_w1)),
-            (40, arr(raw_align * est40)),
-            (50, arr(raw_align * est50)),
-        ];
-        let mut epoch = MonoReanchorEpoch::default();
-        epoch.reset(2, Some(anchor_w1));
-        epoch.estimator_raw = vec![(30, arr(est30)), (40, arr(est40)), (50, arr(est50))];
-
-        // Identity map corrections must preserve the exact motion & rotation from the shock prefix.
-        let identity_map = MapResult {
-            keyframe_t_ns: vec![30, 40],
-            keyframe_poses_before_gba: vec![est30, est40],
-            keyframe_poses: vec![est30, est40],
-            gba: None,
-            gba_failure: None,
-        };
-        let published = PublishedPoses::from(raw.clone());
-        let anchor = ReplayAnchor {
-            mono_epoch: Some(epoch),
-        };
-        let anchored_id = anchor.reanchor(&published, &identity_map).unwrap();
-        assert_eq!(anchored_id.len(), 4);
-        assert!((anchored_id[0][0] - 9.0).abs() < 1e-12);
-        assert!((anchored_id[1][0] - 10.0).abs() < 1e-12);
-        for (got, expected) in anchored_id[2].iter().zip(&raw[2].1) {
-            assert!((got - expected).abs() < 1e-12, "{got} vs {expected}");
-        }
-        for (got, expected) in anchored_id[3].iter().zip(&raw[3].1) {
-            assert!((got - expected).abs() < 1e-12, "{got} vs {expected}");
-        }
-
-        // With GBA shifting t=40 by +0.5 m in W2's local frame (t=30 unchanged), post-reset
-        // poses keep the shock-prefix alignment from t=30 plus the rotated +0.5 m GBA shift.
-        let mut opt40 = est40;
-        opt40.translation.x += 0.5;
-        let gba_map = MapResult {
-            keyframe_t_ns: vec![30, 40],
-            keyframe_poses_before_gba: vec![est30, opt40],
-            keyframe_poses: vec![est30, opt40],
-            gba: None,
-            gba_failure: None,
-        };
-        let anchored_gba = anchor.reanchor(&published, &gba_map).unwrap();
-        let expected_40 = raw_align * opt40;
-        let expected_40_arr = arr(expected_40);
-        for (got, expected) in anchored_gba[2].iter().zip(&expected_40_arr) {
-            assert!((got - expected).abs() < 1e-12, "{got} vs {expected}");
-        }
-    }
-
-    #[cfg(feature = "backend")]
-    #[test]
-    fn mono_anchor_validates_stray_keyframes_and_shorter_slices() {
-        use crate::backend::{AnchorError, MapResult};
-        use crate::lie::Se3;
-
-        let pose_x = |x: f64| [x, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
-        let stray_map = MapResult {
-            keyframe_t_ns: vec![20],
-            keyframe_poses_before_gba: vec![Se3::identity()],
-            keyframe_poses: vec![Se3::identity()],
-            gba: None,
-            gba_failure: None,
-        };
-
-        // Stray keyframe with non-empty published rows is refused.
-        let anchor_with_rows = ReplayAnchor {
-            mono_epoch: Some(MonoReanchorEpoch {
-                estimator_raw: vec![(10, pose_x(0.0)), (30, pose_x(2.0))],
-                raw_start: 0,
-                anchor: None,
-            }),
-        };
-        let raw_with_rows = PublishedPoses::from(vec![(10, pose_x(0.0)), (30, pose_x(2.0))]);
-        assert_eq!(
-            anchor_with_rows.reanchor(&raw_with_rows, &stray_map),
-            Err(ReplayAnchorError::Anchor(AnchorError::KeyframeNotAFrame {
-                t_ns: 20
-            }))
-        );
-
-        // Stray keyframe with an EMPTY published suffix (shock hid all post-reset rows) is still refused.
-        let anchor_empty_suffix = ReplayAnchor {
-            mono_epoch: Some(MonoReanchorEpoch {
-                estimator_raw: vec![(10, pose_x(0.0)), (30, pose_x(2.0))],
-                raw_start: 2,
-                anchor: None,
-            }),
-        };
-        let raw_only_pre_reset = PublishedPoses::from(vec![(1, pose_x(0.0)), (2, pose_x(1.0))]);
-        assert_eq!(
-            anchor_empty_suffix.reanchor(&raw_only_pre_reset, &stray_map),
-            Err(ReplayAnchorError::Anchor(AnchorError::KeyframeNotAFrame {
-                t_ns: 20
-            }))
-        );
-
-        // Passing a shorter raw slice than `raw_start` returns a typed error instead of panicking.
-        let anchor_after_reset = ReplayAnchor {
-            mono_epoch: Some(MonoReanchorEpoch {
-                estimator_raw: vec![(100, pose_x(0.0))],
-                raw_start: 5,
-                anchor: None,
-            }),
-        };
-        let short_raw = PublishedPoses::from(vec![(1, pose_x(0.0)), (2, pose_x(1.0))]);
-        assert_eq!(
-            anchor_after_reset.reanchor(&short_raw, &stray_map),
-            Err(ReplayAnchorError::RawSliceTooShort {
-                expected_min: 5,
-                actual: 2
-            })
-        );
     }
 }
