@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/live-splat-core", "crates/live-splat-cli"]
-exclude = ["target/brush-src"]
+members = ["crates/live-splat-core", "crates/live-splat-cli", "crates/k1-splat-device"]
+exclude = ["target/brush-src", "crates/k1-splat-probe"]
 resolver = "3"
 
 [workspace.package]

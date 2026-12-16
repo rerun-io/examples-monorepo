@@ -5138,6 +5138,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "k1-splat-device"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "brush-process",
+ "clap",
+ "live-splat-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
