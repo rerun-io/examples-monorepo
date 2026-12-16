@@ -194,3 +194,66 @@ fn plain_statuses_keep_the_existing_json_strings() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn imu_drains_strictly_in_order_when_frames_arrive_before_bracketing_imu() -> Result<()> {
+    let mut slam = LiveSlam::cap_a_fast_profile(LiveSlamOptions::default())?;
+    let mut reports = Vec::new();
+    let frame_times = [1_035_000_000_i64, 1_105_000_000, 1_175_000_000];
+    // Push the first synchronized frameset BEFORE any IMU has arrived: LiveSlam must hold it
+    // until IMU samples strictly cover it (`imu_covers_frame`), draining incrementally in order.
+    for camera in 0..4 {
+        assert!(
+            slam.push(
+                SlamInput::Frame {
+                    camera,
+                    timestamp_ns: frame_times[0],
+                    pixels: vec![0; 640 * 360],
+                },
+                frame_times[0],
+            )?
+            .is_none()
+        );
+    }
+    let mut next_frame = 1usize;
+    for tick in 0..=45_i64 {
+        let t = 1_000_000_000 + tick * 5_000_000;
+        if next_frame < frame_times.len() && t >= frame_times[next_frame] - 5_000_000 {
+            let ft = frame_times[next_frame];
+            next_frame += 1;
+            for camera in 0..4 {
+                if let Some(report) = slam.push(
+                    SlamInput::Frame {
+                        camera,
+                        timestamp_ns: ft,
+                        pixels: vec![0; 640 * 360],
+                    },
+                    ft,
+                )? {
+                    reports.push(report);
+                }
+            }
+        }
+        for (channel, xyz) in [
+            (ImuChannel::Gyro, [0.0; 3]),
+            (ImuChannel::Accel, [0.0, 0.0, 9.81]),
+        ] {
+            if let Some(report) = slam.push(
+                SlamInput::Imu {
+                    channel,
+                    timestamp_ns: t,
+                    xyz,
+                },
+                t,
+            )? {
+                reports.push(report);
+            }
+        }
+    }
+    assert_eq!(reports.len(), frame_times.len());
+    assert_eq!(
+        reports.iter().map(|r| r.timestamp_ns).collect::<Vec<_>>(),
+        frame_times
+    );
+    Ok(())
+}

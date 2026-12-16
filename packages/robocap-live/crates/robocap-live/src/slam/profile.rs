@@ -70,12 +70,6 @@ pub fn parse_override(setting: &str) -> Result<(String, serde_json::Value), Slam
 
 /// [`MSDMO_CONFIG`] with `profile`'s overlay and then `overrides` applied.
 pub(super) fn profile_config(profile: SlamProfile, overrides: &[(String, serde_json::Value)]) -> Result<VioConfig, SlamError> {
-    let mut overlay: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str(profile.overlay()).map_err(|e| SlamError::Config(format!("profile {}: {e}", profile.as_str())))?;
-    for (key, value) in overrides {
-        let key = key.strip_prefix("config.").unwrap_or(key);
-        let key = if key.starts_with("port.") { key.to_owned() } else { format!("config.{key}") };
-        overlay.insert(key, value.clone());
-    }
-    VioConfig::with_overlay(MSDMO_CONFIG, &serde_json::Value::Object(overlay).to_string()).map_err(|e| SlamError::Config(e.to_string()))
+    VioConfig::with_overrides(MSDMO_CONFIG, Some(profile.overlay()), overrides)
+        .map_err(|e| SlamError::Config(format!("profile {}: {e}", profile.as_str())))
 }

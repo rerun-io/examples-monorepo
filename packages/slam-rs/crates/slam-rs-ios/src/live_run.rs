@@ -3,15 +3,15 @@
 
 use crate::layers::{ImuNoise, Layers, integer, number, text, vec3_f32};
 use crate::live::{
-    Alignment, Drift, DriftReport, ImuPairer, Intrinsics, calibration,
-    specific_force_from_coremotion,
+    Alignment, Drift, DriftReport, Intrinsics, calibration, specific_force_from_coremotion,
 };
+use kornia_staging_sensors::imu::{GapPolicy, ImuCombiner, ImuCombinerConfig};
 use nalgebra::{Isometry3, Quaternion, Translation3, UnitQuaternion, Vector3};
 use slam_rs::catalog::ImuRow;
 use slam_rs::config::VioConfig;
 use slam_rs::frontend::flow::FrontendOptions;
-use slam_rs::live::{ImuQueue, SampleWindow};
-use slam_rs::{BackendRequest, ImageView, MonoRecovery, Vio, VioStatus, select_backend};
+use slam_rs::live::{GuardedVio, ImuQueue, SampleWindow, Step};
+use slam_rs::{BackendRequest, ImageView, Vio, VioStatus, select_backend};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -24,6 +24,7 @@ const TRACKS_EVERY: u64 = 3;
 const FRAME_QUEUE: usize = 3;
 const IMU_RATE_HZ: f64 = 100.0;
 const IMU_QUEUE_CAPACITY: usize = 4096;
+const MAX_ACCEL_GAP_NS: i64 = 200_000_000;
 
 #[derive(Debug, Clone)]
 pub struct LiveRequest {
@@ -116,7 +117,7 @@ struct Shared {
 pub struct LiveRun {
     layers: Arc<Layers>,
     imu: Arc<ImuQueue<ImuRow>>,
-    pairer: Mutex<ImuPairer>,
+    combiner: Mutex<ImuCombiner>,
     frames: Mutex<Option<SyncSender<Frame>>>,
     shared: Arc<Shared>,
     arkit_last: Mutex<Option<Vector3<f64>>>,
@@ -176,10 +177,16 @@ impl LiveRun {
                 })
                 .map_err(|e| e.to_string())?
         };
+        let combiner = ImuCombiner::new(ImuCombinerConfig {
+            max_accel_gap_ns: MAX_ACCEL_GAP_NS,
+            max_queue_len: IMU_QUEUE_CAPACITY,
+            gap_policy: GapPolicy::DropAndCount,
+        })
+        .map_err(|e| format!("imu combiner: {e}"))?;
         Ok(Self {
             layers,
             imu,
-            pairer: Mutex::new(ImuPairer::default()),
+            combiner: Mutex::new(combiner),
             frames: Mutex::new(Some(frames)),
             shared,
             arkit_last: Mutex::new(None),
@@ -187,21 +194,29 @@ impl LiveRun {
         })
     }
 
+    fn drain_combiner(&self, combiner: &mut ImuCombiner) {
+        while let Ok(Some(sample)) = combiner.pop() {
+            self.imu.push(ImuRow {
+                t_ns: sample.timestamp_ns,
+                gyro: sample.gyro.to_array(),
+                accel: sample.accel.to_array(),
+            });
+        }
+    }
+
     pub fn push_gyro(&self, t_ns: i64, gyro: [f64; 3]) {
         self.layers.imu(false, t_ns, gyro);
-        let rows = lock(&self.pairer).push_gyro(t_ns, gyro);
-        for row in rows {
-            self.imu.push(row);
-        }
+        let mut combiner = lock(&self.combiner);
+        let _ = combiner.push_gyro(t_ns, gyro.into());
+        self.drain_combiner(&mut combiner);
     }
 
     pub fn push_accel(&self, t_ns: i64, accel_g: [f64; 3]) {
         let accel = specific_force_from_coremotion(accel_g);
         self.layers.imu(true, t_ns, accel);
-        let rows = lock(&self.pairer).push_accel(t_ns, accel);
-        for row in rows {
-            self.imu.push(row);
-        }
+        let mut combiner = lock(&self.combiner);
+        let _ = combiner.push_accel(t_ns, accel.into());
+        self.drain_combiner(&mut combiner);
     }
 
     pub fn push_video(&self, t_ns: i64, sample: &[u8]) {
@@ -310,12 +325,11 @@ struct Worker {
     layers: Arc<Layers>,
     imu: Arc<ImuQueue<ImuRow>>,
     shared: Arc<Shared>,
-    vio: Option<(Vio<f64>, Option<MonoRecovery>)>,
+    vio: Option<GuardedVio<f32>>,
     imu_t_cam: Isometry3<f64>,
     drift: Drift,
     poses: Vec<Pose>,
     map_landmarks: std::collections::HashMap<u64, Vector3<f64>>,
-    track_ms: SampleWindow,
     latency_ms: SampleWindow,
     started: Option<Instant>,
     counters: Counters,
@@ -341,7 +355,6 @@ impl Worker {
             drift: Drift::default(),
             poses: Vec::new(),
             map_landmarks: std::collections::HashMap::new(),
-            track_ms: SampleWindow::new(600),
             latency_ms: SampleWindow::new(600),
             started: None,
             counters: Counters::default(),
@@ -353,13 +366,11 @@ impl Worker {
         let calibration = calibration(frame.k, frame.width, frame.height, IMU_RATE_HZ)?;
         let backend = select_backend(self.request.backend.parse::<BackendRequest>()?)
             .map_err(|e| format!("backend: {e}"))?;
-        let recovery = (self.config.vio_bootstrap == slam_rs::config::VioBootstrap::Inertial)
-            .then(|| MonoRecovery::for_config(&self.config));
         let options = FrontendOptions {
             threads: self.request.threads.max(1),
             ..FrontendOptions::default()
         };
-        let vio = Vio::with_backend(self.config.clone(), calibration, options, backend)
+        let vio = Vio::<f32>::with_backend(self.config.clone(), calibration, options, backend)
             .map_err(|e| format!("Vio: {e}"))?;
         let t_i_c = vio.calibration().t_i_c[0];
         let q = t_i_c.rotation.quaternion();
@@ -374,8 +385,56 @@ impl Worker {
             )),
         );
         lock(&self.shared.status).adapter = crate::adapter_name(backend).to_owned();
-        self.vio = Some((vio, recovery));
+        self.vio = Some(GuardedVio::for_rig(vio));
         Ok(())
+    }
+
+    fn handle_step(&mut self, step: Step, arkit: Option<Vector3<f64>>) -> VioStatus {
+        match step {
+            Step::Reset { .. } => {
+                self.tracked_in_world = false;
+                self.counters.resets += 1;
+                self.drift.clear();
+                self.poses.clear();
+                self.map_landmarks.clear();
+                VioStatus::NoVisualFeatures
+            }
+            Step::Tracked(tracked) => {
+                let status = tracked.status.unwrap_or(VioStatus::NoVisualFeatures);
+                if status == VioStatus::Tracking
+                    && let Some(pose) = &tracked.pose
+                {
+                    let p = pose.world_from_rig;
+                    let world_from_imu = Isometry3::from_parts(
+                        Translation3::new(p[0], p[1], p[2]),
+                        UnitQuaternion::from_quaternion(Quaternion::new(p[6], p[3], p[4], p[5])),
+                    );
+                    let world_from_camera =
+                        crate::orientation::world_from_camera(&world_from_imu, &self.imu_t_cam);
+                    let camera = world_from_camera.translation.vector;
+                    self.tracked_in_world = true;
+                    self.counters.tracked += 1;
+                    if let Some(a) = arkit {
+                        self.drift.push(camera, a);
+                    }
+                    let previous = self.poses.last().map(|pose| pose.world_from_camera);
+                    self.poses.push(Pose {
+                        t_ns: tracked.t_ns,
+                        world_from_camera,
+                    });
+                    let alignment = self.drift.se3();
+                    let from =
+                        previous.map(|w| align_pose(&w, alignment.as_ref()).translation.vector);
+                    self.layers.slam_pose(
+                        tracked.t_ns,
+                        &align_pose(&world_from_camera, alignment.as_ref()),
+                        from,
+                        !self.request.arkit,
+                    );
+                }
+                status
+            }
+        }
     }
 
     fn run(&mut self, frames: Receiver<Frame>) -> Result<(), String> {
@@ -384,23 +443,20 @@ impl Worker {
                 self.build(&frame)?;
                 self.started = Some(Instant::now());
             }
-            let Some((vio, recovery)) = self.vio.as_mut() else {
+            let Some(guarded) = self.vio.as_mut() else {
                 break;
             };
             let imu_errors = &mut self.counters.imu_push_errors;
-            let covered = self
-                .imu
-                .feed_until_covers(vio, frame.t_ns, IMU_WAIT, |v, row| {
-                    if let Some(r) = recovery.as_mut() {
-                        r.push_imu(row.t_ns, row.gyro, row.accel);
-                    }
-                    if let Err(error) = v.push_imu(row.t_ns, row.gyro, row.accel) {
-                        if *imu_errors == 0 {
-                            log::warn!("slam-rs live: imu (counting subsequent): {error}");
+            let covered =
+                self.imu
+                    .feed_guarded_until_covers(guarded, frame.t_ns, IMU_WAIT, |v, row| {
+                        if let Err(error) = v.push_imu(row.t_ns, row.gyro, row.accel) {
+                            if *imu_errors == 0 {
+                                log::warn!("slam-rs live: imu (counting subsequent): {error}");
+                            }
+                            *imu_errors += 1;
                         }
-                        *imu_errors += 1;
-                    }
-                });
+                    });
             if !covered {
                 self.counters.dropped_imu += 1;
                 continue;
@@ -411,24 +467,15 @@ impl Worker {
                 stride: frame.width,
                 data: &frame.gray,
             };
-            let call = Instant::now();
-            let mut result = vio
+            let step = guarded
                 .track(frame.t_ns, &[view])
                 .map_err(|e| format!("track: {e}"))?;
-            let reset = recovery
-                .as_mut()
-                .and_then(|r| r.inspect(&mut result))
-                .is_some();
-            if reset {
-                vio.reset().map_err(|e| e.to_string())?;
-            }
-            self.track_ms.push(call.elapsed().as_secs_f64() * 1e3);
             self.latency_ms
                 .push(frame.enqueued_at.elapsed().as_secs_f64() * 1e3);
             self.counters.processed += 1;
 
             if self.counters.processed.is_multiple_of(TRACKS_EVERY)
-                && let Some(kpts) = vio.frontend().frame().cameras.first()
+                && let Some(kpts) = guarded.vio().frontend().frame().cameras.first()
             {
                 let scale = frame.downscale as f32;
                 let pts: Vec<[f32; 2]> = (0..kpts.ids.len())
@@ -445,58 +492,31 @@ impl Worker {
                 self.layers.slam_tracks(frame.t_ns, pts);
             }
 
-            if reset {
-                self.tracked_in_world = false;
-                self.counters.resets += 1;
-                self.drift.clear();
-                self.poses.clear();
-                self.map_landmarks.clear();
-            }
-            if result.status == VioStatus::Tracking
-                && let Some(pose) = &result.pose
-            {
-                let p = pose.world_from_rig;
-                let world_from_imu = Isometry3::from_parts(
-                    Translation3::new(p[0], p[1], p[2]),
-                    UnitQuaternion::from_quaternion(Quaternion::new(p[6], p[3], p[4], p[5])),
-                );
-                let world_from_camera =
-                    crate::orientation::world_from_camera(&world_from_imu, &self.imu_t_cam);
-                let camera = world_from_camera.translation.vector;
-                self.tracked_in_world = true;
-                self.counters.tracked += 1;
-                if let Some(a) = frame.arkit {
-                    self.drift.push(camera, a);
-                }
-                let previous = self.poses.last().map(|pose| pose.world_from_camera);
-                self.poses.push(Pose {
-                    t_ns: result.t_ns,
-                    world_from_camera,
-                });
-                let alignment = self.drift.se3();
-                let from = previous.map(|w| align_pose(&w, alignment.as_ref()).translation.vector);
-                self.layers.slam_pose(
-                    result.t_ns,
-                    &align_pose(&world_from_camera, alignment.as_ref()),
-                    from,
-                    !self.request.arkit,
-                );
-            }
+            let status = self.handle_step(step, frame.arkit);
             if self.counters.processed.is_multiple_of(PUBLISH_EVERY) {
-                let state = status_name(result.status, self.tracked_in_world);
+                let state = status_name(status, self.tracked_in_world);
                 self.publish(state);
             }
+        }
+        if let Some(guarded) = self.vio.as_mut()
+            && let Some(step) = guarded.flush().map_err(|e| format!("flush: {e}"))?
+        {
+            self.handle_step(step, None);
         }
         Ok(())
     }
 
     fn landmarks(&mut self, alignment: Option<&Alignment>) -> Vec<[f32; 3]> {
-        if let Some((vio, _)) = &self.vio {
-            for l in &vio.estimator().snapshot().landmarks {
+        if let Some(guarded) = &self.vio {
+            for l in &guarded.vio().estimator().snapshot().landmarks {
                 if self.map_landmarks.len() < 8_000 || self.map_landmarks.contains_key(&l.id.0) {
                     self.map_landmarks.insert(
                         l.id.0,
-                        Vector3::new(l.position_w.x, l.position_w.y, l.position_w.z),
+                        Vector3::new(
+                            f64::from(l.position_w.x),
+                            f64::from(l.position_w.y),
+                            f64::from(l.position_w.z),
+                        ),
                     );
                 }
             }
@@ -525,7 +545,7 @@ impl Worker {
         let landmarks = self.landmarks(alignment);
         self.layers.slam_path(&path, &landmarks, self.request.arkit);
         let seconds = self.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
-        let q = self.track_ms.percentiles([0.5, 0.95]);
+        let track_q = self.vio.as_ref().and_then(|v| v.stats.summary().track_ms);
         let lq = self.latency_ms.percentiles([0.5, 0.95]);
         let mut status = lock(&self.shared.status);
         state.clone_into(&mut status.state);
@@ -542,8 +562,8 @@ impl Worker {
         } else {
             0.0
         };
-        status.track_ms_p50 = q[0];
-        status.track_ms_p95 = q[1];
+        status.track_ms_p50 = track_q.map_or(f64::NAN, |q| q.p50);
+        status.track_ms_p95 = track_q.map_or(f64::NAN, |q| q.p95);
         status.latency_ms_p50 = lq[0];
         status.latency_ms_p95 = lq[1];
         status.drift = drift_and_align.map(|(report, _)| report);

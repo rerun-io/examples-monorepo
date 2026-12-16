@@ -43,13 +43,8 @@ pub(crate) mod defaults {
         "gpu".to_owned()
     }
 
-    pub(crate) const fn one_thread() -> usize {
-        1
-    }
-
-    #[cfg(feature = "viewer")]
-    pub(crate) const fn viewer_threads() -> usize {
-        2
+    pub(crate) fn threads() -> usize {
+        slam_rs::sched::default_estimator_threads()
     }
 
     #[cfg(feature = "catalog")]
@@ -69,7 +64,7 @@ pub struct ReplayRequest {
     pub config: PathBuf,
     #[serde(default = "defaults::cpu_backend")]
     pub backend: String,
-    #[serde(default = "defaults::one_thread")]
+    #[serde(default = "defaults::threads")]
     pub threads: usize,
     #[serde(default)]
     pub max_frames: Option<usize>,
@@ -426,6 +421,12 @@ pub extern "C" fn slam_ios_stop() {
     PROGRESS.stop.store(true, Ordering::Relaxed);
 }
 
+/// Platform-derived default worker count shared by CLI and iOS apps.
+#[unsafe(no_mangle)]
+pub extern "C" fn slam_ios_default_threads() -> usize {
+    slam_rs::sched::default_estimator_threads()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -440,7 +441,7 @@ mod tests {
             Some(std::path::Path::new("/c"))
         );
         assert_eq!(request.backend, "cpu");
-        assert_eq!(request.threads, 1);
+        assert_eq!(request.threads, slam_rs::sched::default_estimator_threads());
         assert!(request.pace_fps.is_none() && request.max_frames.is_none());
         assert!(
             serde_json::from_str::<ReplayRequest>(

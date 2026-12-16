@@ -14,7 +14,8 @@
 //! runtime's `--slam-set` keys, `--cpus` its CPU lists. `--profile` picks the VIO profile the `--set` keys apply on top of
 //! (default `live`, the runtime's).
 
-use slam_rs::replay::{feed_imu_through, percentile};
+use slam_rs::live::Quantiles;
+use slam_rs::replay::feed_imu_through;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -198,17 +199,14 @@ fn ate(est: &[Vec3F64], reference: &[Vec3F64]) -> Option<(f64, f64)> {
 }
 
 fn quantiles(values: &[f64]) -> serde_json::Value {
-    if values.is_empty() {
-        return serde_json::json!({"count": 0});
+    match Quantiles::of(values) {
+        None => serde_json::json!({"count": 0}),
+        Some(q) => serde_json::json!({
+            "count": values.len(),
+            "mean": q.mean,
+            "p50": q.p50, "p95": q.p95, "p99": q.p99, "max": q.max,
+        }),
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let q = |p: f64| percentile(&sorted, p);
-    serde_json::json!({
-        "count": sorted.len(),
-        "mean": sorted.iter().sum::<f64>() / sorted.len() as f64,
-        "p50": q(0.5), "p95": q(0.95), "p99": q(0.99), "max": q(1.0),
-    })
 }
 
 fn run(
