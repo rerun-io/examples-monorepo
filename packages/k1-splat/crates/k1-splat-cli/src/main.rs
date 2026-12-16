@@ -657,7 +657,6 @@ fn fast_convergence_is_opt_in_and_composes_with_overrides() {
         "--ppisp-lr",
         "0.002",
         "--ppisp-vignette",
-        "--stbn-polish",
         "--sh-degree",
         "2",
         "--max-gaussians",
@@ -672,7 +671,7 @@ fn fast_convergence_is_opt_in_and_composes_with_overrides() {
         (min_batch_frames, max_wait_ms, c.post_seed_steps),
         (1, 80, 0)
     );
-    assert!(c.schedule.fast_lr && c.schedule.dense_seed && c.schedule.stbn_polish);
+    assert!(c.schedule.fast_lr && c.schedule.dense_seed);
     assert_eq!(c.morton_every_batches, 16);
     assert_eq!(c.ppisp.lr, 0.004);
     assert_eq!(c.ppisp.spatial_update_every, 8);
@@ -687,5 +686,5 @@ fn fast_convergence_is_opt_in_and_composes_with_overrides() {
     assert_eq!(c.ppisp.lr, PpispConfig::default().lr);
     assert_eq!(c.ppisp.spatial_update_every, 16);
     assert!(!c.schedule.paced_seed && !c.schedule.early_sensor && !c.schedule.ssim_polish);
-    assert!(!c.schedule.fast_lr && !c.schedule.dense_seed && !c.schedule.stbn_polish);
+    assert!(!c.schedule.fast_lr && !c.schedule.dense_seed);
 }

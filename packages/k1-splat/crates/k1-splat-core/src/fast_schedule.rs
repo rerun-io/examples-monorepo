@@ -1,19 +1,5 @@
 //! Opt-in short-horizon training schedules.
 
-// Keep half the uniform draws. Alternate the others between a recent window
-// and a stratified tournament so a single outlier cannot monopolize replay.
-pub(crate) fn replay(step: usize, uniform: usize, losses: &[f32]) -> usize {
-    let n = losses.len();
-    match step % 4 {
-        0 => n - 1 - (step / 4) % n.min(8),
-        1 => (0..n.min(16))
-            .map(|i| (uniform + i * n / n.min(16)) % n)
-            .max_by(|&a, &b| losses[a].total_cmp(&losses[b]))
-            .unwrap(),
-        _ => uniform,
-    }
-}
-
 pub(crate) fn paced_capacity(budget: usize, progress: f32) -> usize {
     let start = (budget * 3 / 10).max(1);
     start + ((budget - start) as f64 * f64::from((progress / 0.75).clamp(0., 1.))).round() as usize
@@ -28,42 +14,15 @@ pub struct FastSchedule {
     /// Pace live seeds, adapt SSIM to image size, and cool splat updates near the end.
     #[arg(long)]
     pub fast_converge: bool,
-    /// Mix live trajectory replay with recent and high-loss training views.
-    #[arg(long)]
-    pub weighted_replay: bool,
-    /// Train at half resolution for the first half of the horizon.
-    #[arg(long)]
-    pub coarse_first: bool,
-    /// Train only the DC term for the first third of the horizon.
-    #[arg(long)]
-    pub sh_ramp: bool,
-    /// Raise quarter-density STBN to half density for the last 15%.
-    #[arg(long)]
-    pub stbn_polish: bool,
-    /// Limit the map to 70% of the configured Gaussian budget.
-    #[arg(long)]
-    pub lean_map: bool,
     /// Raise the anchor cap to 3000 until 80% occupancy.
     #[arg(long)]
     pub dense_seed: bool,
-    /// Start with wider splats and 70% alpha.
-    #[arg(long)]
-    pub wide_seed: bool,
     /// Scale splat learning rates to the step budget or live training trajectory.
     #[arg(long)]
     pub fast_lr: bool,
-    /// Use Adam betas 0.85 and 0.99 for splat parameters.
-    #[arg(long)]
-    pub fast_adam: bool,
-    /// Shorten only the second moment window (0.9, 0.99).
-    #[arg(long, conflicts_with = "fast_adam")]
-    pub short_variance: bool,
     /// Grow the live seed budget from 30% to full over the first 75% of views.
     #[arg(long)]
     pub paced_seed: bool,
-    /// Use a 20-frame recent window for one in three live draws.
-    #[arg(long, conflicts_with = "weighted_replay")]
-    pub recent_replay: bool,
     /// Use SSIM on every other step for the last 15%.
     #[arg(long)]
     pub ssim_polish: bool,
@@ -120,15 +79,6 @@ impl FastSchedule {
         }
     }
 
-    pub(crate) fn betas(self) -> (f32, f32) {
-        if self.fast_adam {
-            (0.85, 0.99)
-        } else if self.short_variance {
-            (0.9, 0.99)
-        } else {
-            (0.9, 0.999)
-        }
-    }
     pub fn resolved(mut self) -> Self {
         if self.fast_converge {
             self.fast_lr = true;
@@ -196,13 +146,6 @@ mod tests {
     }
 
     #[test]
-    fn replay_mixes_recent_hard_and_uniform_views() {
-        let losses = [0.0, 0.9, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1];
-        assert!(replay(0, 0, &losses) >= 2);
-        assert_eq!(replay(1, 0, &losses), 1);
-        assert_eq!(replay(2, 3, &losses), 3);
-    }
-    #[test]
     fn paced_capacity_leaves_space_for_later_rooms() {
         assert_eq!(paced_capacity(1, 0.), 1);
         assert_eq!(paced_capacity(50000, 0.), 15000);
@@ -210,6 +153,7 @@ mod tests {
         assert_eq!(paced_capacity(50000, 0.75), 50000);
         assert_eq!(paced_capacity(50000, 1.), 50000);
     }
+
     #[test]
     fn dense_seed_reserves_capacity_for_late_views() {
         assert_eq!(seed_limit(500, 0, 50000), 3000);

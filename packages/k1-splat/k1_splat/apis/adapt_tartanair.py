@@ -7,15 +7,15 @@ PYTHONPATH=packages/k1-splat pixi run --frozen -e simplecv-dev python packages/k
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import numpy as np
 from jaxtyping import Float32, Float64, Int64, UInt8, UInt16
-from serde import field, serde
 from serde.json import to_json
 
 from k1_splat.calib import project
 from k1_splat.config import CameraCalibConfig
+from k1_splat.manifest import Frame, Manifest, decode_video_samples
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -26,48 +26,6 @@ CAMERA: CameraCalibConfig = CameraCalibConfig("kb4", 1000, 1000, FOCAL, FOCAL, 4
 BASELINE_M: float = 0.25
 POSE_SOURCE: str = "TartanAir V2 GT (Z-up, RDF)"
 HOLDOUT_COUNT: int = 40
-
-
-@serde(deny_unknown_fields=True)
-@dataclass(frozen=True, slots=True)
-class Frame:
-    frame_id: int
-    """Zero-based index in the trimmed stereo stream."""
-    seq_index: int
-    """Position in timestamp order."""
-    timestamp_ns: int
-    """Catalog video time in nanoseconds."""
-    split: Literal["train", "holdout"]
-    """Only training frames contribute to the map."""
-    image_path: str
-    """Left camera PNG relative to the dataset."""
-    depth_path: str
-    """Axial depth PNG in millimeters, zero for unseen frames."""
-    world_T_cam: list[float]
-    """Row-major left camera pose."""
-    pose_source: str
-    """Pose provenance."""
-
-
-@serde(deny_unknown_fields=True)
-@dataclass(frozen=True, slots=True)
-class Manifest:
-    dataset: str
-    """Catalog segment ID."""
-    camera: CameraCalibConfig = field(flatten=True)
-    """Native left KB4 calibration."""
-    baseline_m: float
-    """Distance between optical centers in meters."""
-    pose_source: str
-    """Pose provenance."""
-    depth_source: str
-    """Stereo estimation method."""
-    num_train: int
-    """Number of mapping frames."""
-    num_holdout: int
-    """Number of unseen views."""
-    frames: list[Frame]
-    """Time-ordered frame records."""
 
 
 def make_manifest(segment: str, times: Int64[np.ndarray, "n"], poses: Float64[np.ndarray, "n 4 4"]) -> Manifest:
@@ -159,20 +117,15 @@ class Config:
 
 def _decode(samples: "pa.ChunkedArray") -> Iterator[UInt8[np.ndarray, "h w 3"]]:
     """Decode Dataforge AV1 in presentation order with bounded CPU memory."""
-    import av
-    from av.video.codeccontext import VideoCodecContext
 
-    codec: av.CodecContext = av.CodecContext.create("libdav1d", "r")
-    if not isinstance(codec, VideoCodecContext):
-        raise ValueError("Expected an AV1 video decoder")
-    codec.thread_count = 2
-    for sample in samples:
-        if not sample.is_valid or len(sample.values) != 1:
-            raise ValueError("Expected one AV1 packet per stereo timestamp")
-        for frame in codec.decode(av.Packet(sample.values[0].values.to_numpy().tobytes())):
-            yield frame.to_ndarray(format="bgr24")
-    for frame in codec.decode(None):
-        yield frame.to_ndarray(format="bgr24")
+    def packets() -> Iterator[bytes]:
+        for sample in samples:
+            if not sample.is_valid or len(sample.values) != 1:
+                raise ValueError("Expected one AV1 packet per stereo timestamp")
+            yield sample.values[0].values.to_numpy().tobytes()
+
+    for frame in decode_video_samples(packets(), "libdav1d", "bgr24", thread_count=2):
+        yield np.asarray(frame, dtype=np.uint8)
 
 
 def _write_png(path: Path, image: UInt8[np.ndarray, "h w 3"] | UInt8[np.ndarray, "h w"] | UInt16[np.ndarray, "h w"]) -> None:

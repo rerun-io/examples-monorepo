@@ -2385,7 +2385,7 @@ dependencies = [
 [[package]]
 name = "cubecl"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "cubecl-core",
  "cubecl-cpu",
@@ -2405,7 +2405,7 @@ dependencies = [
 [[package]]
 name = "cubecl-common"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "bytemuck",
  "cfg_aliases",
@@ -2429,7 +2429,7 @@ dependencies = [
 [[package]]
 name = "cubecl-core"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -2459,7 +2459,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cpp"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -2481,7 +2481,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cpu"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "bytemuck",
  "crossbeam-utils",
@@ -2503,7 +2503,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cuda"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -2523,7 +2523,7 @@ dependencies = [
 [[package]]
 name = "cubecl-environment"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "async-channel",
  "backtrace",
@@ -2563,7 +2563,7 @@ dependencies = [
 [[package]]
 name = "cubecl-hip"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -2596,7 +2596,7 @@ dependencies = [
 [[package]]
 name = "cubecl-ir"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "bumpalo",
  "cubecl-common",
@@ -2627,7 +2627,7 @@ dependencies = [
 [[package]]
 name = "cubecl-llvm"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "cc",
  "cubecl-core",
@@ -2647,7 +2647,7 @@ dependencies = [
 [[package]]
 name = "cubecl-macros"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "darling 0.24.1",
  "derive-new",
@@ -2664,7 +2664,7 @@ dependencies = [
 [[package]]
 name = "cubecl-macros-internal"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "darling 0.24.1",
  "inflections",
@@ -2676,7 +2676,7 @@ dependencies = [
 [[package]]
 name = "cubecl-metal"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "block2",
  "bytemuck",
@@ -2700,7 +2700,7 @@ dependencies = [
 [[package]]
 name = "cubecl-monitoring"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "cfg_aliases",
  "cubecl-ir",
@@ -2713,7 +2713,7 @@ dependencies = [
 [[package]]
 name = "cubecl-opt"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "cubecl-common",
  "cubecl-environment",
@@ -2734,7 +2734,7 @@ dependencies = [
 [[package]]
 name = "cubecl-runtime"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -2765,7 +2765,7 @@ dependencies = [
 [[package]]
 name = "cubecl-server"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -2793,7 +2793,7 @@ dependencies = [
 [[package]]
 name = "cubecl-spirv"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "bitflags 2.13.2",
  "cubecl-common",
@@ -2816,7 +2816,7 @@ dependencies = [
 [[package]]
 name = "cubecl-std"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "cubecl-common",
  "cubecl-core",
@@ -2833,7 +2833,7 @@ dependencies = [
 [[package]]
 name = "cubecl-tile"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "cubecl-core",
  "cubecl-ir",
@@ -2847,7 +2847,7 @@ dependencies = [
 [[package]]
 name = "cubecl-wgpu"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -2877,7 +2877,7 @@ dependencies = [
 [[package]]
 name = "cubecl-zspace"
 version = "0.12.0-pre.2"
-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+source = "git+https://github.com/ArthurBrussee/cubecl?rev=303a491e6901907e5310fb84fb67b42d287630fd#303a491e6901907e5310fb84fb67b42d287630fd"
 dependencies = [
  "serde",
  "smallvec",
@@ -5653,7 +5653,7 @@ checksum = "bc0287524726960e07b119cebd01678f852f147742ae0d925e6a520dca956126"
 [[package]]
 name = "naga"
 version = "30.0.1"
-source = "git+https://github.com/ArthurBrussee/wgpu?branch=fix%2Fwebgpu-errors-v30.0.1#de4d137a5303486913156e094ccf68491fe745af"
+source = "git+https://github.com/ArthurBrussee/wgpu?rev=de4d137a5303486913156e094ccf68491fe745af#de4d137a5303486913156e094ccf68491fe745af"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -5678,7 +5678,7 @@ dependencies = [
 [[package]]
 name = "naga-types"
 version = "30.0.1"
-source = "git+https://github.com/ArthurBrussee/wgpu?branch=fix%2Fwebgpu-errors-v30.0.1#de4d137a5303486913156e094ccf68491fe745af"
+source = "git+https://github.com/ArthurBrussee/wgpu?rev=de4d137a5303486913156e094ccf68491fe745af#de4d137a5303486913156e094ccf68491fe745af"
 dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
@@ -11354,7 +11354,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 [[package]]
 name = "wgpu"
 version = "30.0.1"
-source = "git+https://github.com/ArthurBrussee/wgpu?branch=fix%2Fwebgpu-errors-v30.0.1#de4d137a5303486913156e094ccf68491fe745af"
+source = "git+https://github.com/ArthurBrussee/wgpu?rev=de4d137a5303486913156e094ccf68491fe745af#de4d137a5303486913156e094ccf68491fe745af"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
@@ -11383,7 +11383,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "30.0.1"
-source = "git+https://github.com/ArthurBrussee/wgpu?branch=fix%2Fwebgpu-errors-v30.0.1#de4d137a5303486913156e094ccf68491fe745af"
+source = "git+https://github.com/ArthurBrussee/wgpu?rev=de4d137a5303486913156e094ccf68491fe745af#de4d137a5303486913156e094ccf68491fe745af"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -11416,7 +11416,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-apple"
 version = "30.0.1"
-source = "git+https://github.com/ArthurBrussee/wgpu?branch=fix%2Fwebgpu-errors-v30.0.1#de4d137a5303486913156e094ccf68491fe745af"
+source = "git+https://github.com/ArthurBrussee/wgpu?rev=de4d137a5303486913156e094ccf68491fe745af#de4d137a5303486913156e094ccf68491fe745af"
 dependencies = [
  "wgpu-hal",
 ]
@@ -11424,7 +11424,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-emscripten"
 version = "30.0.1"
-source = "git+https://github.com/ArthurBrussee/wgpu?branch=fix%2Fwebgpu-errors-v30.0.1#de4d137a5303486913156e094ccf68491fe745af"
+source = "git+https://github.com/ArthurBrussee/wgpu?rev=de4d137a5303486913156e094ccf68491fe745af#de4d137a5303486913156e094ccf68491fe745af"
 dependencies = [
  "wgpu-hal",
 ]
@@ -11432,7 +11432,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows-linux-android"
 version = "30.0.1"
-source = "git+https://github.com/ArthurBrussee/wgpu?branch=fix%2Fwebgpu-errors-v30.0.1#de4d137a5303486913156e094ccf68491fe745af"
+source = "git+https://github.com/ArthurBrussee/wgpu?rev=de4d137a5303486913156e094ccf68491fe745af#de4d137a5303486913156e094ccf68491fe745af"
 dependencies = [
  "wgpu-hal",
 ]
@@ -11440,7 +11440,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.1"
-source = "git+https://github.com/ArthurBrussee/wgpu?branch=fix%2Fwebgpu-errors-v30.0.1#de4d137a5303486913156e094ccf68491fe745af"
+source = "git+https://github.com/ArthurBrussee/wgpu?rev=de4d137a5303486913156e094ccf68491fe745af#de4d137a5303486913156e094ccf68491fe745af"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -11495,7 +11495,7 @@ dependencies = [
 [[package]]
 name = "wgpu-naga-bridge"
 version = "30.0.1"
-source = "git+https://github.com/ArthurBrussee/wgpu?branch=fix%2Fwebgpu-errors-v30.0.1#de4d137a5303486913156e094ccf68491fe745af"
+source = "git+https://github.com/ArthurBrussee/wgpu?rev=de4d137a5303486913156e094ccf68491fe745af#de4d137a5303486913156e094ccf68491fe745af"
 dependencies = [
  "naga",
  "wgpu-types",
@@ -11504,7 +11504,7 @@ dependencies = [
 [[package]]
 name = "wgpu-types"
 version = "30.0.1"
-source = "git+https://github.com/ArthurBrussee/wgpu?branch=fix%2Fwebgpu-errors-v30.0.1#de4d137a5303486913156e094ccf68491fe745af"
+source = "git+https://github.com/ArthurBrussee/wgpu?rev=de4d137a5303486913156e094ccf68491fe745af#de4d137a5303486913156e094ccf68491fe745af"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",

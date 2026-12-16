@@ -1,4 +1,4 @@
-//! Elementwise Adam for the three live splat parameter tensors.
+//! Fused single-launch elementwise Adam for the three live splat parameter tensors.
 use burn::{
     backend::{
         Backend, Dispatch, ExtensionType, TensorMetadata,
@@ -10,49 +10,8 @@ use burn::{
     tensor::Tensor,
 };
 
-#[derive(Debug, Clone, ExtensionType)]
-#[extension_type(fusion)]
-struct Updated<B: Backend> {
-    param: FloatTensor<B>,
-    first: FloatTensor<B>,
-    second: FloatTensor<B>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Rate {
-    numerator: f32,
-    betas: (f32, f32),
-    epsilon: f32,
-    scaled: bool,
-}
-
-fn metadata(
-    p: &TensorSpec,
-    _: &TensorSpec,
-    _: &TensorSpec,
-    _: &TensorSpec,
-    _: &TensorSpec,
-    _: &Rate,
-) -> UpdatedMetadata {
-    UpdatedMetadata {
-        param: p.clone(),
-        first: p.clone(),
-        second: p.clone(),
-    }
-}
-
-#[burn::backend::backend_extension(Cube, Fusion)]
-trait AdamOps: Backend {
-    #[fusion(meta = metadata)]
-    fn update_splat(
-        param: FloatTensor<Self>,
-        first: FloatTensor<Self>,
-        second: FloatTensor<Self>,
-        grad: FloatTensor<Self>,
-        scale: FloatTensor<Self>,
-        rate: Rate,
-    ) -> Updated<Self>;
-}
+const BETA1: f32 = 0.9;
+const BETA2: f32 = 0.999;
 
 mod kernel {
     use burn::cubecl;
@@ -160,27 +119,6 @@ mod kernel {
             row,
         );
     }
-
-    #[cube(launch)]
-    pub fn update(
-        param: &mut Tensor<f32>,
-        first: &mut Tensor<f32>,
-        second: &mut Tensor<f32>,
-        grad: &Tensor<f32>,
-        scale: &Tensor<f32>,
-        numerator: f32,
-        beta1: f32,
-        beta2: f32,
-        epsilon: f32,
-        #[comptime] scaled: bool,
-    ) {
-        let i = ABSOLUTE_POS as usize;
-        if i < param.len() {
-            update_one(
-                param, first, second, grad, scale, numerator, beta1, beta2, epsilon, scaled, i,
-            );
-        }
-    }
 }
 
 // Never overwrite storage still shared with an earlier map snapshot.
@@ -196,8 +134,8 @@ fn contiguous(t: CubeTensor) -> CubeTensor {
 }
 
 // Each group carries the parameter, first moment, second moment and gradient.
-pub(super) type Input<const D: usize> = (Tensor<D>, Tensor<D>, Tensor<D>, Tensor<D>);
-pub(super) type State<const D: usize> = (Tensor<D>, Tensor<D>, Tensor<D>);
+pub(crate) type Input<const D: usize> = (Tensor<D>, Tensor<D>, Tensor<D>, Tensor<D>);
+pub(crate) type State<const D: usize> = (Tensor<D>, Tensor<D>, Tensor<D>);
 
 #[derive(Debug, Clone, ExtensionType)]
 #[extension_type(fusion)]
@@ -272,6 +210,7 @@ trait AllAdamOps: Backend {
         rates: Rates,
     ) -> AllUpdated<Self>;
 }
+
 impl AllAdamOps for CubeBackend {
     fn update_all(
         transform: CubeTensor,
@@ -341,8 +280,7 @@ impl AllAdamOps for CubeBackend {
     }
 }
 
-// K1_SPLIT_ADAM selects the three-launch reference for controlled timing runs.
-pub(super) fn step_all(
+pub(crate) fn step_all(
     transform: Input<2>,
     sh: Input<3>,
     opacity: Input<1>,
@@ -350,7 +288,6 @@ pub(super) fn step_all(
     sh_lr: f32,
     opacity_lr: f32,
     time: i32,
-    (beta1, beta2): (f32, f32),
 ) -> (State<2>, State<3>, State<1>) {
     let [n] = opacity.0.dims();
     assert_eq!(transform.0.dims(), [n, 10]);
@@ -364,36 +301,11 @@ pub(super) fn step_all(
     check(&transform);
     check(&sh);
     check(&opacity);
-    if std::env::var_os("K1_SPLIT_ADAM").is_some() {
-        return (
-            step(
-                transform.0,
-                transform.1,
-                transform.2,
-                transform.3,
-                Some(scale),
-                1.,
-                time,
-                (beta1, beta2),
-            ),
-            step(sh.0, sh.1, sh.2, sh.3, None, sh_lr, time, (beta1, beta2)),
-            step(
-                opacity.0,
-                opacity.1,
-                opacity.2,
-                opacity.3,
-                None,
-                opacity_lr,
-                time,
-                (beta1, beta2),
-            ),
-        );
-    }
-    let bias = (1. - beta2.powi(time)).sqrt();
-    let numerator = |lr: f32| lr * bias / (1. - beta1.powi(time));
+    let bias = (1. - BETA2.powi(time)).sqrt();
+    let numerator = |lr: f32| lr * bias / (1. - BETA1.powi(time));
     let rates = Rates {
-        beta1,
-        beta2,
+        beta1: BETA1,
+        beta2: BETA2,
         epsilon: 1e-10 * bias,
         transform: numerator(1.),
         sh: numerator(sh_lr),
@@ -434,135 +346,82 @@ pub(super) fn step_all(
     )
 }
 
-impl AdamOps for CubeBackend {
-    fn update_splat(
-        param: CubeTensor,
-        first: CubeTensor,
-        second: CubeTensor,
-        grad: CubeTensor,
-        scale: CubeTensor,
-        rate: Rate,
-    ) -> Updated<Self> {
-        let client = param.client.clone();
-        let dim = CubeDim::new_1d(256);
-        let count = calculate_cube_count_elemwise(&client, param.shape().num_elements(), dim);
-        let param = owned(param);
-        let first = owned(first);
-        let second = owned(second);
-        kernel::update::launch(
-            &client,
-            count,
-            dim,
-            param.clone().into_tensor_arg(),
-            first.clone().into_tensor_arg(),
-            second.clone().into_tensor_arg(),
-            contiguous(grad).into_tensor_arg(),
-            contiguous(scale).into_tensor_arg(),
-            rate.numerator,
-            rate.betas.0,
-            rate.betas.1,
-            rate.epsilon,
-            rate.scaled,
-        );
-        Updated {
-            param,
-            first,
-            second,
-        }
-    }
-}
-
-pub(super) fn step<const D: usize>(
-    param: Tensor<D>,
-    first: Tensor<D>,
-    second: Tensor<D>,
-    grad: Tensor<D>,
-    scale: Option<Tensor<D>>,
-    lr: f32,
-    time: i32,
-    (beta1, beta2): (f32, f32),
-) -> (Tensor<D>, Tensor<D>, Tensor<D>) {
-    assert_eq!(param.dims(), grad.dims());
-    assert_eq!(param.dims(), first.dims());
-    assert_eq!(param.dims(), second.dims());
-    if let Some(s) = &scale {
-        assert_eq!(s.dims().as_slice(), &[1, 10]);
-        assert_eq!(param.dims()[1], 10);
-    }
-    let bias = (1. - beta2.powi(time)).sqrt();
-    let rate = Rate {
-        betas: (beta1, beta2),
-        numerator: lr * bias / (1. - beta1.powi(time)),
-        epsilon: 1e-10 * bias,
-        scaled: scale.is_some(),
-    };
-    let scale = scale.unwrap_or_else(|| grad.clone());
-    let out = <Dispatch as AdamOps>::update_splat(
-        param.into_dispatch(),
-        first.into_dispatch(),
-        second.into_dispatch(),
-        grad.into_dispatch(),
-        scale.into_dispatch(),
-        rate,
-    );
-    (
-        Tensor::from_dispatch(out.param),
-        Tensor::from_dispatch(out.first),
-        Tensor::from_dispatch(out.second),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use burn::backend::wgpu::WgpuDevice;
 
-    #[test]
-    fn adam_matches_dense_updates_and_keeps_shared_inputs() {
-        let device = WgpuDevice::default().into();
-        let p: Tensor<2> =
-            Tensor::from_floats([[1., 2., 3., 4., 5., 6., 7., 8., 9., 10.]], &device)
-                .repeat_dim(0, 27);
-        let scales = Tensor::from_floats([[0.2, 0.2, 0.2, 1., 1., 1., 1., 2., 2., 2.]], &device);
-        for (beta1, beta2) in [(0.9f32, 0.999f32), (0.9, 0.99), (0.85, 0.99)] {
-            for scale in [None, Some(scales.clone())] {
-                let mut expected = p.clone();
-                let mut m = Tensor::zeros_like(&p);
-                let mut v = Tensor::zeros_like(&p);
-                let mut state = (p.clone(), m.clone(), v.clone());
-                for time in 1..=5 {
-                    let g = p.clone() - time as f32;
-                    state = step(
-                        state.0,
-                        state.1,
-                        state.2,
-                        g.clone(),
-                        scale.clone(),
-                        0.025,
-                        time,
-                        (beta1, beta2),
-                    );
-                    m = m * beta1 + g.clone() * (1. - beta1);
-                    v = v * beta2 + g.square() * (1. - beta2);
-                    let bias = (1. - beta2.powi(time)).sqrt();
-                    let mut update = (m.clone() * (0.025 * bias / (1. - beta1.powi(time))))
-                        / (v.clone().sqrt() + 1e-10 * bias);
-                    if let Some(s) = &scale {
-                        update = update * s.clone();
-                    }
-                    expected = expected - update;
-                }
-                for (actual, reference) in [(state.0, expected), (state.1, m), (state.2, v)] {
-                    let error = (actual - reference).abs().max().into_scalar::<f32>();
-                    assert!(error < 2e-6, "{error}");
-                }
-                assert_eq!(p.clone().max().into_scalar::<f32>(), 10.);
-            }
+    fn dense_step<const D: usize>(
+        input: Input<D>,
+        scale: Option<Tensor<D>>,
+        lr: f32,
+        time: i32,
+    ) -> State<D> {
+        let (param, first, second, grad) = input;
+        let m = first * BETA1 + grad.clone() * (1. - BETA1);
+        let v = second * BETA2 + grad.square() * (1. - BETA2);
+        let bias = (1. - BETA2.powi(time)).sqrt();
+        let mut update = (m.clone() * (lr * bias / (1. - BETA1.powi(time))))
+            / (v.clone().sqrt() + 1e-10 * bias);
+        if let Some(s) = scale {
+            update = update * s;
+        }
+        (param - update, m, v)
+    }
+
+    fn assert_state_close<const D: usize>(actual: State<D>, expected: State<D>) {
+        for (a, b) in [
+            (actual.0, expected.0),
+            (actual.1, expected.1),
+            (actual.2, expected.2),
+        ] {
+            let error = (a - b).abs().max().into_scalar::<f32>();
+            assert!(error < 2e-6, "{error}");
         }
     }
 
     #[test]
-    fn fused_adam_matches_three_dispatches() {
+    fn adam_matches_dense_updates_and_keeps_shared_inputs() {
+        let device = WgpuDevice::default().into();
+        let t0: Tensor<2> =
+            Tensor::from_floats([[1., 2., 3., 4., 5., 6., 7., 8., 9., 10.]], &device)
+                .repeat_dim(0, 27);
+        let s0: Tensor<3> = Tensor::from_floats([[[0.1, 0.2, 0.3]]], &device).repeat_dim(0, 27);
+        let o0: Tensor<1> = Tensor::full([27], 0.5, &device);
+        let scale = Tensor::from_floats([[0.2, 0.2, 0.2, 1., 1., 1., 1., 2., 2., 2.]], &device);
+
+        let mut actual_t = (t0.clone(), Tensor::zeros_like(&t0), Tensor::zeros_like(&t0));
+        let mut actual_s = (s0.clone(), Tensor::zeros_like(&s0), Tensor::zeros_like(&s0));
+        let mut actual_o = (o0.clone(), Tensor::zeros_like(&o0), Tensor::zeros_like(&o0));
+        let mut ref_t = actual_t.clone();
+        let mut ref_s = actual_s.clone();
+        let mut ref_o = actual_o.clone();
+
+        for time in 1..=5 {
+            let gt = t0.clone() - time as f32;
+            let gs = s0.clone() - time as f32 * 0.1;
+            let go = o0.clone() - time as f32 * 0.2;
+            (actual_t, actual_s, actual_o) = step_all(
+                (actual_t.0, actual_t.1, actual_t.2, gt.clone()),
+                (actual_s.0, actual_s.1, actual_s.2, gs.clone()),
+                (actual_o.0, actual_o.1, actual_o.2, go.clone()),
+                scale.clone(),
+                0.008,
+                0.05,
+                time,
+            );
+            ref_t = dense_step((ref_t.0, ref_t.1, ref_t.2, gt), Some(scale.clone()), 1., time);
+            ref_s = dense_step((ref_s.0, ref_s.1, ref_s.2, gs), None, 0.008, time);
+            ref_o = dense_step((ref_o.0, ref_o.1, ref_o.2, go), None, 0.05, time);
+            assert_state_close(actual_t.clone(), ref_t.clone());
+            assert_state_close(actual_s.clone(), ref_s.clone());
+            assert_state_close(actual_o.clone(), ref_o.clone());
+        }
+        assert_eq!(t0.max().into_scalar::<f32>(), 10.);
+    }
+
+    #[test]
+    fn fused_adam_matches_dense_across_sh_degrees() {
         let device = WgpuDevice::default().into();
         let make = |n| {
             Tensor::<1>::from_data(
@@ -584,31 +443,6 @@ mod tests {
                 p - 0.3,
             )
         }
-        fn check<const D: usize>(
-            actual: State<D>,
-            input: Input<D>,
-            scale: Option<Tensor<D>>,
-            lr: f32,
-        ) {
-            let expected = step(
-                input.0,
-                input.1,
-                input.2,
-                input.3,
-                scale,
-                lr,
-                17,
-                (0.85, 0.99),
-            );
-            for (a, b) in [
-                (actual.0, expected.0),
-                (actual.1, expected.1),
-                (actual.2, expected.2),
-            ] {
-                let error = (a - b).abs().max().into_scalar::<f32>();
-                assert!(error < 2e-6, "{error}");
-            }
-        }
         for c in [1, 4, 16] {
             let t = inputs(make(2570).reshape([257, 10]));
             let s = inputs(make(257 * c * 3).reshape([257, c, 3]));
@@ -621,11 +455,10 @@ mod tests {
                 0.008,
                 0.05,
                 17,
-                (0.85, 0.99),
             );
-            check(tn, t, Some(scale.clone()), 1.);
-            check(sn, s, None, 0.008);
-            check(on, o, None, 0.05);
+            assert_state_close(tn, dense_step(t, Some(scale.clone()), 1., 17));
+            assert_state_close(sn, dense_step(s, None, 0.008, 17));
+            assert_state_close(on, dense_step(o, None, 0.05, 17));
         }
     }
 }

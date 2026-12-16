@@ -486,7 +486,7 @@ index ad43a9e..03ed461 100644
 +    out_values: &mut Tensor<u32>,
 +    shift: u32,
 +) {
-+    let i = ABSOLUTE_POS as usize;
++    let i = ABSOLUTE_POS;
 +    if i < src.len() {
 +        let key = src[i];
 +        let digit = (key >> shift) & 255u32;

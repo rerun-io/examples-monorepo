@@ -557,11 +557,6 @@ impl PpispModel {
         rgb.clamp(0.0, 1.0)
     }
 
-    /// PPISP + GOFish physical regularization losses (exact weights from `PPISPConfig` & GOFish A.4).
-    pub fn regularization_loss_active(&self, active_views: usize) -> Option<Tensor<1>> {
-        self.regularization_for_step(active_views, true)
-    }
-
     // Regularizing detached spatial parameters would still feed Adam and
     // invalidate the gain cache on every step.
     pub(crate) fn regularization_for_step(
@@ -877,7 +872,7 @@ mod tests {
         for step in 0..40 {
             let pred = model.apply_to_render_cached(img.clone(), 0, true);
             let mut loss = (pred - target.clone()).square().mean();
-            if let Some(reg) = model.regularization_loss_active(1) {
+            if let Some(reg) = model.regularization_for_step(1, true) {
                 loss = loss + reg * 1e-3;
             }
             let val = loss.clone().without_autodiff().into_scalar::<f32>();
