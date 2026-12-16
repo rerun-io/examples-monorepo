@@ -603,7 +603,7 @@ mod tests {
         Ok(())
     }
 
-    /// Rectified pinhole stereo rig (K1 intrinsics 544x448, 7 cm baseline): device stereo guesses
+    /// Rectified pinhole stereo rig (544x448, 7 cm baseline): device stereo guesses
     /// match host `project_between_cams` with identical validity and <= 1e-4 px max error.
     #[test]
     fn pinhole_rig_stereo_guesses_match_the_host() -> Result<(), GpuError> {

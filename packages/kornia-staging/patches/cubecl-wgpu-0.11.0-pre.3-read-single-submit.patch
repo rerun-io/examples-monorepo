@@ -1,0 +1,55 @@
+diff --git a/src/compute/schedule.rs b/src/compute/schedule.rs
+index e1cddd5..eff4322 100644
+--- a/src/compute/schedule.rs
++++ b/src/compute/schedule.rs
+@@ -223,6 +223,9 @@ impl SchedulerStreamBackend for ScheduledWgpuBackend {
+     }
+ 
+     fn flush(stream: &mut Self::Stream) {
++        if stream.defer_scheduler_flush {
++            return;
++        }
+         let _ = stream
+             .flush(StreamErrorMode {
+                 ignore: true,
+diff --git a/src/compute/server.rs b/src/compute/server.rs
+index 41a1283..54d54c2 100644
+--- a/src/compute/server.rs
++++ b/src/compute/server.rs
+@@ -394,9 +394,14 @@ impl<C: WgpuCompiler> ComputeServer for WgpuServer<C> {
+             resources.push((resource, desc.shape, desc.elem_size));
+         }
+ 
++        // Fold reading-stream compute dispatches and readback copies into one queue.submit().
++        // In Interleave scheduling, all other streams flush before `stream_id` (`streams[0]`),
++        // and `read_resources()` flushes `stream_id` once after appending the staging copies.
++        self.scheduler.stream(&stream_id).defer_scheduler_flush = true;
+         self.scheduler.execute_streams(streams);
+ 
+         let stream = self.scheduler.stream(&stream_id);
++        stream.defer_scheduler_flush = false;
+         stream.read_resources(resources)
+     }
+ 
+diff --git a/src/compute/stream.rs b/src/compute/stream.rs
+index e4f83ff..8a775fc 100644
+--- a/src/compute/stream.rs
++++ b/src/compute/stream.rs
+@@ -68,6 +68,9 @@ pub struct WgpuStream {
+     /// Used to prevent wgpu staging buffer pool exhaustion during bulk writes
+     /// (e.g. model loading with hundreds of tensors).
+     pending_write_count: usize,
++    /// When set by single-stream `WgpuServer::read`, suppress the scheduler's flush so
++    /// `read_resources` appends its staging copies to the same encoder and submits once.
++    pub(crate) defer_scheduler_flush: bool,
+     /// Cross-stream input bindings for tasks recorded but not yet submitted.
+     /// Kept alive here until the next `flush` ties their release to the submission's completion.
+     /// See [`ScheduleTask::Execute::pins`](crate::schedule::ScheduleTask).
+@@ -156,6 +159,7 @@ impl WgpuStream {
+             poll,
+             submission_load: SubmissionLoad::default(),
+             pending_write_count: 0,
++            defer_scheduler_flush: false,
+             shared_bindings: SharedMemoryBindings::default(),
+             // Tighter entry cap than the default policy: the uniforms pool is
+             // bucketed exclusive pages with a 32 KiB minimum, so every cached
