@@ -86,7 +86,7 @@ def f32(value: float) -> float:
 
 def code_lut(cap: Capture, meter: float) -> dict[int, int]:
     """K1DEP001 code for every integer disparity left - right in [-255, 255], in float32 like the runner."""
-    focal_baseline: float = f32(cap.fx * cap.width / cap.width * cap.baseline_m)
+    focal_baseline: float = f32(cap.fx * cap.baseline_m)
     lut: dict[int, int] = {}
     for disparity in range(-255, 256):
         if disparity <= 0.5:
@@ -366,9 +366,10 @@ def run_runner(
     return Run(summary, x5, tee, depth, elapsed_s, err)
 
 
-def check_tee(run: Run, cap: Capture) -> None:
+def check_tee(run: Run, cap: Capture, count: int | None = None) -> None:
     """The tee must carry the calibration and every X5 packet byte for byte."""
-    expected: bytes = cap.head + cap.calib + b"".join(p.encode(i, cap.width, cap.height) for i, p in enumerate(run.x5.sent))
+    packets: list[Packet] = run.x5.sent if count is None else run.x5.sent[:count]
+    expected: bytes = cap.head + cap.calib + b"".join(p.encode(i, cap.width, cap.height) for i, p in enumerate(packets))
     assert bytes(run.tee.data) == expected, f"tee bytes differ ({len(run.tee.data)} vs {len(expected)})"
 
 
@@ -432,8 +433,7 @@ def main() -> None:
     assert s["depth_frames_dropped"] == 0 and len(run.depth.frames) == s["depth_frames_sent"], s
     received: int = int(s["x5_packets_received"])
     assert sent >= received
-    tee_expected: bytes = cap.head + cap.calib + b"".join(p.encode(i, cap.width, cap.height) for i, p in enumerate(run.x5.sent[:received]))
-    assert bytes(run.tee.data) == tee_expected, "tee bytes differ"
+    check_tee(run, cap, received)
     check_depth(run, cap, 4, 100.0, every_selected=s["pairs_dropped"] == 0)
     print(
         f"PASS live --duration 0 stops cleanly on SIGTERM: {s['x5_packets_received']} packets tee'd, "

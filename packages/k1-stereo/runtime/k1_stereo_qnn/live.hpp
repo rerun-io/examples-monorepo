@@ -32,15 +32,7 @@ struct Socket {
         }
     }
     void open(const std::string &address, bool listener = false) {
-        auto colon = address.find(':');
-        require(colon != address.npos, "expected IPv4:port");
-        int port = integer(address.substr(colon + 1));
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(port);
-        require(port && port <= 65535 &&
-                    inet_pton(AF_INET, address.substr(0, colon).c_str(), &addr.sin_addr) == 1,
-                "bad address");
+        sockaddr_in addr = k1dep::parse_address(address, "bad address");
         fd = socket(AF_INET, SOCK_STREAM, 0);
         require(fd >= 0, "socket failed");
         auto ptr = reinterpret_cast<sockaddr *>(&addr);
@@ -91,21 +83,7 @@ struct Socket {
         }
         return true;
     }
-    // False if the peer closed, reset or stalled past SO_SNDTIMEO.
-    bool sendAll(const uint8_t *p, size_t n) {
-        while (n) {
-            auto bytes = send(fd, p, n, MSG_NOSIGNAL);
-            if (bytes < 0 && errno == EINTR) {
-                continue;
-            }
-            if (bytes <= 0) {
-                return false;
-            }
-            p += bytes;
-            n -= bytes;
-        }
-        return true;
-    }
+    bool sendAll(const uint8_t *p, size_t n) { return k1dep::send_all(fd, p, n); }
     // A tee client never sends, so readable EOF or an error means it hung up.
     bool peerClosed() const {
         uint8_t byte;
@@ -183,6 +161,13 @@ inline std::string live(const Options &o, Engine &first, Engine &e) {
     const bool blockForSlot = o.pipeline && listener.fd < 0;
     uint64_t pairIndex = 0;
     bool warnedClock = false;
+    // Tee clients may come and go (k1-slam-rs first connects only to read the calibration).
+    // A lost client never stops capture or inference: drop it and give the next client a
+    // fresh header and calibration.
+    auto dropTee = [&] {
+        tee.reset();
+        fprintf(stderr, "warning: tee client disconnected; waiting for reconnect\n");
+    };
     std::thread reader([&] {
         try {
             while (!stop && !interrupted && now() < end) {
@@ -196,13 +181,6 @@ inline std::string live(const Options &o, Engine &first, Engine &e) {
                 }
                 auto arrival = now();
                 ++s.packets;
-                // Tee clients may come and go (k1-slam-rs first connects only to read
-                // the calibration). A lost client never stops capture or inference:
-                // drop it and give the next client a fresh header and calibration.
-                auto dropTee = [&] {
-                    tee.reset();
-                    fprintf(stderr, "warning: tee client disconnected; waiting for reconnect\n");
-                };
                 if (tee.fd >= 0 && tee.peerClosed()) {
                     dropTee();
                 }

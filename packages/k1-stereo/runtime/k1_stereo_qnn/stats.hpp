@@ -2,15 +2,9 @@
 #include "engine.hpp"
 #include "depth_stream.hpp"
 #include "options.hpp"
-#include <ctime>
 #include <fcntl.h>
 #include <unistd.h>
 
-inline int64_t now(clockid_t clock = CLOCK_MONOTONIC) {
-    timespec t;
-    clock_gettime(clock, &t);
-    return int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
-}
 inline void save(const std::string &path, const void *data, size_t n) {
     int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {

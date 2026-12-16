@@ -14,6 +14,17 @@ inline int integer(const std::string &s) {
     require(r.ec == std::errc() && r.ptr == end && i >= 0, "expected nonnegative integer");
     return i;
 }
+inline double real(const std::string &s, const char *err) {
+    size_t used = 0;
+    double v = 0;
+    try {
+        v = std::stod(s, &used);
+    } catch (const std::exception &) {
+        require(false, err);
+    }
+    require(used == s.size() && std::isfinite(v), err);
+    return v;
+}
 inline std::vector<int> indices(const std::string &s) {
     std::vector<int> ids;
     size_t pos = 0;
@@ -101,24 +112,14 @@ struct Options {
             stride = integer(get("--stride", "1"));
             require(stride >= 1, "--stride must be >= 1");
             depthConnect = get("--depth-connect");
-            auto meter = get("--depth-meter", "125");
-            size_t used = 0;
-            double m = 0;
-            try {
-                m = std::stod(meter, &used);
-            } catch (const std::exception &) {
-            }
-            require(used == meter.size() && std::isfinite(m) && m > 0 && m <= 1e6, "invalid --depth-meter");
+            double m = real(get("--depth-meter", "125"), "invalid --depth-meter");
+            require(m > 0 && m <= 1e6, "invalid --depth-meter");
             depthMeter = float(m);
             color = get("--luma-only").empty();
         } else {
             clip = get("--clip");
-            auto rate = get("--target-fps", "0");
-            size_t used;
-            targetFps = std::stod(rate, &used);
-            require(used == rate.size() && std::isfinite(targetFps) && targetFps >= 0 &&
-                        (!targetFps || 1e9 / targetFps < 9e18),
-                    "invalid --target-fps");
+            targetFps = real(get("--target-fps", "0"), "invalid --target-fps");
+            require(targetFps >= 0 && (!targetFps || 1e9 / targetFps < 9e18), "invalid --target-fps");
             require(!clip.empty(), "replay requires --clip");
             warmup = integer(get("--warmup", "10"));
             limit = integer(get("--max-frames", "0"));

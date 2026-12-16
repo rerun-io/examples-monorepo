@@ -75,11 +75,6 @@ static void live_tests() {
 }
 
 // K1DEP001 depth stream (depth_stream.hpp).
-static int64_t mono_ns() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
 // Loopback listener on an ephemeral port. Returns fd and "127.0.0.1:port".
 static int listen_loopback(std::string &address) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -194,10 +189,10 @@ static void depth_stream_tests() {
         close(server);
         std::vector<float> z(544 * 448, 1.f);
         k1dep::Sender sender(address, k1dep::scaled(cam, 544, 448, m));
-        auto t0 = mono_ns();
+        auto t0 = now();
         for (int i = 0; i < 20; i++)
             sender.submit(z.data(), z.size(), i);
-        assert(mono_ns() - t0 < 1000000000);
+        assert(now() - t0 < 1000000000);
         sender.finish();
         assert(sender.sent == 0 && sender.dropped == 20);
     }
@@ -212,14 +207,14 @@ static void depth_stream_tests() {
         k1dep::Sender sender(address, k1dep::scaled(cam, 544, 448, m), 1);
         int64_t worst = 0;
         for (int i = 0; i < 60; i++) {
-            auto t0 = mono_ns();
+            auto t0 = now();
             sender.submit(z.data(), z.size(), i);
-            worst = std::max(worst, mono_ns() - t0);
+            worst = std::max(worst, now() - t0);
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
-        auto t0 = mono_ns();
+        auto t0 = now();
         sender.finish();
-        assert(mono_ns() - t0 < 3000000000LL);
+        assert(now() - t0 < 3000000000LL);
         assert(sender.dropped > 0 && sender.sent + sender.dropped == 60);
         assert(worst < 50000000);
         printf("  stalled receiver: worst submit %.2f ms, sent %llu, dropped %llu\n", worst / 1e6,
@@ -312,13 +307,7 @@ int main(int argc, char **argv) {
             assert(name == "invalid");
         }
     }
-    {
-        std::string args[] = {"runner", "replay", "--clip", "test", "--backend", "htp", "--context", "ctx", "--perf-profile", "none"};
-        char *cargv[10];
-        for (int i = 0; i < 10; ++i)
-            cargv[i] = args[i].data();
-        assert(Options(10, cargv).perf == "none");
-    }
+    assert(parse({"runner", "replay", "--clip", "test", "--backend", "htp", "--context", "ctx", "--perf-profile", "none"}).perf == "none");
     puts("PASS power profile parsing, DCVS modes and voltage corners, fractional FPS, no power vote");
     Clip clip(argv[1]);
     auto check = [](Calib c) {

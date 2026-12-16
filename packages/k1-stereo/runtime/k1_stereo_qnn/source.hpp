@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <stdexcept>
 #include <vector>
@@ -14,6 +15,11 @@ inline void require(bool condition, const char *msg) {
     if (!condition) {
         throw std::runtime_error(msg);
     }
+}
+inline int64_t now(clockid_t clock = CLOCK_MONOTONIC) {
+    timespec t;
+    clock_gettime(clock, &t);
+    return int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
 }
 template <class T> T field(const uint8_t *buf, int off) {
     T v;

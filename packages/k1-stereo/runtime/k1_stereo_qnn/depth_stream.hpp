@@ -1,5 +1,5 @@
 #pragma once
-// K1DEP001 live depth stream (see /home/pablo/data/k1-video/PROTOCOL.md).
+// K1DEP001 live depth stream (see PROTOCOL.md).
 // Raw little-endian uint16 codes only (flags = 0). All fields little-endian.
 #include "source.hpp"
 #include <algorithm>
@@ -16,7 +16,6 @@
 #include <string>
 #include <sys/socket.h>
 #include <thread>
-#include <time.h>
 #include <unistd.h>
 
 namespace k1dep {
@@ -87,9 +86,9 @@ inline std::array<uint8_t, kFrameHeaderSize> frame_header(int64_t t_ns, uint32_t
     return b;
 }
 
-inline sockaddr_in parse_address(const std::string &address) {
+inline sockaddr_in parse_address(const std::string &address, const char *err = "bad --depth-connect address") {
     auto colon = address.rfind(':');
-    require(colon != address.npos, "--depth-connect expects IPv4:port");
+    require(colon != address.npos, err);
     int port = 0;
     auto p = address.data() + colon + 1, end = address.data() + address.size();
     auto r = std::from_chars(p, end, port);
@@ -98,8 +97,24 @@ inline sockaddr_in parse_address(const std::string &address) {
     addr.sin_port = htons(uint16_t(port));
     require(r.ec == std::errc() && r.ptr == end && port > 0 && port <= 65535 &&
                 inet_pton(AF_INET, address.substr(0, colon).c_str(), &addr.sin_addr) == 1,
-            "bad --depth-connect address");
+            err);
     return addr;
+}
+
+// False if the peer closed, reset, or stalled past SO_SNDTIMEO.
+inline bool send_all(int fd, const uint8_t *p, size_t n) {
+    while (n) {
+        auto bytes = send(fd, p, n, MSG_NOSIGNAL);
+        if (bytes < 0 && errno == EINTR) {
+            continue;
+        }
+        if (bytes <= 0) {
+            return false;
+        }
+        p += bytes;
+        n -= size_t(bytes);
+    }
+    return true;
 }
 
 // One producer (Stats::finish) and one sender thread share a single mailbox
@@ -123,11 +138,6 @@ class Sender {
     uint32_t index = 0;
     bool warnedConnect = false;
 
-    static int64_t monotonic() {
-        timespec t;
-        clock_gettime(CLOCK_MONOTONIC, &t);
-        return int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
-    }
     void disconnect(const char *why) {
         if (fd >= 0) {
             fprintf(stderr, "warning: depth stream %s; reconnecting\n", why);
@@ -135,20 +145,7 @@ class Sender {
             fd = -1;
         }
     }
-    bool sendAll(const uint8_t *p, size_t n) {
-        while (n) {
-            auto bytes = send(fd, p, n, MSG_NOSIGNAL);
-            if (bytes < 0 && errno == EINTR) {
-                continue;
-            }
-            if (bytes <= 0) {
-                return false;
-            }
-            p += bytes;
-            n -= size_t(bytes);
-        }
-        return true;
-    }
+    bool sendAll(const uint8_t *p, size_t n) { return send_all(fd, p, n); }
     // Non-blocking connect bounded to one second, then blocking sends with a timeout.
     bool connectOnce() {
         int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -188,7 +185,7 @@ class Sender {
         int64_t retryAt = 0;
         std::unique_lock<std::mutex> guard(lock);
         while (true) {
-            if (fd < 0 && !stop && monotonic() >= retryAt) {
+            if (fd < 0 && !stop && now() >= retryAt) {
                 guard.unlock();
                 bool ok = connectOnce();
                 guard.lock();
@@ -197,7 +194,7 @@ class Sender {
                         fprintf(stderr, "warning: depth stream cannot connect; dropping frames and retrying\n");
                         warnedConnect = true;
                     }
-                    retryAt = monotonic() + 500000000;
+                    retryAt = now() + 500000000;
                 }
             }
             if (fd < 0) {
@@ -209,7 +206,7 @@ class Sender {
                 if (stop) {
                     return;
                 }
-                changed.wait_for(guard, std::chrono::nanoseconds(std::max<int64_t>(0, retryAt - monotonic())));
+                changed.wait_for(guard, std::chrono::nanoseconds(std::max<int64_t>(0, retryAt - now())));
                 continue;
             }
             changed.wait(guard, [&] { return full || stop; });
