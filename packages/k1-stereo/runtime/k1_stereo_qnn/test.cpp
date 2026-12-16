@@ -72,7 +72,14 @@ int main(int argc, char **argv) {
             assert(name == "invalid");
         }
     }
-    puts("PASS power profile parsing, DCVS modes and voltage corners, fractional FPS");
+    {
+        std::string args[] = {"runner", "replay", "--clip", "test", "--backend", "htp", "--context", "ctx", "--perf-profile", "none"};
+        char *cargv[10];
+        for (int i = 0; i < 10; ++i)
+            cargv[i] = args[i].data();
+        assert(Options(10, cargv).perf == "none");
+    }
+    puts("PASS power profile parsing, DCVS modes and voltage corners, fractional FPS, no power vote");
     Clip clip(argv[1]);
     auto check = [](Calib c) {
         assert(c.w == 544 && c.h == 448 && std::abs(c.fx - 207.543) < .0001 &&
