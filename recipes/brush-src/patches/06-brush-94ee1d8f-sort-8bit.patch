@@ -1,0 +1,302 @@
+diff --git a/crates/brush-sort/src/kernels.rs b/crates/brush-sort/src/kernels.rs
+index ad43a9e..03ed461 100644
+--- a/crates/brush-sort/src/kernels.rs
++++ b/crates/brush-sort/src/kernels.rs
+@@ -93,11 +93,7 @@ pub fn sort_reduce_kernel(
+ }
+
+ #[cube(launch)]
+-pub fn sort_scan_kernel(num_keys_arr: &Tensor<u32>, reduced: &mut Tensor<u32>) {
+-    let num_keys = num_keys_arr[0];
+-    let num_wgs = div_ceil(num_keys, BLOCK_SIZE);
+-    let num_reduce_wgs = BIN_COUNT * div_ceil(num_wgs, BLOCK_SIZE);
+-
++pub fn sort_scan_kernel(num_reduce_wgs: u32, reduced: &mut Tensor<u32>) {
+     let mut lds = Shared::new_slice((WG * ELEMENTS_PER_THREAD) as usize);
+
+     let mut carry = 0u32;
+@@ -287,3 +283,184 @@ pub fn sort_scatter_kernel(
+         data_index += WG;
+     }
+ }
++
++/// One 128-key run per plane, with a private histogram for each run.
++/// Within each plane, match equal digits via eight ballots. Only the
++/// first lane of each match writes its population to the histogram.
++#[cube(launch)]
++pub fn rank_bytes(
++    src: &Tensor<u32>,
++    counts: &mut Tensor<u32>,
++    ranks: &mut Tensor<u32>,
++    shift: u32,
++) {
++    let group = CUBE_POS as u32;
++    let plane = UNIT_POS / 32u32;
++    let lane = UNIT_POS_PLANE;
++    let mut hist = Shared::new_slice(2048usize);
++    #[unroll]
++    for i in 0u32..8u32 {
++        hist[(i * WG + UNIT_POS) as usize] = 0u32;
++    }
++    sync_cube();
++
++    let mut digits = Array::<u32>::new(4usize);
++    let mut local = Array::<u32>::new(4usize);
++    let start = group * BLOCK_SIZE + plane * 128u32 + lane;
++    #[unroll]
++    for i in 0u32..4u32 {
++        let index = start + i * 32u32;
++        // Padding belongs to the last bucket, after every valid key.
++        let mut digit = 255u32;
++        if index < src.len() as u32 {
++            digit = (src[index as usize] >> shift) & 255u32;
++        }
++        let mut peers = 0xffffffffu32;
++        #[unroll]
++        for bit in 0u32..8u32 {
++            let set = (digit & (1u32 << bit)) != 0u32;
++            let mask = plane_ballot(set).extract(0usize);
++            peers &= select(set, mask, !mask);
++        }
++        let rank = (peers & ((1u32 << lane) - 1u32)).count_ones();
++        let slot = (plane * WG + digit) as usize;
++        let previous = hist[slot];
++        digits[i as usize] = digit;
++        local[i as usize] = rank + previous;
++        sync_cube();
++        if rank == 0u32 {
++            hist[slot] = previous + peers.count_ones();
++        }
++        sync_cube();
++    }
++    // One thread per digit. Convert plane counts to exclusive offsets.
++    let mut total = 0u32;
++    #[unroll]
++    for i in 0u32..8u32 {
++        let slot = (i * WG + UNIT_POS) as usize;
++        let num = hist[slot];
++        hist[slot] = total;
++        total += num;
++    }
++    counts[(group * WG + UNIT_POS) as usize] = total;
++    sync_cube();
++    #[unroll]
++    for i in 0u32..4u32 {
++        let index = start + i * 32u32;
++        if index < src.len() as u32 {
++            let slot = (plane * WG + digits[i as usize]) as usize;
++            ranks[index as usize] = hist[slot] + local[i as usize];
++        }
++    }
++}
++
++/// Each thread scans one digit across blocks, then the workgroup scans
++/// the totals to locate the start of each digit's output range.
++#[cube(launch)]
++pub fn scan_bytes(counts: &mut Tensor<u32>, groups: u32) {
++    let mut sum = 0u32;
++    for i in 0u32..groups {
++        sum += counts[(i * WG + UNIT_POS) as usize];
++    }
++    let (base, _) = cube_exclusive_sum(sum);
++    let mut offset = base;
++    for i in 0u32..groups {
++        let slot = (i * WG + UNIT_POS) as usize;
++        let n = counts[slot];
++        counts[slot] = offset;
++        offset += n;
++    }
++}
++
++#[cube(launch)]
++pub fn scatter_bytes(
++    src: &Tensor<u32>,
++    values: &Tensor<u32>,
++    counts: &Tensor<u32>,
++    ranks: &Tensor<u32>,
++    out: &mut Tensor<u32>,
++    out_values: &mut Tensor<u32>,
++    shift: u32,
++) {
++    let i = ABSOLUTE_POS;
++    if i < src.len() {
++        let key = src[i];
++        let digit = (key >> shift) & 255u32;
++        let dst = counts[(i / 1024usize) * 256usize + digit as usize] + ranks[i];
++        out[dst as usize] = key;
++        out_values[dst as usize] = values[i];
++    }
++}
++/// Each lane handles four keys, one in each of four consecutive stripes.
++/// A ballot per digit bit identifies equal digits within a plane. Prefixing
++/// the 32 plane histograms in stripe order keeps equal keys stable.
++#[cube(launch)]
++pub fn scatter_plane32(
++    num_keys_arr: &Tensor<u32>,
++    src: &Tensor<u32>,
++    values: &Tensor<u32>,
++    counts: &Tensor<u32>,
++    out: &mut Tensor<u32>,
++    out_values: &mut Tensor<u32>,
++    shift: u32,
++) {
++    let n = num_keys_arr[0];
++    let groups = div_ceil(n, BLOCK_SIZE);
++    let group = CUBE_POS as u32;
++    if group >= groups {
++        terminate!();
++    }
++    let mut bins = Shared::new_slice(512usize);
++    bins[UNIT_POS as usize] = 0u32;
++    bins[UNIT_POS as usize + 256] = 0u32;
++    sync_cube();
++    let mut keys = Array::<u32>::new(4usize);
++    let mut vals = Array::<u32>::new(4usize);
++    let mut ranks = Array::<u32>::new(4usize);
++    let lane = UNIT_POS_PLANE;
++    #[unroll]
++    for i in 0u32..4u32 {
++        let pos = i * WG + UNIT_POS;
++        let index = group * BLOCK_SIZE + pos;
++        let mut key = 0xffffffffu32;
++        let mut val = 0u32;
++        if index < n {
++            key = src[index as usize];
++            val = values[index as usize];
++        }
++        let digit = (key >> shift) & 15u32;
++        let mut peers = 0xffffffffu32;
++        #[unroll]
++        for bit in 0u32..4u32 {
++            let set = (digit & (1u32 << bit)) != 0u32;
++            let mask = plane_ballot(set).extract(0usize);
++            peers &= select(set, mask, !mask);
++        }
++        let rank = (peers & ((1u32 << lane) - 1u32)).count_ones();
++        if rank == 0u32 {
++            bins[(digit * 32u32 + pos / 32u32) as usize] = peers.count_ones();
++        }
++        keys[i as usize] = key;
++        vals[i as usize] = val;
++        ranks[i as usize] = rank;
++    }
++    sync_cube();
++    #[unroll]
++    for j in 0u32..2u32 {
++        let slot = j * WG + UNIT_POS;
++        let base = counts[((slot / 32u32) * groups + group) as usize];
++        bins[slot as usize] = base + plane_exclusive_sum(bins[slot as usize]);
++    }
++    sync_cube();
++    #[unroll]
++    for i in 0u32..4u32 {
++        let pos = i * WG + UNIT_POS;
++        if group * BLOCK_SIZE + pos < n {
++            let key = keys[i as usize];
++            let digit = (key >> shift) & 15u32;
++            let dest = bins[(digit * 32u32 + pos / 32u32) as usize] + ranks[i as usize];
++            out[dest as usize] = key;
++            out_values[dest as usize] = vals[i as usize];
++        }
++    }
++}
+diff --git a/crates/brush-sort/src/lib.rs b/crates/brush-sort/src/lib.rs
+index b6abb84..790878f 100644
+--- a/crates/brush-sort/src/lib.rs
++++ b/crates/brush-sort/src/lib.rs
+@@ -39,6 +39,55 @@ pub fn radix_argsort(
+     let device = input_keys.device.clone();
+
+     let max_needed_wgs = max_n.div_ceil(BLOCK_SIZE);
++    let hw = &client.properties().hardware;
++    let plane32 = hw.plane_size_min == 32
++        && hw.plane_size_max == 32
++        && WG == 256
++        && kernels::ELEMENTS_PER_THREAD == 4;
++    // The compact depth list fits a single scan. Use full bytes here
++    // to halve dispatches without dropping any depth bits.
++    if sorting_bits == 32 && max_n > 0 && max_needed_wgs <= 128 && plane32 {
++        let mut keys = input_keys;
++        let mut vals = input_values;
++        let ranks = create_tensor([max_n as usize], &device, DType::U32);
++        let counts = create_tensor([(max_needed_wgs * WG) as usize], &device, DType::U32);
++        let dim = CubeDim::new_1d(WG);
++        for shift in [0, 8, 16, 24] {
++            kernels::rank_bytes::launch(
++                &client,
++                CubeCount::Static(max_needed_wgs, 1, 1),
++                dim,
++                keys.clone().into_tensor_arg(),
++                counts.clone().into_tensor_arg(),
++                ranks.clone().into_tensor_arg(),
++                shift,
++            );
++            kernels::scan_bytes::launch(
++                &client,
++                CubeCount::Static(1, 1, 1),
++                dim,
++                counts.clone().into_tensor_arg(),
++                max_needed_wgs,
++            );
++            let sorted = create_tensor([max_n as usize], &device, keys.dtype());
++            let permuted = create_tensor([max_n as usize], &device, vals.dtype());
++            kernels::scatter_bytes::launch(
++                &client,
++                CubeCount::Static(max_n.div_ceil(WG), 1, 1),
++                dim,
++                keys.into_tensor_arg(),
++                vals.into_tensor_arg(),
++                counts.clone().into_tensor_arg(),
++                ranks.clone().into_tensor_arg(),
++                sorted.clone().into_tensor_arg(),
++                permuted.clone().into_tensor_arg(),
++                shift,
++            );
++            keys = sorted;
++            vals = permuted;
++        }
++        return (keys, vals);
++    }
+
+     // Calculate dispatch counts matching the original formula
+     let num_wgs_count = max_n.div_ceil(BLOCK_SIZE);
+@@ -71,7 +120,15 @@ pub fn radix_argsort(
+             pass * 4,
+         );
+
+-        {
++        if max_needed_wgs * BIN_COUNT <= BLOCK_SIZE * 2 {
++            kernels::sort_scan_kernel::launch(
++                &client,
++                CubeCount::Static(1, 1, 1),
++                cube_dim,
++                max_needed_wgs * BIN_COUNT,
++                count_buf.clone().into_tensor_arg(),
++            );
++        } else {
+             // Size `reduced_buf` to the real number of per-chunk totals. The
+             // sort_scan kernel walks the whole buffer in BLOCK_SIZE chunks,
+             // so we allocate `num_reduce_wgs_count` slots (rounded up to a
+@@ -92,7 +149,7 @@ pub fn radix_argsort(
+                 &client,
+                 CubeCount::Static(1, 1, 1),
+                 cube_dim,
+-                num_keys_buf.clone().into_tensor_arg(),
++                num_reduce_wgs_count,
+                 reduced_buf.clone().into_tensor_arg(),
+             );
+
+@@ -109,7 +166,12 @@ pub fn radix_argsort(
+         let output_keys = create_tensor([max_n as usize], &device, cur_keys.dtype());
+         let output_values = create_tensor([max_n as usize], &device, cur_vals.dtype());
+
+-        kernels::sort_scatter_kernel::launch(
++        let scatter = if plane32 {
++            kernels::scatter_plane32::launch
++        } else {
++            kernels::sort_scatter_kernel::launch
++        };
++        scatter(
+             &client,
+             num_wgs.clone(),
+             cube_dim,

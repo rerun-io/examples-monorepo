@@ -1,21 +1,33 @@
-# Pinned Brush source for Cargo's local dependency overrides.
-# The observer patch exposes existing train-step/refinement statistics and timings;
-# it leaves training math and renderer code unchanged.
+# Pinned Brush source for Cargo's local dependency overrides (gsplat-rust-renderer, canonical-viewer, k1-splat).
+# Patches are numbered so glob application (e.g. ai-demos/recipes/rerun-canonical/build.sh) preserves exact order.
 package:
   name: brush-src
   version: "1.0.0"
 
 source:
   git: https://github.com/ArthurBrussee/brush.git
-  rev: 1388f74c6fe0236f68ee4915564bf00e9d2e3747
+  rev: 94ee1d8fdf540fcb2eae984ac993d9699cf6594b
   patches:
-    - patches/brush-1388f74c-process-observer.patch
+    - patches/01-brush-94ee1d8f-process-observer.patch
+    - patches/02-brush-94ee1d8f-rt8-corner-cull.patch
+    - patches/03-brush-94ee1d8f-rt8-gradient.patch
+    - patches/04-brush-94ee1d8f-stbn-skip.patch
+    - patches/05-brush-94ee1d8f-fused-loss.patch
+    - patches/06-brush-94ee1d8f-sort-8bit.patch
+    - patches/07-brush-94ee1d8f-striped-backward.patch
+    - patches/08-brush-94ee1d8f-zero-readback.patch
+    - patches/09-brush-94ee1d8f-ssim-backward-2x.patch
+    - patches/10-brush-94ee1d8f-sampled-image-pass.patch
 
 build:
-  number: 0
+  number: 1
   noarch: generic
   script:
     - rm -rf "$PREFIX/share/brush-src"
     - mkdir -p "$PREFIX/share/brush-src"
     # Rattler build scripts and logs are generated beside the checkout, not source.
     - tar --exclude=build_env.sh --exclude=conda_build.* --exclude=.source_info.json --exclude=.ok --exclude=.git --exclude=apps --exclude=.github --exclude=.zed -cf - . | tar -xf - -C "$PREFIX/share/brush-src"
+
+about:
+  license: Apache-2.0
+  license_file: LICENSE

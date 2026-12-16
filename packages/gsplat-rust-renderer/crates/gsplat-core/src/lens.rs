@@ -226,9 +226,16 @@ impl Camera {
     }
 
     pub(crate) fn half_max_render_fov(&self) -> f32 {
-        (((self.fov_x as f32).hypot(self.fov_y as f32) * 1.05)
+        let mut half = (((self.fov_x as f32).hypot(self.fov_y as f32) * 1.05)
             .min(2.0 * std::f32::consts::PI - 1e-6)
             * 0.5)
-            .min(self.model.max_render_theta() as f32)
+            .min(self.model.max_render_theta() as f32);
+        if matches!(self.model, CameraModel::RadialTangential8 { .. }) {
+            let (_, lim_r) = self.clamp_limits();
+            if lim_r < f32::MAX {
+                half = half.max(lim_r.atan());
+            }
+        }
+        half
     }
 }

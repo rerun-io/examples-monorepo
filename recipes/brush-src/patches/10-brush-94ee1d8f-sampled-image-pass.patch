@@ -1,0 +1,415 @@
+diff --git a/crates/brush-render/src/bwd/burn_glue.rs b/crates/brush-render/src/bwd/burn_glue.rs
+index 669c0020..fab7a31e 100644
+--- a/crates/brush-render/src/bwd/burn_glue.rs
++++ b/crates/brush-render/src/bwd/burn_glue.rs
+@@ -131,7 +131,7 @@ struct GaussianBackwardState<B: Backend> {
+     tile_offsets: IntTensor<B>,
+ 
+     render_mode: SplatRenderMode,
+-    pass: crate::gaussian_splats::RasterPass,
++    smooth_cutoff: bool,
+     background: Vec3,
+     img_size: glam::UVec2,
+ }
+@@ -174,7 +174,7 @@ impl<B: Backend + SplatBwdOps> Backward<B, NUM_BWD_ARGS> for RenderBackwards {
+             state.background,
+             state.img_size,
+             v_output,
+-            state.pass.smooth_cutoff(),
++            state.smooth_cutoff,
+             refine_weight.is_some(),
+         );
+ 
+@@ -290,7 +290,7 @@ pub async fn render_splats_with_pass(
+ 
+     let mut refine_weight_holder = Tensor::<1>::zeros([1], &device);
+     let mut coeffs_grad_sq_holder = Tensor::<3>::zeros([1, 1, 1], &device);
+-    if pass != crate::gaussian_splats::RasterPass::BackwardImage {
++    if !pass.image_only() {
+         refine_weight_holder = refine_weight_holder.require_grad();
+         coeffs_grad_sq_holder = coeffs_grad_sq_holder.require_grad();
+     }
+@@ -372,6 +372,7 @@ impl<B: Backend + SplatOps + SplatBwdOps, C: CheckpointStrategy> SplatOps for Au
+         let raw_opac_inner: FloatTensor<B> = raw_opacities.primitive().clone();
+         let min_scale_inner: FloatTensor<B> = min_scale.into_primitive();
+ 
++        let smooth_cutoff = pass.smooth_cutoff();
+         let output = <B as SplatOps>::render(
+             camera,
+             img_size,
+@@ -405,7 +406,7 @@ impl<B: Backend + SplatOps + SplatBwdOps, C: CheckpointStrategy> SplatOps for Au
+                     tile_offsets: output.aux.tile_offsets.clone(),
+                     compact_gid_from_isect: output.compact_gid_from_isect.clone(),
+                     render_mode,
+-                    pass,
++                    smooth_cutoff,
+                     global_from_compact_gid: output.global_from_compact_gid.clone(),
+                     compact_from_global: output.compact_from_global.clone(),
+                     background,
+diff --git a/crates/brush-render/src/bwd/kernels/rasterize_backwards.rs b/crates/brush-render/src/bwd/kernels/rasterize_backwards.rs
+index bb15ebc2..36dd300f 100644
+--- a/crates/brush-render/src/bwd/kernels/rasterize_backwards.rs
++++ b/crates/brush-render/src/bwd/kernels/rasterize_backwards.rs
+@@ -142,7 +142,7 @@ pub fn rasterize_backwards_kernel<A: AtomicAddF32>(
+             num_splats_in_tile,
+             batch_idx,
+         );
+-        let grad = accumulate_grads_for_batch(
++        let (grad, contributed) = accumulate_grads_for_batch(
+             splat,
+             splat_active,
+             tile_origin_x,
+@@ -156,7 +156,9 @@ pub fn rasterize_backwards_kernel<A: AtomicAddF32>(
+             smooth_cutoff,
+             refine,
+         );
+-        if splat_active {
++        // A splat can overlap the tile but miss every sampled pixel in
++        // this stripe. Avoid issuing nine zero atomic adds in that case.
++        if contributed {
+             let base = (compact_gid * 10u32) as usize;
+             A::add(&v_splats[base], grad.xy_x);
+             A::add(&v_splats[base + 1], grad.xy_y);
+@@ -234,25 +236,25 @@ fn load_pixel_state(
+                 {
+                     bits |= 1u32 << p;
+                     n += 1u32;
++                    let final_r = output[base];
++                    let final_g = output[base + 1];
++                    let final_b = output[base + 2];
++                    let final_a = output[base + 3];
++                    let t_final = 1.0f32 - final_a;
++                    pix_state[s] = final_r - t_final * u.bg_r;
++                    pix_state[s + 1] = final_g - t_final * u.bg_g;
++                    pix_state[s + 2] = final_b - t_final * u.bg_b;
++                    pix_state[s + 3] = 1.0f32;
++                    let r = v_output[base];
++                    let g = v_output[base + 1];
++                    let b = v_output[base + 2];
++                    pix_state[s + 4] = r;
++                    pix_state[s + 5] = g;
++                    pix_state[s + 6] = b;
++                    pix_state[s + 7] =
++                        (v_output[base + 3] - (u.bg_r * r + u.bg_g * g + u.bg_b * b)) * t_final;
++                    pix_state[s + 8] = final_a;
+                 }
+-                let final_r = output[base];
+-                let final_g = output[base + 1];
+-                let final_b = output[base + 2];
+-                let final_a = output[base + 3];
+-                let t_final = 1.0f32 - final_a;
+-                pix_state[s] = final_r - t_final * u.bg_r;
+-                pix_state[s + 1] = final_g - t_final * u.bg_g;
+-                pix_state[s + 2] = final_b - t_final * u.bg_b;
+-                pix_state[s + 3] = 1.0f32;
+-                let r = v_output[base];
+-                let g = v_output[base + 1];
+-                let b = v_output[base + 2];
+-                pix_state[s + 4] = r;
+-                pix_state[s + 5] = g;
+-                pix_state[s + 6] = b;
+-                pix_state[s + 7] =
+-                    (v_output[base + 3] - (u.bg_r * r + u.bg_g * g + u.bg_b * b)) * t_final;
+-                pix_state[s + 8] = final_a;
+             }
+         }
+         p += 1u32;
+@@ -315,7 +317,7 @@ fn accumulate_grads_for_batch(
+     u: RasterizeUniforms,
+     #[comptime] smooth_cutoff: bool,
+     #[comptime] refine: bool,
+-) -> SplatGrad {
++) -> (SplatGrad, bool) {
+     let conic = Sym2 {
+         c00: splat.conic_x,
+         c01: splat.conic_y,
+@@ -329,6 +331,7 @@ fn accumulate_grads_for_batch(
+     let total_iters = num_splats_this_batch + count - 1u32;
+ 
+     let mut grad = zero_grad();
++    let mut contributed = false;
+ 
+     let mut i = 0u32;
+     while i < total_iters {
+@@ -365,6 +368,7 @@ fn accumulate_grads_for_batch(
+                     if next_t <= 1.0e-4f32 {
+                         pix_state[s + 3] = 0.0f32;
+                     } else {
++                        contributed = true;
+                         let vis = alpha_eff * state_w;
+                         let v_o_x = pix_state[s + 4];
+                         let v_o_y = pix_state[s + 5];
+@@ -431,5 +435,5 @@ fn accumulate_grads_for_batch(
+         sync_cube();
+         i += 1u32;
+     }
+-    grad
++    (grad, contributed)
+ }
+diff --git a/crates/brush-render/src/gaussian_splats.rs b/crates/brush-render/src/gaussian_splats.rs
+index 7c5d2e7c..e7e5fee3 100644
+--- a/crates/brush-render/src/gaussian_splats.rs
++++ b/crates/brush-render/src/gaussian_splats.rs
+@@ -4,6 +4,7 @@ use burn::{
+     module::{Module, Param, ParamId},
+     tensor::{Device, Gradients, TensorData, activation::sigmoid, s},
+ };
++use burn_cubecl::tensor::CubeTensor;
+ use clap::ValueEnum;
+ use glam::Vec3;
+ use tracing::trace_span;
+@@ -24,7 +25,7 @@ pub enum SplatRenderMode {
+ /// Forward/backward rasterizer mode. Replaces the old `bwd_info: bool` so the
+ /// test-only smooth-cutoff variant rides along on the same enum that already
+ /// switches in/out the backward bookkeeping.
+-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
++#[derive(Clone, Debug, Default)]
+ pub enum RasterPass {
+     /// Forward only — inference / eval. No backward bookkeeping, hard
+     /// `alpha >= 1/255` cutoff.
+@@ -34,17 +35,81 @@ pub enum RasterPass {
+     Backward,
+     /// Image and parameter gradients only. No visibility or refinement statistics.
+     BackwardImage,
++    /// Only selected L1 pixels have a valid render. Other pixels get background.
++    SampledImage(Box<RasterSampling>),
+     /// Backward + C^1 smoothstep around the alpha=1/255 cutoff. Test-only:
+     /// makes the analytical backward agree with finite-diff at the cutoff,
+     /// at the cost of a sub-1/255 forward shift on edge pixels.
+     BackwardSmoothCutoff,
+ }
+ 
++#[derive(Clone, Debug)]
++pub struct RasterSampling {
++    pub(crate) ranks: CubeTensor,
++    pub(crate) target: CubeTensor,
++    pub(crate) phase: u32,
++    pub(crate) limit: u32,
++    pub(crate) mask: bool,
++}
++
+ impl RasterPass {
+-    pub const fn bwd_info(self) -> bool {
++    /// Each aligned 8x8 region of ranks must be a permutation of 0..64.
++    /// The target's high byte is the lens mask when enabled.
++    pub fn sampled_image(
++        ranks: Tensor<2, burn::tensor::Int>,
++        target: Tensor<2, burn::tensor::Int>,
++        phase: u32,
++        limit: u32,
++        mask: bool,
++    ) -> Self {
++        assert_eq!(ranks.dims(), [128, 128]);
++        assert!(phase < 64 && matches!(limit, 16 | 32 | 64));
++        let resolve = |tensor: Tensor<2, burn::tensor::Int>| {
++            let t = crate::burn_glue::unwrap_wgpu_int(tensor);
++            let cube = t
++                .client
++                .clone()
++                .resolve_tensor_int::<brush_cube::MainBackendBase>(t)
++                .expect("resolve sampling input");
++            burn_cubecl::kernel::into_contiguous(cube)
++        };
++        Self::SampledImage(Box::new(RasterSampling {
++            ranks: resolve(ranks),
++            target: resolve(target),
++            phase,
++            limit,
++            mask,
++        }))
++    }
++
++    pub(crate) fn sampling(self, size: glam::UVec2, dummy: &CubeTensor) -> RasterSampling {
++        use burn::backend::TensorMetadata;
++        if let Self::SampledImage(sampling) = self {
++            assert_eq!(
++                sampling.target.shape().as_slice(),
++                &[size.y as usize, size.x as usize]
++            );
++            *sampling
++        } else {
++            // Comptime-disabled inputs still need valid tensor bindings.
++            RasterSampling {
++                ranks: dummy.clone(),
++                target: dummy.clone(),
++                phase: 0,
++                limit: 0,
++                mask: false,
++            }
++        }
++    }
++
++    pub const fn image_only(&self) -> bool {
++        matches!(self, Self::BackwardImage | Self::SampledImage(_))
++    }
++
++    pub const fn bwd_info(&self) -> bool {
+         !matches!(self, Self::Forward)
+     }
+-    pub const fn smooth_cutoff(self) -> bool {
++    pub const fn smooth_cutoff(&self) -> bool {
+         matches!(self, Self::BackwardSmoothCutoff)
+     }
+ }
+diff --git a/crates/brush-render/src/kernels/rasterize.rs b/crates/brush-render/src/kernels/rasterize.rs
+index 323e670f..138b2386 100644
+--- a/crates/brush-render/src/kernels/rasterize.rs
++++ b/crates/brush-render/src/kernels/rasterize.rs
+@@ -1,6 +1,6 @@
+ //! Tile-based gaussian rasterizer.
+ //!
+-//! One workgroup of `TILE_SIZE` threads per tile, each thread processes a
++//! One workgroup per tile, each thread composites a
+ //! single pixel. Threads cooperate to load splats into a workgroup-shared
+ //! `local_batch` then iterate splats across all pixels.
+ //!
+@@ -37,9 +37,49 @@ pub fn rasterize_kernel(
+     #[comptime] bwd_info: bool,
+     #[comptime] smooth_cutoff: bool,
+     #[comptime] track_visible: bool,
++    ranks: &Tensor<u32>,
++    target: &Tensor<u32>,
++    phase: u32,
++    #[comptime] lanes: u32,
++    #[comptime] sparse: bool,
++    #[comptime] mask: bool,
+ ) {
+     let global_id = ABSOLUTE_POS as u32;
+-    let (pix_x, pix_y) = map_1d_to_2d(global_id, tile_bw_div);
++    let id = if comptime![sparse] {
++        global_id / lanes * TILE_SIZE
++    } else {
++        global_id
++    };
++    let (x, y) = map_1d_to_2d(id, tile_bw_div);
++    let mut pix_x = x;
++    let mut pix_y = y;
++    if comptime![sparse] {
++        // (x,y) is the tile origin. Scan all four complete strata, including
++        // padding on edge tiles. Every selected slot has exactly one writer.
++        let mut pixels = Shared::new_slice(lanes as usize);
++        #[unroll]
++        for row in 0u32..comptime![TILE_SIZE / lanes] {
++            let p = UNIT_POS + row * lanes;
++            let px = x + p % TILE_WIDTH;
++            let py = y + p / TILE_WIDTH;
++            let rank = ranks[((py % 128u32) * 128u32 + px % 128u32) as usize];
++            let quadrant = (py / 8u32 % 2u32) * 2u32 + px / 8u32 % 2u32;
++            let slot = ((rank + phase) % 64u32) * 4u32 + quadrant;
++            if slot < lanes {
++                pixels[slot as usize] = p;
++            } else if px < u.img_w && py < u.img_h {
++                let base = ((px + py * u.img_w) * 4u32) as usize;
++                out_img_f32[base] = u.bg_r;
++                out_img_f32[base + 1] = u.bg_g;
++                out_img_f32[base + 2] = u.bg_b;
++                out_img_f32[base + 3] = 0.0f32;
++            }
++        }
++        sync_cube();
++        let p = pixels[UNIT_POS as usize];
++        pix_x = x + p % TILE_WIDTH;
++        pix_y = y + p / TILE_WIDTH;
++    }
+     let pix_id = pix_x + pix_y * u.img_w;
+     let pixel_coord_x = pix_x as f32 + 0.5f32;
+     let pixel_coord_y = pix_y as f32 + 0.5f32;
+@@ -51,7 +91,7 @@ pub fn rasterize_kernel(
+     // Workgroup-shared splat batch + bookkeeping. The bwd-only `load_gid`
+     // gets a comptime-tiny size when `bwd_info=false` so we don't pay
+     // 1 KiB of static shared mem on the forward-only variant.
+-    let mut local_batch = Shared::new_slice((TILE_SIZE * PROJECTED_LANES) as usize);
++    let mut local_batch = Shared::new_slice((lanes * PROJECTED_LANES) as usize);
+     let mut load_gid =
+         Shared::new_slice(comptime![if track_visible { TILE_SIZE } else { 1u32 }] as usize);
+     let num_done_atomic = Shared::<[Atomic<u32>]>::new_slice(1usize);
+@@ -79,6 +119,11 @@ pub fn rasterize_kernel(
+     let mut pix_g = 0.0f32;
+     let mut pix_b = 0.0f32;
+     let mut done = !inside;
++    if comptime![sparse] {
++        if comptime![mask] && !done {
++            done = (target[pix_id as usize] >> 24u32) == 0u32;
++        }
++    }
+     let mut last_useful_isect = range_lo;
+ 
+     if done {
+@@ -90,10 +135,10 @@ pub fn rasterize_kernel(
+     while batch_start < range_hi {
+         // Doubles as the sync between previous iter's local_batch reads
+         // and this iter's overwrites.
+-        if workgroup_uniform_load_atomic(&num_done_atomic[0]) >= TILE_SIZE {
++        if workgroup_uniform_load_atomic(&num_done_atomic[0]) >= lanes {
+             break;
+         }
+-        let remaining = min(TILE_SIZE, range_hi - batch_start);
++        let remaining = min(lanes, range_hi - batch_start);
+         let load_isect_id = batch_start + local_idx;
+         let mut compact_gid = 0u32;
+         if local_idx < remaining {
+@@ -157,7 +202,7 @@ pub fn rasterize_kernel(
+         if !was_done && done {
+             Atomic::fetch_add(&num_done_atomic[0], 1u32);
+         }
+-        batch_start += TILE_SIZE;
++        batch_start += lanes;
+     }
+ 
+     if inside {
+diff --git a/crates/brush-render/src/render.rs b/crates/brush-render/src/render.rs
+index d0a35004..cdfb3f6f 100644
+--- a/crates/brush-render/src/render.rs
++++ b/crates/brush-render/src/render.rs
+@@ -120,8 +120,8 @@ impl SplatOps for CubeBackend {
+         let client = transforms.client.clone();
+ 
+         let num_tiles = project_uniforms.tile_bounds[0] * project_uniforms.tile_bounds[1];
+-        // Only the image-only trainer can accept capacity-sized auxiliary counts.
+-        let training = pass == RasterPass::BackwardImage
++        // Only the image-only trainer passes (dense or sampled L1) accept capacity-sized counts.
++        let training = pass.image_only()
+             && total_splats > 0
+             && std::env::var_os("BRUSH_EXACT_COUNTS").is_none();
+         let prior = if training {
+@@ -423,15 +423,18 @@ impl SplatOps for CubeBackend {
+                 background.y,
+                 background.z,
+             );
+-            // One cube per tile, one thread per pixel in it.
+-            let cube_dim = CubeDim::new_1d(shaders::helpers::TILE_SIZE);
++            let track_visible = bwd_info && !pass.image_only();
++            let sampling = pass.sampling(img_size, &global_from_compact_gid);
++            // Each 16x16 tile contains four complete 8x8 rank strata.
++            let lanes = if sampling.limit == 0 {
++                shaders::helpers::TILE_SIZE
++            } else {
++                4 * sampling.limit
++            };
++            let cube_dim = CubeDim::new_1d(lanes);
+             kernels::rasterize::rasterize_kernel::launch(
+                 &client,
+-                calculate_cube_count_elemwise(
+-                    &client,
+-                    (num_tiles * shaders::helpers::TILE_SIZE) as usize,
+-                    cube_dim,
+-                ),
++                calculate_cube_count_elemwise(&client, (num_tiles * lanes) as usize, cube_dim),
+                 cube_dim,
+                 compact_gid_from_isect.clone().into_tensor_arg(),
+                 tile_offsets.clone().into_tensor_arg(),
+@@ -446,7 +449,13 @@ impl SplatOps for CubeBackend {
+                 project_uniforms.tile_bounds[0],
+                 bwd_info,
+                 smooth_cutoff,
+-                bwd_info && pass != RasterPass::BackwardImage,
++                track_visible,
++                sampling.ranks.into_tensor_arg(),
++                sampling.target.into_tensor_arg(),
++                sampling.phase,
++                lanes,
++                sampling.limit > 0,
++                sampling.mask,
+             );
+         });
+         RenderOutput {

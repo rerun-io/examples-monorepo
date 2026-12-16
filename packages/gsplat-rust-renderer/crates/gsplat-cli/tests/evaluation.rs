@@ -124,17 +124,19 @@ async fn lego_float_evaluation_matches_brush_eval_stats() {
     .await
     .unwrap();
     // Score exactly the tensor returned by the reference, with no PNG boundary.
-    let pixels = reference
-        .rendered
-        .into_data_async()
+    let pixels = Box::pin(reference.rendered.into_data_async())
         .await
         .unwrap()
         .try_into_vec::<f32>()
         .unwrap();
     let rendered =
         DynamicImage::ImageRgb32F(image::Rgb32FImage::from_raw(256, 256, pixels).unwrap());
-    let psnr = reference.psnr.into_scalar_async::<f32>().await.unwrap();
-    let ssim = reference.ssim.into_scalar_async::<f32>().await.unwrap();
+    let psnr = Box::pin(reference.psnr.into_scalar_async::<f32>())
+        .await
+        .unwrap();
+    let ssim = Box::pin(reference.ssim.into_scalar_async::<f32>())
+        .await
+        .unwrap();
     let actual = Evaluator::new(false)
         .evaluate_pair(&rendered, &gt, Convention::Brush)
         .await

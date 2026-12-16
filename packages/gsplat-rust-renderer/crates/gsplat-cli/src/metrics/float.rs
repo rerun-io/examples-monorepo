@@ -57,8 +57,7 @@ impl Evaluator {
                     &self.device,
                 )
             };
-            psnr[i] = brush_loss::psnr(tensor(ra), tensor(rb))
-                .into_scalar_async::<f32>()
+            psnr[i] = Box::pin(brush_loss::psnr(tensor(ra), tensor(rb)).into_scalar_async::<f32>())
                 .await?;
         }
         let [psnr, alpha_psnr, white_psnr] = psnr;

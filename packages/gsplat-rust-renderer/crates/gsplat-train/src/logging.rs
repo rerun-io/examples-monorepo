@@ -220,9 +220,13 @@ impl Logger {
         self.rec.log("world/splats", &snapshot)?;
         // Memory reporting synchronizes the compute server. Keep it at
         // snapshot cadence, on this worker, rather than the step path.
-        if let Some(usage) = self.device.memory_pool_usage() {
-            scalar(&self.rec, "memory/used", usage.bytes_in_use as f64)?;
-            scalar(&self.rec, "memory/reserved", usage.bytes_reserved as f64)?;
+        if let Some(report) = self.device.measure_memory() {
+            scalar(&self.rec, "memory/used", report.usage.bytes_in_use as f64)?;
+            scalar(
+                &self.rec,
+                "memory/reserved",
+                report.usage.bytes_reserved as f64,
+            )?;
         }
         Ok(())
     }
@@ -237,7 +241,7 @@ impl Logger {
         scalar(
             &self.rec,
             "loss/total",
-            stats.loss.into_scalar_async::<f32>().await? as f64,
+            Box::pin(stats.loss.into_scalar_async::<f32>()).await? as f64,
         )?;
         scalar(
             &self.rec,
@@ -277,7 +281,9 @@ impl Logger {
                 brush_render::TextureMode::Float,
             ))
             .await;
-            let pixels = render.into_data_async().await?.try_into_vec::<f32>()?;
+            let pixels = Box::pin(render.into_data_async())
+                .await?
+                .try_into_vec::<f32>()?;
             jpeg(
                 &self.rec,
                 &format!("eval/view_{i}/render"),

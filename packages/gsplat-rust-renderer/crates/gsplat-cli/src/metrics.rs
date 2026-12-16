@@ -97,11 +97,13 @@ impl Evaluator {
                 let mse = image_loss_eval(render.clone(), packed.clone(), cfg(1.0, 0.0))
                     .powi_scalar(2)
                     .mean();
-                let psnr = psnr_from_mse(mse).into_scalar_async::<f32>().await?;
-                let ssim = image_loss_eval(render.clone(), packed.clone(), cfg(0.0, 1.0))
-                    .mean()
-                    .into_scalar_async::<f32>()
-                    .await?;
+                let psnr = Box::pin(psnr_from_mse(mse).into_scalar_async::<f32>()).await?;
+                let ssim = Box::pin(
+                    image_loss_eval(render.clone(), packed.clone(), cfg(0.0, 1.0))
+                        .mean()
+                        .into_scalar_async::<f32>(),
+                )
+                .await?;
                 let inputs = self
                     .lpips
                     .as_ref()
@@ -124,10 +126,12 @@ impl Evaluator {
         };
         let lpips = if let (Some(model), Some((a, b))) = (&self.lpips, lpips_inputs) {
             Some(f64::from(
-                model
-                    .lpips(a.unsqueeze::<4>(), b.unsqueeze::<4>())
-                    .into_scalar_async::<f32>()
-                    .await?,
+                Box::pin(
+                    model
+                        .lpips(a.unsqueeze::<4>(), b.unsqueeze::<4>())
+                        .into_scalar_async::<f32>(),
+                )
+                .await?,
             ))
         } else {
             None

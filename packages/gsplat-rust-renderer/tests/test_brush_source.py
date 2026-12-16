@@ -29,13 +29,25 @@ class Recipe:
 
 
 def test_brush_recipe_revision() -> None:
-    """The observer patch is applied to the reviewed upstream revision."""
+    """The numbered patches are applied to the reviewed upstream revision."""
     source = Path(__file__).resolve().parents[3] / "recipes" / "brush-src"
     recipe = from_yaml(Recipe, (source / "recipe.yaml").read_text())
     assert recipe.source.git == "https://github.com/ArthurBrussee/brush.git"
-    assert recipe.source.rev == "1388f74c6fe0236f68ee4915564bf00e9d2e3747"
-    assert recipe.source.patches == ["patches/brush-1388f74c-process-observer.patch"]
-    assert (source / recipe.source.patches[0]).is_file()
+    assert recipe.source.rev == "94ee1d8fdf540fcb2eae984ac993d9699cf6594b"
+    assert recipe.source.patches == [
+        "patches/01-brush-94ee1d8f-process-observer.patch",
+        "patches/02-brush-94ee1d8f-rt8-corner-cull.patch",
+        "patches/03-brush-94ee1d8f-rt8-gradient.patch",
+        "patches/04-brush-94ee1d8f-stbn-skip.patch",
+        "patches/05-brush-94ee1d8f-fused-loss.patch",
+        "patches/06-brush-94ee1d8f-sort-8bit.patch",
+        "patches/07-brush-94ee1d8f-striped-backward.patch",
+        "patches/08-brush-94ee1d8f-zero-readback.patch",
+        "patches/09-brush-94ee1d8f-ssim-backward-2x.patch",
+        "patches/10-brush-94ee1d8f-sampled-image-pass.patch",
+    ]
+    for patch_rel in recipe.source.patches:
+        assert (source / patch_rel).is_file()
 
 
 def test_activation_preserves_a_live_link_and_repairs_a_dangling_link(tmp_path: Path) -> None:
@@ -75,7 +87,7 @@ def test_installed_brush_contains_the_reversible_observer_patch(tmp_path: Path) 
         path = Path("crates/brush-process/src") / name
         (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / path).write_bytes((tree / path).read_bytes())
-    patch = root.parent.parent / "recipes/brush-src/patches/brush-1388f74c-process-observer.patch"
+    patch = root.parent.parent / "recipes/brush-src/patches/01-brush-94ee1d8f-process-observer.patch"
     environment = dict(os.environ, GIT_CEILING_DIRECTORIES=str(tmp_path.parent))
     subprocess.run(["git", "apply", "--reverse", str(patch)], cwd=tmp_path, env=environment, check=True)
     subprocess.run(["git", "apply", "--check", str(patch)], cwd=tmp_path, env=environment, check=True)
