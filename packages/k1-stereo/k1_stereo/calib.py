@@ -4,9 +4,9 @@ import math
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import numpy as np
+import pyarrow as pa
 from jaxtyping import Float32
 from serde import serde
 
@@ -81,10 +81,17 @@ CAM0_LUMA_PATH: str = "/world/rig_00/cam_00/pinhole/luma"
 CAM1_LUMA_PATH: str = "/world/rig_00/cam_01/pinhole/luma"
 
 
-def _first_float_vec(cols: dict[str, list[Any]], key: str) -> list[float] | None:
-    rows: list[Any] | None = cols.get(key)
-    if rows and rows[0]:
-        return [float(x) for x in rows[0][0]]
+def _first_float_vec(rb: pa.RecordBatch, key: str) -> list[float] | None:
+    import rerun.chunk as rc
+
+    if key not in rb.schema.names or rb.num_rows == 0:
+        return None
+    arr: pa.Array | None = rc.Selector(".[0]?").execute(rb[key])
+    if arr is None or len(arr) == 0:
+        return None
+    vec: object = arr[0].as_py()
+    if isinstance(vec, list):
+        return [float(x) for x in vec]
     return None
 
 
@@ -106,21 +113,20 @@ def read_rrd_calib(path: Path) -> RectifiedStereoCalib:
     cam0_t: list[float] | None = None
     cam1_t: list[float] | None = None
     try:
-        reader = rc.RrdReader(path)
-        for chunk in reader.stream():
-            if not chunk.is_static:
-                continue
+        static_stream: rc.LazyChunkStream = rc.RrdReader(path).stream().filter(
+            content=[CAM0_PINHOLE_PATH, CAM0_NODE_PATH, CAM1_NODE_PATH],
+            is_static=True,
+        )
+        for chunk in static_stream:
+            rb: pa.RecordBatch = chunk.to_record_batch()
             ep: str = chunk.entity_path
             if ep == CAM0_PINHOLE_PATH:
-                cols: dict[str, list[Any]] = chunk.to_record_batch().to_pydict()
-                k_mat = _first_float_vec(cols, "Pinhole:image_from_camera") or k_mat
-                resolution = _first_float_vec(cols, "Pinhole:resolution") or resolution
+                k_mat = _first_float_vec(rb, "Pinhole:image_from_camera") or k_mat
+                resolution = _first_float_vec(rb, "Pinhole:resolution") or resolution
             elif ep == CAM0_NODE_PATH:
-                cols = chunk.to_record_batch().to_pydict()
-                cam0_t = _first_float_vec(cols, "Transform3D:translation") or cam0_t
+                cam0_t = _first_float_vec(rb, "Transform3D:translation") or cam0_t
             elif ep == CAM1_NODE_PATH:
-                cols = chunk.to_record_batch().to_pydict()
-                cam1_t = _first_float_vec(cols, "Transform3D:translation") or cam1_t
+                cam1_t = _first_float_vec(rb, "Transform3D:translation") or cam1_t
     except Exception as exc:
         raise ValueError(f"{path}: failed to read RRD calibration: {exc}") from exc
 

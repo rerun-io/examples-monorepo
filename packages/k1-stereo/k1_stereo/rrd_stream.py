@@ -13,7 +13,7 @@ from typing import BinaryIO
 import numpy as np
 import pyarrow as pa
 import rerun.chunk as rc
-from jaxtyping import Float32, Int, Int64, UInt8
+from jaxtyping import Bool, Float32, Int, Int64, UInt8
 
 from k1_stereo.calib import (
     CAM0_LUMA_PATH,
@@ -66,29 +66,33 @@ def pack_x5_frame_header(channel: int, frame_id: int, timestamp_ns: int, width: 
     return struct.pack("<IBIQHHI", X5_FRAME_MAGIC, channel, frame_id, timestamp_ns, width, height, payload_len)
 
 
+_FIRST_BLOB_SELECTOR: rc.Selector = rc.Selector(".[0]?")
+
+
 def _extract_luma_rows(chunk: rc.Chunk, width: int, height: int) -> list[tuple[int, UInt8[np.ndarray, "h w"]]]:
-    """Decode ``(robot_time_ns, luma_hw)`` rows from one ``Image`` chunk without per-pixel Python loops."""
+    """Decode ``(robot_time_ns, luma_hw)`` rows from one ``Image`` chunk using ``rerun.chunk.Selector``."""
     rb: pa.RecordBatch = chunk.to_record_batch()
     names: list[str] = rb.schema.names
     if "robot_time" not in names or "Image:buffer" not in names or rb.num_rows == 0:
         return []
 
     times_np: Int64[np.ndarray, "n"] = rb["robot_time"].cast(pa.int64()).to_numpy(zero_copy_only=False)
-    buf_col: pa.ListArray = rb["Image:buffer"]
-    outer_offsets: Int[np.ndarray, "n_plus_1"] = buf_col.offsets.to_numpy(zero_copy_only=False)
-    inner: pa.ListArray = buf_col.values
-    inner_offsets: Int[np.ndarray, "inner_plus_1"] = inner.offsets.to_numpy(zero_copy_only=False)
-    raw_bytes: UInt8[np.ndarray, "m"] = np.asarray(inner.values, dtype=np.uint8)
+    # Selector unwraps the outer Rerun component ListArray into one Blob (list<uint8>) per row.
+    selected: pa.Array | None = _FIRST_BLOB_SELECTOR.execute(rb["Image:buffer"])
+    if not isinstance(selected, pa.ListArray):
+        return []
+    blobs: pa.ListArray = selected
+    valid_mask: Bool[np.ndarray, "n"] = blobs.is_valid().to_numpy(zero_copy_only=False)
+    offsets: Int[np.ndarray, "n_plus_1"] = blobs.offsets.to_numpy(zero_copy_only=False)
+    raw_bytes: UInt8[np.ndarray, "m"] = np.asarray(blobs.values, dtype=np.uint8)
     expected_len: int = width * height
 
     rows: list[tuple[int, UInt8[np.ndarray, "h w"]]] = []
     for row_idx in range(rb.num_rows):
-        o0: int = int(outer_offsets[row_idx])
-        o1: int = int(outer_offsets[row_idx + 1])
-        if o1 <= o0:
+        if not valid_mask[row_idx]:
             continue
-        b0: int = int(inner_offsets[o0])
-        b1: int = int(inner_offsets[o0 + 1])
+        b0: int = int(offsets[row_idx])
+        b1: int = int(offsets[row_idx + 1])
         if b1 - b0 != expected_len:
             raise ValueError(f"{chunk.entity_path}: expected {expected_len} luma bytes, got {b1 - b0}")
         frame: UInt8[np.ndarray, "h w"] = np.array(raw_bytes[b0:b1], dtype=np.uint8, copy=True).reshape((height, width))
@@ -189,25 +193,54 @@ def write_x5_stream(path: Path, out: io.BufferedIOBase | io.RawIOBase | BinaryIO
 
 
 def write_stereo_luma_rrd(path: Path, calib: RectifiedStereoCalib, pairs: Sequence[StereoLumaPair]) -> None:
-    """Write a minimal ``exoego:v2`` stereo luma ``.rrd`` using the official Rerun SDK."""
+    """Write a minimal ``exoego:v2`` stereo luma ``.rrd`` via ``Chunk.from_columns`` and ``LazyChunkStream.write_rrd``."""
     import rerun as rr
 
-    rec: rr.RecordingStream = rr.RecordingStream("k1_stereo_fixture", recording_id=path.stem)
-    rec.save(str(path))
     k_mat: Float32[np.ndarray, "3 3"] = np.array(
         [[calib.fx, 0.0, calib.cx], [0.0, calib.fy, calib.cy], [0.0, 0.0, 1.0]],
         dtype=np.float32,
     )
-    rec.log(CAM0_NODE_PATH, rr.Transform3D(translation=[0.0, 0.0, 0.0]), static=True)
-    rec.log(CAM1_NODE_PATH, rr.Transform3D(translation=[calib.baseline_m, 0.0, 0.0]), static=True)
-    rec.log(
-        CAM0_PINHOLE_PATH,
-        rr.Pinhole(image_from_camera=k_mat, resolution=[float(calib.width), float(calib.height)]),
-        static=True,
-    )
-    for pair in pairs:
-        rec.set_time("robot_time", timestamp=np.datetime64(pair.timestamp_ns, "ns"))
-        rec.log(CAM0_LUMA_PATH, rr.Image(pair.left, color_model=rr.ColorModel.L))
-        rec.log(CAM1_LUMA_PATH, rr.Image(pair.right, color_model=rr.ColorModel.L))
-    rec.flush()
-    rec.disconnect()
+    chunks: list[rc.Chunk] = [
+        rc.Chunk.from_columns(CAM0_NODE_PATH, indexes=[], columns=rr.Transform3D.columns(translation=[[0.0, 0.0, 0.0]])),
+        rc.Chunk.from_columns(
+            CAM1_NODE_PATH, indexes=[], columns=rr.Transform3D.columns(translation=[[calib.baseline_m, 0.0, 0.0]])
+        ),
+        rc.Chunk.from_columns(
+            CAM0_PINHOLE_PATH,
+            indexes=[],
+            columns=rr.Pinhole.columns(image_from_camera=[k_mat], resolution=[[float(calib.width), float(calib.height)]]),
+        ),
+    ]
+    if pairs:
+        n: int = len(pairs)
+        timestamps: np.ndarray = np.array([p.timestamp_ns for p in pairs], dtype="datetime64[ns]")
+        time_col: rr.TimeColumn = rr.TimeColumn("robot_time", timestamp=timestamps)
+        img_fmt: rr.components.ImageFormat = rr.components.ImageFormat(
+            width=calib.width,
+            height=calib.height,
+            color_model=rr.ColorModel.L,
+            channel_datatype=rr.ChannelDatatype.U8,
+        )
+        formats: list[rr.components.ImageFormat] = [img_fmt] * n
+        ones: list[int] = [1] * n
+        chunks.append(
+            rc.Chunk.from_columns(
+                CAM0_LUMA_PATH,
+                indexes=[time_col],
+                columns=rr.Image.columns(
+                    buffer=[np.ascontiguousarray(p.left).tobytes() for p in pairs],
+                    format=formats,
+                ).partition(ones),
+            )
+        )
+        chunks.append(
+            rc.Chunk.from_columns(
+                CAM1_LUMA_PATH,
+                indexes=[time_col],
+                columns=rr.Image.columns(
+                    buffer=[np.ascontiguousarray(p.right).tobytes() for p in pairs],
+                    format=formats,
+                ).partition(ones),
+            )
+        )
+    rc.LazyChunkStream.from_iter(chunks).write_rrd(path, application_id="k1_stereo_fixture", recording_id=path.stem)

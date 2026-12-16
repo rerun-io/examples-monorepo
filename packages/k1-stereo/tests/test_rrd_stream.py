@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import rerun as rr
+import rerun.chunk as rc
 from jaxtyping import Float32, UInt8
 
 from k1_stereo.calib import (
@@ -40,21 +41,27 @@ def test_rrd_stereo_pairs_roundtrip_and_out_of_order_pairing(tmp_path: Path) -> 
     left1: UInt8[np.ndarray, "2 4"] = np.full((2, 4), 9, dtype=np.uint8)
     right1: UInt8[np.ndarray, "2 4"] = np.full((2, 4), 3, dtype=np.uint8)
 
-    rec: rr.RecordingStream = rr.RecordingStream("test_rrd_stream", recording_id="ooo")
-    rec.save(str(rrd_path))
     k_mat: Float32[np.ndarray, "3 3"] = np.array([[207.5, 0.0, 2.0], [0.0, 207.5, 1.0], [0.0, 0.0, 1.0]], dtype=np.float32)
-    rec.log(CAM0_NODE_PATH, rr.Transform3D(translation=[0.0, 0.0, 0.0]), static=True)
-    rec.log(CAM1_NODE_PATH, rr.Transform3D(translation=[0.07, 0.0, 0.0]), static=True)
-    rec.log(CAM0_PINHOLE_PATH, rr.Pinhole(image_from_camera=k_mat, resolution=[4.0, 2.0]), static=True)
-    rec.set_time("robot_time", timestamp=np.datetime64(1000, "ns"))
-    rec.log(CAM0_LUMA_PATH, rr.Image(left0, color_model=rr.ColorModel.L))
-    rec.log(CAM1_LUMA_PATH, rr.Image(right0, color_model=rr.ColorModel.L))
-    # Log right before left on pair 2 to confirm matching by robot_time.
-    rec.set_time("robot_time", timestamp=np.datetime64(2000, "ns"))
-    rec.log(CAM1_LUMA_PATH, rr.Image(right1, color_model=rr.ColorModel.L))
-    rec.log(CAM0_LUMA_PATH, rr.Image(left1, color_model=rr.ColorModel.L))
-    rec.flush()
-    rec.disconnect()
+    fmt: rr.components.ImageFormat = rr.components.ImageFormat(
+        width=4, height=2, color_model=rr.ColorModel.L, channel_datatype=rr.ChannelDatatype.U8
+    )
+    t0: rr.TimeColumn = rr.TimeColumn("robot_time", timestamp=np.array([1000], dtype="datetime64[ns]"))
+    t1: rr.TimeColumn = rr.TimeColumn("robot_time", timestamp=np.array([2000], dtype="datetime64[ns]"))
+    chunks: list[rc.Chunk] = [
+        rc.Chunk.from_columns(CAM0_NODE_PATH, indexes=[], columns=rr.Transform3D.columns(translation=[[0.0, 0.0, 0.0]])),
+        rc.Chunk.from_columns(CAM1_NODE_PATH, indexes=[], columns=rr.Transform3D.columns(translation=[[0.07, 0.0, 0.0]])),
+        rc.Chunk.from_columns(
+            CAM0_PINHOLE_PATH,
+            indexes=[],
+            columns=rr.Pinhole.columns(image_from_camera=[k_mat], resolution=[[4.0, 2.0]]),
+        ),
+        rc.Chunk.from_columns(CAM0_LUMA_PATH, indexes=[t0], columns=rr.Image.columns(buffer=[left0.tobytes()], format=[fmt]).partition([1])),
+        rc.Chunk.from_columns(CAM1_LUMA_PATH, indexes=[t0], columns=rr.Image.columns(buffer=[right0.tobytes()], format=[fmt]).partition([1])),
+        # Emit right chunk before left chunk on pair 2 to confirm matching by robot_time.
+        rc.Chunk.from_columns(CAM1_LUMA_PATH, indexes=[t1], columns=rr.Image.columns(buffer=[right1.tobytes()], format=[fmt]).partition([1])),
+        rc.Chunk.from_columns(CAM0_LUMA_PATH, indexes=[t1], columns=rr.Image.columns(buffer=[left1.tobytes()], format=[fmt]).partition([1])),
+    ]
+    rc.LazyChunkStream.from_iter(chunks).write_rrd(rrd_path, application_id="test_rrd_stream", recording_id="ooo")
 
     pairs: list[StereoLumaPair] = list(iter_rrd_stereo_pairs(rrd_path))
     assert len(pairs) == 2
