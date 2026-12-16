@@ -204,3 +204,55 @@ fn reduce_blocks_into_pose6_matches_reference() {
         });
     }
 }
+
+#[test]
+fn reduce_blocks_pose6_all_arities_noncontiguous_bit_exact() {
+    use kornia_staging_algebra::linalg::simd::{supported_simd_tiers, with_simd_tier_cap};
+    // Stride-15 layout mimics VIO pose+vel+bias blocks (6 pose cols separated by 9 vel/bias cols).
+    let width = 6 * 15;
+    let mut qrs = Vec::new();
+    let mut datas = Vec::new();
+    for num_poses in 1..=6usize {
+        let active: Vec<usize> = (0..num_poses)
+            .flat_map(|p| {
+                let base = p * 15;
+                base..base + 6
+            })
+            .collect();
+        assert!(is_pose6_blocked(&active));
+        let qr = LandmarkQr::<f32>::new(4 + num_poses, width, active.clone()).unwrap();
+        let mut data = vec![0.0f32; qr.rows() * qr.compact_columns()];
+        for r in 3..qr.rows() {
+            for slot in 0..active.len() {
+                data[r + slot * qr.rows()] =
+                    (((num_poses * 37 + r * 19 + slot * 13) % 101) as f32 - 50.0) * 0.03;
+            }
+            data[r + qr.compact_residual_column() * qr.rows()] =
+                (((num_poses * 11 + r * 7) % 53) as f32 - 26.0) * 0.04;
+        }
+        qrs.push(qr);
+        datas.push(data);
+    }
+    let blocks: Vec<_> = qrs
+        .iter()
+        .zip(&datas)
+        .map(|(q, d)| DenseBlock::new_compact(q, d))
+        .collect();
+    let mut expected_h = DMatrix::zeros(width, width);
+    let mut expected_b = DVector::zeros(width);
+    DenseHbWorkspace::default()
+        .reduce_into(blocks.iter().copied(), &mut expected_h, &mut expected_b)
+        .unwrap();
+    for tier in supported_simd_tiers() {
+        with_simd_tier_cap(tier, || {
+            let mut h = DMatrix::zeros(width, width);
+            let mut b = DVector::zeros(width);
+            DenseHbWorkspace::default()
+                .reduce_blocks_into(&blocks, &mut h, &mut b, None)
+                .unwrap();
+            for (v, expected) in h.iter().chain(&b).zip(expected_h.iter().chain(&expected_b)) {
+                assert_eq!(v.to_bits(), expected.to_bits(), "tier={tier:?}");
+            }
+        });
+    }
+}
