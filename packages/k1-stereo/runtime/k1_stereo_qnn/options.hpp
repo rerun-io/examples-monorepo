@@ -40,7 +40,7 @@ inline std::vector<int> indices(const std::string &s) {
 struct Options {
     std::string perf, profileJson, refineBin, refineLib, promptFile;
     double targetFps = 0;
-    std::string mode, kind, bin, lib, rrd, x5, tee, json, dir, depthConnect;
+    std::string mode, kind, bin, lib, x5, tee, json, dir, depthConnect;
     int warmup, limit, duration;
     int stride = 1;          // live: run inference on every stride-th matched pair
     float depthMeter = 125;  // K1DEP001 codes per metre
@@ -49,7 +49,7 @@ struct Options {
     std::map<int, std::string> dumps;
     Options(int argc, char **argv) {
         require(argc >= 2, "usage: k1_stereo_qnn replay|live --backend htp|gpu|cpu (--context FILE | "
-                           "--model-lib FILE) (--rrd FILE | --x5 IP:PORT)");
+                           "--model-lib FILE) --x5 (-|FILE|IP:PORT)");
         mode = argv[1];
         require(mode == "live" || mode == "replay", "unknown mode");
         std::map<std::string, std::string> args;
@@ -122,10 +122,10 @@ struct Options {
             }
             color = get("--luma-only").empty();
         } else {
-            rrd = get("--rrd");
+            x5 = get("--x5");
             targetFps = real(get("--target-fps", "0"), "invalid --target-fps");
             require(targetFps >= 0 && (!targetFps || 1e9 / targetFps < 9e18), "invalid --target-fps");
-            require(!rrd.empty(), "replay requires --rrd");
+            require(!x5.empty(), "replay requires --x5 (-, FILE, or IP:PORT)");
             warmup = integer(get("--warmup", "10"));
             limit = integer(get("--max-frames", "0"));
             dir = get("--dump-dir");

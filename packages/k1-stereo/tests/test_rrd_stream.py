@@ -1,0 +1,125 @@
+"""Unit tests for Rerun RrdReader stereo luma extraction and X5 wire stream encoding."""
+
+from __future__ import annotations
+
+import io
+import os
+import struct
+from pathlib import Path
+
+import numpy as np
+import rerun as rr
+from jaxtyping import Float32, UInt8
+
+from k1_stereo.calib import (
+    CAM0_LUMA_PATH,
+    CAM0_NODE_PATH,
+    CAM0_PINHOLE_PATH,
+    CAM1_LUMA_PATH,
+    CAM1_NODE_PATH,
+    RectifiedStereoCalib,
+    read_rrd_calib,
+)
+from k1_stereo.rrd_stream import (
+    X5_CALIB_MAGIC,
+    X5_CALIB_PAYLOAD_SIZE,
+    X5_FRAME_MAGIC,
+    StereoLumaPair,
+    iter_rrd_stereo_pairs,
+    pack_x5_calib,
+    write_stereo_luma_rrd,
+    write_x5_stream,
+)
+
+
+def test_rrd_stereo_pairs_roundtrip_and_out_of_order_pairing(tmp_path: Path) -> None:
+    rrd_path: Path = tmp_path / "out_of_order.rrd"
+
+    left0: UInt8[np.ndarray, "2 4"] = np.array([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=np.uint8)
+    right0: UInt8[np.ndarray, "2 4"] = np.array([[8, 7, 6, 5], [4, 3, 2, 1]], dtype=np.uint8)
+    left1: UInt8[np.ndarray, "2 4"] = np.full((2, 4), 9, dtype=np.uint8)
+    right1: UInt8[np.ndarray, "2 4"] = np.full((2, 4), 3, dtype=np.uint8)
+
+    rec: rr.RecordingStream = rr.RecordingStream("test_rrd_stream", recording_id="ooo")
+    rec.save(str(rrd_path))
+    k_mat: Float32[np.ndarray, "3 3"] = np.array([[207.5, 0.0, 2.0], [0.0, 207.5, 1.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    rec.log(CAM0_NODE_PATH, rr.Transform3D(translation=[0.0, 0.0, 0.0]), static=True)
+    rec.log(CAM1_NODE_PATH, rr.Transform3D(translation=[0.07, 0.0, 0.0]), static=True)
+    rec.log(CAM0_PINHOLE_PATH, rr.Pinhole(image_from_camera=k_mat, resolution=[4.0, 2.0]), static=True)
+    rec.set_time("robot_time", timestamp=np.datetime64(1000, "ns"))
+    rec.log(CAM0_LUMA_PATH, rr.Image(left0, color_model=rr.ColorModel.L))
+    rec.log(CAM1_LUMA_PATH, rr.Image(right0, color_model=rr.ColorModel.L))
+    # Log right before left on pair 2 to confirm matching by robot_time.
+    rec.set_time("robot_time", timestamp=np.datetime64(2000, "ns"))
+    rec.log(CAM1_LUMA_PATH, rr.Image(right1, color_model=rr.ColorModel.L))
+    rec.log(CAM0_LUMA_PATH, rr.Image(left1, color_model=rr.ColorModel.L))
+    rec.flush()
+    rec.disconnect()
+
+    pairs: list[StereoLumaPair] = list(iter_rrd_stereo_pairs(rrd_path))
+    assert len(pairs) == 2
+    assert pairs[0].timestamp_ns == 1000
+    np.testing.assert_array_equal(pairs[0].left, left0)
+    np.testing.assert_array_equal(pairs[0].right, right0)
+    assert pairs[1].timestamp_ns == 2000
+    np.testing.assert_array_equal(pairs[1].left, left1)
+    np.testing.assert_array_equal(pairs[1].right, right1)
+
+    capped: list[StereoLumaPair] = list(iter_rrd_stereo_pairs(rrd_path, max_pairs=1))
+    assert len(capped) == 1 and capped[0].timestamp_ns == 1000
+
+
+def test_write_x5_stream_framing_and_broken_pipe(tmp_path: Path) -> None:
+    calib: RectifiedStereoCalib = RectifiedStereoCalib(4, 2, 200.0, 201.0, 2.0, 1.0, 0.07)
+    pair0: StereoLumaPair = StereoLumaPair(
+        timestamp_ns=33_333_333,
+        left=np.arange(8, dtype=np.uint8).reshape((2, 4)),
+        right=(np.arange(8, dtype=np.uint8) + 10).reshape((2, 4)),
+    )
+    pair1: StereoLumaPair = StereoLumaPair(
+        timestamp_ns=66_666_666,
+        left=np.full((2, 4), 42, dtype=np.uint8),
+        right=np.full((2, 4), 21, dtype=np.uint8),
+    )
+    rrd_path: Path = tmp_path / "stereo.rrd"
+    write_stereo_luma_rrd(rrd_path, calib, [pair0, pair1])
+
+    buf: io.BytesIO = io.BytesIO()
+    written: int = write_x5_stream(rrd_path, buf)
+    assert written == 2
+
+    raw: bytes = buf.getvalue()
+    # Transform3D stores float32 translations, so compare the X5 header against the round-tripped calib.
+    expected_calib: bytes = pack_x5_calib(read_rrd_calib(rrd_path))
+    assert raw[: 8 + X5_CALIB_PAYLOAD_SIZE] == expected_calib
+    magic, size = struct.unpack_from("<II", raw, 0)
+    assert magic == X5_CALIB_MAGIC and size == X5_CALIB_PAYLOAD_SIZE
+    w, h, fx, fy, cx, cy, baseline = struct.unpack_from("<HH5d", raw, 8 + 318)
+    assert (w, h) == (4, 2)
+    assert (fx, fy, cx, cy) == (200.0, 201.0, 2.0, 1.0)
+    assert abs(baseline - 0.07) < 1e-6
+
+    offset: int = 8 + X5_CALIB_PAYLOAD_SIZE
+    for expected_id, expected_pair in enumerate((pair0, pair1)):
+        for ch, expected_img in ((0, expected_pair.left), (1, expected_pair.right)):
+            f_magic, f_ch, f_id, f_ts, f_w, f_h, f_len = struct.unpack_from("<IBIQHHI", raw, offset)
+            assert (f_magic, f_ch, f_id, f_ts, f_w, f_h, f_len) == (
+                X5_FRAME_MAGIC,
+                ch,
+                expected_id,
+                expected_pair.timestamp_ns,
+                4,
+                2,
+                8,
+            )
+            offset += 25
+            assert raw[offset : offset + 8] == expected_img.tobytes()
+            offset += 8
+    assert offset == len(raw)
+
+    # Closing the read end of a real OS pipe exercises the early-exit BrokenPipeError path.
+    r_fd, w_fd = os.pipe()
+    os.close(r_fd)
+    with os.fdopen(w_fd, "wb", buffering=0) as w_pipe:
+        partial: int = write_x5_stream(rrd_path, w_pipe)
+    assert partial == 0

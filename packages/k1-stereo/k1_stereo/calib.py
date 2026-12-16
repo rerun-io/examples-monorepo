@@ -4,6 +4,7 @@ import math
 import struct
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from jaxtyping import Float32
@@ -72,6 +73,21 @@ class RectifiedStereoCalib:
         return np.minimum(depth, max_depth_m)
 
 
+# exoego:v2 entity paths (shared within k1_stereo until post-merge consolidation into dataforge.schema).
+CAM0_NODE_PATH: str = "/world/rig_00/cam_00"
+CAM1_NODE_PATH: str = "/world/rig_00/cam_01"
+CAM0_PINHOLE_PATH: str = "/world/rig_00/cam_00/pinhole"
+CAM0_LUMA_PATH: str = "/world/rig_00/cam_00/pinhole/luma"
+CAM1_LUMA_PATH: str = "/world/rig_00/cam_01/pinhole/luma"
+
+
+def _first_float_vec(cols: dict[str, list[Any]], key: str) -> list[float] | None:
+    rows: list[Any] | None = cols.get(key)
+    if rows and rows[0]:
+        return [float(x) for x in rows[0][0]]
+    return None
+
+
 def read_rrd_calib(path: Path) -> RectifiedStereoCalib:
     """Read rectified stereo pinhole calibration and baseline from an ``exoego:v2`` ``.rrd`` recording.
 
@@ -95,24 +111,16 @@ def read_rrd_calib(path: Path) -> RectifiedStereoCalib:
             if not chunk.is_static:
                 continue
             ep: str = chunk.entity_path
-            if ep == "/world/rig_00/cam_00/pinhole":
-                cols: dict[str, list[object]] = chunk.to_record_batch().to_pydict()
-                k_rows = cols.get("Pinhole:image_from_camera")
-                if k_rows and k_rows[0]:
-                    k_mat = [float(x) for x in k_rows[0][0]]
-                r_rows = cols.get("Pinhole:resolution")
-                if r_rows and r_rows[0]:
-                    resolution = [float(x) for x in r_rows[0][0]]
-            elif ep == "/world/rig_00/cam_00":
+            if ep == CAM0_PINHOLE_PATH:
+                cols: dict[str, list[Any]] = chunk.to_record_batch().to_pydict()
+                k_mat = _first_float_vec(cols, "Pinhole:image_from_camera") or k_mat
+                resolution = _first_float_vec(cols, "Pinhole:resolution") or resolution
+            elif ep == CAM0_NODE_PATH:
                 cols = chunk.to_record_batch().to_pydict()
-                t_rows = cols.get("Transform3D:translation")
-                if t_rows and t_rows[0]:
-                    cam0_t = [float(x) for x in t_rows[0][0]]
-            elif ep == "/world/rig_00/cam_01":
+                cam0_t = _first_float_vec(cols, "Transform3D:translation") or cam0_t
+            elif ep == CAM1_NODE_PATH:
                 cols = chunk.to_record_batch().to_pydict()
-                t_rows = cols.get("Transform3D:translation")
-                if t_rows and t_rows[0]:
-                    cam1_t = [float(x) for x in t_rows[0][0]]
+                cam1_t = _first_float_vec(cols, "Transform3D:translation") or cam1_t
     except Exception as exc:
         raise ValueError(f"{path}: failed to read RRD calibration: {exc}") from exc
 

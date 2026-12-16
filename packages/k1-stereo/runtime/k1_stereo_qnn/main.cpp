@@ -1,30 +1,53 @@
 #include "live.hpp"
-#include "rrd.hpp"
 
 #include <sys/stat.h>
 
 std::string replay(const Options &o, Engine &first, Engine &e) {
-    RrdSource rrd(o.rrd.c_str());
-    auto c = rrd.c;
-    Pair p(c.pixels());
+    std::optional<net::Socket> sock;
+    int fd = -1;
+    bool ownsFd = false;
+    if (o.x5 == "-") {
+        fd = STDIN_FILENO;
+    } else if (o.x5.find(':') != std::string::npos && access(o.x5.c_str(), F_OK) != 0) {
+        sock.emplace();
+        sock->connect(o.x5);
+        fd = sock->fd;
+    } else {
+        fd = open(o.x5.c_str(), O_RDONLY);
+        require(fd >= 0, "cannot open X5 stream");
+        ownsFd = true;
+    }
+    X5StreamSource src(fd, ownsFd);
+    auto c = src.c;
+    Pair p(src.pairer.size);
     first.prepare(c, o.depth, o.norm, o.pipeline, first.prompted && o.logits);
     if (&first != &e)
         e.prepare(c, true, o.refineNorm, o.pipeline, o.logits);
-    size_t capacity = rrd.estimatedPairs;
-    Stats s(o, first, e, o.limit ? std::min(size_t(o.limit), capacity) : capacity);
+    Stats s(o, first, e, o.limit ? size_t(o.limit) : 4096);
     if (!o.dir.empty()) {
         require(!mkdir(o.dir.c_str(), 0755) || errno == EEXIST, "mkdir failed");
     }
     Pipeline pipeline(s);
-    for (int i = 0; i < o.warmup && rrd.next(p); i++) {
+    // Cache the warmup pairs so non-seekable streams (stdin/TCP) still start measured output at pair 0.
+    std::vector<Pair> warmupCache;
+    warmupCache.reserve(size_t(o.warmup));
+    for (int i = 0; i < o.warmup && src.next(p); i++) {
         pipeline.warmup(p);
+        warmupCache.push_back(p);
     }
-    rrd.rewind();
+    size_t cachedIdx = 0;
     size_t submitted = 0;
     auto start = now();
     while (!o.limit || submitted < size_t(o.limit)) {
         auto begin = now();
-        if (!rrd.next(p)) {
+        bool hasNext = false;
+        if (cachedIdx < warmupCache.size()) {
+            p = std::move(warmupCache[cachedIdx++]);
+            hasNext = true;
+        } else {
+            hasNext = src.next(p);
+        }
+        if (!hasNext) {
             break;
         }
         pipeline.submit(p, begin);

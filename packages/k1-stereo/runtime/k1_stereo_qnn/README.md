@@ -35,8 +35,9 @@ Emulation checks values only. Measure latency on hardware.
 ## Examples
 
 ```sh
-./k1_stereo_qnn replay --backend htp --context stereo.htp_ctx.bin \
-  --rrd walk.rrd --warmup 10 --max-frames 668 --threads 2 --pipeline \
+pixi run -e k1-stereo-dev python ../../tools/rrd_replay.py --rrd walk.rrd | \
+  ./k1_stereo_qnn replay --backend htp --context stereo.htp_ctx.bin \
+  --x5 - --warmup 10 --max-frames 668 --threads 2 --pipeline \
   --input-norm raw255 --output-mode disparity --cpus 0,1,2 \
   --dump-dir maps --dump-frames 0,50,100,150,200,250,300,400,500,600 --json-out stats.json
 
@@ -99,7 +100,8 @@ and wall time. Omit the flag for throughput measurements.
 ## Prompted metric depth
 
 ```sh
-./k1_stereo_qnn replay --backend htp --rrd walk.rrd \
+pixi run -e k1-stereo-dev python ../../tools/rrd_replay.py --rrd walk.rrd | \
+  ./k1_stereo_qnn replay --backend htp --x5 - \
   --context coarse.htp_ctx.bin --output-mode disparity \
   --refine-context zipdepth_prompt.htp_ctx.bin --refine-input-norm raw255 \
   --perf-profile balanced --target-fps 60 --pipeline --dump-dir maps
@@ -143,8 +145,8 @@ draining the pipeline. FPS is measured frames divided by wall seconds.
 Total latency includes all queue waits after frame start, so its reciprocal
 does not measure pipelined throughput.
 
-Replay rewinds after warmup. Frame zero is always the first stereo luma pair.
-Preprocessing includes `.rrd` reads. Inference times synchronous graph
+Replay caches the warmup pairs so non-seekable streams (`--x5 -` or TCP) still
+start measured output at frame zero. Preprocessing includes X5 stream reads. Inference times synchronous graph
 execution. Postprocessing includes depth conversion, statistics collection
 and requested map writes. Wall time spans the loop including bookkeeping.
 JSON formatting and header writing follow the loop. The median uses valid
@@ -157,7 +159,7 @@ for a free slot and processes every matched pair. If processing falls behind,
 TCP backpressure can increase camera latency. Dropped counts cover matched pairs
 that did not run. Unpaired packets do not count. Wall time includes capture,
 tee and queue drain. Total latency starts when the second packet of the pair arrives, before
-tee forwarding. Replay total latency starts before the `.rrd` read. Camera-to-depth latency
+tee forwarding. Replay total latency starts before the X5 stream read. Camera-to-depth latency
 runs from the midpoint of the two hardware stamps through depth conversion.
 For unsynchronized clocks, camera_clock_estimated is true and the estimate
 uses a rolling minimum offset and the X5 reference's assumed 4 ms pipeline.

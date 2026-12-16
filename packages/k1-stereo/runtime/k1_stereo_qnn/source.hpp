@@ -5,8 +5,11 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <errno.h>
+#include <fcntl.h>
 #include <fstream>
 #include <stdexcept>
+#include <unistd.h>
 #include <vector>
 
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
@@ -62,11 +65,13 @@ struct FrameHeader {
     uint32_t id;
     uint64_t timestamp;
     uint32_t length;
-    FrameHeader(const uint8_t *b, Calib c)
+    FrameHeader(const uint8_t *b, Calib c, bool allowLuma = false)
         : channel(b[4]), id(field<uint32_t>(b, 5)), timestamp(field<uint64_t>(b, 9)),
           length(field<uint32_t>(b, 21)) {
+        uint32_t nv12 = uint32_t(c.pixels() * 3 / 2);
+        uint32_t luma = uint32_t(c.pixels());
         require(field<uint32_t>(b, 0) == 0xc0ffee42 && field<uint16_t>(b, 17) == c.w &&
-                    field<uint16_t>(b, 19) == c.h && length == uint32_t(c.pixels() * 3 / 2),
+                    field<uint16_t>(b, 19) == c.h && (length == nv12 || (allowLuma && length == luma)),
                 "invalid X5 frame");
     }
 };
@@ -129,5 +134,73 @@ struct StereoPairer {
             }
         }
         return true;
+    }
+};
+
+// Reads an X5 wire stream (0xca11b42e calib + 0xc0ffee42 luma or NV12 frames) from any fd
+// (stdin, regular file, or connected socket) and emits matched stereo pairs.
+struct X5StreamSource {
+    int fd = -1;
+    bool ownsFd = false;
+    Calib c{};
+    StereoPairer pairer;
+
+    explicit X5StreamSource(int streamFd, bool takeOwnership = false)
+        : fd(streamFd), ownsFd(takeOwnership), c(readCalib(streamFd, takeOwnership)), pairer(c) {}
+    ~X5StreamSource() {
+        if (ownsFd && fd >= 0) {
+            close(fd);
+        }
+    }
+    X5StreamSource(const X5StreamSource &) = delete;
+    X5StreamSource &operator=(const X5StreamSource &) = delete;
+
+    bool next(Pair &p) {
+        while (true) {
+            uint8_t b[25];
+            size_t got = readSome(fd, b, sizeof b);
+            if (got == 0) {
+                return false;
+            }
+            require(got == sizeof b, "truncated X5 frame header");
+            FrameHeader h(b, c, true);
+            require(readSome(fd, pairer.packet.data(), h.length) == h.length, "truncated X5 frame payload");
+            if (pairer.push(h, p)) {
+                return true;
+            }
+        }
+    }
+
+  private:
+    static size_t readSome(int streamFd, uint8_t *dst, size_t n) {
+        size_t total = 0;
+        while (total < n) {
+            ssize_t r = ::read(streamFd, dst + total, n - total);
+            if (r == 0) {
+                break;
+            }
+            if (r < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                throw std::runtime_error("X5 stream read failed");
+            }
+            total += size_t(r);
+        }
+        return total;
+    }
+    static Calib readCalib(int streamFd, bool closeOnError) {
+        try {
+            uint8_t head[8];
+            require(readSome(streamFd, head, sizeof head) == sizeof head, "truncated X5 calibration header");
+            Bytes payload(calib_size(head));
+            require(readSome(streamFd, payload.data(), payload.size()) == payload.size(), "truncated X5 calibration");
+            return parse_calib(payload);
+        } catch (...) {
+            if (closeOnError && streamFd >= 0) {
+                close(streamFd);
+            }
+            throw;
+        }
     }
 };

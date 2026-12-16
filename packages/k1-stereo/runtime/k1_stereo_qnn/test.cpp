@@ -3,7 +3,6 @@
 #include "options.hpp"
 #include "pixels.hpp"
 #include "depth_stream.hpp"
-#include "test_rrd_writer.hpp"
 
 #include <cassert>
 #include <cfloat>
@@ -72,7 +71,7 @@ static void live_tests() {
     for (auto bad : std::vector<std::vector<std::string>>{
              {"--stride", "0"}, {"--stride", "-1"}, {"--stride", "x"}, {"--duration", "86401"}})
         assert(rejects(live_args(bad)));
-    assert(rejects({"runner", "replay", "--rrd", "c.rrd", "--backend", "cpu", "--model-lib", "g.so", "--stride", "2"}));
+    assert(rejects({"runner", "replay", "--x5", "-", "--backend", "cpu", "--model-lib", "g.so", "--stride", "2"}));
     puts("PASS live --stride and --duration 0 parsing");
 }
 
@@ -108,44 +107,78 @@ static bool wait_for(const std::function<bool()> &pred, int timeoutMs = 5000) {
     return true;
 }
 
-static void rrd_source_tests() {
-    const std::string path = "/tmp/k1_stereo_qnn_test_source.rrd";
+static void x5_stream_source_tests() {
+    auto writeAll = [](int fd, const void *buf, size_t n) {
+        auto p = static_cast<const uint8_t *>(buf);
+        while (n) {
+            ssize_t w = ::write(fd, p, n);
+            assert(w > 0);
+            p += w;
+            n -= size_t(w);
+        }
+    };
+    auto makeCalibPacket = [](Calib c) {
+        Bytes pkt(8 + 490, 0);
+        uint32_t magic = 0xca11b42e, len = 490;
+        uint16_t w = uint16_t(c.w), h = uint16_t(c.h);
+        memcpy(pkt.data(), &magic, 4);
+        memcpy(pkt.data() + 4, &len, 4);
+        memcpy(pkt.data() + 8 + 318, &w, 2);
+        memcpy(pkt.data() + 8 + 320, &h, 2);
+        memcpy(pkt.data() + 8 + 322, &c.fx, 8);
+        memcpy(pkt.data() + 8 + 330, &c.fy, 8);
+        memcpy(pkt.data() + 8 + 338, &c.cx, 8);
+        memcpy(pkt.data() + 8 + 346, &c.cy, 8);
+        memcpy(pkt.data() + 8 + 354, &c.baseline, 8);
+        return pkt;
+    };
+    auto writeFrame = [&](int fd, uint8_t ch, uint32_t id, uint64_t ts, uint16_t w, uint16_t h, const Bytes &data) {
+        uint8_t hdr[25] = {};
+        uint32_t magic = 0xc0ffee42, len = uint32_t(data.size());
+        memcpy(hdr, &magic, 4);
+        hdr[4] = ch;
+        memcpy(hdr + 5, &id, 4);
+        memcpy(hdr + 9, &ts, 8);
+        memcpy(hdr + 17, &w, 2);
+        memcpy(hdr + 19, &h, 2);
+        memcpy(hdr + 21, &len, 4);
+        writeAll(fd, hdr, sizeof hdr);
+        writeAll(fd, data.data(), data.size());
+    };
     {
-        rrd_test::Writer w(path);
-        w.write_calib({4, 2, 207.5, 0.07, 207.5, 2.0, 1.0});
-        // Write right before left on pair 2 to verify pairing by robot_time.
-        w.write_luma(RrdSource::kCam0Luma, 1000, Bytes{1, 2, 3, 4, 5, 6, 7, 8});
-        w.write_luma(RrdSource::kCam1Luma, 1000, Bytes{8, 7, 6, 5, 4, 3, 2, 1});
-        w.write_luma(RrdSource::kCam1Luma, 2000, Bytes{3, 3, 3, 3, 3, 3, 3, 3});
-        w.write_luma(RrdSource::kCam0Luma, 2000, Bytes{9, 9, 9, 9, 9, 9, 9, 9});
-        w.finish();
+        int fds[2];
+        assert(pipe(fds) == 0);
+        auto calib = makeCalibPacket({4, 2, 207.5, 0.07, 207.5, 2.0, 1.0});
+        writeAll(fds[1], calib.data(), calib.size());
+        // Pair 1: luma-only (w*h = 8 bytes); pair 2: right before left, NV12 (12 bytes).
+        writeFrame(fds[1], 0, 0, 1000, 4, 2, Bytes{1, 2, 3, 4, 5, 6, 7, 8});
+        writeFrame(fds[1], 1, 0, 1000, 4, 2, Bytes{8, 7, 6, 5, 4, 3, 2, 1});
+        writeFrame(fds[1], 1, 1, 2000, 4, 2, Bytes{3, 3, 3, 3, 3, 3, 3, 3, 128, 128, 128, 128});
+        writeFrame(fds[1], 0, 1, 2000, 4, 2, Bytes{9, 9, 9, 9, 9, 9, 9, 9, 128, 128, 128, 128});
+        close(fds[1]);
+
+        X5StreamSource src(fds[0], true);
+        assert(src.c.w == 4 && src.c.h == 2 && std::abs(src.c.fx - 207.5) < 1e-4 &&
+               std::abs(src.c.baseline - 0.07) < 1e-5);
+        Pair p(src.pairer.size);
+        assert(src.next(p) && p.timestamp == 1000 && p.eye[0][0] == 1 && p.eye[1][0] == 8);
+        assert(src.next(p) && p.timestamp == 2000 && p.eye[0][0] == 9 && p.eye[1][0] == 3);
+        assert(!src.next(p));
     }
     {
-        RrdSource rrd(path.c_str());
-        assert(rrd.c.w == 4 && rrd.c.h == 2 && std::abs(rrd.c.fx - 207.5) < 1e-4 &&
-               std::abs(rrd.c.baseline - 0.07) < 1e-5);
-        Pair p(rrd.c.pixels());
-        assert(rrd.next(p) && p.timestamp == 1000 && p.eye[0][0] == 1 && p.eye[1][0] == 8);
-        assert(rrd.next(p) && p.timestamp == 2000 && p.eye[0][0] == 9 && p.eye[1][0] == 3);
-        assert(!rrd.next(p));
-        rrd.rewind();
-        assert(rrd.next(p) && p.timestamp == 1000 && p.eye[0][0] == 1 && p.eye[1][0] == 8);
-    }
-    {
-        std::ofstream bad(path, std::ios::binary);
-        bad.write("BAD!00000000", 12);
-    }
-    {
+        int fds[2];
+        assert(pipe(fds) == 0);
+        writeAll(fds[1], "BAD!00000000", 12);
+        close(fds[1]);
         bool threw = false;
         try {
-            RrdSource rrd(path.c_str());
+            X5StreamSource src(fds[0], true);
         } catch (const std::runtime_error &) {
             threw = true;
         }
-        assert(threw);
+        assert(threw && close(fds[0]) == -1 && errno == EBADF);
     }
-    std::remove(path.c_str());
-    puts("PASS RrdSource reads static Pinhole/Transform3D, pairs stereo luma by robot_time, rewinds, rejects bad magic");
+    puts("PASS X5StreamSource reads calib, pairs luma and NV12 frames across arrival orders, rejects bad magic");
 }
 
 static void depth_stream_tests() {
@@ -312,7 +345,7 @@ static void depth_stream_tests() {
                                                           {"--depth-connect", "127.0.0.1:7656", "--depth-meter", "12x"},
                                                           {"--no-compress", "1"}})
         assert(rejects(live_args(bad)));
-    assert(rejects({"runner", "replay", "--rrd", "c.rrd", "--backend", "cpu", "--model-lib", "g.so",
+    assert(rejects({"runner", "replay", "--x5", "-", "--backend", "cpu", "--model-lib", "g.so",
                     "--depth-connect", "127.0.0.1:1"}));
     puts("PASS live --depth-connect and --depth-meter parsing");
 }
@@ -322,8 +355,8 @@ static void pack(void *d, Layout l, Codec c, const Resize &r, const uint8_t *src
     Packer(l, c, r, n).pack(d, src, color);
 }
 int main(int argc, char **argv) {
-    assert(argc == 3 && "usage: test_k1_stereo_qnn K1_RRD X5_CAPTURE");
-    rrd_source_tests();
+    assert(argc == 2 && "usage: test_k1_stereo_qnn X5_CAPTURE");
+    x5_stream_source_tests();
     live_tests();
     depth_stream_tests();
     {
@@ -362,7 +395,7 @@ int main(int argc, char **argv) {
         puts("PASS prompt p2/p98, quantized metric round trip, constant and invalid frames");
     }
     for (std::string name : {"burst", "high", "balanced", "power_saver", "invalid"}) {
-        std::string args[] = {"runner",    "replay", "--rrd",        "test",  "--backend",      "htp",
+        std::string args[] = {"runner",    "replay", "--x5",         "-",     "--backend",      "htp",
                               "--context", "ctx",    "--target-fps", "59.94", "--perf-profile", name};
         char *cargv[12];
         for (int i = 0; i < 12; ++i)
@@ -387,22 +420,13 @@ int main(int argc, char **argv) {
             assert(name == "invalid");
         }
     }
-    assert(parse({"runner", "replay", "--rrd", "test", "--backend", "htp", "--context", "ctx", "--perf-profile", "none"}).perf == "none");
+    assert(parse({"runner", "replay", "--x5", "-", "--backend", "htp", "--context", "ctx", "--perf-profile", "none"}).perf == "none");
     puts("PASS power profile parsing, DCVS modes and voltage corners, fractional FPS, no power vote");
-    RrdSource rrd(argv[1]);
     auto check = [](Calib c) {
         assert(c.w == 544 && c.h == 448 && std::abs(c.fx - 207.543) < .0001 &&
                std::abs(c.baseline - .069824) < .000001);
     };
-    check(rrd.c);
-    Pair p(rrd.c.pixels());
-    uint64_t last = 0;
-    for (int i = 0; i < 5; i++) {
-        assert(rrd.next(p) && p.timestamp > last && p.eye[0] != p.eye[1]);
-        last = p.timestamp;
-    }
-    puts("PASS RRD first 5 pairs (LZ4 RRF2), 544x448 fx=207.543 B=0.069824");
-    std::ifstream capture(argv[2], std::ios::binary);
+    std::ifstream capture(argv[1], std::ios::binary);
     assert(capture && "cannot open X5_CAPTURE");
     auto read = [&](uint8_t *b, int n) { assert(capture.read((char *)b, n)); };
     uint8_t head[8];
@@ -412,12 +436,10 @@ int main(int argc, char **argv) {
     auto c = parse_calib(payload);
     check(c);
     assert(std::abs(c.fy - 207.543) < .0001 && std::abs(c.cx - 232.8936) < .0001 && std::abs(c.cy - 228.9288) < .0001);
-    assert(std::abs(rrd.c.fy - 207.543) < .0001 && std::abs(rrd.c.cx - 232.8936) < .0001 &&
-           std::abs(rrd.c.cy - 228.9288) < .0001);
     StereoPairer queue(c);
     Pair pair(queue.size);
     int pairs = 0;
-    last = 0;
+    uint64_t last = 0;
     for (int i = 0; i < 40; i++) {
         uint8_t b[25];
         read(b, 25);
@@ -433,7 +455,7 @@ int main(int argc, char **argv) {
         }
     }
     assert(pairs == 6 && capture.peek() == EOF);
-    puts("PASS CalibPayload fy/cx/cy at 330/338/346, RRD fy/cx/cy, 40 X5 packets, 6 stereo pairs within 2 ms");
+    puts("PASS CalibPayload fy/cx/cy at 330/338/346, 40 X5 packets, 6 stereo pairs within 2 ms");
     auto red = rgb(Bytes{81, 81, 81, 81, 90, 240}.data(), 2, 2, 0, 0);
     assert(red[0] >= 254 && red[1] == 0 && red[2] == 0);
     Bytes y{0, 40, 80, 120};
