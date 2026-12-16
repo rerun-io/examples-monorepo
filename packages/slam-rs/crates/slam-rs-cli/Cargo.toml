@@ -6,12 +6,17 @@ rust-version.workspace = true
 publish.workspace = true
 description = "Native runner for the slam-rs core, usable with no Python at all."
 
+[lib]
+name = "slam_rs_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "slam-rs"
 path = "src/main.rs"
 
 [features]
-catalog = ["slam-rs/catalog-decode-host", "dep:anyhow"]
+catalog-core = ["slam-rs/catalog-decode", "dep:anyhow"]
+catalog = ["catalog-core", "slam-rs/catalog-decode-host"]
 # The CubeCL frontend through wgpu, which `replay --backend auto` (the default) selects when the host can run it.
 gpu-wgpu = ["slam-rs/gpu-wgpu"]
 
