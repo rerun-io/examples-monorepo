@@ -9,6 +9,172 @@ pub fn start(path: &std::path::Path) -> Result<RecordingStream> {
     Ok(rerun::RecordingStreamBuilder::new("k1-splat").save(path)?)
 }
 
+/// Start a Rerun stream fanning out to an `.rrd` file, a live gRPC viewer (`rerun+http://...`), or both.
+pub fn start_sinks(
+    out_rrd: Option<&std::path::Path>,
+    connect_url: Option<&str>,
+    z_up: bool,
+) -> Result<Option<RecordingStream>> {
+    if out_rrd.is_none() && connect_url.is_none() {
+        return Ok(None);
+    }
+    let mut sinks: Vec<Box<dyn rerun::sink::LogSink>> = Vec::new();
+    if let Some(path) = out_rrd {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        sinks.push(Box::new(rerun::sink::FileSink::new(path)?));
+    }
+    if let Some(url) = connect_url {
+        sinks.push(Box::new(rerun::sink::GrpcSink::new(url.parse()?)));
+    }
+    let rec = rerun::RecordingStreamBuilder::new("k1-splat").set_sinks(sinks)?;
+    if z_up {
+        rec.log_static("/", &rerun::ViewCoordinates::RIGHT_HAND_Z_UP())?;
+    }
+    Ok(Some(rec))
+}
+
+fn encode_jpeg_rgb(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity((width * height / 6) as usize);
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85);
+    enc.encode(rgb, width, height, image::ExtendedColorType::Rgb8)?;
+    Ok(buf)
+}
+
+/// Log moving camera frustum, JPEG-compressed left RGB image, growing trajectory trail,
+/// and optional depth image on both `video_time` (duration) and `frame` (sequence) timelines.
+pub fn log_frame_stream(
+    rec: &RecordingStream,
+    m: &DatasetManifest,
+    f: &LoadedFrame,
+    elapsed_ns: i64,
+    trail: &[[f32; 3]],
+    log_depth: bool,
+) -> Result<()> {
+    rec.set_time("video_time", rerun::TimeCell::from_duration_nanos(elapsed_ns));
+    rec.set_time_sequence("frame", f.record.seq_index as i64);
+    rec.log(
+        "world/camera",
+        &Transform3D::from_translation_rotation(
+            f.position.to_array(),
+            Quaternion::from_xyzw(f.rotation.to_array()),
+        ),
+    )?;
+    rec.log(
+        "world/camera/rgb",
+        &Pinhole::from_focal_length_and_resolution(
+            [m.fx as f32, m.fy as f32],
+            [m.width as f32, m.height as f32],
+        )
+        .with_principal_point([m.cx as f32, m.cy as f32])
+        .with_image_plane_distance(0.35),
+    )?;
+    let jpg = encode_jpeg_rgb(&f.rgb, f.width, f.height)?;
+    rec.log(
+        "world/camera/rgb",
+        &rerun::EncodedImage::from_file_contents(jpg),
+    )?;
+    if trail.len() >= 2 {
+        rec.log(
+            "world/trajectory",
+            &rerun::LineStrips3D::new([trail.to_vec()])
+                .with_colors([rerun::Color::from_rgb(255, 200, 40)])
+                .with_radii([0.012f32]),
+        )?;
+    }
+    if log_depth {
+        let (fx, fy, cx, cy) = if let Some(d) = &m.depth_camera {
+            let (_, q, t) = mat4_from_row_major(&d.cam_t_depth_cam).to_scale_rotation_translation();
+            rec.log(
+                "world/camera/stereo",
+                &Transform3D::from_translation_rotation(
+                    t.to_array(),
+                    Quaternion::from_xyzw(q.to_array()),
+                ),
+            )?;
+            (d.fx, d.fy, d.cx, d.cy)
+        } else {
+            (m.fx, m.fy, m.cx, m.cy)
+        };
+        rec.log(
+            "world/camera/stereo/depth",
+            &Pinhole::from_focal_length_and_resolution(
+                [fx as f32, fy as f32],
+                [f.depth_width as f32, f.depth_height as f32],
+            )
+            .with_principal_point([cx as f32, cy as f32]),
+        )?;
+        let bytes: Vec<u8> = f
+            .depth_m
+            .iter()
+            .flat_map(|v| ((v * 1000.).round() as u16).to_le_bytes())
+            .collect();
+        rec.log(
+            "world/camera/stereo/depth",
+            &rerun::DepthImage::from_gray16(bytes, [f.depth_width, f.depth_height])
+                .with_meter(1000.),
+        )?;
+    }
+    Ok(())
+}
+
+/// Log only the growing splat map (`SogSplats3D` or raw `GaussianSplats3D`) + training scalars
+/// on the currently active Rerun timeline.
+pub async fn log_splat_snapshot(
+    rec: &RecordingStream,
+    map: &Splats,
+    step_ms: f64,
+    steps: usize,
+    sog: bool,
+) -> Result<()> {
+    let baked = map.clone().bake_min_scale();
+    let transforms = baked
+        .transforms
+        .val()
+        .into_data_async()
+        .await?
+        .try_into_vec::<f32>()?;
+    let sh = baked
+        .sh_coeffs
+        .val()
+        .into_data_async()
+        .await?
+        .try_into_vec::<f32>()?;
+    let raw_opacities = baked
+        .raw_opacities
+        .val()
+        .into_data_async()
+        .await?
+        .try_into_vec::<f32>()?;
+    let n = raw_opacities.len();
+    let mut means = Vec::with_capacity(3 * n);
+    let mut rotations = Vec::with_capacity(4 * n);
+    let mut log_scales = Vec::with_capacity(3 * n);
+    for t in transforms.chunks_exact(10) {
+        means.extend_from_slice(&t[0..3]);
+        rotations.extend_from_slice(&t[3..7]);
+        log_scales.extend_from_slice(&t[7..10]);
+    }
+    let data = brush_serde::SplatData {
+        means,
+        rotations: Some(rotations),
+        log_scales: Some(log_scales),
+        sh_coeffs: Some(sh),
+        raw_opacities: Some(raw_opacities),
+    };
+    let scene = Scene::new(&data)?;
+    if sog {
+        log_splats_sog_at(rec, &scene, false)?;
+    } else {
+        log_splats_raw_gaussian_at(rec, &scene, false)?;
+    }
+    rec.log("training/splats", &Scalars::single(n as f64))?;
+    rec.log("training/step_ms", &Scalars::single(step_ms))?;
+    rec.log("training/steps", &Scalars::single(steps as f64))?;
+    Ok(())
+}
+
 pub async fn snapshot(
     rec: &RecordingStream,
     m: &DatasetManifest,

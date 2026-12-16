@@ -148,8 +148,12 @@ pub struct LiveConfig {
     pub extra_train_secs: f64,
     pub out_ply: Option<PathBuf>,
     pub out_rrd: Option<PathBuf>,
+    pub connect_rrd: Option<String>,
     pub save_renders: Option<PathBuf>,
     pub sog_rrd: bool,
+    pub log_depth: bool,
+    pub snapshot_every_secs: f64,
+    pub z_up: bool,
 }
 
 struct Arrival {
@@ -623,11 +627,17 @@ pub async fn live(
             step_seconds: 0.,
         }),
     };
-    let rec = opts
-        .out_rrd
-        .as_deref()
-        .map(crate::rerun_log::start)
-        .transpose()?;
+    let rec = crate::rerun_log::start_sinks(
+        opts.out_rrd.as_deref(),
+        opts.connect_rrd.as_deref(),
+        opts.z_up,
+    )?;
+    let mut trail: Vec<[f32; 3]> = Vec::new();
+    let mut last_sog_at: Option<Duration> = None;
+    let first_ts_ns = m
+        .train_records()
+        .first()
+        .map_or(0, |r| r.timestamp_ns);
     let mut last_batch = Duration::ZERO;
     let mut latencies = Vec::new();
     let mut revisions = Vec::new();
@@ -743,26 +753,49 @@ pub async fn live(
         if let (Some(stream_rec), Some(last_frame), Ok(splats)) =
             (rec.as_ref(), frames.last(), trainer.splats())
         {
+            for f in &frames {
+                trail.push(f.position.to_array());
+            }
+            let elapsed_ns = if last_frame.record.timestamp_ns > first_ts_ns {
+                last_frame.record.timestamp_ns - first_ts_ns
+            } else {
+                run.elapsed().as_nanos() as i64
+            };
+            let now_elapsed = run.elapsed();
+            let do_splat = opts.snapshot_every_secs <= 0.0
+                || last_sog_at.is_none_or(|prev| {
+                    now_elapsed.saturating_sub(prev).as_secs_f64() >= opts.snapshot_every_secs
+                });
             let before = Instant::now();
-            {
+            if do_splat {
                 let mut pool = shared.0.lock().unwrap();
                 pool.paused = true;
             }
-            let step_ms = trainer.step_seconds * 1000. / trainer.steps.max(1) as f64;
-            crate::rerun_log::snapshot_live(
+            crate::rerun_log::log_frame_stream(
                 stream_rec,
                 m,
                 last_frame,
-                splats,
-                step_ms,
-                opts.sog_rrd,
-            )
-            .await?;
-            let mut pool = shared.0.lock().unwrap();
-            run.eval += before.elapsed();
-            pool.eval = run.eval;
-            pool.paused = false;
-            shared.1.notify_all();
+                elapsed_ns,
+                &trail,
+                opts.log_depth,
+            )?;
+            if do_splat {
+                let step_ms = trainer.step_seconds * 1000. / trainer.steps.max(1) as f64;
+                crate::rerun_log::log_splat_snapshot(
+                    stream_rec,
+                    splats,
+                    step_ms,
+                    trainer.steps,
+                    opts.sog_rrd,
+                )
+                .await?;
+                last_sog_at = Some(now_elapsed);
+                let mut pool = shared.0.lock().unwrap();
+                run.eval += before.elapsed();
+                pool.eval = run.eval;
+                pool.paused = false;
+                shared.1.notify_all();
+            }
         }
     };
     // Pending insertions contribute latency only. Final scoring and PLY use
@@ -772,11 +805,20 @@ pub async fn live(
     let stream = run.stream.as_mut().unwrap();
     let snapshot = stream.published.take().unwrap();
     let gaussians = snapshot.splats.num_splats();
+    if let Some(stream_rec) = rec {
+        let step_ms = trainer.step_seconds * 1000. / trainer.steps.max(1) as f64;
+        crate::rerun_log::log_splat_snapshot(
+            &stream_rec,
+            &snapshot.splats,
+            step_ms,
+            trainer.steps,
+            opts.sog_rrd,
+        )
+        .await?;
+        stream_rec.flush_blocking()?;
+    }
     if let Some(path) = opts.out_ply {
         save_map(&path, snapshot.splats).await?;
-    }
-    if let Some(stream_rec) = rec {
-        stream_rec.flush_blocking()?;
     }
     let mut extra_train_steps = 0usize;
     let mut extra_train_holdout = None;
