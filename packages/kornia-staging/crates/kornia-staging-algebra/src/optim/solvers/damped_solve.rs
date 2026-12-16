@@ -67,10 +67,9 @@ unsafe fn sub_rank4_simd(dst: *mut f64, s4: [*const f64; 4], l4: [f64; 4], rem: 
     i
 }
 
-// Apply all previous pivots to four adjacent columns at once. The first
-// few lanes above the diagonal are scratch. Each live entry still sees
-// the same k-ordered sequence of separate products and subtractions.
 /// Apply all prior pivot columns `0..j` to the four-column Cholesky panel `j..j+4`.
+/// The first few lanes above the diagonal are scratch; each live entry preserves the
+/// k-ordered sequence of separate products and subtractions.
 ///
 /// # Safety
 /// - The CPU must support AVX-512F.
@@ -372,12 +371,12 @@ fn scale_lower_tail<S: Scalar>(
 }
 
 /// Symmetrize and diagonally scale the strict lower triangle of `h` into `lower` using AVX-512.
+/// Reads both triangles because fixed poses can have zeroed rows with nonzero columns,
+/// scaling eight rows per divide while preserving scalar rounding order.
 ///
 /// # Safety
 /// - The CPU must support AVX2 and AVX-512F.
 /// - With `n = scales.len()`, `h.len() >= n * n`, `lower.len() >= n * n`, and `7 * n <= i32::MAX`.
-// Scale eight rows per divide. Read both triangles because fixed poses can
-// have zeroed rows but nonzero columns. Keep the scalar rounding order.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx512f,avx2")]

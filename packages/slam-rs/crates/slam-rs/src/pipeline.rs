@@ -856,20 +856,27 @@ impl<S: Scalar> Vio<S> {
         )
     }
 
+    fn validate_frameset(&self, frameset: Frameset<'_, '_>) -> Result<(), VioError> {
+        check_frameset(frameset.views, self.camera_count)?;
+        // A half-resolution rig takes full-size frames and tracks them reduced by two.
+        let shift = usize::from(self.half);
+        self.frontend.check_frameset(
+            frameset.t_ns,
+            frameset
+                .views
+                .iter()
+                .map(|image| (image.width >> shift, image.height >> shift)),
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn track_frameset(
         &mut self,
         current: Frameset<'_, '_>,
         lookahead: Option<Frameset<'_, '_>>,
     ) -> Result<VioResult, VioError> {
         if let Some(next) = lookahead {
-            check_frameset(next.views, self.camera_count)?;
-            let shift = usize::from(self.half);
-            self.frontend.check_frameset(
-                next.t_ns,
-                next.views
-                    .iter()
-                    .map(|image| (image.width >> shift, image.height >> shift)),
-            )?;
+            self.validate_frameset(next)?;
             if next.t_ns <= current.t_ns {
                 return Err(frontend::flow::FrontendError::NonMonotonicFrameset {
                     previous_t_ns: current.t_ns,
@@ -920,16 +927,7 @@ impl<S: Scalar> Vio<S> {
         // `process_frame` still re-runs for callers that hold it directly; the
         // coverage predicate is the estimator's, and `process_frame` still runs
         // it as its second line.
-        check_frameset(current.views, self.camera_count)?;
-        // A half-resolution rig takes full-size frames and tracks them reduced by two.
-        let shift = usize::from(self.half);
-        self.frontend.check_frameset(
-            current.t_ns,
-            current
-                .views
-                .iter()
-                .map(|image| (image.width >> shift, image.height >> shift)),
-        )?;
+        self.validate_frameset(current)?;
         if !self.imu_covers_frame(current.t_ns) {
             return Ok((
                 PreparedTrack {

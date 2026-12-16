@@ -144,59 +144,63 @@ impl<S: Scalar> Vio<S> {
                     flow.presubmit(&pred, pool);
                 }
             });
-            let outcome = match estimator.optimize_frame(observations, estimator_pool) {
-                Ok(estimator::FramePhase::Done(outcome)) => {
-                    drop(tx);
-                    Ok(outcome)
-                }
-                Ok(estimator::FramePhase::PendingMarg(pending)) => {
-                    if let Some(state) = estimator.state() {
-                        let latest = state.to_f64();
-                        match peek_pose_prediction(
-                            frontend_imu,
-                            frontend_pending,
-                            calib_f32,
-                            &latest,
-                            t_ns,
-                            next,
-                            &gravity,
-                        ) {
-                            Some(prediction) => {
-                                let depth_opt = if use_reproj_depth {
-                                    match estimator.ba.avg_depth_guess(
-                                        estimator.last_state_t_ns(),
-                                        pending.schedule(),
-                                        pending.excluded_landmarks(marg_lost),
-                                        default_depth,
-                                        depth_scratch,
-                                    ) {
-                                        Ok(depth) => Some(depth),
-                                        Err(error) => {
-                                            log::warn!(
-                                                "skipping pre-marg GPU KLT hint (depth error): {error}"
-                                            );
-                                            None
-                                        }
+            let phase = {
+                // Scope `tx` so the worker never blocks waiting for a hint while marginalization runs.
+                let tx = tx;
+                match estimator.optimize_frame(observations, estimator_pool) {
+                    Ok(estimator::FramePhase::PendingMarg(pending)) => {
+                        if let Some(state) = estimator.state() {
+                            let latest = state.to_f64();
+                            match peek_pose_prediction(
+                                frontend_imu,
+                                frontend_pending,
+                                calib_f32,
+                                &latest,
+                                t_ns,
+                                next,
+                                &gravity,
+                            ) {
+                                Some(prediction) => {
+                                    let hint_depth = if use_reproj_depth {
+                                        estimator
+                                            .ba
+                                            .avg_depth_guess(
+                                                estimator.last_state_t_ns(),
+                                                pending.schedule(),
+                                                pending.excluded_landmarks(marg_lost),
+                                                default_depth,
+                                                depth_scratch,
+                                            )
+                                            .inspect_err(|error| {
+                                                log::warn!(
+                                                    "skipping pre-marg GPU KLT hint (depth error): {error}"
+                                                );
+                                            })
+                                            .ok()
+                                            .map(Some)
+                                    } else {
+                                        Some(None)
+                                    };
+                                    if let Some(depth_opt) = hint_depth
+                                        && tx.send((prediction, depth_opt)).is_ok()
+                                    {
+                                        hint_status = HintStatus::Submitted;
                                     }
-                                } else {
-                                    None
-                                };
-                                if (!use_reproj_depth || depth_opt.is_some())
-                                    && tx.send((prediction, depth_opt)).is_ok()
-                                {
-                                    hint_status = HintStatus::Submitted;
                                 }
+                                None => hint_status = HintStatus::ImuFailed,
                             }
-                            None => hint_status = HintStatus::ImuFailed,
                         }
+                        Ok(estimator::FramePhase::PendingMarg(pending))
                     }
-                    drop(tx);
+                    other => other,
+                }
+            };
+            let outcome = match phase {
+                Ok(estimator::FramePhase::Done(outcome)) => Ok(outcome),
+                Ok(estimator::FramePhase::PendingMarg(pending)) => {
                     estimator.finish_marginalization(pending, estimator_pool)
                 }
-                Err(error) => {
-                    drop(tx);
-                    Err(error)
-                }
+                Err(error) => Err(error),
             };
             (outcome, std::time::Instant::now())
         });
@@ -275,14 +279,22 @@ mod tests {
     use super::*;
     use crate::{calib, config, frontend};
 
-    fn make_vio(backend: Backend, threads: usize) -> Vio<f32> {
-        Vio::<f32>::with_backend(
+    fn msdmi_config_and_calib() -> (config::VioConfig, calib::Calibration<f64>) {
+        (
             config::VioConfig::from_json_str(include_str!("../../../../configs/msdmi_config.json"))
                 .unwrap(),
             calib::Calibration::from_json_str(include_str!(
                 "../../tests/fixtures/msdmi_calib.json"
             ))
             .unwrap(),
+        )
+    }
+
+    fn make_vio(backend: Backend, threads: usize) -> Vio<f32> {
+        let (cfg, calib) = msdmi_config_and_calib();
+        Vio::<f32>::with_backend(
+            cfg,
+            calib,
             frontend::flow::FrontendOptions {
                 threads,
                 ..Default::default()
@@ -290,6 +302,25 @@ mod tests {
             backend,
         )
         .unwrap()
+    }
+
+    fn push_imu_pair(
+        plain: &mut Vio<f32>,
+        hinted: &mut Vio<f32>,
+        ticks: &mut [i64; 2],
+        until_plain: i64,
+        until_hinted: i64,
+    ) {
+        for ((vio, tick), until) in [plain, hinted]
+            .into_iter()
+            .zip(ticks.iter_mut())
+            .zip([until_plain, until_hinted])
+        {
+            while *tick <= until + 5_000_000 {
+                vio.push_imu(*tick, [0.0; 3], [0.0, 0.0, 9.81]).unwrap();
+                *tick += 5_000_000;
+            }
+        }
     }
 
     fn load_stereo_pgms() -> [kornia_staging_imgproc::test_fixtures::Pgm; 2] {
@@ -348,16 +379,7 @@ mod tests {
         let mut ticks = [0, 0];
         for (frame, action) in SCENARIO {
             let t = frame * 33_000_000;
-            for ((vio, tick), until) in [&mut plain, &mut hinted]
-                .into_iter()
-                .zip(&mut ticks)
-                .zip([t, t + 33_000_000])
-            {
-                while *tick <= until + 5_000_000 {
-                    vio.push_imu(*tick, [0.0; 3], [0.0, 0.0, 9.81]).unwrap();
-                    *tick += 5_000_000;
-                }
-            }
+            push_imu_pair(&mut plain, &mut hinted, &mut ticks, t, t + 33_000_000);
             let expected = plain.track(t, &views).unwrap();
             let result = match action {
                 HintAction::Unhinted => hinted.track(t, &views),
@@ -491,15 +513,8 @@ mod tests {
         let mut ticks = [0, 0];
         for step in SCENARIO {
             let t = step.frame * 33_000_000;
-            for ((vio, tick), until) in [&mut plain, &mut hinted]
-                .into_iter()
-                .zip(&mut ticks)
-                .zip([t, t + 33_000_000])
-            {
-                while *tick <= until + 5_000_000 {
-                    vio.push_imu(*tick, [0.0; 3], [0.0, 0.0, 9.81]).unwrap();
-                    *tick += 5_000_000;
-                }
+            push_imu_pair(&mut plain, &mut hinted, &mut ticks, t, t + 33_000_000);
+            for vio in [&mut plain, &mut hinted] {
                 vio.masks[0].masks.clear();
                 match step.action {
                     HintAction::DepthDrift(delta) => {
@@ -579,13 +594,7 @@ mod tests {
     fn gpu_hints_are_accepted_across_marginalization() {
         use kornia_staging_imgproc::test_fixtures::Pgm;
 
-        let calib = calib::Calibration::from_json_str(include_str!(
-            "../../tests/fixtures/msdmi_calib.json"
-        ))
-        .unwrap();
-        let mut cfg =
-            config::VioConfig::from_json_str(include_str!("../../../../configs/msdmi_config.json"))
-                .unwrap();
+        let (mut cfg, calib) = msdmi_config_and_calib();
         // Compact window so marginalization runs frequently inside a short synthetic sequence.
         cfg.vio_max_states = 3;
         cfg.vio_max_kfs = 3;
@@ -625,16 +634,7 @@ mod tests {
         for i in 0..frames.len() - 1 {
             let t = (i as i64 + 1) * 33_000_000;
             let next_t = (i as i64 + 2) * 33_000_000;
-            for ((vio, tick), until) in [&mut plain, &mut hinted]
-                .into_iter()
-                .zip(&mut ticks)
-                .zip([t, next_t])
-            {
-                while *tick <= until + 5_000_000 {
-                    vio.push_imu(*tick, [0.0; 3], [0.0, 0.0, 9.81]).unwrap();
-                    *tick += 5_000_000;
-                }
-            }
+            push_imu_pair(&mut plain, &mut hinted, &mut ticks, t, next_t);
             let cur_views = views_of(&frames[i]);
             let next_views = views_of(&frames[i + 1]);
             let expected = plain.track(t, &cur_views).unwrap();

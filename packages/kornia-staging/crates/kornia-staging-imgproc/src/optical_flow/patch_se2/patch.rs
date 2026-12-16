@@ -54,7 +54,7 @@ pub(crate) fn build_patch_group<P: Pattern>(
     // values as its neighbours. Sample the 8x8 box plus a one-pixel halo
     // once instead of interpolating five times at each of the 52 taps.
     if let Some((indices, grid)) =
-        P::TEMPLATE_GRID.and_then(|indices| template_grid(source, positions).map(|g| (indices, g)))
+        P::TEMPLATE_GRID.and_then(|indices| Some((indices, template_grid(source, positions)?)))
     {
         for (tap, &[x, y]) in P::OFFSETS.iter().enumerate() {
             let i = indices[tap];
