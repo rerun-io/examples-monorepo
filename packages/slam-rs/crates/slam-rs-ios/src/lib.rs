@@ -2,6 +2,25 @@
 //! [`slam_ios_progress`].
 #![allow(clippy::missing_safety_doc)]
 
+#[cfg(feature = "catalog")]
+pub mod catalog_decode;
+#[cfg(feature = "catalog")]
+pub mod catalog_stream;
+#[cfg(feature = "viewer")]
+pub mod layers;
+#[cfg(feature = "viewer")]
+pub mod live;
+#[cfg(feature = "viewer")]
+pub mod live_run;
+#[cfg(feature = "viewer")]
+pub mod logtee;
+#[cfg(feature = "viewer")]
+pub mod orientation;
+#[cfg(feature = "viewer")]
+pub mod viewer;
+#[cfg(feature = "viewer")]
+pub mod viz;
+
 use slam_rs::config::VioConfig;
 use slam_rs::live::Quantiles;
 use slam_rs::replay::{ReplayOptions, load_clip, read_text, run_replay, trajectory_csv};
@@ -13,7 +32,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplayRequest {
-    pub clip_dir: PathBuf,
+    #[serde(default)]
+    pub clip_dir: Option<PathBuf>,
+    #[cfg(feature = "catalog")]
+    #[serde(default)]
+    pub catalog: Option<catalog_stream::CatalogStreamRequest>,
     pub config: PathBuf,
     #[serde(default = "default_backend")]
     pub backend: String,
@@ -93,7 +116,7 @@ impl log::Log for StderrLogger {
 
 static LOGGER: StderrLogger = StderrLogger;
 
-fn init_logger() {
+pub(crate) fn init_logger() {
     if log::set_logger(&LOGGER).is_ok() {
         let level = match std::env::var("SLAM_IOS_LOG").as_deref() {
             Ok("debug") => log::LevelFilter::Debug,
@@ -129,6 +152,7 @@ pub struct IosReplayReport {
     pub processed_frames: usize,
     pub tracked: usize,
     pub clip_duration_s: f64,
+    pub catalog_fetch_s: f64,
     pub io_read_s: f64,
     pub setup_s: f64,
     pub first_frame_t_ns: Option<i64>,
@@ -176,13 +200,33 @@ pub fn run_request(
     request: &ReplayRequest,
     progress: &Progress,
 ) -> Result<IosReplayReport, String> {
-    let frames_path = request.clip_dir.join("frames.u8");
-    let input = load_clip(
-        &request.clip_dir,
-        request.max_frames,
-        Some(&frames_path),
-        true,
-    )?;
+    let (input, catalog_fetch_s) = match &request.clip_dir {
+        Some(clip_dir) => {
+            let frames_path = clip_dir.join("frames.u8");
+            let input = load_clip(clip_dir, request.max_frames, Some(&frames_path), true)?;
+            (input, 0.0_f64)
+        }
+        None => {
+            #[cfg(feature = "catalog")]
+            {
+                let Some(cat) = &request.catalog else {
+                    return Err("request: provide either clip_dir or catalog".into());
+                };
+                let mut cat_req = cat.clone();
+                if cat_req.limit.is_none() {
+                    cat_req.limit = request.max_frames;
+                }
+                let loaded = catalog_stream::load_catalog(&cat_req)?;
+                (loaded.input, loaded.fetch_s)
+            }
+            #[cfg(not(feature = "catalog"))]
+            {
+                return Err(
+                    "request: clip_dir is required (built without `catalog` feature)".into(),
+                );
+            }
+        }
+    };
     let config = VioConfig::from_json_str(&read_text(&request.config)?)
         .map_err(|error| format!("config: {error:?}"))?;
     let backend_request: BackendRequest = request.backend.parse()?;
@@ -242,6 +286,7 @@ pub fn run_request(
         processed_frames: run.processed_frames,
         tracked: run.published.len(),
         clip_duration_s: run.clip_duration_s,
+        catalog_fetch_s,
         io_read_s: run.io_read_s,
         setup_s: run.setup_s,
         first_frame_t_ns: run.clip.frame_t_ns.first().copied(),
@@ -340,7 +385,10 @@ mod tests {
     fn a_request_needs_only_the_clip_and_config() {
         let request: ReplayRequest =
             serde_json::from_str(r#"{"clip_dir": "/c", "config": "/k.json"}"#).unwrap();
-        assert_eq!(request.clip_dir, std::path::Path::new("/c"));
+        assert_eq!(
+            request.clip_dir.as_deref(),
+            Some(std::path::Path::new("/c"))
+        );
         assert_eq!(request.backend, "cpu");
         assert_eq!(request.threads, 1);
         assert!(request.pace_fps.is_none() && request.max_frames.is_none());

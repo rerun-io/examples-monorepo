@@ -1,0 +1,452 @@
+//! A live run saved as a dataforge `ipad-live` segment (5 layers: `base`, `video_wide`, `sensor_metadata`,
+//! `trail`, `slam_rs`), streamed simultaneously to the in-app viewer, an optional external Rerun viewer, and disk.
+
+use crate::orientation;
+use nalgebra::{Isometry3, Matrix3, Rotation3, Translation3, UnitQuaternion, Vector3};
+use rerun::external::arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
+use rerun::{RecordingStream, RecordingStreamBuilder};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+pub const DATASET: &str = "ipad-live";
+pub const TIMELINE: &str = "video_time";
+pub const FRAME_INDEX: &str = "frame_index";
+pub const RIG: &str = "/world/rig_00";
+pub const CAMERA: &str = "/world/rig_00/cam_00";
+pub const PINHOLE: &str = "/world/rig_00/cam_00/pinhole";
+pub const VIDEO: &str = "/world/rig_00/cam_00/pinhole/video";
+pub const TRACKS: &str = "/world/rig_00/cam_00/pinhole/tracks";
+pub const IMU: &str = "/world/rig_00/imu_00";
+pub const RIG_TRAIL: &str = "/world/runs/rig_00/trail";
+pub const RUN: &str = "/world/runs/slam_rs";
+pub const CONVERT_VERSION: &str = "1";
+const SLAM_COLOR: [u8; 3] = [80, 200, 255];
+const ARKIT_COLOR: [u8; 3] = [255, 150, 40];
+
+pub fn recording_id(sequence: &str) -> String {
+    format!("{DATASET}__{sequence}")
+}
+
+/// ARKit's world is y-up; dataforge worlds are z-up (+90 deg about x).
+pub fn zup_from_arkit_world() -> Rotation3<f64> {
+    Rotation3::from_axis_angle(&Vector3::x_axis(), std::f64::consts::FRAC_PI_2)
+}
+
+/// `world_T_cam` (z-up world, OpenCV camera axes) from ARKit's column-major `world_from_camera` (x right, y up, z back).
+pub fn arkit_world_t_rig(m: &[f32; 16]) -> (Vector3<f64>, UnitQuaternion<f64>) {
+    let r_arkit = Matrix3::new(
+        f64::from(m[0]),
+        f64::from(m[4]),
+        f64::from(m[8]),
+        f64::from(m[1]),
+        f64::from(m[5]),
+        f64::from(m[9]),
+        f64::from(m[2]),
+        f64::from(m[6]),
+        f64::from(m[10]),
+    );
+    let t_arkit = Vector3::new(f64::from(m[12]), f64::from(m[13]), f64::from(m[14]));
+    let flip = Matrix3::from_diagonal(&Vector3::new(1.0, -1.0, -1.0));
+    let zup = zup_from_arkit_world();
+    let r = zup.matrix() * r_arkit * flip;
+    let rotation = UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix_unchecked(r));
+    (zup * t_arkit, rotation)
+}
+
+fn strings(values: &[&str]) -> ArrayRef {
+    Arc::new(StringArray::from(values.to_vec()))
+}
+
+fn floats(values: &[f64]) -> ArrayRef {
+    Arc::new(Float64Array::from(values.to_vec()))
+}
+
+fn ints(values: &[i64]) -> ArrayRef {
+    Arc::new(Int64Array::from(values.to_vec()))
+}
+
+fn transform(t: [f64; 3], q: &UnitQuaternion<f64>) -> rerun::Transform3D {
+    rerun::Transform3D::from_translation_rotation(
+        [t[0] as f32, t[1] as f32, t[2] as f32],
+        rerun::Quaternion::from_xyzw([q.i as f32, q.j as f32, q.k as f32, q.w as f32]),
+    )
+}
+
+pub fn open_stream_with_sinks(
+    app_id: &'static str,
+    rec_id: &str,
+    rec_name: &str,
+    proxy_url: Option<&str>,
+    external_url: Option<&str>,
+    file_path: &Path,
+) -> Result<RecordingStream, String> {
+    let file = rerun::sink::FileSink::new(file_path)
+        .map_err(|e| format!("{}: {e}", file_path.display()))?;
+    let builder = RecordingStreamBuilder::new(app_id)
+        .recording_id(rec_id.to_owned())
+        .recording_name(rec_name);
+    let parse_uri = |url: &str| url.parse().map_err(|e| format!("rerun url {url}: {e}"));
+    let rec = match (proxy_url, external_url.filter(|s| !s.trim().is_empty())) {
+        (Some(p), Some(ext)) => {
+            let u1 = parse_uri(p)?;
+            let u2 = parse_uri(ext)?;
+            builder.set_sinks((
+                rerun::sink::GrpcSink::new(u1),
+                rerun::sink::GrpcSink::new(u2),
+                file,
+            ))
+        }
+        (Some(p), None) => {
+            let u1 = parse_uri(p)?;
+            builder.set_sinks((rerun::sink::GrpcSink::new(u1), file))
+        }
+        (None, Some(ext)) => {
+            let u2 = parse_uri(ext)?;
+            builder.set_sinks((rerun::sink::GrpcSink::new(u2), file))
+        }
+        (None, None) => builder.set_sinks((file,)),
+    };
+    rec.map_err(|e| format!("rerun sinks: {e}"))
+}
+
+pub struct ImuNoise {
+    pub rate_hz: f64,
+    pub gyro: f64,
+    pub accel: f64,
+    pub gyro_bias: f64,
+    pub accel_bias: f64,
+}
+
+pub struct Layers {
+    pub base: RecordingStream,
+    pub video: RecordingStream,
+    pub metadata: RecordingStream,
+    pub trail: RecordingStream,
+    pub slam: RecordingStream,
+    pub start_ns: i64,
+    video_frames: AtomicI64,
+    base_frames: AtomicI64,
+    pub quarter_turns: u8,
+}
+
+impl Layers {
+    pub fn open(
+        proxy_url: Option<&str>,
+        external_url: Option<&str>,
+        dir: &Path,
+        sequence: &str,
+        start_ns: i64,
+        quarter_turns: u8,
+    ) -> Result<Self, String> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let id = recording_id(sequence);
+        let open = |layer: &str| {
+            open_stream_with_sinks(
+                DATASET,
+                &id,
+                sequence,
+                proxy_url,
+                external_url,
+                &dir.join(format!("{layer}.rrd")),
+            )
+        };
+        Ok(Self {
+            base: open("base")?,
+            video: open("video_wide")?,
+            metadata: open("sensor_metadata")?,
+            trail: open("trail")?,
+            slam: open("slam_rs")?,
+            start_ns,
+            video_frames: AtomicI64::new(0),
+            base_frames: AtomicI64::new(0),
+            quarter_turns,
+        })
+    }
+
+    /// Clear thread-local cursor before every write so shared GCD threads never leak `frame_index` onto IMU rows.
+    fn set_time(&self, rec: &RecordingStream, t_ns: i64, frame: Option<i64>) {
+        rec.reset_time();
+        rec.set_time(
+            TIMELINE,
+            std::time::Duration::from_nanos((t_ns - self.start_ns).max(0) as u64),
+        );
+        if let Some(frame) = frame {
+            rec.set_time_sequence(FRAME_INDEX, frame);
+        }
+    }
+
+    pub fn statics(&self, noise: &ImuNoise, mode: &str) -> Result<(), String> {
+        let q = self.quarter_turns;
+        let fail = |e: rerun::RecordingStreamError| format!("rerun log: {e}");
+        let b = &self.base;
+        b.log_static("/", &rerun::ViewCoordinates::RIGHT_HAND_Z_UP())
+            .map_err(fail)?;
+        b.log_static(
+            RIG,
+            &rerun::AnyValues::default()
+                .with_component_from_data("schema_version", strings(&["exoego:v2"]))
+                .with_component_from_data("reference", strings(&["cam_00"]))
+                .with_component_from_data("num_cameras", ints(&[1]))
+                .with_component_from_data("name", strings(&["ipad"]))
+                .with_component_from_data("kind", strings(&["ego"])),
+        )
+        .map_err(fail)?;
+        b.log_static(CAMERA, &transform([0.0; 3], &UnitQuaternion::identity()))
+            .map_err(fail)?;
+        b.log_static(
+            CAMERA,
+            &rerun::AnyValues::default()
+                .with_component_from_data("name", strings(&["wide"]))
+                .with_component_from_data("kind", strings(&["rgb"]))
+                .with_component_from_data(
+                    "image_rotation_cw_deg",
+                    floats(&[orientation::image_rotation_cw_deg(q)]),
+                ),
+        )
+        .map_err(fail)?;
+        b.log_static(
+            PINHOLE,
+            &rerun::Pinhole::update_fields().with_image_plane_distance(0.15),
+        )
+        .map_err(fail)?;
+        b.log_static(
+            PINHOLE,
+            &rerun::AnyValues::default()
+                .with_component_from_data(
+                    "simplecv.components.DistortionModel",
+                    strings(&["brown_conrady"]),
+                )
+                .with_component_from_data(
+                    "simplecv.components.DistortionCoefficients",
+                    floats(&[0.0; 8]),
+                ),
+        )
+        .map_err(fail)?;
+        b.log_static(IMU, &transform([0.0; 3], &orientation::rig_from_imu(q)))
+            .map_err(fail)?;
+        b.log_static(
+            IMU,
+            &rerun::AnyValues::default()
+                .with_component_from_data("name", strings(&["imu"]))
+                .with_component_from_data(
+                    "values_frame",
+                    strings(&["CoreMotion device; entity transform maps values into the rig (wide camera) frame"]),
+                )
+                .with_component_from_data(
+                    "accel_convention",
+                    strings(&["specific force: CoreMotion acceleration negated, +9.81 m/s^2 up at rest"]),
+                ),
+        )
+        .map_err(fail)?;
+        b.send_property(
+            "capture",
+            &rerun::AnyValues::default()
+                .with_component_from_data("start_time_ns", ints(&[self.start_ns]))
+                .with_component_from_data("mode", strings(&[mode]))
+                .with_component_from_data("orientation_quarter_turns_ccw", ints(&[i64::from(q)]))
+                .with_component_from_data("orientation", strings(&[orientation::describe(q)]))
+                .with_component_from_data("device", strings(&["iPad mini (A20 Pro)"]))
+                .with_component_from_data(
+                    "clock_source",
+                    strings(&["system uptime: AVFoundation/ARKit frame times and CoreMotion samples share it"]),
+                ),
+        )
+        .map_err(fail)?;
+        b.send_property(
+            "convert",
+            &rerun::AnyValues::default()
+                .with_component_from_data("version", strings(&[CONVERT_VERSION])),
+        )
+        .map_err(fail)?;
+        self.video
+            .log_static(
+                VIDEO,
+                &rerun::VideoStream::new(rerun::components::VideoCodec::H264),
+            )
+            .map_err(fail)?;
+        self.metadata
+            .log_static(
+                IMU,
+                &rerun::DynamicArchetype::new("simplecv.ImuCalibration")
+                    .with_component_from_data("rate_hz", floats(&[noise.rate_hz]))
+                    .with_component_from_data("gyro_noise_density", floats(&[noise.gyro]))
+                    .with_component_from_data("accel_noise_density", floats(&[noise.accel]))
+                    .with_component_from_data("gyro_bias_random_walk", floats(&[noise.gyro_bias]))
+                    .with_component_from_data("accel_bias_random_walk", floats(&[noise.accel_bias]))
+                    .with_component_from_data(
+                        "source",
+                        strings(&["mono-init-r2 phone values x0.5 (ARKitScenes noise model)"]),
+                    ),
+            )
+            .map_err(fail)?;
+        self.metadata
+            .log_static(
+                IMU,
+                &rerun::DynamicArchetype::new("simplecv.ImuTimeShift")
+                    .with_component_from_data("applied_ns", ints(&[0]))
+                    .with_component_from_data(
+                        "source",
+                        strings(&["none applied: camera and IMU stamps share system uptime"]),
+                    ),
+            )
+            .map_err(fail)?;
+        Ok(())
+    }
+
+    pub fn imu(&self, accel: bool, t_ns: i64, values: [f64; 3]) {
+        if t_ns < self.start_ns {
+            return;
+        }
+        self.set_time(&self.base, t_ns, None);
+        let path = if accel {
+            format!("{IMU}/accel")
+        } else {
+            format!("{IMU}/gyro")
+        };
+        let _ = self.base.log(path, &rerun::Scalars::new(values));
+    }
+
+    pub fn frame(
+        &self,
+        t_ns: i64,
+        k: [f64; 4],
+        resolution: [usize; 2],
+        arkit: Option<&[f32; 16]>,
+    ) -> Option<(Vector3<f64>, UnitQuaternion<f64>)> {
+        if t_ns < self.start_ns {
+            return None;
+        }
+        let index = self.base_frames.fetch_add(1, Ordering::Relaxed);
+        self.set_time(&self.base, t_ns, Some(index));
+        let (k, resolution) = orientation::upright_intrinsics(k, resolution, self.quarter_turns);
+        let [fx, fy, cx, cy] = k.map(|v| v as f32);
+        let _ = self.base.log(
+            PINHOLE,
+            &rerun::Pinhole::new([[fx, 0.0, 0.0], [0.0, fy, 0.0], [cx, cy, 1.0]])
+                .with_resolution([resolution[0] as f32, resolution[1] as f32]),
+        );
+        let pose = arkit.map(arkit_world_t_rig);
+        if let Some((t, rotation)) = &pose {
+            let rig = orientation::world_from_rig(
+                &Isometry3::from_parts(Translation3::from(*t), *rotation),
+                self.quarter_turns,
+            );
+            let _ = self
+                .base
+                .log(RIG, &transform([t.x, t.y, t.z], &rig.rotation));
+        }
+        pose
+    }
+
+    pub fn video_sample(&self, t_ns: i64, sample: &[u8]) {
+        if t_ns < self.start_ns || sample.is_empty() {
+            return;
+        }
+        let index = self.video_frames.fetch_add(1, Ordering::Relaxed);
+        self.set_time(&self.video, t_ns, Some(index));
+        let _ = self.video.log(
+            VIDEO,
+            &rerun::VideoStream::update_fields().with_sample(sample.to_vec()),
+        );
+    }
+
+    pub fn rig_trail(&self, t_ns: i64, from: Vector3<f64>, to: Vector3<f64>) {
+        self.set_time(&self.trail, t_ns, None);
+        let p = |v: Vector3<f64>| [v.x as f32, v.y as f32, v.z as f32];
+        let _ = self.trail.log(
+            RIG_TRAIL,
+            &rerun::LineStrips3D::new([[p(from), p(to)]]).with_colors([ARKIT_COLOR]),
+        );
+    }
+
+    pub fn slam_pose(
+        &self,
+        t_ns: i64,
+        world_from_camera: &Isometry3<f64>,
+        previous: Option<Vector3<f64>>,
+        animate_rig: bool,
+    ) {
+        self.set_time(&self.slam, t_ns, None);
+        let rig = orientation::world_from_rig(world_from_camera, self.quarter_turns);
+        let t = rig.translation.vector;
+        let pose = transform([t.x, t.y, t.z], &rig.rotation);
+        let _ = self.slam.log(format!("{RUN}/rig"), &pose);
+        if animate_rig {
+            let _ = self.slam.log(RIG, &pose);
+        }
+        if let Some(from) = previous {
+            let p = |v: Vector3<f64>| [v.x as f32, v.y as f32, v.z as f32];
+            let _ = self.slam.log(
+                format!("{RUN}/trail"),
+                &rerun::LineStrips3D::new([[p(from), p(t)]]).with_colors([SLAM_COLOR]),
+            );
+        }
+    }
+
+    /// Overlay 2D tracked keypoints in upright video coordinates on top of the live camera pane.
+    pub fn slam_tracks(&self, t_ns: i64, points: Vec<[f32; 2]>) {
+        if t_ns < self.start_ns {
+            return;
+        }
+        self.set_time(&self.slam, t_ns, None);
+        let _ = self.slam.log(
+            TRACKS,
+            &rerun::Points2D::new(points)
+                .with_radii([5.0])
+                .with_colors([rerun::Color::from_rgb(255, 210, 40)]),
+        );
+    }
+
+    pub fn slam_path(&self, positions: &[Vector3<f64>], landmarks: &[[f32; 3]]) {
+        let points: Vec<[f32; 3]> = positions
+            .iter()
+            .map(|v| [v.x as f32, v.y as f32, v.z as f32])
+            .collect();
+        if points.len() >= 2 {
+            let _ = self.slam.log_static(
+                format!("{RUN}/trajectory"),
+                &rerun::LineStrips3D::new([points])
+                    .with_colors([SLAM_COLOR])
+                    .with_labels(["slam-rs"]),
+            );
+        }
+        if !landmarks.is_empty() {
+            let _ = self.slam.log_static(
+                format!("{RUN}/landmarks"),
+                &rerun::Points3D::new(landmarks.to_vec())
+                    .with_radii([0.015])
+                    .with_colors([rerun::Color::from_rgb(255, 120, 60)]),
+            );
+        }
+    }
+
+    pub fn slam_summary(&self, run_node: &rerun::AnyValues, numbers: &rerun::AnyValues) {
+        let _ = self.slam.log_static(RUN, run_node);
+        let _ = self.slam.send_property("slam_rs", numbers);
+    }
+
+    pub fn flush(&self) {
+        for rec in [
+            &self.base,
+            &self.video,
+            &self.metadata,
+            &self.trail,
+            &self.slam,
+        ] {
+            let _ = rec.flush_blocking();
+        }
+    }
+}
+
+pub fn number(value: f64) -> ArrayRef {
+    floats(&[value])
+}
+
+pub fn integer(value: i64) -> ArrayRef {
+    ints(&[value])
+}
+
+pub fn text(value: &str) -> ArrayRef {
+    strings(&[value])
+}

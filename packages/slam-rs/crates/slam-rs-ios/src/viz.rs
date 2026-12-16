@@ -1,0 +1,329 @@
+//! Live Rerun visualization for Catalog Streaming and local Replay runs, matching the `ipad-live` blueprint
+//! entity layout so the exact same portrait/landscape blueprints work across Live and Catalog modes.
+
+use crate::layers::{self, open_stream_with_sinks};
+use rerun::RecordingStream;
+use rerun::RecordingStreamBuilder;
+use slam_rs::Vio;
+use slam_rs::calib::Calibration;
+use std::path::Path;
+
+/// Every 4th frame keeps viewer memory under ~1.1 GB on 3682-frame stereo runs while staying smooth.
+const IMAGE_EVERY: usize = 4;
+/// Trajectory strip and accumulated 3D map landmarks refresh every 10 frames.
+const MAP_EVERY: usize = 10;
+/// Cap accumulated map landmarks so long runs stay bounded in memory.
+const MAX_MAP_LANDMARKS: usize = 8_000;
+
+const SLAM_COLOR: [u8; 3] = [80, 200, 255];
+
+pub mod paths {
+    pub const TIMELINE: &str = "video_time";
+    pub const WORLD: &str = "/world";
+    pub const RIG: &str = "/world/rig_00";
+    pub const CAMERA: &str = "/world/rig_00/cam_00";
+    pub const PINHOLE: &str = "/world/rig_00/cam_00/pinhole";
+    pub const IMAGE: &str = "/world/rig_00/cam_00/pinhole/image";
+    pub const TRACKS: &str = "/world/rig_00/cam_00/pinhole/tracks";
+    pub const GYRO: &str = "/world/rig_00/imu_00/gyro";
+    pub const ACCEL: &str = "/world/rig_00/imu_00/accel";
+    pub const SLAM_TRAJECTORY: &str = "/world/runs/slam_rs/trajectory";
+    pub const SLAM_TRAIL: &str = "/world/runs/slam_rs/trail";
+    pub const LANDMARKS: &str = "/world/runs/slam_rs/landmarks";
+    pub const READOUT: &str = "/stats/readout";
+    pub const SUMMARY: &str = "/stats/summary";
+    pub const TRACK_MS: &str = "/stats/track_ms";
+}
+
+fn transform(t: [f32; 3], q_xyzw: [f32; 4]) -> rerun::Transform3D {
+    rerun::Transform3D::from_translation_rotation(t, rerun::Quaternion::from_xyzw(q_xyzw))
+}
+
+pub struct CameraModel {
+    pub focal: [f32; 2],
+    pub center: [f32; 2],
+    pub resolution: [f32; 2],
+    pub imu_from_camera: ([f32; 3], [f32; 4]),
+}
+
+impl CameraModel {
+    pub fn from_calibration(calib: &Calibration<f64>) -> Result<Self, String> {
+        let json = calib
+            .to_json_string()
+            .map_err(|e| format!("calib json: {e:?}"))?;
+        Self::from_calib_json(&json)
+    }
+
+    pub fn from_calib_json(text: &str) -> Result<Self, String> {
+        let doc: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| format!("calib: {e}"))?;
+        let v = &doc["value0"];
+        let k = &v["intrinsics"][0]["intrinsics"];
+        let t = &v["T_imu_cam"][0];
+        let r = &v["resolution"][0];
+        let f = |x: &serde_json::Value| -> Result<f32, String> {
+            x.as_f64()
+                .map(|val| val as f32)
+                .ok_or_else(|| "calib: camera 0 lacks a field the viewer needs".to_owned())
+        };
+        Ok(Self {
+            focal: [f(&k["fx"])?, f(&k["fy"])?],
+            center: [f(&k["cx"])?, f(&k["cy"])?],
+            resolution: [f(&r[0])?, f(&r[1])?],
+            imu_from_camera: (
+                [f(&t["px"])?, f(&t["py"])?, f(&t["pz"])?],
+                [f(&t["qx"])?, f(&t["qy"])?, f(&t["qz"])?, f(&t["qw"])?],
+            ),
+        })
+    }
+}
+
+pub struct FrameEvent<'a> {
+    pub index: usize,
+    pub t_ns: i64,
+    pub resolution: (usize, usize),
+    pub gray: &'a [u8],
+    pub track_ms: f64,
+    pub world_from_rig: Option<(i64, [f64; 7])>,
+    pub vio: &'a Vio<f64>,
+}
+
+pub struct Viz {
+    rec: RecordingStream,
+    t0_ns: Option<i64>,
+    trajectory: Vec<[f32; 3]>,
+    landmarks: std::collections::HashMap<u64, [f32; 3]>,
+}
+
+impl Viz {
+    /// Start the in-app gRPC proxy server on `127.0.0.1:<port>` with bounded history for iOS memory headroom.
+    pub fn serve(port: u16, name: &str) -> Result<Self, String> {
+        let server_options = rerun::ServerOptions {
+            playback_behavior: rerun::PlaybackBehavior::OldestFirst,
+            memory_limit: rerun::MemoryLimit::from_bytes(128 * 1024 * 1024),
+            ..rerun::ServerOptions::default()
+        };
+        let rec = RecordingStreamBuilder::new(layers::DATASET)
+            .recording_name(name)
+            .serve_grpc_opts("127.0.0.1", port, server_options)
+            .map_err(|e| format!("rerun serve :{port}: {e}"))?;
+        eprintln!("SLAMIOS rerun gRPC server listening on 127.0.0.1:{port}");
+        Ok(Self {
+            rec,
+            t0_ns: None,
+            trajectory: Vec::new(),
+            landmarks: std::collections::HashMap::new(),
+        })
+    }
+
+    /// Open a recording stream for one catalog/replay run: in-app gRPC + optional external Rerun viewer + local `.rrd`.
+    pub fn for_run(
+        proxy_url: &str,
+        external_url: Option<&str>,
+        name: &str,
+        rrd: &Path,
+    ) -> Result<Self, String> {
+        let rec = open_stream_with_sinks(
+            layers::DATASET,
+            name,
+            name,
+            Some(proxy_url),
+            external_url,
+            rrd,
+        )?;
+        Ok(Self {
+            rec,
+            t0_ns: None,
+            trajectory: Vec::new(),
+            landmarks: std::collections::HashMap::new(),
+        })
+    }
+
+    pub fn camera(&self, camera: &CameraModel) -> Result<(), String> {
+        let fail = |e: rerun::RecordingStreamError| format!("rerun log: {e}");
+        self.rec
+            .log_static(paths::WORLD, &rerun::ViewCoordinates::RIGHT_HAND_Z_UP())
+            .map_err(fail)?;
+        let (t, q) = camera.imu_from_camera;
+        self.rec
+            .log_static(paths::CAMERA, &transform(t, q))
+            .map_err(fail)?;
+        self.rec
+            .log_static(
+                paths::PINHOLE,
+                &rerun::Pinhole::new([
+                    [camera.focal[0], 0.0, 0.0],
+                    [0.0, camera.focal[1], 0.0],
+                    [camera.center[0], camera.center[1], 1.0],
+                ])
+                .with_resolution(camera.resolution)
+                .with_image_plane_distance(0.3),
+            )
+            .map_err(fail)
+    }
+
+    pub fn imu(&mut self, t_ns: i64, gyro: [f64; 3], accel: [f64; 3]) {
+        let t0 = *self.t0_ns.get_or_insert(t_ns);
+        self.rec.reset_time();
+        self.rec
+            .set_duration_secs(paths::TIMELINE, (t_ns - t0).max(0) as f64 * 1e-9);
+        let _ = self.rec.log(paths::GYRO, &rerun::Scalars::new(gyro));
+        let _ = self.rec.log(paths::ACCEL, &rerun::Scalars::new(accel));
+    }
+
+    pub fn frame(&mut self, event: &FrameEvent<'_>) -> Result<(), String> {
+        let fail = |e: rerun::RecordingStreamError| format!("rerun log: {e}");
+        let t0 = *self.t0_ns.get_or_insert(event.t_ns);
+        if let Some((t_pose, pose)) = event.world_from_rig {
+            self.rec.reset_time();
+            self.rec
+                .set_duration_secs(paths::TIMELINE, (t_pose - t0).max(0) as f64 * 1e-9);
+            let p = [pose[0] as f32, pose[1] as f32, pose[2] as f32];
+            self.rec
+                .log(
+                    paths::RIG,
+                    &transform(
+                        p,
+                        [
+                            pose[3] as f32,
+                            pose[4] as f32,
+                            pose[5] as f32,
+                            pose[6] as f32,
+                        ],
+                    ),
+                )
+                .map_err(fail)?;
+            if let Some(&previous) = self.trajectory.last() {
+                self.rec
+                    .log(
+                        paths::SLAM_TRAIL,
+                        &rerun::LineStrips3D::new([[previous, p]]).with_colors([SLAM_COLOR]),
+                    )
+                    .map_err(fail)?;
+            }
+            self.trajectory.push(p);
+        }
+        self.rec.reset_time();
+        self.rec
+            .set_duration_secs(paths::TIMELINE, (event.t_ns - t0).max(0) as f64 * 1e-9);
+        self.rec
+            .log(paths::TRACK_MS, &rerun::Scalars::single(event.track_ms))
+            .map_err(fail)?;
+        if event.index.is_multiple_of(IMAGE_EVERY) {
+            let (w, h) = event.resolution;
+            self.rec
+                .log(
+                    paths::IMAGE,
+                    &rerun::Image::from_l8(event.gray.to_vec(), [w as u32, h as u32]),
+                )
+                .map_err(fail)?;
+            let tracks = event
+                .vio
+                .frontend()
+                .frame()
+                .cameras
+                .first()
+                .map(|keypoints| {
+                    (0..keypoints.ids.len())
+                        .map(|slot| {
+                            let warp: [f32; 6] = keypoints.transforms.coefficients(slot);
+                            [warp[4], warp[5]]
+                        })
+                        .collect::<Vec<_>>()
+                });
+            if let Some(points) = tracks {
+                self.rec
+                    .log(
+                        paths::TRACKS,
+                        &rerun::Points2D::new(points)
+                            .with_radii([2.5])
+                            .with_colors([rerun::Color::from_rgb(255, 210, 40)]),
+                    )
+                    .map_err(fail)?;
+            }
+        }
+        if event.index.is_multiple_of(MAP_EVERY) {
+            if self.trajectory.len() >= 2 {
+                self.rec
+                    .log_static(
+                        paths::SLAM_TRAJECTORY,
+                        &rerun::LineStrips3D::new([self.trajectory.clone()])
+                            .with_colors([SLAM_COLOR])
+                            .with_labels(["slam-rs"]),
+                    )
+                    .map_err(fail)?;
+            }
+            let snapshot = event.vio.estimator().snapshot();
+            for l in &snapshot.landmarks {
+                if self.landmarks.len() < MAX_MAP_LANDMARKS || self.landmarks.contains_key(&l.id.0)
+                {
+                    self.landmarks.insert(
+                        l.id.0,
+                        [
+                            l.position_w.x as f32,
+                            l.position_w.y as f32,
+                            l.position_w.z as f32,
+                        ],
+                    );
+                }
+            }
+            let landmarks: Vec<[f32; 3]> = self.landmarks.values().copied().collect();
+            self.rec
+                .log_static(
+                    paths::LANDMARKS,
+                    &rerun::Points3D::new(landmarks)
+                        .with_radii([0.02])
+                        .with_colors([rerun::Color::from_rgb(255, 130, 50)]),
+                )
+                .map_err(fail)?;
+        }
+        Ok(())
+    }
+
+    pub fn final_trajectory(&self, rows: &[(i64, [f64; 7])]) {
+        if rows.len() < 2 {
+            return;
+        }
+        let points: Vec<[f32; 3]> = rows
+            .iter()
+            .map(|&(_, p)| [p[0] as f32, p[1] as f32, p[2] as f32])
+            .collect();
+        let _ = self.rec.log_static(
+            paths::SLAM_TRAJECTORY,
+            &rerun::LineStrips3D::new([points])
+                .with_colors([SLAM_COLOR])
+                .with_labels(["slam-rs (final)"]),
+        );
+    }
+
+    pub fn readout(&self, markdown: &str) {
+        let _ = self.rec.log(
+            paths::READOUT,
+            &rerun::TextDocument::from_markdown(markdown.to_owned()),
+        );
+    }
+
+    pub fn summary(&self, line: &str) {
+        let _ = self
+            .rec
+            .log(paths::SUMMARY, &rerun::TextLog::new(line.to_owned()));
+        let _ = self.rec.flush_blocking();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_model_reads_camera_zero() {
+        let text = r#"{"value0":{"T_imu_cam":[{"px":0.1,"py":0,"pz":0,"qx":0,"qy":0,"qz":0,"qw":1}],
+            "intrinsics":[{"camera_type":"pinhole","intrinsics":{"fx":500,"fy":501,"cx":320,"cy":240}}],"resolution":[[640,480]]}}"#;
+        let camera = CameraModel::from_calib_json(text).unwrap();
+        assert_eq!(camera.focal, [500.0, 501.0]);
+        assert_eq!(camera.center, [320.0, 240.0]);
+        assert_eq!(camera.resolution, [640.0, 480.0]);
+        assert_eq!(camera.imu_from_camera.0, [0.1, 0.0, 0.0]);
+    }
+}
