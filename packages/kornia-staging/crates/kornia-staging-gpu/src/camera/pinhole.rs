@@ -4,24 +4,13 @@
 //! status codes and domain bounds (`z >= Scalar::sophus_epsilon_sqrt()`).
 #![allow(missing_docs)]
 use super::brown8::{BELOW_DEPTH, NON_FINITE, VALID};
+use super::equirect::hypot;
 use crate::kernels::finite::is_finite;
 use cubecl::prelude::*;
 use kornia_staging_algebra::Scalar;
 
 /// Packed f32 count (`fx, fy, cx, cy`).
 pub const PARAMETERS: usize = 4;
-
-#[cube]
-fn hypot(a: f32, b: f32) -> f32 {
-    let scale = f32::max(f32::abs(a), f32::abs(b));
-    let mut result = 0.0f32;
-    if scale > 0.0f32 {
-        let sa = a / scale;
-        let sb = b / scale;
-        result = scale * f32::sqrt(sa * sa + sb * sb);
-    }
-    result
-}
 
 /// Project one point with the CPU `Pinhole::project_with_status` rules.
 ///

@@ -14,7 +14,7 @@ pub const PARAMETERS: usize = 5;
 
 /// Overflow-safe `hypot` without a native one.
 #[cube]
-fn hypot(a: f32, b: f32) -> f32 {
+pub(super) fn hypot(a: f32, b: f32) -> f32 {
     let scale = f32::max(f32::abs(a), f32::abs(b));
     let mut result = 0.0f32;
     if scale > 0.0f32 {

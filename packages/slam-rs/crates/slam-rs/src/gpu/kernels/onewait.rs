@@ -609,8 +609,8 @@ mod tests {
     fn pinhole_rig_stereo_guesses_match_the_host() -> Result<(), GpuError> {
         use crate::camera::{RigCamera, SlamCamera};
         use crate::frontend::flow::project_between_cams;
-        use kornia_staging_3d::camera::{CameraModelKind, Pinhole};
         use crate::lie::{Se3, So3};
+        use kornia_staging_3d::camera::{CameraModelKind, Pinhole};
 
         let pinhole = Pinhole::new([207.54301f32, 207.54301, 232.89363, 228.92879]).unwrap();
         let model = SlamCamera {
@@ -663,9 +663,7 @@ mod tests {
                     assert!(error <= 1e-4, "pixel {pixel:?}: {error} px");
                 }
             }
-            println!(
-                "Pinhole stereo depth {depth} m: {accepted} guesses, worst {worst:e} px"
-            );
+            println!("Pinhole stereo depth {depth} m: {accepted} guesses, worst {worst:e} px");
             assert!(accepted > 150, "accepted {accepted}");
         }
         Ok(())

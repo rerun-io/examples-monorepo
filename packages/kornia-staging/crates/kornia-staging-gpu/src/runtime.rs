@@ -115,8 +115,6 @@ pub const BACKEND_NAME: &str = "wgpu";
 #[cfg(feature = "wgpu")]
 static ADAPTER_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// True when the probed wgpu adapter runs on Apple Metal.
-#[cfg(feature = "wgpu")]
 /// Adapter name and graphics backend discovered by the process's default wgpu probe, if any.
 #[cfg(feature = "wgpu")]
 pub fn default_adapter_name() -> Option<&'static str> {
