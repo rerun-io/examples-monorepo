@@ -1,16 +1,19 @@
 //! Camera-paced ingestion. Eval pauses both the producer and the latency clock.
 use crate::{
-    dataset::{DatasetManifest, FrameRecord, FrameSplit, LoadedFrame, load_frame},
+    dataset::{
+        DatasetManifest, FrameRecord, FrameSplit, LoadedFrame, load_frame, mat4_from_row_major,
+    },
     incremental::{
         Admission, IncrementalConfig, IncrementalTrainer, PoseRevisionStats, Run, save_map,
     },
     metrics::Evaluation,
+    photometric::PhotometricModel,
 };
 use anyhow::{Context, Result, ensure};
 use brush_render::gaussian_splats::Splats;
 use burn::tensor::Device;
 use glam::{Quat, Vec3};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -110,16 +113,41 @@ impl SyntheticDrift {
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct FramePoseRevision {
+    pub frame_id: u32,
+    #[serde(rename = "world_T_cam")]
+    pub world_t_cam: [f64; 16],
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ScheduledPoseRevision {
+    pub at_frame_id: u32,
+    pub revisions: Vec<FramePoseRevision>,
+}
+
+#[derive(Serialize)]
+struct PoseRevisionScheduleSummary {
+    events_applied: usize,
+    total_frames_revised: usize,
+    total_gaussians_reanchored: usize,
+    total_apply_ms: f64,
+}
+
 pub struct LiveConfig {
     pub synthetic_drift: Option<SyntheticDrift>,
     pub loop_closure_mode: LoopClosureMode,
+    pub pose_revisions_path: Option<PathBuf>,
+    pub eval_vignette: bool,
     pub rate_hz: Option<f64>,
     pub use_timestamps: bool,
     pub min_batch_frames: usize,
     pub max_wait_ms: u64,
     pub checkpoint_every_secs: f64,
+    pub extra_train_secs: f64,
     pub out_ply: Option<PathBuf>,
     pub out_rrd: Option<PathBuf>,
+    pub save_renders: Option<PathBuf>,
     pub sog_rrd: bool,
 }
 
@@ -233,12 +261,15 @@ struct Checkpoint {
 
 struct Snapshot {
     splats: Splats,
+    photometric: Option<PhotometricModel>,
     admitted: usize,
     steps: usize,
 }
 
 pub(crate) struct Stream {
     budget: usize,
+    eval_vignette: bool,
+    save_renders: Option<PathBuf>,
     published: Option<Snapshot>,
     shared: Shared,
     producer: Option<JoinHandle<()>>,
@@ -272,6 +303,7 @@ impl Stream {
             &mut self.published,
             Snapshot {
                 splats: splats.clone(),
+                photometric: trainer.photometric().map(PhotometricModel::clone_detached),
                 admitted: self.admitted,
                 steps: trainer.steps,
             },
@@ -311,12 +343,19 @@ async fn checkpoint(run: &mut Run<'_>, terminal: bool) -> Result<Option<Evaluati
         let before = Instant::now();
         (before, pool.end.unwrap_or(before) - run.start - run.eval)
     };
+    let eval_photo = snapshot
+        .photometric
+        .as_ref()
+        .filter(|_| stream.eval_vignette);
+    let save_dir = terminal
+        .then_some(stream.save_renders.as_deref())
+        .flatten();
     let score = crate::metrics::evaluate_with_lpips(
         run.manifest,
         run.root,
         splats,
-        None,
-        None,
+        eval_photo,
+        save_dir,
         None,
         terminal,
     )
@@ -470,8 +509,12 @@ pub struct LiveSummary {
     keyframe_latency_ms: LatencyStats,
     latency_breakdown_ms: LatencyBreakdown,
     loop_closure: Option<LoopClosureReport>,
+    pose_revision_schedule: Option<PoseRevisionScheduleSummary>,
     checkpoints: Vec<Checkpoint>,
     final_holdout: FinalHoldout,
+    extra_train_secs: f64,
+    extra_train_steps: usize,
+    extra_train_holdout: Option<FinalHoldout>,
 }
 
 pub async fn live(
@@ -482,12 +525,25 @@ pub async fn live(
     opts: LiveConfig,
 ) -> Result<LiveSummary> {
     ensure!(
-        opts.min_batch_frames > 0
-            && !cfg.photometric
-            && cfg.max_steps.is_none()
-            && cfg.eval_every_steps == 0,
+        opts.min_batch_frames > 0 && cfg.max_steps.is_none() && cfg.eval_every_steps == 0,
         "invalid live configuration"
     );
+    let scheduled_revisions: Vec<ScheduledPoseRevision> = match &opts.pose_revisions_path {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            let mut events: Vec<ScheduledPoseRevision> = serde_json::from_str(&text)
+                .with_context(|| format!("failed to parse {}", path.display()))?;
+            events.sort_by_key(|e| e.at_frame_id);
+            events
+        }
+        None => Vec::new(),
+    };
+    let mut next_revision_idx = 0usize;
+    let mut rev_events_applied = 0usize;
+    let mut rev_frames_total = 0usize;
+    let mut rev_gaussians_total = 0usize;
+    let mut rev_apply_ms_total = 0.0f64;
     let interval = Duration::try_from_secs_f64(opts.checkpoint_every_secs)?;
     ensure!(!interval.is_zero(), "positive checkpoint interval required");
     let max_wait = Duration::from_millis(opts.max_wait_ms);
@@ -545,6 +601,8 @@ pub async fn live(
         progress: Default::default(),
         stream: Some(Stream {
             budget,
+            eval_vignette: opts.eval_vignette,
+            save_renders: opts.save_renders.clone(),
             published: None,
             shared: shared.clone(),
             producer: Some(producer),
@@ -639,6 +697,41 @@ pub async fn live(
         }
         let timing = trainer.admit(&mut run, &frames).await?;
         latencies.extend(arrivals.into_iter().map(|arrival| (arrival, timing)));
+        if let Some(last_id) = frames.last().map(|f| f.record.frame_id) {
+            while next_revision_idx < scheduled_revisions.len()
+                && scheduled_revisions[next_revision_idx].at_frame_id <= last_id
+            {
+                let ev = &scheduled_revisions[next_revision_idx];
+                next_revision_idx += 1;
+                if opts.loop_closure_mode != LoopClosureMode::None {
+                    let parsed: Vec<(u32, Vec3, Quat)> = ev
+                        .revisions
+                        .iter()
+                        .map(|r| {
+                            let (_, q, p) =
+                                mat4_from_row_major(&r.world_t_cam).to_scale_rotation_translation();
+                            (r.frame_id, p, q.normalize())
+                        })
+                        .collect();
+                    let stats = trainer
+                        .apply_pose_revisions(
+                            m,
+                            &parsed,
+                            opts.loop_closure_mode == LoopClosureMode::Reanchor,
+                            0,
+                            &mut run,
+                        )
+                        .await?;
+                    rev_events_applied += 1;
+                    rev_frames_total += stats.frames_revised;
+                    rev_gaussians_total += stats.gaussians_reanchored;
+                    rev_apply_ms_total += stats.apply_ms;
+                    if let Some(stream) = &mut run.stream {
+                        stream.publish(&trainer)?;
+                    }
+                }
+            }
+        }
         if let (Some(stream_rec), Some(last_frame), Ok(splats)) =
             (rec.as_ref(), frames.last(), trainer.splats())
         {
@@ -677,6 +770,41 @@ pub async fn live(
     if let Some(stream_rec) = rec {
         stream_rec.flush_blocking()?;
     }
+    let mut extra_train_steps = 0usize;
+    let mut extra_train_holdout = None;
+    let mut extra_elapsed_s = 0.0f64;
+    if opts.extra_train_secs > 0.0 {
+        let saved_stream = run.stream.take();
+        let steps_before = trainer.steps;
+        let extra_start = Instant::now();
+        while extra_start.elapsed().as_secs_f64() < opts.extra_train_secs {
+            trainer.refine(&mut run, 1).await?;
+        }
+        extra_elapsed_s = extra_start.elapsed().as_secs_f64();
+        extra_train_steps = trainer.steps - steps_before;
+        let extra_splats = trainer.splats()?;
+        extra_splats.device().sync()?;
+        let extra_photo = trainer.photometric().filter(|_| opts.eval_vignette);
+        let extra_score = crate::metrics::evaluate_with_lpips(
+            m,
+            root,
+            extra_splats,
+            extra_photo,
+            None,
+            None,
+            true,
+        )
+        .await?;
+        extra_train_holdout = Some(FinalHoldout {
+            psnr: extra_score.mean_psnr_db,
+            ssim: extra_score.mean_ssim,
+            lpips: extra_score.mean_lpips,
+            holdout_frames: extra_score.frames.len(),
+            gaussians: extra_splats.num_splats(),
+        });
+        run.stream = saved_stream;
+    }
+    let stream = run.stream.as_mut().unwrap();
     let latency_breakdown_ms = LatencyBreakdown::summarize(&latencies);
     Ok(LiveSummary {
         mode: "live_stream",
@@ -693,6 +821,12 @@ pub async fn live(
         keyframe_latency_ms: latency_breakdown_ms.total_insert_to_visible_ms,
         latency_breakdown_ms,
         loop_closure,
+        pose_revision_schedule: (rev_events_applied > 0).then_some(PoseRevisionScheduleSummary {
+            events_applied: rev_events_applied,
+            total_frames_revised: rev_frames_total,
+            total_gaussians_reanchored: rev_gaussians_total,
+            total_apply_ms: rev_apply_ms_total,
+        }),
         checkpoints: std::mem::take(&mut stream.checkpoints),
         final_holdout: FinalHoldout {
             psnr: score.mean_psnr_db,
@@ -701,6 +835,9 @@ pub async fn live(
             holdout_frames: score.frames.len(),
             gaussians,
         },
+        extra_train_secs: extra_elapsed_s,
+        extra_train_steps,
+        extra_train_holdout,
     })
 }
 

@@ -7,6 +7,7 @@ use k1_splat_core::{
     incremental::{IncrementalConfig, IncrementalTrainer, bench_step, load_map, save_map},
     live::{LiveConfig, LoopClosureMode, SyntheticDrift, live, load_manifest},
     metrics::evaluate,
+    photometric::PhotometricMode,
     rerun_log,
 };
 use std::path::PathBuf;
@@ -67,6 +68,39 @@ struct TrainOptions<const LIVE: bool> {
     voxel_size: f32,
     #[arg(long, default_value_t=IncrementalConfig::default().max_seed_per_anchor)]
     max_seed_per_anchor: usize,
+    #[arg(long, default_value_t=IncrementalConfig::default().seed)]
+    seed: u64,
+    #[arg(long, default_value_t=IncrementalConfig::default().seed_stride)]
+    seed_stride: usize,
+    #[arg(long, num_args=0..=1, default_missing_value="true")]
+    protect_fresh: Option<bool>,
+    #[arg(long, num_args=0..=1, default_missing_value="true")]
+    lr_schedule: Option<bool>,
+    /// Per-camera binary lens-hood mask PNG (0=masked, 255=valid; Stipple AlphaMode::Masked).
+    #[arg(long)]
+    mask_path: Option<PathBuf>,
+    /// Enable zero-kernel autodiff per-view photometric pose refinement (Stipple pose_optimization.rs).
+    #[arg(long, num_args=0..=1, default_missing_value="true")]
+    pose_opt: Option<bool>,
+    #[arg(long, default_value_t=IncrementalConfig::default().lr_pose_opt)]
+    lr_pose_opt: f32,
+    /// Detached-alpha inverse-depth L1 loss weight (Stipple Eq. 3, 0 disables).
+    #[arg(long, default_value_t=IncrementalConfig::default().depth_loss_weight)]
+    depth_loss_weight: f32,
+    #[arg(long, default_value_t=IncrementalConfig::default().depth_loss_every)]
+    depth_loss_every: usize,
+    /// Stipple anti-needle scale regularizer weight (max/median - 1; 0 uses legacy lambda_aniso).
+    #[arg(long, default_value_t=IncrementalConfig::default().anti_needle_weight)]
+    anti_needle_weight: f32,
+    #[arg(long, default_value_t=IncrementalConfig::default().max_cov_scale)]
+    max_cov_scale: f32,
+    #[arg(long, default_value_t=IncrementalConfig::default().max_cov_scale_weight)]
+    max_cov_scale_weight: f32,
+    /// Photometric calibration mode: off | vignette (5-param V(x) only) | full (V(x) + per-image a_i,b_i).
+    #[arg(long, value_enum)]
+    photometric_mode: Option<PhotometricMode>,
+    #[arg(long, default_value_t=IncrementalConfig::default().photometric_lr)]
+    photometric_lr: f32,
 }
 
 impl<const LIVE: bool> TrainOptions<LIVE> {
@@ -89,6 +123,20 @@ impl<const LIVE: bool> TrainOptions<LIVE> {
             max_gaussians: self.max_gaussians,
             voxel_size: self.voxel_size,
             max_seed_per_anchor: self.max_seed_per_anchor,
+            seed: self.seed,
+            seed_stride: self.seed_stride,
+            protect_fresh_batches: self.protect_fresh.unwrap_or(defaults.protect_fresh_batches),
+            lr_schedule: self.lr_schedule.unwrap_or(defaults.lr_schedule),
+            mask_path: self.mask_path.clone(),
+            pose_opt: self.pose_opt.unwrap_or(defaults.pose_opt),
+            lr_pose_opt: self.lr_pose_opt,
+            depth_loss_weight: self.depth_loss_weight,
+            depth_loss_every: self.depth_loss_every,
+            anti_needle_weight: self.anti_needle_weight,
+            max_cov_scale: self.max_cov_scale,
+            max_cov_scale_weight: self.max_cov_scale_weight,
+            photometric_mode: self.photometric_mode.unwrap_or(defaults.photometric_mode),
+            photometric_lr: self.photometric_lr,
             ..defaults
         }
     }
@@ -123,14 +171,29 @@ enum Command {
         synthetic_drift: Option<SyntheticDrift>,
         #[arg(long, value_enum, default_value = "reanchor")]
         loop_closure_mode: LoopClosureMode,
+        /// Optional JSON schedule of causal slam-rs PGO/GBA pose revisions applied live.
+        #[arg(long)]
+        pose_revisions: Option<PathBuf>,
+        /// Enable online radial vignette + per-frame affine exposure calibration during live training.
+        #[arg(long, num_args=0..=1, default_missing_value="true")]
+        photometric: Option<bool>,
+        /// Apply learned shared radial vignette (never per-image exposure) at holdout evaluation.
+        #[arg(long, num_args=0..=1, default_missing_value="true")]
+        eval_vignette: Option<bool>,
         #[arg(long, default_value_t = 2.)]
         checkpoint_every_secs: f64,
+        /// Optional post-sequence refinement duration (s) for Stipple Table 7 (+60 s).
+        #[arg(long, default_value_t = 0.)]
+        extra_train_secs: f64,
         #[arg(long)]
         thermal_guard: bool,
         #[arg(long)]
         out_ply: Option<PathBuf>,
         #[arg(long)]
         out_rrd: Option<PathBuf>,
+        /// Save side-by-side holdout RGB and predicted RGB at terminal evaluation.
+        #[arg(long)]
+        save_renders: Option<PathBuf>,
         /// Log raw GaussianSplats3D instead of SogSplats3D in --out-rrd (for size A/B).
         #[arg(long)]
         raw_rrd: bool,
@@ -202,14 +265,31 @@ async fn main() -> Result<()> {
             max_wait_ms,
             synthetic_drift,
             loop_closure_mode,
+            pose_revisions,
+            photometric,
+            eval_vignette,
             checkpoint_every_secs,
+            extra_train_secs,
             thermal_guard,
             out_ply,
             out_rrd,
+            save_renders,
             raw_rrd,
         } => {
             let m = load_manifest(dataset)?;
             let mut cfg = options.config();
+            if let Some(p) = *photometric {
+                cfg.photometric = p;
+                if p && cfg.photometric_mode == PhotometricMode::Off {
+                    cfg.photometric_mode = PhotometricMode::Full;
+                } else if !p {
+                    cfg.photometric_mode = PhotometricMode::Off;
+                }
+            } else {
+                cfg.photometric = cfg.photometric_mode != PhotometricMode::Off;
+            }
+            let eval_vig = eval_vignette.unwrap_or(cfg.photometric);
+            cfg.eval_vignette = eval_vig;
             if *thermal_guard {
                 cfg.thermal_duty.get_or_insert(0.15);
             }
@@ -226,9 +306,13 @@ async fn main() -> Result<()> {
                     max_wait_ms: *max_wait_ms,
                     synthetic_drift: *synthetic_drift,
                     loop_closure_mode: *loop_closure_mode,
+                    pose_revisions_path: pose_revisions.clone(),
+                    eval_vignette: eval_vig,
                     checkpoint_every_secs: *checkpoint_every_secs,
+                    extra_train_secs: *extra_train_secs,
                     out_ply: out_ply.clone(),
                     out_rrd: out_rrd.clone(),
+                    save_renders: save_renders.clone(),
                     sog_rrd: !*raw_rrd,
                 },
             )

@@ -64,13 +64,29 @@ pub struct StbnMask(Vec<Tensor<3>>);
 
 impl StbnMask {
     pub fn new(size: glam::UVec2, density: Density, device: &burn::tensor::Device) -> Self {
+        Self::new_with_lens_mask(size, density, None, device)
+    }
+
+    pub fn new_with_lens_mask(
+        size: glam::UVec2,
+        density: Density,
+        lens_mask: Option<&[u8]>,
+        device: &burn::tensor::Device,
+    ) -> Self {
         let (w, h) = (size.x as usize, size.y as usize);
+        let valid_scale = lens_mask.map_or(1.0_f32, |m| {
+            let valid = m.iter().filter(|&&v| v > 0).count().max(1);
+            (w * h) as f32 / valid as f32
+        });
         let masks = (0..64)
             .map(|phase| {
-                Tensor::from_data(
-                    TensorData::new(stbn_weights(h, w, phase, density), [h, w, 1]),
-                    device,
-                )
+                let mut weights = stbn_weights(h, w, phase, density);
+                if let Some(m) = lens_mask {
+                    for (wt, &mv) in weights.iter_mut().zip(m.iter()) {
+                        *wt = if mv > 0 { *wt * valid_scale } else { 0.0 };
+                    }
+                }
+                Tensor::from_data(TensorData::new(weights, [h, w, 1]), device)
             })
             .collect();
         Self(masks)
@@ -154,10 +170,20 @@ pub fn masked_image_loss(
     mask: Option<Tensor<3>>,
     ssim_weight: f32,
 ) -> Tensor<1> {
+    masked_image_loss_with_alpha(pred_rgba, target_rgb, mask, ssim_weight, false)
+}
+
+pub fn masked_image_loss_with_alpha(
+    pred_rgba: Tensor<3>,
+    target_rgb: Tensor<2, Int>,
+    mask: Option<Tensor<3>>,
+    ssim_weight: f32,
+    alpha_mask: bool,
+) -> Tensor<1> {
     let cfg = ImageLossConfig {
         l1_weight: 1. - ssim_weight,
         ssim_weight: -ssim_weight,
-        mask: false,
+        mask: alpha_mask,
         composite_bg: None,
         alpha_weight: 0.,
     };
