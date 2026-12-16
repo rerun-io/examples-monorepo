@@ -35,6 +35,7 @@ struct Sample {
 struct Frame {
     int slot = 0;
     int64_t start = 0, camera = 0, pre = 0, infer = 0, stage1 = 0, bridge = 0, stage2 = 0;
+    int64_t t_ns = 0;  // X5 pair time (k1-slam-rs x5_t_ns)
 };
 struct Stats {
     const Options &opt;
@@ -46,13 +47,14 @@ struct Stats {
     bool floatBins;
     std::vector<uint64_t> hist;
     uint64_t valid = 0;
-    size_t received = 0;
+    size_t received = 0, selected = 0, packets = 0, teePackets = 0, teeClients = 0;
     bool estimated = false;
     double wall = 0;
+    bool growable;  // capacity 0: samples grow (live --duration 0)
     Stats(const Options &options, Engine &engine, Engine &output, size_t capacity)
         : opt(options), first(engine), e(output), floatBins(output.prompted || output.lookup.empty()),
-          hist(floatBins ? 1 << 20 : output.lookup.size() * omp_get_max_threads()) {
-        samples.reserve(capacity);
+          hist(floatBins ? 1 << 20 : output.lookup.size() * omp_get_max_threads()), growable(!capacity) {
+        samples.reserve(capacity ? capacity : 4096);
         if (&first != &e) {
             auto l = first.tensors[2]->shape;
             bridge.emplace(l.w, l.h);
@@ -87,7 +89,7 @@ struct Stats {
         if (auto it = opt.dumps.find(samples.size()); it != opt.dumps.end()) {
             save(it->second, e.depth.data(), e.depth.size() * 4);
         }
-        require(samples.size() < samples.capacity(), "frame capacity exceeded");
+        require(growable || samples.size() < samples.capacity(), "frame capacity exceeded");
         auto end = now();
         samples.push_back({frame.pre / 1e6, frame.infer / 1e6, (end - post) / 1e6, (end - frame.start) / 1e6,
                            (depthTime - frame.camera) / 1e6, frame.stage1 / 1e6, frame.bridge / 1e6,
@@ -155,8 +157,10 @@ struct Stats {
               << pct(&Sample::bridge, .5) << R"(,"stage2_p50_ms":)" << pct(&Sample::stage2, .5);
         }
         if (opt.mode == "live") {
-            s << R"(,"pairs_received":)" << received << R"(,"pairs_processed":)" << n
-              << R"(,"pairs_dropped":)" << received - n << R"(,"achieved_fps":)" << n / wall
+            s << R"(,"stride":)" << opt.stride << R"(,"x5_packets_received":)" << packets
+              << R"(,"tee_packets_forwarded":)" << teePackets << R"(,"tee_clients":)" << teeClients << R"(,"pairs_received":)" << received
+              << R"(,"pairs_selected":)" << selected << R"(,"pairs_processed":)" << n
+              << R"(,"pairs_dropped":)" << selected - n << R"(,"achieved_fps":)" << n / wall
               << R"(,"camera_to_depth_p50_ms":)" << pct(&Sample::camera, .5)
               << R"(,"camera_to_depth_p95_ms":)" << pct(&Sample::camera, .95)
               << R"(,"camera_clock_estimated":)" << (estimated ? "true" : "false");

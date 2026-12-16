@@ -6,11 +6,76 @@
 #include <cassert>
 #include <cstdio>
 
+static Options parse(std::vector<std::string> args) {
+    std::vector<char *> argv;
+    for (auto &a : args)
+        argv.push_back(a.data());
+    return Options(int(argv.size()), argv.data());
+}
+static bool rejects(std::vector<std::string> args) {
+    try {
+        parse(args);
+    } catch (const std::runtime_error &) {
+        return true;
+    }
+    return false;
+}
+
+static const std::vector<std::string> kLive{"runner", "live", "--x5", "127.0.0.1:7654", "--backend", "cpu",
+                                           "--model-lib", "g.so", "--perf-profile", "none"};
+static std::vector<std::string> live_args(std::vector<std::string> extra) {
+    auto a = kLive;
+    a.insert(a.end(), extra.begin(), extra.end());
+    return a;
+}
+
+static void live_tests() {
+    // k1-slam-rs x5_cam.rs: left + (right - left) / 2, signed division toward zero.
+    assert(pair_time(1000, 1000) == 1000);
+    assert(pair_time(1000, 1010) == 1005 && pair_time(1000, 1011) == 1005);
+    assert(pair_time(1011, 1000) == 1006 && pair_time(1010, 1000) == 1005);
+    uint64_t base = 1765800000123456789ULL;
+    assert(pair_time(base + 1001, base) == base + 501 && pair_time(base, base + 1001) == base + 500);
+    {
+        // Right packet first, left later and 1001 ns ahead: the old midpoint gave base + 500.
+        Calib c{4, 2, 1., .1};
+        StereoPairer pairer(c);
+        Pair pair(pairer.size);
+        uint8_t h[25] = {};
+        auto header = [&](uint8_t ch, uint64_t t) {
+            uint32_t magic = 0xc0ffee42, length = 12;
+            uint16_t w = 4, hh = 2;
+            memcpy(h, &magic, 4);
+            h[4] = ch;
+            memcpy(h + 9, &t, 8);
+            memcpy(h + 17, &w, 2);
+            memcpy(h + 19, &hh, 2);
+            memcpy(h + 21, &length, 4);
+            return FrameHeader(h, c);
+        };
+        assert(!pairer.push(header(1, base), pair));
+        assert(pairer.push(header(0, base + 1001), pair) && pair.timestamp == base + 501);
+        assert(!pairer.push(header(0, base + 16666667), pair));
+        assert(pairer.push(header(1, base + 16666667 + 3), pair) && pair.timestamp == base + 16666667 + 1);
+    }
+    puts("PASS pair time equals k1-slam-rs left + (right - left) / 2 for both arrival orders");
+    auto o = parse(kLive);
+    assert(o.stride == 1 && o.duration == 15);
+    o = parse(live_args({"--stride", "4", "--duration", "0", "--tee-listen", "127.0.0.1:7655", "--pipeline"}));
+    assert(o.stride == 4 && o.duration == 0 && o.pipeline && o.tee == "127.0.0.1:7655");
+    for (auto bad : std::vector<std::vector<std::string>>{
+             {"--stride", "0"}, {"--stride", "-1"}, {"--stride", "x"}, {"--duration", "86401"}})
+        assert(rejects(live_args(bad)));
+    assert(rejects({"runner", "replay", "--clip", "c", "--backend", "cpu", "--model-lib", "g.so", "--stride", "2"}));
+    puts("PASS live --stride and --duration 0 parsing");
+}
+
 static void pack(void *d, Layout l, Codec c, const Resize &r, const uint8_t *src, bool color, Norm n) {
     Packer(l, c, r, n).pack(d, src, color);
 }
 int main(int argc, char **argv) {
     assert(argc == 3 && "usage: test_k1_stereo_qnn K1_CLIP X5_CAPTURE");
+    live_tests();
     {
         Profile profile;
         for (int i = 0; i < 40; ++i)
@@ -102,6 +167,9 @@ int main(int argc, char **argv) {
     read(payload.data(), payload.size());
     auto c = parse_calib(payload);
     check(c);
+    assert(std::abs(c.fy - 207.543) < .0001 && std::abs(c.cx - 232.8936) < .0001 && std::abs(c.cy - 228.9288) < .0001);
+    assert(std::abs(clip.c.fy - 207.543) < .0001 && std::abs(clip.c.cx - 232.8936) < .0001 &&
+           std::abs(clip.c.cy - 228.9288) < .0001);
     StereoPairer queue(c);
     Pair pair(queue.size);
     int pairs = 0;
@@ -121,7 +189,7 @@ int main(int argc, char **argv) {
         }
     }
     assert(pairs == 6 && capture.peek() == EOF);
-    puts("PASS CalibPayload, 40 X5 packets, 6 stereo pairs within 2 ms");
+    puts("PASS CalibPayload fy/cx/cy at 330/338/346, clip fy/cx/cy, 40 X5 packets, 6 stereo pairs within 2 ms");
     auto red = rgb(Bytes{81, 81, 81, 81, 90, 240}.data(), 2, 2, 0, 0);
     assert(red[0] >= 254 && red[1] == 0 && red[2] == 0);
     Bytes y{0, 40, 80, 120};

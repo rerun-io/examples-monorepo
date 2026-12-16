@@ -126,6 +126,7 @@ class Pipeline {
     }
     void submit(const Pair &p, int64_t start, int64_t camera = 0, int64_t preStart = 0) {
         Frame f{next, start, camera};
+        f.t_ns = int64_t(p.timestamp);
         preprocess(p, next);
         f.pre = now() - (preStart ? preStart : start);
         if (stats.opt.pipeline) {

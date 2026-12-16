@@ -23,6 +23,8 @@ template <class T> T field(const uint8_t *buf, int off) {
 struct Calib {
     int w, h;
     double fx, baseline;
+    // Rectified left intrinsics. Zero when the source does not carry them.
+    double fy = 0, cx = 0, cy = 0;
     int pixels() const {
         require(w > 0 && h > 0 && w <= 8192 && h <= 8192 && std::isfinite(fx) && fx > 0 &&
                     std::isfinite(baseline) && baseline > 0,
@@ -42,7 +44,8 @@ struct Clip {
         uint8_t b[72];
         read(b, sizeof b);
         require(!memcmp(b, "K1CLIP01", 8), "invalid clip magic");
-        c = {field<int32_t>(b, 8), field<int32_t>(b, 12), field<double>(b, 16), field<double>(b, 48)};
+        c = {field<int32_t>(b, 8),  field<int32_t>(b, 12), field<double>(b, 16), field<double>(b, 48),
+             field<double>(b, 24), field<double>(b, 32), field<double>(b, 40)};
         c.pixels();
     }
     void read(uint8_t *p, int n) {
@@ -77,7 +80,8 @@ inline int calib_size(const uint8_t *header) {
 inline Calib parse_calib(const Bytes &payload) {
     require(payload.size() >= 490, "short calibration");
     auto b = payload.data();
-    Calib c{field<uint16_t>(b, 318), field<uint16_t>(b, 320), field<double>(b, 322), field<double>(b, 354)};
+    Calib c{field<uint16_t>(b, 318), field<uint16_t>(b, 320), field<double>(b, 322), field<double>(b, 354),
+            field<double>(b, 330),   field<double>(b, 338),   field<double>(b, 346)};
     require(!(c.w % 2 || c.h % 2) && c.pixels() <= 4096 * 2160, "invalid NV12 dimensions");
     return c;
 }
@@ -95,6 +99,12 @@ struct FrameHeader {
     }
 };
 
+// Pair time exactly as k1-slam-rs x5_cam.rs computes x5_t_ns:
+// left + (right - left) / 2 with signed division toward zero.
+inline uint64_t pair_time(uint64_t left, uint64_t right) {
+    auto l = int64_t(left), r = int64_t(right);
+    return uint64_t(l + (r - l) / 2);
+}
 struct StereoPairer {
     struct Pending {
         uint64_t t = 0;
@@ -134,7 +144,7 @@ struct StereoPairer {
             s.t = t;
             return false;
         }
-        p.timestamp = std::min(t, match->t) + best / 2;
+        p.timestamp = ch == 0 ? pair_time(t, match->t) : pair_time(match->t, t);
         p.eye[ch].swap(packet);
         p.eye[1 - ch].swap(match->data);
         auto cutoff = std::min(t, match->t);

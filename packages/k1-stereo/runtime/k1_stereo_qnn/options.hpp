@@ -31,6 +31,7 @@ struct Options {
     double targetFps = 0;
     std::string mode, kind, bin, lib, clip, x5, tee, json, dir;
     int warmup, limit, duration;
+    int stride = 1;          // live: run inference on every stride-th matched pair
     bool depth, color, pipeline, logits;
     Norm norm, refineNorm;
     std::map<int, std::string> dumps;
@@ -94,8 +95,10 @@ struct Options {
             x5 = get("--x5");
             tee = get("--tee-listen");
             duration = integer(get("--duration", "15"));
-            require(!x5.empty() && duration > 0 && duration <= 86400,
-                    "live requires --x5 and 1..86400 seconds");
+            require(!x5.empty() && duration <= 86400,
+                    "live requires --x5 and --duration 0..86400 seconds (0 runs until SIGINT/SIGTERM)");
+            stride = integer(get("--stride", "1"));
+            require(stride >= 1, "--stride must be >= 1");
             color = get("--luma-only").empty();
         } else {
             clip = get("--clip");

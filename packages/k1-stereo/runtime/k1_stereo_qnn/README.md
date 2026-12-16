@@ -162,4 +162,33 @@ runs from the midpoint of the two hardware stamps through depth conversion.
 For unsynchronized clocks, camera_clock_estimated is true and the estimate
 uses a rolling minimum offset and the X5 reference's assumed 4 ms pipeline.
 The loopback tee sends calibration and complete packets from client attachment.
-A slow client can delay capture. A stalled or disconnected tee fails the run.
+A slow client can delay capture by up to 1 s. A client that closes, resets
+or stalls for 1 s is dropped with a warning. Capture and inference continue,
+and the next client gets a fresh header and calibration. k1-slam-rs connects
+once for the calibration only, then again to stream.
+
+## Live stride and unbounded runs
+
+```sh
+./k1_stereo_qnn live --backend htp --context stereo.htp_ctx.bin --perf-profile balanced \
+  --x5 192.168.127.10:7654 --tee-listen 127.0.0.1:7655 --stride 4 --duration 0
+```
+
+`--stride N` (default 1) runs inference on matched pairs 0, N, 2N and so on.
+The tee still forwards every X5 packet. `--duration 0` runs until SIGINT or
+SIGTERM, then drains the pipeline and writes the summary. A second signal
+kills the process. Positive durations work as before.
+
+With `--tee-listen`, the reader never waits for a pipeline slot. A newer
+selected pair replaces one that has not started, so slow inference cannot
+stall k1-slam-rs. These pairs count in `pairs_dropped` (selected minus
+processed). Without a tee, `--pipeline` still processes every selected pair.
+The summary also reports `stride`, `x5_packets_received`,
+`tee_packets_forwarded`, `tee_clients` and `pairs_selected`.
+
+The pair time is `left + (right - left) / 2` with signed division, the same
+as `x5_t_ns` in k1-slam-rs. With a chrony-synced X5 this is k1-slam-rs
+`robot_t_ns`. If the clock is estimated, stderr shows a warning, because the
+raw stamps then do not match `robot_time`. The calibration also supplies the
+rectified fy, cx and cy (CalibPayload offsets 330, 338 and 346; clip offsets
+24, 32 and 40).
