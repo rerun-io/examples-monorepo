@@ -241,7 +241,7 @@ impl Logger {
         scalar(
             &self.rec,
             "loss/total",
-            Box::pin(stats.loss.into_scalar_async::<f32>()).await? as f64,
+            crate::readback::read_scalar(stats.loss).await? as f64,
         )?;
         scalar(
             &self.rec,
@@ -281,9 +281,7 @@ impl Logger {
                 brush_render::TextureMode::Float,
             ))
             .await;
-            let pixels = Box::pin(render.into_data_async())
-                .await?
-                .try_into_vec::<f32>()?;
+            let pixels = crate::readback::read_f32(render).await?;
             jpeg(
                 &self.rec,
                 &format!("eval/view_{i}/render"),

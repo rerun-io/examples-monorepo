@@ -1,30 +1,35 @@
-diff --git a/crates/brush-sort/src/kernels.rs b/crates/brush-sort/src/kernels.rs
-index ad43a9e..03ed461 100644
---- a/crates/brush-sort/src/kernels.rs
-+++ b/crates/brush-sort/src/kernels.rs
-@@ -93,11 +93,7 @@ pub fn sort_reduce_kernel(
- }
+Subject: [PATCH] Add validated non-Apple plane32 8-bit depth sort and scatter in brush-sort/src/bytes.rs
 
- #[cube(launch)]
--pub fn sort_scan_kernel(num_keys_arr: &Tensor<u32>, reduced: &mut Tensor<u32>) {
--    let num_keys = num_keys_arr[0];
--    let num_wgs = div_ceil(num_keys, BLOCK_SIZE);
--    let num_reduce_wgs = BIN_COUNT * div_ceil(num_wgs, BLOCK_SIZE);
--
-+pub fn sort_scan_kernel(num_reduce_wgs: u32, reduced: &mut Tensor<u32>) {
-     let mut lds = Shared::new_slice((WG * ELEMENTS_PER_THREAD) as usize);
+What: Place the 4-pass 8-bit depth sort (rank_bytes/scan_bytes/scatter_bytes) and
+plane32 4-bit scatter (scatter_plane32) in a new file crates/brush-sort/src/bytes.rs.
+Gate plane32 (and the single-scan shortcut) on `!cfg!(target_vendor = "apple")
+&& hw.plane_size_min == 32 && hw.plane_size_max == 32` so Apple silicon, Adreno,
+Mali, Intel, and AMD keep upstream Brush's sort.
+Gain: Halves depth-sort dispatches on <= 131k keys and speeds 4-bit tile scatter on NVIDIA.
+Validated: brush-sort unit tests + k1-splat on RTX 5090 / RTX 3060 / GTX 1080 Ti Vulkan.
 
-     let mut carry = 0u32;
-@@ -287,3 +283,184 @@ pub fn sort_scatter_kernel(
-         data_index += WG;
-     }
- }
+diff --git a/crates/brush-sort/src/bytes.rs b/crates/brush-sort/src/bytes.rs
+new file mode 100644
+index 0000000..e2653fd
+--- /dev/null
++++ b/crates/brush-sort/src/bytes.rs
+@@ -0,0 +1,242 @@
++//! 32-lane plane radix sort kernels validated on non-Apple 32-lane GPUs (NVIDIA Vulkan).
++
++use crate::kernels::div_ceil;
++use brush_cube::{CubeCount, create_tensor};
++use brush_scan::{BLOCK_SIZE, WG, cube_exclusive_sum};
++use burn::backend::TensorMetadata;
++use burn::cubecl;
++use burn::cubecl::prelude::*;
++use burn::tensor::DType;
++use burn_wgpu::CubeTensor;
 +
 +/// One 128-key run per plane, with a private histogram for each run.
 +/// Within each plane, match equal digits via eight ballots. Only the
 +/// first lane of each match writes its population to the histogram.
 +#[cube(launch)]
-+pub fn rank_bytes(
++pub(crate) fn rank_bytes(
 +    src: &Tensor<u32>,
 +    counts: &mut Tensor<u32>,
 +    ranks: &mut Tensor<u32>,
@@ -93,7 +98,7 @@ index ad43a9e..03ed461 100644
 +/// Each thread scans one digit across blocks, then the workgroup scans
 +/// the totals to locate the start of each digit's output range.
 +#[cube(launch)]
-+pub fn scan_bytes(counts: &mut Tensor<u32>, groups: u32) {
++pub(crate) fn scan_bytes(counts: &mut Tensor<u32>, groups: u32) {
 +    let mut sum = 0u32;
 +    for i in 0u32..groups {
 +        sum += counts[(i * WG + UNIT_POS) as usize];
@@ -109,7 +114,7 @@ index ad43a9e..03ed461 100644
 +}
 +
 +#[cube(launch)]
-+pub fn scatter_bytes(
++pub(crate) fn scatter_bytes(
 +    src: &Tensor<u32>,
 +    values: &Tensor<u32>,
 +    counts: &Tensor<u32>,
@@ -127,11 +132,12 @@ index ad43a9e..03ed461 100644
 +        out_values[dst as usize] = values[i];
 +    }
 +}
++
 +/// Each lane handles four keys, one in each of four consecutive stripes.
 +/// A ballot per digit bit identifies equal digits within a plane. Prefixing
 +/// the 32 plane histograms in stripe order keeps equal keys stable.
 +#[cube(launch)]
-+pub fn scatter_plane32(
++pub(crate) fn scatter_plane32(
 +    num_keys_arr: &Tensor<u32>,
 +    src: &Tensor<u32>,
 +    values: &Tensor<u32>,
@@ -200,72 +206,114 @@ index ad43a9e..03ed461 100644
 +        }
 +    }
 +}
++
++pub(crate) fn sort_bytes_plane32(
++    input_keys: CubeTensor,
++    input_values: CubeTensor,
++    max_n: u32,
++    max_needed_wgs: u32,
++) -> (CubeTensor, CubeTensor) {
++    let client = input_keys.client.clone();
++    let device = input_keys.device.clone();
++    let mut keys = input_keys;
++    let mut vals = input_values;
++    let ranks = create_tensor([max_n as usize], &device, DType::U32);
++    let counts = create_tensor([(max_needed_wgs * WG) as usize], &device, DType::U32);
++    let dim = CubeDim::new_1d(WG);
++    for shift in [0, 8, 16, 24] {
++        rank_bytes::launch(
++            &client,
++            CubeCount::Static(max_needed_wgs, 1, 1),
++            dim,
++            keys.clone().into_tensor_arg(),
++            counts.clone().into_tensor_arg(),
++            ranks.clone().into_tensor_arg(),
++            shift,
++        );
++        scan_bytes::launch(
++            &client,
++            CubeCount::Static(1, 1, 1),
++            dim,
++            counts.clone().into_tensor_arg(),
++            max_needed_wgs,
++        );
++        let sorted = create_tensor([max_n as usize], &device, keys.dtype());
++        let permuted = create_tensor([max_n as usize], &device, vals.dtype());
++        scatter_bytes::launch(
++            &client,
++            CubeCount::Static(max_n.div_ceil(WG), 1, 1),
++            dim,
++            keys.into_tensor_arg(),
++            vals.into_tensor_arg(),
++            counts.clone().into_tensor_arg(),
++            ranks.clone().into_tensor_arg(),
++            sorted.clone().into_tensor_arg(),
++            permuted.clone().into_tensor_arg(),
++            shift,
++        );
++        keys = sorted;
++        vals = permuted;
++    }
++    (keys, vals)
++}
+diff --git a/crates/brush-sort/src/kernels.rs b/crates/brush-sort/src/kernels.rs
+index ad43a9e..394ba1c 100644
+--- a/crates/brush-sort/src/kernels.rs
++++ b/crates/brush-sort/src/kernels.rs
+@@ -14,7 +14,7 @@ pub const BIN_COUNT_USIZE: usize = BIN_COUNT as usize;
+ 
+ #[cube]
+ #[allow(clippy::manual_div_ceil)]
+-fn div_ceil(a: u32, b: u32) -> u32 {
++pub(crate) fn div_ceil(a: u32, b: u32) -> u32 {
+     (a + b - 1u32) / b
+ }
+ 
+@@ -93,10 +93,7 @@ pub fn sort_reduce_kernel(
+ }
+ 
+ #[cube(launch)]
+-pub fn sort_scan_kernel(num_keys_arr: &Tensor<u32>, reduced: &mut Tensor<u32>) {
+-    let num_keys = num_keys_arr[0];
+-    let num_wgs = div_ceil(num_keys, BLOCK_SIZE);
+-    let num_reduce_wgs = BIN_COUNT * div_ceil(num_wgs, BLOCK_SIZE);
++pub fn sort_scan_kernel(num_reduce_wgs: u32, reduced: &mut Tensor<u32>) {
+ 
+     let mut lds = Shared::new_slice((WG * ELEMENTS_PER_THREAD) as usize);
+ 
 diff --git a/crates/brush-sort/src/lib.rs b/crates/brush-sort/src/lib.rs
-index b6abb84..790878f 100644
+index b6abb84..64e10ff 100644
 --- a/crates/brush-sort/src/lib.rs
 +++ b/crates/brush-sort/src/lib.rs
-@@ -39,6 +39,55 @@ pub fn radix_argsort(
+@@ -1,3 +1,4 @@
++mod bytes;
+ mod kernels;
+ 
+ use brush_cube::CubeCount;
+@@ -39,6 +40,17 @@ pub fn radix_argsort(
      let device = input_keys.device.clone();
-
+ 
      let max_needed_wgs = max_n.div_ceil(BLOCK_SIZE);
 +    let hw = &client.properties().hardware;
-+    let plane32 = hw.plane_size_min == 32
++    // Gate plane32 kernels and single-scan shortcut to validated non-Apple 32-lane GPUs
++    // (cubecl reports 32/32 on Apple silicon where real min/max plane sizes differ).
++    let plane32 = !cfg!(target_vendor = "apple")
++        && hw.plane_size_min == 32
 +        && hw.plane_size_max == 32
 +        && WG == 256
 +        && kernels::ELEMENTS_PER_THREAD == 4;
-+    // The compact depth list fits a single scan. Use full bytes here
-+    // to halve dispatches without dropping any depth bits.
 +    if sorting_bits == 32 && max_n > 0 && max_needed_wgs <= 128 && plane32 {
-+        let mut keys = input_keys;
-+        let mut vals = input_values;
-+        let ranks = create_tensor([max_n as usize], &device, DType::U32);
-+        let counts = create_tensor([(max_needed_wgs * WG) as usize], &device, DType::U32);
-+        let dim = CubeDim::new_1d(WG);
-+        for shift in [0, 8, 16, 24] {
-+            kernels::rank_bytes::launch(
-+                &client,
-+                CubeCount::Static(max_needed_wgs, 1, 1),
-+                dim,
-+                keys.clone().into_tensor_arg(),
-+                counts.clone().into_tensor_arg(),
-+                ranks.clone().into_tensor_arg(),
-+                shift,
-+            );
-+            kernels::scan_bytes::launch(
-+                &client,
-+                CubeCount::Static(1, 1, 1),
-+                dim,
-+                counts.clone().into_tensor_arg(),
-+                max_needed_wgs,
-+            );
-+            let sorted = create_tensor([max_n as usize], &device, keys.dtype());
-+            let permuted = create_tensor([max_n as usize], &device, vals.dtype());
-+            kernels::scatter_bytes::launch(
-+                &client,
-+                CubeCount::Static(max_n.div_ceil(WG), 1, 1),
-+                dim,
-+                keys.into_tensor_arg(),
-+                vals.into_tensor_arg(),
-+                counts.clone().into_tensor_arg(),
-+                ranks.clone().into_tensor_arg(),
-+                sorted.clone().into_tensor_arg(),
-+                permuted.clone().into_tensor_arg(),
-+                shift,
-+            );
-+            keys = sorted;
-+            vals = permuted;
-+        }
-+        return (keys, vals);
++        return bytes::sort_bytes_plane32(input_keys, input_values, max_n, max_needed_wgs);
 +    }
-
+ 
      // Calculate dispatch counts matching the original formula
      let num_wgs_count = max_n.div_ceil(BLOCK_SIZE);
-@@ -71,7 +120,15 @@ pub fn radix_argsort(
+@@ -71,7 +83,15 @@ pub fn radix_argsort(
              pass * 4,
          );
-
+ 
 -        {
-+        if max_needed_wgs * BIN_COUNT <= BLOCK_SIZE * 2 {
++        if plane32 && max_needed_wgs * BIN_COUNT <= BLOCK_SIZE * 2 {
 +            kernels::sort_scan_kernel::launch(
 +                &client,
 +                CubeCount::Static(1, 1, 1),
@@ -277,7 +325,7 @@ index b6abb84..790878f 100644
              // Size `reduced_buf` to the real number of per-chunk totals. The
              // sort_scan kernel walks the whole buffer in BLOCK_SIZE chunks,
              // so we allocate `num_reduce_wgs_count` slots (rounded up to a
-@@ -92,7 +149,7 @@ pub fn radix_argsort(
+@@ -92,7 +112,7 @@ pub fn radix_argsort(
                  &client,
                  CubeCount::Static(1, 1, 1),
                  cube_dim,
@@ -285,14 +333,14 @@ index b6abb84..790878f 100644
 +                num_reduce_wgs_count,
                  reduced_buf.clone().into_tensor_arg(),
              );
-
-@@ -109,7 +166,12 @@ pub fn radix_argsort(
+ 
+@@ -109,7 +129,12 @@ pub fn radix_argsort(
          let output_keys = create_tensor([max_n as usize], &device, cur_keys.dtype());
          let output_values = create_tensor([max_n as usize], &device, cur_vals.dtype());
-
+ 
 -        kernels::sort_scatter_kernel::launch(
 +        let scatter = if plane32 {
-+            kernels::scatter_plane32::launch
++            bytes::scatter_plane32::launch
 +        } else {
 +            kernels::sort_scatter_kernel::launch
 +        };

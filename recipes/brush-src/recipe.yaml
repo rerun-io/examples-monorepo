@@ -11,10 +11,10 @@ source:
     - patches/01-brush-94ee1d8f-process-observer.patch
     - patches/02-brush-94ee1d8f-rt8-corner-cull.patch
     - patches/03-brush-94ee1d8f-rt8-gradient.patch
-    - patches/04-brush-94ee1d8f-stbn-skip.patch
+    - patches/04-brush-94ee1d8f-bwd-compact-adjoints.patch
     - patches/05-brush-94ee1d8f-fused-loss.patch
     - patches/06-brush-94ee1d8f-sort-8bit.patch
-    - patches/07-brush-94ee1d8f-striped-backward.patch
+    - patches/07-brush-94ee1d8f-backward-image-pass.patch
     - patches/08-brush-94ee1d8f-zero-readback.patch
     - patches/09-brush-94ee1d8f-ssim-backward-2x.patch
     - patches/10-brush-94ee1d8f-sampled-image-pass.patch

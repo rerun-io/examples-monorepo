@@ -137,10 +137,58 @@ impl CameraModel {
         Some(f64::midpoint(lo, hi))
     }
 
-    /// First fold of the KB4 angular polynomial, or pi when it is monotonic.
+    fn rt8_ddistort_dr(p: &[f64; 8], r: f64) -> (f64, f64) {
+        let r2 = r * r;
+        let r4 = r2 * r2;
+        let r6 = r4 * r2;
+        let num = 1.0 + p[0] * r2 + p[1] * r4 + p[2] * r6;
+        let den = 1.0 + p[3] * r2 + p[4] * r4 + p[5] * r6;
+        let r_num_d = 1.0 + 3.0 * p[0] * r2 + 5.0 * p[1] * r4 + 7.0 * p[2] * r6;
+        let den_d_over_r = 2.0 * p[3] + 4.0 * p[4] * r2 + 6.0 * p[5] * r4;
+        let deriv = (r_num_d * den - r2 * num * den_d_over_r) / (den * den);
+        (den, deriv)
+    }
+
+    fn rt8_fold_theta(self) -> f64 {
+        const R_MAX: f64 = 16.0;
+        const STEPS: usize = 4096;
+        let p = self.coefficients().map(f64::from);
+        let step = R_MAX / STEPS as f64;
+        let mut lo = 0.0;
+        let mut hi = None;
+        for i in 1..=STEPS {
+            let r = i as f64 * step;
+            let (den, deriv) = Self::rt8_ddistort_dr(&p, r);
+            if den <= 0.0 || deriv <= 0.0 {
+                hi = Some(r);
+                break;
+            }
+            lo = r;
+        }
+        let Some(mut hi) = hi else {
+            return std::f64::consts::FRAC_PI_2;
+        };
+        for _ in 0..64 {
+            let mid = f64::midpoint(lo, hi);
+            let (den, deriv) = Self::rt8_ddistort_dr(&p, mid);
+            if den > 0.0 && deriv > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+            if hi - lo < 1e-12 {
+                break;
+            }
+        }
+        f64::midpoint(lo, hi).atan()
+    }
+
+    /// First fold of the lens distortion polynomial, or pi (pi/2 for RT8) when monotonic.
     pub fn max_render_theta(self) -> f64 {
-        if matches!(self, Self::Pinhole | Self::RadialTangential8 { .. }) {
-            return PI;
+        match self {
+            Self::Pinhole => return PI,
+            Self::RadialTangential8 { .. } => return self.rt8_fold_theta(),
+            _ => {}
         }
         let p = self.coefficients().map(f64::from);
         let derivative = |theta: f64| {
@@ -194,6 +242,14 @@ impl CameraModel {
     }
 }
 
+/// Combined Jacobian clamp bounds and angular cull cone derived from one camera.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LensLimits {
+    pub clamps: Vec4,
+    pub radial_limit: f32,
+    pub half_max_render_fov: f32,
+}
+
 impl Camera {
     pub fn focal(&self) -> Vec2 {
         Vec2::new(
@@ -202,12 +258,12 @@ impl Camera {
         )
     }
 
-    pub fn clamp_limits(&self) -> (Vec4, f32) {
+    pub fn clamp_limits(&self) -> LensLimits {
         let focal = self.focal();
         let center = self.center_uv * self.size.as_vec2();
         let lo = (-0.15 * self.size.as_vec2() - center) / focal;
         let hi = (1.15 * self.size.as_vec2() - center) / focal;
-        match self.model {
+        let (clamps, radial_limit) = match self.model {
             CameraModel::Pinhole => (Vec4::new(lo.x, lo.y, hi.x, hi.y), f32::MAX),
             CameraModel::RadialTangential8 { .. } => {
                 let inverse =
@@ -222,17 +278,63 @@ impl Camera {
                 )
             }
             _ => (Vec4::ZERO, f32::MAX),
+        };
+        let fold = self.model.max_render_theta() as f32;
+        let diag = ((self.fov_x as f32).hypot(self.fov_y as f32) * 1.05)
+            .min(2.0 * std::f32::consts::PI - 1e-6)
+            * 0.5;
+        let corner = if radial_limit < f32::MAX {
+            radial_limit.atan()
+        } else if matches!(self.model, CameraModel::RadialTangential8 { .. }) {
+            fold
+        } else {
+            0.0
+        };
+        LensLimits {
+            clamps,
+            radial_limit,
+            half_max_render_fov: diag.max(corner).min(fold),
         }
     }
+}
 
-    pub(crate) fn half_max_render_fov(&self, radial_limit: f32) -> f32 {
-        let mut half = (((self.fov_x as f32).hypot(self.fov_y as f32) * 1.05)
-            .min(2.0 * std::f32::consts::PI - 1e-6)
-            * 0.5)
-            .min(self.model.max_render_theta() as f32);
-        if matches!(self.model, CameraModel::RadialTangential8 { .. }) && radial_limit < f32::MAX {
-            half = half.max(radial_limit.atan());
-        }
-        half
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rt8_fold_caps_half_max_render_fov() {
+        let model = CameraModel::RadialTangential8 {
+            k1: -0.2,
+            k2: 0.012,
+            k3: 0.0,
+            k4: 0.0,
+            k5: 0.0,
+            k6: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        };
+        let fold = model.max_render_theta();
+        assert!(
+            (fold.to_degrees() - 55.48).abs() < 0.1,
+            "expected ~55.48 deg fold, got {}",
+            fold.to_degrees()
+        );
+        let cam = Camera {
+            position: glam::Vec3::ZERO,
+            rotation: glam::Quat::IDENTITY,
+            fov_x: 1.6,
+            fov_y: 1.2,
+            center_uv: Vec2::new(0.5, 0.5),
+            size: glam::uvec2(1280, 720),
+            model,
+        };
+        let limits = cam.clamp_limits();
+        assert!(
+            limits.half_max_render_fov <= fold as f32 + 1e-6,
+            "folded rays must be culled: half={} > fold={}",
+            limits.half_max_render_fov.to_degrees(),
+            fold.to_degrees()
+        );
     }
 }

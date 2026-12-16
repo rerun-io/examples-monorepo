@@ -1,6 +1,7 @@
 """The Pixi source package and activation link preserve one patched Brush tree."""
 
 import os
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,10 +39,10 @@ def test_brush_recipe_revision() -> None:
         "patches/01-brush-94ee1d8f-process-observer.patch",
         "patches/02-brush-94ee1d8f-rt8-corner-cull.patch",
         "patches/03-brush-94ee1d8f-rt8-gradient.patch",
-        "patches/04-brush-94ee1d8f-stbn-skip.patch",
+        "patches/04-brush-94ee1d8f-bwd-compact-adjoints.patch",
         "patches/05-brush-94ee1d8f-fused-loss.patch",
         "patches/06-brush-94ee1d8f-sort-8bit.patch",
-        "patches/07-brush-94ee1d8f-striped-backward.patch",
+        "patches/07-brush-94ee1d8f-backward-image-pass.patch",
         "patches/08-brush-94ee1d8f-zero-readback.patch",
         "patches/09-brush-94ee1d8f-ssim-backward-2x.patch",
         "patches/10-brush-94ee1d8f-sampled-image-pass.patch",
@@ -77,19 +78,52 @@ def test_activation_preserves_a_live_link_and_repairs_a_dangling_link(tmp_path: 
 
 
 @pytest.mark.integration
-def test_installed_brush_contains_the_reversible_observer_patch(tmp_path: Path) -> None:
-    """The packaged files carry precisely the context expected by the shipped patch."""
+def test_installed_brush_contains_all_reversible_patches(tmp_path: Path) -> None:
+    """Every shipped Brush patch reverses cleanly 10..01 and re-applies cleanly 01..10."""
     root = Path(__file__).resolve().parents[1]
     tree = root / "target/brush-src"
     if not tree.is_dir():
         pytest.skip("missing installed Brush source; activate a gsplat Pixi environment")
     for excluded in (".git", "apps", ".github", ".zed", "build_env.sh", "conda_build.sh", "conda_build.bat", ".source_info.json", ".ok"):
         assert not (tree / excluded).exists()
-    for name in ("message.rs", "train_stream.rs"):
-        path = Path("crates/brush-process/src") / name
-        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / path).write_bytes((tree / path).read_bytes())
-    patch = root.parent.parent / "recipes/brush-src/patches/01-brush-94ee1d8f-process-observer.patch"
+    shutil.copytree(tree / "crates", tmp_path / "crates")
+    source = root.parent.parent / "recipes" / "brush-src"
+    recipe = from_yaml(Recipe, (source / "recipe.yaml").read_text())
+    patches = [source / rel for rel in recipe.source.patches]
     environment = dict(os.environ, GIT_CEILING_DIRECTORIES=str(tmp_path.parent))
-    subprocess.run(["git", "apply", "--reverse", str(patch)], cwd=tmp_path, env=environment, check=True)
-    subprocess.run(["git", "apply", "--check", str(patch)], cwd=tmp_path, env=environment, check=True)
+    for patch in reversed(patches):
+        subprocess.run(["git", "apply", "--reverse", str(patch)], cwd=tmp_path, env=environment, check=True)
+    for patch in patches:
+        subprocess.run(["git", "apply", str(patch)], cwd=tmp_path, env=environment, check=True)
+
+
+@pytest.mark.integration
+def test_patched_brush_crate_unit_tests(tmp_path: Path) -> None:
+    """Brush's own unit tests pass on the patched brush-sort, brush-loss, and brush-render crates."""
+    root = Path(__file__).resolve().parents[1]
+    tree = root / "target/brush-src"
+    if not tree.is_dir():
+        pytest.skip("missing installed Brush source; activate a gsplat Pixi environment")
+    # recipe.yaml strips `apps/`; mirror `crates/` and `Cargo.lock` in tmp_path without the apps members.
+    manifest = "\n".join(line for line in (tree / "Cargo.toml").read_text().splitlines() if '"apps/' not in line) + "\n"
+    (tmp_path / "Cargo.toml").write_text(manifest)
+    (tmp_path / "Cargo.lock").write_bytes((tree / "Cargo.lock").read_bytes())
+    (tmp_path / "crates").symlink_to(tree.resolve() / "crates")
+    subprocess.run(
+        [
+            "cargo",
+            "test",
+            "--manifest-path",
+            str(tmp_path / "Cargo.toml"),
+            "--target-dir",
+            str(root / "target/brush-tests"),
+            "-p",
+            "brush-sort",
+            "-p",
+            "brush-loss",
+            "-p",
+            "brush-render",
+        ],
+        cwd=root,
+        check=True,
+    )

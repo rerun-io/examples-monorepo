@@ -1,8 +1,16 @@
+Subject: [PATCH] Parameterize SSIM backward tile size for 2x faster SSIM backward
+
+What: Replace fixed 8x8 backward constants in brush-loss/src/lib.rs with a comptime
+`block: u32` parameter so GPUs with sufficient shared memory run larger tiles while
+preserving Apple's 32 KiB threadgroup bound and exact tap/chain-rule parity.
+Gain: ~2x faster SSIM backward on RTX 5090 (0.0 max gradient error).
+Validated: brush-loss unit tests + k1-splat SSIM gradient parity on RTX 5090 Vulkan.
+
 diff --git a/crates/brush-loss/src/lib.rs b/crates/brush-loss/src/lib.rs
-index 7dd4f350..b9a57e64 100644
+index fa08844..a186174 100644
 --- a/crates/brush-loss/src/lib.rs
 +++ b/crates/brush-loss/src/lib.rs
-@@ -67,27 +67,6 @@ mod kernels {
+@@ -70,27 +70,6 @@ mod kernels {
      const HALO: u32 = 5;
      const SHARED_X: u32 = BLOCK_X + 2 * HALO; // 26
      const SHARED_Y: u32 = BLOCK_Y + 2 * HALO; // 26
@@ -30,7 +38,7 @@ index 7dd4f350..b9a57e64 100644
      // f64 for `F::new`, rounded through f32 to keep the kernel constants unchanged.
      const C1: f64 = (0.01_f32 * 0.01) as f64;
      const C2: f64 = (0.03_f32 * 0.03) as f64;
-@@ -470,11 +449,8 @@ mod kernels {
+@@ -448,11 +427,8 @@ mod kernels {
      /// Backward: recompute SSIM partials inline, scatter `dL/dpred` per pixel.
      ///
      /// Each `sync_cube` boundary frees a scratch role, so the four logical
@@ -44,7 +52,7 @@ index 7dd4f350..b9a57e64 100644
      #[allow(clippy::assign_op_pattern, clippy::fn_params_excessive_bools)]
      #[cube(launch)]
      pub fn image_loss_backward_kernel<F: Float>(
-@@ -502,10 +478,14 @@ mod kernels {
+@@ -480,10 +456,14 @@ mod kernels {
          #[comptime] composite: bool,
          #[comptime] mask: bool,
          #[comptime] alpha_match: bool,
@@ -61,7 +69,7 @@ index 7dd4f350..b9a57e64 100644
          let pix_y = tile_y0 + UNIT_POS_Y;
          let pix_x = tile_x0 + UNIT_POS_X;
  
-@@ -547,8 +527,8 @@ mod kernels {
+@@ -525,8 +505,8 @@ mod kernels {
  
          // buf_a holds the image tile, then chain*partials after the v-blur.
          // buf_b holds the 1st h-blur sums, then the 2nd h-blur sums.
@@ -72,7 +80,7 @@ index 7dd4f350..b9a57e64 100644
  
          let bg_c = if composite {
              if c == 0u32 {
-@@ -562,16 +542,16 @@ mod kernels {
+@@ -540,16 +520,16 @@ mod kernels {
              F::cast_from(0.0_f32)
          };
  
@@ -95,7 +103,7 @@ index 7dd4f350..b9a57e64 100644
                  let (gy, gx, oob) = coords(tile_y0, tile_x0, local_y, local_x, 2u32 * HALO, h, w);
                  let pv = read_pred::<F>(gain, has_gain, pred, c, gy, gx, oob, cn, w);
                  let (gt_c, gt_a) = read_gt::<F>(gt_packed, c, gy, gx, oob, w);
-@@ -580,7 +560,7 @@ mod kernels {
+@@ -558,7 +538,7 @@ mod kernels {
                  } else {
                      gt_c
                  };
@@ -104,7 +112,7 @@ index 7dd4f350..b9a57e64 100644
                  buf_a[base] = pv;
                  buf_a[base + 1] = gt_eff;
              }
-@@ -588,13 +568,13 @@ mod kernels {
+@@ -566,13 +546,13 @@ mod kernels {
          sync_cube();
  
          // Horizontal blur over the extended tile.
@@ -123,7 +131,7 @@ index 7dd4f350..b9a57e64 100644
                  let center = col_x + HALO;
                  let mut sum_x = F::cast_from(0.0_f32);
                  let mut sum_x2 = F::cast_from(0.0_f32);
-@@ -604,8 +584,8 @@ mod kernels {
+@@ -582,8 +562,8 @@ mod kernels {
                  #[unroll]
                  for d in 1u32..6u32 {
                      let w_d = gw::<F>(comptime![5u32 - d]);
@@ -134,7 +142,7 @@ index 7dd4f350..b9a57e64 100644
                      let xl = buf_a[il];
                      let yl = buf_a[il + 1];
                      let xr = buf_a[ir];
-@@ -616,7 +596,7 @@ mod kernels {
+@@ -594,7 +574,7 @@ mod kernels {
                      sum_y2 += (yl * yl + yr * yr) * w_d;
                      sum_xy += (xl * yl + xr * yr) * w_d;
                  }
@@ -143,7 +151,7 @@ index 7dd4f350..b9a57e64 100644
                  let xc = buf_a[ic];
                  let yc = buf_a[ic + 1];
                  let wc = gw::<F>(5u32);
-@@ -625,7 +605,7 @@ mod kernels {
+@@ -603,7 +583,7 @@ mod kernels {
                  sum_y += yc * wc;
                  sum_y2 += yc * yc * wc;
                  sum_xy += xc * yc * wc;
@@ -152,7 +160,7 @@ index 7dd4f350..b9a57e64 100644
                  buf_b[base] = sum_x;
                  buf_b[base + 1] = sum_x2;
                  buf_b[base + 2] = sum_y;
-@@ -637,13 +617,13 @@ mod kernels {
+@@ -615,13 +595,13 @@ mod kernels {
  
          // Vertical blur, derive SSIM partials, multiply by chain * (mask if any).
          // Reuses buf_a (image tile is dead) for chain*partials.
@@ -171,7 +179,7 @@ index 7dd4f350..b9a57e64 100644
                  let center = part_y + HALO;
  
                  let mut out0 = F::cast_from(0.0_f32);
-@@ -654,15 +634,15 @@ mod kernels {
+@@ -632,15 +612,15 @@ mod kernels {
                  #[unroll]
                  for d in 1u32..6u32 {
                      let w_d = gw::<F>(comptime![5u32 - d]);
@@ -190,7 +198,7 @@ index 7dd4f350..b9a57e64 100644
                  let wc = gw::<F>(5u32);
                  out0 += buf_b[bc] * wc;
                  out1 += buf_b[bc + 1] * wc;
-@@ -709,7 +689,7 @@ mod kernels {
+@@ -687,7 +667,7 @@ mod kernels {
                      chain = chain * gt_a;
                  }
  
@@ -199,7 +207,7 @@ index 7dd4f350..b9a57e64 100644
                  buf_a[base] = dmu1 * chain;
                  buf_a[base + 1] = dsigma1 * chain;
                  buf_a[base + 2] = dsigma12 * chain;
-@@ -721,27 +701,27 @@ mod kernels {
+@@ -699,27 +679,27 @@ mod kernels {
          // Reuses buf_b (1st-blur sums are dead) for the inner-blur output.
          let lx_b = UNIT_POS_X + HALO;
          #[unroll]
@@ -234,7 +242,7 @@ index 7dd4f350..b9a57e64 100644
                  buf_b[base] = a0;
                  buf_b[base + 1] = a1;
                  buf_b[base + 2] = a2;
-@@ -759,13 +739,13 @@ mod kernels {
+@@ -737,13 +717,13 @@ mod kernels {
              #[unroll]
              for d in 1u32..6u32 {
                  let w_d = gw::<F>(comptime![5u32 - d]);
@@ -251,7 +259,7 @@ index 7dd4f350..b9a57e64 100644
              let wc = gw::<F>(5u32);
              s0 += buf_b[bc] * wc;
              s1 += buf_b[bc + 1] * wc;
-@@ -1063,15 +1043,6 @@ fn cube_count_3d(c: u32, h: u32, w: u32) -> burn::cubecl::prelude::CubeCount {
+@@ -951,15 +931,6 @@ pub(crate) fn cube_count_3d(c: u32, h: u32, w: u32) -> burn::cubecl::prelude::Cu
      )
  }
  
@@ -267,9 +275,9 @@ index 7dd4f350..b9a57e64 100644
  /// Runs the forward kernel. `reduce = false` writes the `[H, W, C]` loss map
  /// (alpha channel only when matching); `reduce = true` writes weighted
  /// per-tile partial sums `[planes, tiles]` instead and leaves the map
-@@ -1231,10 +1202,18 @@ fn launch_image_backward(
+@@ -1102,10 +1073,18 @@ fn launch_image_backward(
+             cfg.mask,
          );
-         return dl_dpred;
      }
 +    // 16x16 uses 29,088 bytes. Keep the 8x8 path for smaller devices
 +    // (including Metal's doubled shared-memory accounting) and dense loss.
@@ -288,7 +296,7 @@ index 7dd4f350..b9a57e64 100644
          gain.into_tensor_arg(),
          sampling.has_gain,
          ranks.into_tensor_arg(),
-@@ -1259,6 +1238,7 @@ fn launch_image_backward(
+@@ -1130,6 +1109,7 @@ fn launch_image_backward(
          composite,
          cfg.mask,
          alpha_match,

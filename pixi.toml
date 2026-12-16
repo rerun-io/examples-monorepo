@@ -1855,7 +1855,7 @@ nasm = "*"
 # gilrs (via re_viewer) links libudev through pkg-config at build time.
 libudev = "257.*"
 libxkbcommon = "*"
-# cubecl-common (Brush 94ee1d8f) links gettid (glibc >= 2.30).
+# 2.34 is the first conda-forge sysroot above 2.28 (cubecl-common links gettid, glibc >= 2.30).
 sysroot_linux-64 = ">=2.34"
 wayland = "*"
 xorg-libx11 = "*"
@@ -1868,7 +1868,7 @@ xorg-libxrandr = "*"
 clang = "*"
 libudev = "257.*"
 libxkbcommon = "*"
-# cubecl-common (Brush 94ee1d8f) links gettid (glibc >= 2.30).
+# 2.34 is the first conda-forge sysroot above 2.28 (cubecl-common links gettid, glibc >= 2.30).
 sysroot_linux-aarch64 = ">=2.34"
 wayland = "*"
 xorg-libx11 = "*"

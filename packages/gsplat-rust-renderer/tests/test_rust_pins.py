@@ -81,6 +81,11 @@ def test_brush_manifests_use_one_installed_tree() -> None:
     for package in brush:
         assert package.source is None
         assert package.manifest_path is not None and package.manifest_path.resolve().is_relative_to(tree.resolve())
+    ours_patch = tomllib.loads((root / "Cargo.toml").read_text()).get("patch", {})
+    brush_patch = tomllib.loads((tree / "Cargo.toml").read_text()).get("patch", {})
+    ours_crates = {src: set(crates) for src, crates in ours_patch.items()}
+    brush_crates = {src: set(crates) for src, crates in brush_patch.items()}
+    assert ours_crates == brush_crates, f"[patch] crate sets drifted: {ours_crates} != {brush_crates}"
 
 
 def test_brush_dependencies_use_recipe_tree() -> None:
