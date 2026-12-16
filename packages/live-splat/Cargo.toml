@@ -1,0 +1,75 @@
+[workspace]
+members = ["crates/live-splat-core", "crates/live-splat-cli"]
+exclude = ["target/brush-src"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1.0"
+bytemuck = { version = "1.23", features = ["derive", "min_const_generics"] }
+clap = { version = "4", features = ["derive"] }
+glam = "0.30"
+half = "2.7"
+image = "0.25"
+pollster = "0.4"
+rand = "0.10"
+rerun = { version = "0.46", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "fs", "sync"] }
+wgpu = { version = "30", default-features = false, features = ["naga-ir"] }
+burn = { git = "https://github.com/tracel-ai/burn", branch = "main", default-features = false, features = ["std", "wgpu", "optim", "extension", "cubecl", "fusion"] }
+brush-dataset = { path = "target/brush-src/crates/brush-dataset" }
+brush-loss = { path = "target/brush-src/crates/brush-loss" }
+brush-process = { path = "target/brush-src/crates/brush-process" }
+brush-render = { path = "target/brush-src/crates/brush-render" }
+brush-serde = { path = "target/brush-src/crates/brush-serde" }
+brush-sort = { path = "target/brush-src/crates/brush-sort" }
+brush-train = { path = "target/brush-src/crates/brush-train" }
+lpips = { path = "target/brush-src/crates/lpips" }
+kornia-staging-3d = { path = "../kornia-staging/crates/kornia-staging-3d", features = ["serde"] }
+kornia-staging-algebra = { path = "../kornia-staging/crates/kornia-staging-algebra" }
+gsplat-core = { path = "../gsplat-rust-renderer/crates/gsplat-core", features = ["serde"] }
+
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
+
+[patch.crates-io]
+wgpu = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a5303486913156e094ccf68491fe745af" }
+wgpu-core = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a5303486913156e094ccf68491fe745af" }
+wgpu-hal = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a5303486913156e094ccf68491fe745af" }
+wgpu-types = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a5303486913156e094ccf68491fe745af" }
+naga = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a5303486913156e094ccf68491fe745af" }
+
+[patch."https://github.com/tracel-ai/cubecl"]
+cubecl = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-common = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-core = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-cpp = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-cpu = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-cuda = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-environment = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-hip = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-ir = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-llvm = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-macros = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-macros-internal = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-metal = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-monitoring = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-opt = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-runtime = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-server = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-spirv = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-std = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-tile = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-wgpu = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-zspace = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }

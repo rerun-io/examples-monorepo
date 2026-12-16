@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "live-splat"
+version = "0.1.0"
+description = "Depth-agnostic, camera-agnostic real-time Gaussian splatting on Brush (wgpu)"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools.packages.find]
+include = ["live_splat*"]
+
+[tool.ruff]
+line-length = 150
+
+[tool.ruff.lint]
+select = ["E", "F", "UP", "B", "SIM", "I"]
+ignore = ["E501", "F722", "F821", "UP037", "UP040"]
+
+[tool.pytest.ini_options]
+addopts = "-m 'not integration and not golden'"
+markers = [
+    "integration: requires GPU, downloaded assets, or built live-splat Rust binary",
+    "golden: reference comparison against stored ground truth or Rerun pixels",
+]
+beartype_packages = ["live_splat"]
+filterwarnings = ["error::pytest_beartype.roar.PytestBeartypeOptionPackagesWarning"]
+
+[tool.vulture]
+paths = ["live_splat", "tools"]
+min_confidence = 80
