@@ -6,6 +6,7 @@
 #include <mutex>
 #include <csignal>
 #include <limits>
+#include <optional>
 #include <poll.h>
 #include <thread>
 
@@ -154,10 +155,19 @@ inline std::string live(const Options &o, Engine &first, Engine &e) {
     auto c = parse_calib(calib);
     first.prepare(c, o.depth, o.norm, o.pipeline, first.prompted && o.logits);
     if (&first != &e) e.prepare(c, true, o.refineNorm, o.pipeline, o.logits);
+    std::optional<k1dep::Sender> depthOut;
+    if (!o.depthConnect.empty()) {
+        auto l = e.tensors[2]->shape;
+        if (!(c.fy > 0 && c.cx > 0 && c.cy > 0)) {
+            fprintf(stderr, "warning: X5 calibration lacks fy/cx/cy; K1DEP001 header carries zeros\n");
+        }
+        depthOut.emplace(o.depthConnect, k1dep::scaled(c, l.w, l.h, o.depthMeter));
+    }
     StereoPairer pairer(c);
     Pair incoming(pairer.size), pending(pairer.size), current(pairer.size);
     // --duration 0 runs until SIGINT/SIGTERM, so samples grow without a fixed capacity.
     Stats s(o, first, e, o.duration ? size_t(o.duration) * 240 + 64 : 0);
+    s.depthOut = depthOut ? &*depthOut : nullptr;
     ClockMap clock;
     Pipeline pipeline(s);
     auto &lock = pipeline.lock;
@@ -285,6 +295,9 @@ inline std::string live(const Options &o, Engine &first, Engine &e) {
     }
     reader.join();
     pipeline.drain();
+    if (depthOut) {
+        depthOut->finish();
+    }
     s.wall = (now() - start) / 1e9;
     s.estimated = clock.estimated;
     if (receiveError) {

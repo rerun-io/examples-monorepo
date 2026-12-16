@@ -29,9 +29,10 @@ inline std::vector<int> indices(const std::string &s) {
 struct Options {
     std::string perf, profileJson, refineBin, refineLib, promptFile;
     double targetFps = 0;
-    std::string mode, kind, bin, lib, clip, x5, tee, json, dir;
+    std::string mode, kind, bin, lib, clip, x5, tee, json, dir, depthConnect;
     int warmup, limit, duration;
     int stride = 1;          // live: run inference on every stride-th matched pair
+    float depthMeter = 125;  // K1DEP001 codes per metre
     bool depth, color, pipeline, logits;
     Norm norm, refineNorm;
     std::map<int, std::string> dumps;
@@ -99,6 +100,16 @@ struct Options {
                     "live requires --x5 and --duration 0..86400 seconds (0 runs until SIGINT/SIGTERM)");
             stride = integer(get("--stride", "1"));
             require(stride >= 1, "--stride must be >= 1");
+            depthConnect = get("--depth-connect");
+            auto meter = get("--depth-meter", "125");
+            size_t used = 0;
+            double m = 0;
+            try {
+                m = std::stod(meter, &used);
+            } catch (const std::exception &) {
+            }
+            require(used == meter.size() && std::isfinite(m) && m > 0 && m <= 1e6, "invalid --depth-meter");
+            depthMeter = float(m);
             color = get("--luma-only").empty();
         } else {
             clip = get("--clip");

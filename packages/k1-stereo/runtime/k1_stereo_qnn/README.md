@@ -192,3 +192,33 @@ as `x5_t_ns` in k1-slam-rs. With a chrony-synced X5 this is k1-slam-rs
 raw stamps then do not match `robot_time`. The calibration also supplies the
 rectified fy, cx and cy (CalibPayload offsets 330, 338 and 346; clip offsets
 24, 32 and 40).
+
+## K1DEP001 live depth stream
+
+```sh
+./k1_stereo_qnn live --backend htp --context stereo.htp_ctx.bin --perf-profile balanced \
+  --x5 192.168.127.10:7654 --tee-listen 127.0.0.1:7655 --stride 4 --duration 0 \
+  --depth-connect 127.0.0.1:7656 --depth-meter 125
+```
+
+`--depth-connect IPv4:port` sends K1DEP001 ([PROTOCOL.md](PROTOCOL.md)) as
+raw little-endian uint16 codes (flags 0, no compression). After connecting,
+the runner sends the 48-byte header. It carries fx, fy, cx and cy scaled to
+the depth map with pixel-center alignment, the baseline, and the meter. Each
+frame then carries the X5 pair `t_ns` and
+`code = clamp(lroundf(z * meter), 1, 1023)`. Invalid or non-positive depth
+gives 0. A dedicated thread sends frames from a one-slot mailbox. A newer
+frame replaces an unsent one, so the network never blocks inference or the
+tee. The sender connects in the background and retries every 0.5 s. A send
+that stalls for 2 s drops the connection. Each connection gets a new header,
+and `frame_idx` starts again at 0. The summary reports `depth_frames_sent`
+and `depth_frames_dropped`.
+
+`make test-live` (part of `make integration`) runs `test_live.py` (Python
+standard library only). A fake X5 sends 24 pairs and one unpaired packet. The
+test checks that the tee forwards all 49 packets byte for byte. With
+`--stride 4`, exactly 6 pairs reach the QNN CPU graph. The receiver must get
+the K1DEP001 header and 6 frames with the exact pair `t_ns` and every depth
+code. The test covers serial and `--pipeline` runs, a SIGTERM stop with
+`--duration 0`, a k1-slam-rs-style tee reconnect (the first client reads only
+the calibration) and `--duration 2`.

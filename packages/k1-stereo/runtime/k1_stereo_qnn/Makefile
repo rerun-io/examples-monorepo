@@ -32,8 +32,12 @@ test_coarse.so: test_graph.cpp model.hpp
 	$(CXX) $(FLAGS) -DCOARSE -shared -fPIC $< -o $@
 test_engine: test_engine.cpp $(wildcard *.hpp) test_graph.so
 	$(CXX) -fopenmp $(FLAGS) $< -o $@ -ldl
-integration: test_engine test-pipeline
+integration: test_engine test-pipeline test-live
 	LD_LIBRARY_PATH=$(QNN_LIBS) OMP_NUM_THREADS=2 ./test_engine $(K1_CLIP)
+# Live loopback: fake X5 + tee client + K1DEP001 receiver around the host runner.
+.PHONY: test-live
+test-live: runner-host test_graph.so test_live.py
+	LD_LIBRARY_PATH=$(QNN_LIBS) OMP_NUM_THREADS=2 python3 -I test_live.py ./runner-host ./test_graph.so
 
 .PHONY: clean
 clean:

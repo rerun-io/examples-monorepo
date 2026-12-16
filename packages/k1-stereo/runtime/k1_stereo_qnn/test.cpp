@@ -2,9 +2,13 @@
 #include "prompt.hpp"
 #include "options.hpp"
 #include "pixels.hpp"
+#include "depth_stream.hpp"
 
 #include <cassert>
+#include <cfloat>
+#include <chrono>
 #include <cstdio>
+#include <thread>
 
 static Options parse(std::vector<std::string> args) {
     std::vector<char *> argv;
@@ -70,12 +74,183 @@ static void live_tests() {
     puts("PASS live --stride and --duration 0 parsing");
 }
 
+// K1DEP001 depth stream (depth_stream.hpp).
+static int64_t mono_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+// Loopback listener on an ephemeral port. Returns fd and "127.0.0.1:port".
+static int listen_loopback(std::string &address) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof a;
+    assert(fd >= 0 && !bind(fd, (sockaddr *)&a, sizeof a) && !listen(fd, 1) &&
+           !getsockname(fd, (sockaddr *)&a, &len));
+    address = "127.0.0.1:" + std::to_string(ntohs(a.sin_port));
+    return fd;
+}
+static Bytes read_all(int fd) {
+    Bytes out;
+    uint8_t buf[65536];
+    ssize_t n;
+    while ((n = recv(fd, buf, sizeof buf, 0)) > 0)
+        out.insert(out.end(), buf, buf + n);
+    return out;
+}
+static void depth_stream_tests() {
+    const uint64_t base = 1765800000123456789ULL;
+
+    using k1dep::code;
+    const float m = 125;
+    assert(code(0.f, m) == 0 && code(-0.f, m) == 0 && code(-1.f, m) == 0);
+    assert(code(NAN, m) == 0 && code(INFINITY, m) == 0 && code(-INFINITY, m) == 0);
+    assert(code(1e-30f, m) == 1 && code(.5f / m, m) == 1 && code(.99f / m, m) == 1 && code(1.f / m, m) == 1);
+    assert(code(1.5f / m, m) == 2 && code(1.49f / m, m) == 1);
+    assert(code(1023.f / m, m) == 1023 && code(1023.6f / m, m) == 1023 && code(8.2f, m) == 1023);
+    assert(code(1e30f, m) == 1023 && code(FLT_MAX, m) == 1023);
+    assert(code(1.f, m) == 125 && code(2.5f, m) == 313 && code(1.f, 100) == 100);
+    for (int k = 1; k <= 1023; k++) {
+        float z = float(k) / m;
+        assert(code(z, m) == k && std::abs(code(z, m) / m - z) <= .5f / m);
+    }
+    for (float z = .01f; z < 8.18f; z += .0037f)
+        assert(std::abs(code(z, m) / m - z) <= .5f / m + 1e-6f);
+    std::vector<float> zs{0, NAN, .001f, 1, 9, -2};
+    std::vector<uint16_t> codes(zs.size());
+    k1dep::quantize(zs.data(), zs.size(), m, codes.data());
+    assert((codes == std::vector<uint16_t>{0, 0, 1, 125, 1023, 0}));
+    puts("PASS K1DEP001 quantization: 0, NaN, inf, < 1/meter, > 1023/meter, round trip code/meter");
+
+    Calib cam{544, 448, 207.543, .0698242, 207.4, 272.25, 224.75};
+    auto same = k1dep::scaled(cam, 544, 448, m);
+    assert(same.fx == float(207.543) && same.fy == float(207.4) && same.cx == float(272.25) &&
+           same.cy == float(224.75) && same.baseline == float(.0698242));
+    auto half = k1dep::scaled(cam, 272, 224, m);
+    assert(half.fx == float(207.543 / 2) && half.fy == 103.7f && half.cx == float(272.75 / 2 - .5) &&
+           half.cy == float(225.25 / 2 - .5));
+    auto head = k1dep::stream_header(same);
+    assert(head.size() == 48 && !memcmp(head.data(), "K1DEP001", 8));
+    assert(field<uint32_t>(head.data(), 8) == 1 && field<uint32_t>(head.data(), 12) == 544 &&
+           field<uint32_t>(head.data(), 16) == 448);
+    assert(field<float>(head.data(), 20) == same.fx && field<float>(head.data(), 24) == same.fy &&
+           field<float>(head.data(), 28) == same.cx && field<float>(head.data(), 32) == same.cy &&
+           field<float>(head.data(), 36) == same.baseline && field<float>(head.data(), 40) == 125.f &&
+           field<uint32_t>(head.data(), 44) == 0);
+    auto frame = k1dep::frame_header(int64_t(base), 7, 0, 544 * 448 * 2);
+    uint8_t expected[20] = {0x15, 0x4d, 0xbe, 0x97, 0xbe, 0x61, 0x81, 0x18, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0x70, 0x07, 0};
+    assert(frame.size() == 20 && !memcmp(frame.data(), expected, 20));
+    assert(field<int64_t>(frame.data(), 0) == int64_t(base) && field<uint32_t>(frame.data(), 16) == 487424);
+    puts("PASS K1DEP001 48-byte stream header and 20-byte frame header layout (little-endian)");
+
+    for (auto a : {"1.2.3.4", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:x", "localhost:7656"}) {
+        bool threw = false;
+        try {
+            k1dep::parse_address(a);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        assert(threw);
+    }
+    {
+        // Receiver gets the header and every frame byte for byte, frame_idx 0.. and exact t_ns.
+        std::string address;
+        int server = listen_loopback(address);
+        Bytes stream;
+        std::thread receiver([&] {
+            int fd = accept(server, nullptr, nullptr);
+            stream = read_all(fd);
+            close(fd);
+        });
+        auto k = k1dep::scaled(cam, 4, 2, m);
+        std::vector<float> z{0, NAN, .004f, 1, 2, 8.184f, 100, -1};
+        {
+            k1dep::Sender sender(address, k);
+            for (int i = 0; i < 5; i++) {
+                sender.submit(z.data(), z.size(), int64_t(base) + i);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            sender.finish();
+            assert(sender.sent == 5 && sender.dropped == 0);
+        }
+        receiver.join();
+        close(server);
+        assert(stream.size() == 48 + 5 * (20 + 16));
+        auto h = k1dep::stream_header(k);
+        assert(!memcmp(stream.data(), h.data(), 48));
+        const uint16_t want[] = {0, 0, 1, 125, 250, 1023, 1023, 0};
+        for (int i = 0; i < 5; i++) {
+            auto f = stream.data() + 48 + i * 36;
+            assert(field<int64_t>(f, 0) == int64_t(base) + i && field<uint32_t>(f, 8) == uint32_t(i) &&
+                   field<uint32_t>(f, 12) == 0 && field<uint32_t>(f, 16) == 16 && !memcmp(f + 20, want, 16));
+        }
+    }
+    {
+        // No receiver: submit stays fast and every frame counts as dropped.
+        std::string address;
+        int server = listen_loopback(address);
+        close(server);
+        std::vector<float> z(544 * 448, 1.f);
+        k1dep::Sender sender(address, k1dep::scaled(cam, 544, 448, m));
+        auto t0 = mono_ns();
+        for (int i = 0; i < 20; i++)
+            sender.submit(z.data(), z.size(), i);
+        assert(mono_ns() - t0 < 1000000000);
+        sender.finish();
+        assert(sender.sent == 0 && sender.dropped == 20);
+    }
+    {
+        // Receiver accepts but never reads: the socket fills, the sender stalls on
+        // the network, submit() still returns at once and drops the oldest frames.
+        std::string address;
+        int server = listen_loopback(address);
+        int bytes = 4096;
+        setsockopt(server, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof bytes);
+        std::vector<float> z(544 * 448, 2.f);
+        k1dep::Sender sender(address, k1dep::scaled(cam, 544, 448, m), 1);
+        int64_t worst = 0;
+        for (int i = 0; i < 60; i++) {
+            auto t0 = mono_ns();
+            sender.submit(z.data(), z.size(), i);
+            worst = std::max(worst, mono_ns() - t0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        auto t0 = mono_ns();
+        sender.finish();
+        assert(mono_ns() - t0 < 3000000000LL);
+        assert(sender.dropped > 0 && sender.sent + sender.dropped == 60);
+        assert(worst < 50000000);
+        printf("  stalled receiver: worst submit %.2f ms, sent %llu, dropped %llu\n", worst / 1e6,
+               (unsigned long long)sender.sent, (unsigned long long)sender.dropped);
+        close(server);
+    }
+    puts("PASS K1DEP001 sender: exact loopback bytes, no receiver, stalled receiver never blocks submit");
+
+    auto o = parse(kLive);
+    assert(o.depthConnect.empty() && o.depthMeter == 125.f);
+    o = parse(live_args({"--depth-connect", "127.0.0.1:7656", "--depth-meter", "100.5"}));
+    assert(o.depthConnect == "127.0.0.1:7656" && o.depthMeter == 100.5f);
+    for (auto bad : std::vector<std::vector<std::string>>{{"--depth-meter", "0"},
+                                                          {"--depth-meter", "-3"},
+                                                          {"--depth-meter", "nan"},
+                                                          {"--depth-meter", "12x"},
+                                                          {"--no-compress", "1"}})
+        assert(rejects(live_args(bad)));
+    assert(rejects({"runner", "replay", "--clip", "c", "--backend", "cpu", "--model-lib", "g.so",
+                    "--depth-connect", "127.0.0.1:1"}));
+    puts("PASS live --depth-connect and --depth-meter parsing");
+}
+
+
 static void pack(void *d, Layout l, Codec c, const Resize &r, const uint8_t *src, bool color, Norm n) {
     Packer(l, c, r, n).pack(d, src, color);
 }
 int main(int argc, char **argv) {
     assert(argc == 3 && "usage: test_k1_stereo_qnn K1_CLIP X5_CAPTURE");
     live_tests();
+    depth_stream_tests();
     {
         Profile profile;
         for (int i = 0; i < 40; ++i)

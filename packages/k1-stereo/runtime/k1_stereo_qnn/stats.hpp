@@ -1,5 +1,6 @@
 #pragma once
 #include "engine.hpp"
+#include "depth_stream.hpp"
 #include "options.hpp"
 #include <ctime>
 #include <fcntl.h>
@@ -35,7 +36,7 @@ struct Sample {
 struct Frame {
     int slot = 0;
     int64_t start = 0, camera = 0, pre = 0, infer = 0, stage1 = 0, bridge = 0, stage2 = 0;
-    int64_t t_ns = 0;  // X5 pair time (k1-slam-rs x5_t_ns)
+    int64_t t_ns = 0;  // X5 pair time (k1-slam-rs x5_t_ns), sent unchanged as K1DEP001 t_ns
 };
 struct Stats {
     const Options &opt;
@@ -51,6 +52,7 @@ struct Stats {
     bool estimated = false;
     double wall = 0;
     bool growable;  // capacity 0: samples grow (live --duration 0)
+    k1dep::Sender *depthOut = nullptr;
     Stats(const Options &options, Engine &engine, Engine &output, size_t capacity)
         : opt(options), first(engine), e(output), floatBins(output.prompted || output.lookup.empty()),
           hist(floatBins ? 1 << 20 : output.lookup.size() * omp_get_max_threads()), growable(!capacity) {
@@ -88,6 +90,9 @@ struct Stats {
         }
         if (auto it = opt.dumps.find(samples.size()); it != opt.dumps.end()) {
             save(it->second, e.depth.data(), e.depth.size() * 4);
+        }
+        if (depthOut) {
+            depthOut->submit(e.depth.data(), e.depth.size(), frame.t_ns);
         }
         require(growable || samples.size() < samples.capacity(), "frame capacity exceeded");
         auto end = now();
@@ -164,6 +169,10 @@ struct Stats {
               << R"(,"camera_to_depth_p50_ms":)" << pct(&Sample::camera, .5)
               << R"(,"camera_to_depth_p95_ms":)" << pct(&Sample::camera, .95)
               << R"(,"camera_clock_estimated":)" << (estimated ? "true" : "false");
+            if (depthOut) {
+                s << R"(,"depth_meter":)" << opt.depthMeter << R"(,"depth_frames_sent":)" << depthOut->sent
+                  << R"(,"depth_frames_dropped":)" << depthOut->dropped;
+            }
         }
         s << "}\n";
         return s.str();
