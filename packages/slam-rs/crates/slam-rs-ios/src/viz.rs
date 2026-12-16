@@ -80,7 +80,7 @@ pub struct FrameEvent<'a> {
     pub gray: &'a [u8],
     pub track_ms: f64,
     pub world_from_rig: Option<(i64, [f64; 7])>,
-    pub vio: &'a Vio<f64>,
+    pub vio: &'a Vio<f32>,
 }
 
 pub struct Viz {
@@ -247,14 +247,8 @@ impl Viz {
             for l in &snapshot.landmarks {
                 if self.landmarks.len() < MAX_MAP_LANDMARKS || self.landmarks.contains_key(&l.id.0)
                 {
-                    self.landmarks.insert(
-                        l.id.0,
-                        [
-                            l.position_w.x as f32,
-                            l.position_w.y as f32,
-                            l.position_w.z as f32,
-                        ],
-                    );
+                    self.landmarks
+                        .insert(l.id.0, [l.position_w.x, l.position_w.y, l.position_w.z]);
                 }
             }
             let landmarks: Vec<[f32; 3]> = self.landmarks.values().copied().collect();

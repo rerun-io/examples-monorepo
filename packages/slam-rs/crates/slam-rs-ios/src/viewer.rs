@@ -8,21 +8,16 @@ use crate::defaults;
 use crate::live::Intrinsics;
 use crate::live_run::{LiveRequest, LiveRun};
 use crate::viz::{CameraModel, FrameEvent, Viz};
-use crate::{IosReplayReport, PROGRESS, ResetEvent, c_str_to_string, into_c_string};
+use crate::{IosReplayReport, PROGRESS, c_str_to_string, into_c_string};
 use rerun::RecordingStream;
 use slam_rs::config::VioConfig;
-use slam_rs::frontend::flow::FrontendOptions;
-use slam_rs::live::Quantiles;
-use slam_rs::replay::{
-    EstimatorMsMean, FrontendMsMean, GpuPathFrames, ReplayInput, ReplayTimingSummary,
-    feed_imu_through, read_text, slice_views, trajectory_csv,
-};
-use slam_rs::{Backend, BackendRequest, MonoRecovery, Vio, VioStatus, select_backend};
+use slam_rs::replay::{ReplayInput, ReplayOptions, read_text, run_replay, trajectory_csv};
+use slam_rs::{Backend, BackendRequest, select_backend};
 use std::ffi::c_char;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 static SERVER: OnceLock<RecordingStream> = OnceLock::new();
 static PORT: AtomicU16 = AtomicU16::new(0);
@@ -133,42 +128,6 @@ fn c_json(value: &serde_json::Value) -> *mut c_char {
     into_c_string(value.to_string())
 }
 
-fn empty_timing(backend: Backend, processed: usize) -> ReplayTimingSummary {
-    ReplayTimingSummary {
-        gpu_path_frames: GpuPathFrames {
-            total: if backend == Backend::Gpu {
-                processed
-            } else {
-                0
-            },
-            lookahead: 0,
-            one_wait: 0,
-        },
-        frontend_ms_mean: FrontendMsMean {
-            pyramid: 0.0,
-            detect: 0.0,
-            track: 0.0,
-            stereo: 0.0,
-            imu: 0.0,
-        },
-        estimator_ms_mean: EstimatorMsMean {
-            predict: 0.0,
-            keyframe: 0.0,
-            optimize: 0.0,
-            linearize: 0.0,
-            solver: 0.0,
-            back_substitution: 0.0,
-            error: 0.0,
-            marginalize: 0.0,
-            measure: 0.0,
-            overlap_estimator: 0.0,
-            overlap_wait: 0.0,
-            keyframes: 0,
-            lm_iters: 0,
-        },
-    }
-}
-
 fn set_catalog_status(update: impl FnOnce(&mut CatalogRunStatus)) {
     if let Ok(mut guard) = CATALOG_STATUS.lock() {
         let s = guard.get_or_insert_with(CatalogRunStatus::default);
@@ -178,7 +137,7 @@ fn set_catalog_status(update: impl FnOnce(&mut CatalogRunStatus)) {
 
 #[allow(clippy::too_many_arguments)]
 fn run_visual_replay(
-    mut input: ReplayInput,
+    input: ReplayInput,
     config_file: &Path,
     backend_str: &str,
     threads: usize,
@@ -187,7 +146,6 @@ fn run_visual_replay(
     viz: &mut Viz,
     out_csv: &Path,
 ) -> Result<IosReplayReport, String> {
-    let setup_started = Instant::now();
     let config =
         VioConfig::from_json_str(&read_text(config_file)?).map_err(|e| format!("config: {e:?}"))?;
     let backend_req: BackendRequest = backend_str.parse()?;
@@ -197,11 +155,13 @@ fn run_visual_replay(
     viz.camera(&CameraModel::from_calibration(&input.calibration)?)?;
 
     let framesets = input.clip.framesets;
-    let frameset_bytes = input.clip.frameset_bytes();
-    let resolution_wh = input.clip.resolution_wh.clone();
-    let frame_t_ns = input.clip.frame_t_ns.clone();
-    let clip_duration_s = input.clip.duration_s();
-    let segment_id = input.clip.segment_id.clone();
+    let cam0_res = input.clip.resolution_wh[0];
+    let cam0_len = cam0_res.0 * cam0_res.1;
+    let imu_for_viz: Vec<(i64, [f64; 3], [f64; 3])> = input
+        .imu
+        .iter()
+        .map(|r| (r.t_ns, r.gyro, r.accel))
+        .collect();
 
     set_catalog_status(|s| {
         s.state = CatalogState::Running;
@@ -210,196 +170,94 @@ fn run_visual_replay(
         s.fetch_s = fetch_s;
     });
 
-    let options = FrontendOptions {
-        threads: threads.max(1),
-        ..FrontendOptions::default()
-    };
-    let mut vio = Vio::with_backend(config.clone(), input.calibration, options, backend)
-        .map_err(|e| format!("Vio: {e}"))?;
-    let setup_s = setup_started.elapsed().as_secs_f64();
-    let mut recovery = (config.vio_bootstrap == slam_rs::config::VioBootstrap::Inertial)
-        .then(|| MonoRecovery::for_config(&config));
-    let mut imu_cursor = 0usize;
-    let mut published: Vec<(i64, [f64; 7])> = Vec::with_capacity(framesets);
-    let mut track_ms_samples: Vec<f64> = Vec::with_capacity(framesets);
-    let mut resets: Vec<ResetEvent> = Vec::new();
-    let mut processed = 0usize;
-    let period = pace_fps.map(|fps| Duration::from_secs_f64(1.0 / fps.max(1e-3)));
-
     PROGRESS.clear();
     let started = Instant::now();
-    for (frame, &t_ns) in frame_t_ns.iter().enumerate().take(framesets) {
-        if PROGRESS.stop.load(Ordering::Relaxed) {
-            break;
-        }
-        let frame_start = Instant::now();
-        let mut imu_logged = 0usize;
-        feed_imu_through(
-            &input.imu,
-            &mut imu_cursor,
-            t_ns,
-            |r| r.t_ns,
-            |row| {
-                if let Some(rec) = recovery.as_mut() {
-                    rec.push_imu(row.t_ns, row.gyro, row.accel);
+    let mut imu_cursor = 0usize;
+    let mut log_error: Option<String> = None;
+    let threads = threads.max(1);
+
+    let mut run = run_replay(
+        input,
+        config,
+        ReplayOptions {
+            backend,
+            threads,
+            pace_fps,
+            drop_late: false,
+        },
+        Some(&PROGRESS.stop),
+        |step| {
+            PROGRESS.frames.store(step.frames, Ordering::Relaxed);
+            PROGRESS.tracked.store(step.tracked, Ordering::Relaxed);
+            PROGRESS
+                .last_track_us
+                .store((step.track_ms * 1e3) as u64, Ordering::Relaxed);
+
+            let mut logged_imu = false;
+            while imu_cursor < imu_for_viz.len() && imu_for_viz[imu_cursor].0 <= step.t_ns {
+                if !logged_imu {
+                    let (t, gyro, accel) = imu_for_viz[imu_cursor];
+                    viz.imu(t, gyro, accel);
+                    logged_imu = true;
                 }
-                if imu_logged == 0 {
-                    viz.imu(row.t_ns, row.gyro, row.accel);
-                }
-                imu_logged += 1;
-                vio.push_imu(row.t_ns, row.gyro, row.accel)
-                    .map_err(|e| format!("imu: {e}"))
-            },
-        )?;
-        let (bytes, _next) = input.pixels.pair(frame, false, frameset_bytes)?;
-        let views = slice_views(&resolution_wh, bytes);
-        let call = Instant::now();
-        let mut result = vio
-            .track(t_ns, &views)
-            .map_err(|e| format!("track {frame}: {e}"))?;
-        let t_ms = call.elapsed().as_secs_f64() * 1e3;
-        if let Some(reason) = recovery.as_mut().and_then(|r| r.inspect(&mut result)) {
-            resets.push(ResetEvent {
-                t_ns,
-                reason: reason.to_string(),
-            });
-            vio.reset().map_err(|e| format!("reset: {e}"))?;
-        }
-        let pose_pair = if result.status == VioStatus::Tracking {
-            result
-                .pose
-                .as_ref()
-                .map(|p| (result.t_ns, p.world_from_rig))
-        } else {
-            None
-        };
-        if let Some(pair) = pose_pair {
-            published.push(pair);
-        }
-        track_ms_samples.push(t_ms);
-        processed += 1;
-
-        PROGRESS.frames.store(processed, Ordering::Relaxed);
-        PROGRESS.tracked.store(published.len(), Ordering::Relaxed);
-        PROGRESS
-            .last_track_us
-            .store((t_ms * 1e3) as u64, Ordering::Relaxed);
-
-        let cam0_len = resolution_wh[0].0 * resolution_wh[0].1;
-        viz.frame(&FrameEvent {
-            index: frame,
-            t_ns,
-            resolution: resolution_wh[0],
-            gray: &bytes[..cam0_len],
-            track_ms: t_ms,
-            world_from_rig: pose_pair,
-            vio: &vio,
-        })?;
-
-        if processed.is_multiple_of(10) || frame + 1 == framesets {
-            let wall = started.elapsed().as_secs_f64();
-            set_catalog_status(|s| {
-                s.frames = processed;
-                s.tracked = published.len();
-                s.wall_s = wall;
-                s.fps = processed as f64 / wall.max(1e-9);
-                s.last_track_ms = t_ms;
-            });
-        }
-        if let Some(p) = period
-            && let Some(rem) = p.checked_sub(frame_start.elapsed())
-        {
-            std::thread::sleep(rem);
-        }
+                imu_cursor += 1;
+            }
+            if let Err(err) = viz.frame(&FrameEvent {
+                index: step.frame,
+                t_ns: step.t_ns,
+                resolution: cam0_res,
+                gray: &step.frameset[..cam0_len],
+                track_ms: step.track_ms,
+                world_from_rig: step.pose,
+                vio: step.vio,
+            }) {
+                log_error = Some(err);
+                PROGRESS.stop.store(true, Ordering::Relaxed);
+                return;
+            }
+            if step.frames.is_multiple_of(10) || step.frames == framesets {
+                let wall = started.elapsed().as_secs_f64();
+                set_catalog_status(|s| {
+                    s.frames = step.frames;
+                    s.tracked = step.tracked;
+                    s.wall_s = wall;
+                    s.fps = step.frames as f64 / wall.max(1e-9);
+                    s.last_track_ms = step.track_ms;
+                });
+            }
+        },
+    )?;
+    if let Some(err) = log_error {
+        return Err(err);
     }
-    let wall_s = started.elapsed().as_secs_f64();
 
     set_catalog_status(|s| s.state = CatalogState::FinishingMap);
-    #[cfg(feature = "backend")]
-    let (finish_map_s, gba, final_rows) = {
-        let fin_start = Instant::now();
-        let map = vio.finish_map(true);
-        let finish_map_s = fin_start.elapsed().as_secs_f64();
-        let (gba, _) = slam_rs::replay::GbaSummary::from_map(map.as_ref());
-        let rows: Vec<(i64, [f64; 7])> = if let Some(map) = &map
-            && resolution_wh.len() > 1
-        {
-            match map.reanchor(&published) {
-                Ok(anchored) => published.iter().map(|&(t, _)| t).zip(anchored).collect(),
-                Err(_) => published.clone(),
-            }
-        } else {
-            published.clone()
-        };
-        (finish_map_s, gba, rows)
-    };
-    #[cfg(not(feature = "backend"))]
-    let (finish_map_s, gba, final_rows) = (0.0_f64, None, published.clone());
-
+    let finished = run.finish(true)?;
+    let final_rows: Vec<(i64, [f64; 7])> = run
+        .published
+        .iter()
+        .map(|&(t_ns, _)| t_ns)
+        .zip(finished.final_poses.iter().copied())
+        .collect();
     viz.final_trajectory(&final_rows);
     std::fs::write(out_csv, trajectory_csv(final_rows))
         .map_err(|e| format!("{}: {e}", out_csv.display()))?;
 
-    let e2e_wall_s = wall_s + finish_map_s;
-    let fps = processed as f64 / wall_s.max(1e-9);
-    let e2e_fps = processed as f64 / e2e_wall_s.max(1e-9);
-    let track_q = Quantiles::of(&track_ms_samples);
-    let first_track_s = published
-        .first()
-        .zip(frame_t_ns.first())
-        .map(|((t, _), t0)| (t - t0) as f64 / 1e9);
+    let report = IosReplayReport::from_run(&run, &finished, backend, threads, fetch_s, pace_fps);
     set_catalog_status(|s| {
         s.state = CatalogState::Done;
-        s.frames = processed;
-        s.tracked = published.len();
-        s.wall_s = wall_s;
-        s.finish_map_s = finish_map_s;
-        s.fps = fps;
-        s.e2e_fps = e2e_fps;
-        if let Some(q) = track_q {
+        s.frames = report.processed_frames;
+        s.tracked = report.tracked;
+        s.wall_s = report.wall_s;
+        s.finish_map_s = report.finish_map_s;
+        s.fps = report.fps;
+        s.e2e_fps = report.e2e_fps;
+        if let Some(q) = report.track_ms {
             s.track_ms_p50 = q.p50;
             s.track_ms_p95 = q.p95;
         }
     });
-    Ok(IosReplayReport {
-        segment_id,
-        lane: backend.name(),
-        adapter,
-        threads: threads.max(1),
-        framesets,
-        processed_frames: processed,
-        tracked: published.len(),
-        clip_duration_s,
-        catalog_fetch_s: fetch_s,
-        io_read_s: input.pixels.read_s(),
-        setup_s,
-        first_frame_t_ns: frame_t_ns.first().copied(),
-        first_tracking_t_ns: published.first().map(|p| p.0),
-        first_track_s,
-        resets,
-        wall_s,
-        total_wall_s: setup_s + wall_s,
-        fps,
-        real_time_factor: if wall_s > 0.0 {
-            clip_duration_s / wall_s
-        } else {
-            0.0
-        },
-        wall_ms_per_frameset: wall_s * 1e3 / processed.max(1) as f64,
-        track_ms: track_q,
-        frontend_ms: None,
-        timing: empty_timing(backend, processed),
-        pace_fps,
-        finish_map_s,
-        e2e_wall_s,
-        e2e_fps,
-        e2e_real_time_factor: if e2e_wall_s > 0.0 {
-            clip_duration_s / e2e_wall_s
-        } else {
-            0.0
-        },
-        gba,
-    })
+    Ok(report)
 }
 
 #[unsafe(no_mangle)]
