@@ -5,7 +5,7 @@ use burn::{
     tensor::{Device, Int, TensorData},
 };
 
-use super::{CTRL_GRID, FLAT_GRID};
+use super::{CTRL_GRID, FLAT_GRID, RIM_KNOTS};
 
 /// Precomputed spatial coordinate and separable interpolation grids for `[h, w]`.
 #[derive(Clone)]
@@ -15,8 +15,8 @@ pub(super) struct SpatialCache {
     /// `[1, w, 1]` and `[h, 1, 1]` normalized by `max(w, h)` (PPISP convention).
     pub(super) u_grid: Tensor<3>,
     pub(super) v_grid: Tensor<3>,
-    /// Outer-half normalized radius `t = clamp((rho - 0.5) / 0.5, 0, 1)` of shape `[h, w, 1]`.
-    pub(super) t_outer: Tensor<3>,
+    /// ReLU(t - k/K) depends only on the camera and resolution.
+    pub(super) rim_hinges: [Tensor<3>; RIM_KNOTS],
     /// Binary outer-half mask `(rho > 0.5)` of shape `[h, w, 1]`.
     pub(super) outer_mask: Tensor<3>,
     /// Separable bilinear upsampling matrices `[h, FLAT_GRID]` and `[FLAT_GRID, w]`.
@@ -74,7 +74,9 @@ impl SpatialCache {
             w,
             u_grid,
             v_grid,
-            t_outer,
+            rim_hinges: std::array::from_fn(|k| {
+                (t_outer.clone() - k as f32 / RIM_KNOTS as f32).clamp_min(0.0)
+            }),
             outer_mask,
             flat_wy,
             flat_wx,

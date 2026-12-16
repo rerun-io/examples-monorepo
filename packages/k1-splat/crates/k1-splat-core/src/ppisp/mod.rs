@@ -304,7 +304,6 @@ impl PpispModel {
         if self.cfg.rim_falloff {
             let knots = param1(&self.rim_knots);
             let flat = param2(&self.flat_grid);
-            let t_outer = lift3(&cache.t_outer);
             let outer_mask = lift3(&cache.outer_mask);
             let wy = lift2(&cache.flat_wy);
             let wx = lift2(&cache.flat_wx);
@@ -314,8 +313,7 @@ impl PpispModel {
             let deltas = stable_softplus(knots);
             let mut log_w = Tensor::<3>::zeros([cache.h, cache.w, 1], &device);
             for k in 0..RIM_KNOTS {
-                let knot_t = k as f32 / RIM_KNOTS as f32;
-                let hinge = (t_outer.clone() - knot_t).clamp_min(0.0);
+                let hinge = lift3(&cache.rim_hinges[k]);
                 let dk = deltas.clone().slice([k..k + 1]).reshape([1, 1, 1]);
                 log_w = log_w - hinge * dk;
             }
@@ -442,6 +440,18 @@ impl PpispModel {
         (y.log() * gamma).exp().clamp(0.0, 1.0)
     }
 
+    pub(crate) fn cached_gain(&mut self, h: usize, w: usize, device: &Device) -> Tensor<3> {
+        if let Some((ch, cw, gain)) = &self.cached_vw
+            && (*ch, *cw) == (h, w)
+        {
+            return gain.clone();
+        }
+        let cache = self.ensure_spatial(h, w, device);
+        let gain = self.compute_vw(&cache, false);
+        self.cached_vw = Some((h, w, gain.clone()));
+        gain
+    }
+
     /// Forward pass during training with optional cached camera-fixed attenuation (`V_c * W`).
     pub fn apply_to_render_cached(
         &mut self,
@@ -465,19 +475,11 @@ impl PpispModel {
 
         // 2. Per-camera chromatic vignetting + GOFish wide-angle rim falloff
         if self.cfg.vignette || self.cfg.rim_falloff {
-            let cache = self.ensure_spatial(h, w, &rgb.device());
             let vw = if update_spatial {
+                let cache = self.ensure_spatial(h, w, &rgb.device());
                 self.compute_vw(&cache, true)
             } else {
-                let det = match &self.cached_vw {
-                    Some((ch, cw, t)) if *ch == h && *cw == w => t.clone(),
-                    _ => {
-                        let t = self.compute_vw(&cache, false);
-                        self.cached_vw = Some((h, w, t.clone()));
-                        t
-                    }
-                };
-                det.autodiff()
+                self.cached_gain(h, w, &rgb.device()).autodiff()
             };
             rgb = rgb * vw;
         }
@@ -557,6 +559,16 @@ impl PpispModel {
 
     /// PPISP + GOFish physical regularization losses (exact weights from `PPISPConfig` & GOFish A.4).
     pub fn regularization_loss_active(&self, active_views: usize) -> Option<Tensor<1>> {
+        self.regularization_for_step(active_views, true)
+    }
+
+    // Regularizing detached spatial parameters would still feed Adam and
+    // invalidate the gain cache on every step.
+    pub(crate) fn regularization_for_step(
+        &self,
+        active_views: usize,
+        update_spatial: bool,
+    ) -> Option<Tensor<1>> {
         let n = active_views.clamp(1, self.views);
         let mut total: Option<Tensor<1>> = None;
         let mut add = |term: Tensor<1>| {
@@ -571,7 +583,7 @@ impl PpispModel {
             // Zero-mean exposure anchor + gentle L2 drift damping
             add(e.clone().mean().square() * 1.0 + e.square().mean() * 0.002);
         }
-        if self.cfg.vignette {
+        if update_spatial && self.cfg.vignette {
             let centers = self.vignetting.clone().slice(s![.., 0..2]);
             let alphas = self.vignetting.clone().slice(s![.., 2..5]);
             let l_center = centers.square().mean() * 0.02;
@@ -580,7 +592,7 @@ impl PpispModel {
             let l_nonpos = alphas.clamp_min(0.0).square().mean() * 0.01;
             add(l_center + l_chan + l_nonpos);
         }
-        if self.cfg.rim_falloff {
+        if update_spatial && self.cfg.rim_falloff {
             // Smoothness weight 1e-4 on radial knots and 2D flat field (GOFish Appendix A.4)
             let k = stable_softplus(self.rim_knots.clone());
             let dk = k.clone().slice([1..RIM_KNOTS]) - k.slice([0..RIM_KNOTS - 1]);

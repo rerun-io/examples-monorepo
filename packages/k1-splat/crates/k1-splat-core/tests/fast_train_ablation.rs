@@ -44,7 +44,7 @@ fn seed(m: &DatasetManifest, frames: &[LoadedFrame], device: &Device) -> Splats 
             .filter(|(_, z)| (0.2..15.).contains(*z))
             .collect();
         let take = N / frames.len() + usize::from(index < N % frames.len());
-        valid.partial_shuffle(&mut rng, take);
+        let _ = valid.partial_shuffle(&mut rng, take);
         for &(i, &z) in &valid[valid.len() - take..] {
             let x = (i % f.width as usize) as f32 + 0.5;
             let y = (i / f.width as usize) as f32 + 0.5;
