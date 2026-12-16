@@ -461,7 +461,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     /// one camera.
     fn forward_vector_2d(&self, frame_id: FrameId) -> Result<(S, S), EstimatorError> {
         let t_w_i: Se3<S> = self.keyframe_pose(frame_id)?;
-        let t_w_c0: Se3<S> = t_w_i * self.ba.calib.t_i_c[0];
+        let t_w_c0: Se3<S> = t_w_i * *self.ba.extrinsic(crate::types::TimeCamId::new(frame_id, 0))?;
         let fwd: Vector3<S> = t_w_c0.rotation * Vector3::new(S::zero(), S::zero(), S::one());
         Ok((fwd[0], fwd[1]))
     }

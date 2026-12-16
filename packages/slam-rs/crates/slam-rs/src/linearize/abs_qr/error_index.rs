@@ -171,9 +171,9 @@ impl<S: Scalar> ErrorIndex<S> {
                     _ if host.tcid_h == *tcid_t => Matrix4::identity(),
                     (Some(h), Some(t)) => kornia_staging_slam::factors::compute_rel_pose(
                         &poses[h]?,
-                        &estimator.calib.t_i_c[host.tcid_h.cam_id],
+                        estimator.extrinsic(host.tcid_h)?,
                         &poses[t]?,
-                        &estimator.calib.t_i_c[tcid_t.cam_id],
+                        estimator.extrinsic(*tcid_t)?,
                         None,
                         None,
                     )

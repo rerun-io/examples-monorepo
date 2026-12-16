@@ -517,6 +517,31 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         &self.imu_meas
     }
 
+    /// Record per-frame camera-to-IMU extrinsics (`T_i_c`) for an articulated rig.
+    ///
+    /// Frames without an entry fall back to `calibration.t_i_c`. Marginalization prunes entries
+    /// once a frame leaves the sliding window.
+    pub fn set_frame_extrinsics(
+        &mut self,
+        t_ns: FrameId,
+        t_i_c: &[Se3<S>],
+    ) -> Result<(), EstimatorError> {
+        let expected = self.ba.calib.t_i_c.len();
+        if t_i_c.len() != expected {
+            return Err(EstimatorError::CameraCountMismatch {
+                expected,
+                actual: t_i_c.len(),
+            });
+        }
+        self.ba.frame_t_i_c.insert(t_ns, t_i_c.to_vec());
+        Ok(())
+    }
+
+    /// Number of active per-frame extrinsic entries currently held in the sliding window.
+    pub fn frame_extrinsics_len(&self) -> usize {
+        self.ba.frame_t_i_c.len()
+    }
+
     /// Process one frameset synchronously.
     /// Initialize from the first accelerometer sample only when the first
     /// keyframe hosts at least ten stereo landmarks; otherwise consume the
@@ -626,6 +651,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                     // takes the measured acceleration onto +Z.
                     let initial_pose = Se3::new(gravity_from_first_accel(&accel), Vector3::zeros());
                     if self.count_initial_landmarks(&frame, initial_pose)? < MIN_LANDMARK_SUPPORT {
+                        self.ba.frame_t_i_c.remove(&frame.t_ns);
                         self.frame_count += 1;
                         self.prev_frame = Some(frame);
                         return Ok(FramePhase::Done(FrameOutcome::NoVisualFeatures));

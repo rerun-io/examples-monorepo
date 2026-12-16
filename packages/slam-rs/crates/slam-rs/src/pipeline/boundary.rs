@@ -288,6 +288,12 @@ pub enum VioError {
         /// Bytes actually supplied.
         len: usize,
     },
+    /// A per-frame extrinsic has a non-finite component.
+    #[error("camera {camera}: per-frame extrinsic has a non-finite component")]
+    NonFiniteExtrinsic {
+        /// Index of the offending camera.
+        camera: usize,
+    },
     /// The frontend refused the configuration, the rig or a frame.
     #[error("frontend: {0}")]
     Frontend(#[from] frontend::flow::FrontendError),

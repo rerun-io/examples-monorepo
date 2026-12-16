@@ -144,6 +144,10 @@ pub struct BundleAdjustmentBase<S: Scalar> {
     pub huber_thresh: S,
     /// The rig calibration.
     pub calib: Calibration<S>,
+    /// Optional per-frame camera-to-IMU extrinsics (`frame_id -> T_i_c` per camera) for
+    /// articulated rigs such as a pan/tilt stereo head above a body-mounted IMU. Empty on rigid
+    /// rigs, where [`Self::extrinsic`] falls through to `calib.t_i_c`.
+    pub frame_t_i_c: BTreeMap<FrameId, Vec<Se3<S>>>,
     /// Projection models resolved once when the window is built.
     ///
     /// Resolving [`crate::calib::BasaltCamera`] into [`SlamCamera`] rejects unsupported
@@ -166,6 +170,7 @@ impl<S: Scalar> BundleAdjustmentBase<S> {
             obs_std_dev,
             huber_thresh,
             calib,
+            frame_t_i_c: BTreeMap::new(),
             cameras,
         })
     }
@@ -188,17 +193,29 @@ impl<S: Scalar> BundleAdjustmentBase<S> {
         }
     }
 
+    /// The camera-to-IMU transform for one `(frame_id, cam_id)` image.
+    ///
+    /// Returns the per-frame override when present in [`Self::frame_t_i_c`], falling back to the
+    /// static calibration [`Calibration::t_i_c`].
+    #[inline]
+    pub fn extrinsic(&self, tcid: TimeCamId) -> Result<&Se3<S>, BaError> {
+        let slice: &[Se3<S>] = if self.frame_t_i_c.is_empty() {
+            &self.calib.t_i_c
+        } else {
+            self.frame_t_i_c
+                .get(&tcid.frame_id)
+                .map_or(self.calib.t_i_c.as_slice(), Vec::as_slice)
+        };
+        slice.get(tcid.cam_id).ok_or(BaError::UnknownCamera {
+            cam_id: tcid.cam_id,
+            camera_count: self.cameras.len(),
+        })
+    }
+
     /// The camera-to-IMU transform and the projection model of one image.
     fn camera_of(&self, tcid: TimeCamId) -> Result<(&Se3<S>, &SlamCamera<S>), BaError> {
         let camera_count: usize = self.cameras.len();
-        let t_i_c: &Se3<S> = self
-            .calib
-            .t_i_c
-            .get(tcid.cam_id)
-            .ok_or(BaError::UnknownCamera {
-                cam_id: tcid.cam_id,
-                camera_count,
-            })?;
+        let t_i_c: &Se3<S> = self.extrinsic(tcid)?;
         let cam: &SlamCamera<S> = self
             .cameras
             .get(tcid.cam_id)

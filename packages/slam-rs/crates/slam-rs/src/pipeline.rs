@@ -817,6 +817,25 @@ impl<S: Scalar> Vio<S> {
         self.prepare_track(t_ns, images)?.finish()
     }
 
+    /// Track a frameset with per-frame camera-to-IMU extrinsics (`T_i_c`, one per camera).
+    ///
+    /// Intended for articulated rigs (such as a stereo head on pan/tilt joints above a
+    /// body-mounted IMU). Each frame's extrinsics stay attached to its window pose/state until
+    /// marginalized, and drive temporal KLT warp prediction across head motion.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::track`], plus [`VioError::CameraCountMismatch`] or
+    /// [`VioError::NonFiniteExtrinsic`] if `t_i_c` does not match the rig.
+    pub fn track_with_extrinsics(
+        &mut self,
+        t_ns: i64,
+        images: &[ImageView<'_>],
+        t_i_c: &[crate::lie::Se3<f64>],
+    ) -> Result<VioResult, VioError> {
+        self.track_frameset_with_extrinsics(Frameset::borrowed(t_ns, images), None, Some(t_i_c))
+    }
+
     /// Track this frame and prepare the next frame's pixels. With IMU coverage
     /// through the hint, GPU KLT also uses the updated state and scene depth.
     ///
@@ -860,6 +879,15 @@ impl<S: Scalar> Vio<S> {
         current: Frameset<'_, '_>,
         lookahead: Option<Frameset<'_, '_>>,
     ) -> Result<VioResult, VioError> {
+        self.track_frameset_with_extrinsics(current, lookahead, None)
+    }
+
+    pub(crate) fn track_frameset_with_extrinsics(
+        &mut self,
+        current: Frameset<'_, '_>,
+        lookahead: Option<Frameset<'_, '_>>,
+        extrinsics: Option<&[crate::lie::Se3<f64>]>,
+    ) -> Result<VioResult, VioError> {
         if let Some(next) = lookahead {
             self.validate_frameset(next)?;
             if next.t_ns <= current.t_ns {
@@ -870,7 +898,7 @@ impl<S: Scalar> Vio<S> {
                 .into());
             }
         }
-        let (prepared, overlap) = self.prepare_track_for(current, lookahead)?;
+        let (prepared, overlap) = self.prepare_track_for(current, lookahead, extrinsics)?;
         prepared.finish_with(overlap)
     }
 
@@ -887,7 +915,7 @@ impl<S: Scalar> Vio<S> {
         t_ns: i64,
         images: &[ImageView<'_>],
     ) -> Result<PreparedTrack<'_, S>, VioError> {
-        let (prepared, _) = self.prepare_track_for(Frameset::borrowed(t_ns, images), None)?;
+        let (prepared, _) = self.prepare_track_for(Frameset::borrowed(t_ns, images), None, None)?;
         if prepared.prediction.is_some() {
             prepared.vio.frontend.discard_lookahead();
         }
@@ -898,7 +926,25 @@ impl<S: Scalar> Vio<S> {
         &mut self,
         current: Frameset<'_, '_>,
         lookahead: Option<Frameset<'a, 'b>>,
+        extrinsics: Option<&[crate::lie::Se3<f64>]>,
     ) -> Result<(PreparedTrack<'_, S>, Overlap<'a, 'b>), VioError> {
+        if let Some(ext) = extrinsics {
+            if ext.len() != self.camera_count {
+                return Err(VioError::CameraCountMismatch {
+                    expected: self.camera_count,
+                    actual: ext.len(),
+                });
+            }
+            for (camera, pose) in ext.iter().enumerate() {
+                let q = pose.rotation.quaternion_xyzw();
+                let t = pose.translation;
+                if !q.iter().all(|v| v.is_finite())
+                    || !t.as_slice().iter().all(|v| v.is_finite())
+                {
+                    return Err(VioError::NonFiniteExtrinsic { camera });
+                }
+            }
+        }
         // Every refusal is decided here, before **any** mutation, and the
         // coverage test is one of them. Everything below moves the pipeline
         // forward irreversibly — the frontend's own preintegrator eats its
@@ -922,6 +968,16 @@ impl<S: Scalar> Vio<S> {
                 },
                 Overlap::None,
             ));
+        }
+
+        if let Some(ext) = extrinsics {
+            let ext_f32: Vec<crate::lie::Se3<f32>> =
+                ext.iter().map(crate::lie::Se3::cast).collect();
+            self.frontend.set_frame_extrinsics(Some(&ext_f32));
+            let ext_s: Vec<crate::lie::Se3<S>> = ext.iter().map(crate::lie::Se3::cast).collect();
+            self.estimator.set_frame_extrinsics(current.t_ns, &ext_s)?;
+        } else {
+            self.frontend.set_frame_extrinsics(None);
         }
 
         // Before the first estimated state, both prediction poses are identity.

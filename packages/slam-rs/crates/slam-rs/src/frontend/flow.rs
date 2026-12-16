@@ -96,6 +96,9 @@ pub struct FrameToFrameOpticalFlow<
     config: VioConfig,
     options: FrontendOptions,
     calib: Calibration<f32>,
+    /// Previous and current per-frame `T_i_c` overrides for articulated rigs (`None` on rigid rigs).
+    prev_t_i_c: Option<Vec<Se3<f32>>>,
+    curr_t_i_c: Option<Vec<Se3<f32>>>,
     cameras: Vec<RigCamera<f32>>,
     /// `E`, one 4x4 essential matrix per camera.
     essential: Vec<Matrix4<f32>>,
@@ -518,6 +521,8 @@ impl<
             config,
             options,
             calib,
+            prev_t_i_c: None,
+            curr_t_i_c: None,
             cameras,
             essential,
             matched,
@@ -701,6 +706,16 @@ impl<
     /// `depth_guess`: the estimator's average scene depth.
     pub fn set_depth_guess(&mut self, depth: f32) {
         self.depth_guess = depth;
+    }
+
+    /// Update per-frame camera-to-IMU extrinsics for temporal KLT prediction on articulated rigs.
+    pub(crate) fn set_frame_extrinsics(&mut self, t_i_c: Option<&[Se3<f32>]>) {
+        if let Some(ext) = t_i_c {
+            self.prev_t_i_c = self.curr_t_i_c.take().or_else(|| Some(ext.to_vec()));
+            self.curr_t_i_c = Some(ext.to_vec());
+        } else if self.curr_t_i_c.is_some() {
+            self.prev_t_i_c = self.curr_t_i_c.take();
+        }
     }
 
     /// Everything a frameset must be before [`Self::process_frame`] touches

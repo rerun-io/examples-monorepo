@@ -50,6 +50,7 @@ pub(super) fn load(request: &CatalogRequest) -> Result<ReplayInput> {
         calibration: read.calibration,
         imu: read.imu,
         pixels: PixelSource::Memory(pixels),
+        frame_extrinsics: None,
     })
 }
 

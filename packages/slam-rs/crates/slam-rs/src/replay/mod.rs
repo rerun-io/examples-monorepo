@@ -322,6 +322,74 @@ pub struct ReplayInput {
     pub calibration: Calibration<f64>,
     pub imu: Vec<ImuRow>,
     pub pixels: PixelSource,
+    /// Optional per-frameset camera-to-IMU extrinsics (`T_i_c`, `framesets x num_cameras`) for
+    /// articulated rigs. `None` uses the static `calibration.t_i_c`.
+    pub frame_extrinsics: Option<Vec<Vec<crate::lie::Se3<f64>>>>,
+}
+
+/// Parse per-frameset camera-to-IMU extrinsics from CSV:
+/// `#t_ns,cam_idx,px,py,pz,qx,qy,qz,qw` (one row per `(frame_t_ns, cam_idx)`).
+pub fn read_frame_extrinsics(
+    path: &Path,
+    frame_t_ns: &[i64],
+    num_cameras: usize,
+) -> Result<Vec<Vec<crate::lie::Se3<f64>>>, String> {
+    let text = read_text(path)?;
+    let mut by_t: HashMap<i64, Vec<Option<crate::lie::Se3<f64>>>> =
+        HashMap::with_capacity(frame_t_ns.len());
+    for (line_no, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+        if fields.len() < 9 {
+            return Err(format!("{}:{}: expected 9 fields", path.display(), line_no + 1));
+        }
+        let t_ns: i64 = fields[0]
+            .parse()
+            .map_err(|_| format!("{}:{}: bad t_ns", path.display(), line_no + 1))?;
+        let cam: usize = fields[1]
+            .parse()
+            .map_err(|_| format!("{}:{}: bad cam_idx", path.display(), line_no + 1))?;
+        if cam >= num_cameras {
+            return Err(format!(
+                "{}:{}: cam_idx {cam} >= {num_cameras}",
+                path.display(),
+                line_no + 1
+            ));
+        }
+        let mut v = [0.0f64; 7];
+        for (dst, s) in v.iter_mut().zip(&fields[2..9]) {
+            *dst = s
+                .parse()
+                .map_err(|_| format!("{}:{}: bad float {s:?}", path.display(), line_no + 1))?;
+        }
+        let pose = crate::pose_from_xyzw(&v)
+            .ok_or_else(|| format!("{}:{}: invalid quaternion", path.display(), line_no + 1))?;
+        by_t.entry(t_ns)
+            .or_insert_with(|| vec![None; num_cameras])[cam] = Some(pose);
+    }
+    let mut out = Vec::with_capacity(frame_t_ns.len());
+    for (frame, &t_ns) in frame_t_ns.iter().enumerate() {
+        let cams = by_t
+            .remove(&t_ns)
+            .ok_or_else(|| format!("{}: missing frame {frame} (t_ns={t_ns})", path.display()))?;
+        let row: Vec<crate::lie::Se3<f64>> = cams
+            .into_iter()
+            .enumerate()
+            .map(|(cam, p)| {
+                p.ok_or_else(|| {
+                    format!(
+                        "{}: missing cam {cam} for frame {frame} (t_ns={t_ns})",
+                        path.display()
+                    )
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        out.push(row);
+    }
+    Ok(out)
 }
 
 pub fn load_clip(
@@ -405,6 +473,7 @@ pub fn load_clip(
         calibration,
         imu,
         pixels,
+        frame_extrinsics: None,
     })
 }
 
@@ -588,6 +657,7 @@ pub fn run_replay(
         calibration,
         imu,
         pixels,
+        frame_extrinsics,
     } = input;
     let mut pixels = ReplayPixels::from_source(pixels);
     let recovery = (clip.num_cameras == 1).then(|| MonoRecovery::for_config(&config));
@@ -662,7 +732,10 @@ pub fn run_replay(
         let lookahead_ready = pace_period_s.is_none_or(|p| {
             Instant::now() >= started + Duration::from_secs_f64((frame + 1) as f64 * p)
         });
-        let gpu_hint = options.backend == Backend::Gpu && frame + 1 < framesets && lookahead_ready;
+        let gpu_hint = frame_extrinsics.is_none()
+            && options.backend == Backend::Gpu
+            && frame + 1 < framesets
+            && lookahead_ready;
         feed_imu_through(
             &imu,
             &mut cursor,
@@ -693,18 +766,22 @@ pub fn run_replay(
             .as_ref()
             .map(|bytes| slice_views(&clip.resolution_wh, bytes))
             .unwrap_or_default();
-        let lookahead = (!next_views.is_empty()).then(|| {
+        let lookahead = (!next_views.is_empty() && frame_extrinsics.is_none()).then(|| {
             crate::pipeline::Frameset::with_owner(
                 clip.frame_t_ns[frame + 1],
                 next_views.as_slice(),
                 next_bytes.as_ref(),
             )
         });
+        let ext = frame_extrinsics
+            .as_deref()
+            .map(|all| all[frame].as_slice());
         let call = Instant::now();
         let mut result: VioResult = vio
-            .track_frameset(
+            .track_frameset_with_extrinsics(
                 crate::pipeline::Frameset::with_owner(t_ns, &views, Some(&cur_bytes)),
                 lookahead,
+                ext,
             )
             .map_err(|error| format!("frameset {frame}: {error}"))?;
         if publisher.publish(&mut result, true).is_some() {
