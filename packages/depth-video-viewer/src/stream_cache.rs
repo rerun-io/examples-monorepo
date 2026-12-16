@@ -118,7 +118,7 @@ impl StreamCache {
         if self
             .streams
             .get(&key)
-            .is_some_and(|s| s.decoder.codec != codec)
+            .is_some_and(|s| s.decoder.codec() != codec)
         {
             self.streams.remove(&key);
         }
@@ -334,7 +334,7 @@ impl re_viewer::external::re_viewer_context::Cache for StreamCache {
                     max_t = Some(max_t.map_or(key.0, |prev| prev.max(key.0)));
                     if batch
                         .first()
-                        .is_some_and(|s| is_keyframe(stream.decoder.codec, &s.0.0))
+                        .is_some_and(|s| is_keyframe(stream.decoder.codec(), &s.0.0))
                     {
                         added_kf.push(key);
                     }

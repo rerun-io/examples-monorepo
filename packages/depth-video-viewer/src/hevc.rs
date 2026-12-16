@@ -44,7 +44,7 @@ impl HevcDecoder {
 
     #[cfg(test)]
     pub fn pid(&self) -> Option<u32> {
-        self.session.as_ref()?.child.as_ref().map(Child::id)
+        self.session.as_ref()?.child.id()
     }
 
     pub fn decode<K, D: AsRef<[u8]>>(
@@ -53,17 +53,17 @@ impl HevcDecoder {
         restart: bool,
     ) -> Result<LumaFrame, DecodeError> {
         re_tracing::profile_function!();
-        let (mut sps_changed, mut first_idr) = (false, false);
-        for (i, sample) in samples.iter().enumerate() {
-            let (changed, is_idr) = inspect_unit(sample.data.as_ref(), &mut self.checked_sps)?;
-            sps_changed |= changed;
-            if i == 0 {
-                first_idr = is_idr;
-            }
+        let mut infos = samples
+            .iter()
+            .map(|s| inspect_unit(s.data.as_ref(), &mut self.checked_sps));
+        let first = infos.next().ok_or_else(bad_y4m)??;
+        let mut sps_changed = first.sps_changed;
+        for info in infos {
+            sps_changed |= info?.sps_changed;
         }
         // A new SPS may change dimensions or pixel format, which Y4M declares only once per stream.
         // Non-IDR IRAPs (CRA/BLA) need a clean decoder so leading pictures cannot reference old DPB entries.
-        if sps_changed || (restart && !first_idr) {
+        if sps_changed || (restart && !first.idr) {
             self.session = None;
         }
         let reused = self.session.is_some();
@@ -78,31 +78,24 @@ impl HevcDecoder {
         &mut self,
         samples: &[Sample<K, D>],
     ) -> Result<LumaFrame, DecodeError> {
-        if self.session.is_none() {
-            self.session = Some(Session::spawn_ffmpeg()?);
+        let mut session = if let Some(session) = self.session.take() {
+            session
+        } else {
+            let session = Session::spawn_ffmpeg()?;
             #[cfg(test)]
             {
                 self.spawns += 1;
             }
-        }
+            session
+        };
         let mut last = None;
         for sample in samples {
-            let res = self
-                .session
-                .as_mut()
-                .expect("session spawned above")
-                .decode_unit(sample.data.as_ref(), DECODE_TIMEOUT);
-            match res {
+            match session.decode_unit(sample.data.as_ref(), DECODE_TIMEOUT) {
                 Ok(frame) => last = Some(frame),
-                Err(err) => {
-                    return Err(self
-                        .session
-                        .take()
-                        .expect("session spawned above")
-                        .finish_err(err));
-                }
+                Err(err) => return Err(session.finish_err(err)),
             }
         }
+        self.session = Some(session);
         last.ok_or_else(bad_y4m)
     }
 }
@@ -207,16 +200,16 @@ fn read_y4m_stream(
             return Err(bad_y4m());
         }
         let mut luma = vec![0_u8; fmt.luma_bytes];
+        // A short read means ffmpeg died mid-frame; returning quietly lets `ChildFailed` report
+        // ffmpeg's stderr instead of replacing it with a bare unexpected-EOF error.
         if reader.read_exact(&mut luma).is_err() {
             return Ok(());
         }
-        if io::copy(
+        let n = io::copy(
             &mut reader.by_ref().take(fmt.uv_bytes as u64),
             &mut io::sink(),
-        )
-        .ok()
-            != Some(fmt.uv_bytes as u64)
-        {
+        )?;
+        if n != fmt.uv_bytes as u64 {
             return Ok(());
         }
         let frame = LumaFrame {
@@ -252,34 +245,52 @@ fn read_stderr_stream(
     diag
 }
 
-#[cfg(test)]
-thread_local! {
-    static FAIL_SPAWN_AT: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
-    static LAST_PID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
+/// Owns a spawned child process and guarantees kill + reap on drop, even if pipe thread setup fails.
+struct ChildGuard(Option<Child>);
 
-fn spawn_pipe<T: Send + 'static>(
-    #[cfg_attr(not(test), expect(unused_variables))] index: u8,
-    name: &'static str,
-    f: impl FnOnce() -> T + Send + 'static,
-) -> io::Result<JoinHandle<T>> {
-    #[cfg(test)]
-    if FAIL_SPAWN_AT.get() == Some(index) {
-        return Err(io::Error::other(format!(
-            "injected pipe spawn failure #{index}"
-        )));
+impl ChildGuard {
+    const fn new(child: Child) -> Self {
+        Self(Some(child))
     }
-    std::thread::Builder::new().name(name.into()).spawn(f)
+
+    #[cfg(test)]
+    fn id(&self) -> Option<u32> {
+        self.0.as_ref().map(Child::id)
+    }
+
+    fn wait_or_kill(mut self, grace: Duration) -> Option<std::process::ExitStatus> {
+        let mut child = self.0.take()?;
+        let start = Instant::now();
+        while start.elapsed() < grace {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                Err(_) => break,
+            }
+        }
+        drop(child.kill());
+        child.wait().ok()
+    }
 }
 
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            drop(child.kill());
+            drop(child.wait());
+        }
+    }
+}
+
+// Field drop order matters: close the channels first so pipe threads unblock, then reap `child`.
 struct Session {
-    child: Option<Child>,
-    write_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    write_tx: mpsc::SyncSender<Vec<u8>>,
     // `mpsc::Receiver` is `!Sync`, while `StreamCache` must be `Sync`; `get_mut` avoids locking.
-    frame_rx: Option<Mutex<mpsc::Receiver<Result<LumaFrame, StreamError>>>>,
-    writer: Option<JoinHandle<()>>,
-    reader: Option<JoinHandle<()>>,
-    stderr_thread: Option<JoinHandle<Vec<u8>>>,
+    frame_rx: Mutex<mpsc::Receiver<Result<LumaFrame, StreamError>>>,
+    child: ChildGuard,
+    writer: JoinHandle<()>,
+    reader: JoinHandle<()>,
+    stderr_thread: JoinHandle<Vec<u8>>,
 }
 
 impl Session {
@@ -303,52 +314,49 @@ impl Session {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        #[cfg(test)]
-        LAST_PID.set(child.id());
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
+        let child = ChildGuard::new(child);
         let (write_tx, write_rx) = mpsc::sync_channel::<Vec<u8>>(1);
         let (frame_tx, frame_rx) = mpsc::sync_channel::<Result<LumaFrame, StreamError>>(1);
         let abort_tx = frame_tx.clone();
-        // Construct `Self` before spawning threads so `Drop` always kills and reaps the child on error.
-        let mut session = Self {
-            child: Some(child),
-            write_tx: Some(write_tx),
-            frame_rx: Some(Mutex::new(frame_rx)),
-            writer: None,
-            reader: None,
-            stderr_thread: None,
-        };
-        session.writer = Some(spawn_pipe(0, "depth-hevc-stdin", move || {
-            while let Ok(buf) = write_rx.recv() {
-                if stdin.write_all(&buf).is_err() || stdin.flush().is_err() {
-                    break;
+        let writer = std::thread::Builder::new()
+            .name("depth-hevc-stdin".into())
+            .spawn(move || {
+                while let Ok(buf) = write_rx.recv() {
+                    if stdin.write_all(&buf).is_err() || stdin.flush().is_err() {
+                        break;
+                    }
                 }
-            }
-        })?);
-        session.reader = Some(spawn_pipe(1, "depth-hevc-stdout", move || {
-            let mut reader = BufReader::new(stdout);
-            if let Err(err) = read_y4m_stream(&mut reader, &frame_tx) {
-                drop(frame_tx.send(Err(StreamError::Protocol(err))));
-            }
-        })?);
-        session.stderr_thread = Some(spawn_pipe(2, "depth-hevc-stderr", move || {
-            read_stderr_stream(stderr, &abort_tx)
-        })?);
-        Ok(session)
+            })?;
+        let reader = std::thread::Builder::new()
+            .name("depth-hevc-stdout".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                if let Err(err) = read_y4m_stream(&mut reader, &frame_tx) {
+                    drop(frame_tx.send(Err(StreamError::Protocol(err))));
+                }
+            })?;
+        let stderr_thread = std::thread::Builder::new()
+            .name("depth-hevc-stderr".into())
+            .spawn(move || read_stderr_stream(stderr, &abort_tx))?;
+        Ok(Self {
+            write_tx,
+            frame_rx: Mutex::new(frame_rx),
+            child,
+            writer,
+            reader,
+            stderr_thread,
+        })
     }
 
     fn decode_unit(&mut self, unit: &[u8], timeout: Duration) -> Result<LumaFrame, StreamError> {
         re_tracing::profile_function!();
-        drop(
-            self.write_tx
-                .as_ref()
-                .expect("active writer")
-                .send([unit, &FLUSH_AUD].concat()),
-        );
-        let frame_rx = self.frame_rx.as_mut().expect("active reader").get_mut();
-        match frame_rx.recv_timeout(timeout) {
+        if self.write_tx.send([unit, &FLUSH_AUD].concat()).is_err() {
+            return Err(StreamError::ChildFailed);
+        }
+        match self.frame_rx.get_mut().recv_timeout(timeout) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(StreamError::Protocol(
                 DecodeError::Ffmpeg("decode timed out".into()),
@@ -357,7 +365,7 @@ impl Session {
         }
     }
 
-    fn finish_err(mut self, err: StreamError) -> DecodeError {
+    fn finish_err(self, err: StreamError) -> DecodeError {
         match err {
             StreamError::Protocol(err) => err,
             StreamError::ChildFailed => {
@@ -373,39 +381,31 @@ impl Session {
         }
     }
 
-    fn close(&mut self, grace: Duration) -> (Option<std::process::ExitStatus>, Vec<u8>) {
-        self.write_tx = None;
-        self.frame_rx = None;
-        let status = self.child.take().and_then(|mut child| {
-            let start = Instant::now();
-            while start.elapsed() < grace {
-                match child.try_wait() {
-                    Ok(Some(status)) => return Some(status),
-                    Ok(None) => std::thread::sleep(Duration::from_millis(1)),
-                    Err(_) => break,
-                }
-            }
-            drop(child.kill());
-            child.wait().ok()
-        });
-        let _ = self.writer.take().map(JoinHandle::join);
-        let _ = self.reader.take().map(JoinHandle::join);
-        let diag = self
-            .stderr_thread
-            .take()
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
+    fn close(self, grace: Duration) -> (Option<std::process::ExitStatus>, Vec<u8>) {
+        let Self {
+            write_tx,
+            frame_rx,
+            child,
+            writer,
+            reader,
+            stderr_thread,
+        } = self;
+        drop(write_tx);
+        drop(frame_rx);
+        let status = child.wait_or_kill(grace);
+        drop(writer.join());
+        drop(reader.join());
+        let diag = stderr_thread.join().unwrap_or_default();
         (status, diag)
     }
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.close(Duration::ZERO);
-    }
+struct UnitInfo {
+    sps_changed: bool,
+    idr: bool,
 }
 
-fn inspect_unit(unit: &[u8], checked: &mut Vec<u8>) -> Result<(bool, bool), DecodeError> {
+fn inspect_unit(unit: &[u8], checked: &mut Vec<u8>) -> Result<UnitInfo, DecodeError> {
     let (mut sps_changed, mut idr, mut pictures) = (false, false, 0_usize);
     let mut starts = unit
         .windows(3)
@@ -453,9 +453,11 @@ fn inspect_unit(unit: &[u8], checked: &mut Vec<u8>) -> Result<(bool, bool), Deco
         }
     }
     if pictures != 1 {
-        return Err(bad_y4m());
+        return Err(DecodeError::Ffmpeg(
+            "H.265 sample must hold exactly one picture".into(),
+        ));
     }
-    Ok((sps_changed, idr))
+    Ok(UnitInfo { sps_changed, idr })
 }
 
 fn ue(bits: &mut impl Iterator<Item = u8>) -> Option<u32> {
@@ -509,17 +511,19 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn second_pipe_spawn_failure_returns_error_and_reaps_child() {
-        let mut cmd = Command::new("sleep");
-        cmd.arg("30");
-        LAST_PID.set(0);
-        FAIL_SPAWN_AT.set(Some(1));
-        let err = Session::spawn(&mut cmd).err().unwrap();
-        FAIL_SPAWN_AT.set(None);
-        let pid = LAST_PID.get();
-        assert!(matches!(err, DecodeError::Io(_)), "{err}");
+    fn child_guard_drop_kills_and_reaps_child() {
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let guard = ChildGuard::new(child);
+        let pid = guard.id().unwrap();
+        drop(guard);
         let proc_dir = format!("/proc/{pid}");
-        assert!(pid != 0 && !std::path::Path::new(&proc_dir).exists());
+        assert!(!std::path::Path::new(&proc_dir).exists());
     }
 
     #[test]
