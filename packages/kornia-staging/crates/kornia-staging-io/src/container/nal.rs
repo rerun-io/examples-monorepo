@@ -1,4 +1,5 @@
-//! H.264 and HEVC sample conversion from MP4's length-prefixed form to Annex B.
+//! H.264 and HEVC NAL framing: MP4 length-prefixed (`avcC`/`hvcC`) <-> Annex B conversion and
+//! parameter-set extraction.
 use super::mp4::VideoCodec;
 
 /// Why a sample could not be converted.
@@ -42,6 +43,78 @@ fn aud(codec: VideoCodec) -> u8 {
         VideoCodec::H264 => 9,
         VideoCodec::H265 => 35,
     }
+}
+
+/// Whether a NAL type is an out-of-band parameter set (H.264 SPS/PPS, HEVC VPS/SPS/PPS).
+fn is_parameter_set(codec: VideoCodec, t: u8) -> bool {
+    match codec {
+        VideoCodec::H264 => matches!(t, 7 | 8),
+        VideoCodec::H265 => matches!(t, 32..=34),
+    }
+}
+
+/// Split an Annex-B bitstream (`00 00 01` or `00 00 00 1` start codes) into non-empty NAL slices.
+pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
+    let mut nals = Vec::new();
+    let mut prev_payload: Option<usize> = None;
+    let mut i = 0usize;
+    while i + 3 <= data.len() {
+        let sc_len = if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                Some(3)
+            } else if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                Some(4)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(len) = sc_len {
+            if let Some(start) = prev_payload {
+                if start < i {
+                    nals.push(&data[start..i]);
+                }
+            }
+            prev_payload = Some(i + len);
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(start) = prev_payload {
+        if start < data.len() {
+            nals.push(&data[start..]);
+        }
+    }
+    nals
+}
+
+/// Extract H.264 SPS/PPS or H.265 VPS/SPS/PPS parameter sets from an Annex-B access unit.
+pub fn extract_param_sets(codec: VideoCodec, data: &[u8]) -> Vec<&[u8]> {
+    split_annex_b(data)
+        .into_iter()
+        .filter(|nal| is_parameter_set(codec, nal_type(codec, nal)))
+        .collect()
+}
+
+/// Convert an Annex-B access unit into 4-byte big-endian length-prefixed AVCC/HVCC framing,
+/// dropping parameter sets and access-unit delimiters.
+pub fn annex_b_to_length_prefixed(codec: VideoCodec, data: &[u8]) -> Vec<u8> {
+    let aud_type = aud(codec);
+    let mut out = Vec::with_capacity(data.len() + 16);
+    for nal in split_annex_b(data) {
+        let t = nal_type(codec, nal);
+        if is_parameter_set(codec, t) || t == aud_type {
+            continue;
+        }
+        let Ok(len) = u32::try_from(nal.len()) else {
+            continue;
+        };
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(nal);
+    }
+    out
 }
 
 /// Convert one length-prefixed H.264 or HEVC sample into an Annex B access unit, appended to `out`.
@@ -253,5 +326,33 @@ mod tests {
             sample_to_annex_b(VideoCodec::H265, &sample, 3, &sets(), &mut Vec::new()),
             Err(NalError::LengthSize(3))
         );
+    }
+
+    #[test]
+    fn splits_annex_b_extracts_param_sets_and_frames_avcc_and_hvcc() {
+        // H.264 with mixed 4-byte and 3-byte start codes, AUD, SPS, PPS, and IDR slice.
+        let mut h264 = Vec::new();
+        h264.extend_from_slice(&[0, 0, 0, 1, 0x09, 0xf0]);
+        h264.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e]);
+        h264.extend_from_slice(&[0, 0, 1, 0x68, 0xce, 0x38, 0x80]);
+        h264.extend_from_slice(&[0, 0, 0, 1, 0x65, 0xaa, 0xbb]);
+        let params = extract_param_sets(VideoCodec::H264, &h264);
+        assert_eq!(params, vec![&[0x67, 0x42, 0x00, 0x1e][..], &[0x68, 0xce, 0x38, 0x80][..]]);
+        assert_eq!(
+            annex_b_to_length_prefixed(VideoCodec::H264, &h264),
+            vec![0, 0, 0, 3, 0x65, 0xaa, 0xbb]
+        );
+
+        // H.265 with AUD, VPS, SPS, PPS, and IDR slice; round-trips through sample_to_annex_b.
+        let hevc = annex_b(&[AUD_NAL, VPS, SPS, PPS, IDR]);
+        assert_eq!(
+            extract_param_sets(VideoCodec::H265, &hevc),
+            vec![VPS, SPS, PPS]
+        );
+        let hvcc = annex_b_to_length_prefixed(VideoCodec::H265, &hevc);
+        assert_eq!(hvcc, prefixed(&[IDR], 4));
+        let mut round_trip = Vec::new();
+        assert!(sample_to_annex_b(VideoCodec::H265, &hvcc, 4, &sets(), &mut round_trip).unwrap());
+        assert_eq!(round_trip, annex_b(&[VPS, SPS, PPS, IDR]));
     }
 }

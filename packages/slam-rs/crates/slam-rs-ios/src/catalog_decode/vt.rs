@@ -1,9 +1,10 @@
 //! Apple VideoToolbox hardware decoder FFI (`src/vt_decode.m`).
 
 use super::CameraDecoder;
-use super::annex_b::{annex_b_to_length_prefixed, extract_param_sets};
 use super::av1_config::parse_av1_config;
 use kornia_image::ImageSize;
+use kornia_staging_io::container::mp4::VideoCodec as NalCodec;
+use kornia_staging_io::container::nal::{annex_b_to_length_prefixed, extract_param_sets};
 use slam_rs::catalog::VideoCodec;
 use slam_rs::catalog::luma::LumaConverter;
 use slam_rs::catalog::reader::Packet;
@@ -142,14 +143,18 @@ impl VtCameraDecoder {
                 }
             }
             VideoCodec::H264 | VideoCodec::H265 => {
-                let is_h265 = codec == VideoCodec::H265;
-                let params = extract_param_sets(first_packet, is_h265);
+                let nal_codec = if codec == VideoCodec::H265 {
+                    NalCodec::H265
+                } else {
+                    NalCodec::H264
+                };
+                let params = extract_param_sets(nal_codec, first_packet);
                 if params.is_empty() {
                     return Err("first packet lacks SPS/PPS parameter sets".into());
                 }
                 let ptrs: Vec<*const u8> = params.iter().map(|p| p.as_ptr()).collect();
                 let lens: Vec<usize> = params.iter().map(|p| p.len()).collect();
-                if is_h265 {
+                if nal_codec == NalCodec::H265 {
                     unsafe {
                         slam_vt_create_h265(
                             ptrs.as_ptr(),
@@ -197,11 +202,11 @@ impl CameraDecoder for VtCameraDecoder {
         let payload: &[u8] = match self.codec {
             VideoCodec::Av1 => packet.data.as_ref(),
             VideoCodec::H264 => {
-                converted = annex_b_to_length_prefixed(packet.data.as_ref(), false);
+                converted = annex_b_to_length_prefixed(NalCodec::H264, packet.data.as_ref());
                 &converted
             }
             VideoCodec::H265 => {
-                converted = annex_b_to_length_prefixed(packet.data.as_ref(), true);
+                converted = annex_b_to_length_prefixed(NalCodec::H265, packet.data.as_ref());
                 &converted
             }
         };

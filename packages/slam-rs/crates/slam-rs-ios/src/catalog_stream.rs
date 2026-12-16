@@ -73,6 +73,7 @@ pub fn load_catalog(
         calibration: parts.calibration,
         imu: parts.imu,
         pixels: PixelSource::from_reader(decoder, frameset_bytes),
+        frame_extrinsics: None,
     };
     Ok((input, fetch_s))
 }
