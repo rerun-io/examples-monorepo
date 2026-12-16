@@ -7,7 +7,19 @@ mod process_encoder;
 #[cfg(all(unix, feature = "encoder"))]
 pub use process_encoder::{EncodedSample, EncoderConfig, EncoderStats, ProcessEncoder, VideoError};
 
-#[cfg(all(unix, feature = "decoder"))]
 mod decoder;
-#[cfg(all(unix, feature = "decoder"))]
-pub use decoder::{decode_packets, validate_y_plane, ColorRange, DecodeError, PacketCodec};
+pub use decoder::{validate_y_plane, ColorRange, DecodeError, PacketDecoder, PlaneCallback};
+
+#[cfg(feature = "decoder-openh264")]
+pub use decoder::OpenH264Decoder;
+
+#[cfg(all(unix, feature = "decoder-dav1d"))]
+pub use decoder::Dav1dDecoder;
+
+#[cfg(feature = "decoder-rav1d")]
+pub use decoder::Rav1dDecoder;
+
+#[cfg(all(target_vendor = "apple", feature = "decoder-videotoolbox"))]
+mod vt;
+#[cfg(all(target_vendor = "apple", feature = "decoder-videotoolbox"))]
+pub use vt::{VideoToolboxDecoder, VtCodec};

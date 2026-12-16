@@ -6,6 +6,8 @@ use nalgebra::{Matrix3, Matrix4, Quaternion, UnitQuaternion, Vector3};
 
 use crate::calib::catalog::CatalogError;
 
+#[cfg(feature = "catalog-decode")]
+pub mod decode;
 #[cfg(feature = "catalog")]
 pub mod luma;
 #[cfg(feature = "catalog")]

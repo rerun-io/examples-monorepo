@@ -3,8 +3,6 @@
 #![allow(clippy::missing_safety_doc)]
 
 #[cfg(feature = "catalog")]
-pub mod catalog_decode;
-#[cfg(feature = "catalog")]
 pub mod catalog_stream;
 #[cfg(feature = "viewer")]
 pub mod layers;

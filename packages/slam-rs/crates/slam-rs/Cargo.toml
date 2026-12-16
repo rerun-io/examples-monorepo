@@ -25,8 +25,16 @@ gpu-wgpu = ["gpu-core", "kornia-staging-gpu/wgpu"]
 # closing, b2), off by default so wasm, iOS and embedded builds stay as they are.
 backend = ["dep:kornia-staging-bow", "dep:kornia-bow", "kornia-staging-3d/ransac"]
 # `catalog::reader`: read any exoego:v2 segment from a Rerun catalog (the 0.46 client), for the CLI, the iPad and the
-# K1. Off by default: it is the only part of the core that does I/O. Decoding stays with each caller.
+# K1. Off by default: it is the only part of the core that does I/O.
 catalog = ["dep:anyhow", "dep:arrow", "dep:re_protos", "dep:re_chunk", "dep:re_chunk_index", "dep:re_redap_client", "dep:re_uri", "dep:tonic", "dep:tokio", "dep:tokio-stream"]
+# Shared catalog video decoding (streaming + in-memory) over `kornia-staging-io`.
+catalog-decode = ["catalog", "dep:kornia-staging-io"]
+catalog-decode-openh264 = ["catalog-decode", "kornia-staging-io/decoder-openh264"]
+catalog-decode-dav1d = ["catalog-decode", "kornia-staging-io/decoder-dav1d"]
+catalog-decode-rav1d = ["catalog-decode", "kornia-staging-io/decoder-rav1d"]
+catalog-decode-videotoolbox = ["catalog-decode", "kornia-staging-io/decoder-videotoolbox"]
+catalog-decode-host = ["catalog-decode-openh264", "catalog-decode-dav1d", "catalog-decode-rav1d", "catalog-decode-videotoolbox"]
+catalog-decode-apple = ["catalog-decode-videotoolbox", "catalog-decode-rav1d"]
 
 [dependencies]
 kornia-staging-gpu = { workspace = true, optional = true }
@@ -36,6 +44,7 @@ kornia-staging-3d.workspace = true
 kornia-staging-algebra.workspace = true
 kornia-staging-imgproc.workspace = true
 kornia-staging-sensors.workspace = true
+kornia-staging-io = { workspace = true, optional = true }
 kornia-staging-bow = { workspace = true, optional = true }
 kornia-bow = { workspace = true, optional = true }
 cubecl = { workspace = true, optional = true }
