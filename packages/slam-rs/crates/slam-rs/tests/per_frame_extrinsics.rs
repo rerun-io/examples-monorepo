@@ -8,7 +8,9 @@ use nalgebra::{Matrix2x4, Vector2, Vector3, Vector4};
 use slam_rs::camera::SlamCamera;
 use slam_rs::estimator::{FlowObservations, FrameOutcome, SqrtKeypointVio};
 use slam_rs::lie::{Se3, So3};
-use slam_rs::replay::read_frame_extrinsics;
+use slam_rs::replay::{
+    Clip, PixelSource, ReplayInput, ReplayOptions, read_frame_extrinsics, run_replay,
+};
 use slam_rs::types::KeypointId;
 use slam_rs::{Backend, ImageView, Vio, VioError};
 
@@ -230,4 +232,43 @@ fn read_frame_extrinsics_parses_and_validates_csv() {
     // Missing frame timestamp is an error.
     assert!(read_frame_extrinsics(&path, &[100, 200, 300], 2).is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_replay_rejects_mismatched_frame_extrinsics_len() {
+    let calib = common::calibration();
+    let cfg = common::config();
+    let (w, h) = (
+        calib.resolution[0][0] as usize,
+        calib.resolution[0][1] as usize,
+    );
+    let input = ReplayInput {
+        clip: Clip {
+            segment_id: "short-ext".to_owned(),
+            num_cameras: 2,
+            framesets: 2,
+            frame_t_ns: vec![100, 200],
+            resolution_wh: vec![(w, h), (w, h)],
+        },
+        calibration: calib,
+        imu: Vec::new(),
+        pixels: PixelSource::Memory(vec![0u8; 2 * 2 * w * h]),
+        frame_extrinsics: Some(Vec::new()),
+    };
+    let err = match run_replay(
+        input,
+        cfg,
+        ReplayOptions {
+            backend: Backend::Cpu,
+            threads: 1,
+            pace_fps: None,
+            drop_late: false,
+        },
+        None,
+        |_| {},
+    ) {
+        Ok(_) => panic!("mismatched frame_extrinsics length must return an error"),
+        Err(err) => err,
+    };
+    assert!(err.contains("frame_extrinsics"), "unexpected error: {err}");
 }

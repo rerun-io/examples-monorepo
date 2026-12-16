@@ -713,7 +713,7 @@ impl<
         if let Some(ext) = t_i_c {
             self.prev_t_i_c = self.curr_t_i_c.take().or_else(|| Some(ext.to_vec()));
             self.curr_t_i_c = Some(ext.to_vec());
-        } else if self.curr_t_i_c.is_some() {
+        } else {
             self.prev_t_i_c = self.curr_t_i_c.take();
         }
     }
@@ -1029,5 +1029,34 @@ mod tests {
             masks.masks.clear();
         }
         assert!(flow.stereo_eligible());
+    }
+
+    #[test]
+    fn set_frame_extrinsics_clears_previous_after_two_static_frames() {
+        let calibration =
+            Calibration::from_json_str(include_str!("../../tests/fixtures/msdmi_calib.json"))
+                .unwrap();
+        let mut flow = FrameToFrameOpticalFlow::<Pattern51>::new(
+            VioConfig::default(),
+            &calibration,
+            FrontendOptions::default(),
+        )
+        .unwrap();
+        let mut moved = calibration.cast::<f32>().t_i_c;
+        moved[0].translation.x += 0.25;
+
+        flow.set_frame_extrinsics(Some(&moved));
+        assert_eq!(flow.prev_t_i_c.as_deref(), Some(moved.as_slice()));
+        assert_eq!(flow.curr_t_i_c.as_deref(), Some(moved.as_slice()));
+
+        // First static frame keeps the last articulated pose as `prev` for the transition step.
+        flow.set_frame_extrinsics(None);
+        assert_eq!(flow.prev_t_i_c.as_deref(), Some(moved.as_slice()));
+        assert!(flow.curr_t_i_c.is_none());
+
+        // Second static frame must clear `prev` so subsequent frames stay purely static.
+        flow.set_frame_extrinsics(None);
+        assert!(flow.prev_t_i_c.is_none());
+        assert!(flow.curr_t_i_c.is_none());
     }
 }

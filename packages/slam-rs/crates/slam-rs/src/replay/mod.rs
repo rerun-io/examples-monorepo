@@ -662,6 +662,14 @@ pub fn run_replay(
     let mut pixels = ReplayPixels::from_source(pixels);
     let recovery = (clip.num_cameras == 1).then(|| MonoRecovery::for_config(&config));
     let framesets = clip.framesets;
+    if let Some(ext) = &frame_extrinsics
+        && ext.len() != framesets
+    {
+        return Err(format!(
+            "frame_extrinsics has {} entries, expected {framesets}",
+            ext.len()
+        ));
+    }
     let mut publisher = PosePublisher::new(
         recovery,
         #[cfg(feature = "backend")]
