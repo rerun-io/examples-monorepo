@@ -433,7 +433,6 @@ fn main() -> Result<()> {
 
     let layout = sched::detect_big_little();
     let other_big = layout
-        .as_ref()
         .map(|layout| {
             layout
                 .big
@@ -445,17 +444,17 @@ fn main() -> Result<()> {
         .filter(|cores| !cores.is_empty());
     let cpus_big = cli
         .threads_a76
-        .or_auto(layout.as_ref().map(|layout| layout.fastest.clone()));
+        .or_auto(layout.map(|layout| layout.fastest.clone()));
     let cpus_little = cli
         .threads_a55
-        .or_auto(layout.as_ref().map(|layout| layout.little.clone()));
+        .or_auto(layout.map(|layout| layout.little.clone()));
     let cpus_downsample = cli
         .threads_ds
         .or_auto(other_big.or_else(|| cpus_little.clone()));
     let cpus_hands = cli.threads_hands.or_auto(cpus_downsample.clone());
     // The frequency caps cover every core of the kind (all four A76s), not only the stage masks: hands and the downsample pool run
     // on the A76 pair SLAM does not use.
-    let (all_a76, all_a55) = match &layout {
+    let (all_a76, all_a55) = match layout {
         Some(layout) => (Some(layout.big.clone()), Some(layout.little.clone())),
         None => (cpus_big.clone(), cpus_little.clone()),
     };

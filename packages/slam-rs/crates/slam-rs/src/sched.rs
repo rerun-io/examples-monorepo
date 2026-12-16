@@ -6,18 +6,23 @@
 //! - `SLAM_RS_NO_PIN=1`: disables Linux affinity pinning; `uclamp.min` boosting still applies.
 //!
 //! On Linux big.LITTLE ARM SoCs, [`detect_big_little`] partitions CPUs with a 75% capacity cutoff
-//! ([`partition_by_capacity`]) and [`tune_worker_thread`] / [`tune_little_worker_thread`] pin and
+//! and [`tune_worker_thread`] / [`tune_little_worker_thread`] pin and
 //! boost threads inside the process's initial affinity mask minus [`reserved_cpus`]. On Apple
 //! Silicon, thread counts read `hw.perflevel{0,1}.physicalcpu` and tuning sets Darwin QoS classes.
 
 use std::sync::OnceLock;
 
-/// Big and little CPU index sets on a heterogeneous Linux system.
+/// Big and little CPU index sets on a heterogeneous Linux system, by `cpu_capacity` and cpufreq policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreLayout {
-    /// High-capacity ("big") CPU indices.
+    /// One cpufreq policy of top-capacity cores (for example CPUs 6–7 on RK3588, where Cap B bins
+    /// 6–7 at 1024 vs 4–5 at 1003; on Cap A all four A76s report 1024). Keeping latency-critical
+    /// workers on one policy lets schedutil clock it cleanly; falls back to all top-capacity cores
+    /// when `cpufreq/related_cpus` is unavailable.
+    pub fastest: Vec<usize>,
+    /// High-capacity ("big") CPU indices (`>= 75%` of max capacity).
     pub big: Vec<usize>,
-    /// Low-capacity ("little") CPU indices.
+    /// Low-capacity ("little") CPU indices (`< 75%` of max capacity).
     pub little: Vec<usize>,
 }
 
@@ -129,22 +134,44 @@ fn allowed_subset(target: &[usize]) -> Vec<usize> {
     filter_cpus(target, allowed, reserved_cpus())
 }
 
+/// One CPU list item: `4` or `0-2`.
+fn parse_cpu_range(item: &str) -> Option<std::ops::RangeInclusive<usize>> {
+    let (a, b) = item.split_once('-').unwrap_or((item, item));
+    let (a, b): (usize, usize) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+    (a <= b).then_some(a..=b)
+}
+
 /// Parse a CPU list such as `4,5` or `0-2,6`. Malformed items are skipped with a warning.
 pub fn parse_cpu_list(text: &str) -> Vec<usize> {
     let mut cpus: Vec<usize> = Vec::new();
     for item in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let range: Option<(usize, usize)> = match item.split_once('-') {
-            Some((a, b)) => a.trim().parse().ok().zip(b.trim().parse().ok()),
-            None => item.parse().ok().map(|c| (c, c)),
-        };
-        match range {
-            Some((a, b)) if a <= b => cpus.extend(a..=b),
-            _ => log::warn!("slam-rs: ignoring malformed CPU list item {item:?}"),
+        match parse_cpu_range(item) {
+            Some(range) => cpus.extend(range),
+            None => log::warn!("slam-rs: ignoring malformed CPU list item {item:?}"),
         }
     }
     cpus.sort_unstable();
     cpus.dedup();
     cpus
+}
+
+/// Strictly parse a CPU list: `4-7`, `0,2-3`, or `none`/`off`/empty (`Ok(None)`).
+///
+/// # Errors
+///
+/// Returns the trimmed input text when any item or range is malformed.
+pub fn parse_cpu_list_strict(text: &str) -> Result<Option<Vec<usize>>, String> {
+    let text = text.trim();
+    if text.is_empty() || text == "none" || text == "off" {
+        return Ok(None);
+    }
+    let mut cpus = Vec::new();
+    for item in text.split(',') {
+        cpus.extend(parse_cpu_range(item).ok_or_else(|| text.to_owned())?);
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    Ok(Some(cpus))
 }
 
 /// CPUs excluded from pinning, parsed once per process from `SLAM_RS_RESERVED_CPUS`.
@@ -194,16 +221,39 @@ fn current_affinity_cpus() -> Option<Vec<usize>> {
     }
 }
 
-/// Split `(cpu, capacity)` entries into big (`>= 75%` of max) and little clusters.
+/// Split `(cpu, capacity)` entries into big (`>= 75%` of max) and little clusters,
+/// with `fastest` narrowed to one cpufreq policy via `policy_of`.
+///
 /// A 50% cutoff misses heterogeneous ARM SoCs like Grace/GB10 where little A725 cores
 /// report ~70% of big X925 capacity (`718..731` vs `997..1024`).
-pub fn partition_by_capacity(caps: &[(usize, u32)]) -> Option<CoreLayout> {
+#[cfg(any(target_os = "linux", test))]
+fn partition_by_capacity(
+    caps: &[(usize, u32)],
+    mut policy_of: impl FnMut(usize) -> Option<Vec<usize>>,
+) -> Option<CoreLayout> {
     let max = caps.iter().map(|&(_, c)| c).max()?;
+    let top: Vec<usize> = caps
+        .iter()
+        .filter(|&&(_, c)| c == max)
+        .map(|&(cpu, _)| cpu)
+        .collect();
+    let fastest = match top.last().and_then(|&cpu| policy_of(cpu)) {
+        Some(policy) => top
+            .iter()
+            .copied()
+            .filter(|cpu| policy.contains(cpu))
+            .collect(),
+        None => top,
+    };
     let (big, little): (Vec<_>, Vec<_>) =
         caps.iter().copied().partition(|&(_, c)| 4 * c >= 3 * max);
     let big: Vec<usize> = big.into_iter().map(|(c, _)| c).collect();
     let little: Vec<usize> = little.into_iter().map(|(c, _)| c).collect();
-    (!big.is_empty() && !little.is_empty()).then_some(CoreLayout { big, little })
+    (!big.is_empty() && !little.is_empty()).then_some(CoreLayout {
+        fastest,
+        big,
+        little,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -222,7 +272,13 @@ fn detect_uncached() -> Option<CoreLayout> {
             Err(_) => return None,
         }
     }
-    partition_by_capacity(&caps)
+    partition_by_capacity(&caps, |cpu| {
+        let text = std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{cpu}/cpufreq/related_cpus"
+        ))
+        .ok()?;
+        text.split_whitespace().map(|c| c.parse().ok()).collect()
+    })
 }
 
 #[cfg(target_vendor = "apple")]
@@ -269,6 +325,39 @@ fn detect_uncached() -> Option<CoreLayout> {
     None
 }
 
+/// Pin the calling thread (and threads it spawns afterwards) to `cpus`.
+///
+/// No-op on non-Linux targets.
+///
+/// # Errors
+///
+/// Returns an `io::Error` if any CPU index exceeds `CPU_SETSIZE` or `sched_setaffinity` fails.
+pub fn pin_current_thread(cpus: &[usize]) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: pid 0 targets the calling thread; every cpu index is bounds-checked against `CPU_SETSIZE`.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut set);
+            for &cpu in cpus {
+                if cpu >= libc::CPU_SETSIZE as usize {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("cpu {cpu} out of range"),
+                    ));
+                }
+                libc::CPU_SET(cpu, &mut set);
+            }
+            if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cpus;
+    Ok(())
+}
+
 /// Pin the calling thread to the intersection of `target` and `allowed` (if any), excluding nothing else.
 ///
 /// Returns `false` without calling `sched_setaffinity` if the intersection is empty.
@@ -281,21 +370,56 @@ pub fn pin_cpus_within(target: &[usize], allowed: Option<&[usize]>) -> bool {
         );
         return false;
     }
-    // SAFETY: pid 0 targets the calling thread; cpus are bounds-checked.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        for &cpu in &effective {
-            if cpu < libc::CPU_SETSIZE as usize {
-                libc::CPU_SET(cpu, &mut set);
-            }
-        }
-        let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
-    }
+    let _ = pin_current_thread(&effective);
     true
 }
 
-/// Ask the scheduler to treat the calling thread as needing a big core (`uclamp.min`).
+/// Set the calling thread's `uclamp.min` (`0..=1024`; threads spawned afterwards inherit it).
+///
+/// No-op on non-Linux targets.
+///
+/// # Errors
+///
+/// Returns an `io::Error` when `sched_setattr` fails (for example kernel lacks `CONFIG_UCLAMP_TASK`
+/// or permissions forbid raising `uclamp.min`).
+pub fn set_uclamp_min(min: u32) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct SchedAttr {
+            size: u32,
+            sched_policy: u32,
+            sched_flags: u64,
+            sched_nice: i32,
+            sched_priority: u32,
+            sched_runtime: u64,
+            sched_deadline: u64,
+            sched_period: u64,
+            sched_util_min: u32,
+            sched_util_max: u32,
+        }
+        let attr = SchedAttr {
+            size: std::mem::size_of::<SchedAttr>() as u32,
+            // KEEP_POLICY (0x08) | KEEP_PARAMS (0x10) | UTIL_CLAMP_MIN (0x20)
+            sched_flags: 0x38,
+            sched_util_min: min.min(1024),
+            sched_util_max: 1024,
+            ..Default::default()
+        };
+        // SAFETY: pid 0 targets the calling thread; `attr` is initialized with its declared size.
+        let rc =
+            unsafe { libc::syscall(libc::SYS_sched_setattr, 0, std::ptr::addr_of!(attr), 0u32) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = min;
+    Ok(())
+}
+
+/// Ask the scheduler to treat the calling thread as needing a big core (`uclamp.min = 1024`).
 ///
 /// GPU-lane threads block on the device for part of every frame, so their tracked
 /// utilisation stays low and EAS keeps them on little cores, where the estimator runs
@@ -304,32 +428,7 @@ pub fn pin_cpus_within(target: &[usize], allowed: Option<&[usize]>) -> bool {
 /// keeps the thread on a big core.
 #[cfg(target_os = "linux")]
 pub fn boost_calling_thread() {
-    #[repr(C)]
-    #[derive(Default)]
-    struct SchedAttr {
-        size: u32,
-        sched_policy: u32,
-        sched_flags: u64,
-        sched_nice: i32,
-        sched_priority: u32,
-        sched_runtime: u64,
-        sched_deadline: u64,
-        sched_period: u64,
-        sched_util_min: u32,
-        sched_util_max: u32,
-    }
-    let attr = SchedAttr {
-        size: std::mem::size_of::<SchedAttr>() as u32,
-        // KEEP_POLICY (0x08) | KEEP_PARAMS (0x10) | UTIL_CLAMP_MIN (0x20)
-        sched_flags: 0x38,
-        sched_util_min: 1024,
-        sched_util_max: 1024,
-        ..Default::default()
-    };
-    // SAFETY: pid 0 targets the calling thread; `attr` is initialized.
-    unsafe {
-        let _ = libc::syscall(libc::SYS_sched_setattr, 0, std::ptr::addr_of!(attr), 0u32);
-    }
+    let _ = set_uclamp_min(1024);
 }
 
 #[cfg(target_os = "linux")]
@@ -414,13 +513,56 @@ mod tests {
                 &[0, 10][..],
             ),
         ] {
-            let Some(layout) = partition_by_capacity(caps) else {
+            let Some(layout) = partition_by_capacity(caps, |_| None) else {
                 panic!("expected big/little partition for {caps:?}");
             };
             assert_eq!(layout.big, want_big);
             assert_eq!(layout.little, want_little);
         }
-        assert!(partition_by_capacity(&[(0, 1024), (1, 1024)]).is_none());
+        assert!(partition_by_capacity(&[(0, 1024), (1, 1024)], |_| None).is_none());
+    }
+
+    #[test]
+    fn fastest_cores_pick_one_cpufreq_policy_on_rk3588_cap_a_and_b() {
+        let policy = |cpu: usize| {
+            Some(match cpu {
+                0..=3 => vec![0, 1, 2, 3],
+                4 | 5 => vec![4, 5],
+                _ => vec![6, 7],
+            })
+        };
+        let cap_a: Vec<(usize, u32)> = (0..8)
+            .map(|cpu| (cpu, if cpu < 4 { 414 } else { 1024 }))
+            .collect();
+        let cap_b: Vec<(usize, u32)> = (0..8)
+            .map(|cpu| (cpu, [414, 414, 414, 414, 1003, 1003, 1024, 1024][cpu]))
+            .collect();
+        for caps in [&cap_a, &cap_b] {
+            let layout = partition_by_capacity(caps, policy);
+            assert_eq!(
+                layout,
+                Some(CoreLayout {
+                    fastest: vec![6, 7],
+                    big: vec![4, 5, 6, 7],
+                    little: vec![0, 1, 2, 3],
+                })
+            );
+        }
+        assert_eq!(
+            partition_by_capacity(&cap_a, |_| None).map(|l| l.fastest),
+            Some(vec![4, 5, 6, 7])
+        );
+    }
+
+    #[test]
+    fn parse_cpu_list_strict_accepts_ranges_and_rejects_bad_items() {
+        assert_eq!(parse_cpu_list_strict("4-7"), Ok(Some(vec![4, 5, 6, 7])));
+        assert_eq!(parse_cpu_list_strict("0,2-3,2"), Ok(Some(vec![0, 2, 3])));
+        assert_eq!(parse_cpu_list_strict("none"), Ok(None));
+        assert_eq!(parse_cpu_list_strict("off"), Ok(None));
+        assert_eq!(parse_cpu_list_strict(""), Ok(None));
+        assert!(parse_cpu_list_strict("7-4").is_err());
+        assert!(parse_cpu_list_strict("a").is_err());
     }
 
     #[test]
