@@ -1,0 +1,603 @@
+//! CLI for depth-agnostic, camera-agnostic real-time Gaussian splatting on Brush (wgpu).
+
+use anyhow::Result;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use live_splat_core::{
+    fast_schedule::FastSchedule,
+    fast_train::FastTrainPreset,
+    frame::DatasetManifest,
+    incremental::{
+        IncrementalConfig, IncrementalTrainer, bench_step_with_ppisp, load_map, save_map,
+    },
+    live::{LiveConfig, LoopClosureMode, SyntheticDrift, live},
+    metrics::evaluate_frames,
+    ppisp::PpispConfig,
+    rerun_log::{log_splats_sog, open_rrd},
+    sog::Scene,
+};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+enum DepthProviderChoice {
+    Recording,
+    None,
+}
+
+#[derive(Parser)]
+#[command(
+    name = "live-splat",
+    about = "Depth-agnostic, camera-agnostic Gaussian splatting on Brush"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct TrainArgs {
+    #[arg(long)]
+    dataset: PathBuf,
+    #[arg(long, default_value = "recording")]
+    depth_provider: DepthProviderChoice,
+    #[arg(long)]
+    preset: Option<FastTrainPreset>,
+    #[command(flatten)]
+    schedule: FastSchedule,
+    #[arg(long)]
+    max_gaussians: Option<usize>,
+    #[arg(long)]
+    sh_degree: Option<u32>,
+    #[arg(long)]
+    pixel_density: Option<f32>,
+    #[arg(long)]
+    ssim_weight: Option<f32>,
+    #[arg(long)]
+    ssim_every: Option<usize>,
+    #[arg(long)]
+    morton_every_batches: Option<usize>,
+    #[arg(long)]
+    use_morton: Option<bool>,
+    #[arg(long)]
+    use_pyramid: Option<bool>,
+    #[arg(long)]
+    prune: Option<bool>,
+    #[arg(long)]
+    max_steps: Option<usize>,
+    #[arg(long)]
+    eval_every_steps: Option<usize>,
+    #[arg(long, value_delimiter = ',')]
+    target_psnr: Vec<f64>,
+    #[arg(long)]
+    voxel_size: Option<f32>,
+    #[arg(long)]
+    max_seed_per_anchor: Option<usize>,
+    #[arg(long)]
+    seed_stride: Option<usize>,
+    #[arg(long)]
+    batch_size: Option<usize>,
+    #[arg(long)]
+    anchors_per_batch: Option<usize>,
+    #[arg(long)]
+    prep_steps: Option<usize>,
+    #[arg(long)]
+    post_seed_steps: Option<usize>,
+    #[arg(long)]
+    post_prune_steps: Option<usize>,
+    #[arg(long)]
+    seed: Option<u64>,
+    #[arg(long)]
+    mask_path: Option<PathBuf>,
+    #[arg(long)]
+    pose_opt: Option<bool>,
+    #[arg(long)]
+    lr_pose_opt: Option<f32>,
+    #[arg(long)]
+    depth_loss_weight: Option<f32>,
+    #[arg(long)]
+    depth_loss_every: Option<usize>,
+    #[arg(long)]
+    anti_needle_weight: Option<f32>,
+    #[arg(long)]
+    max_cov_scale: Option<f32>,
+    #[arg(long)]
+    max_cov_scale_weight: Option<f32>,
+    #[arg(long)]
+    ppisp_full: bool,
+    #[arg(long)]
+    ppisp_exposure: bool,
+    #[arg(long)]
+    ppisp_vignette: bool,
+    #[arg(long)]
+    ppisp_rim_falloff: bool,
+    #[arg(long)]
+    force_rim_falloff: bool,
+    #[arg(long)]
+    ppisp_ccm: bool,
+    #[arg(long)]
+    ppisp_crf: bool,
+    #[arg(long)]
+    ppisp_controller: bool,
+    #[arg(long)]
+    ppisp_lr: Option<f32>,
+    #[arg(long)]
+    ppisp_controller_lr: Option<f32>,
+    #[arg(long)]
+    ppisp_spatial_update_every: Option<usize>,
+    #[arg(long)]
+    profile_stages: bool,
+}
+
+impl TrainArgs {
+    fn to_config(&self, is_live: bool) -> IncrementalConfig {
+        let fast_converge = self.schedule.fast_converge;
+        let mut cfg = if is_live {
+            IncrementalConfig::for_live(
+                self.preset,
+                self.max_gaussians
+                    .unwrap_or_else(|| IncrementalConfig::default().max_gaussians),
+                fast_converge,
+            )
+        } else {
+            let mut c = IncrementalConfig::for_preset(self.preset);
+            c.schedule = self.schedule;
+            if fast_converge {
+                c.morton_every_batches = 16;
+            }
+            c
+        };
+        if let Some(v) = self.max_gaussians {
+            cfg.max_gaussians = v;
+        }
+        if let Some(v) = self.sh_degree {
+            cfg.sh_degree = v;
+        }
+        if let Some(v) = self.pixel_density {
+            cfg.pixel_density = v;
+        }
+        if let Some(v) = self.ssim_weight {
+            cfg.ssim_weight = v;
+        }
+        if let Some(v) = self.ssim_every {
+            cfg.ssim_every = v;
+        }
+        let default_morton_interval = if is_live { 4 } else { 1 };
+        let requested_morton = self.morton_every_batches.unwrap_or(default_morton_interval);
+        cfg.morton_every_batches = if fast_converge && requested_morton == default_morton_interval {
+            16
+        } else {
+            requested_morton
+        };
+        if let Some(v) = self.use_morton {
+            cfg.use_morton = v;
+        }
+        if let Some(v) = self.use_pyramid {
+            cfg.use_pyramid = v;
+        }
+        if let Some(v) = self.prune {
+            cfg.prune = v;
+        }
+        cfg.max_steps = self.max_steps;
+        if let Some(v) = self.eval_every_steps {
+            cfg.eval_every_steps = v;
+        }
+        cfg.target_psnr = self.target_psnr.clone();
+        if let Some(v) = self.voxel_size {
+            cfg.voxel_size = v;
+        }
+        if let Some(v) = self.max_seed_per_anchor {
+            cfg.max_seed_per_anchor = v;
+        }
+        if let Some(v) = self.seed_stride {
+            cfg.seed_stride = v;
+        }
+        if let Some(v) = self.batch_size {
+            cfg.batch_size = v;
+        }
+        if let Some(v) = self.anchors_per_batch {
+            cfg.anchors_per_batch = v;
+        }
+        if let Some(v) = self.prep_steps {
+            cfg.prep_steps = v;
+        }
+        if let Some(v) = self.post_seed_steps {
+            cfg.post_seed_steps = v;
+        }
+        if let Some(v) = self.post_prune_steps {
+            cfg.post_prune_steps = v;
+        }
+        if let Some(v) = self.seed {
+            cfg.seed = v;
+        }
+        cfg.mask_path = self.mask_path.clone();
+        if let Some(v) = self.pose_opt {
+            cfg.pose_opt = v;
+        }
+        if let Some(v) = self.lr_pose_opt {
+            cfg.lr_pose_opt = v;
+        }
+        if let Some(v) = self.depth_loss_weight {
+            cfg.depth_loss_weight = v;
+        }
+        if let Some(v) = self.depth_loss_every {
+            cfg.depth_loss_every = v;
+        }
+        if let Some(v) = self.anti_needle_weight {
+            cfg.anti_needle_weight = v;
+        }
+        if let Some(v) = self.max_cov_scale {
+            cfg.max_cov_scale = v;
+        }
+        if let Some(v) = self.max_cov_scale_weight {
+            cfg.max_cov_scale_weight = v;
+        }
+        let default_ppisp = PpispConfig::default();
+        cfg.ppisp = PpispConfig {
+            exposure: self.ppisp_full || self.ppisp_exposure,
+            vignette: self.ppisp_full || self.ppisp_vignette,
+            rim_falloff: self.ppisp_full || self.ppisp_rim_falloff || self.force_rim_falloff,
+            ccm: self.ppisp_full || self.ppisp_ccm,
+            crf: self.ppisp_full || self.ppisp_crf,
+            controller: self.ppisp_controller,
+            lr: if fast_converge && self.ppisp_lr.is_none_or(|v| v == default_ppisp.lr) {
+                0.004
+            } else {
+                self.ppisp_lr.unwrap_or(default_ppisp.lr)
+            },
+            controller_lr: self
+                .ppisp_controller_lr
+                .unwrap_or(default_ppisp.controller_lr),
+            spatial_update_every: self.ppisp_spatial_update_every.unwrap_or(if fast_converge {
+                8
+            } else {
+                default_ppisp.spatial_update_every
+            }),
+        };
+        cfg.force_rim_falloff = self.force_rim_falloff;
+        cfg.profile_stages = self.profile_stages;
+        cfg
+    }
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Train {
+        #[command(flatten)]
+        train: TrainArgs,
+        #[arg(long)]
+        max_frames: Option<usize>,
+        #[arg(long)]
+        out_ply: Option<PathBuf>,
+        #[arg(long)]
+        out_rrd: Option<PathBuf>,
+        #[arg(long)]
+        save_renders: Option<PathBuf>,
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
+    Live {
+        #[command(flatten)]
+        train: TrainArgs,
+        #[arg(long)]
+        rate_hz: Option<f64>,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        use_timestamps: bool,
+        #[arg(long, default_value_t = 1.0)]
+        rate_scale: f64,
+        #[arg(long, default_value_t = 1)]
+        min_batch_frames: usize,
+        #[arg(long, default_value_t = 80)]
+        max_wait_ms: u64,
+        #[arg(long, default_value_t = 600.0)]
+        checkpoint_every_secs: f64,
+        #[arg(long, default_value_t = 0.0)]
+        extra_train_secs: f64,
+        #[arg(long)]
+        synthetic_drift: Option<SyntheticDrift>,
+        #[arg(long, value_enum, default_value = "reanchor")]
+        loop_closure_mode: LoopClosureMode,
+        #[arg(long)]
+        pose_revisions: Option<PathBuf>,
+        #[arg(long)]
+        out_ply: Option<PathBuf>,
+        #[arg(long)]
+        out_rrd: Option<PathBuf>,
+        #[arg(long)]
+        connect_rrd: Option<String>,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        sog_rrd: bool,
+        #[arg(long, default_value_t = 0.5)]
+        snapshot_every_secs: f64,
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        log_depth: bool,
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        z_up: bool,
+        #[arg(long)]
+        save_renders: Option<PathBuf>,
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
+    Eval {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        ply: PathBuf,
+        #[arg(long)]
+        save_renders: Option<PathBuf>,
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
+    Bench {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long, value_delimiter = ',', default_values_t = vec![10_000, 25_000, 50_000])]
+        gaussians: Vec<usize>,
+        #[arg(long, default_value_t = 30)]
+        steps: usize,
+        #[arg(long, default_value_t = 10)]
+        warmup: usize,
+        #[arg(long, default_value = "balanced")]
+        preset: FastTrainPreset,
+        #[arg(long)]
+        ppisp_full: bool,
+        #[arg(long)]
+        ppisp_controller: bool,
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
+    SogExport {
+        #[arg(long)]
+        ply: PathBuf,
+        #[arg(long)]
+        out_rrd: PathBuf,
+    },
+}
+
+fn write_json(path: Option<&PathBuf>, value: &impl serde::Serialize) -> Result<()> {
+    let text = serde_json::to_string_pretty(value)?;
+    if let Some(p) = path {
+        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(p, &text)?;
+    }
+    println!("{text}");
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let device = brush_process::burn_init_setup().await;
+    match cli.command {
+        Command::Train {
+            train,
+            max_frames,
+            out_ply,
+            out_rrd,
+            save_renders,
+            out_json,
+        } => {
+            let m = DatasetManifest::load(&train.dataset)?;
+            let cfg = train.to_config(false);
+            let rec = out_rrd.as_deref().map(open_rrd).transpose()?;
+            let load_depth = train.depth_provider == DepthProviderChoice::Recording;
+            let holdout = m.load_holdout(&train.dataset)?;
+            let trainer = IncrementalTrainer::new(cfg, device)?;
+            let result = trainer
+                .train(
+                    m.train_source(&train.dataset, load_depth)?,
+                    &holdout,
+                    max_frames,
+                    rec.as_ref(),
+                )
+                .await?;
+            let eval = evaluate_frames(
+                &holdout,
+                &result.splats,
+                result.ppisp.as_ref(),
+                save_renders.as_deref(),
+                rec.as_ref(),
+                true,
+            )
+            .await?;
+            if let Some(path) = out_ply {
+                save_map(&path, result.splats).await?;
+            }
+            if let Some(r) = rec {
+                r.flush_blocking()?;
+            }
+            let summary = serde_json::json!({
+                "dataset": m.dataset,
+                "stats": result.stats,
+                "progress": result.progress,
+                "stage_profile": result.stage_profile,
+                "holdout": eval,
+            });
+            write_json(out_json.as_ref(), &summary)?;
+        }
+        Command::Live {
+            train,
+            rate_hz,
+            use_timestamps,
+            rate_scale,
+            min_batch_frames,
+            max_wait_ms,
+            checkpoint_every_secs,
+            extra_train_secs,
+            synthetic_drift,
+            loop_closure_mode,
+            pose_revisions,
+            out_ply,
+            out_rrd,
+            connect_rrd,
+            sog_rrd,
+            snapshot_every_secs,
+            log_depth,
+            z_up,
+            save_renders,
+            out_json,
+        } => {
+            let m = DatasetManifest::load(&train.dataset)?;
+            let mut cfg = train.to_config(true);
+            if train.prep_steps.is_none() {
+                cfg.prep_steps = 0;
+            }
+            if train.post_seed_steps.is_none() {
+                cfg.post_seed_steps = if cfg.schedule.fast_converge { 0 } else { 2 };
+            }
+            if train.post_prune_steps.is_none() {
+                cfg.post_prune_steps = 0;
+            }
+            if train.anchors_per_batch.is_none() {
+                cfg.anchors_per_batch = 1;
+            }
+            let opts = LiveConfig {
+                rate_hz,
+                use_timestamps,
+                rate_scale,
+                min_batch_frames,
+                max_wait_ms,
+                checkpoint_every_secs,
+                extra_train_secs,
+                synthetic_drift,
+                loop_closure_mode,
+                pose_revisions_path: pose_revisions,
+                out_ply,
+                out_rrd,
+                connect_rrd,
+                sog_rrd,
+                snapshot_every_secs,
+                log_depth,
+                z_up,
+                save_renders,
+            };
+            let load_depth = train.depth_provider == DepthProviderChoice::Recording;
+            let summary = live(
+                m.train_source(&train.dataset, load_depth)?,
+                &m.load_holdout(&train.dataset)?,
+                device,
+                cfg,
+                opts,
+                None,
+                None,
+            )
+            .await?;
+            write_json(out_json.as_ref(), &summary)?;
+        }
+        Command::Eval {
+            dataset,
+            ply,
+            save_renders,
+            out_json,
+        } => {
+            let m = DatasetManifest::load(&dataset)?;
+            let eval = evaluate_frames(
+                &m.load_holdout(&dataset)?,
+                &load_map(&ply, &device).await?,
+                None,
+                save_renders.as_deref(),
+                None,
+                true,
+            )
+            .await?;
+            write_json(out_json.as_ref(), &eval)?;
+        }
+        Command::Bench {
+            dataset,
+            gaussians,
+            steps,
+            warmup,
+            preset,
+            ppisp_full,
+            ppisp_controller,
+            out_json,
+        } => {
+            let m = DatasetManifest::load(&dataset)?;
+            let ppisp = if ppisp_full {
+                PpispConfig::full(ppisp_controller)
+            } else {
+                PpispConfig::default()
+            };
+            let res = bench_step_with_ppisp(
+                &m, &dataset, device, &gaussians, steps, warmup, preset, ppisp,
+            )
+            .await?;
+            write_json(out_json.as_ref(), &res)?;
+        }
+        Command::SogExport { ply, out_rrd } => {
+            let msg =
+                brush_serde::import::load_splat_from_ply(tokio::fs::File::open(&ply).await?, None)
+                    .await?;
+            let scene = Scene::new(&msg.data)?;
+            let rec = open_rrd(&out_rrd)?;
+            log_splats_sog(&rec, &scene)?;
+            rec.flush_blocking()?;
+            let summary = serde_json::json!({
+                "splats": scene.num_splats(),
+                "degree": scene.sh_degree(),
+                "out_rrd": out_rrd,
+            });
+            write_json(None, &summary)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_defaults_use_recording_depth_and_no_forced_rim() {
+        let cli = Cli::try_parse_from(["live-splat", "live", "--dataset", "/tmp/d"]).unwrap();
+        match cli.command {
+            Command::Live {
+                train,
+                sog_rrd,
+                log_depth,
+                ..
+            } => {
+                assert_eq!(train.depth_provider, DepthProviderChoice::Recording);
+                assert!(sog_rrd);
+                assert!(!log_depth);
+                assert!(!train.force_rim_falloff);
+                let cfg = train.to_config(true);
+                assert_eq!(cfg.prep_steps, 0);
+                assert_eq!(cfg.post_seed_steps, 2);
+                assert_eq!(cfg.post_prune_steps, 0);
+                assert_eq!(cfg.anchors_per_batch, 1);
+                assert_eq!(cfg.morton_every_batches, 4);
+            }
+            _ => panic!("expected live subcommand"),
+        }
+    }
+
+    #[test]
+    fn live_fast_converge_applies_low_latency_schedule_defaults() {
+        let cli = Cli::try_parse_from([
+            "live-splat",
+            "live",
+            "--dataset",
+            "/tmp/d",
+            "--morton-every-batches",
+            "4",
+            "--ppisp-lr",
+            "0.002",
+            "--fast-converge",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Live { train, .. } => {
+                let cfg = train.to_config(true);
+                assert_eq!(cfg.prep_steps, 0);
+                assert_eq!(cfg.post_seed_steps, 0);
+                assert_eq!(cfg.post_prune_steps, 0);
+                assert_eq!(cfg.anchors_per_batch, 1);
+                assert_eq!(cfg.morton_every_batches, 16);
+                assert!((cfg.ppisp.lr - 0.004).abs() < 1e-6);
+            }
+            _ => panic!("expected live subcommand"),
+        }
+    }
+}
