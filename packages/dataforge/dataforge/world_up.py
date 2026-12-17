@@ -11,11 +11,13 @@ the dataset; this module only measures.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, TypeAlias
 
 import numpy as np
 import rerun as rr
+import rerun.chunk as rrc
 from jaxtyping import Bool, Float64, Int64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
@@ -111,3 +113,21 @@ def measured_world_up(
     axis_index: int = int(np.argmax(np.abs(mean_xyz)))
     names: tuple[WorldUpAxis, WorldUpAxis, WorldUpAxis] = POSITIVE_WORLD_AXES if mean_xyz[axis_index] >= 0.0 else NEGATIVE_WORLD_AXES
     return MeasuredUp(axis=names[axis_index], fraction=float(abs(mean_xyz[axis_index]) / STANDARD_GRAVITY_MS2))
+
+
+def unit_vector(axis: WorldUpAxis) -> tuple[float, float, float]:
+    """``axis`` as a unit vector (``"-y"`` -> ``(0, -1, 0)``)."""
+    sign: float = -1.0 if axis[0] == "-" else 1.0
+    return (sign * float(axis[1] == "x"), sign * float(axis[1] == "y"), sign * float(axis[1] == "z"))
+
+
+def stated_world_up(stores: Sequence[rrc.LazyStore]) -> WorldUpAxis | None:
+    """The world's up axis as the first root ``ViewCoordinates`` in ``stores`` states it; None when none states an up or
+    down axis (a layer that never names its axes)."""
+    for store in stores:
+        for chunk in store.stream().filter(is_static=True, content="/", components="ViewCoordinates:xyz").to_chunks():
+            for cell in chunk.to_record_batch().column("ViewCoordinates:xyz").to_pylist():
+                for column, code in enumerate(cell[0] if cell else []):
+                    if code in (rr.encodings.ViewDir.Up.value, rr.encodings.ViewDir.Down.value):
+                        return (POSITIVE_WORLD_AXES if code == rr.encodings.ViewDir.Up.value else NEGATIVE_WORLD_AXES)[column]
+    return None

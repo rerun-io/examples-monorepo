@@ -126,6 +126,8 @@ class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
     layers: tuple[str, ...] = (paths.BASE_LAYER, VIDEO_LAYERS[WIDE], VIDEO_LAYERS[ULTRAWIDE], paths.DEPTH_LAYER, paths.GT_LAYER)
     trail_rigs: ClassVar[tuple[int, ...]] = (0,)
     """The iPad: its head trail comes from ``dataforge-trail``."""
+    trail_follow: ClassVar[bool] = True
+    """The segment layouts' Now view rides the iPad's follow frame (``arkitscenes_blueprint.CHASE``)."""
     download_selects = True
     """``download()`` fetches the selected captures, every capture of ``metadata.csv`` when unset."""
 

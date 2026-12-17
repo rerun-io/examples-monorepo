@@ -297,6 +297,10 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
     """Moving rigs that get a derived head trail (``dataforge-trail``, layer ``trail``) and whose 3D views show it; empty
     for a dataset whose pose layers write their own trails (rig datasets, GSI) or whose rigs never move."""
 
+    trail_follow: ClassVar[bool] = False
+    """The ``trail`` layer also writes each trail rig's level follow frame (``schema.follow_path``), for a layout whose
+    chase is a ``blueprints.FollowChase``; the base layer must state the world's axes at the root."""
+
     path_sources: ClassVar[tuple[str, ...]] = ()
     """Run sources whose whole path a pose layer writes (``/world/runs/<source>/trajectory``) from the trail rigs' own poses.
     The card excludes them, and the segment layout then drops the derived whole path, which would draw the same line twice."""
