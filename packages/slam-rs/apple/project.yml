@@ -28,7 +28,7 @@ targets:
       base:
         PRODUCT_NAME: SlamNative
         PRODUCT_BUNDLE_IDENTIFIER: com.emve.SlamNative
-        SWIFT_OBJC_BRIDGING_HEADER: SlamNative/SlamBridge.h
+        SWIFT_OBJC_BRIDGING_HEADER: ../crates/slam-rs-ios/include/slam_rs_ios.h
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
@@ -83,7 +83,7 @@ targets:
       base:
         PRODUCT_NAME: SlamViewer
         PRODUCT_BUNDLE_IDENTIFIER: com.emve.SlamViewer
-        SWIFT_OBJC_BRIDGING_HEADER: SlamViewer/SlamViewerBridge.h
+        SWIFT_OBJC_BRIDGING_HEADER: ../crates/slam-rs-ios/include/slam_rs_ios.h
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: NO

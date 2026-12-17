@@ -8,11 +8,9 @@ use crate::defaults;
 use crate::live::Intrinsics;
 use crate::live_run::{LiveRequest, LiveRun};
 use crate::viz::{CameraModel, FrameEvent, Viz};
-use crate::{IosReplayReport, PROGRESS, c_str_to_string, into_c_string};
+use crate::{IosReplayReport, PROGRESS, ReplayExecParams, c_str_to_string, execute_replay, into_c_string};
 use rerun::RecordingStream;
-use slam_rs::config::VioConfig;
-use slam_rs::replay::{ReplayInput, ReplayOptions, read_text, run_replay, trajectory_csv};
-use slam_rs::{Backend, BackendRequest, select_backend};
+use slam_rs::replay::ReplayInput;
 use std::ffi::c_char;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -149,12 +147,6 @@ fn run_visual_replay(
     viz: &mut Viz,
     out_csv: &Path,
 ) -> Result<IosReplayReport, String> {
-    let config =
-        VioConfig::from_json_str(&read_text(config_file)?).map_err(|e| format!("config: {e:?}"))?;
-    let backend_req: BackendRequest = backend_str.parse()?;
-    let backend: Backend =
-        select_backend(backend_req).map_err(|e| format!("--backend {backend_str}: {e}"))?;
-    let adapter = crate::adapter_name(backend);
     let video_track = std::mem::take(&mut input.video_tracks).into_iter().next();
     let camera_model =
         CameraModel::from_calibration_for_video(&input.calibration, video_track.as_ref())?;
@@ -192,37 +184,31 @@ fn run_visual_replay(
         .map(|r| (r.t_ns, r.gyro, r.accel))
         .collect();
 
-    set_catalog_status(|s| {
-        s.state = CatalogState::Running;
-        s.adapter = adapter.to_owned();
-        s.framesets = framesets;
-        s.fetch_s = fetch_s;
-    });
-
-    PROGRESS.clear();
     let started = Instant::now();
     let mut imu_cursor = 0usize;
     let mut video_cursor = 0usize;
-    let mut log_error: Option<String> = None;
-    let threads = threads.max(1);
 
-    let mut run = run_replay(
+    let (report, final_rows) = execute_replay(
         input,
-        config,
-        ReplayOptions {
-            backend,
+        &ReplayExecParams {
+            config_file,
+            backend: backend_str,
             threads,
             pace_fps,
-            ..ReplayOptions::default()
+            fetch_s,
+            out_csv: Some(out_csv),
         },
-        Some(&PROGRESS.stop),
+        &PROGRESS,
+        |backend| {
+            let adapter = crate::adapter_name(backend);
+            set_catalog_status(|s| {
+                s.state = CatalogState::Running;
+                s.adapter = adapter.to_owned();
+                s.framesets = framesets;
+                s.fetch_s = fetch_s;
+            });
+        },
         |step| {
-            PROGRESS.frames.store(step.frames, Ordering::Relaxed);
-            PROGRESS.tracked.store(step.tracked, Ordering::Relaxed);
-            PROGRESS
-                .last_track_us
-                .store((step.track_ms * 1e3) as u64, Ordering::Relaxed);
-
             let mut logged_imu = false;
             while imu_cursor < imu_for_viz.len() && imu_for_viz[imu_cursor].0 <= step.t_ns {
                 if !logged_imu {
@@ -237,15 +223,11 @@ fn run_visual_replay(
                     && track.packets[video_cursor].t_ns <= step.t_ns
                 {
                     let pkt = &track.packets[video_cursor];
-                    if let Err(err) = viz.video_sample(pkt.t_ns, &pkt.data) {
-                        log_error = Some(err);
-                        PROGRESS.stop.store(true, Ordering::Relaxed);
-                        return;
-                    }
+                    viz.video_sample(pkt.t_ns, &pkt.data)?;
                     video_cursor += 1;
                 }
             }
-            if let Err(err) = viz.frame(&FrameEvent {
+            viz.frame(&FrameEvent {
                 index: step.frame,
                 t_ns: step.t_ns,
                 resolution: cam0_res,
@@ -253,11 +235,7 @@ fn run_visual_replay(
                 track_ms: step.track_ms,
                 world_from_rig: step.pose,
                 vio: step.vio,
-            }) {
-                log_error = Some(err);
-                PROGRESS.stop.store(true, Ordering::Relaxed);
-                return;
-            }
+            })?;
             if step.frames.is_multiple_of(10) || step.frames == framesets {
                 let wall = started.elapsed().as_secs_f64();
                 set_catalog_status(|s| {
@@ -268,25 +246,12 @@ fn run_visual_replay(
                     s.last_track_ms = step.track_ms;
                 });
             }
+            Ok(())
         },
+        || set_catalog_status(|s| s.state = CatalogState::FinishingMap),
     )?;
-    if let Some(err) = log_error {
-        return Err(err);
-    }
-
-    set_catalog_status(|s| s.state = CatalogState::FinishingMap);
-    let finished = run.finish(true)?;
-    let final_rows: Vec<(i64, [f64; 7])> = run
-        .published
-        .iter()
-        .map(|&(t_ns, _)| t_ns)
-        .zip(finished.final_poses.iter().copied())
-        .collect();
     viz.final_trajectory(&final_rows);
-    std::fs::write(out_csv, trajectory_csv(final_rows))
-        .map_err(|e| format!("{}: {e}", out_csv.display()))?;
 
-    let report = IosReplayReport::from_run(&run, &finished, backend, threads, fetch_s, pace_fps);
     set_catalog_status(|s| {
         s.state = CatalogState::Done;
         s.frames = report.processed_frames;
