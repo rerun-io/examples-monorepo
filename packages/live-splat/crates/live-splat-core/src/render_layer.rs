@@ -393,29 +393,35 @@ pub fn split_temporal_units(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(units)
 }
 
+/// A `DepthVideoStream` field with its component type: the depth visualizer matches its required `codec` by type.
+fn depth_field(field: &str, component_type: rerun::ComponentType) -> ComponentDescriptor {
+    ComponentDescriptor::partial(ComponentIdentifier::from_archetype_field(
+        DEPTH_ARCHETYPE.into(),
+        field,
+    ))
+    .with_archetype(DEPTH_ARCHETYPE.into())
+    .with_component_type(component_type)
+}
+
 fn log_depth_static(
     rec: &RecordingStream,
     entity: &str,
     meter: f32,
     range_codes: f64,
 ) -> Result<()> {
-    use rerun::{ComponentBatch as _, components};
-    let d = |field: &str| {
-        ComponentDescriptor::partial(ComponentIdentifier::from_archetype_field(
-            DEPTH_ARCHETYPE.into(),
-            field,
-        ))
-        .with_archetype(DEPTH_ARCHETYPE.into())
-    };
+    use rerun::{Component as _, ComponentBatch as _, components};
     let batches = vec![
-        SerializedComponentBatch::new([components::VideoCodec::AV1].to_arrow()?, d("codec")),
+        SerializedComponentBatch::new(
+            [components::VideoCodec::AV1].to_arrow()?,
+            depth_field("codec", components::VideoCodec::name()),
+        ),
         SerializedComponentBatch::new(
             [components::DepthMeter::from(meter)].to_arrow()?,
-            d("meter"),
+            depth_field("meter", components::DepthMeter::name()),
         ),
         SerializedComponentBatch::new(
             [components::ValueRange::from([0.0, range_codes])].to_arrow()?,
-            d("depth_range"),
+            depth_field("depth_range", components::ValueRange::name()),
         ),
     ];
     rec.log_serialized_batches(entity, true, batches)?;
@@ -423,12 +429,8 @@ fn log_depth_static(
 }
 
 fn log_depth_sample(rec: &RecordingStream, entity: &str, unit: Vec<u8>) -> Result<()> {
-    use rerun::{ComponentBatch as _, components};
-    let desc = ComponentDescriptor::partial(ComponentIdentifier::from_archetype_field(
-        DEPTH_ARCHETYPE.into(),
-        "sample",
-    ))
-    .with_archetype(DEPTH_ARCHETYPE.into());
+    use rerun::{Component as _, ComponentBatch as _, components};
+    let desc = depth_field("sample", components::VideoSample::name());
     let arr = [components::VideoSample::from(unit)].to_arrow()?;
     rec.log_serialized_batches(
         entity,
