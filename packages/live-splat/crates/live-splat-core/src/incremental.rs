@@ -469,32 +469,72 @@ impl IncrementalTrainer {
             refiner.step_optimizer(&mut grads, self.config.lr_pose_opt);
         }
         timer.lap(&self.device, &mut self.stage_accum.ppisp_opt_s)?;
-        let (transform_lr, sh_lr, opacity_lr) = if self.config.schedule.fast_converge {
-            let (mean, rot_scale, sh, opacity) = self.config.schedule.rates(progress);
-            (
-                self.mean_columns.clone() * mean + self.fast_rot_scale.clone() * rot_scale,
+        if self.config.schedule.packed_adam || self.config.schedule.flush_every != 0 {
+            let (mean, shape, sh_lr, opacity_lr) = if self.config.schedule.fast_converge {
+                self.config.schedule.rates(progress)
+            } else {
+                (0.001, 1., 0.008, 0.05)
+            };
+            let rot = 0.003 * shape;
+            let log = 0.015 * shape;
+            let scale = [mean, mean, mean, rot, rot, rot, rot, log, log, log];
+            let t = diff.transforms.val();
+            let s = diff.sh_coeffs.val();
+            let o = diff.raw_opacities.val();
+            let gradients = (
+                t.grad_remove(&mut grads).unwrap(),
+                s.grad_remove(&mut grads).unwrap(),
+                o.grad_remove(&mut grads).unwrap(),
+            );
+            let options = crate::splat_adam::Options {
+                packed: self.config.schedule.packed_adam,
+                flush_every: self.config.schedule.flush_every,
+                flush: self.config.max_steps == Some(self.steps + 1),
+                active_sh_channels: s.dims()[1] * 3,
+            };
+            let (t, s, o) = map.fast_adam.step(
+                (t.inner(), s.inner(), o.inner()),
+                gradients,
+                scale,
+                sh_lr,
+                opacity_lr,
+                options,
+            );
+            diff.transforms = diff
+                .transforms
+                .map(|_| Tensor::from_inner(t).require_grad());
+            diff.sh_coeffs = diff.sh_coeffs.map(|_| Tensor::from_inner(s).require_grad());
+            diff.raw_opacities = diff
+                .raw_opacities
+                .map(|_| Tensor::from_inner(o).require_grad());
+        } else {
+            let (transform_lr, sh_lr, opacity_lr) = if self.config.schedule.fast_converge {
+                let (mean, rot_scale, sh, opacity) = self.config.schedule.rates(progress);
+                (
+                    self.mean_columns.clone() * mean + self.fast_rot_scale.clone() * rot_scale,
+                    sh,
+                    opacity,
+                )
+            } else {
+                (self.lr.clone(), 0.008_f32, 0.05_f32)
+            };
+            let (time, transforms) = map.transforms.take(&diff.transforms, &mut grads);
+            let (sh_time, sh) = map.sh.take(&diff.sh_coeffs, &mut grads);
+            let (opacity_time, opacity) = map.opacity.take(&diff.raw_opacities, &mut grads);
+            assert_eq!((sh_time, opacity_time), (time, time));
+            let (transforms, sh, opacity) = crate::splat_adam::step_all(
+                transforms,
                 sh,
                 opacity,
-            )
-        } else {
-            (self.lr.clone(), 0.008_f32, 0.05_f32)
-        };
-        let (time, transforms) = map.transforms.take(&diff.transforms, &mut grads);
-        let (sh_time, sh) = map.sh.take(&diff.sh_coeffs, &mut grads);
-        let (opacity_time, opacity) = map.opacity.take(&diff.raw_opacities, &mut grads);
-        assert_eq!((sh_time, opacity_time), (time, time));
-        let (transforms, sh, opacity) = crate::splat_adam::step_all(
-            transforms,
-            sh,
-            opacity,
-            transform_lr,
-            sh_lr,
-            opacity_lr,
-            time as i32,
-        );
-        map.transforms.put(&mut diff.transforms, time, transforms);
-        map.sh.put(&mut diff.sh_coeffs, time, sh);
-        map.opacity.put(&mut diff.raw_opacities, time, opacity);
+                transform_lr,
+                sh_lr,
+                opacity_lr,
+                time as i32,
+            );
+            map.transforms.put(&mut diff.transforms, time, transforms);
+            map.sh.put(&mut diff.sh_coeffs, time, sh);
+            map.opacity.put(&mut diff.raw_opacities, time, opacity);
+        }
         map.splats = diff.valid();
         timer.lap(&self.device, &mut self.stage_accum.splat_opt_s)?;
         let elapsed = start.elapsed();

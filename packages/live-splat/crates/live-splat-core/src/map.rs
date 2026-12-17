@@ -88,6 +88,7 @@ pub struct Map {
     pub(crate) transforms: Slots<2>,
     pub(crate) sh: Slots<3>,
     pub(crate) opacity: Slots<1>,
+    pub(crate) fast_adam: crate::splat_adam::FastAdam,
 }
 
 impl Map {
@@ -115,6 +116,10 @@ impl Map {
                 &mut m.splats.raw_opacities,
                 Rows::Append(new.raw_opacities.val()),
             );
+            if let Some(state) = m.fast_adam.state.take() {
+                let extra = Tensor::zeros([n, state.dims()[1]], device);
+                m.fast_adam.state = Some(Tensor::cat(vec![state, extra], 0));
+            }
             m.ids.extend(ids);
         } else {
             *map = Some(Self {
@@ -123,6 +128,7 @@ impl Map {
                 transforms: Slots::default(),
                 sh: Slots::default(),
                 opacity: Slots::default(),
+                fast_adam: Default::default(),
             });
         }
     }
@@ -173,6 +179,9 @@ impl Map {
             [self.ids.len()],
         );
         let keep: Tensor<1, Int> = Tensor::from_data(data, &self.splats.device());
+        if let Some(state) = self.fast_adam.state.take() {
+            self.fast_adam.state = Some(state.select(0, keep.clone()));
+        }
         self.transforms
             .resize(&mut self.splats.transforms, Rows::Keep(keep.clone()));
         self.sh

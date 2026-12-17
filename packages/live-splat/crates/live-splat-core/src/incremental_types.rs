@@ -136,7 +136,10 @@ impl IncrementalConfig {
         fast_converge: bool,
     ) -> Self {
         let mut cfg = Self::for_preset(preset);
-        cfg.schedule = FastSchedule { fast_converge };
+        cfg.schedule = FastSchedule {
+            fast_converge,
+            ..Default::default()
+        };
         cfg.max_gaussians = max_gaussians;
         cfg.prep_steps = 0;
         cfg.post_seed_steps = if fast_converge { 0 } else { 2 };

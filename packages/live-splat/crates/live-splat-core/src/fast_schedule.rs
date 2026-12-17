@@ -14,6 +14,12 @@ pub struct FastSchedule {
     /// Pace live seeds, adapt SSIM to image size, and cool splat updates near the end.
     #[arg(long)]
     pub fast_converge: bool,
+    /// Store both Adam moments in one stochastically rounded BF16 pair.
+    #[arg(long)]
+    pub packed_adam: bool,
+    /// Skip invisible splats between flushes (zero keeps dense updates).
+    #[arg(long, default_value_t = 0)]
+    pub flush_every: u32,
 }
 
 impl FastSchedule {
@@ -68,6 +74,7 @@ mod tests {
     fn preset() -> FastSchedule {
         FastSchedule {
             fast_converge: true,
+            ..Default::default()
         }
     }
 

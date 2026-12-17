@@ -467,3 +467,12 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "splat_adam/tests.rs"]
+mod fast_tests;
+
+mod fast;
+#[cfg(test)]
+use fast::Parameters;
+pub(crate) use fast::{FastAdam, Options};
