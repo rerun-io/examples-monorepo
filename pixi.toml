@@ -41,7 +41,7 @@ py-opencv = "*"
 numpy = "*"
 pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
-orjson = ">=3.11,<4"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
 jaxtyping = "*"
 hf-transfer = "*"
 scipy = "*"
@@ -90,7 +90,7 @@ py-opencv = "*"
 numpy = "*"
 pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
-orjson = ">=3.11,<4"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
 jaxtyping = "*"
 hf-transfer = "*"
 scipy = "*"
@@ -1379,7 +1379,7 @@ numpy = "*"
 scipy = "*"
 pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
-orjson = ">=3.11,<4"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
 jaxtyping = "*"
 tyro = ">=0.9.1,<0.10"
 # selfcap_soma.assets downloads SOMA-X from a pinned HF revision.
@@ -1899,7 +1899,7 @@ hf-transfer = "*"
 tyro = ">=0.9.1,<0.10"
 pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
-orjson = ">=3.11,<4"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
 scipy = "*"
 pillow = "*"
 rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
@@ -2345,7 +2345,7 @@ platforms = ["linux-64", "linux-aarch64"]
 pandas = ">=2"
 pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
-orjson = ">=3.11,<4"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
 
 [feature.canonical-viewer-server-ab.pypi-dependencies]
 datafusion = "==54.0.0"  # rerun-sdk[catalog]; PyPI, see [feature.common.pypi-dependencies]
@@ -2375,7 +2375,7 @@ image-gs = { path = "recipes/hexels-src" }
 tyro = ">=0.9.1,<0.10"
 pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
-orjson = ">=3.11,<4"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
 jaxtyping = "*"
 numpy = "*"
 pillow = "*"
@@ -3168,7 +3168,7 @@ py-opencv = "*"
 numpy = "*"
 pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
-orjson = ">=3.11,<4"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
 jaxtyping = "*"
 scipy = "*"
 tqdm = "*"
@@ -3542,7 +3542,7 @@ scipy = "*"
 jaxtyping = "*"
 safetensors = "*"
 pyserde = ">=0.31.2"
-orjson = ">=3.11,<4"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
 tomli-w = ">=1.2,<2"
 
 [feature.somafit.pypi-dependencies]
@@ -3841,7 +3841,7 @@ platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 [feature.agent-traces.dependencies]
 python = "3.12.*"
 pyserde = "*"
-orjson = "*"
+orjson = { version = ">=3.13.0", build-number = ">=2" }
 tomli-w = "*"
 tyro = ">=0.9.1,<0.10"
 # This torch-free lane restates `common`'s rerun-sdk pin.
