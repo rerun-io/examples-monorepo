@@ -1,4 +1,9 @@
 use super::*;
+use crate::log::LogError;
+use crate::log::tests::{temp_dir, test_rig};
+use std::collections::BTreeMap;
+use std::io::BufReader;
+use std::path::Path;
 use crate::hands::perspective::CropCamera;
 use crate::hands::{CropSource, DetNetHit, HandFrameResult, HandOutput, KeyNetView, ViewOutcome};
 use nalgebra::Vector3;
@@ -299,4 +304,63 @@ fn timings_are_thinned_in_the_fixed_series_order() {
     let third = state.record(2, None, "", None, &signals).scene.timings.unwrap_or([0.0; TIMING_SERIES.len()]);
     assert!(third[0].is_nan() && third[2] == 5.0 && third[3] == 12.0);
     assert_eq!((TIMING_SERIES[2], TIMING_SERIES[3]), ("slam_ms", "hands_ms"));
+}
+
+/// Static `Pinhole` per camera in a saved recording: (image_from_camera column-major, resolution, image_plane_distance).
+fn pinholes(path: &Path) -> BTreeMap<String, (Vec<f32>, Vec<f32>, f32)> {
+    use rerun::external::arrow::array::{Array, AsArray, FixedSizeListArray};
+    let mut out = BTreeMap::new();
+    let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{e}"));
+    let decoder = re_log_encoding::DecoderApp::decode_eager(BufReader::new(file)).unwrap_or_else(|e| panic!("{e}"));
+    for message in decoder.flatten() {
+        if let rerun::log::LogMsg::ArrowMsg(_, arrow) = &message
+            && let Ok(chunk) = rerun::log::Chunk::from_arrow_msg(arrow)
+            && chunk.entity_path().to_string().ends_with("/pinhole")
+        {
+            let get = |name: &str| -> Vec<f32> {
+                let column = chunk.components().0.values().find(|c| c.descriptor.component.as_str() == name).unwrap_or_else(|| panic!("{name}"));
+                let row = column.list_array.value(0);
+                let fixed = row.as_any().downcast_ref::<FixedSizeListArray>().map(|f| f.value(0));
+                let values = fixed.as_ref().map_or_else(|| row.clone(), |v| v.clone());
+                values.as_primitive::<rerun::external::arrow::datatypes::Float32Type>().values().to_vec()
+            };
+            let distance = get("Pinhole:image_plane_distance");
+            out.insert(chunk.entity_path().to_string(), (get("Pinhole:image_from_camera"), get("Pinhole:resolution"), distance[0]));
+        }
+    }
+    out
+}
+
+#[test]
+fn full_resolution_video_gets_the_calibration_s_own_pinholes() -> Result<(), LogError> {
+    // DataForge's `log_camera_node` logs the calibration unscaled, at its own size: the 1080p colour video fills that pinhole.
+    let rig = test_rig();
+    let path = temp_dir("pinholes-full").join("out.rrd");
+    let rec = rerun::RecordingStreamBuilder::new("robocap").save(&path).map_err(|e| LogError::Invalid(e.to_string()))?;
+    log_static_scene(&rec, &rig, true, PaneSpace::Full)?;
+    rec.flush_blocking().map_err(|e| LogError::Invalid(e.to_string()))?;
+    drop(rec);
+    let pinholes = pinholes(&path);
+    assert_eq!(pinholes.len(), NUM_CAMERAS);
+    for (camera, cam) in rig.cameras.iter().enumerate() {
+        let (m, resolution, _) = &pinholes[&pinhole_path(camera)];
+        // Column-major: [fx, 0, 0, 0, fy, 0, cx, cy, 1].
+        let k = [cam.focal[0], cam.focal[1], cam.principal[0], cam.principal[1]].map(|v| v as f32);
+        assert_eq!([m[0], m[4], m[6], m[7]], k, "cam_{camera:02}");
+        assert_eq!(resolution, &vec![cam.width as f32, cam.height as f32]);
+    }
+    Ok(())
+}
+
+#[test]
+fn small_preview_video_keeps_640x360_pinholes() -> Result<(), LogError> {
+    let path = temp_dir("pinholes-small").join("out.rrd");
+    let rec = rerun::RecordingStreamBuilder::new("robocap").save(&path).map_err(|e| LogError::Invalid(e.to_string()))?;
+    log_static_scene(&rec, &test_rig(), true, PaneSpace::Small)?;
+    rec.flush_blocking().map_err(|e| LogError::Invalid(e.to_string()))?;
+    drop(rec);
+    let (m, resolution, _) = &pinholes(&path)[&pinhole_path(0)];
+    assert_eq!(resolution, &vec![640.0, 360.0]);
+    assert!((m[0] - 200.0).abs() < 1e-3 && (m[6] - 319.5).abs() < 1e-3, "{m:?}");
+    Ok(())
 }

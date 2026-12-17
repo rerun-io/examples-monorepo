@@ -17,7 +17,7 @@ use std::thread::JoinHandle;
 use crate::frame::{NUM_CAMERAS, Rig};
 use crate::hands::{self, HandTimings, HandsConfig, HandsError};
 use crate::log::scene::{Content, HandOverlays};
-use crate::log::{LogError, LogStats, Logger, LoggerConfig, LoggerSink, VideoMode};
+use crate::log::{LogError, LogStats, Logger, LoggerConfig, LoggerSink, TimeOrigin, VideoMode};
 use crate::nets::HandNets;
 use crate::sched::{
     self, FramesetSink, HandsStage, OutputRecord, PipelineConfig, RunSummary, SchedError, SinkError,
@@ -162,7 +162,7 @@ impl HandsLayerWriter {
             save: Some(config.output),
             video: VideoMode::Off,
             recording_id: Some(config.recording_id),
-            time_origin_ns: Some(0),
+            time_origin: TimeOrigin::fixed(0),
             hand_overlays: config.hand_overlays,
             content: Content::HandsLayer,
             lossless: true,

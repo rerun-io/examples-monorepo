@@ -18,6 +18,8 @@ use crate::hands::perspective::CropCamera;
 use crate::hands::{CropSource, DetNetHit, HandOutput, KeyNetView, ViewOutcome};
 use crate::sched::FrameTimings;
 
+mod sensors;
+
 pub(crate) fn test_rig() -> Rig {
     let cameras = CAMERA_NAMES
         .iter()
@@ -44,7 +46,7 @@ pub(crate) fn test_rig() -> Rig {
     }
 }
 
-fn temp_dir(name: &str) -> PathBuf {
+pub(crate) fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("robocap-live-log-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
@@ -255,6 +257,7 @@ fn save_hands(
             slam_status: "tracking",
             hands: Some(&result),
             timings: &timings,
+            imu: &[],
         })?;
     }
     logger.finish()?;
@@ -271,7 +274,7 @@ fn a_hands_layer_saves_only_the_hands_and_no_recording_properties_and_drops_noth
         video: VideoMode::Off,
         hand_overlays: scene::HandOverlays::Debug,
         recording_id: Some("segment".into()),
-        time_origin_ns: Some(0),
+        time_origin: TimeOrigin::fixed(0),
         content: scene::Content::HandsLayer,
         lossless: true,
         input_queue: 1,
@@ -289,6 +292,7 @@ fn a_hands_layer_saves_only_the_hands_and_no_recording_properties_and_drops_noth
             slam_status: "reference",
             hands: Some(&result),
             timings: &timings,
+            imu: &[],
         })?;
     }
     let (stats, _) = logger.finish()?;
@@ -397,7 +401,7 @@ fn debug_overlays_save_keynet_dots_with_simplecvs_confidence_components_and_crop
 fn a_saved_recording_holds_scene_video_pose_trajectory_hands_and_timings() -> Result<(), LogError> {
     let (video, encoder) = match host_encoder() {
         Some(encoder) => (VideoMode::H264, encoder),
-        None => (VideoMode::Raw, video::mpp(SMALL_SIZE, 30, 1_000_000, 30)?),
+        None => (VideoMode::Off, video::mpp(SMALL_SIZE, 30, 1_000_000, 30)?),
     };
     let dir = temp_dir("save");
     let save = dir.join("out.rrd");
@@ -427,6 +431,7 @@ fn a_saved_recording_holds_scene_video_pose_trajectory_hands_and_timings() -> Re
             slam_status: "tracking",
             hands: Some(&result),
             timings: &timings,
+            imu: &[],
         })?;
     }
     let (stats, encoders) = logger.finish()?;
@@ -435,17 +440,16 @@ fn a_saved_recording_holds_scene_video_pose_trajectory_hands_and_timings() -> Re
         (frames, 0, 0)
     );
     let rows = rows_per_entity(&save);
-    let video_entity = if video == VideoMode::H264 {
-        "/world/rig_00/cam_00/pinhole/video"
-    } else {
-        "/world/rig_00/cam_00/pinhole/image"
-    };
+    let n = frames as usize;
     if video == VideoMode::H264 {
         assert_eq!(encoders.len(), NUM_CAMERAS);
         assert_eq!(stats.video_samples, frames * NUM_CAMERAS as u64);
+        assert_eq!(
+            rows.get("/world/rig_00/cam_00/pinhole/video").copied(),
+            Some(n),
+            "{rows:?}"
+        );
     }
-    let n = frames as usize;
-    assert_eq!(rows.get(video_entity).copied(), Some(n), "{rows:?}");
     assert_eq!(rows.get("/world/rig_00").copied(), Some(n));
     // An edge every third frameset; timings every second one; fps from the second sample on; counters every 15th.
     assert_eq!(
@@ -495,9 +499,10 @@ fn an_unreachable_viewer_never_blocks_the_caller_and_drops_are_counted() -> Resu
     // Port 9 (discard) is closed on the test hosts: the gRPC client keeps retrying, the SDK buffers fill, the queue drops.
     let options = LoggerConfig {
         viewer: Some("rerun+http://127.0.0.1:9/proxy".into()),
-        video: VideoMode::Raw,
-        preview_queue: 16,
-        preview_max_bytes_in_flight: 1024 * 1024,
+        video: VideoMode::Off,
+        preview_queue: 8,
+        // Small enough that a few frames of scene + IMU chunks saturate the gRPC buffer without needing a video encoder.
+        preview_max_bytes_in_flight: 4 * 1024,
         input_queue: 64,
         ..LoggerConfig::default()
     };
@@ -505,14 +510,24 @@ fn an_unreachable_viewer_never_blocks_the_caller_and_drops_are_counted() -> Resu
     let mut slowest = Duration::ZERO;
     for frame in 0..90u64 {
         let images: Vec<Luma> = (0..NUM_CAMERAS as u64).map(|c| image(frame + c)).collect();
+        let t_ns = frame as i64 * 33_333_333;
+        let result = hands(frame);
+        let imu: Vec<kornia_staging_sensors::imu::CombinedImuSample> = (0..64)
+            .map(|k| kornia_staging_sensors::imu::CombinedImuSample {
+                timestamp_ns: t_ns + k * 500_000,
+                gyro: [0.01, -0.02, 0.03].into(),
+                accel: [0.0, 0.0, 9.81].into(),
+            })
+            .collect();
         let start = Instant::now();
         logger.log_frameset(&FrameLog {
-            t_ns: frame as i64 * 33_333_333,
+            t_ns,
             small: std::array::from_fn(|c| images.get(c)),
             world_from_rig: None,
             slam_status: "off",
-            hands: None,
+            hands: Some(&result),
             timings: &FrameTimings::downsampled(1.0),
+            imu: &imu,
         })?;
         slowest = slowest.max(start.elapsed());
         std::thread::sleep(Duration::from_millis(5));
@@ -544,7 +559,7 @@ fn a_gap_in_a_cameras_preview_samples_withholds_them_until_its_next_keyframe() {
     };
     let mut readers: Vec<VideoSink> = (0..2)
         .map(|_| VideoSink {
-            save: Arc::new(Mutex::new(None)),
+            save: None,
             preview: Some(queue.clone()),
             counters: counters.clone(),
             seq: 0,
@@ -599,8 +614,9 @@ fn a_gap_in_a_cameras_preview_samples_withholds_them_until_its_next_keyframe() {
 #[test]
 fn video_modes_parse() {
     assert_eq!("h264".parse::<VideoMode>().ok(), Some(VideoMode::H264));
-    assert_eq!("raw".parse::<VideoMode>().ok(), Some(VideoMode::Raw));
+    assert_eq!("colour".parse::<VideoMode>().ok(), Some(VideoMode::Colour1080p));
     assert_eq!("off".parse::<VideoMode>().ok(), Some(VideoMode::Off));
+    assert!("raw".parse::<VideoMode>().is_err());
     assert!("av1".parse::<VideoMode>().is_err());
 }
 
@@ -611,7 +627,7 @@ fn saving_is_refused_below_the_free_space_floor_and_the_video_set_is_respected()
     let options = LoggerConfig {
         save: Some(dir.join("never.rrd")),
         save_min_free_bytes: u64::MAX,
-        video: VideoMode::Raw,
+        video: VideoMode::Off,
         video_cameras: vec![1, 4],
         input_queue: 16,
         ..LoggerConfig::default()
@@ -625,6 +641,7 @@ fn saving_is_refused_below_the_free_space_floor_and_the_video_set_is_respected()
         slam_status: "",
         hands: None,
         timings: &FrameTimings::downsampled(1.0),
+        imu: &[],
     })?;
     let (stats, _) = logger.finish()?;
     assert!(stats.save_stopped_low_disk);
@@ -762,17 +779,19 @@ fn six_encoders_close_together_before_any_is_drained() -> Result<(), LogError> {
     Ok(())
 }
 
-fn logger_stopped_for_low_disk(save: RecordingStream, path: PathBuf) -> Result<Logger, LogError> {
+/// A logger whose worker has stopped saving to `path` for low disk; `serves_live`: `save` also has a live sink.
+fn logger_stopped_for_low_disk(save: RecordingStream, serves_live: bool, path: PathBuf) -> Result<Logger, LogError> {
     let counters = Arc::new(LogCounters::default());
     let shutdown = Arc::new(Shutdown::default());
     let mut worker = Worker {
         shutdown: shutdown.clone(),
         finalizer: None,
         video: VideoMode::Off,
-        video_cameras: Vec::new(),
         encoders: Vec::new(),
-        save: Arc::new(Mutex::new(Some(save))),
+        save: Some(save),
+        owns_save: true,
         save_path: Some(path),
+        serves_live,
         save_min_free_bytes: 0,
         last_disk_check: Instant::now(),
         preview: None,
@@ -780,9 +799,12 @@ fn logger_stopped_for_low_disk(save: RecordingStream, path: PathBuf) -> Result<L
         state: RecordState::default(),
         delivered: DeliveredState::default(),
         content: scene::Content::Full,
+        pane_space: scene::PaneSpace::Small,
         notice: None,
         fps_window: Default::default(),
         last_worker_ms: 0.0,
+        mag: None,
+        time_origin: TimeOrigin::first_sample(),
     };
     // Saving has already started. Simulate the next filesystem check crossing its configured floor.
     worker.frameset(FrameItem {
@@ -792,12 +814,16 @@ fn logger_stopped_for_low_disk(save: RecordingStream, path: PathBuf) -> Result<L
         slam_status: "tracking".into(),
         hands: None,
         timings: FrameTimings::downsampled(1.0),
+        imu: Vec::new(),
         received: Instant::now(),
     })?;
     worker.save_min_free_bytes = u64::MAX;
     worker.last_disk_check = Instant::now() - Duration::from_secs(3);
     assert!(worker.check_disk()?.is_some());
-    assert!(worker.finalizer.is_some());
+    // The finalizer ends the file on its own thread; framesets logged before it is done may still reach the file.
+    while !worker.finalizer.as_ref().expect("a low-disk finalizer").is_finished() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let (input, rx) = sync_channel(1);
     Ok(Logger {
         input: Some(input),
@@ -806,7 +832,8 @@ fn logger_stopped_for_low_disk(save: RecordingStream, path: PathBuf) -> Result<L
         shutdown,
         counters,
         started: Instant::now(),
-        time_origin_ns: None,
+        time_origin: TimeOrigin::first_sample(),
+        imu_carry: Vec::new(),
         recording_id: "low-disk".into(),
         lossless: false,
     })
@@ -818,10 +845,50 @@ fn low_disk_finalization_after_recording_starts_is_complete_when_finish_returns(
     let dir = temp_dir("low-disk-finish");
     let path = dir.join("saved.rrd");
     let save = rerun::RecordingStreamBuilder::new("low-disk").save(&path)?;
-    let logger = logger_stopped_for_low_disk(save, path.clone())?;
+    let logger = logger_stopped_for_low_disk(save, false, path.clone())?;
     let (stats, _) = logger.finish()?;
     assert!(stats.save_stopped_low_disk);
     assert_eq!(rows_per_entity(&path).get("/world/rig_00"), Some(&1));
+    std::fs::remove_dir_all(dir).unwrap();
+    Ok(())
+}
+
+#[test]
+fn low_disk_ends_only_the_file_and_the_live_stream_goes_on() -> Result<(), LogError> {
+    // The gRPC server shares the save stream: it must keep getting framesets after the file stops.
+    struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+    impl rerun::sink::LogSink for Counting {
+        fn send(&self, _: rerun::log::LogMsg) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn flush_blocking(&self, _: Duration) -> Result<(), rerun::sink::SinkFlushError> {
+            Ok(())
+        }
+    }
+    let dir = temp_dir("low-disk-live");
+    let path = dir.join("saved.rrd");
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let file = rerun::sink::FileSink::new(&path).map_err(|e| LogError::Invalid(e.to_string()))?;
+    let save = rerun::RecordingStreamBuilder::new("low-disk-live")
+        .set_sinks(vec![Box::new(file) as Box<dyn rerun::sink::LogSink>, Box::new(Counting(sent.clone()))])?;
+    let mut logger = logger_stopped_for_low_disk(save.clone(), true, path.clone())?;
+    save.flush_with_timeout(Duration::from_secs(5)).map_err(|e| LogError::Invalid(e.to_string()))?;
+    let before = sent.load(std::sync::atomic::Ordering::Relaxed);
+    let timings = FrameTimings::downsampled(1.0);
+    logger.log_frameset(&FrameLog {
+        t_ns: 456,
+        small: [None; NUM_CAMERAS],
+        world_from_rig: Some(&Isometry3::identity()),
+        slam_status: "tracking",
+        hands: None,
+        timings: &timings,
+        imu: &[],
+    })?;
+    let (stats, _) = logger.finish()?;
+    save.flush_with_timeout(Duration::from_secs(5)).map_err(|e| LogError::Invalid(e.to_string()))?;
+    assert!(stats.save_stopped_low_disk);
+    assert!(sent.load(std::sync::atomic::Ordering::Relaxed) > before, "the live sink got nothing after the file stopped");
+    assert_eq!(rows_per_entity(&path).get("/world/rig_00"), Some(&1), "the file holds only the frameset before the stop");
     std::fs::remove_dir_all(dir).unwrap();
     Ok(())
 }
@@ -839,7 +906,7 @@ fn logger_finish_reports_a_low_disk_finalizer_failure() -> Result<(), LogError> 
     }
     let save = rerun::RecordingStreamBuilder::new("low-disk-failure")
         .set_sinks(vec![Box::new(FailingFile) as Box<dyn rerun::sink::LogSink>])?;
-    let logger = logger_stopped_for_low_disk(save, PathBuf::from("/tmp"))?;
+    let logger = logger_stopped_for_low_disk(save, false, PathBuf::from("/tmp"))?;
     let error = logger
         .finish()
         .expect_err("the retained finalizer must report its flush failure");
@@ -864,33 +931,8 @@ fn serialized_blob_pointers(archetype: &dyn rerun::AsComponents) -> Vec<*const u
 }
 
 #[test]
-fn logged_images_and_video_samples_reach_rerun_without_a_copy()
+fn logged_video_samples_reach_rerun_without_a_copy()
 -> Result<(), Box<dyn std::error::Error>> {
-    // A raw image: the blob borrows the image's own pixels and keeps the image alive.
-    let luma: Luma = Arc::new(Image::new(
-        SMALL_SIZE,
-        (0..SMALL_SIZE.width * SMALL_SIZE.height)
-            .map(|i| (i % 251) as u8)
-            .collect(),
-    )?);
-    let pixels: *const u8 = luma.as_slice().as_ptr();
-    let blob = worker::luma_blob(&luma);
-    assert_eq!(
-        (blob.as_ptr(), blob.len(), Arc::strong_count(&luma)),
-        (pixels, luma.as_slice().len(), 2)
-    );
-    let image = rerun::Image::from_l8(blob, [SMALL_SIZE.width as u32, SMALL_SIZE.height as u32]);
-    assert_eq!(
-        serialized_blob_pointers(&image),
-        vec![pixels],
-        "the serialised image buffer is the image's memory"
-    );
-    drop(image);
-    assert_eq!(
-        Arc::strong_count(&luma),
-        1,
-        "the buffer releases the image when Rerun drops it"
-    );
     // An access unit: the save stream's and the preview's samples share the splitter's allocation.
     let unit = VideoSample {
         camera: 0,

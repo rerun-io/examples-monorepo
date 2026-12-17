@@ -35,6 +35,7 @@ impl FramesetSink for LoggerSink {
             slam_status: record.pose.map_or("none", |pose| pose.status.as_str()),
             hands: record.hands,
             timings: record.timings,
+            imu: record.imu,
         };
         logger.log_frameset(&frame).map_err(|e| SinkError { sink: "rerun".into(), message: e.to_string() })
     }

@@ -323,6 +323,7 @@ fn main() -> Result<(), Error> {
                 slam_status: status,
                 hands: hands.as_ref(),
                 timings: &timings,
+                imu: &[],
             })?;
             let took = call.elapsed();
             calls += 1;
