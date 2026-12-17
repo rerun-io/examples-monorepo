@@ -46,6 +46,8 @@ class Config(LoaderSettings):
 def main(config: Config) -> None:
     manifest = read_manifest(config.manifest)
     torch.multiprocessing.set_start_method("spawn", force=True)
+    torch.backends.cudnn.benchmark = True
+    torch.set_float32_matmul_precision("high")
     torch.manual_seed(config.seed)
     trainer = RTDetrTrainer(build_egohand_rtdetr(), config.settings(), AugmentSettings(), config.run_dir, "cuda",
                            config_json=to_json(config), resume=config.resume)

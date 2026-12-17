@@ -97,6 +97,8 @@ def measure(config: Config, segments: list[str], settings: LoaderSettings, scrat
 
 def main(config: Config) -> None:
     torch.multiprocessing.set_start_method("spawn", force=True)
+    torch.backends.cudnn.benchmark = True
+    torch.set_float32_matmul_precision("high")
     segments: list[str] = read_manifest(config.manifest).train_segments
     config.out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as scratch, config.out.open("a") as stream:

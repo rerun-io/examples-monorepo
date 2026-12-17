@@ -425,9 +425,14 @@ class RTDetrTrainer:
                     self.summarise(summary.losses, summary.images, summary.waited, time.perf_counter() - summary.started)
                     summary = TrainingWindow(time.perf_counter())
                 if self.state.step % self.settings.validate_every == 0 and not self.stopping:
+                    if minute.losses:
+                        self.log_minute(minute, sampler, origin)
                     began: float = time.perf_counter()
                     self.validate(validation())
-                    summary.started += time.perf_counter() - began
+                    sampler.means()
+                    now_after_val: float = time.perf_counter()
+                    summary.started += now_after_val - began
+                    minute = TrainingWindow(now_after_val)
                     validated_at = self.state.step
             if minute.losses:
                 self.log_minute(minute, sampler, origin)

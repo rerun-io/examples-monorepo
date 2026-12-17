@@ -122,6 +122,9 @@ def write_examples(out_dir: Path, examples: dict[str, UInt8[ndarray, "408 w 3"]]
 def main(config: Config) -> None:
     held = read_manifest(config.manifest).held_out_segments
     torch.multiprocessing.set_start_method("spawn", force=True)
+    # Disable TF32 so stock and fine-tuned FP32 scores match across runs and hardware.
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     settings = LoaderSettings(num_workers=0, batch_size=config.batch_size, fetch_block_size=16, video_device=config.video_device, seed=config.seed)
     config.out_dir.mkdir(parents=True, exist_ok=True)
     models: dict[str, RTDetrV2ForObjectDetection] = {}

@@ -236,16 +236,20 @@ class CameraBatches(IterableDataset[DetectorImages]):
         yield from pool
 
     def __iter__(self) -> Iterator[DetectorImages]:
+        # Persistent workers keep their own dataset copy, so each worker advances its block shuffle epoch itself.
+        self.dataset.set_epoch(self.epoch)
         for chunk in itertools.batched(self.images(), self.settings.batch_size):
             images: UInt8[Tensor, "m 3 640 640"] = torch.stack([frame.images[i] for frame, i in chunk])
             fetch, decode = _worker_times(self.dataset)
+            prev_fetch: int = 0 if fetch < self.previous[0] else self.previous[0]
+            prev_decode: int = 0 if decode < self.previous[1] else self.previous[1]
             batch = DetectorImages(
                 images.cpu() if self.settings.transfer_to_cpu else images,
                 torch.stack([frame.targets[i] for frame, i in chunk]),
                 torch.stack([frame.visible[i] for frame, i in chunk]),
                 torch.tensor([i for _, i in chunk]),
                 [frame.keys[i] for frame, i in chunk] if self.held_out else [],
-                (fetch - self.previous[0]) / 1e9, (decode - self.previous[1]) / 1e9,
+                (fetch - prev_fetch) / 1e9, (decode - prev_decode) / 1e9,
             )
             self.previous = fetch, decode
             yield batch
