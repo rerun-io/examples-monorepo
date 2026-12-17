@@ -579,7 +579,11 @@ def discover(home: Path) -> Discovery:
     for path, inputs in forest.trees.items():
         folded: tuple[Path, ...] = tuple(child for child in inputs[1:] if child not in result.skipped and child not in result.failed)
         if path not in result.skipped and path not in result.failed:
-            result.sessions.append(rollout_source(inputs, index, result, folded))
+            try:
+                result.sessions.append(rollout_source(inputs, index, result, folded))
+            except OSError as error:
+                result.failed[path] = str(error)
+                result.skipped.update(dict.fromkeys(folded, PARENT_FAILED))
         else:
             reason: str = PARENT_FAILED if path in result.failed else PARENT_SKIPPED
             result.skipped.update(dict.fromkeys(folded, reason))

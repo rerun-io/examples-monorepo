@@ -6,6 +6,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import time
 import warnings
 import weakref
 from collections import Counter
@@ -116,11 +117,11 @@ def transcript_size(path: Path) -> int:
     return size
 
 
-SnapshotStamp: TypeAlias = tuple[tuple[int, int], tuple[int, int, bytes] | None]
+SnapshotStamp: TypeAlias = tuple[tuple[int, int], tuple[int, bytes] | None]
 
 
 def _snapshot_stamp(path: Path) -> SnapshotStamp:
-    """Read DB stat and WAL header (checkpoint sequence and salts) to detect torn copies."""
+    """Read DB stat and WAL size + 32-byte header (checkpoint sequence and salts)."""
     db_stat: os.stat_result = path.stat()
     wal: Path = path.with_name(path.name + "-wal")
     try:
@@ -129,7 +130,18 @@ def _snapshot_stamp(path: Path) -> SnapshotStamp:
             wal_header: bytes = stream.read(32)
     except FileNotFoundError:
         return ((db_stat.st_size, db_stat.st_mtime_ns), None)
-    return ((db_stat.st_size, db_stat.st_mtime_ns), (wal_stat.st_size, wal_stat.st_mtime_ns, wal_header))
+    return ((db_stat.st_size, db_stat.st_mtime_ns), (wal_stat.st_size, wal_header))
+
+
+def _snapshot_compatible(before: SnapshotStamp, after: SnapshotStamp) -> bool:
+    """Allow harmless WAL growth; reject main-DB writes, WAL header/salt resets, or WAL truncation."""
+    if before[0] != after[0]:
+        return False
+    before_wal: tuple[int, bytes] | None = before[1]
+    after_wal: tuple[int, bytes] | None = after[1]
+    if before_wal is None or after_wal is None:
+        return before_wal is None and after_wal is None
+    return before_wal[1] == after_wal[1] and after_wal[0] >= before_wal[0]
 
 
 class SqliteSnapshot:
@@ -137,11 +149,11 @@ class SqliteSnapshot:
 
     __slots__ = ("connection", "_finalizer", "__weakref__")
 
-    def __init__(self, path: Path, *, max_attempts: int = 5) -> None:
+    def __init__(self, path: Path, *, max_attempts: int = 5, backoff_s: float = 0.02) -> None:
         tmpdir: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory(prefix="agent-traces-")
         try:
             copy: Path = Path(tmpdir.name) / path.name
-            for _ in range(max_attempts):
+            for attempt in range(max_attempts):
                 for suffix in ("", "-wal", "-shm"):
                     copy.with_name(copy.name + suffix).unlink(missing_ok=True)
                 before: SnapshotStamp = _snapshot_stamp(path)
@@ -152,9 +164,12 @@ class SqliteSnapshot:
                         if source.is_file():
                             shutil.copyfile(source, copy.with_name(copy.name + suffix))
                 except FileNotFoundError:
-                    continue  # WAL/SHM vanished during a checkpoint; retry with fresh stamps.
-                if _snapshot_stamp(path) == before:
-                    break
+                    pass  # WAL/SHM vanished during a checkpoint; retry with fresh stamps.
+                else:
+                    if _snapshot_compatible(before, _snapshot_stamp(path)):
+                        break
+                if attempt + 1 < max_attempts and backoff_s > 0:
+                    time.sleep(backoff_s * (attempt + 1))
             else:
                 raise ValueError(f"{path}: database changed during snapshot after {max_attempts} attempts")
             try:
