@@ -93,7 +93,7 @@ def build_blueprint(*, follow_rig: bool = False) -> rrb.Blueprint:
 
     view_cam = rrb.Spatial2DView(
         origin=PINHOLE_LEFT,
-        name="K1 Left Camera (H.265 VideoStream) + Keypoints",
+        name="K1 Left Camera (VideoStream) + Keypoints",
         contents=[f"+ {PINHOLE_LEFT}/**", f"- {DEPTH}"],
     )
 
