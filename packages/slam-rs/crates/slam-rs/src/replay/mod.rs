@@ -1,10 +1,14 @@
 //! Shared input, clip I/O, replay loop, and timing conventions for native replay tools.
 
 mod extrinsics;
+mod lying_fixture;
 mod reanchor;
 mod summary;
 
 pub use extrinsics::read_frame_extrinsics;
+pub use lying_fixture::{
+    LyingToStandingFixture, LyingToStandingMode, lying_to_standing_fixture, walk_displacement,
+};
 use reanchor::PosePublisher;
 pub use reanchor::PublishedPoses;
 #[cfg(feature = "backend")]
@@ -19,7 +23,8 @@ use crate::calib::Calibration;
 use crate::catalog::ImuRow;
 use crate::config::VioConfig;
 use crate::frontend::flow::FrontendOptions;
-use crate::{Backend, Divergence, ImageView, MonoRecovery, Vio, VioResult};
+use crate::live::{GuardPolicy, InitGate};
+use crate::{Backend, Divergence, ImageView, Vio, VioResult};
 use bytes::{Bytes, BytesMut};
 use nalgebra::Vector3;
 use serde::{Deserialize, Serialize};
@@ -483,6 +488,7 @@ pub struct ReplayOptions {
     pub threads: usize,
     pub pace_fps: Option<f64>,
     pub drop_late: bool,
+    pub init_gate: Option<InitGate>,
 }
 
 impl Default for ReplayOptions {
@@ -492,6 +498,7 @@ impl Default for ReplayOptions {
             threads: crate::sched::default_estimator_threads(),
             pace_fps: None,
             drop_late: false,
+            init_gate: None,
         }
     }
 }
@@ -614,7 +621,8 @@ pub fn run_replay(
         frame_extrinsics,
     } = input;
     let mut pixels = ReplayPixels::from_source(pixels);
-    let recovery = (clip.num_cameras == 1).then(|| MonoRecovery::for_config(&config));
+    let policy = GuardPolicy::for_rig(&config, clip.num_cameras);
+    let mut init_gate = options.init_gate;
     let framesets = clip.framesets;
     if let Some(ext) = &frame_extrinsics
         && ext.len() != framesets
@@ -625,7 +633,7 @@ pub fn run_replay(
         ));
     }
     let mut publisher = PosePublisher::new(
-        recovery,
+        policy,
         #[cfg(feature = "backend")]
         config.backend_enabled,
         framesets,
@@ -700,18 +708,45 @@ pub fn run_replay(
             &mut cursor,
             // A mono recovery reset would lose the next interval. Only the
             // synchronous multi-camera path can consume speculative stereo.
-            if gpu_hint && !publisher.has_recovery() && !vio.frontend().config().port_frontend_lag {
+            if gpu_hint
+                && !publisher.has_mono_recovery()
+                && !vio.frontend().config().port_frontend_lag
+            {
                 clip.frame_t_ns[frame + 1]
             } else {
                 t_ns
             },
             |row| row.t_ns,
             |row| {
+                if let Some(gate) = &mut init_gate {
+                    gate.observe_at(row.t_ns, row.gyro, row.accel);
+                }
                 publisher.push_imu(row.t_ns, row.gyro, row.accel);
                 vio.push_imu(row.t_ns, row.gyro, row.accel)
                     .map_err(|error| format!("imu: {error}"))
             },
         )?;
+        let init_blocked = init_gate.as_mut().is_some_and(InitGate::blocks);
+        if !vio.estimator().is_initialized() && init_blocked {
+            if vio.pending_t_ns().is_some() {
+                vio.reset().map_err(|e| e.to_string())?;
+            }
+            // Advance pixel stream cleanly when skipping a shock-deferred frame.
+            let (cur_bytes, _) = pixels.pair(frame, false, frameset_bytes)?;
+            processed_frames += 1;
+            on_step(ReplayStep {
+                frame,
+                t_ns,
+                frames: frame + 1,
+                tracked: publisher.tracked(),
+                track_ms: 0.0,
+                frameset: &cur_bytes,
+                pose: None,
+                vio: &vio,
+            });
+            frame += 1;
+            continue;
+        }
         // CPU hints need only pixels. Keep IMU delivery on the current frame.
         let need_next = gpu_hint
             || (options.backend == Backend::Cpu
@@ -746,8 +781,17 @@ pub fn run_replay(
                 lookahead,
             )
             .map_err(|error| format!("frameset {frame}: {error}"))?;
-        if publisher.publish(&mut result, true).is_some() {
+        let (visually_supported, opt_started) = vio
+            .last_stats()
+            .map_or((false, false), |s| (s.visually_supported, s.opt_started));
+        if publisher
+            .publish(&mut result, visually_supported, opt_started, true)
+            .is_some()
+        {
             vio.reset().map_err(|e| e.to_string())?;
+            if let Some(gate) = &mut init_gate {
+                gate.reset();
+            }
         }
         let done = Instant::now();
         let elapsed_ms = done.duration_since(call).as_secs_f64() * 1e3;
@@ -812,12 +856,18 @@ pub fn run_replay(
         });
         frame += 1;
     }
-    if let Some(mut result) = vio.flush().map_err(|error| format!("flush: {error}"))?
-        && publisher.publish(&mut result, false).is_none()
-        && result.pose.is_some()
-        && let Some(pose_arrival) = arrival_by_t_ns.remove(&result.t_ns)
-    {
-        pose_latency_ms.push(pose_arrival.elapsed().as_secs_f64() * 1e3);
+    if let Some(mut result) = vio.flush().map_err(|error| format!("flush: {error}"))? {
+        let (visually_supported, opt_started) = vio
+            .last_stats()
+            .map_or((false, false), |s| (s.visually_supported, s.opt_started));
+        if publisher
+            .publish(&mut result, visually_supported, opt_started, false)
+            .is_none()
+            && result.pose.is_some()
+            && let Some(pose_arrival) = arrival_by_t_ns.remove(&result.t_ns)
+        {
+            pose_latency_ms.push(pose_arrival.elapsed().as_secs_f64() * 1e3);
+        }
     }
     let total_wall_s = started.elapsed().as_secs_f64();
     let io_read_s = pixels.read_s();

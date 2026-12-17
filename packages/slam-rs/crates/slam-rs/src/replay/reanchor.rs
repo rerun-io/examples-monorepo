@@ -2,7 +2,8 @@
 
 #[cfg(feature = "backend")]
 use crate::backend::MapResult;
-use crate::{Divergence, MonoRecovery, VioResult};
+use crate::live::GuardPolicy;
+use crate::{Divergence, VioResult};
 
 /// Published (recovery-filtered) replay trajectory poses `(t_ns, [tx, ty, tz, qx, qy, qz, qw])`.
 ///
@@ -218,10 +219,10 @@ impl ReplayAnchor {
     }
 }
 
-/// Owns `MonoRecovery`, the optional mono re-anchor epoch, and published pose rows so the
-/// replay loop and final flush share one publishing path.
+/// Owns the shared [`GuardPolicy`], the optional re-anchor epoch, and published pose rows so the
+/// replay loop and final flush share one publishing path with [`crate::live::GuardedVio`].
 pub(super) struct PosePublisher {
-    recovery: Option<MonoRecovery>,
+    policy: GuardPolicy,
     #[cfg(feature = "backend")]
     mono_epoch: Option<MonoReanchorEpoch>,
     raw: Vec<(i64, [f64; 7])>,
@@ -229,14 +230,15 @@ pub(super) struct PosePublisher {
 
 impl PosePublisher {
     pub(super) fn new(
-        recovery: Option<MonoRecovery>,
+        policy: GuardPolicy,
         #[cfg(feature = "backend")] backend_enabled: bool,
         capacity: usize,
     ) -> Self {
         #[cfg(feature = "backend")]
-        let mono_epoch = (recovery.is_some() && backend_enabled).then(MonoReanchorEpoch::default);
+        let mono_epoch = (!matches!(policy, GuardPolicy::None) && backend_enabled)
+            .then(MonoReanchorEpoch::default);
         Self {
-            recovery,
+            policy,
             #[cfg(feature = "backend")]
             mono_epoch,
             raw: Vec::with_capacity(capacity),
@@ -244,32 +246,30 @@ impl PosePublisher {
     }
 
     pub(super) fn push_imu(&mut self, t_ns: i64, gyro: [f64; 3], accel: [f64; 3]) {
-        if let Some(guard) = &mut self.recovery {
-            guard.push_imu(t_ns, gyro, accel);
-        }
+        self.policy.push_imu(t_ns, gyro, accel);
     }
 
-    pub(super) fn has_recovery(&self) -> bool {
-        self.recovery.is_some()
+    pub(super) fn has_mono_recovery(&self) -> bool {
+        matches!(self.policy, GuardPolicy::Mono(_))
     }
 
     pub(super) fn tracked(&self) -> usize {
         self.raw.len()
     }
 
-    /// Filter `result` through `MonoRecovery`, update the active mono epoch, and append any
-    /// surviving published pose. When `reset_epoch` is true, divergence also starts a new epoch.
+    /// Filter `result` through the shared [`GuardPolicy`], update the active re-anchor epoch, and
+    /// append any surviving published pose. When `reset_epoch` is true, divergence also starts a
+    /// new epoch.
     pub(super) fn publish(
         &mut self,
         result: &mut VioResult,
+        visually_supported: bool,
+        opt_started: bool,
         reset_epoch: bool,
     ) -> Option<Divergence> {
         #[cfg(feature = "backend")]
         let est_pose: Option<[f64; 7]> = result.pose.as_ref().map(|p| p.world_from_rig);
-        let diverged = self
-            .recovery
-            .as_mut()
-            .and_then(|guard| guard.inspect(result));
+        let diverged = self.policy.inspect(result, visually_supported, opt_started);
         if diverged.is_some() {
             #[cfg(feature = "backend")]
             if reset_epoch && let Some(epoch) = &mut self.mono_epoch {
@@ -293,9 +293,7 @@ impl PosePublisher {
 
     #[cfg(feature = "backend")]
     pub(super) fn into_parts(self) -> (PublishedPoses, ReplayAnchor, Vec<(i64, Divergence)>) {
-        let resets = self
-            .recovery
-            .map_or_else(Vec::new, |g| g.resets);
+        let resets = self.policy.into_resets();
         (
             PublishedPoses::from(self.raw),
             ReplayAnchor {
@@ -307,9 +305,7 @@ impl PosePublisher {
 
     #[cfg(not(feature = "backend"))]
     pub(super) fn into_parts(self) -> (PublishedPoses, Vec<(i64, Divergence)>) {
-        let resets = self
-            .recovery
-            .map_or_else(Vec::new, |g| g.resets);
+        let resets = self.policy.into_resets();
         (PublishedPoses::from(self.raw), resets)
     }
 }

@@ -52,14 +52,12 @@ pub enum Step {
 pub enum GuardPolicy {
     /// No guard: every pose from [`Vio`] passes through untouched.
     None,
-    /// Reset the estimator when a pose exceeds [`DivergenceLimits`].
-    Divergence(DivergenceLimits),
-    /// Multi-camera rig recovery: divergence + sustained visual-loss reset, withholding
-    /// visually-unsupported shock poses, and 4-DoF gravity-preserving world-frame re-anchoring
-    /// ([`RigRecovery`]).
-    Rig(Box<RigRecovery>),
-    /// Mono/handheld recovery: divergence reset, world-frame re-anchoring across resets,
-    /// shock suppression, and quiet-IMU drift hold ([`MonoRecovery`]).
+    /// Multi-camera divergence + moving visual-loss recovery: divergence/visual-loss reset,
+    /// withholding visually-unsupported shock poses, and 4-DoF gravity-preserving world-frame
+    /// re-anchoring (translation + yaw around world `+Z`) ([`RigRecovery`]).
+    Divergence(Box<RigRecovery>),
+    /// Mono/handheld recovery: divergence reset, 4-DoF gravity-preserving world-frame
+    /// re-anchoring across resets, shock suppression, and quiet-IMU drift hold ([`MonoRecovery`]).
     Mono(Box<MonoRecovery>),
 }
 
@@ -70,7 +68,54 @@ impl GuardPolicy {
         if num_cameras == 1 {
             Self::Mono(Box::new(MonoRecovery::for_config(config)))
         } else {
-            Self::Rig(Box::new(RigRecovery::for_config(config)))
+            Self::Divergence(Box::new(RigRecovery::for_config(config)))
+        }
+    }
+
+    pub fn push_imu(&mut self, t_ns: i64, gyro: [f64; 3], accel: [f64; 3]) {
+        match self {
+            Self::Mono(recovery) => recovery.push_imu(t_ns, gyro, accel),
+            Self::Divergence(recovery) => recovery.push_imu(t_ns, gyro, accel),
+            Self::None => {}
+        }
+    }
+
+    pub fn inspect(
+        &mut self,
+        result: &mut VioResult,
+        visually_supported: bool,
+        opt_started: bool,
+    ) -> Option<Divergence> {
+        match self {
+            Self::None => None,
+            Self::Divergence(recovery) => {
+                recovery.inspect(result, visually_supported, opt_started)
+            }
+            Self::Mono(recovery) => recovery.inspect(result),
+        }
+    }
+
+    pub fn world_from_local(&self) -> Se3<f64> {
+        match self {
+            Self::Mono(recovery) => recovery.world_from_local(),
+            Self::Divergence(recovery) => recovery.world_from_local(),
+            Self::None => Se3::identity(),
+        }
+    }
+
+    pub fn on_external_reset(&mut self) {
+        match self {
+            Self::Mono(recovery) => recovery.on_external_reset(),
+            Self::Divergence(recovery) => recovery.on_external_reset(),
+            Self::None => {}
+        }
+    }
+
+    pub fn into_resets(self) -> Vec<(i64, Divergence)> {
+        match self {
+            Self::Mono(recovery) => recovery.resets,
+            Self::Divergence(recovery) => recovery.resets,
+            Self::None => Vec::new(),
         }
     }
 }
@@ -216,7 +261,7 @@ pub struct GuardedVio<S: Scalar> {
 impl<S: Scalar> GuardedVio<S> {
     pub fn new(vio: Vio<S>, limits: Option<DivergenceLimits>, stats: TrackStats) -> Self {
         let policy = match limits {
-            Some(limits) => GuardPolicy::Divergence(limits),
+            Some(limits) => GuardPolicy::Divergence(Box::new(RigRecovery::with_limits(limits))),
             None => GuardPolicy::None,
         };
         Self::with_policy(vio, policy, stats)
@@ -275,11 +320,7 @@ impl<S: Scalar> GuardedVio<S> {
     /// Rigid transform from the active local [`Vio`] world frame into the continuous published
     /// world frame (identity until a recovery policy re-anchors after a reset).
     pub fn world_from_local(&self) -> Se3<f64> {
-        match &self.policy {
-            GuardPolicy::Mono(recovery) => recovery.world_from_local(),
-            GuardPolicy::Rig(recovery) => recovery.world_from_local(),
-            GuardPolicy::None | GuardPolicy::Divergence(_) => Se3::identity(),
-        }
+        self.policy.world_from_local()
     }
 
     /// Explicitly restart the underlying [`Vio`] (e.g. after a timestamp gap or caller-side failure)
@@ -290,11 +331,7 @@ impl<S: Scalar> GuardedVio<S> {
         if let Some(gate) = &mut self.init_gate {
             gate.reset();
         }
-        match &mut self.policy {
-            GuardPolicy::Mono(recovery) => recovery.on_external_reset(),
-            GuardPolicy::Rig(recovery) => recovery.on_external_reset(),
-            GuardPolicy::None | GuardPolicy::Divergence(_) => {}
-        }
+        self.policy.on_external_reset();
         self.stats.resets += 1;
         self.stats.segment = DriftStats::default();
         Ok(())
@@ -324,11 +361,7 @@ impl<S: Scalar> GuardedVio<S> {
     ) -> Result<(), VioError> {
         self.vio.push_imu(t_ns, gyro, accel)?;
         self.observe_imu_at(t_ns, gyro, accel);
-        match &mut self.policy {
-            GuardPolicy::Mono(recovery) => recovery.push_imu(t_ns, gyro, accel),
-            GuardPolicy::Rig(recovery) => recovery.push_imu(t_ns, gyro, accel),
-            GuardPolicy::None | GuardPolicy::Divergence(_) => {}
-        }
+        self.policy.push_imu(t_ns, gyro, accel);
         Ok(())
     }
 
@@ -482,31 +515,15 @@ impl<S: Scalar> GuardedVio<S> {
         visually_supported: bool,
         opt_started: bool,
     ) -> Option<Divergence> {
-        match &mut self.policy {
-            GuardPolicy::None => {
-                if let Some(pose) = result.pose {
-                    self.last_pose = Some(pose);
-                }
-                None
+        let reason = self.policy.inspect(result, visually_supported, opt_started);
+        if matches!(self.policy, GuardPolicy::None) {
+            if let Some(pose) = result.pose {
+                self.last_pose = Some(pose);
             }
-            GuardPolicy::Divergence(limits) => {
-                let pose = result.pose?;
-                let reason = pose.divergence(self.last_pose.as_ref(), limits);
-                // Clear last_pose on divergence so the jump check never compares across a reset.
-                self.last_pose = reason.is_none().then_some(pose);
-                reason
-            }
-            GuardPolicy::Rig(recovery) => {
-                let reason = recovery.inspect(result, visually_supported, opt_started);
-                self.last_pose = result.pose;
-                reason
-            }
-            GuardPolicy::Mono(recovery) => {
-                let reason = recovery.inspect(result);
-                self.last_pose = result.pose;
-                reason
-            }
+        } else {
+            self.last_pose = result.pose;
         }
+        reason
     }
 
     #[cfg(test)]
@@ -834,7 +851,10 @@ mod tests {
     {
         let cfg = VioConfig::from_json_str(MONO_PHONE_CONFIG)?;
         assert!(matches!(GuardPolicy::for_rig(&cfg, 1), GuardPolicy::Mono(_)));
-        assert!(matches!(GuardPolicy::for_rig(&cfg, 2), GuardPolicy::Rig(_)));
+        assert!(matches!(
+            GuardPolicy::for_rig(&cfg, 2),
+            GuardPolicy::Divergence(_)
+        ));
 
         let mut vio = GuardedVio::for_rig(build_vio(MONO_PHONE_CONFIG, true)?);
         assert!(matches!(vio.policy, GuardPolicy::Mono(_)));
