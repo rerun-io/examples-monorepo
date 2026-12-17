@@ -24,6 +24,11 @@ source:
         - target/**
         - .pixi/**
         - '**/__pycache__/**'
+  - path: ../exoego-reader
+    target_directory: exoego-reader
+    filter:
+      exclude:
+        - target/**
 
 outputs:
   - package:

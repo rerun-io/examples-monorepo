@@ -8,7 +8,10 @@ mod process_encoder;
 pub use process_encoder::{EncodedSample, EncoderConfig, EncoderStats, ProcessEncoder, VideoError};
 
 mod decoder;
-pub use decoder::{validate_y_plane, ColorRange, DecodeError, PacketDecoder, PlaneCallback};
+pub use decoder::{
+    validate_y_plane, ColorRange, DecodeError, DecodedLuma16Frame, DecodedRgbFrame,
+    Luma16PacketDecoder, PacketDecoder, PlaneCallback, RgbPacketDecoder,
+};
 
 #[cfg(feature = "decoder-openh264")]
 pub use decoder::OpenH264Decoder;
