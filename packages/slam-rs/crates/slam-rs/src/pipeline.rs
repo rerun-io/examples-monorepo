@@ -19,7 +19,9 @@ pub use boundary::{
 };
 pub use lane::FrontendLane;
 use lane::build_frontend;
-pub use recovery::MonoRecovery;
+pub use recovery::{MonoRecovery, RigRecovery};
+#[cfg(feature = "backend")]
+pub(crate) use recovery::align_gravity_up;
 pub use rolling_shutter::RollingShutter;
 pub use select::{BackendRequest, device_probes_run, gpu_adapter_name, gpu_probe, select_backend};
 

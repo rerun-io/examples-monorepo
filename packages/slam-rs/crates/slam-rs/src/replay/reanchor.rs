@@ -144,8 +144,8 @@ impl MonoReanchorEpoch {
                 let first_est = decode(&first_est_arr, first_t)?;
                 let first_anchored = decode(&anchored[0], first_t)?;
                 Some((
-                    anchor * first_est.inverse(),
-                    anchor * first_anchored.inverse(),
+                    crate::pipeline::align_gravity_up(&anchor, &first_est),
+                    crate::pipeline::align_gravity_up(&anchor, &first_anchored),
                 ))
             }
             None => None,

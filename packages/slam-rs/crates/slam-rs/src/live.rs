@@ -11,8 +11,8 @@ use crate::config::VioConfig;
 use crate::lie::Se3;
 use crate::replay::DriftStats;
 use crate::{
-    Divergence, DivergenceLimits, Frameset, ImageView, MonoRecovery, Vio, VioError, VioPose,
-    VioResult, VioStatus,
+    Divergence, DivergenceLimits, Frameset, ImageView, MonoRecovery, RigRecovery, Vio, VioError,
+    VioPose, VioResult, VioStatus,
 };
 
 mod stats;
@@ -54,6 +54,10 @@ pub enum GuardPolicy {
     None,
     /// Reset the estimator when a pose exceeds [`DivergenceLimits`].
     Divergence(DivergenceLimits),
+    /// Multi-camera rig recovery: divergence + sustained visual-loss reset, withholding
+    /// visually-unsupported shock poses, and 4-DoF gravity-preserving world-frame re-anchoring
+    /// ([`RigRecovery`]).
+    Rig(Box<RigRecovery>),
     /// Mono/handheld recovery: divergence reset, world-frame re-anchoring across resets,
     /// shock suppression, and quiet-IMU drift hold ([`MonoRecovery`]).
     Mono(Box<MonoRecovery>),
@@ -61,14 +65,12 @@ pub enum GuardPolicy {
 
 impl GuardPolicy {
     /// Canonical guard policy for a rig: mono rigs use [`MonoRecovery::for_config`],
-    /// multi-camera rigs use [`DivergenceLimits::handheld`] when `vio_handheld` else default.
+    /// multi-camera rigs use [`RigRecovery::for_config`].
     pub fn for_rig(config: &VioConfig, num_cameras: usize) -> Self {
         if num_cameras == 1 {
             Self::Mono(Box::new(MonoRecovery::for_config(config)))
-        } else if config.vio_handheld {
-            Self::Divergence(DivergenceLimits::handheld())
         } else {
-            Self::Divergence(DivergenceLimits::default())
+            Self::Rig(Box::new(RigRecovery::for_config(config)))
         }
     }
 }
@@ -86,15 +88,23 @@ pub enum ErrorPolicy {
 /// Calm-IMU gate that defers single-sample gravity VIO initialization during body shocks.
 ///
 /// Tracks the worst gyro rate and accelerometer gravity error across all IMU samples since the
-/// previous frame so a single calm sample between two footstep or handling shocks cannot open
-/// the gate.
+/// previous frame, and optionally requires a continuous calm span (`min_calm_ns`) so a brief lull
+/// mid-maneuver (such as standing up or picking up a rig) cannot trigger initialization with bad
+/// gravity or non-zero velocity.
 #[derive(Debug, Clone, Copy)]
 pub struct InitGate {
     gravity_ms2: f64,
     max_gyro_rad_s: Option<f64>,
     max_accel_err_ms2: Option<f64>,
+    min_calm_ns: i64,
     window_max_gyro: f64,
     window_max_accel_err: f64,
+    /// Armed once any sample exceeds the stillness limits or [`Self::reset`] runs after a VIO
+    /// reset: calm startups initialize immediately, while recovery after motion/shock requires a
+    /// full continuous `min_calm_ns` calm span.
+    require_calm_span: bool,
+    calm_since_ns: Option<i64>,
+    last_t_ns: Option<i64>,
     seen: bool,
 }
 
@@ -107,10 +117,28 @@ impl InitGate {
                 .then_some(max_gyro_rad_s),
             max_accel_err_ms2: (max_accel_err_ms2.is_finite() && max_accel_err_ms2 > 0.0)
                 .then_some(max_accel_err_ms2),
+            min_calm_ns: 0,
             window_max_gyro: 0.0,
             window_max_accel_err: 0.0,
+            require_calm_span: false,
+            calm_since_ns: None,
+            last_t_ns: None,
             seen: false,
         }
+    }
+
+    /// After any motion/shock sample or [`Self::reset`], require at least `min_calm_ns` of
+    /// continuous calm IMU samples (via [`Self::observe_at`]) before allowing initialization.
+    pub fn with_min_calm_ns(mut self, min_calm_ns: i64) -> Self {
+        self.min_calm_ns = min_calm_ns.max(0);
+        self
+    }
+
+    fn is_sample_over_limit(&self, gyro_norm: f64, accel_err: f64) -> bool {
+        self.max_gyro_rad_s.is_some_and(|limit| gyro_norm > limit)
+            || self
+                .max_accel_err_ms2
+                .is_some_and(|limit| accel_err > limit)
     }
 
     /// Record one IMU sample (gyro in rad/s, accel in m/s^2) into the current inter-frame window.
@@ -120,6 +148,26 @@ impl InitGate {
         let accel_err = (Vector3::from(accel).norm() - self.gravity_ms2).abs();
         self.window_max_gyro = self.window_max_gyro.max(gyro_norm);
         self.window_max_accel_err = self.window_max_accel_err.max(accel_err);
+        if self.is_sample_over_limit(gyro_norm, accel_err) {
+            self.require_calm_span = true;
+            self.calm_since_ns = None;
+        }
+    }
+
+    /// Record one timestamped IMU sample, also updating the sustained stillness span.
+    pub fn observe_at(&mut self, t_ns: i64, gyro: [f64; 3], accel: [f64; 3]) {
+        self.seen = true;
+        self.last_t_ns = Some(t_ns);
+        let gyro_norm = Vector3::from(gyro).norm();
+        let accel_err = (Vector3::from(accel).norm() - self.gravity_ms2).abs();
+        self.window_max_gyro = self.window_max_gyro.max(gyro_norm);
+        self.window_max_accel_err = self.window_max_accel_err.max(accel_err);
+        if self.is_sample_over_limit(gyro_norm, accel_err) {
+            self.require_calm_span = true;
+            self.calm_since_ns = None;
+        } else {
+            self.calm_since_ns.get_or_insert(t_ns);
+        }
     }
 
     fn reset_window(&mut self) {
@@ -128,18 +176,31 @@ impl InitGate {
         self.seen = false;
     }
 
-    /// Whether any IMU sample since the previous frame exceeded the stillness limits; always
-    /// resets the window for the next frame so a post-reset check only sees fresh samples.
-    pub fn blocks(&mut self) -> bool {
-        let blocked = self.seen
-            && (self
-                .max_gyro_rad_s
-                .is_some_and(|limit| self.window_max_gyro > limit)
-                || self
-                    .max_accel_err_ms2
-                    .is_some_and(|limit| self.window_max_accel_err > limit));
+    /// Clear both the inter-frame window and any sustained stillness span, arming the post-reset
+    /// calm-span requirement so re-initialization waits until motion settles.
+    pub fn reset(&mut self) {
         self.reset_window();
-        blocked
+        self.require_calm_span = true;
+        self.calm_since_ns = None;
+        self.last_t_ns = None;
+    }
+
+    /// Whether initialization must be deferred (either an IMU sample in the current inter-frame
+    /// window exceeded the stillness limits, or post-motion/post-reset stillness is shorter than
+    /// `min_calm_ns`). Always resets the inter-frame window for the next frame.
+    pub fn blocks(&mut self) -> bool {
+        let enabled = self.max_gyro_rad_s.is_some() || self.max_accel_err_ms2.is_some();
+        let window_blocked = self.seen
+            && self.is_sample_over_limit(self.window_max_gyro, self.window_max_accel_err);
+        let span_blocked = enabled
+            && self.require_calm_span
+            && self.min_calm_ns > 0
+            && match (self.calm_since_ns, self.last_t_ns) {
+                (Some(since), Some(now)) => now.saturating_sub(since) < self.min_calm_ns,
+                _ => true,
+            };
+        self.reset_window();
+        window_blocked || span_blocked
     }
 }
 
@@ -187,6 +248,12 @@ impl<S: Scalar> GuardedVio<S> {
         self
     }
 
+    /// Replace the stats accumulator (e.g. for custom window capacity or GPU warmup frames).
+    pub fn with_stats(mut self, stats: TrackStats) -> Self {
+        self.stats = stats;
+        self
+    }
+
     /// Attach an optional calm-IMU gate that defers initialization until the rig is still.
     pub fn with_init_gate(mut self, gate: InitGate) -> Self {
         self.init_gate = Some(gate);
@@ -205,13 +272,28 @@ impl<S: Scalar> GuardedVio<S> {
         self.last_pose.as_ref()
     }
 
+    /// Rigid transform from the active local [`Vio`] world frame into the continuous published
+    /// world frame (identity until a recovery policy re-anchors after a reset).
+    pub fn world_from_local(&self) -> Se3<f64> {
+        match &self.policy {
+            GuardPolicy::Mono(recovery) => recovery.world_from_local(),
+            GuardPolicy::Rig(recovery) => recovery.world_from_local(),
+            GuardPolicy::None | GuardPolicy::Divergence(_) => Se3::identity(),
+        }
+    }
+
     /// Explicitly restart the underlying [`Vio`] (e.g. after a timestamp gap or caller-side failure)
     /// without counting an extra input frame.
     pub fn reset(&mut self) -> Result<(), VioError> {
         self.vio.reset()?;
         self.last_pose = None;
         if let Some(gate) = &mut self.init_gate {
-            gate.reset_window();
+            gate.reset();
+        }
+        match &mut self.policy {
+            GuardPolicy::Mono(recovery) => recovery.on_external_reset(),
+            GuardPolicy::Rig(recovery) => recovery.on_external_reset(),
+            GuardPolicy::None | GuardPolicy::Divergence(_) => {}
         }
         self.stats.resets += 1;
         self.stats.segment = DriftStats::default();
@@ -225,8 +307,15 @@ impl<S: Scalar> GuardedVio<S> {
         }
     }
 
+    /// Feed a timestamped IMU sample into the optional [`InitGate`] (for sustained stillness spans).
+    pub fn observe_imu_at(&mut self, t_ns: i64, gyro: [f64; 3], accel: [f64; 3]) {
+        if let Some(gate) = &mut self.init_gate {
+            gate.observe_at(t_ns, gyro, accel);
+        }
+    }
+
     /// Push one IMU sample to the underlying [`Vio`], observing it in any [`InitGate`] and
-    /// [`GuardPolicy::Mono`] recovery state when accepted.
+    /// recovery state when accepted.
     pub fn push_imu(
         &mut self,
         t_ns: i64,
@@ -234,9 +323,11 @@ impl<S: Scalar> GuardedVio<S> {
         accel: [f64; 3],
     ) -> Result<(), VioError> {
         self.vio.push_imu(t_ns, gyro, accel)?;
-        self.observe_imu(gyro, accel);
-        if let GuardPolicy::Mono(recovery) = &mut self.policy {
-            recovery.push_imu(t_ns, gyro, accel);
+        self.observe_imu_at(t_ns, gyro, accel);
+        match &mut self.policy {
+            GuardPolicy::Mono(recovery) => recovery.push_imu(t_ns, gyro, accel),
+            GuardPolicy::Rig(recovery) => recovery.push_imu(t_ns, gyro, accel),
+            GuardPolicy::None | GuardPolicy::Divergence(_) => {}
         }
         Ok(())
     }
@@ -272,6 +363,10 @@ impl<S: Scalar> GuardedVio<S> {
         // Always drain the inter-frame window so a post-reset check only sees fresh samples.
         let init_blocked = self.init_gate.as_mut().is_some_and(InitGate::blocks);
         if !self.vio.estimator().is_initialized() && init_blocked {
+            if self.vio.pending_t_ns().is_some() {
+                // Drop any pre-init lagged frame so a shock cannot bridge a large timestamp gap.
+                self.vio.reset()?;
+            }
             self.stats.record_init_deferred();
             return Ok(Step::Tracked(Tracked {
                 t_ns: frame.t_ns,
@@ -331,7 +426,11 @@ impl<S: Scalar> GuardedVio<S> {
     }
 
     fn finish_result(&mut self, mut result: VioResult, track_ms: f64) -> Result<Step, VioError> {
-        if let Some(reason) = self.guard_result(&mut result) {
+        let (visually_supported, opt_started) = self
+            .vio
+            .last_stats()
+            .map_or((false, false), |s| (s.visually_supported, s.opt_started));
+        if let Some(reason) = self.guard_result(&mut result, visually_supported, opt_started) {
             self.stats.record_reset();
             log::warn!(
                 "slam-rs: divergence guard #{} at frame {} ({reason}): resetting the estimator",
@@ -339,6 +438,9 @@ impl<S: Scalar> GuardedVio<S> {
                 self.stats.frames_in
             );
             self.vio.reset()?;
+            if let Some(gate) = &mut self.init_gate {
+                gate.reset();
+            }
             return Ok(Step::Reset {
                 t_ns: result.t_ns,
                 reason,
@@ -355,10 +457,10 @@ impl<S: Scalar> GuardedVio<S> {
             track_ms,
             num_landmarks: last_stats.map_or(0, |stats| stats.num_landmarks),
             num_kpts: self.frontend_kpts(),
-            visually_supported: last_stats.is_some_and(|stats| stats.visually_supported),
+            visually_supported,
             took_keyframe: last_stats.is_some_and(|stats| stats.took_keyframe),
             keyframe_deferred: last_stats.is_some_and(|stats| stats.keyframe_deferred),
-            opt_started: last_stats.is_some_and(|stats| stats.opt_started),
+            opt_started,
             connected_obs: last_stats.map_or(0, |stats| stats.connected.iter().sum()),
         };
         self.stats.record(&step);
@@ -374,7 +476,12 @@ impl<S: Scalar> GuardedVio<S> {
             .map_or(0, |c| c.ids.len())
     }
 
-    fn guard_result(&mut self, result: &mut VioResult) -> Option<Divergence> {
+    fn guard_result(
+        &mut self,
+        result: &mut VioResult,
+        visually_supported: bool,
+        opt_started: bool,
+    ) -> Option<Divergence> {
         match &mut self.policy {
             GuardPolicy::None => {
                 if let Some(pose) = result.pose {
@@ -387,6 +494,11 @@ impl<S: Scalar> GuardedVio<S> {
                 let reason = pose.divergence(self.last_pose.as_ref(), limits);
                 // Clear last_pose on divergence so the jump check never compares across a reset.
                 self.last_pose = reason.is_none().then_some(pose);
+                reason
+            }
+            GuardPolicy::Rig(recovery) => {
+                let reason = recovery.inspect(result, visually_supported, opt_started);
+                self.last_pose = result.pose;
                 reason
             }
             GuardPolicy::Mono(recovery) => {
@@ -404,7 +516,7 @@ impl<S: Scalar> GuardedVio<S> {
             status: VioStatus::Tracking,
             pose: Some(pose),
         };
-        self.guard_result(&mut result)
+        self.guard_result(&mut result, true, true)
     }
 }
 
@@ -651,6 +763,31 @@ mod tests {
     }
 
     #[test]
+    fn init_gate_requires_sustained_calm_span_and_resets_on_shock() {
+        let mut gate = InitGate::new(9.81, 1.0, 1.0).with_min_calm_ns(250_000_000);
+        // Calm startup with no prior motion opens immediately (no startup delay).
+        gate.observe_at(0, [0.0; 3], [0.0, 0.0, 9.81]);
+        assert!(!gate.blocks());
+        // Mid-maneuver shock arms the sustained stillness requirement.
+        gate.observe_at(110_000_000, [2.0, 0.0, 0.0], [0.0, 0.0, 9.81]);
+        assert!(gate.blocks());
+        // 200 ms calm after shock -> still blocked.
+        for i in 12..=32 {
+            gate.observe_at(i * 10_000_000, [0.0; 3], [0.0, 0.0, 9.81]);
+        }
+        assert!(gate.blocks());
+        // Reaches >= 250 ms continuous calm (120 ms ..= 370 ms = 250 ms) -> opens.
+        for i in 33..=37 {
+            gate.observe_at(i * 10_000_000, [0.0; 3], [0.0, 0.0, 9.81]);
+        }
+        assert!(!gate.blocks());
+        // Explicit reset (after divergence/visual-loss reset) also requires a fresh calm span.
+        gate.reset();
+        gate.observe_at(380_000_000, [0.0; 3], [0.0, 0.0, 9.81]);
+        assert!(gate.blocks());
+    }
+
+    #[test]
     fn guarded_vio_defers_init_and_tracks_frameset_with_extrinsics()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut vio = guarded(Some(DivergenceLimits::default()))?
@@ -697,10 +834,7 @@ mod tests {
     {
         let cfg = VioConfig::from_json_str(MONO_PHONE_CONFIG)?;
         assert!(matches!(GuardPolicy::for_rig(&cfg, 1), GuardPolicy::Mono(_)));
-        assert!(matches!(
-            GuardPolicy::for_rig(&cfg, 2),
-            GuardPolicy::Divergence(_)
-        ));
+        assert!(matches!(GuardPolicy::for_rig(&cfg, 2), GuardPolicy::Rig(_)));
 
         let mut vio = GuardedVio::for_rig(build_vio(MONO_PHONE_CONFIG, true)?);
         assert!(matches!(vio.policy, GuardPolicy::Mono(_)));
