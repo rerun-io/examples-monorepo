@@ -36,6 +36,8 @@ catalog-decode-ffmpeg = ["catalog-decode", "kornia-staging-io/decoder-ffmpeg"]
 catalog-decode-videotoolbox = ["catalog-decode", "kornia-staging-io/decoder-videotoolbox"]
 catalog-decode-host = ["catalog-decode-openh264", "catalog-decode-dav1d", "catalog-decode-rav1d", "catalog-decode-ffmpeg", "catalog-decode-videotoolbox"]
 catalog-decode-apple = ["catalog-decode-videotoolbox", "catalog-decode-rav1d"]
+# Synthetic test fixtures (e.g. lying->standing) kept out of the default library API.
+test-fixtures = []
 
 [dependencies]
 kornia-staging-gpu = { workspace = true, optional = true }
@@ -84,6 +86,7 @@ tokio-stream = { version = "0.1", optional = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+slam-rs = { path = ".", features = ["test-fixtures"] }
 kornia-staging-imgproc = { workspace = true, features = ["test-fixtures"] }
 approx = { workspace = true }
 proptest = { workspace = true }
