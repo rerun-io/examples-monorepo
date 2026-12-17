@@ -1,0 +1,168 @@
+"""opencode sessions from a synthetic database with only the tables the reader uses."""
+
+import sqlite3
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import orjson
+import pytest
+
+from agent_traces import events, opencode, providers
+from agent_traces.apis import convert
+from agent_traces.apis.convert_all import Config as ConvertAllConfig
+from agent_traces.apis.convert_all import main as convert_all_main
+from agent_traces.rerun_log import write_session_rrd
+from tests.conftest import agent_rows, read_entities
+
+START_MS: int = 1_796_000_000_000
+SCHEMA: str = """
+create table session_v2 (id text primary key, parent_id text, directory text not null, title text, version text not null,
+                         time_created integer not null, cost real default 0 not null);
+create table session_message (id text primary key, session_id text not null, type text not null, seq integer not null,
+                              time_created integer not null, data text not null);
+create table session_part (message_id text not null, session_id text not null, ordinal integer not null, type text not null,
+                           time_created integer not null, data text not null);
+"""
+
+
+@dataclass(slots=True)
+class OpencodeDb:
+    """Synthetic opencode rows; times advance one second per message."""
+
+    path: Path
+    """Database path inside the home."""
+    seq: dict[str, int] = field(default_factory=dict)
+    """Next sequence number per session."""
+
+    def __post_init__(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.path) as db:
+            db.executescript(SCHEMA)
+
+    def session(self, session_id: str, parent: str | None = None, title: str = "title") -> None:
+        """Insert one session row."""
+        with sqlite3.connect(self.path) as db:
+            db.execute("insert into session_v2 values (?, ?, '/work/repo', ?, '1.2.3', ?, 0.5)", (session_id, parent, title, START_MS))
+
+    def message(self, session_id: str, kind: str, **data: object) -> str:
+        """Insert one message and return its id."""
+        seq: int = self.seq.get(session_id, 0)
+        self.seq[session_id] = seq + 1
+        message_id: str = f"{session_id}-m{seq}"
+        with sqlite3.connect(self.path) as db:
+            db.execute("insert into session_message values (?, ?, ?, ?, ?, ?)",
+                       (message_id, session_id, kind, seq, START_MS + 1000 * seq, orjson.dumps(data).decode()))
+        return message_id
+
+    def part(self, message_id: str, session_id: str, ordinal: int, **data: object) -> None:
+        """Insert one streamed part of an assistant message."""
+        with sqlite3.connect(self.path) as db:
+            db.execute("insert into session_part values (?, ?, ?, ?, ?, ?)",
+                       (message_id, session_id, ordinal, data["type"], START_MS, orjson.dumps(data).decode()))
+
+
+def times(created: int, completed: int) -> dict[str, int]:
+    """Millisecond time block relative to the fixture start."""
+    return {"created": START_MS + created, "completed": START_MS + completed}
+
+
+def assistant(db: OpencodeDb, session_id: str, *content: dict[str, object], **extra: object) -> str:
+    """Insert one finished assistant message with token counters."""
+    return db.message(session_id, "assistant", agent="build", model={"id": "model-a", "providerID": "p", "variant": "high"},
+                      content=list(content), time=times(1000, 4000), finish="stop", cost=0.1,
+                      tokens={"input": 10, "output": 3, "reasoning": 2, "cache": {"read": 50, "write": 4}}, **extra)
+
+
+def tool(name: str, call_id: str, status: str = "completed", **state: object) -> dict[str, object]:
+    """One tool content item with its execution state."""
+    return {"type": "tool", "id": call_id, "name": name, "executed": True, "time": {**times(1100, 1900), "ran": START_MS + 1500},
+            "state": {"status": status, "input": {"command": "true"}, "content": [{"type": "text", "text": "out"}], "metadata": {"exit": 0}, **state}}
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> OpencodeDb:
+    """An opencode data home with one session and one turn."""
+    database: OpencodeDb = OpencodeDb(tmp_path / "opencode/opencode.db")
+    database.session("ses_main")
+    database.message("ses_main", "system", text="instructions")
+    database.message("ses_main", "user", text="question")
+    assistant(database, "ses_main", {"type": "reasoning", "text": "plan", "time": times(1050, 1080)}, tool("bash", "call_1"),
+              tool("read", "call_2", status="error", content=[], error={"type": "tool.execution", "message": "denied"}),
+              {"type": "text", "text": "answer", "time": times(2000, 2100)})
+    return database
+
+
+def test_messages_become_shared_events(db: OpencodeDb) -> None:
+    """Content items keep their own times; tool elapsed runs from start of execution to completion."""
+    session: events.Session = opencode.discover(db.path.parent).sessions[0].parse()
+    payloads: list[events.Payload] = [record.payload for record in session.main]
+    assert session.agent == "opencode" and session.session_id == "ses_main"
+    assert [type(payload).__name__ for payload in payloads] == [
+        "ContextText", "TurnBoundary", "Prompt", "Thinking", "ToolCall", "ToolResult", "ToolCall", "ToolResult", "AssistantText", "UsageSample"]
+    results: list[events.ToolResult] = [payload for payload in payloads if isinstance(payload, events.ToolResult)]
+    assert [(result.name, result.kind, result.text, result.is_error, result.elapsed_ms) for result in results] == [
+        ("bash", "shell", "out", False, 400.0), ("read", "file_read", "denied", True, 400.0)]
+    assert payloads[-1] == events.UsageSample(events.Usage(input_tokens=10, output_tokens=3, cache_read_tokens=50, cache_creation_tokens=4, thinking_tokens=2))
+    usage: events.TimedRecord = session.main[-1]
+    assert (usage.model, usage.effort, usage.timestamp_ns) == ("model-a", "high", (START_MS + 4000) * 1_000_000)
+    assert session.properties["total_cost_usd"] == 0.5 and session.properties["cli_versions"] == "1.2.3"
+
+
+def test_streamed_parts_other_messages_and_children(db: OpencodeDb, tmp_path: Path) -> None:
+    """Empty content falls back to session_part rows; children fold under the root session."""
+    streamed: str = assistant(db, "ses_main")
+    db.part(streamed, "ses_main", 1, type="text", text="second")
+    db.part(streamed, "ses_main", 0, type="reasoning", text="first")
+    db.message("ses_main", "synthetic", text="job done")
+    db.message("ses_main", "agent-switched", agent="plan", previous="build")
+    db.message("ses_main", "future-kind")
+    db.session("ses_child", parent="ses_main")
+    db.message("ses_child", "user", text="sub task")
+    db.session("ses_orphan", parent="ses_gone")
+    discovery = opencode.discover(db.path.parent)
+    assert sorted(source.session_id for source in discovery.sessions) == ["ses_main", "ses_orphan"]
+    main = next(source for source in discovery.sessions if source.session_id == "ses_main")
+    session: events.Session = main.parse()
+    payloads: list[events.Payload] = [record.payload for record in session.main]
+    assert payloads[-5:-2] == [events.Thinking("first"), events.AssistantText("second"),
+                               events.UsageSample(events.Usage(10, 3, 50, 4, 2))]
+    assert events.Prompt("job done", role="injected") in payloads
+    assert events.Lifecycle("agent_switched", "build -> plan") in payloads
+    assert session.skipped == {"unknown_message:future-kind": 1}
+    assert list(session.subagents) == ["ses_child"]
+    tables = read_entities(write_session_rrd(session, tmp_path / "out.rrd").path)
+    assert agent_rows(tables["/conversation/user"], "ses_child")["TextLog:text"].to_pylist() == [["[a0] sub task"]]
+
+
+def test_batch_hashes_each_session_separately(db: OpencodeDb, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A change to one session converts only that session again, though all share one database file."""
+    db.session("ses_other")
+    db.message("ses_other", "user", text="other")
+    assert providers.provider_for(db.path.parent) is opencode
+    config: ConvertAllConfig = ConvertAllConfig(home=db.path.parent, out=tmp_path / "out")
+    convert_all_main(config)
+    assert "converted=2 skipped=0 failed=0" in capsys.readouterr().out
+    db.message("ses_other", "user", text="again")
+    convert_all_main(config)
+    assert "converted=1 skipped=1 failed=0" in capsys.readouterr().out
+    tables = read_entities(tmp_path / "out/opencode/ses_main.rrd")
+    assert tables["/turns"]["n_tool_calls"].to_pylist() == [[2]]
+    assert tables["/tools"]["elapsed_ms"].to_pylist() == [[None], [None], [400.0], [400.0]]
+
+
+def test_single_convert_points_to_convert_all(db: OpencodeDb, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """One database holds every session, so the one-file command names the batch command instead."""
+    assert convert.main(convert.Config(session=db.path, out=tmp_path / "x.rrd")).exit_code == 1
+    assert "--session-id <id>" in capsys.readouterr().out
+
+
+def test_database_without_current_tables(tmp_path: Path) -> None:
+    """A database with only the legacy tables is reported, and an empty one has no sessions."""
+    home: Path = tmp_path / "opencode"
+    home.mkdir()
+    with sqlite3.connect(home / "opencode.db") as legacy:
+        legacy.execute("create table session (id text)")
+    assert opencode.discover(home).skipped == {(home / "opencode.db").resolve(): "opencode_v1_schema"}
+    (home / "opencode.db").unlink()
+    sqlite3.connect(home / "opencode.db").close()
+    assert opencode.discover(home).sessions == []
