@@ -12,16 +12,16 @@ and writes its result back as a Rerun layer.
 ## Features
 
 <table>
-<tr><td><img src="docs/media/icons/cameras.svg" width="40" alt=""></td><td><b>Mono, stereo or multi-camera + IMU</b><br>1, 2 or 4+ cameras with one IMU, one estimator.</td></tr>
-<tr><td><img src="docs/media/icons/lanes.svg" width="40" alt=""></td><td><b>CPU lane and GPU lane</b><br>The frontend runs as CubeCL kernels through wgpu, or on the CPU. <code>--backend auto</code> picks the GPU when the host has one.</td></tr>
-<tr><td><img src="docs/media/icons/gpu.svg" width="40" alt=""></td><td><b>NVIDIA RTX</b><br>Vulkan frontend; NVDEC video decode in the <code>slam-rs-cuda</code> environment.</td></tr>
-<tr><td><img src="docs/media/icons/apple.svg" width="40" alt=""></td><td><b>Apple Metal</b><br>Mac, iPad and iPhone.</td></tr>
-<tr><td><img src="docs/media/icons/robot.svg" width="40" alt=""></td><td><b>Mobile GPUs</b><br>Adreno (Booster K1 robot) and Mali (RoboCap, Rockchip RK3588).</td></tr>
-<tr><td><img src="docs/media/icons/catalog.svg" width="40" alt=""></td><td><b>Rerun catalog in and out</b><br>Reads any <code>exoego:v2</code> segment from a catalog or a local <code>.rrd</code>; writes a <code>slam_rs</code> layer back.</td></tr>
-<tr><td><img src="docs/media/icons/live.svg" width="40" alt=""></td><td><b>Live</b><br>The Rerun viewer shows the run while it tracks: trajectory, map, keypoints, IMU.</td></tr>
-<tr><td><img src="docs/media/icons/ipad.svg" width="40" alt=""></td><td><b>iOS app</b><br>SlamViewer: live SLAM on the iPad camera and IMU, with the Rerun viewer in the app.</td></tr>
-<tr><td><img src="docs/media/icons/loop.svg" width="40" alt=""></td><td><b>Loop closing and global BA</b><br>A map backend closes loops and runs a global bundle adjustment at the end.</td></tr>
-<tr><td><img src="docs/media/icons/python.svg" width="40" alt=""></td><td><b>Rust core, Python API</b><br>A PyO3 module; a pixi package that other repos can use.</td></tr>
+<tr><td><img src="docs/media/icons/cameras.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Mono, stereo or multi-camera + IMU</b><br>1, 2 or 4+ cameras with one IMU, one estimator.</td></tr>
+<tr><td><img src="docs/media/icons/lanes.svg" width="40" height="40" align="left" alt="">&nbsp; <b>CPU lane and GPU lane</b><br>The frontend runs as CubeCL kernels through wgpu, or on the CPU. <code>--backend auto</code> picks the GPU when the host has one.</td></tr>
+<tr><td><img src="docs/media/icons/gpu.svg" width="40" height="40" align="left" alt="">&nbsp; <b>NVIDIA RTX</b><br>Vulkan frontend; NVDEC video decode in the <code>slam-rs-cuda</code> environment.</td></tr>
+<tr><td><img src="docs/media/icons/apple.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Apple Metal</b><br>Mac, iPad and iPhone.</td></tr>
+<tr><td><img src="docs/media/icons/robot.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Mobile GPUs</b><br>Adreno (Booster K1 robot) and Mali (RoboCap, Rockchip RK3588).</td></tr>
+<tr><td><img src="docs/media/icons/catalog.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Rerun catalog in and out</b><br>Reads any <code>exoego:v2</code> segment from a catalog or a local <code>.rrd</code>; writes a <code>slam_rs</code> layer back.</td></tr>
+<tr><td><img src="docs/media/icons/live.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Live</b><br>The Rerun viewer shows the run while it tracks: trajectory, map, keypoints, IMU.</td></tr>
+<tr><td><img src="docs/media/icons/ipad.svg" width="40" height="40" align="left" alt="">&nbsp; <b>iOS app</b><br>SlamViewer: live SLAM on the iPad camera and IMU, with the Rerun viewer in the app.</td></tr>
+<tr><td><img src="docs/media/icons/loop.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Loop closing and global BA</b><br>A map backend closes loops and runs a global bundle adjustment at the end.</td></tr>
+<tr><td><img src="docs/media/icons/python.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Rust core, Python API</b><br>A PyO3 module; a pixi package that other repos can use.</td></tr>
 </table>
 
 ## Usage
@@ -121,13 +121,13 @@ catalog readers and tools: [docs/guide.md](docs/guide.md#package-outputs).
 EuRoC MH_01, stereo + IMU, 3,682 framesets. Speed is end to end (frames divided by wall
 time, with the final loop closing and global BA). ATE is the RMSE after SE(3) alignment.
 
-| Device | Chip | CPU lane | GPU lane |
-|---|---|---:|---:|
-| Desktop | AMD 9950X3D + NVIDIA RTX 5090 | 683 fps · 1.59 cm | 1,114 fps · 1.45 cm |
-| Mac mini | Apple M4 | 555 fps · 1.53 cm | 636 fps · 1.65 cm |
-| iPad mini | Apple A20 Pro | 536 fps · 1.53 cm | 600 fps · 1.60 cm |
-| Booster K1 | Qualcomm QCS8550 (Adreno) | not measured ¹ | 181 fps · 1.37 cm |
-| RoboCap | Rockchip RK3588 (Mali) | not run | 108 fps · 1.38 cm |
+| Device | CPU lane | GPU lane |
+|---|---:|---:|
+| Desktop, RTX 5090 | 683 fps · 1.59 cm | 1,114 fps · 1.45 cm |
+| Mac mini, Apple M4 | 555 fps · 1.53 cm | 636 fps · 1.65 cm |
+| iPad mini, Apple A20 Pro | 536 fps · 1.53 cm | 600 fps · 1.60 cm |
+| Booster K1, Adreno | not measured ¹ | 181 fps · 1.37 cm |
+| RoboCap, Mali | not run | 108 fps · 1.38 cm |
 
 Camera modes, MSD MGO07 (1,596 framesets), RTX 5090, end to end:
 
@@ -137,11 +137,14 @@ Camera modes, MSD MGO07 (1,596 framesets), RTX 5090, end to end:
 | Stereo + IMU | 1,356 fps · 1.85 cm | 1,940 fps · 1.70 cm |
 | 4 cameras + IMU | 787 fps · 1.19 cm | 1,638 fps · 0.75 cm |
 
-Measured on 2026-12-15 at `3fecc1662`, the top of the PR stack that merged as #1048,
-#1049 and #1050; main has changed since. One warm-up and one timed run per cell.
-Before that work (`30a69f4c3`), the desktop ran MH_01 at 73 fps · 1.81 cm (CPU) and 97 fps · 1.43 cm (GPU).
-¹ On the K1 the CPU-lane warm-up stopped at 97 °C, before the timed run. The iPad row adds an
-iOS timing patch to `3fecc1662`. ² Mono poses 1,471 of 1,596 framesets.
+Measured on 2026-12-15 at `3fecc1662`, the top of the PR stack that merged as [#1048](https://github.com/rerun-io/examples-monorepo/pull/1048),
+[#1049](https://github.com/rerun-io/examples-monorepo/pull/1049) and [#1050](https://github.com/rerun-io/examples-monorepo/pull/1050). Main has changed since. One warm-up and one timed run per cell.
+
+- Before that work (`30a69f4c3`), the desktop ran MH_01 at 73 fps · 1.81 cm (CPU lane)
+  and 97 fps · 1.43 cm (GPU lane).
+- ¹ On the K1, the CPU-lane warm-up stopped at 97 °C, before the timed run.
+- ² Mono tracks 1,471 of 1,596 framesets.
+- The iPad row adds an iOS timing patch to `3fecc1662`.
 
 ## Going further
 
