@@ -33,10 +33,8 @@ from dataforge.datasets.robocap import (  # noqa: E402
     FactoryCalibration,
     RobocapConfig,
     RobocapDataset,
-    RobocapLayout,
     RobocapSource,
     build_blueprint,
-    build_layout,
     build_table_blueprint,
     read_imu_database,
     write_layouts,
@@ -124,67 +122,13 @@ def test_the_layout_plots_gyro_accel_and_the_magnetometer() -> None:
     assert content_rules(plots["Magnetometer"]) == [schema.field_path(0, 0)]
 
 
-@pytest.mark.parametrize("layout", list(RobocapLayout))
-def test_every_layout_shows_the_same_cameras_and_plots(layout: RobocapLayout) -> None:
-    """Each screen shape rearranges the default's camera panes and sensor plots; none drops or adds one."""
-    full: list[rrb.View] = blueprint_views(build_blueprint(list(CAMERA_DISPLAY_ORDER)))
-    views: list[rrb.View] = blueprint_views(build_layout(list(CAMERA_DISPLAY_ORDER), layout))
-
-    def origins(views: list[rrb.View], kind: str) -> list[str]:
-        return sorted(str(view.origin) for view in views if view.class_identifier == kind)
-
-    assert origins(views, "2D") == origins(full, "2D")
-    assert origins(views, "TimeSeries") == origins(full, "TimeSeries")
-
-
-def test_desktop_and_tablet_landscape_are_the_stream_default() -> None:
-    """The live stream carries ``build_blueprint``: a plain viewer on a laptop already shows the desktop layout."""
-    default: list[str] = [str(view.name) for view in blueprint_views(build_blueprint(list(CAMERA_DISPLAY_ORDER)))]
-    for layout in (RobocapLayout.DESKTOP, RobocapLayout.TABLET_LANDSCAPE):
-        assert [str(view.name) for view in blueprint_views(build_layout(list(CAMERA_DISPLAY_ORDER), layout))] == default
-
-
-@pytest.mark.parametrize("layout", [RobocapLayout.TABLET_PORTRAIT, RobocapLayout.PHONE_PORTRAIT, RobocapLayout.PHONE_LANDSCAPE])
-def test_small_and_tall_layouts_drop_the_overview_and_the_frustum_videos(layout: RobocapLayout) -> None:
-    """One chase 3D view (Now) without the frustum videos: only the shown camera panes decode video."""
-    views: list[rrb.View] = blueprint_views(build_layout(list(CAMERA_DISPLAY_ORDER), layout))
-    assert [view.name for view in views if view.class_identifier == "3D"] == ["Now"]
-    now: rrb.View = next(view for view in views if view.class_identifier == "3D")
-    assert all(f"- {schema.video_path(0, cam)}" in content_rules(now) for cam in range(len(CAMERA_DISPLAY_ORDER)))
-
-
-def test_tablet_portrait_stacks_now_over_the_camera_grid_over_the_plots() -> None:
-    root = build_layout(list(CAMERA_DISPLAY_ORDER), RobocapLayout.TABLET_PORTRAIT).root_container
-    assert isinstance(root, rrb.Vertical)
-    now, grid, plots = root.contents
-    assert isinstance(now, rrb.Spatial3DView) and isinstance(grid, rrb.Grid) and isinstance(plots, rrb.Horizontal)
-    assert len(list(grid.contents)) == len(CAMERA_DISPLAY_ORDER) and len(list(plots.contents)) == 3
-
-
-@pytest.mark.parametrize("layout", [RobocapLayout.PHONE_PORTRAIT, RobocapLayout.PHONE_LANDSCAPE])
-def test_phone_layouts_show_one_camera_and_tab_the_rest(layout: RobocapLayout) -> None:
-    """A phone shows the first camera; the other cameras and the plots are tabs, one visible at a time."""
-    root = build_layout(list(CAMERA_DISPLAY_ORDER), layout).root_container
-    if layout is RobocapLayout.PHONE_PORTRAIT:
-        assert isinstance(root, rrb.Vertical)
-        now, camera, tabs = root.contents
-    else:
-        assert isinstance(root, rrb.Horizontal)
-        now, column = root.contents
-        assert isinstance(column, rrb.Vertical)
-        camera, tabs = column.contents
-    assert isinstance(now, rrb.Spatial3DView)
-    assert isinstance(camera, rrb.Spatial2DView) and camera.origin == schema.pinhole_path(0, 0)
-    assert isinstance(tabs, rrb.Tabs) and len(list(tabs.contents)) == len(CAMERA_DISPLAY_ORDER) - 1 + 3
-
-
 def test_write_layouts_writes_every_layout_under_the_live_recorders_application_id(tmp_path: Path) -> None:
     """A blueprint applies only to recordings of its application: the live recorder streams as ``robocap``."""
     from rerun.chunk import RrdReader
 
     written: list[Path] = write_layouts(tmp_path / "layouts")
-    assert [path.name for path in written] == [f"robocap-{layout}.rbl" for layout in RobocapLayout]
-    for path, layout in zip(written, RobocapLayout, strict=True):
+    assert [path.name for path in written] == [f"robocap-{shape}.rbl" for shape in blueprints.ScreenShape]
+    for path, shape in zip(written, blueprints.ScreenShape, strict=True):
         reader: RrdReader = RrdReader(path)
         assert [store.application_id for store in reader.blueprints()] == [LIVE_APPLICATION_ID] and reader.recordings() == []
         names: list[str] = []
@@ -192,7 +136,7 @@ def test_write_layouts_writes_every_layout_under_the_live_recorders_application_
             batch = chunk.to_record_batch()
             if "ViewBlueprint:display_name" in batch.schema.names:
                 names.append(batch.column("ViewBlueprint:display_name").to_pylist()[0][0])
-        assert sorted(names) == sorted(str(view.name) for view in blueprint_views(build_layout(list(CAMERA_DISPLAY_ORDER), layout)))
+        assert sorted(names) == sorted(str(view.name) for view in blueprint_views(build_blueprint(list(CAMERA_DISPLAY_ORDER), shape)))
 
 
 @pytest.mark.parametrize("source", ["slam_rs", "slam_rs_vio"])

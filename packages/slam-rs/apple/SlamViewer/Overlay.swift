@@ -531,8 +531,7 @@ final class OverlayRoot: UIViewController {
     }
 
     func applyLayout(for size: CGSize) {
-        // The shared screen-shape rule (scripts/ios/LayoutVariant.swift); SlamViewer ships a portrait and a landscape file.
-        applyLayout(tall: LayoutVariant.select(for: size).isPortrait)
+        applyLayout(tall: size.height > size.width)
     }
 
     func runEnded() {

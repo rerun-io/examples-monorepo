@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -12,6 +13,7 @@ import rerun.blueprint as rrb
 from conftest import content_rules, eye_vector
 
 from dataforge import blueprints, schema
+from dataforge.writing import blueprint_views
 
 if TYPE_CHECKING:
     from dataforge.datasets.base import DataforgeDataset
@@ -196,6 +198,77 @@ def test_rig_segment_has_an_overview_over_a_5_s_chase_view() -> None:
     assert now.origin == "/" and tracked(now) == schema.trail_path("gt")
     assert window_s(now.visualizer_overrides[schema.trail_path("gt")]) == pytest.approx(5.0)
     assert f"- {schema.trajectory_path('gt')}/**" in content_rules(now)
+
+
+RIG_PANES: list[rrb.Spatial2DView] = [blueprints.camera_view(f"cam{cam}", 0, cam) for cam in range(4)]
+"""A four-camera rig for the screen-shape layouts."""
+RIG_PLOTS: list[rrb.TimeSeriesView] = [rrb.TimeSeriesView(name=name, origin=f"/{name}") for name in ("Gyroscope", "Accelerometer")]
+
+
+def shaped(shape: blueprints.ScreenShape) -> rrb.Blueprint:
+    return blueprints.rig_blueprint(RIG_PANES, rig=0, run_source="gt", chase=CHASE, plots=RIG_PLOTS, shape=shape)
+
+
+def tree(container: object) -> object:
+    """A container tree as nested (kind, name) pairs, for comparing two layouts' arrangement and views."""
+    if isinstance(container, rrb.Container):
+        return (type(container).__name__, [tree(child) for child in container.contents])
+    assert isinstance(container, rrb.View)
+    return (container.class_identifier, str(container.name), str(container.origin), content_rules(container))
+
+
+@pytest.mark.parametrize("shape", list(blueprints.ScreenShape))
+def test_every_screen_shape_shows_the_same_cameras_and_plots(shape: blueprints.ScreenShape) -> None:
+    """A shape rearranges the desktop layout's camera panes and plots; it never drops or adds one."""
+    desktop: list[rrb.View] = blueprint_views(shaped(blueprints.ScreenShape.DESKTOP))
+    views: list[rrb.View] = blueprint_views(shaped(shape))
+    for kind in ("2D", "TimeSeries"):
+        assert sorted(str(v.origin) for v in views if v.class_identifier == kind) == sorted(str(v.origin) for v in desktop if v.class_identifier == kind)
+
+
+def test_desktop_is_the_default_and_a_landscape_tablet_gets_the_same_layout() -> None:
+    default: rrb.Blueprint = blueprints.rig_blueprint(RIG_PANES, rig=0, run_source="gt", chase=CHASE, plots=RIG_PLOTS)
+    assert tree(default.root_container) == tree(shaped(blueprints.ScreenShape.DESKTOP).root_container)
+    assert tree(shaped(blueprints.ScreenShape.TABLET_LANDSCAPE).root_container) == tree(default.root_container)
+
+
+@pytest.mark.parametrize("shape", [blueprints.ScreenShape.TABLET_PORTRAIT, blueprints.ScreenShape.PHONE_PORTRAIT, blueprints.ScreenShape.PHONE_LANDSCAPE])
+def test_smaller_shapes_keep_the_desktop_now_view_without_the_frustum_videos(shape: blueprints.ScreenShape) -> None:
+    """Only the shown camera panes decode video; otherwise Now is the desktop's Now (one builder, no drift)."""
+    desktop_now: rrb.View = next(v for v in blueprint_views(shaped(blueprints.ScreenShape.DESKTOP)) if v.name == "Now")
+    views: list[rrb.View] = blueprint_views(shaped(shape))
+    assert [v.name for v in views if v.class_identifier == "3D"] == ["Now"]
+    now: rrb.View = next(v for v in views if v.name == "Now")
+    videos: list[str] = blueprints.video_exclusions((0, cam) for cam in range(len(RIG_PANES)))
+    assert [rule for rule in content_rules(now) if rule not in videos] == content_rules(desktop_now)
+    assert set(videos) <= set(content_rules(now))
+    assert now.visualizer_overrides == desktop_now.visualizer_overrides
+
+
+def test_a_portrait_tablet_stacks_now_over_the_camera_grid_over_the_plots() -> None:
+    now, grid, plots = children(shaped(blueprints.ScreenShape.TABLET_PORTRAIT).root_container, rrb.Vertical)
+    assert isinstance(now, rrb.Spatial3DView) and isinstance(grid, rrb.Grid) and isinstance(plots, rrb.Horizontal)
+    assert len(list(grid.contents)) == len(RIG_PANES) and len(list(plots.contents)) == len(RIG_PLOTS)
+
+
+def test_a_portrait_phone_stacks_now_the_first_camera_and_tabs_of_the_rest() -> None:
+    now, camera, tabs = children(shaped(blueprints.ScreenShape.PHONE_PORTRAIT).root_container, rrb.Vertical)
+    assert isinstance(now, rrb.Spatial3DView) and camera is RIG_PANES[0]
+    assert isinstance(tabs, rrb.Tabs) and list(tabs.contents) == [*RIG_PANES[1:], *RIG_PLOTS]
+
+
+def test_a_landscape_phone_puts_now_beside_the_first_camera_over_tabs_of_the_rest() -> None:
+    now, column = children(shaped(blueprints.ScreenShape.PHONE_LANDSCAPE).root_container, rrb.Horizontal)
+    assert isinstance(now, rrb.Spatial3DView)
+    camera, tabs = children(column, rrb.Vertical)
+    assert camera is RIG_PANES[0] and isinstance(tabs, rrb.Tabs) and list(tabs.contents) == [*RIG_PANES[1:], *RIG_PLOTS]
+
+
+def test_the_ios_selector_names_every_screen_shape_the_same_way() -> None:
+    """The variant files are ``<app>-<shape>.rbl``: the apps' selector (``scripts/ios/ScreenShape.swift``) must spell each
+    shape as this enum does, or the page asks for a file the build never wrote. A parse: the contract is the raw values."""
+    swift: str = (Path(__file__).resolve().parents[3] / "scripts/ios/ScreenShape.swift").read_text()
+    assert re.findall(r'^\s*case \w+ = "([^"]+)"', swift, flags=re.MULTILINE) == [shape.value for shape in blueprints.ScreenShape]
 
 
 def test_a_follow_chase_roots_now_at_the_level_follow_frame() -> None:

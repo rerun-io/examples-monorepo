@@ -48,7 +48,6 @@ import sqlite3
 import sys
 from contextlib import closing
 from dataclasses import dataclass, field
-from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar
 
@@ -326,7 +325,7 @@ def video_epoch_ns(video_path: Path) -> int:
     return int(comment) * 1_000
 
 
-def build_blueprint(camera_names: list[str]) -> rrb.Blueprint:
+def build_blueprint(camera_names: list[str], shape: blueprints.ScreenShape = blueprints.ScreenShape.DESKTOP) -> rrb.Blueprint:
     """Default layout: 3D rig + a grid of camera panes over gyro/accel/magnetometer plots.
 
     Mirrors basalt's ``basalt_vio_blueprint.py`` layout, on exoego:v2 paths.
@@ -334,6 +333,7 @@ def build_blueprint(camera_names: list[str]) -> rrb.Blueprint:
     Args:
         camera_names: Full canonical camera labels in ``cam_00..cam_NN`` order;
             callers pass ``list(CAMERA_DISPLAY_ORDER)`` so panes stay stable.
+        shape: The screen to arrange for (``blueprints.rig_blueprint``); recordings and the live stream carry ``DESKTOP``.
 
     Returns:
         The blueprint embedded in every RoboCap base-layer rrd.
@@ -346,6 +346,7 @@ def build_blueprint(camera_names: list[str]) -> rrb.Blueprint:
         extra_run_sources=EXTRA_RUN_SOURCES,
         chase=CHASE,
         plots=sensor_plots(),
+        shape=shape,
     )
 
 
@@ -367,81 +368,21 @@ LIVE_APPLICATION_ID: str = "robocap"
 """The live recorder's application id: a blueprint applies only to recordings of the same application."""
 
 
-class RobocapLayout(StrEnum):
-    """Screen shapes the RoboCap layouts are made for. The live stream's default is ``DESKTOP`` (``build_blueprint``);
-    a client that knows its screen (the live app, ``scripts/ios/LayoutVariant.swift``) opens the matching variant."""
-
-    DESKTOP = "desktop"
-    TABLET_LANDSCAPE = "tablet-landscape"
-    TABLET_PORTRAIT = "tablet-portrait"
-    PHONE_PORTRAIT = "phone-portrait"
-    PHONE_LANDSCAPE = "phone-landscape"
-
-
-def _now_without_videos(num_cameras: int) -> rrb.Spatial3DView:
-    """The chase 3D view with the frustum videos left out: a small screen decodes only the camera panes it shows
-    (measured on WebKit: ~180 -> ~70 decodes/s)."""
-    return blueprints.now_view(
-        CHASE,
-        RUN_SOURCE,
-        (RUN_SOURCE, *EXTRA_RUN_SOURCES),
-        window_s=blueprints.NOW_TRAIL_S,
-        colors={},
-        exclude=[f"- {schema.video_path(RIG, index)}" for index in range(num_cameras)],
-    )
-
-
-def build_layout(camera_names: list[str], layout: RobocapLayout) -> rrb.Blueprint:
-    """One RoboCap layout per screen shape, from the same entities and view builders as ``build_blueprint``.
-
-    - desktop, tablet landscape: ``build_blueprint`` (3D column beside the camera grid, plots below).
-    - tablet portrait: the chase 3D view over the camera grid, plots below.
-    - phone portrait: the chase 3D view over the first camera; the other cameras and the plots are tabs below, one
-      visible at a time.
-    - phone landscape: the chase 3D view beside the first camera over those tabs.
-
-    Args:
-        camera_names: Full canonical camera labels in ``cam_00..cam_NN`` order (``list(CAMERA_DISPLAY_ORDER)``).
-        layout: The screen shape.
-
-    Returns:
-        The blueprint for that screen; recordings and the live stream keep ``build_blueprint``.
-    """
-    if layout in (RobocapLayout.DESKTOP, RobocapLayout.TABLET_LANDSCAPE):
-        return build_blueprint(camera_names)
-    panes: list[rrb.Spatial2DView] = [blueprints.camera_view(name, RIG, index) for index, name in enumerate(camera_names)]
-    now: rrb.Spatial3DView = _now_without_videos(len(camera_names))
-    root: rrb.Container
-    if layout is RobocapLayout.TABLET_PORTRAIT:
-        root = rrb.Vertical(
-            now,
-            rrb.Grid(*panes, grid_columns=blueprints.CAMERA_GRID_COLUMNS, name="Synchronized cameras"),
-            rrb.Horizontal(*sensor_plots()),
-            row_shares=[3, 4, 1],
-        )
-    else:
-        tabs: rrb.Tabs = rrb.Tabs(*panes[1:], *sensor_plots(), active_tab=0)
-        if layout is RobocapLayout.PHONE_PORTRAIT:
-            root = rrb.Vertical(now, panes[0], tabs, row_shares=[3, 3, 3])
-        else:
-            root = rrb.Horizontal(now, rrb.Vertical(panes[0], tabs), column_shares=[1, 1])
-    return rrb.Blueprint(root, blueprints.time_panel(), collapse_panels=True)
-
-
 def write_layouts(directory: Path) -> list[Path]:
-    """Write every ``RobocapLayout`` as ``robocap-<layout>.rbl`` under the live recorder's application id.
+    """Write ``build_blueprint`` for every ``blueprints.ScreenShape`` as ``robocap-<shape>.rbl``, under the live recorder's
+    application id, for clients that open the one matching their screen (the iOS apps: ``scripts/ios/ScreenShape.swift``).
 
     Args:
         directory: Destination directory (created); existing files are overwritten.
 
     Returns:
-        The written files, in ``RobocapLayout`` order.
+        The written files, in ``ScreenShape`` order.
     """
     directory.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
-    for layout in RobocapLayout:
-        path: Path = directory / f"robocap-{layout}.rbl"
-        build_layout(list(CAMERA_DISPLAY_ORDER), layout).save(LIVE_APPLICATION_ID, str(path))
+    for shape in blueprints.ScreenShape:
+        path: Path = directory / f"robocap-{shape}.rbl"
+        build_blueprint(list(CAMERA_DISPLAY_ORDER), shape).save(LIVE_APPLICATION_ID, str(path))
         written.append(path)
     return written
 

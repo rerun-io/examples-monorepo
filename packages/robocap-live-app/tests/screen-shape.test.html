@@ -1,0 +1,75 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>running</title>
+<!-- Run by run-screen-shape-test.sh; the title ends as "PASS <n>" or "FAIL <reason>". -->
+<script type="module">
+  import { ShapeFollower } from "../ios/Resources/viewer/screen-shape.js";
+
+  // A fake app (owns the shape, answers asks after `delay`) and a fake viewer (records the files it opens).
+  const app = { shape: "", delay: 0, ask() { const s = this.shape; return new Promise((r) => setTimeout(() => r(s), this.delay)); } };
+  const page = () => {
+    const opened = [], events = [];
+    const f = new ShapeFollower({ askApp: () => app.ask(), openLayout: async (s) => { if (s === page.failOnce) { page.failOnce = ""; throw new Error("boom"); } opened.push(s); }, onEvent: (e) => events.push(e) });
+    return { f, opened, events };
+  };
+  const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+  const eq = (a, b, what) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${what}: ${JSON.stringify(a)} != ${JSON.stringify(b)}`); };
+
+  const tests = {
+    async "load asks the app and opens nothing before the stream's layout is in"() {
+      app.shape = "tablet-portrait"; app.delay = 0;
+      const { f, opened } = page();
+      await f.load();
+      eq(opened, [], "before the stream");
+      await f.streamLayoutIn();
+      eq(opened, ["tablet-portrait"], "after the stream");
+    },
+    async "a rotation during load wins over the older answer"() {
+      app.shape = "tablet-portrait"; app.delay = 30; // the answer leaves the app before the rotation
+      const { f, opened } = page();
+      await f.streamLayoutIn();
+      const loading = f.load();
+      await tick(5);
+      app.shape = "tablet-landscape";
+      await f.push("tablet-landscape"); // the app pushes the rotation while the ask is in flight
+      await loading;
+      eq(f.shape, "tablet-landscape", "shape");
+      eq(opened, ["tablet-landscape"], "opened");
+    },
+    async "a reloaded page gets the current shape, not the one at launch"() {
+      app.shape = "tablet-portrait"; app.delay = 0;
+      const first = page();
+      await first.f.load(); await first.f.streamLayoutIn();
+      app.shape = "tablet-landscape"; await first.f.push("tablet-landscape"); // rotation
+      const reloaded = page(); // location.reload(): a fresh page, and the app does not push again (nothing changed)
+      await reloaded.f.load(); await reloaded.f.streamLayoutIn();
+      eq(reloaded.opened, ["tablet-landscape"], "reloaded page");
+    },
+    async "the same shape opens once per stream and again on a new stream"() {
+      app.shape = "phone-portrait"; app.delay = 0;
+      const { f, opened } = page();
+      await f.load(); await f.streamLayoutIn(); await f.push("phone-portrait"); await f.streamLayoutIn();
+      eq(opened, ["phone-portrait"], "one stream");
+      f.streamReset(); await f.streamLayoutIn();
+      eq(opened, ["phone-portrait", "phone-portrait"], "new stream");
+    },
+    async "a failed open is tried again, and reported"() {
+      app.shape = "phone-landscape"; app.delay = 0;
+      const { f, opened, events } = page();
+      page.failOnce = "phone-landscape";
+      await f.load(); await f.streamLayoutIn();
+      eq(events.map((e) => e.event), ["layout_error"], "events");
+      await f.streamLayoutIn();
+      eq(opened, ["phone-landscape"], "retried");
+    },
+  };
+  let passed = 0;
+  try {
+    for (const [name, run] of Object.entries(tests)) {
+      try { await run(); passed++; } catch (e) { throw new Error(`${name}: ${e.message}`); }
+    }
+    document.title = `PASS ${passed}`;
+  } catch (e) {
+    document.title = `FAIL ${e.message}`;
+  }
+</script>

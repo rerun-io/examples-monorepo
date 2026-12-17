@@ -81,7 +81,6 @@ targets:
     sources:
       - path: Shared
       - path: SlamViewer
-      - path: ../../../scripts/ios/LayoutVariant.swift
       - path: Resources
         optional: true
         buildPhase: resources

@@ -32,14 +32,16 @@ if [[ ! -f "$VIEWER_NPM/re_viewer_bg.wasm" || ! -f "$VIEWER_NPM/index.js" ]]; th
     exit 1
 fi
 
-# The screen layouts come from dataforge's build_layout on every build; LayoutVariant.swift picks one per screen shape.
+# The screen layouts come from dataforge (blueprints.ScreenShape) on every build; the app opens robocap-<shape>.rbl for each
+# shape its selector (scripts/ios/ScreenShape.swift) can return, so every one of those files must exist.
 layouts_dir="$here/ios/build/layouts"
 rm -rf "$layouts_dir"
 pixi run --manifest-path "$repo/pixi.toml" -e dataforge --frozen robocap-layouts "$layouts_dir"
-if ! compgen -G "$layouts_dir/robocap-*.rbl" >/dev/null; then
-    echo "error: robocap-layouts wrote nothing to $layouts_dir" >&2
-    exit 1
-fi
+mapfile -t shapes < <(sed -nE 's/^ *case [A-Za-z]+ = "([^"]+)".*/\1/p' "$repo/scripts/ios/ScreenShape.swift")
+(( ${#shapes[@]} > 0 )) || { echo "error: no shapes in scripts/ios/ScreenShape.swift" >&2; exit 1; }
+for shape in "${shapes[@]}"; do
+    [[ -s "$layouts_dir/robocap-$shape.rbl" ]] || { echo "error: robocap-layouts wrote no robocap-$shape.rbl" >&2; exit 1; }
+done
 
 ssh "$MAC_HOST" "mkdir -p '$IOS_DIR/Resources/viewer/npm' '$IOS_DIR/build' '$MAC_DIR/scripts/ios'"
 rsync -a "$repo/scripts/ios/" "${MAC_HOST}:${MAC_DIR}/scripts/ios/"

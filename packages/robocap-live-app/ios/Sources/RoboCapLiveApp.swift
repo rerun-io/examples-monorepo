@@ -12,10 +12,10 @@ final class AppShell: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
     private var startForm = ""
     private var localServer: LocalViewerServer?
     private var backgroundedAt: Date?
-    /// `--layout <variant>` pins one layout (a proof or a test); otherwise the window shape picks it.
-    private var forcedLayout: LayoutVariant?
-    private(set) var layout: LayoutVariant?
-    private var windowSize: CGSize?
+    /// `--layout <shape>` pins one layout, as `?layout=` does in a browser; otherwise the window picks it.
+    private var pinnedShape: ScreenShape?
+    /// The page's layout. The app owns it: the page asks for it at every load and the app pushes each change.
+    private(set) var shape: ScreenShape?
 
     func boot() async {
         let args = ProcessInfo.processInfo.arguments
@@ -33,17 +33,10 @@ final class AppShell: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
         let grpc = arg("--grpc-url") ?? URL(string: capBase)?.host.map { "rerun+http://\($0):9877/proxy" } ?? ""
         // Below iOS 27 WebKit WebGPU fails view `queue.submit` validation, leaving views black.
         let backend = arg("--backend") ?? (ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27 ? "webgl" : nil)
-        forcedLayout = arg("--layout").flatMap(LayoutVariant.init(rawValue:))
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        windowChanged(windowSize ?? scene?.screen.bounds.size ?? .zero)
-        // `--orientation portrait|landscape [--orientation-delay-s N]` turns the interface as a device rotation would
-        // (a proof on a device nobody can turn); the new window size reaches windowChanged like any rotation.
-        if let orientation = arg("--orientation"), let scene {
-            let mask: UIInterfaceOrientationMask = orientation == "landscape" ? .landscape : .portrait
-            let delay = arg("--orientation-delay-s").flatMap(Double.init) ?? 0
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in print("APP_ORIENTATION error=\(error)") }
-            }
+        pinnedShape = arg("--layout").flatMap(ScreenShape.init(rawValue:))
+        if let pinnedShape {
+            shape = pinnedShape
+            print("APP_LAYOUT \(pinnedShape.rawValue) pinned")
         }
         // Past memoryLimit the viewer purges every frame; at 192 MB the iPad fell from 60 to 30 fps.
         var pairs = [
@@ -60,27 +53,21 @@ final class AppShell: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
             }
             return comps?.url
         }
-        if let layout { pairs.append(("layout", layout.rawValue)) }
         recoveryURL = makeURL(pairs)
         viewerURL = makeURL(pairs + (args.contains("--auto-start-cap") ? [("auto_start", "1")] : []))
         print("VIEWER url=\(viewerURL?.absoluteString ?? "-")")
         fflush(stdout)
     }
 
-    /// Pick the layout for a window of `size` (launch, rotation, Split View) and hand it to the page.
     func windowChanged(_ size: CGSize) {
         guard size.width > 0, size.height > 0 else { return }
-        windowSize = size
-        let next = forcedLayout ?? LayoutVariant.select(for: size)
-        guard next != layout else { return }
-        layout = next
+        let next = pinnedShape ?? ScreenShape.select(for: size)
+        guard next != shape else { return }
+        shape = next
         print("APP_LAYOUT \(next.rawValue) size=\(Int(size.width))x\(Int(size.height))")
         fflush(stdout)
-        if let url = recoveryURL, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-            comps.percentEncodedQueryItems = (comps.percentEncodedQueryItems ?? []).filter { $0.name != "layout" } + [URLQueryItem(name: "layout", value: next.rawValue)]
-            recoveryURL = comps.url
-        }
-        webView?.evaluateJavaScript("window.__robocapSetLayout?.('\(next.rawValue)'); true", completionHandler: nil)
+        // A page still loading has no __robocapSetShape yet; it asks for the shape once it has.
+        webView?.evaluateJavaScript("window.__robocapSetShape?.('\(next.rawValue)'); true", completionHandler: nil)
     }
 
     func handleScenePhase(_ phase: ScenePhase) {
@@ -116,6 +103,9 @@ final class AppShell: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
             print(line)
             fflush(stdout)
             return (nil, nil)
+        }
+        if let map = message.body as? [String: String], map["query"] == "shape" {
+            return (shape?.rawValue ?? "", nil)
         }
         guard let map = message.body as? [String: String],
             let path = map["path"],

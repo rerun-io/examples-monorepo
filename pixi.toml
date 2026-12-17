@@ -290,6 +290,9 @@ ci-lock-check = { cmd = "pixi lock --check", cwd = ".", env = { CONDA_OVERRIDE_C
 ci = { depends-on = ["ci-lint", "ci-structure", "ci-lock-check"] }
 # Reads the PR body from $PR_BODY; the workflow's pr-gate-line job is its only caller besides humans.
 ci-gate-line = { cmd = "bash ci/check_gate_line.sh", cwd = "." }
+# Not in `ci` (hosted Linux runners have neither): swiftc, or ssh to the Mac mini, and playwright-cli with Chromium.
+ios-screen-shape-test = { cmd = "bash scripts/ios/test-screen-shape.sh", cwd = "." }
+robocap-live-app-screen-shape-test = { cmd = "bash packages/robocap-live-app/tests/run-screen-shape-test.sh", cwd = "." }
 
 # ═══════════════════════════════════════════════════════════════════════════
 # simplecv
@@ -3773,7 +3776,7 @@ description = "Prepare DataForge's calibrated RoboCap scene and live blueprint f
 args = [{ arg = "output_dir" }]
 cmd = "python tools/apps/robocap_layouts.py --output-dir {{ output_dir }}"
 cwd = "packages/dataforge"
-description = "Write every RoboCap screen layout (robocap-<layout>.rbl) that robocap-live-app ships (scripts/build-ios.sh runs it)"
+description = "Write the RoboCap layout for every screen shape (robocap-<shape>.rbl) that robocap-live-app ships (scripts/build-ios.sh runs it)"
 
 [feature.dataforge.tasks.dataforge-serve]
 # One open fd per registered rrd; the default 1024 overflows fast (AGENTS.md, "OSS catalog file-descriptor limits").

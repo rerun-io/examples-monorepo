@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import TypeAlias
 
 import rerun as rr
@@ -56,6 +57,28 @@ INSTRUCTION_SHARES: tuple[int, int] = (5, 1)
 """Height split between the 3D view and the instruction strip under it."""
 EXO_PANES_PER_TAB: int = 9
 """Most exo panes one strip shows; a larger rig continues in further tabs, filled in order."""
+
+SMALL_SCREEN_ROW_SHARES: tuple[int, int, int] = (3, 3, 3)
+"""Height split of a phone in portrait: Now, the first camera, the tabs."""
+TABLET_PORTRAIT_ROW_SHARES: tuple[int, int, int] = (3, 4, 1)
+"""Height split of a tablet in portrait: Now, the camera grid, the sensor plots."""
+
+
+class ScreenShape(StrEnum):
+    """The screen a single-rig layout is arranged for (``rig_blueprint(shape=...)``).
+
+    A recording and a live stream carry ``DESKTOP``; a client that knows its screen opens the matching variant. The values
+    name the variant files, and ``scripts/ios/ScreenShape.swift`` (the iOS apps' selector) spells them the same way.
+    ``TABLET_LANDSCAPE`` is the desktop arrangement on purpose: a landscape tablet is as wide as a laptop; it keeps its own
+    name so a tablet layout can diverge later without touching the apps.
+    """
+
+    DESKTOP = "desktop"
+    TABLET_LANDSCAPE = "tablet-landscape"
+    TABLET_PORTRAIT = "tablet-portrait"
+    PHONE_PORTRAIT = "phone-portrait"
+    PHONE_LANDSCAPE = "phone-landscape"
+
 
 ViewOverride: TypeAlias = VisualizerLike | Iterable[VisualizerLike]
 """One entity's override in a view: a time range, a visibility, archetype fields, or a list of them (rerun's own type)."""
@@ -350,6 +373,7 @@ def rig_blueprint(
     overview_overrides: Mapping[EntityPathLike, ViewOverride] | None = None,
     now_overrides: Mapping[EntityPathLike, ViewOverride] | None = None,
     column_shares: tuple[int, int] = RIG_COLUMN_SHARES,
+    shape: ScreenShape = ScreenShape.DESKTOP,
 ) -> rrb.Blueprint:
     """The default layout of a single-rig capture: an Overview over a Now view, beside the cameras, over the sensor plots.
 
@@ -375,60 +399,73 @@ def rig_blueprint(
         overview_overrides: Further per-entity overrides of the Overview; they win over the shared ones.
         now_overrides: The same for the Now view.
         column_shares: Width split between the 3D column and the camera grid (landscape frames want a wider grid).
+        shape: The screen to arrange for. ``DESKTOP`` (and ``TABLET_LANDSCAPE``) is the layout above. The others drop the
+            Overview and keep the frustum videos out of Now, so only the shown camera panes decode video (WebKit
+            measured ~180 -> ~70 decodes/s): a tablet in portrait stacks Now over the camera grid over the plots; a phone
+            shows Now and the first camera, with the other cameras and the plots as tabs, stacked in portrait and side by
+            side in landscape.
 
     Returns:
-        The blueprint embedded in the dataset's rrds and registered as the catalog dataset's default.
+        The blueprint embedded in the dataset's rrds and registered as the catalog dataset's default (``DESKTOP``).
     """
     sources: tuple[str, ...] = (run_source, *extra_run_sources)
     colors: Mapping[str, tuple[int, int, int]] = path_colors or {}
-
-    return rrb.Blueprint(
-        rrb.Vertical(
-            rrb.Horizontal(
-                rrb.Vertical(
-                    rrb.Spatial3DView(
-                        name="Overview",
-                        origin="/",
-                        # One rule per item: a newline-joined string reaches the 0.42 viewer as a single entity path, which matches nothing.
-                        contents=["$origin/**", *(f"- {path}/**" for path in overview_exclude)],
-                        line_grid=ground_grid(chase),
-                        overrides={
-                            # The rig is centimetres on a path that can be kilometres, so the Overview marks its current
-                            # pose with a screen-space dot: a point at the rig's own origin rides the rig transform, and a
-                            # UI-point radius keeps the same pixel size at any zoom. Display only.
-                            schema.rig_path(rig): rr.Points3D(
-                                [[0.0, 0.0, 0.0]], radii=rr.Radius.ui_points(9.0), colors=[255, 220, 0], labels=["rig"], show_labels=True
-                            ),
-                            **{
-                                schema.trajectory_path(source): rr.LineStrips3D.from_fields(
-                                    colors=colors.get(source, DIM_TRAJECTORY_COLOR), radii=rr.Radius.ui_points(DIM_TRAJECTORY_RADIUS_UI_POINTS)
-                                )
-                                for source in sources
-                            },
-                            **{schema.trail_path(source): trail_style(TRAIL_WINDOW_S, colors.get(source)) for source in sources},
-                            **(overview_overrides or {}),
-                        },
-                    ),
-                    now_view(
-                        chase,
-                        run_source,
-                        sources,
-                        window_s=NOW_TRAIL_S,
-                        colors=colors,
-                        exclude=[f"- {path}/**" for path in now_exclude],
-                        overrides=now_overrides,
-                    ),
-                ),
-                rrb.Grid(*camera_panes, grid_columns=CAMERA_GRID_COLUMNS, name="Synchronized cameras"),
-                column_shares=list(column_shares),
-            ),
-            # A rig with no sensor plots (a camera-only benchmark) gets no empty plot row.
-            *([rrb.Horizontal(*plots)] if plots else []),
-            row_shares=list(PLOT_ROW_SHARES) if plots else None,
-        ),
-        time_panel(),
-        collapse_panels=True,
+    desktop: bool = shape in (ScreenShape.DESKTOP, ScreenShape.TABLET_LANDSCAPE)
+    now: rrb.Spatial3DView = now_view(
+        chase,
+        run_source,
+        sources,
+        window_s=NOW_TRAIL_S,
+        colors=colors,
+        exclude=[
+            *(f"- {path}/**" for path in now_exclude),
+            *([] if desktop else video_exclusions((rig, cam) for cam in range(len(camera_panes)))),
+        ],
+        overrides=now_overrides,
     )
+    grid: rrb.Grid = rrb.Grid(*camera_panes, grid_columns=CAMERA_GRID_COLUMNS, name="Synchronized cameras")
+    # A rig with no sensor plots (a camera-only benchmark) gets no empty plot row.
+    plot_rows: list[rrb.Horizontal] = [rrb.Horizontal(*plots)] if plots else []
+    root: rrb.Container
+    match shape:
+        case ScreenShape.DESKTOP | ScreenShape.TABLET_LANDSCAPE:
+            overview: rrb.Spatial3DView = rrb.Spatial3DView(
+                name="Overview",
+                origin="/",
+                # One rule per item: a newline-joined string reaches the 0.42 viewer as a single entity path, which matches nothing.
+                contents=["$origin/**", *(f"- {path}/**" for path in overview_exclude)],
+                line_grid=ground_grid(chase),
+                overrides={
+                    # The rig is centimetres on a path that can be kilometres, so the Overview marks its current
+                    # pose with a screen-space dot: a point at the rig's own origin rides the rig transform, and a
+                    # UI-point radius keeps the same pixel size at any zoom. Display only.
+                    schema.rig_path(rig): rr.Points3D(
+                        [[0.0, 0.0, 0.0]], radii=rr.Radius.ui_points(9.0), colors=[255, 220, 0], labels=["rig"], show_labels=True
+                    ),
+                    **{
+                        schema.trajectory_path(source): rr.LineStrips3D.from_fields(
+                            colors=colors.get(source, DIM_TRAJECTORY_COLOR), radii=rr.Radius.ui_points(DIM_TRAJECTORY_RADIUS_UI_POINTS)
+                        )
+                        for source in sources
+                    },
+                    **{schema.trail_path(source): trail_style(TRAIL_WINDOW_S, colors.get(source)) for source in sources},
+                    **(overview_overrides or {}),
+                },
+            )
+            root = rrb.Vertical(
+                rrb.Horizontal(rrb.Vertical(overview, now), grid, column_shares=list(column_shares)),
+                *plot_rows,
+                row_shares=list(PLOT_ROW_SHARES) if plots else None,
+            )
+        case ScreenShape.TABLET_PORTRAIT:
+            root = rrb.Vertical(now, grid, *plot_rows, row_shares=list(TABLET_PORTRAIT_ROW_SHARES[: 2 + len(plot_rows)]))
+        case ScreenShape.PHONE_PORTRAIT:
+            first, *rest = camera_panes
+            root = rrb.Vertical(now, first, rrb.Tabs(*rest, *plots, active_tab=0), row_shares=list(SMALL_SCREEN_ROW_SHARES))
+        case ScreenShape.PHONE_LANDSCAPE:
+            first, *rest = camera_panes
+            root = rrb.Horizontal(now, rrb.Vertical(first, rrb.Tabs(*rest, *plots, active_tab=0)), column_shares=[1, 1])
+    return rrb.Blueprint(root, time_panel(), collapse_panels=True)
 
 
 def exoego_blueprint(

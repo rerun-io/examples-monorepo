@@ -1,9 +1,9 @@
-// Table test for LayoutVariant.select; run with scripts/ios/test-layout-variant.sh (not part of any app target).
+// Not part of any app target: scripts/ios/test-screen-shape.sh compiles it with ScreenShape.swift.
 
 @main
-struct LayoutVariantTests {
+struct ScreenShapeTests {
     static func main() {
-        let cases: [(LayoutVariant.Device, Double, Double, LayoutVariant)] = [
+        let cases: [(ScreenShape.Device, Double, Double, ScreenShape)] = [
             (.tablet, 1133, 744, .tabletLandscape),  // iPad mini landscape
             (.tablet, 744, 1133, .tabletPortrait),  // iPad mini portrait
             (.tablet, 1366, 1024, .tabletLandscape),  // iPad Pro 12.9 landscape
@@ -18,14 +18,13 @@ struct LayoutVariantTests {
         ]
         var failures = 0
         for (device, width, height, expected) in cases {
-            let got = LayoutVariant.select(device: device, width: width, height: height)
+            let got = ScreenShape.select(device: device, width: width, height: height)
             if got != expected {
                 failures += 1
                 print("FAIL \(device) \(width)x\(height): \(got.rawValue), expected \(expected.rawValue)")
             }
         }
-        precondition(LayoutVariant.allCases.map(\.rawValue) == ["desktop", "tablet-landscape", "tablet-portrait", "phone-portrait", "phone-landscape"])
         if failures > 0 { fatalError("\(failures) of \(cases.count) cases failed") }
-        print("LayoutVariant: \(cases.count) cases passed")
+        print("ScreenShape: \(cases.count) cases passed")
     }
 }

@@ -1,4 +1,4 @@
-"""Write every RoboCap layout (``build_layout``) as ``robocap-<layout>.rbl`` for clients that pick one by screen shape."""
+"""Write the RoboCap layout for every screen shape (``write_layouts``) as ``robocap-<shape>.rbl``."""
 
 from dataclasses import dataclass
 from pathlib import Path
