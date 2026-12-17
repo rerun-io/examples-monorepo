@@ -12,7 +12,7 @@ pub use crate::live_stream::{
 #[cfg(test)]
 use crate::live_stream::{WaitingPool, latency_stats, wait_for_capture};
 use crate::{
-    frame::{DepthProvider, FrameSource, PosedFrame, mat4_from_row_major},
+    frame::{DepthProvider, FrameSource, PosedFrame, RgbFrameRef, mat4_from_row_major},
     incremental::{
         IncrementalConfig, IncrementalTrainer, PoseRevisionStats, Run, StepPacer, save_map,
     },
@@ -140,7 +140,7 @@ pub async fn live(
     device: Device,
     cfg: IncrementalConfig,
     opts: LiveConfig,
-    depth_provider: Option<Box<dyn DepthProvider>>,
+    mut depth_provider: Option<Box<dyn DepthProvider>>,
     pacer: Option<Box<dyn StepPacer>>,
 ) -> Result<LiveSummary> {
     ensure!(
@@ -214,6 +214,17 @@ pub async fn live(
         })
         .collect::<Result<Vec<_>>>()?;
     let warmup_secs = trainer.warmup(source.camera).await?;
+    let mut frames = source.frames.peekable();
+    if let Some(provider) = &mut depth_provider
+        && let Some(Ok(first)) = frames.peek()
+    {
+        provider.warmup(&RgbFrameRef {
+            frame_id: first.frame_id,
+            timestamp_ns: first.timestamp_ns,
+            rgb: &first.rgb,
+            camera: &first.camera,
+        })?;
+    }
     let shared = Shared::default();
     let tx = shared.clone();
     let flags = Arc::new(CaptureFlags::default());
@@ -221,7 +232,6 @@ pub async fn live(
     let mask = trainer.lens_mask.clone();
     let start = Instant::now();
     let count = offsets.len();
-    let frames = source.frames;
     let producer = thread::Builder::new()
         .name("capture".into())
         .spawn(move || {

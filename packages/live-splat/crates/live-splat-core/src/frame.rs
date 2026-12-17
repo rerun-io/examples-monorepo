@@ -14,15 +14,7 @@ pub enum FrameSplit {
     Holdout,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DepthScaleKind {
-    #[default]
-    Metric,
-    RelativeAffine,
-}
-
-/// Optional per-frame depth observation from any depth source (stereo, LiDAR, ToF, mono).
+/// Optional per-frame metric depth observation (stereo, LiDAR, ToF, or external metric provider).
 #[derive(Debug, Clone)]
 pub struct DepthObservation {
     /// Metres along the depth camera's z axis; `0.0` marks an invalid pixel.
@@ -33,7 +25,6 @@ pub struct DepthObservation {
     pub min_confidence: u8,
     pub min_depth_m: f32,
     pub max_depth_m: f32,
-    pub scale_kind: DepthScaleKind,
 }
 
 /// Canonical posed frame consumed by `IncrementalTrainer` and `live::run_live`.
@@ -73,6 +64,21 @@ pub struct FrameSource {
     pub frames: Box<dyn Iterator<Item = Result<PosedFrame>> + Send>,
 }
 
+impl FrameSource {
+    /// Frames already in memory, in capture order.
+    pub fn from_frames(frames: Vec<PosedFrame>) -> Result<Self> {
+        let first = frames.first().context("no training frames")?;
+        Ok(Self {
+            camera: first.camera,
+            depth_camera: frames
+                .iter()
+                .find_map(|f| f.depth.as_ref().map(|d| (d.camera, d.rgb_t_depth))),
+            timestamps_ns: frames.iter().map(|f| f.timestamp_ns).collect(),
+            frames: Box::new(frames.into_iter().map(Ok)),
+        })
+    }
+}
+
 pub struct RgbFrameRef<'a> {
     pub frame_id: u32,
     pub timestamp_ns: i64,
@@ -80,8 +86,13 @@ pub struct RgbFrameRef<'a> {
     pub camera: &'a FrameCamera,
 }
 
-/// Pluggable depth provider (recording depth, K1 stereo QNN, MoGe-2 TRT mono, or None).
+/// Pluggable metric depth provider (e.g. sensor depth, live stereo depth, or an external estimator).
 pub trait DepthProvider: Send {
+    /// Optional one-time warm-up executed before the live capture clock starts.
+    fn warmup(&mut self, _first_frame: &RgbFrameRef<'_>) -> Result<()> {
+        Ok(())
+    }
+
     fn depth_for(&mut self, frame: &RgbFrameRef<'_>) -> Result<Option<DepthObservation>>;
 }
 
@@ -175,8 +186,6 @@ pub struct DatasetManifest {
     pub dist: Vec<f64>,
     #[serde(default)]
     pub depth_camera: Option<DepthCameraSpec>,
-    #[serde(default)]
-    pub depth_scale_kind: DepthScaleKind,
     #[serde(default)]
     pub min_confidence: u8,
     #[serde(default = "default_min_depth_m")]
@@ -434,7 +443,6 @@ pub fn load_frame(
                 min_confidence: manifest.min_confidence,
                 min_depth_m: manifest.min_depth_m,
                 max_depth_m: manifest.max_depth_m,
-                scale_kind: manifest.depth_scale_kind,
             })
         } else {
             None

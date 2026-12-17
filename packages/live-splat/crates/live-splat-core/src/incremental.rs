@@ -303,14 +303,15 @@ impl IncrementalTrainer {
             update_spatial =
                 self.steps >= start_step && (self.steps < 160 || self.steps.is_multiple_of(every));
             let cfg = model.config();
-            ppisp_active =
-                self.steps >= start_step && (update_spatial || cfg.exposure || cfg.ccm || cfg.crf);
+            ppisp_active = update_spatial;
             if !update_spatial
                 && (cfg.vignette || cfg.rim_falloff)
                 && !(cfg.exposure || cfg.ccm || cfg.crf)
             {
                 gain = Some(model.cached_gain(size.y as usize, size.x as usize, &self.device));
                 out.img.clone()
+            } else if !update_spatial && (cfg.exposure || cfg.ccm || cfg.crf) {
+                model.apply_to_render_fused_detached(out.img.clone(), index)
             } else {
                 let rgb = model.apply_to_render_cached(
                     out.img.clone().slice(s![.., .., 0..3]),
@@ -409,7 +410,7 @@ impl IncrementalTrainer {
             if model.config().controller
                 && self.steps >= 160
                 && self.views.len() >= 4
-                && self.steps.is_multiple_of(4)
+                && self.steps.is_multiple_of(16)
             {
                 let rgb_det = out.img.clone().slice(s![.., .., 0..3]).without_autodiff();
                 model.distill_controller(&rgb_det, index);

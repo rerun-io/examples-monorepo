@@ -3,6 +3,7 @@
 pub(crate) mod adam;
 pub mod bench;
 pub mod camera;
+pub mod exoego;
 pub mod fast_schedule;
 pub mod fast_train;
 pub mod frame;

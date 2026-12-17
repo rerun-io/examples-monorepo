@@ -1,8 +1,9 @@
 //! CLI for depth-agnostic, camera-agnostic real-time Gaussian splatting on Brush (wgpu).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use live_splat_core::{
+    exoego::{ExoEgoLoadConfig, ExoEgoReadOptions, load_exoego_dataset},
     fast_schedule::FastSchedule,
     fast_train::FastTrainPreset,
     frame::DatasetManifest,
@@ -37,7 +38,7 @@ struct Cli {
 #[derive(Args)]
 struct TrainArgs {
     #[arg(long)]
-    dataset: PathBuf,
+    dataset: Option<PathBuf>,
     #[arg(long, default_value = "recording")]
     depth_provider: DepthProviderChoice,
     #[arg(long)]
@@ -277,7 +278,7 @@ enum Command {
     },
     Live {
         #[command(flatten)]
-        train: TrainArgs,
+        train: Box<TrainArgs>,
         #[arg(long)]
         rate_hz: Option<f64>,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -316,6 +317,31 @@ enum Command {
         save_renders: Option<PathBuf>,
         #[arg(long)]
         out_json: Option<PathBuf>,
+        /// One or more stacked `exoego:v2` `.rrd` files (alternative to `--dataset`).
+        #[arg(long = "rrd")]
+        rrd_paths: Vec<PathBuf>,
+        #[arg(long, default_value = "/world/rig_00")]
+        rig: String,
+        #[arg(long, default_value = "cam_00")]
+        camera: String,
+        #[arg(long)]
+        depth_camera: Option<String>,
+        #[arg(long)]
+        timeline: Option<String>,
+        #[arg(long)]
+        max_frames: Option<usize>,
+        #[arg(long, default_value_t = 1)]
+        frame_stride: usize,
+        #[arg(long, default_value_t = 10)]
+        holdout_every: usize,
+        #[arg(long, default_value_t = 40)]
+        max_holdout: usize,
+        #[arg(long, default_value_t = 1)]
+        min_confidence: u8,
+        #[arg(long, default_value_t = 1)]
+        downscale: u32,
+        #[arg(long)]
+        force_pinhole: bool,
     },
     Eval {
         #[arg(long)]
@@ -378,15 +404,19 @@ async fn main() -> Result<()> {
             save_renders,
             out_json,
         } => {
-            let m = DatasetManifest::load(&train.dataset)?;
+            let dataset = train
+                .dataset
+                .as_ref()
+                .context("--dataset is required for `train`")?;
+            let m = DatasetManifest::load(dataset)?;
             let cfg = train.to_config(false);
             let rec = out_rrd.as_deref().map(open_rrd).transpose()?;
             let load_depth = train.depth_provider == DepthProviderChoice::Recording;
-            let holdout = m.load_holdout(&train.dataset)?;
+            let holdout = m.load_holdout(dataset)?;
             let trainer = IncrementalTrainer::new(cfg, device)?;
             let result = trainer
                 .train(
-                    m.train_source(&train.dataset, load_depth)?,
+                    m.train_source(dataset, load_depth)?,
                     &holdout,
                     max_frames,
                     rec.as_ref(),
@@ -437,21 +467,20 @@ async fn main() -> Result<()> {
             z_up,
             save_renders,
             out_json,
+            rrd_paths,
+            rig,
+            camera,
+            depth_camera,
+            timeline,
+            max_frames,
+            frame_stride,
+            holdout_every,
+            max_holdout,
+            min_confidence,
+            downscale,
+            force_pinhole,
         } => {
-            let m = DatasetManifest::load(&train.dataset)?;
-            let mut cfg = train.to_config(true);
-            if train.prep_steps.is_none() {
-                cfg.prep_steps = 0;
-            }
-            if train.post_seed_steps.is_none() {
-                cfg.post_seed_steps = if cfg.schedule.fast_converge { 0 } else { 2 };
-            }
-            if train.post_prune_steps.is_none() {
-                cfg.post_prune_steps = 0;
-            }
-            if train.anchors_per_batch.is_none() {
-                cfg.anchors_per_batch = 1;
-            }
+            let cfg = train.to_config(true);
             let opts = LiveConfig {
                 rate_hz,
                 use_timestamps,
@@ -473,16 +502,38 @@ async fn main() -> Result<()> {
                 save_renders,
             };
             let load_depth = train.depth_provider == DepthProviderChoice::Recording;
-            let summary = live(
-                m.train_source(&train.dataset, load_depth)?,
-                &m.load_holdout(&train.dataset)?,
-                device,
-                cfg,
-                opts,
-                None,
-                None,
-            )
-            .await?;
+            let (source, holdout) = if !rrd_paths.is_empty() {
+                let ds = load_exoego_dataset(&ExoEgoLoadConfig {
+                    rrd_paths,
+                    read: ExoEgoReadOptions {
+                        rig_path: rig,
+                        camera_name: camera,
+                        depth_camera_name: depth_camera,
+                        timeline,
+                        max_frames,
+                        frame_stride,
+                        decode_depth: load_depth,
+                        force_pinhole,
+                    },
+                    holdout_every,
+                    max_holdout,
+                    min_confidence,
+                    downscale,
+                })
+                .await?;
+                (ds.train, ds.holdout)
+            } else {
+                let dataset = train
+                    .dataset
+                    .as_ref()
+                    .context("provide either --dataset <DIR> or --rrd <FILE>")?;
+                let m = DatasetManifest::load(dataset)?;
+                (
+                    m.train_source(dataset, load_depth)?,
+                    m.load_holdout(dataset)?,
+                )
+            };
+            let summary = live(source, &holdout, device, cfg, opts, None, None).await?;
             write_json(out_json.as_ref(), &summary)?;
         }
         Command::Eval {
