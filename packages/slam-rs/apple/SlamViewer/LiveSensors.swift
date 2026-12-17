@@ -106,17 +106,19 @@ enum SavedIntrinsics {
 }
 
 /// Runs ARKit until its first frame to read the camera's intrinsics, then stops.
-final class IntrinsicsProbe: NSObject, ARSessionDelegate {
+final class IntrinsicsProbe: NSObject, ARSessionDelegate, @unchecked Sendable {
     private let session = ARSession()
-    private var done: (([Double]?) -> Void)?
+    private let queue = DispatchQueue(label: "slam-probe")
+    private var done: (@MainActor ([Double]?) -> Void)?
 
-    func run(_ completion: @escaping ([Double]?) -> Void) {
+    @MainActor
+    func run(_ completion: @escaping @MainActor ([Double]?) -> Void) {
         guard ARWorldTrackingConfiguration.isSupported else { return completion(nil) }
-        done = completion
+        queue.sync { done = completion }
         session.delegate = self
-        session.delegateQueue = DispatchQueue(label: "slam-probe")
+        session.delegateQueue = queue
         session.run(ARSource.configuration())
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.finish(nil) }
+        queue.asyncAfter(deadline: .now() + 5) { [weak self] in self?.finish(nil) }
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
@@ -130,7 +132,7 @@ final class IntrinsicsProbe: NSObject, ARSessionDelegate {
         self.done = nil
         session.pause()
         if let k { SavedIntrinsics.value = k }
-        DispatchQueue.main.async { done(k) }
+        Task { @MainActor in done(k) }
     }
 }
 
