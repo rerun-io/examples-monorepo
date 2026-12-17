@@ -187,11 +187,12 @@ impl MonoRecovery {
 }
 
 /// Multi-camera rig recovery: divergence reset, sustained visual-loss reset while moving,
-/// withholding visually-unsupported shock poses, and 4-DoF gravity-preserving world-frame
-/// re-anchoring across resets.
+/// and 4-DoF gravity-preserving world-frame re-anchoring across resets.
 ///
-/// While `visually_supported` holds and no [`DivergenceLimits`] trip, poses pass through untouched
-/// (including across normal footstep impacts).
+/// Until a reset triggers ([`DivergenceLimits`] or sustained visual loss >= 0.5 s while moving),
+/// poses pass through untouched so brief landing/footstep shocks never drop frames; meanwhile
+/// `last_world` only advances on visually-supported, non-shocked poses so a subsequent reset
+/// re-anchors cleanly from the last good world state.
 #[derive(Debug)]
 pub struct RigRecovery {
     limits: DivergenceLimits,
@@ -293,14 +294,6 @@ impl RigRecovery {
                 if self.visual_loss_reset_ns > 0 && lost_ns >= self.visual_loss_reset_ns {
                     return self.trigger_reset(result, Divergence::VisualLoss(lost_ns as f64 * 1e-9));
                 }
-            }
-            if shocked {
-                // Keep the local jump reference advancing while withholding shocked dead-reckoning
-                // so impact poses neither publish nor poison `last_world`.
-                self.last = Some(*pose);
-                result.pose = None;
-                result.status = VioStatus::NoVisualFeatures;
-                return None;
             }
         } else {
             self.visual_loss_since = None;
@@ -443,7 +436,8 @@ mod tests {
         };
         assert_eq!(guard.inspect(&mut init, true, true), None);
 
-        // Stand-up shock + visual loss for 0.6 s -> withholds first, then triggers VisualLoss reset.
+        // Stand-up shock + visual loss for 0.6 s -> triggers VisualLoss reset without poisoning
+        // `last_world` (which stays anchored at x=2.0 from the last visually-supported lying pose).
         let mut reset_reason = None;
         for step in 1..=60 {
             let t_ns = step * 10_000_000;
@@ -457,9 +451,6 @@ mod tests {
                 reset_reason = Some(reason);
                 assert!(res.pose.is_none());
                 break;
-            }
-            if step >= 5 {
-                assert!(res.pose.is_none(), "shocked dead-reckoning must be withheld");
             }
         }
         assert!(matches!(reset_reason, Some(Divergence::VisualLoss(_))));
@@ -493,11 +484,12 @@ mod tests {
     }
 
     #[test]
-    fn rig_recovery_does_not_withhold_brief_non_shock_visual_dip() {
+    fn rig_recovery_does_not_withhold_brief_visual_dip_even_on_shock() {
         let mut guard = RigRecovery::default();
-        // Smooth turning/flight (gyro_rms > 0.3, accel_std == 0 -> moving, not shocked).
+        // Brief landing / footstep shock + temporary visual dip (< VISUAL_LOSS_RESET_NS) must pass
+        // through without dropping frames so non-resetting sequences stay byte-identical.
         for i in 1..=10 {
-            guard.push_imu(i * 10_000_000, [0.0, 0.0, 0.6], [0.0, 0.0, 9.81]);
+            guard.push_imu(i * 10_000_000, [0.0, 0.0, 1.0], [0.0, 0.0, 9.81 + 10.0 * (i % 2) as f64]);
         }
         let mut res = tracking(100_000_000, 0.25, 0.4, 0.0);
         assert_eq!(guard.inspect(&mut res, false, true), None);
