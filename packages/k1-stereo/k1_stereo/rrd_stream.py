@@ -111,8 +111,11 @@ def iter_rrd_stereo_pairs(
     if max_pairs is not None and max_pairs <= 0:
         return
 
-    left_pending: dict[int, UInt8[np.ndarray, "h w"]] = {}
-    right_pending: dict[int, UInt8[np.ndarray, "h w"]] = {}
+    # Per side (0 = left, 1 = right): frames still waiting for a mate, and the newest timestamp seen.
+    # Each camera's frames arrive in time order, so once both sides have passed time w, a pending frame
+    # older than w can never find its mate (a dropped frame) and every ready pair at or before w is final.
+    pending: tuple[dict[int, UInt8[np.ndarray, "h w"]], dict[int, UInt8[np.ndarray, "h w"]]] = ({}, {})
+    newest: list[int | None] = [None, None]
     ready: dict[int, tuple[UInt8[np.ndarray, "h w"], UInt8[np.ndarray, "h w"]]] = {}
     ready_heap: list[int] = []
     emitted: int = 0
@@ -124,39 +127,31 @@ def iter_rrd_stereo_pairs(
         emitted += 1
         return StereoLumaPair(timestamp_ns=t_ns, left=left_img, right=right_img)
 
-    def can_emit_earliest() -> bool:
-        if not ready_heap:
-            return False
-        t_ns: int = ready_heap[0]
-        if left_pending and min(left_pending) < t_ns:
-            return False
-        return not (right_pending and min(right_pending) < t_ns)
-
     stream: rc.LazyChunkStream = rc.RrdReader(path).stream().filter(
         content=[CAM0_LUMA_PATH, CAM1_LUMA_PATH],
         is_static=False,
     )
     for chunk in stream:
-        is_left: bool = chunk.entity_path == CAM0_LUMA_PATH
+        side: int = 0 if chunk.entity_path == CAM0_LUMA_PATH else 1
         for t_ns, frame in _extract_luma_rows(chunk, resolved_calib.width, resolved_calib.height):
-            if is_left:
-                mate: UInt8[np.ndarray, "h w"] | None = right_pending.pop(t_ns, None)
-                if mate is not None:
-                    if t_ns not in ready:
-                        heapq.heappush(ready_heap, t_ns)
-                    ready[t_ns] = (frame, mate)
-                else:
-                    left_pending[t_ns] = frame
-            else:
-                mate = left_pending.pop(t_ns, None)
-                if mate is not None:
-                    if t_ns not in ready:
-                        heapq.heappush(ready_heap, t_ns)
-                    ready[t_ns] = (mate, frame)
-                else:
-                    right_pending[t_ns] = frame
+            newest_t: int | None = newest[side]
+            newest[side] = t_ns if newest_t is None else max(newest_t, t_ns)
+            mate: UInt8[np.ndarray, "h w"] | None = pending[1 - side].pop(t_ns, None)
+            if mate is None:
+                pending[side][t_ns] = frame
+                continue
+            if t_ns not in ready:
+                heapq.heappush(ready_heap, t_ns)
+            ready[t_ns] = (frame, mate) if side == 0 else (mate, frame)
 
-        while can_emit_earliest():
+        left_newest, right_newest = newest
+        if left_newest is None or right_newest is None:
+            continue
+        watermark: int = min(left_newest, right_newest)
+        for side_pending in pending:
+            for stale_t in [t for t in side_pending if t < watermark]:
+                del side_pending[stale_t]
+        while ready_heap and ready_heap[0] <= watermark:
             yield pop_ready()
             if max_pairs is not None and emitted >= max_pairs:
                 return

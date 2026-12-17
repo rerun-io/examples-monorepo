@@ -5,13 +5,16 @@ from __future__ import annotations
 import io
 import os
 import struct
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
+import pytest
 import rerun as rr
 import rerun.chunk as rc
 from jaxtyping import Float32, UInt8
 
+from k1_stereo import rrd_stream
 from k1_stereo.calib import (
     CAM0_LUMA_PATH,
     CAM0_NODE_PATH,
@@ -130,3 +133,41 @@ def test_write_x5_stream_framing_and_broken_pipe(tmp_path: Path) -> None:
     with os.fdopen(w_fd, "wb", buffering=0) as w_pipe:
         partial: int = write_x5_stream(rrd_path, w_pipe)
     assert partial == 0
+
+
+def test_rrd_stereo_pairs_stream_past_a_dropped_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A left frame with no right mate must not hold back later pairs until the end of the file."""
+    fmt: rr.components.ImageFormat = rr.components.ImageFormat(
+        width=4, height=2, color_model=rr.ColorModel.L, channel_datatype=rr.ChannelDatatype.U8
+    )
+
+    def luma_chunk(entity: str, t_ns: int, value: int) -> rc.Chunk:
+        frame: UInt8[np.ndarray, "2 4"] = np.full((2, 4), value, dtype=np.uint8)
+        index: rr.TimeColumn = rr.TimeColumn("robot_time", timestamp=np.array([t_ns], dtype="datetime64[ns]"))
+        return rc.Chunk.from_columns(entity, indexes=[index], columns=rr.Image.columns(buffer=[frame.tobytes()], format=[fmt]).partition([1]))
+
+    chunks: list[rc.Chunk] = [
+        luma_chunk(CAM0_LUMA_PATH, 1000, 1),  # right frame at 1000 was dropped
+        luma_chunk(CAM0_LUMA_PATH, 2000, 2),
+        luma_chunk(CAM1_LUMA_PATH, 2000, 3),
+        luma_chunk(CAM0_LUMA_PATH, 3000, 4),
+        luma_chunk(CAM1_LUMA_PATH, 3000, 5),
+    ]
+
+    def chunks_then_fail() -> Iterator[rc.Chunk]:
+        yield from chunks
+        raise AssertionError("pairing read to the end of the stream before emitting")
+
+    class FakeReader:
+        def __init__(self, _path: Path) -> None:
+            pass
+
+        def stream(self) -> rc.LazyChunkStream:
+            return rc.LazyChunkStream.from_iter(chunks_then_fail())
+
+    monkeypatch.setattr(rrd_stream.rc, "RrdReader", FakeReader)
+    calib: RectifiedStereoCalib = RectifiedStereoCalib(width=4, height=2, fx=207.5, fy=207.5, cx=2.0, cy=1.0, baseline_m=0.07)
+    (first,) = iter_rrd_stereo_pairs(Path("unused.rrd"), calib, max_pairs=1)
+    assert first.timestamp_ns == 2000
+    np.testing.assert_array_equal(first.left, np.full((2, 4), 2, dtype=np.uint8))
+    np.testing.assert_array_equal(first.right, np.full((2, 4), 3, dtype=np.uint8))
