@@ -7,7 +7,6 @@ import VideoToolbox
 /// second, parameter sets in front of each keyframe (Annex B).
 final class VideoEncoder {
     private static let startCode: [UInt8] = [0, 0, 0, 1]
-    private let stateLock = NSLock()
     private var session: VTCompressionSession?
     /// Turns each frame upright before encoding (dataforge's upright rule); nil at q = 0.
     private var rotation: VTPixelRotationSession?
@@ -49,42 +48,43 @@ final class VideoEncoder {
         self.session = session
     }
 
-    /// Encode one frame stamped with its capture time (system uptime, seconds); the sample goes to the run.
-    func encode(_ sensor: CVPixelBuffer, t: TimeInterval) {
-        stateLock.lock()
-        defer { stateLock.unlock() }
+    /// Encode one frame stamped with its capture time (system uptime, seconds); called under `LiveVideo`'s single lock.
+    fileprivate func encodeLocked(_ sensor: CVPixelBuffer, t: TimeInterval) {
         guard let session else { return }
         var buffer = sensor
         if let rotation, let pool {
             var turned: CVPixelBuffer?
             guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &turned) == kCVReturnSuccess, let turned,
                   VTPixelRotationSessionRotateImage(rotation, sensor, turned) == noErr else {
+                slam_live_record_video_failure()
                 return
             }
             buffer = turned
         }
         let pts = CMTime(value: CMTimeValue((t * 1e9).rounded()), timescale: 1_000_000_000)
-        _ = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: pts, duration: .invalid,
-                                            frameProperties: nil, infoFlagsOut: nil) { status, _, sample in
-            guard status == noErr, let sample, let packet = VideoEncoder.annexB(sample) else { return }
+        let status = VTCompressionSessionEncodeFrame(
+            session, imageBuffer: buffer, presentationTimeStamp: pts, duration: .invalid,
+            frameProperties: nil, infoFlagsOut: nil
+        ) { status, _, sample in
+            guard status == noErr, let sample, let packet = VideoEncoder.annexB(sample) else {
+                slam_live_record_video_failure()
+                return
+            }
             let tNs = Int64((CMSampleBufferGetPresentationTimeStamp(sample).seconds * 1e9).rounded())
             packet.data.withUnsafeBytes { raw in
                 slam_live_push_video(tNs, raw.bindMemory(to: UInt8.self).baseAddress, packet.data.count, packet.isKeyframe)
             }
         }
+        if status != noErr {
+            slam_live_record_video_failure()
+        }
     }
 
-    func finish() {
-        stateLock.lock()
-        let session = self.session
-        let rotation = self.rotation
-        self.session = nil
-        self.rotation = nil
-        stateLock.unlock()
-        guard let session else { return }
-        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
-        VTCompressionSessionInvalidate(session)
-        if let rotation { VTPixelRotationSessionInvalidate(rotation) }
+    fileprivate func detachSessionsLocked() -> (VTCompressionSession?, VTPixelRotationSession?) {
+        let pair = (session, rotation)
+        session = nil
+        rotation = nil
+        return pair
     }
 
     /// AVCC (4-byte lengths) to Annex B (start codes), with SPS and PPS in front of a keyframe.
@@ -126,17 +126,47 @@ final class VideoEncoder {
     }
 }
 
-/// Lock-guarded handle to the active run's encoder so capture queues cannot race `@MainActor` stop/start.
+/// Single-lock guard for the active run's encoder lifecycle so capture queues cannot race `@MainActor` start/stop.
 enum LiveVideo {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var storage: VideoEncoder?
 
-    static var encoder: VideoEncoder? {
-        get { lock.withLock { storage } }
-        set { lock.withLock { storage = newValue } }
+    @discardableResult
+    static func start(width: Int32, height: Int32, quarterTurns: UInt8) -> Bool {
+        let next = VideoEncoder(width: width, height: height, quarterTurns: quarterTurns)
+        let previous: (VTCompressionSession?, VTPixelRotationSession?)? = lock.withLock {
+            let old = storage?.detachSessionsLocked()
+            storage = next
+            return old
+        }
+        if let previous {
+            invalidate(previous)
+        }
+        return next != nil
+    }
+
+    static func stop() {
+        let detached: (VTCompressionSession?, VTPixelRotationSession?)? = lock.withLock {
+            let old = storage?.detachSessionsLocked()
+            storage = nil
+            return old
+        }
+        if let detached {
+            invalidate(detached)
+        }
     }
 
     static func encode(_ buffer: CVPixelBuffer, t: TimeInterval) {
-        lock.withLock { storage }?.encode(buffer, t: t)
+        lock.withLock { storage?.encodeLocked(buffer, t: t) }
+    }
+
+    private static func invalidate(_ pair: (VTCompressionSession?, VTPixelRotationSession?)) {
+        if let session = pair.0 {
+            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(session)
+        }
+        if let rotation = pair.1 {
+            VTPixelRotationSessionInvalidate(rotation)
+        }
     }
 }

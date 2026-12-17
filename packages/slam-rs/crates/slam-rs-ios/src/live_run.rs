@@ -39,6 +39,8 @@ pub struct LiveRequest {
     pub external_viewer_url: Option<String>,
     pub start_ns: i64,
     pub quarter_turns: u8,
+    /// Hardware device identifier (e.g. `iPad16,1` from Swift `utsname.machine`).
+    pub device: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -54,6 +56,7 @@ pub struct LiveStatus {
     pub dropped_imu: u64,
     pub resets: u64,
     pub log_errors: u64,
+    pub video_encode_failures: u64,
     pub fps: f64,
     pub track_ms_p50: f64,
     pub track_ms_p95: f64,
@@ -177,7 +180,13 @@ impl LiveRun {
             request.start_ns,
             request.quarter_turns,
         )?);
-        layers.statics(&noise(), mode, request.arkit)?;
+        let device = request
+            .device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Apple iOS device");
+        layers.statics(&noise(), mode, request.arkit, device)?;
         let imu = Arc::new(ImuQueue::new(IMU_QUEUE_CAPACITY));
         let shared = Arc::new(Shared {
             status: Mutex::new(LiveStatus {
@@ -249,6 +258,10 @@ impl LiveRun {
 
     pub fn push_video(&self, t_ns: i64, sample: &[u8], is_keyframe: bool) {
         self.layers.video_sample(t_ns, sample, is_keyframe);
+    }
+
+    pub fn record_video_encode_failure(&self) {
+        self.layers.record_video_encode_failure();
     }
 
     pub fn push_frame(
@@ -332,6 +345,7 @@ impl LiveRun {
         s.frames_in = self.shared.frames_in.load(Ordering::Relaxed);
         s.dropped_busy = self.shared.dropped_busy.load(Ordering::Relaxed);
         s.log_errors = self.layers.log_errors();
+        s.video_encode_failures = self.layers.video_encode_failures();
         s
     }
 
@@ -618,6 +632,7 @@ impl Worker {
         status.resets = self.counters.resets;
         status.dropped_busy = self.shared.dropped_busy.load(Ordering::Relaxed);
         status.log_errors = self.layers.log_errors();
+        status.video_encode_failures = self.layers.video_encode_failures();
         status.seconds = seconds;
         status.fps = if seconds > 0.0 {
             self.counters.processed as f64 / seconds
@@ -657,6 +672,10 @@ impl Worker {
             .with_component_from_data("dropped_imu", integer(status.dropped_imu as i64))
             .with_component_from_data("resets", integer(status.resets as i64))
             .with_component_from_data("log_errors", integer(status.log_errors as i64))
+            .with_component_from_data(
+                "video_encode_failures",
+                integer(status.video_encode_failures as i64),
+            )
             .with_component_from_data("fps", number(status.fps))
             .with_component_from_data("track_ms_p50", number(status.track_ms_p50))
             .with_component_from_data("track_ms_p95", number(status.track_ms_p95))

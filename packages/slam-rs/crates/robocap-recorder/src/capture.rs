@@ -361,7 +361,7 @@ impl DirectWriter {
             if let Some(previous) = self.last_pose {
                 // Persist each edge once. The blueprint accumulates the overview
                 // and limits the follow trail to its cursor-relative window.
-                let [r, g, b] = slam_rs::exoego::ROBOCAP_TRAJECTORY_COLOR;
+                let [r, g, b] = slam_rs::viz_colors::ROBOCAP_TRAJECTORY_RGB;
                 let edge = rerun::LineStrips3D::new([vec![previous, position]])
                     .with_colors([rerun::Color::from_rgb(r, g, b)])
                     .with_radii([0.004]);

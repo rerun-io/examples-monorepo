@@ -1,5 +1,5 @@
-// C ABI of crates/slam-rs-ios (lib.rs, viewer.rs) and canonical viewer inset/URL hooks.
-// Shared bridging header for both SlamNative and SlamViewer; build-viewer.sh derives
+// C ABI of crates/slam-rs-ios (lib.rs, viewer.rs).
+// Shared header for SlamNative and SlamViewer; build-viewer.sh derives
 // its exported_symbols_list directly from the `slam_*` declarations here.
 #include <stdbool.h>
 #include <stddef.h>
@@ -24,15 +24,6 @@ uint8_t slam_ios_quarter_turns(double x, double y, double z);
 char *slam_live_start(const char *request_json);
 void slam_live_push_gyro(int64_t t_ns, double x, double y, double z);
 void slam_live_push_accel(int64_t t_ns, double x, double y, double z);
-bool slam_live_push_frame(
-    int64_t t_ns,
-    const uint8_t *plane,
-    size_t width,
-    size_t height,
-    size_t stride,
-    const double *k,
-    const float *arkit_world_from_camera
-);
 bool slam_live_push_frame_nv12(
     int64_t t_ns,
     const uint8_t *plane,
@@ -45,9 +36,6 @@ bool slam_live_push_frame_nv12(
     const float *arkit_world_from_camera
 );
 void slam_live_push_video(int64_t t_ns, const uint8_t *sample, size_t len, bool is_keyframe);
+void slam_live_record_video_failure(void);
 char *slam_live_status(void);
 char *slam_live_stop(void);
-
-// Canonical native Rerun iOS viewer (librerun_ios.a)
-void rerun_ios_set_extra_insets(float top, float bottom);
-void rerun_ios_open_url(const char *url_or_path);

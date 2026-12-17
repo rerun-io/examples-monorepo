@@ -107,7 +107,7 @@ targets:
       base:
         PRODUCT_NAME: SlamViewer
         PRODUCT_BUNDLE_IDENTIFIER: com.emve.SlamViewer
-        SWIFT_OBJC_BRIDGING_HEADER: ../crates/slam-rs-ios/include/slam_rs_ios.h
+        SWIFT_OBJC_BRIDGING_HEADER: SlamViewer/SlamViewerBridge.h
         TARGETED_DEVICE_FAMILY: "1,2"
         LIBRARY_SEARCH_PATHS:
           - "$(inherited)"

@@ -1,10 +1,8 @@
-//! Canonical `exoego:v2` entity paths and timelines shared across `slam-rs-ios`, `robocap-live`,
-//! and `robocap-recorder`. Visual colours live in [`crate::viz_colors`].
+//! Canonical `exoego:v2` entity paths, timelines, and (behind `rerun-log`) columnar sensor logging
+//! shared across `slam-rs-ios`, `robocap-live`, and `robocap-recorder`.
 //!
-//! Mirrors `dataforge.schema` and `slam_rs.blueprint` so Rust producers stay in lockstep with
-//! Python blueprints without per-crate string duplication.
-
-pub use crate::viz_colors::{ARKIT_TRAIL_RGB, DIM_TRAJECTORY_RGB, SLAM_TRAIL_RGB};
+//! Visual colours live exclusively in [`crate::viz_colors`]. Mirrors `dataforge.schema` and
+//! `slam_rs.blueprint` so Rust producers stay in lockstep with Python blueprints.
 
 /// Primary elapsed-seconds timeline across all `exoego:v2` recordings (`dataforge.schema.TIMELINE`).
 pub const TIMELINE: &str = "video_time";
@@ -15,16 +13,6 @@ pub const FRAME_INDEX: &str = "frame_index";
 pub const WORLD: &str = "/world";
 /// Primary ego rig root (`/world/rig_00`).
 pub const RIG: &str = "/world/rig_00";
-/// Primary camera node under [`RIG`].
-pub const CAMERA_0: &str = "/world/rig_00/cam_00";
-/// Primary camera pinhole node under [`CAMERA_0`].
-pub const PINHOLE_0: &str = "/world/rig_00/cam_00/pinhole";
-/// Primary camera `VideoStream` under [`PINHOLE_0`].
-pub const VIDEO_0: &str = "/world/rig_00/cam_00/pinhole/video";
-/// Primary camera image node under [`PINHOLE_0`].
-pub const IMAGE_0: &str = "/world/rig_00/cam_00/pinhole/image";
-/// Primary camera 2D tracked keypoints under [`PINHOLE_0`].
-pub const TRACKS_0: &str = "/world/rig_00/cam_00/pinhole/tracks";
 
 /// Primary IMU node under [`RIG`].
 pub const IMU: &str = "/world/rig_00/imu_00";
@@ -48,9 +36,6 @@ pub const SLAM_LANDMARKS: &str = "/world/runs/slam_rs/landmarks";
 /// Device-pose comparison trail (e.g. ARKit).
 pub const RIG_TRAIL: &str = "/world/runs/rig_00/trail";
 
-/// Amber-gold used for RoboCap live trajectory/trail (`robocap-live`, `robocap-recorder`).
-pub const ROBOCAP_TRAJECTORY_COLOR: [u8; 3] = [255, 180, 40];
-
 /// `/world/rig_00/cam_NN`.
 pub fn cam_path(camera: usize) -> String {
     format!("{RIG}/cam_{camera:02}")
@@ -71,16 +56,47 @@ pub fn image_path(camera: usize) -> String {
     format!("{}/image", pinhole_path(camera))
 }
 
+/// `/world/rig_00/cam_NN/pinhole/tracks`.
+pub fn tracks_path(camera: usize) -> String {
+    format!("{}/tracks", pinhole_path(camera))
+}
+
+/// Log a batch of 3-axis scalar samples (gyro, accel, magnetometer) on [`TIMELINE`] as one
+/// columnar `Scalars` chunk (`values` must have length `times_ns.len() * 3`).
+#[cfg(feature = "rerun-log")]
+pub fn send_xyz_columns(
+    rec: &rerun::RecordingStream,
+    path: &str,
+    times_ns: Vec<i64>,
+    values: Vec<f64>,
+) -> Result<(), String> {
+    let n = times_ns.len();
+    if n == 0 {
+        return Ok(());
+    }
+    debug_assert_eq!(values.len(), n * 3);
+    let columns = rerun::Scalars::new(values)
+        .columns(std::iter::repeat_n(3, n))
+        .map_err(|e| format!("rerun scalars columns: {e}"))?;
+    rec.send_columns(
+        path,
+        [rerun::TimeColumn::new_duration_nanos(TIMELINE, times_ns)],
+        columns,
+    )
+    .map_err(|e| format!("rerun send_columns {path}: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn indexed_camera_zero_paths_match_constants() {
-        assert_eq!(cam_path(0), CAMERA_0);
-        assert_eq!(pinhole_path(0), PINHOLE_0);
-        assert_eq!(video_path(0), VIDEO_0);
-        assert_eq!(image_path(0), IMAGE_0);
+    fn indexed_camera_paths_follow_exoego_v2() {
+        assert_eq!(cam_path(0), "/world/rig_00/cam_00");
+        assert_eq!(pinhole_path(0), "/world/rig_00/cam_00/pinhole");
+        assert_eq!(video_path(0), "/world/rig_00/cam_00/pinhole/video");
+        assert_eq!(image_path(0), "/world/rig_00/cam_00/pinhole/image");
+        assert_eq!(tracks_path(0), "/world/rig_00/cam_00/pinhole/tracks");
         assert_eq!(cam_path(5), "/world/rig_00/cam_05");
         assert_eq!(video_path(5), "/world/rig_00/cam_05/pinhole/video");
     }

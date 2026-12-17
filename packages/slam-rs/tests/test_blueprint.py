@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
 import pytest
 import rerun as rr
 import rerun.blueprint as rrb
 
 from slam_rs.blueprint import (
+    APPLICATION_ID,
     CAMERA,
     CHASE_DISTANCE_M,
     CHASE_RISE,
@@ -110,3 +116,53 @@ def test_slam_world_view_accepts_extra_overrides_for_external_viewers() -> None:
     )
     assert _tracking_entity(view) == SLAM_TRAIL
     assert "/world/runs/slam_rs/landmarks" in {str(path) for path in view.visualizer_overrides}
+
+
+_RBL_ID_RE: re.Pattern[str] = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|chunk_[0-9A-Fa-f]+"
+    r"|rec_[0-9a-f]+"
+    r"|\[(?:\d+,\s*){15}\d+\]"
+    r"|\b0x[0-9a-f]{32}\b"
+)
+
+
+def _canonical_rbl_dump(path: Path) -> list[str]:
+    out: str = subprocess.check_output(["rerun", "rrd", "print", "-vv", str(path)], text=True)
+    return sorted(
+        _RBL_ID_RE.sub("<id>", line)
+        for line in out.splitlines()
+        if not any(k in line for k in ("StoreInfo", "CrateVersion", "PythonSdk", "Showing data", "0000-00-00"))
+    )
+
+
+@pytest.mark.parametrize(("orient", "portrait"), [("portrait", True), ("landscape", False)])
+def test_committed_slam_viewer_rbl_matches_generator(tmp_path: Path, orient: str, portrait: bool) -> None:
+    """Committed apple/blueprints/slam_viewer_{portrait,landscape}.rbl must stay fresh with slam_rs.blueprint."""
+    if shutil.which("rerun") is None:
+        pytest.skip("rerun CLI not on PATH")
+    pkg_dir: Path = Path(__file__).resolve().parents[1]
+    committed: Path = pkg_dir / "apple" / "blueprints" / f"slam_viewer_{orient}.rbl"
+    assert committed.is_file(), f"missing committed blueprint {committed}"
+    generated: Path = tmp_path / f"slam_viewer_{orient}.rbl"
+    slam_viewer_blueprint(portrait=portrait).save(APPLICATION_ID, str(generated))
+    assert _canonical_rbl_dump(committed) == _canonical_rbl_dump(generated), (
+        f"{committed.name} is stale; regenerate with "
+        "pixi run -e slam-rs-dev --frozen python packages/slam-rs/apple/host/live_blueprint.py "
+        "--out packages/slam-rs/apple/blueprints"
+    )
+
+
+def test_rust_exoego_constants_match_dataforge_schema() -> None:
+    """Keep crates/slam-rs/src/exoego.rs locked to dataforge.schema."""
+    dataforge_schema = pytest.importorskip("dataforge.schema", reason="dataforge is linux-only")
+    pkg_dir: Path = Path(__file__).resolve().parents[1]
+    src: str = (pkg_dir / "crates" / "slam-rs" / "src" / "exoego.rs").read_text()
+    consts: dict[str, str] = dict(re.findall(r'^pub const ([A-Z0-9_]+): &str = "([^"]+)";', src, flags=re.MULTILINE))
+    assert consts["TIMELINE"] == dataforge_schema.TIMELINE
+    assert consts["FRAME_INDEX"] == dataforge_schema.FRAME_INDEX
+    assert consts["WORLD"] == dataforge_schema.WORLD
+    assert consts["RIG"] == dataforge_schema.rig_path(0)
+    assert consts["IMU"] == dataforge_schema.imu_path(0, 0)
+    assert consts["SLAM_TRAIL"] == dataforge_schema.trail_path(dataforge_schema.SLAM_RS_SOURCE)
+    assert consts["SLAM_TRAJECTORY"] == dataforge_schema.trajectory_path(dataforge_schema.SLAM_RS_SOURCE)

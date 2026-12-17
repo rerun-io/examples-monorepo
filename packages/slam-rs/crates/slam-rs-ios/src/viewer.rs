@@ -123,6 +123,8 @@ struct LiveStartArgs {
     quarter_turns: u8,
     #[serde(default)]
     external_viewer_url: Option<String>,
+    #[serde(default)]
+    device: Option<String>,
 }
 
 fn c_json(value: &serde_json::Value) -> *mut c_char {
@@ -483,6 +485,7 @@ pub unsafe extern "C" fn slam_live_start(request_json: *const c_char) -> *mut c_
                 .map(str::to_owned),
             start_ns: options.start_ns,
             quarter_turns: options.quarter_turns % 4,
+            device: options.device,
         };
         let run = LiveRun::start(request)?;
         // Swap under the write lock, then stop the previous run outside the lock so sensor callbacks never block on join/flush.
@@ -530,6 +533,13 @@ pub unsafe extern "C" fn slam_live_push_video(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn slam_live_record_video_failure() {
+    if let Some(run) = live() {
+        run.record_video_encode_failure();
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn slam_live_push_gyro(t_ns: i64, x: f64, y: f64, z: f64) {
     if let Some(run) = live() {
         run.push_gyro(t_ns, [x, y, z]);
@@ -540,31 +550,6 @@ pub extern "C" fn slam_live_push_gyro(t_ns: i64, x: f64, y: f64, z: f64) {
 pub extern "C" fn slam_live_push_accel(t_ns: i64, x: f64, y: f64, z: f64) {
     if let Some(run) = live() {
         run.push_accel(t_ns, [x, y, z]);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn slam_live_push_frame(
-    t_ns: i64,
-    plane: *const u8,
-    width: usize,
-    height: usize,
-    stride: usize,
-    k: *const f64,
-    arkit_world_from_camera: *const f32,
-) -> bool {
-    unsafe {
-        slam_live_push_frame_nv12(
-            t_ns,
-            plane,
-            width,
-            height,
-            stride,
-            std::ptr::null(),
-            0,
-            k,
-            arkit_world_from_camera,
-        )
     }
 }
 

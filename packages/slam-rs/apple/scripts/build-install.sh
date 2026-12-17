@@ -34,10 +34,9 @@ DERIVED="$APPLE/build/dd-$TARGET"
 LIB_DIR="${CARGO_TARGET_DIR:-$ROOT/target}/$TARGET/release"
 
 if [[ $SIM -eq 1 ]]; then
-  xcodebuild -project "$APPLE/SlamNative.xcodeproj" -scheme SlamNative -configuration Release \
-    -destination "$DEST" -derivedDataPath "$DERIVED" \
-    CODE_SIGNING_ALLOWED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
-    SLAM_LIB_DIR="$LIB_DIR" build
+  ios_xcodebuild_unsigned "$DERIVED" \
+    -project "$APPLE/SlamNative.xcodeproj" -scheme SlamNative -configuration Release \
+    -destination "$DEST" SLAM_LIB_DIR="$LIB_DIR"
   APP="$DERIVED/Build/Products/$PRODUCTS/SlamNative.app"
   [[ "${NO_INSTALL:-0}" == 1 ]] || xcrun simctl install "$UDID" "$APP"
   exit 0

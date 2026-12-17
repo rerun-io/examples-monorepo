@@ -36,7 +36,24 @@ fi
 TID=$("$PASEO" "${CREATE_ARGS[@]}" | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
 trap '"$PASEO" terminal kill "$TID" >/dev/null 2>&1 || true' EXIT
 "$PASEO" terminal send-keys "$TID" "zsh \"$DERIVED/run.sh\"" Enter
-while [[ ! -f "$DONE" ]]; do sleep 2; done
+
+TIMEOUT_S=${IOS_XCODEBUILD_TIMEOUT_S:-900}
+DEADLINE=$((SECONDS + TIMEOUT_S))
+POLL=0
+while [[ ! -f "$DONE" ]]; do
+  if (( SECONDS >= DEADLINE )); then
+    echo "RESULT: timed out after ${TIMEOUT_S}s waiting for Paseo terminal $TID log=$LOG" >&2
+    exit 1
+  fi
+  if (( POLL > 0 && POLL % 10 == 0 )); then
+    if ! "$PASEO" terminal list --json 2>/dev/null | grep -Fq "\"$TID\""; then
+      echo "RESULT: Paseo terminal $TID exited before writing $DONE log=$LOG" >&2
+      exit 1
+    fi
+  fi
+  POLL=$((POLL + 1))
+  sleep 2
+done
 RC=$(cat "$DONE")
 if [[ "$RC" != 0 ]]; then
   grep -E "error:|duplicate symbol|BUILD FAILED|Undefined" "$LOG" | sort | uniq -c | sort -rn | head -30 || true

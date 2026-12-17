@@ -50,18 +50,12 @@ cp "$APPLE/blueprints/"*.rbl "$APPLE/Resources/"
 
 (cd "$APPLE" && xcodegen generate -q)
 DERIVED="$APPLE/build/dd-viewer-$TARGET"
-LOG="$DERIVED/xcodebuild.log"
-mkdir -p "$DERIVED"; rm -f "$LOG" "$DERIVED/xcodebuild.rc"
 
 if [[ $SIM -eq 1 ]]; then
-  xcodebuild -project "$APPLE/SlamNative.xcodeproj" -scheme SlamViewer -configuration Release \
-    -destination "$DEST" -derivedDataPath "$DERIVED" \
-    CODE_SIGNING_ALLOWED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
-    SLAM_VIEWER_OBJ="$OUTDIR/slam_rs_ios_viewer.o" RERUN_IOS_LIB="$RERUN_LIB" build > "$LOG" 2>&1 || {
-      grep -E "error:|duplicate symbol|BUILD FAILED|Undefined" "$LOG" | tail -30
-      echo "RESULT: sim build failed log=$LOG" >&2
-      exit 1
-    }
+  ios_xcodebuild_unsigned "$DERIVED" \
+    -project "$APPLE/SlamNative.xcodeproj" -scheme SlamViewer -configuration Release \
+    -destination "$DEST" \
+    SLAM_VIEWER_OBJ="$OUTDIR/slam_rs_ios_viewer.o" RERUN_IOS_LIB="$RERUN_LIB"
 else
   ios_xcodebuild_signed "$ROOT" "$APPLE" "$DERIVED" slam-viewer-build com.emve.SlamViewer \
     -project "$APPLE/SlamNative.xcodeproj" -scheme SlamViewer -configuration Release \

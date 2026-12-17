@@ -1,5 +1,24 @@
 import Foundation
 
+private struct ReplayRequest: Encodable {
+    let config: String
+    let backend: String
+    let outCsv: String
+    let threads: Int?
+    let catalog: SlamCatalogConfig?
+    let clipDir: String?
+    let paceFps: Double?
+    let maxFrames: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case config, backend, threads, catalog
+        case outCsv = "out_csv"
+        case clipDir = "clip_dir"
+        case paceFps = "pace_fps"
+        case maxFrames = "max_frames"
+    }
+}
+
 /// Runs one replay through the Rust C ABI on a background thread and publishes progress for the UI.
 @MainActor
 final class Runner: ObservableObject {
@@ -27,14 +46,10 @@ final class Runner: ObservableObject {
         let bundled = Bundle.main.url(forResource: (launch.config as NSString).deletingPathExtension, withExtension: "json")
         let docsConfig = docs.appendingPathComponent(launch.config)
         let config = FileManager.default.fileExists(atPath: docsConfig.path) ? docsConfig : bundled
-        var request: [String: Any] = [
-            "config": config?.path ?? docsConfig.path,
-            "backend": launch.backend,
-            "out_csv": runDir.appendingPathComponent("poses.csv").path,
-        ]
-        if let t = launch.threads { request["threads"] = t }
+        let catalog: SlamCatalogConfig?
+        let clipDir: String?
         if let url = launch.catalogUrl, let ds = launch.dataset, let seg = launch.segment {
-            let cat = SlamCatalogConfig(
+            catalog = SlamCatalogConfig(
                 url: url,
                 dataset: ds,
                 segment: seg,
@@ -43,13 +58,21 @@ final class Runner: ObservableObject {
                 imuNoise: launch.imuNoise,
                 imuTimeShiftNs: launch.imuTimeShiftNs
             )
-            request["catalog"] = cat.toJSON()
+            clipDir = nil
         } else {
-            let clipDir = docs.appendingPathComponent("clips/\(launch.clip)")
-            request["clip_dir"] = clipDir.path
+            catalog = nil
+            clipDir = docs.appendingPathComponent("clips/\(launch.clip)").path
         }
-        if let p = launch.paceFps { request["pace_fps"] = p }
-        if let n = launch.maxFrames { request["max_frames"] = n }
+        let request = ReplayRequest(
+            config: config?.path ?? docsConfig.path,
+            backend: launch.backend,
+            outCsv: runDir.appendingPathComponent("poses.csv").path,
+            threads: launch.threads,
+            catalog: catalog,
+            clipDir: clipDir,
+            paceFps: launch.paceFps,
+            maxFrames: launch.maxFrames
+        )
         guard let json = SlamConfig.encodeJSON(request) else { return }
         let thermalStart = Device.thermal()
         log("SLAMIOS start target=\(label) backend=\(launch.backend) threads=\(launch.threads.map(String.init) ?? "auto") pace=\(launch.paceFps.map { String($0) } ?? "max") metal_device=\"\(Device.gpuName())\" thermal=\(thermalStart)")

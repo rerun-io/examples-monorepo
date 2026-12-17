@@ -17,6 +17,40 @@ private func flagValue(_ args: [String], _ flag: String) -> String? {
     return args[i + 1]
 }
 
+private struct ViewerCatalogRequestPayload: Encodable {
+    let catalog: SlamCatalogConfig
+    let backend: String
+    let threads: Int
+    let config: String?
+    let paceFps: Double?
+    let maxFrames: Int?
+    let externalViewerUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case catalog, backend, threads, config
+        case paceFps = "pace_fps"
+        case maxFrames = "max_frames"
+        case externalViewerUrl = "external_viewer_url"
+    }
+}
+
+private struct LiveStartRequestPayload: Encodable {
+    let arkit: Bool
+    let startNs: Int64
+    let quarterTurns: Int
+    let backend: String
+    let threads: Int
+    let externalViewerUrl: String?
+    let device: String
+
+    enum CodingKeys: String, CodingKey {
+        case arkit, backend, threads, device
+        case startNs = "start_ns"
+        case quarterTurns = "quarter_turns"
+        case externalViewerUrl = "external_viewer_url"
+    }
+}
+
 /// Top-bar controller for both modes:
 /// 1. Live: iPad rear wide camera + CoreMotion 100 Hz IMU, slam-rs only or side by side with ARKit.
 /// 2. Catalog: direct rerun+http streaming of any exoego:v2 segment (EuRoC stereo, ARKitScenes mono, or custom).
@@ -128,16 +162,16 @@ final class RunModel: ObservableObject {
             imuNoise: SlamConfig.parseImuNoise(imuNoise),
             imuTimeShiftNs: imuTimeShiftNs
         )
-        var req: [String: Any] = [
-            "catalog": cat.toJSON(),
-            "backend": backend,
-            "threads": max(1, threads),
-        ]
-        if !configName.isEmpty { req["config"] = configName }
-        if let p = paceFps { req["pace_fps"] = p }
-        if let m = maxFrames { req["max_frames"] = m }
         let ext = SlamConfig.normalizeRerunUrl(externalViewerHost, suffix: "/proxy")
-        if !ext.isEmpty { req["external_viewer_url"] = ext }
+        let req = ViewerCatalogRequestPayload(
+            catalog: cat,
+            backend: backend,
+            threads: max(1, threads),
+            config: configName.isEmpty ? nil : configName,
+            paceFps: paceFps,
+            maxFrames: maxFrames,
+            externalViewerUrl: ext.isEmpty ? nil : ext
+        )
 
         guard let json = SlamConfig.encodeJSON(req) else {
             line = "error: could not encode catalog request"
@@ -160,15 +194,16 @@ final class RunModel: ObservableObject {
         let accel = motion.takeMeanAccel() ?? [-1, 0, 0]
         quarterTurns = slam_ios_quarter_turns(accel[0], accel[1], accel[2])
         let startNs = Int64((ProcessInfo.processInfo.systemUptime * 1e9).rounded())
-        var req: [String: Any] = [
-            "arkit": withARKit,
-            "start_ns": startNs,
-            "quarter_turns": Int(quarterTurns),
-            "backend": backend,
-            "threads": max(1, threads),
-        ]
         let ext = SlamConfig.normalizeRerunUrl(externalViewerHost, suffix: "/proxy")
-        if !ext.isEmpty { req["external_viewer_url"] = ext }
+        let req = LiveStartRequestPayload(
+            arkit: withARKit,
+            startNs: startNs,
+            quarterTurns: Int(quarterTurns),
+            backend: backend,
+            threads: max(1, threads),
+            externalViewerUrl: ext.isEmpty ? nil : ext,
+            device: SlamConfig.deviceModel()
+        )
         guard let json = SlamConfig.encodeJSON(req) else {
             motion.stop()
             running = false
@@ -204,8 +239,7 @@ final class RunModel: ObservableObject {
     }
 
     private func startSensors() {
-        LiveVideo.encoder = VideoEncoder(width: 1920, height: 1440, quarterTurns: quarterTurns)
-        if LiveVideo.encoder == nil {
+        if !LiveVideo.start(width: 1920, height: 1440, quarterTurns: quarterTurns) {
             log("SLAMIOS error no hardware H.264 encoder: run has no video layer")
         }
         let failure: String?
@@ -252,8 +286,7 @@ final class RunModel: ObservableObject {
     }
 
     private func stopSensors() {
-        LiveVideo.encoder?.finish()
-        LiveVideo.encoder = nil
+        LiveVideo.stop()
         motion.stop()
         camera?.stop()
         arkit?.stop()
@@ -314,6 +347,10 @@ final class RunModel: ObservableObject {
             let now = (d["se3_last_m"] as? NSNumber)?.doubleValue ?? 0
             let scale = (d["sim3_scale"] as? NSNumber)?.doubleValue ?? 0
             text += String(format: " · vs ARKit: RMSE %.3f m, now %.3f m, s=%.3f", rmse, now, scale)
+        }
+        let encFail = Int(n("video_encode_failures"))
+        if encFail > 0 {
+            text += " · enc_err \(encFail)"
         }
         return text
     }

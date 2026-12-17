@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Shared iOS signing setup and signed xcodebuild dispatch.
+# Shared iOS signing setup and signed/unsigned xcodebuild dispatch.
 # Source this file from app build scripts, then call:
 #   ios_ensure_signing <apple_dir>
+#   ios_xcodebuild_unsigned <derived_dir> <xcodebuild args...>
 #   ios_xcodebuild_signed <repo_root> <apple_dir> <derived_dir> <term_name> <bundle_id> <xcodebuild args...>
 
 ios_ensure_signing() {
@@ -14,8 +15,7 @@ ios_ensure_signing() {
   for candidate in \
     "${IOS_SIGNING_XCCONFIG:-}" \
     "${SLAM_SIGNING_XCCONFIG:-}" \
-    "$HOME/.config/emve/Signing.local.xcconfig" \
-    "/Volumes/srprof/ios-native/repo/ios-native/Signing.local.xcconfig"; do
+    "$HOME/.config/emve/Signing.local.xcconfig"; do
     if [[ -n "$candidate" && -f "$candidate" ]]; then
       cp "$candidate" "$target"
       return 0
@@ -23,6 +23,20 @@ ios_ensure_signing() {
   done
   echo "error: create $target with DEVELOPMENT_TEAM = <team id> (or set IOS_SIGNING_XCCONFIG)" >&2
   return 1
+}
+
+ios_xcodebuild_unsigned() {
+  local derived=${1:?derived dir}
+  shift 1
+  local log="$derived/xcodebuild.log"
+  mkdir -p "$derived"
+  rm -f "$log" "$derived/xcodebuild.rc"
+  xcodebuild "$@" -derivedDataPath "$derived" \
+    CODE_SIGNING_ALLOWED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=NO build > "$log" 2>&1 || {
+    grep -E "error:|duplicate symbol|BUILD FAILED|Undefined" "$log" | tail -30 || true
+    echo "RESULT: unsigned build failed log=$log" >&2
+    return 1
+  }
 }
 
 ios_find_profile_uuid() {
@@ -64,25 +78,26 @@ ios_xcodebuild_signed() {
   local bundle_id=${5:?bundle id}
   shift 5
 
-  local team kc secrets paseo_bin
+  local team kc secrets paseo_bin kc_pass profile_uuid
   team=$(sed -n 's/^[[:space:]]*DEVELOPMENT_TEAM[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*/\1/p' "$apple_dir/Signing.local.xcconfig" | tail -n 1)
   kc="${IOS_SIGNING_KEYCHAIN:-${SLAM_SIGNING_KEYCHAIN:-$HOME/Library/Keychains/slam-signing.keychain-db}}"
   secrets="${IOS_SECRETS_ENV:-${SLAM_SECRETS_ENV:-$HOME/.secrets.env}}"
   paseo_bin="${PASEO_BIN:-$(command -v paseo 2>/dev/null || echo "$HOME/.pixi/bin/paseo")}"
 
   if [[ -f "$kc" ]]; then
-    if [[ -z "${SLAM_SIGNING_KEYCHAIN_PASS:-}" && -f "$secrets" ]]; then
+    if [[ -z "${IOS_SIGNING_KEYCHAIN_PASS:-${SLAM_SIGNING_KEYCHAIN_PASS:-}}" && -f "$secrets" ]]; then
       set -a; source "$secrets"; set +a
     fi
-    if [[ -n "${SLAM_SIGNING_KEYCHAIN_PASS:-}" ]]; then
-      local profile_uuid="${SLAM_PROVISIONING_PROFILE:-}"
+    kc_pass="${IOS_SIGNING_KEYCHAIN_PASS:-${SLAM_SIGNING_KEYCHAIN_PASS:-}}"
+    if [[ -n "$kc_pass" ]]; then
+      profile_uuid="${IOS_PROVISIONING_PROFILE:-${SLAM_PROVISIONING_PROFILE:-}}"
       [[ -n "$profile_uuid" ]] || profile_uuid=$(ios_find_profile_uuid "$team" "$bundle_id")
       if [[ -z "$profile_uuid" ]]; then
-        echo "error: no installed .mobileprovision for team $team ($bundle_id); set SLAM_PROVISIONING_PROFILE" >&2
+        echo "error: no installed .mobileprovision for team $team ($bundle_id); set IOS_PROVISIONING_PROFILE" >&2
         return 1
       fi
       security list-keychains -d user -s "$kc" "$HOME/Library/Keychains/login.keychain-db" >/dev/null
-      security unlock-keychain -p "$SLAM_SIGNING_KEYCHAIN_PASS" "$kc" >/dev/null
+      security unlock-keychain -p "$kc_pass" "$kc" >/dev/null
       local rc=0
       xcodebuild "$@" \
         CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="$team" CODE_SIGN_IDENTITY="Apple Development" \

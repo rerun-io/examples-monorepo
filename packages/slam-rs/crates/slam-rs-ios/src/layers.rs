@@ -5,11 +5,10 @@ use crate::orientation;
 use nalgebra::{Isometry3, Matrix3, Rotation3, Translation3, UnitQuaternion, Vector3};
 use rerun::external::arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
 use rerun::sink::LogSink;
-use rerun::{RecordingStream, RecordingStreamBuilder, TimeColumn};
-pub use slam_rs::exoego::{
-    ACCEL, CAMERA_0 as CAMERA, FRAME_INDEX, GYRO, IMU, PINHOLE_0 as PINHOLE, RIG, RIG_TRAIL,
-    SLAM_LANDMARKS, SLAM_RUN as RUN, SLAM_TRAIL, SLAM_TRAJECTORY, TIMELINE, TRACKS_0 as TRACKS,
-    VIDEO_0 as VIDEO, WORLD,
+use rerun::{RecordingStream, RecordingStreamBuilder};
+use slam_rs::exoego::{
+    self, ACCEL, FRAME_INDEX, GYRO, IMU, RIG, RIG_TRAIL, SLAM_LANDMARKS, SLAM_RUN, SLAM_TRAIL,
+    SLAM_TRAJECTORY, TIMELINE, WORLD,
 };
 use slam_rs::viz_colors::{
     ARKIT_TRAIL_RGB, DIM_TRAJECTORY_RGB, IMAGE_PLANE_DISTANCE_M, KEYPOINT_RADIUS_UI_POINTS,
@@ -21,8 +20,6 @@ use std::sync::{Arc, Mutex};
 
 pub const DATASET: &str = "ipad-live";
 pub const CONVERT_VERSION: &str = "1";
-pub const SLAM_COLOR: [u8; 3] = SLAM_TRAIL_RGB;
-const ARKIT_COLOR: [u8; 3] = ARKIT_TRAIL_RGB;
 /// Batch 100 Hz IMU samples into 250 ms columnar chunks (25x fewer Rerun chunks than per-sample logging).
 const IMU_BATCH_SIZE: usize = 25;
 
@@ -77,51 +74,6 @@ fn transform(t: [f64; 3], q: &UnitQuaternion<f64>) -> rerun::Transform3D {
         [t[0] as f32, t[1] as f32, t[2] as f32],
         rerun::Quaternion::from_xyzw([q.i as f32, q.j as f32, q.k as f32, q.w as f32]),
     )
-}
-
-#[cfg(target_vendor = "apple")]
-fn device_model() -> String {
-    let mut size: libc::size_t = 0;
-    // SAFETY: querying sysctl buffer length with null output pointer writes only to `size`.
-    if unsafe {
-        libc::sysctlbyname(
-            c"hw.machine".as_ptr(),
-            std::ptr::null_mut(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    } == 0
-        && size > 1
-    {
-        let mut buf = vec![0u8; size];
-        // SAFETY: `buf` has length `size` as returned by the prior `sysctlbyname` probe.
-        if unsafe {
-            libc::sysctlbyname(
-                c"hw.machine".as_ptr(),
-                buf.as_mut_ptr().cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        } == 0
-        {
-            if let Some(nul) = buf.iter().position(|&b| b == 0) {
-                buf.truncate(nul);
-            }
-            if let Ok(model) = String::from_utf8(buf)
-                && !model.is_empty()
-            {
-                return model;
-            }
-        }
-    }
-    "Apple iOS device".to_owned()
-}
-
-#[cfg(not(target_vendor = "apple"))]
-fn device_model() -> String {
-    "host".to_owned()
 }
 
 pub fn open_stream_with_sinks(
@@ -191,6 +143,7 @@ pub struct Layers {
     video_frames: AtomicI64,
     base_frames: AtomicI64,
     log_errors: AtomicU64,
+    video_encode_failures: AtomicU64,
     gyro_batch: Mutex<ImuBatch>,
     accel_batch: Mutex<ImuBatch>,
     pub quarter_turns: u8,
@@ -229,6 +182,7 @@ impl Layers {
             video_frames: AtomicI64::new(0),
             base_frames: AtomicI64::new(0),
             log_errors: AtomicU64::new(0),
+            video_encode_failures: AtomicU64::new(0),
             gyro_batch: Mutex::default(),
             accel_batch: Mutex::default(),
             quarter_turns,
@@ -237,6 +191,16 @@ impl Layers {
 
     pub fn log_errors(&self) -> u64 {
         self.log_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn record_video_encode_failure(&self) {
+        if self.video_encode_failures.fetch_add(1, Ordering::Relaxed) == 0 {
+            log::warn!("slam-rs live VideoEncoder encode failure (counting subsequent)");
+        }
+    }
+
+    pub fn video_encode_failures(&self) -> u64 {
+        self.video_encode_failures.load(Ordering::Relaxed)
     }
 
     fn log_or_count<E: std::fmt::Display>(&self, res: Result<(), E>) {
@@ -259,10 +223,19 @@ impl Layers {
         }
     }
 
-    pub fn statics(&self, noise: &ImuNoise, mode: &str, with_arkit: bool) -> Result<(), String> {
+    pub fn statics(
+        &self,
+        noise: &ImuNoise,
+        mode: &str,
+        with_arkit: bool,
+        device: &str,
+    ) -> Result<(), String> {
         let q = self.quarter_turns;
         let fail = |e: rerun::RecordingStreamError| format!("rerun log: {e}");
         let b = &self.base;
+        let cam0 = exoego::cam_path(0);
+        let pinhole0 = exoego::pinhole_path(0);
+        let video0 = exoego::video_path(0);
         b.log_static("/", &rerun::ViewCoordinates::RIGHT_HAND_Z_UP())
             .map_err(fail)?;
         b.log_static(WORLD, &rerun::ViewCoordinates::RIGHT_HAND_Z_UP())
@@ -277,10 +250,13 @@ impl Layers {
                 .with_component_from_data("kind", strings(&["ego"])),
         )
         .map_err(fail)?;
-        b.log_static(CAMERA, &transform([0.0; 3], &UnitQuaternion::identity()))
-            .map_err(fail)?;
         b.log_static(
-            CAMERA,
+            cam0.as_str(),
+            &transform([0.0; 3], &UnitQuaternion::identity()),
+        )
+        .map_err(fail)?;
+        b.log_static(
+            cam0.as_str(),
             &rerun::AnyValues::default()
                 .with_component_from_data("name", strings(&["wide"]))
                 .with_component_from_data("kind", strings(&["rgb"]))
@@ -291,14 +267,14 @@ impl Layers {
         )
         .map_err(fail)?;
         b.log_static(
-            PINHOLE,
+            pinhole0.as_str(),
             &rerun::Pinhole::update_fields()
                 .with_camera_xyz(rerun::components::ViewCoordinates::RDF)
                 .with_image_plane_distance(IMAGE_PLANE_DISTANCE_M),
         )
         .map_err(fail)?;
         b.log_static(
-            PINHOLE,
+            pinhole0.as_str(),
             &rerun::AnyValues::default()
                 .with_component_from_data(
                     "simplecv.components.DistortionModel",
@@ -326,7 +302,6 @@ impl Layers {
                 ),
         )
         .map_err(fail)?;
-        let model = device_model();
         b.send_property(
             "capture",
             &rerun::AnyValues::default()
@@ -334,7 +309,7 @@ impl Layers {
                 .with_component_from_data("mode", strings(&[mode]))
                 .with_component_from_data("orientation_quarter_turns_ccw", ints(&[i64::from(q)]))
                 .with_component_from_data("orientation", strings(&[orientation::describe(q)]))
-                .with_component_from_data("device", strings(&[model.as_str()]))
+                .with_component_from_data("device", strings(&[device]))
                 .with_component_from_data(
                     "clock_source",
                     strings(&["system uptime: AVFoundation/ARKit frame times and CoreMotion samples share it"]),
@@ -349,7 +324,7 @@ impl Layers {
         .map_err(fail)?;
         self.video
             .log_static(
-                VIDEO,
+                video0.as_str(),
                 &rerun::VideoStream::new(rerun::components::VideoCodec::H264),
             )
             .map_err(fail)?;
@@ -405,20 +380,7 @@ impl Layers {
     }
 
     fn flush_imu_batch(&self, path: &str, times_ns: Vec<i64>, values: Vec<f64>) {
-        if times_ns.is_empty() {
-            return;
-        }
-        let n = times_ns.len();
-        let time_col = TimeColumn::new_duration_nanos(TIMELINE, times_ns);
-        let result = rerun::Scalars::new(values)
-            .columns(std::iter::repeat_n(3, n))
-            .map_err(|e| e.to_string())
-            .and_then(|cols| {
-                self.base
-                    .send_columns(path, [time_col], cols)
-                    .map_err(|e| e.to_string())
-            });
-        self.log_or_count(result);
+        self.log_or_count(exoego::send_xyz_columns(&self.base, path, times_ns, values));
     }
 
     pub fn imu(&self, accel: bool, t_ns: i64, values: [f64; 3]) {
@@ -456,7 +418,7 @@ impl Layers {
         let [fx, fy, cx, cy] = k.map(|v| v as f32);
         self.log_or_count(
             self.base.log(
-                PINHOLE,
+                exoego::pinhole_path(0).as_str(),
                 &rerun::Pinhole::new([[fx, 0.0, 0.0], [0.0, fy, 0.0], [cx, cy, 1.0]])
                     .with_resolution([resolution[0] as f32, resolution[1] as f32]),
             ),
@@ -483,7 +445,7 @@ impl Layers {
         self.set_time(&self.video, t_ns, Some(index));
         self.log_or_count(
             self.video.log(
-                VIDEO,
+                exoego::video_path(0).as_str(),
                 &rerun::VideoStream::update_fields()
                     .with_sample(sample.to_vec())
                     .with_is_keyframe(is_keyframe),
@@ -495,7 +457,8 @@ impl Layers {
         self.set_time(&self.trail, t_ns, None);
         self.log_or_count(self.trail.log(
             RIG_TRAIL,
-            &rerun::LineStrips3D::new([[vec3_f32(from), vec3_f32(to)]]).with_colors([ARKIT_COLOR]),
+            &rerun::LineStrips3D::new([[vec3_f32(from), vec3_f32(to)]])
+                .with_colors([ARKIT_TRAIL_RGB]),
         ));
     }
 
@@ -510,7 +473,7 @@ impl Layers {
         let rig = orientation::world_from_rig(world_from_camera, self.quarter_turns);
         let t = rig.translation.vector;
         let pose = transform([t.x, t.y, t.z], &rig.rotation);
-        self.log_or_count(self.slam.log(format!("{RUN}/rig"), &pose));
+        self.log_or_count(self.slam.log(format!("{SLAM_RUN}/rig"), &pose));
         if animate_rig {
             self.log_or_count(self.slam.log(RIG, &pose));
         }
@@ -519,7 +482,7 @@ impl Layers {
                 self.slam.log(
                     SLAM_TRAIL,
                     &rerun::LineStrips3D::new([[vec3_f32(from), vec3_f32(t)]])
-                        .with_colors([SLAM_COLOR]),
+                        .with_colors([SLAM_TRAIL_RGB]),
                 ),
             );
         }
@@ -534,7 +497,7 @@ impl Layers {
         self.set_time(&self.slam, t_ns, None);
         self.log_or_count(
             self.slam.log(
-                TRACKS,
+                exoego::tracks_path(0).as_str(),
                 &rerun::Points2D::new(points)
                     .with_radii([rerun::Radius::new_ui_points(KEYPOINT_RADIUS_UI_POINTS)])
                     .with_colors(colors),
@@ -570,7 +533,7 @@ impl Layers {
     }
 
     pub fn slam_summary(&self, run_node: &rerun::AnyValues, numbers: &rerun::AnyValues) {
-        self.log_or_count(self.slam.log_static(RUN, run_node));
+        self.log_or_count(self.slam.log_static(SLAM_RUN, run_node));
         self.log_or_count(self.slam.send_property("slam_rs", numbers));
     }
 
@@ -612,7 +575,7 @@ pub fn text(value: &str) -> ArrayRef {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
