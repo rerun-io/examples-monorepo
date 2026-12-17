@@ -16,9 +16,15 @@ from agent_traces.rows import FACT_TYPES, ImageRow, Row, Rows, ScalarRow, TextRo
 from agent_traces.writing import atomic_write
 
 PROPERTY_TYPES: dict[str, pa.DataType] = {
-    **dict.fromkeys(("session_id", "profile", "agent", "source_path", "source_sha256", "host", "cwd", "git_branch",
-                     "title", "cli_versions", "models", "provider", "originator", "thread_source", "forked_from", "parent_thread"), pa.string()),
-    **dict.fromkeys(("n_turns", "n_subagents", "n_tool_calls", "n_images", "n_inlined_outputs", "total_input_tokens", "total_output_tokens", "total_cache_read_tokens"), pa.int64()),
+    **dict.fromkeys((
+        "session_id", "profile", "agent", "source_path", "source_sha256", "host", "cwd", "git_branch",
+        "title", "cli_versions", "models", "provider", "originator", "thread_source", "forked_from", "parent_thread",
+        "parent_session_id", "orchestrator", "orchestrator_agent_id", "parent_orchestrator_agent_id", "parent_orchestrator_host",
+    ), pa.string()),
+    **dict.fromkeys((
+        "n_turns", "n_subagents", "n_tool_calls", "n_images", "n_inlined_outputs",
+        "total_input_tokens", "total_output_tokens", "total_cache_read_tokens", "total_cache_creation_tokens", "total_thinking_tokens",
+    ), pa.int64()),
     "total_cost_usd": pa.float64(),
 }
 """Stable catalog types, including properties whose current value is null."""
@@ -84,8 +90,14 @@ def write_session_rrd(session: Session, out: Path, *, host: str | None = None) -
                 recording.send_property("agents", rr.AnyValues(
                     n=pa.array([row.n for row in rows.agents], type=pa.int64()),
                     agent_id=pa.array([row.agent_id for row in rows.agents], type=pa.string()),
+                    parent_agent_id=pa.array([row.metadata.parent_agent_id for row in rows.agents], type=pa.string()),
+                    spawn_call_id=pa.array([row.metadata.spawn_call_id for row in rows.agents], type=pa.string()),
+                    relation=pa.array([row.metadata.relation for row in rows.agents], type=pa.string()),
                     agent_type=pa.array([row.metadata.agent_type for row in rows.agents], type=pa.string()),
                     description=pa.array([row.metadata.description for row in rows.agents], type=pa.string()),
+                    depth=pa.array([row.depth for row in rows.agents], type=pa.int64()),
+                    start_ns=pa.array([row.start_ns for row in rows.agents], type=pa.int64()),
+                    end_ns=pa.array([row.end_ns for row in rows.agents], type=pa.int64()),
                 ))
             if rows.skipped:
                 recording.send_property("skipped", rr.AnyValues(drop_untyped_nones=True, **rows.skipped))

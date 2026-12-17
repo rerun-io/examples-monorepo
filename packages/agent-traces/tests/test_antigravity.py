@@ -109,6 +109,8 @@ def test_other_step_types_and_unpaired_results(tmp_path: Path) -> None:
     assert events.UsageSample(events.Usage(input_tokens=5, output_tokens=2, cache_read_tokens=0)) in payloads
     assert events.Lifecycle("api_errors", "quota", "ERROR") in payloads
     assert session.skipped == {"unpaired_tool_result": 1, "unknown_step:FUTURE_KIND": 1}
+    tables = read_entities(write_session_rrd(session, tmp_path / "other.rrd").path)
+    assert tables["/turns"]["n_assistant_messages"].to_pylist() == [[0]]
 
 
 def test_mcp_and_subagents(tmp_path: Path) -> None:

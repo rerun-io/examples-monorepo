@@ -26,6 +26,8 @@ from agent_traces.sources import (
     PARENT_FAILED,
     PARENT_SKIPPED,
     Discovery,
+    SessionLinkSource,
+    apply_session_link,
     fingerprint_with_extras,
     input_digest,
     parse_fingerprinted,
@@ -70,11 +72,12 @@ class Summary:
         return int(self.failed > 0)
 
 
-def main(config: Config) -> Summary:
+def main(config: Config, *, link_source: SessionLinkSource | None = None) -> Summary:
     """Convert sessions and save progress after each successful recording.
 
     Args:
         config: Input home, output root, and optional selection filters.
+        link_source: Optional pluggable resolver for cross-session orchestrator links.
     """
     home: Path = config.home.expanduser()
     host: str = config.host if config.host is not None else socket.gethostname()
@@ -136,6 +139,8 @@ def main(config: Config) -> Summary:
                         print(f"skipped {session_id} rows={entry.n_rows} seconds={perf_counter() - started:.3f}")
                         continue
                     session = replace(parse_fingerprinted(source, transcript_hash), profile=profile)
+                    if link_source is not None:
+                        session = apply_session_link(session, link_source.lookup(session.agent, session.session_id))
                     written: WrittenRecording = write_session_rrd(session, out / f"{session_id}.rrd", host=host)
                     n_rows: int = sum(written.entity_rows.values())
                     manifest.sessions[session_id] = ManifestEntry(

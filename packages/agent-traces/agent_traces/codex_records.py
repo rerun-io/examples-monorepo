@@ -185,6 +185,8 @@ class OtherTool:
     """Call identifier."""
     type: str = ""
     """Native tool category."""
+    agent_thread_id: str = ""
+    """Spawned child thread identifier on SubAgentActivity items, when present."""
 
 
 Item: TypeAlias = MessageItem | ReasoningItem | CommandExecution | FileChange | McpToolCall | OtherTool | ContextCompaction | UnknownItem

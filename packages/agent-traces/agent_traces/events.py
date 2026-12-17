@@ -8,6 +8,7 @@ from typing import Literal, TypeAlias
 
 Scalar: TypeAlias = str | int | float | bool
 ToolKind: TypeAlias = Literal["shell", "file_read", "file_edit", "web_search", "mcp", "subagent", "plan", "image", "other"]
+AgentRelation: TypeAlias = Literal["subagent", "workflow", "swarm", "other"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,12 +257,34 @@ class TimedRecord:
 
 @dataclass(frozen=True, slots=True)
 class AgentMetadata:
-    """Optional provider labels for a child agent."""
+    """Lineage and optional provider labels for one folded child agent."""
 
     agent_type: str = ""
     """Provider role or agent type."""
     description: str = ""
-    """Provider description or nickname."""
+    """Provider description, nickname or child title."""
+    parent_agent_id: str = ""
+    """Parent agent identifier; empty string means direct child of the main agent."""
+    spawn_call_id: str = ""
+    """Parent tool call identifier that spawned this child, when known."""
+    relation: AgentRelation = "subagent"
+    """How this child relates to its parent."""
+
+
+@dataclass(frozen=True, slots=True)
+class SessionLink:
+    """External cross-session lineage attached to a root recording (never folded)."""
+
+    orchestrator: str
+    """Orchestrator identifier."""
+    orchestrator_agent_id: str
+    """Orchestrator-assigned identifier for this session's agent or run."""
+    parent_session_id: str = ""
+    """Resolved provider session identifier of the parent session, when known."""
+    parent_orchestrator_agent_id: str = ""
+    """Orchestrator identifier of the spawning parent agent or run."""
+    parent_orchestrator_host: str = ""
+    """Remote host or server identifier of the parent when spawned cross-host."""
 
 
 @dataclass(frozen=True, slots=True)

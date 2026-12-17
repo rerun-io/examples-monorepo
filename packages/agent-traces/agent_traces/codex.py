@@ -157,6 +157,8 @@ class RolloutFacts:
     """Image bytes consumed during collection by source line."""
     has_compacted: bool = False
     """Whether a summary supersedes native compaction markers."""
+    spawned_children: dict[str, str] = field(default_factory=dict)
+    """Map of spawned child thread_id to spawning call_id from SubAgentActivity items."""
     skipped: Counter[str] = field(default_factory=Counter)
     """Unmodeled payloads only."""
 
@@ -223,6 +225,10 @@ def collect(path: Path, meta: cr.SessionMeta, image_cache: dict[str, ev.Image | 
             case cr.TokenRecord():
                 facts.has_usage_records = True
                 facts.total = payload.thread_token_usage or facts.total
+            case cr.ItemCompleted(item=cr.OtherTool(type="SubAgentActivity", agent_thread_id=child_thread)) if child_thread:
+                spawn_call: str = source.native_execution.call_id if source.native_execution is not None else ""
+                if spawn_call:
+                    facts.spawned_children.setdefault(child_thread, spawn_call)
         facts.records.append(ContextualRecord(source, owner, model, effort))
     facts.total = facts.total or legacy_total
     return facts
@@ -628,7 +634,8 @@ def parse_rollout_inventory(inputs: tuple[Path, ...], index: dict[Path, cr.Sessi
     total: cr.TokenUsage | None = None
     main: list[ev.TimedRecord] = []
     children: dict[str, list[ev.TimedRecord]] = {}
-    metadata: dict[str, ev.AgentMetadata] = {}
+    child_metas: dict[str, cr.SessionMeta] = {}
+    spawn_calls: dict[str, str] = {}
     omitted: Counter[str] = Counter()
     extra_inputs: dict[str, str] = {}
     image_cache: dict[str, ev.Image | None] = {}
@@ -643,18 +650,32 @@ def parse_rollout_inventory(inputs: tuple[Path, ...], index: dict[Path, cr.Sessi
                 raise ValueError(failed[path])
         facts: RolloutFacts = collect(path, index[path], image_cache)
         emitted: Emission = emit(facts)
+        for child_thread, call_id in facts.spawned_children.items():
+            spawn_calls.setdefault(child_thread, call_id)
         if path == inputs[0]:
             main = emitted.events
             total = facts.total
         else:
             children[facts.meta.thread_id] = emitted.events
-            metadata[facts.meta.thread_id] = ev.AgentMetadata(facts.meta.agent_role, facts.meta.agent_nickname)
+            child_metas[facts.meta.thread_id] = facts.meta
         for image, digest in facts.extra_inputs.items():
             extra_inputs.setdefault(image, digest)
         models.update(facts.models)
         versions.add(facts.meta.cli_version)
         omitted.update(emitted.skipped)
         del facts
+    metadata: dict[str, ev.AgentMetadata] = {}
+    for thread_id, child_meta in child_metas.items():
+        parent_id: str = child_meta.parent_thread_id or ""
+        if parent_id == meta.thread_id or parent_id not in children:
+            parent_id = ""
+        metadata[thread_id] = ev.AgentMetadata(
+            child_meta.agent_role,
+            child_meta.agent_nickname,
+            parent_agent_id=parent_id,
+            spawn_call_id=spawn_calls.get(thread_id, ""),
+            relation="subagent",
+        )
     return ev.Session(
         meta.thread_id, rollout_home(inputs[0]).name.lstrip("."), inputs[0].resolve(), main, children, omitted,
         agent="codex", extra_inputs=extra_inputs, agent_metadata=metadata,
