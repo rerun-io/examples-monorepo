@@ -294,9 +294,9 @@ impl RigRecovery {
                     return self.trigger_reset(result, Divergence::VisualLoss(lost_ns as f64 * 1e-9));
                 }
             }
-            if moving || shocked {
-                // Keep the local jump reference advancing while withholding unreliable dead-reckoning
-                // so shock poses neither publish nor poison `last_world`.
+            if shocked {
+                // Keep the local jump reference advancing while withholding shocked dead-reckoning
+                // so impact poses neither publish nor poison `last_world`.
                 self.last = Some(*pose);
                 result.pose = None;
                 result.status = VioStatus::NoVisualFeatures;
@@ -447,7 +447,11 @@ mod tests {
         let mut reset_reason = None;
         for step in 1..=60 {
             let t_ns = step * 10_000_000;
-            guard.push_imu(t_ns, [0.0, -2.0, 0.0], [0.0, 0.0, 15.0 + (step % 2) as f64 * 6.0]);
+            guard.push_imu(
+                t_ns,
+                [0.0, -2.0, 0.0],
+                [0.0, 0.0, 15.0 + (step % 2) as f64 * 8.0],
+            );
             let mut res = tracking(t_ns, 2.0 + step as f64 * 0.005, 0.5, 0.0);
             if let Some(reason) = guard.inspect(&mut res, false, true) {
                 reset_reason = Some(reason);
@@ -486,5 +490,17 @@ mod tests {
         let mut res = tracking(100_000_000, 0.42, 0.5, 0.0);
         assert_eq!(guard.inspect(&mut res, true, true), None);
         assert_eq!(res.pose.map(|p| p.world_from_rig[0]), Some(0.42));
+    }
+
+    #[test]
+    fn rig_recovery_does_not_withhold_brief_non_shock_visual_dip() {
+        let mut guard = RigRecovery::default();
+        // Smooth turning/flight (gyro_rms > 0.3, accel_std == 0 -> moving, not shocked).
+        for i in 1..=10 {
+            guard.push_imu(i * 10_000_000, [0.0, 0.0, 0.6], [0.0, 0.0, 9.81]);
+        }
+        let mut res = tracking(100_000_000, 0.25, 0.4, 0.0);
+        assert_eq!(guard.inspect(&mut res, false, true), None);
+        assert_eq!(res.pose.map(|p| p.world_from_rig[0]), Some(0.25));
     }
 }
