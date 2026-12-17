@@ -76,9 +76,10 @@ impl DepthProvider for SubprocessDepthProvider {
         let dw = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
         let dh = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
         ensure!(
-            (dw, dh) == (w, h),
-            "depth worker returned {dw}x{dh} != expected {w}x{h}"
+            dw > 0 && dh > 0,
+            "depth worker returned empty dimensions {dw}x{dh}"
         );
+        let depth_camera = frame.camera.resized(dw, dh)?;
         let n = (dw as usize) * (dh as usize);
         let mut raw = vec![0u8; n * 4];
         self.stdout
@@ -92,7 +93,7 @@ impl DepthProvider for SubprocessDepthProvider {
             .collect();
         Ok(Some(DepthObservation {
             depth_m,
-            camera: *frame.camera,
+            camera: depth_camera,
             rgb_t_depth: Mat4::IDENTITY,
             confidence: None,
             min_confidence: 0,
@@ -144,6 +145,38 @@ while True:
             })?
             .expect("depth observation");
         assert_eq!(obs.depth_m, vec![2.5; 8]);
+        assert_eq!((obs.camera.width, obs.camera.height), (4, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn subprocess_depth_provider_rescales_coarser_depth_camera() -> Result<()> {
+        let script = r#"
+import struct, sys
+hdr = sys.stdin.buffer.read(20)
+magic, w, h, fov = struct.unpack("<8sIIf", hdr)
+assert magic == b"MOGE0001"
+_ = sys.stdin.buffer.read(w * h * 3)
+dw, dh = w // 2, h // 2
+sys.stdout.buffer.write(struct.pack("<8sII", b"MOGE0001", dw, dh))
+sys.stdout.buffer.write(struct.pack(f"<{dw*dh}f", *([1.5] * (dw * dh))))
+sys.stdout.buffer.flush()
+"#;
+        let mut provider =
+            SubprocessDepthProvider::spawn("python3", &["-c".into(), script.into()])?;
+        let cam = FrameCamera::pinhole(8, 4, 200.0, 100.0, 4.0, 2.0)?;
+        let rgb = vec![64u8; 8 * 4 * 3];
+        let obs = provider
+            .depth_for(&RgbFrameRef {
+                frame_id: 0,
+                timestamp_ns: 0,
+                rgb: &rgb,
+                camera: &cam,
+            })?
+            .expect("depth observation");
+        assert_eq!((obs.camera.width, obs.camera.height), (4, 2));
+        assert_eq!(obs.camera.intrinsics_xy(), (100.0, 50.0, 2.0, 1.0));
+        assert_eq!(obs.depth_m, vec![1.5; 8]);
         Ok(())
     }
 }

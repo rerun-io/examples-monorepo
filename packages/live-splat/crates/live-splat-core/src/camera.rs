@@ -116,6 +116,48 @@ impl FrameCamera {
         UVec2::new(self.width, self.height)
     }
 
+    /// Return a copy of this camera rescaled to `(new_width, new_height)` (preserving distortion).
+    pub fn resized(&self, new_width: u32, new_height: u32) -> Result<Self> {
+        ensure!(
+            new_width > 0 && new_height > 0,
+            "camera dimensions must be positive"
+        );
+        if (new_width, new_height) == (self.width, self.height) {
+            return Ok(*self);
+        }
+        let sx = f64::from(new_width) / f64::from(self.width);
+        let sy = f64::from(new_height) / f64::from(self.height);
+        let model = match self.model {
+            CameraModelKind::Pinhole(c) => {
+                let [fx, fy, cx, cy] = c.params();
+                CameraModelKind::Pinhole(Pinhole::new([fx * sx, fy * sy, cx * sx, cy * sy])?)
+            }
+            CameraModelKind::Kb4(c) => {
+                let mut p = c.params();
+                p[0] *= sx;
+                p[1] *= sy;
+                p[2] *= sx;
+                p[3] *= sy;
+                CameraModelKind::Kb4(KannalaBrandt4::new(p)?)
+            }
+            CameraModelKind::BrownConrady(c) => {
+                let mut p = c.params();
+                p[0] *= sx;
+                p[1] *= sy;
+                p[2] *= sx;
+                p[3] *= sy;
+                CameraModelKind::BrownConrady(BrownConrady::new(p, None)?)
+            }
+            other => bail!("cannot resize camera model {other:?}"),
+        };
+        Ok(Self {
+            width: new_width,
+            height: new_height,
+            model,
+            valid_radius_px: self.valid_radius_px.map(|r| r * sx.min(sy) as f32),
+        })
+    }
+
     pub fn intrinsics_xy(&self) -> (f64, f64, f64, f64) {
         match self.model {
             CameraModelKind::Pinhole(c) => {

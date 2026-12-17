@@ -29,10 +29,37 @@ class WorkerConfig:
     """MoGe-2 backbone size (vits / vitb / vitl)."""
     backend: Literal["auto", "tensorrt", "torch"] = "auto"
     """Execution backend; auto prefers TensorRT when available."""
+    max_depth_side: int = 256
+    """Cap output depth longer side in pixels (0 keeps full RGB size; 256 matches LiDAR seeding cost)."""
     min_depth_m: float = 0.2
     """Minimum valid metric depth in metres."""
     max_depth_m: float = 20.0
     """Maximum valid metric depth in metres."""
+
+
+def _depth_size(width: int, height: int, max_depth_side: int) -> tuple[int, int]:
+    """Compute aspect-preserving `(dw, dh)` capped to `max_depth_side`."""
+    if max_depth_side <= 0 or max(width, height) <= max_depth_side:
+        return width, height
+    scale: float = float(max_depth_side) / float(max(width, height))
+    dw: int = max(1, round(width * scale))
+    dh: int = max(1, round(height * scale))
+    return dw, dh
+
+
+def _read_exact(stream: Any, buf: bytearray) -> bool:
+    """Fill `buf` from `stream`; returns False on clean EOF before the first byte."""
+    view: memoryview = memoryview(buf)
+    total: int = len(buf)
+    got: int = 0
+    while got < total:
+        n: int | None = stream.readinto(view[got:])
+        if not n:
+            if got == 0:
+                return False
+            raise ValueError(f"truncated MOGE0001 read ({got}/{total} bytes)")
+        got += n
+    return True
 
 
 def _build_predictor(config: WorkerConfig) -> Any:
@@ -61,37 +88,41 @@ def main(config: WorkerConfig) -> None:
     os.dup2(2, 1)
     sys.stdout = sys.stderr
     torch_mod: Any = importlib.import_module("torch")
+    moge_pred_mod: Any = importlib.import_module("monopriors.models.moge_v2.predictor")
+    postprocess_geometry: Any = moge_pred_mod.postprocess_moge_v2_geometry
     predictor: Any = _build_predictor(config)
     stdin = sys.stdin.buffer
     stdout = os.fdopen(proto_fd, "wb")
     device: str = "cuda" if torch_mod.cuda.is_available() else "cpu"
     header_fmt: str = "<8sIIf"
-    header_size: int = struct.calcsize(header_fmt)
+    hdr_buf: bytearray = bytearray(struct.calcsize(header_fmt))
+    rgb_buf: bytearray = bytearray()
 
-    while True:
-        raw_hdr: bytes = stdin.read(header_size)
-        if not raw_hdr:
-            break
-        if len(raw_hdr) != header_size:
-            raise ValueError(f"truncated MOGE0001 header ({len(raw_hdr)} bytes)")
-        hdr_fields: tuple[bytes, int, int, float] = struct.unpack(header_fmt, raw_hdr)
+    while _read_exact(stdin, hdr_buf):
+        hdr_fields: tuple[bytes, int, int, float] = struct.unpack(header_fmt, hdr_buf)
         magic: bytes = hdr_fields[0]
         width: int = hdr_fields[1]
         height: int = hdr_fields[2]
         fov_x: float = hdr_fields[3]
         if magic != MAGIC:
             raise ValueError(f"bad MOGE0001 magic: {magic!r}")
-        rgb_bytes: bytes = stdin.read(width * height * 3)
-        if len(rgb_bytes) != width * height * 3:
+        rgb_len: int = width * height * 3
+        if len(rgb_buf) != rgb_len:
+            rgb_buf = bytearray(rgb_len)
+        if not _read_exact(stdin, rgb_buf):
             raise ValueError("truncated MOGE0001 RGB payload")
-        rgb: UInt8[ndarray, "h w 3"] = np.frombuffer(rgb_bytes, dtype=np.uint8).reshape(height, width, 3).copy()
-        rgb_t: Any = torch_mod.from_numpy(rgb).unsqueeze(0).to(device=device)
+        rgb: UInt8[ndarray, "h w 3"] = np.frombuffer(rgb_buf, dtype=np.uint8).reshape(height, width, 3)
+        rgb_t: Any = torch_mod.from_numpy(rgb).unsqueeze(0).to(device=device, non_blocking=False)
+        depth_dims: tuple[int, int] = _depth_size(width, height, config.max_depth_side)
+        dw: int = depth_dims[0]
+        dh: int = depth_dims[1]
         with torch_mod.inference_mode():
-            pred: Any = predictor.predict_geometry(rgb_t, fov_x=float(fov_x))
-        depth_np: Float32[ndarray, "h w"] = pred.depth_bhw[0].detach().to(dtype=torch_mod.float32, device="cpu").numpy()
-        mask_np: Bool[ndarray, "h w"] = pred.mask_bhw[0].detach().to(device="cpu").numpy() > 0.5
-        valid: Bool[ndarray, "h w"] = mask_np & np.isfinite(depth_np) & (depth_np >= config.min_depth_m) & (depth_np <= config.max_depth_m)
-        clean: Float32[ndarray, "h w"] = np.where(valid, depth_np, 0.0).astype(np.float32, copy=False)
-        stdout.write(struct.pack("<8sII", MAGIC, width, height))
+            fwd: Any = predictor.forward_geometry(rgb_t)
+            pred: Any = postprocess_geometry(fwd, (dh, dw), fov_x=float(fov_x))
+        depth_np: Float32[ndarray, "dh dw"] = pred.depth_bhw[0].detach().to(dtype=torch_mod.float32, device="cpu").numpy()
+        mask_np: Bool[ndarray, "dh dw"] = pred.mask_bhw[0].detach().to(device="cpu").numpy() > 0.5
+        valid: Bool[ndarray, "dh dw"] = mask_np & np.isfinite(depth_np) & (depth_np >= config.min_depth_m) & (depth_np <= config.max_depth_m)
+        clean: Float32[ndarray, "dh dw"] = np.where(valid, depth_np, 0.0).astype(np.float32, copy=False)
+        stdout.write(struct.pack("<8sII", MAGIC, dw, dh))
         stdout.write(clean.tobytes())
         stdout.flush()
