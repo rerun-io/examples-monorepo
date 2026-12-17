@@ -1,8 +1,8 @@
 diff --git a/crates/utils/re_quota_channel/src/async_broadcast_channel.rs b/crates/utils/re_quota_channel/src/async_broadcast_channel.rs
-index febf638..6d9b887 100644
+index febf638..dd86dcb 100644
 --- a/crates/utils/re_quota_channel/src/async_broadcast_channel.rs
 +++ b/crates/utils/re_quota_channel/src/async_broadcast_channel.rs
-@@ -13,16 +13,31 @@
+@@ -13,16 +13,33 @@
  //! Each message sent through the channel is internally wrapped to track when all
  //! receivers have consumed it. The byte count is only decremented when the last receiver
  //! drops its copy of the message, ensuring correct accounting even with multiple receivers.
@@ -14,7 +14,9 @@ index febf638..6d9b887 100644
 +//! After [`SLOW_RECEIVER_TIMEOUT`] of backpressure the sender stops waiting: it sends
 +//! anyway, and the underlying broadcast channel overwrites the oldest message for
 +//! whichever receiver is behind. That receiver skips ahead on its next `recv`;
-+//! everyone else is unaffected.
++//! everyone else is unaffected. Once overflowing, the sender stays overflowing until
++//! both `messages_in_flight` and `bytes_in_flight` drain below half their limits, so a
++//! stuttering receiver does not repeatedly trigger [`SLOW_RECEIVER_TIMEOUT`].
  
  use std::fmt;
  use std::sync::Arc;
@@ -29,36 +31,38 @@ index febf638..6d9b887 100644
 +/// How long the sender waits for a full channel to drain before it overflows instead.
 +///
 +/// The channel is only full once a receiver is already `max_messages` (or `max_bytes`)
-+/// behind, so this extra second only ever applies to a receiver that has stalled.
-+/// Keep it short: the sender's own producers block while it waits.
-+pub const SLOW_RECEIVER_TIMEOUT: Duration = Duration::from_secs(1);
++/// behind, so this timeout only ever applies to a receiver that has stalled.
++/// Keep it short: the sender's own producers and other receivers block while it waits.
++pub const SLOW_RECEIVER_TIMEOUT: Duration = Duration::from_millis(100);
  
  /// Reason why backpressure was applied.
  enum BackpressureReason {
-@@ -85,6 +100,9 @@ struct Locked {
+@@ -85,6 +102,9 @@ struct Locked {
  
      /// Number of active receivers.
      num_receivers: usize,
 +
-+    /// Sending past the limits because a receiver stalled; cleared once a send fits again.
++    /// Sending past the limits because a receiver stalled; cleared once both limits drain below half.
 +    overflowing: bool,
  }
  
  /// Internal wrapper around a message that decrements [`Locked::bytes_in_flight`] when dropped.
-@@ -165,7 +183,11 @@ impl<T: Clone + SizeBytes> Sender<T> {
+@@ -165,7 +185,13 @@ impl<T: Clone + SizeBytes> Sender<T> {
  
              // Allow if within limits, or if this is the first message (even if oversized)
              let is_first_message = locked.bytes_in_flight == 0 && locked.messages_in_flight == 0;
 -            if (new_messages <= max_messages && new_bytes <= max_bytes) || is_first_message {
 +            let fits = (new_messages <= max_messages && new_bytes <= max_bytes) || is_first_message;
-+            if fits {
++            let drained = (new_messages <= max_messages / 2 && new_bytes <= max_bytes / 2)
++                || is_first_message;
++            if drained {
 +                locked.overflowing = false;
 +            }
 +            if fits || locked.overflowing {
                  // Reserve the space
                  locked.bytes_in_flight = new_bytes;
                  locked.messages_in_flight = new_messages;
-@@ -209,15 +231,12 @@ impl<T: Clone + SizeBytes> Sender<T> {
+@@ -209,15 +235,12 @@ impl<T: Clone + SizeBytes> Sender<T> {
  
      /// Send a message asynchronously, waiting if bytes or message count exceed limits.
      ///
@@ -77,7 +81,7 @@ index febf638..6d9b887 100644
          let mut value = value;
  
          loop {
-@@ -227,22 +246,21 @@ impl<T: Clone + SizeBytes> Sender<T> {
+@@ -227,22 +250,21 @@ impl<T: Clone + SizeBytes> Sender<T> {
                  TrySendResult::Full(v) => value = v,
              }
  
@@ -113,7 +117,7 @@ index febf638..6d9b887 100644
              }
          }
      }
-@@ -311,8 +329,8 @@ impl<T: std::fmt::Debug> std::error::Error for NoReceivers<T> {}
+@@ -311,8 +333,8 @@ impl<T: std::fmt::Debug> std::error::Error for NoReceivers<T> {}
  
  /// Error returned when receiving fails.
  ///
@@ -124,7 +128,7 @@ index febf638..6d9b887 100644
  #[derive(Debug, Clone, PartialEq, Eq)]
  pub enum RecvError {
      /// The channel has been closed (all senders have been dropped).
-@@ -354,14 +372,13 @@ impl<T: Clone + SizeBytes> Receiver<T> {
+@@ -354,14 +376,13 @@ impl<T: Clone + SizeBytes> Receiver<T> {
                  Err(broadcast::error::RecvError::Closed) => {
                      return Err(RecvError::Closed);
                  }
@@ -145,7 +149,7 @@ index febf638..6d9b887 100644
                  }
              }
          }
-@@ -422,6 +439,7 @@ pub fn channel<T: Clone>(
+@@ -422,6 +443,7 @@ pub fn channel<T: Clone>(
              bytes_in_flight: 0,
              messages_in_flight: 0,
              num_receivers: 1, // Start with 1 for the initial receiver
@@ -153,7 +157,7 @@ index febf638..6d9b887 100644
          }),
          state_changed: Notify::new(),
      });
-@@ -543,6 +561,43 @@ mod tests {
+@@ -543,6 +565,103 @@ mod tests {
              .unwrap();
      }
  
@@ -192,6 +196,66 @@ index febf638..6d9b887 100644
 +
 +        // The stalled receiver skips ahead to the oldest message still in the channel:
 +        assert!(0 < stalled_rx.recv().await.unwrap());
++    }
++
++    #[tokio::test]
++    async fn test_stuttering_receiver_does_not_repeatedly_block_sender() {
++        // A receiver that drains a few messages per round (staying above half capacity)
++        // must not clear `overflowing` and re-trigger SLOW_RECEIVER_TIMEOUT on every refill.
++        let max_messages = 16;
++        let (tx, mut stuttering_rx) = channel::<u32>("test", max_messages, u64::MAX);
++        let mut live_rx = tx.subscribe();
++        let rounds = 10;
++        let per_round = max_messages + 4;
++        let total = rounds * per_round;
++
++        let reader = tokio::spawn(async move {
++            let mut received = Vec::with_capacity(total);
++            for _ in 0..total {
++                received.push(live_rx.recv().await.unwrap());
++            }
++            received
++        });
++
++        let start = tokio::time::Instant::now();
++        let mut next_msg = 0u32;
++        for _ in 0..rounds {
++            for _ in 0..per_round {
++                tx.send_async(next_msg).await.unwrap();
++                next_msg += 1;
++                tokio::task::yield_now().await;
++            }
++            // Stuttering receiver wakes briefly and reads 2 messages (still > max_messages / 2 in flight):
++            for _ in 0..2 {
++                let _ = stuttering_rx.recv().await.unwrap();
++            }
++        }
++        let elapsed = start.elapsed();
++
++        assert!(
++            elapsed < SLOW_RECEIVER_TIMEOUT * 4,
++            "stuttering receiver repeatedly blocked sender: {elapsed:?} for {rounds} rounds"
++        );
++        assert!(
++            tx.state.locked.lock().overflowing,
++            "channel should remain overflowing while above half capacity"
++        );
++
++        let received = tokio::time::timeout(SLOW_RECEIVER_TIMEOUT * 5, reader)
++            .await
++            .expect("the live receiver must not fall behind")
++            .unwrap();
++        assert_eq!(received, (0..total as u32).collect::<Vec<_>>());
++
++        // Once the slow receiver drains below half capacity, overflowing clears on the next send:
++        while tx.messages_in_flight() >= max_messages / 2 {
++            let _ = stuttering_rx.recv().await.unwrap();
++        }
++        tx.send_async(next_msg).await.unwrap();
++        assert!(
++            !tx.state.locked.lock().overflowing,
++            "overflowing should clear once drained below half capacity"
++        );
 +    }
 +
      #[tokio::test]
