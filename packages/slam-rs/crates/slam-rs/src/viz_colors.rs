@@ -21,6 +21,9 @@ pub const DIM_TRAJECTORY_RGB: [u8; 3] = [90, 110, 140];
 /// Warm amber for an optional device-pose comparison trail (e.g. ARKit).
 pub const ARKIT_TRAIL_RGB: [u8; 3] = [255, 150, 40];
 
+/// Amber-gold for RoboCap live trajectory/trail (`robocap-live`, `robocap-recorder`).
+pub const ROBOCAP_TRAJECTORY_RGB: [u8; 3] = [255, 180, 40];
+
 /// Screen-space 2D keypoint radius in UI points (consistent across 640x480 and 1920x1440 frames).
 pub const KEYPOINT_RADIUS_UI_POINTS: f32 = 2.5;
 

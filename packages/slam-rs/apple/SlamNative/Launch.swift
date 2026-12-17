@@ -31,20 +31,18 @@ struct Launch {
             case "-clip": launch.clip = try value()
             case "-catalog":
                 let v = try value()
-                launch.catalogUrl = v.contains("://") ? v : "rerun+http://\(v)"
+                launch.catalogUrl = SlamConfig.normalizeRerunUrl(v)
             case "-dataset": launch.dataset = try value()
             case "-segment": launch.segment = try value()
             case "-cameras":
-                let list = try value().split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-                launch.cameras = list.isEmpty ? nil : list
+                launch.cameras = SlamConfig.parseCSVStrings(try value())
             case "-downscale":
                 let v = try value()
                 guard let n = Int(v), n > 0 else { throw LaunchError.bad("-downscale", v) }
                 launch.downscale = n
             case "-imu_noise":
                 let v = try value()
-                let vals = v.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
-                guard vals.count == 4 else { throw LaunchError.bad("-imu_noise", v) }
+                guard let vals = SlamConfig.parseImuNoise(v) else { throw LaunchError.bad("-imu_noise", v) }
                 launch.imuNoise = vals
             case "-imu_time_shift_ns":
                 let v = try value()

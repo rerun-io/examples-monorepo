@@ -26,6 +26,7 @@ pub mod camera;
 pub mod catalog;
 pub mod config;
 pub mod estimator;
+pub mod exoego;
 pub mod frontend;
 #[cfg(feature = "gpu-core")]
 pub mod gpu;

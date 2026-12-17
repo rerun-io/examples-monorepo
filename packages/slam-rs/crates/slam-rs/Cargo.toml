@@ -38,6 +38,8 @@ catalog-decode-host = ["catalog-decode-openh264", "catalog-decode-dav1d", "catal
 catalog-decode-apple = ["catalog-decode-videotoolbox", "catalog-decode-rav1d"]
 # Synthetic test fixtures (e.g. lying->standing) kept out of the default library API.
 test-fixtures = []
+# Shared Rerun columnar logging helpers (off by default so core stays Rerun-free).
+rerun-log = ["dep:rerun"]
 
 [dependencies]
 kornia-staging-gpu = { workspace = true, optional = true }
@@ -81,6 +83,7 @@ re_uri = { version = "0.46", optional = true }
 tonic = { version = "=0.14.6", default-features = false, features = ["transport"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 tokio-stream = { version = "0.1", optional = true }
+rerun = { workspace = true, optional = true, features = ["sdk"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }

@@ -252,7 +252,7 @@ impl Drift {
         *self = Self::default();
     }
 
-    fn align(&self, with_scale: bool) -> Option<Alignment> {
+    fn solve(&self) -> Option<(Alignment, Alignment)> {
         if self.n < 3 {
             return None;
         }
@@ -276,31 +276,29 @@ impl Drift {
         }
         let rotation = u * sign * v_t;
         let trace = (Matrix3::from_diagonal(&svd.singular_values) * sign).trace();
-        let scale = if with_scale && var_s > 1e-12 {
-            trace / var_s
-        } else {
-            1.0
+        let finish = |scale: f64| {
+            let translation = md - scale * rotation * ms;
+            let mse = (scale * scale * var_s + var_d - 2.0 * scale * trace).max(0.0);
+            let last_m = (scale * rotation * last_s + translation - last_d).norm();
+            Alignment {
+                rotation,
+                translation,
+                scale,
+                rmse_m: mse.sqrt(),
+                last_m,
+            }
         };
-        let translation = md - scale * rotation * ms;
-        let mse = (scale * scale * var_s + var_d - 2.0 * scale * trace).max(0.0);
-        let rmse_m = mse.sqrt();
-        let last_m = (scale * rotation * last_s + translation - last_d).norm();
-        Some(Alignment {
-            rotation,
-            translation,
-            scale,
-            rmse_m,
-            last_m,
-        })
+        let se3 = finish(1.0);
+        let sim3 = finish(if var_s > 1e-12 { trace / var_s } else { 1.0 });
+        Some((se3, sim3))
     }
 
     pub fn se3(&self) -> Option<Alignment> {
-        self.align(false)
+        self.solve().map(|(se3, _)| se3)
     }
 
     pub fn report(&self) -> Option<(DriftReport, Alignment)> {
-        let se3 = self.align(false)?;
-        let sim3 = self.align(true)?;
+        let (se3, sim3) = self.solve()?;
         Some((
             DriftReport {
                 pairs: self.n,

@@ -1,16 +1,16 @@
 //! Live Rerun visualization for Catalog Streaming and local Replay runs, matching the `ipad-live` blueprint
 //! entity layout so the exact same portrait/landscape blueprints work across Live and Catalog modes.
 
-use crate::layers::{self, SLAM_COLOR, open_stream_with_sinks};
+use crate::layers::{self, open_stream_with_sinks};
 use nalgebra::Vector3;
-use rerun::RecordingStream;
-use rerun::RecordingStreamBuilder;
+use rerun::{RecordingStream, RecordingStreamBuilder};
 use slam_rs::Vio;
 use slam_rs::calib::Calibration;
+use slam_rs::exoego;
 use slam_rs::replay::{ReplayVideoCodec, ReplayVideoTrack};
 use slam_rs::viz_colors::{
     ColorImage, DIM_TRAJECTORY_RGB, IMAGE_PLANE_DISTANCE_M, KEYPOINT_RADIUS_UI_POINTS,
-    LANDMARK_RADIUS_M, ObservationColors,
+    LANDMARK_RADIUS_M, ObservationColors, SLAM_TRAIL_RGB,
 };
 use std::path::Path;
 
@@ -23,14 +23,9 @@ const MAP_EVERY: usize = 10;
 const MAX_MAP_LANDMARKS: usize = 8_000;
 
 pub mod paths {
-    pub use crate::layers::{CAMERA, PINHOLE, RIG, TIMELINE, TRACKS, VIDEO};
-    pub const WORLD: &str = "/world";
-    pub const IMAGE: &str = "/world/rig_00/cam_00/pinhole/image";
-    pub const GYRO: &str = "/world/rig_00/imu_00/gyro";
-    pub const ACCEL: &str = "/world/rig_00/imu_00/accel";
-    pub const SLAM_TRAJECTORY: &str = "/world/runs/slam_rs/trajectory";
-    pub const SLAM_TRAIL: &str = "/world/runs/slam_rs/trail";
-    pub const LANDMARKS: &str = "/world/runs/slam_rs/landmarks";
+    pub use slam_rs::exoego::{
+        ACCEL, GYRO, RIG, SLAM_LANDMARKS, SLAM_TRAIL, SLAM_TRAJECTORY, TIMELINE, WORLD,
+    };
     pub const READOUT: &str = "/stats/readout";
     pub const SUMMARY: &str = "/stats/summary";
     pub const TRACK_MS: &str = "/stats/track_ms";
@@ -162,6 +157,7 @@ impl Viz {
             Some(proxy_url),
             external_url,
             rrd,
+            true,
         )?;
         Ok(Self {
             rec,
@@ -194,11 +190,11 @@ impl Viz {
             .map_err(fail)?;
         let (t, q) = camera.imu_from_camera;
         self.rec
-            .log_static(paths::CAMERA, &transform(t, q))
+            .log_static(exoego::cam_path(0).as_str(), &transform(t, q))
             .map_err(fail)?;
         self.rec
             .log_static(
-                paths::PINHOLE,
+                exoego::pinhole_path(0).as_str(),
                 &rerun::Pinhole::new([
                     [camera.focal[0], 0.0, 0.0],
                     [0.0, camera.focal[1], 0.0],
@@ -211,7 +207,10 @@ impl Viz {
             .map_err(fail)?;
         if let Some(track) = video {
             self.rec
-                .log_static(paths::VIDEO, &rerun::VideoStream::new(to_rerun_codec(track.codec)))
+                .log_static(
+                    exoego::video_path(0).as_str(),
+                    &rerun::VideoStream::new(to_rerun_codec(track.codec)),
+                )
                 .map_err(fail)?;
         }
         self.rec
@@ -240,19 +239,28 @@ impl Viz {
             .set_duration_secs(paths::TIMELINE, (t_ns - t0).max(0) as f64 * 1e-9);
         self.rec
             .log(
-                paths::VIDEO,
+                exoego::video_path(0).as_str(),
                 &rerun::VideoStream::update_fields().with_sample(sample.to_vec()),
             )
             .map_err(fail)
     }
 
-    pub fn imu(&mut self, t_ns: i64, gyro: [f64; 3], accel: [f64; 3]) {
-        let t0 = *self.t0_ns.get_or_insert(t_ns);
-        self.rec.reset_time();
-        self.rec
-            .set_duration_secs(paths::TIMELINE, (t_ns - t0).max(0) as f64 * 1e-9);
-        let _ = self.rec.log(paths::GYRO, &rerun::Scalars::new(gyro));
-        let _ = self.rec.log(paths::ACCEL, &rerun::Scalars::new(accel));
+    /// Log a slice of `(t_ns, gyro, accel)` IMU rows as two columnar chunks (preserving 100% of samples).
+    pub fn imu_batch(&mut self, rows: &[(i64, [f64; 3], [f64; 3])]) {
+        let Some(&(first_t, _, _)) = rows.first() else {
+            return;
+        };
+        let t0 = *self.t0_ns.get_or_insert(first_t);
+        let n = rows.len();
+        let times: Vec<i64> = rows.iter().map(|&(t, _, _)| (t - t0).max(0)).collect();
+        let mut gyros = Vec::with_capacity(n * 3);
+        let mut accels = Vec::with_capacity(n * 3);
+        for &(_, g, a) in rows {
+            gyros.extend_from_slice(&g);
+            accels.extend_from_slice(&a);
+        }
+        let _ = exoego::send_xyz_columns(&self.rec, paths::GYRO, times.clone(), gyros);
+        let _ = exoego::send_xyz_columns(&self.rec, paths::ACCEL, times, accels);
     }
 
     pub fn frame(&mut self, event: &FrameEvent<'_>) -> Result<(), String> {
@@ -281,7 +289,7 @@ impl Viz {
                 self.rec
                     .log(
                         paths::SLAM_TRAIL,
-                        &rerun::LineStrips3D::new([[previous, p]]).with_colors([SLAM_COLOR]),
+                        &rerun::LineStrips3D::new([[previous, p]]).with_colors([SLAM_TRAIL_RGB]),
                     )
                     .map_err(fail)?;
             }
@@ -310,7 +318,7 @@ impl Viz {
         if !self.video && event.index.is_multiple_of(IMAGE_EVERY) {
             self.rec
                 .log(
-                    paths::IMAGE,
+                    exoego::image_path(0).as_str(),
                     &rerun::Image::from_l8(event.gray.to_vec(), [w as u32, h as u32]),
                 )
                 .map_err(fail)?;
@@ -333,7 +341,7 @@ impl Viz {
         if let (Some(points), Some(colors)) = (tracks, track_colors) {
             self.rec
                 .log(
-                    paths::TRACKS,
+                    exoego::tracks_path(0).as_str(),
                     &rerun::Points2D::new(points)
                         .with_radii([rerun::Radius::new_ui_points(KEYPOINT_RADIUS_UI_POINTS)])
                         .with_colors(colors),
@@ -366,7 +374,7 @@ impl Viz {
             }
             self.rec
                 .log_static(
-                    paths::LANDMARKS,
+                    paths::SLAM_LANDMARKS,
                     &rerun::Points3D::new(landmarks)
                         .with_radii([LANDMARK_RADIUS_M])
                         .with_colors(landmark_colors),
@@ -456,7 +464,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let rrd_path = dir.join("run.rrd");
-        let rec = open_stream_with_sinks(layers::DATASET, "unit", "unit", None, None, &rrd_path)
+        let rec = open_stream_with_sinks(layers::DATASET, "unit", "unit", None, None, &rrd_path, false)
             .unwrap();
         let mut viz = Viz {
             rec,
@@ -498,14 +506,18 @@ mod tests {
             if let re_log_msg::LogMsg::ArrowMsg(_, arrow_msg) = msg.unwrap() {
                 let chunk = re_chunk::Chunk::from_arrow_msg(&arrow_msg).unwrap();
                 let entity = chunk.entity_path().to_string();
-                if entity == paths::VIDEO {
+                if entity == exoego::video_path(0) {
                     video_chunks += 1;
                 } else if entity.ends_with("/image") {
                     image_chunks += 1;
                 }
             }
         }
-        assert!(video_chunks >= 2, "expected static codec + sample chunks on {}", paths::VIDEO);
+        assert!(
+            video_chunks >= 2,
+            "expected static codec + sample chunks on {}",
+            exoego::video_path(0)
+        );
         assert_eq!(image_chunks, 0, "must not log raw Image chunks when VideoStream is active");
         let _ = std::fs::remove_dir_all(&dir);
     }

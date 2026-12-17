@@ -645,6 +645,7 @@ pub fn lying_to_standing_fixture(mode: LyingToStandingMode) -> LyingToStandingFi
             imu,
             pixels: PixelSource::Memory(pixels),
             frame_extrinsics: Some(frame_extrinsics),
+            video_tracks: Vec::new(),
         },
         config: stereo_config(),
     }

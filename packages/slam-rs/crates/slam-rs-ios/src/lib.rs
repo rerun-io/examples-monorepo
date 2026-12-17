@@ -320,6 +320,84 @@ pub(crate) fn load_replay_input(
     }
 }
 
+pub(crate) type PoseRow = (i64, [f64; 7]);
+
+pub(crate) struct ReplayExecParams<'a> {
+    pub config_file: &'a Path,
+    pub backend: &'a str,
+    pub threads: usize,
+    pub pace_fps: Option<f64>,
+    pub fetch_s: f64,
+    pub out_csv: Option<&'a Path>,
+}
+
+/// Execute one replay with shared config loading, backend selection, progress atomics,
+/// `poses.csv` persistence, and report construction.
+pub(crate) fn execute_replay(
+    input: ReplayInput,
+    params: &ReplayExecParams<'_>,
+    progress: &Progress,
+    on_start: impl FnOnce(Backend),
+    mut on_step: impl FnMut(&slam_rs::replay::ReplayStep<'_>) -> Result<(), String>,
+    on_before_finish: impl FnOnce(),
+) -> Result<(IosReplayReport, Vec<PoseRow>), String> {
+    let config = VioConfig::from_json_str(&read_text(params.config_file)?)
+        .map_err(|error| format!("config: {error:?}"))?;
+    let backend_request: BackendRequest = params.backend.parse()?;
+    let backend: Backend = select_backend(backend_request)
+        .map_err(|error| format!("--backend {}: {error}", params.backend))?;
+    let threads = params.threads.max(1);
+    on_start(backend);
+    progress.clear();
+    let mut step_error: Option<String> = None;
+    let mut run = run_replay(
+        input,
+        config,
+        ReplayOptions {
+            backend,
+            threads,
+            pace_fps: params.pace_fps,
+            ..ReplayOptions::default()
+        },
+        Some(&progress.stop),
+        |step| {
+            progress.frames.store(step.frames, Ordering::Relaxed);
+            progress.tracked.store(step.tracked, Ordering::Relaxed);
+            progress
+                .last_track_us
+                .store((step.track_ms * 1e3) as u64, Ordering::Relaxed);
+            if let Err(err) = on_step(&step) {
+                step_error = Some(err);
+                progress.stop.store(true, Ordering::Relaxed);
+            }
+        },
+    )?;
+    if let Some(err) = step_error {
+        return Err(err);
+    }
+    on_before_finish();
+    let finished = run.finish(true)?;
+    let final_rows: Vec<(i64, [f64; 7])> = run
+        .published
+        .iter()
+        .map(|&(t_ns, _)| t_ns)
+        .zip(finished.final_poses.iter().copied())
+        .collect();
+    if let Some(path) = params.out_csv {
+        std::fs::write(path, trajectory_csv(final_rows.iter().copied()))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    let report = IosReplayReport::from_run(
+        &run,
+        &finished,
+        backend,
+        threads,
+        params.fetch_s,
+        params.pace_fps,
+    );
+    Ok((report, final_rows))
+}
+
 pub fn run_request(
     request: &ReplayRequest,
     progress: &Progress,
@@ -332,48 +410,22 @@ pub fn run_request(
         request.rrd.as_ref(),
         request.max_frames,
     )?;
-    let config = VioConfig::from_json_str(&read_text(&request.config)?)
-        .map_err(|error| format!("config: {error:?}"))?;
-    let backend_request: BackendRequest = request.backend.parse()?;
-    let backend: Backend = select_backend(backend_request)
-        .map_err(|error| format!("--backend {}: {error}", request.backend))?;
-    progress.clear();
-    let mut run = run_replay(
+    let (report, _) = execute_replay(
         input,
-        config,
-        ReplayOptions {
-            backend,
+        &ReplayExecParams {
+            config_file: &request.config,
+            backend: &request.backend,
             threads: request.threads,
             pace_fps: request.pace_fps,
-            ..ReplayOptions::default()
+            fetch_s: catalog_fetch_s,
+            out_csv: request.out_csv.as_deref(),
         },
-        Some(&progress.stop),
-        |step| {
-            progress.frames.store(step.frames, Ordering::Relaxed);
-            progress.tracked.store(step.tracked, Ordering::Relaxed);
-            progress
-                .last_track_us
-                .store((step.track_ms * 1e3) as u64, Ordering::Relaxed);
-        },
+        progress,
+        |_| {},
+        |_| Ok(()),
+        || {},
     )?;
-    let finished = run.finish(true)?;
-    if let Some(path) = &request.out_csv {
-        let final_rows = run
-            .published
-            .iter()
-            .map(|&(t_ns, _)| t_ns)
-            .zip(finished.final_poses.iter().copied());
-        std::fs::write(path, trajectory_csv(final_rows))
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-    }
-    Ok(IosReplayReport::from_run(
-        &run,
-        &finished,
-        backend,
-        request.threads,
-        catalog_fetch_s,
-        request.pace_fps,
-    ))
+    Ok(report)
 }
 
 /// Run one replay; returns `{"ok": <summary>}` or `{"error": "<reason>"}` as JSON. Free with [`slam_ios_free`].
