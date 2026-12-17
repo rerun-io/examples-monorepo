@@ -464,7 +464,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let rrd_path = dir.join("run.rrd");
-        let rec = open_stream_with_sinks(layers::DATASET, "unit", "unit", None, None, &rrd_path)
+        let rec = open_stream_with_sinks(layers::DATASET, "unit", "unit", None, None, &rrd_path, false)
             .unwrap();
         let mut viz = Viz {
             rec,
