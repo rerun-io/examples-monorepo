@@ -235,6 +235,7 @@ async fn progressive_training_runs_through_all_levels() -> Result<()> {
     let device = Device::from(burn::backend::wgpu::WgpuDevice::default());
     let source = FrameSource::from_frames(vec![PosedFrame {
         camera: FrameCamera::pinhole(64, 64, 45., 45., 32., 32.)?,
+        source_camera: None,
         position: Vec3::ZERO,
         rotation: glam::Quat::IDENTITY,
         frame_id: 0,

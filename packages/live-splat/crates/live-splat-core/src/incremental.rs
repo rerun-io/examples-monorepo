@@ -180,7 +180,7 @@ impl IncrementalTrainer {
                 }
                 break;
             }
-            let elapsed = self.step(index, half, run.stream.as_mut()).await?;
+            let elapsed = Box::pin(self.step(index, half, run.stream.as_mut())).await?;
             if let Some(stream) = &mut run.stream
                 && self.steps.is_multiple_of(32)
                 && !stream.inserting
@@ -392,12 +392,12 @@ impl IncrementalTrainer {
                 capped_size, compute_surface_losses, normal_from_depth, render_surface_with_budget,
             };
             let surface_size = capped_size(size, cfg.max_dim);
-            let surface = render_surface_with_budget(
+            let surface = Box::pin(render_surface_with_budget(
                 &splats,
                 &view.camera,
                 surface_size,
                 &mut self.render_budgets,
-            )
+            ))
             .await;
             let active = self.steps >= cfg.start_step;
             let (depth, prior) = view

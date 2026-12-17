@@ -312,6 +312,7 @@ impl Map {
             transforms: Slots::default(),
             sh: Slots::default(),
             opacity: Slots::default(),
+            fast_adam: Default::default(),
         })
     }
 

@@ -616,7 +616,6 @@ pub(crate) struct View {
     pub(crate) camera: Camera,
     pub(crate) size: UVec2,
     pub(crate) gt: Tensor<2, Int>,
-    pub(crate) quarter: Option<Tensor<2, Int>>,
     pub(crate) half: Option<Tensor<2, Int>>,
     pub(crate) quarter: Option<Tensor<2, Int>>,
     pub(crate) surface: SurfaceTargets,
