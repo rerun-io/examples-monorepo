@@ -1,6 +1,7 @@
 """Shared readers and codecs for rendered gauss-surf artifacts."""
 
 import json
+import zlib
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -122,7 +123,7 @@ def encode_rgb_png(rgb_hw3: UInt8[ndarray, "h w 3"]) -> bytes:
     if rgb_hw3.ndim != 3 or rgb_hw3.shape[-1] != 3 or rgb_hw3.dtype != np.uint8:
         raise ValueError("RGB image must be uint8 with shape (H, W, 3)")
     output: BytesIO = BytesIO()
-    Image.fromarray(rgb_hw3, mode="RGB").save(output, format="PNG", compress_level=1)
+    Image.fromarray(rgb_hw3, mode="RGB").save(output, format="PNG", compress_level=1, compress_type=zlib.Z_RLE)
     return output.getvalue()
 
 
