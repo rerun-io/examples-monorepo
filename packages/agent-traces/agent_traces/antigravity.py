@@ -5,6 +5,7 @@ Each conversation keeps a step log at `brain/<id>/.system_generated/logs/transcr
 titles and workspaces come from `conversation_summaries.db`, read from a private copy.
 """
 
+import hashlib
 import sqlite3
 from collections import Counter, deque
 from dataclasses import dataclass
@@ -15,8 +16,11 @@ import orjson
 from serde import field, from_dict, serde
 
 from agent_traces import events as ev
-from agent_traces.sources import Discovery, SessionSource, iter_jsonl, sqlite_snapshot
+from agent_traces.sources import AgentForest, Discovery, FirstRecord, SessionSource, fold_agent_tree, iter_jsonl, passthrough_field, sqlite_snapshot
 from agent_traces.timestamps import parse_timestamp_ns
+
+name: str = "antigravity"
+"""Canonical provider identifier."""
 
 TRANSCRIPT: Path = Path(".system_generated/logs/transcript_full.jsonl")
 """Full step log inside a brain directory; `transcript.jsonl` and `chunks/` hold truncated copies."""
@@ -48,7 +52,7 @@ class ToolCallSpec:
 
     name: str
     """Native tool name."""
-    args: dict[str, object] = field(default_factory=dict, serializer=lambda value: value, deserializer=lambda value: value)
+    args: dict[str, object] = passthrough_field(default_factory=dict)
     """Arguments, kept uninterpreted."""
 
 
@@ -117,13 +121,13 @@ def tool_name(call: ToolCallSpec) -> str:
     server: object = call.args.get("ServerName")
     tool: object = call.args.get("ToolName")
     if call.name == "call_mcp_tool" and isinstance(server, str) and isinstance(tool, str):
-        return f"mcp/{server}/{tool}"
+        return ev.mcp_tool_path(server, tool)
     return call.name
 
 
 def tool_kind(name: str) -> ev.ToolKind:
     """Map a native or MCP name to the shared vocabulary."""
-    return "mcp" if name.startswith(("mcp/", "mcp_")) else TOOL_KINDS.get(name, "other")
+    return ev.classify_tool(name, TOOL_KINDS, mcp_prefixes=("mcp/", "mcp_"))
 
 
 def read_summaries(home: Path) -> dict[str, Summary]:
@@ -150,6 +154,11 @@ def is_home(home: Path) -> bool:
     return (home / "brain").is_dir()
 
 
+def matches_file(path: Path, first_record: FirstRecord | None) -> bool:
+    """Claim agy step logs by their filename when checking path-level dispatch."""
+    return first_record is None and path.name == TRANSCRIPT.name
+
+
 def discover(home: Path) -> Discovery:
     """Find conversations with a step log and fold subagents under their parent."""
     result: Discovery = Discovery()
@@ -162,28 +171,24 @@ def discover(home: Path) -> Discovery:
             transcripts[directory.name] = (directory / TRANSCRIPT).resolve()
         else:
             result.skipped[directory] = NO_TRANSCRIPT
-    children: dict[str, list[str]] = {}
-    for conversation_id in transcripts:
-        parent: str = summaries.get(conversation_id, Summary()).parent
-        if parent in transcripts:
-            children.setdefault(parent, []).append(conversation_id)
+    forest: AgentForest[str] = fold_agent_tree(transcripts, lambda cid: summaries.get(cid, Summary()).parent or None)
+    for cycle_id in forest.cycles:
+        result.failed[transcripts[cycle_id]] = "parent cycle in conversation summaries"
     profile: str = home.name.lstrip(".")
-    for conversation_id in transcripts:
-        if summaries.get(conversation_id, Summary()).parent not in transcripts:
-            result.sessions.append(conversation_source(conversation_id, transcripts, children, summaries, profile))
+    for tree in forest.trees.values():
+        result.sessions.append(conversation_source(tree, transcripts, summaries, profile))
     return result
 
 
-def conversation_source(conversation_id: str, transcripts: dict[str, Path], children: dict[str, list[str]],
+def conversation_source(tree: tuple[str, ...], transcripts: dict[str, Path],
                         summaries: dict[str, Summary], profile: str) -> SessionSource:
     """Inventory a conversation and all its descendants."""
-    tree: list[str] = [conversation_id]
-    for current in tree:
-        tree.extend(child for child in children.get(current, []) if child not in tree)
+    conversation_id: str = tree[0]
     inputs: tuple[Path, ...] = tuple(transcripts[identity] for identity in tree)
     summary: Summary = summaries.get(conversation_id, Summary())
+    meta_digest: str = hashlib.sha256(orjson.dumps((summary.title, summary.workspace))).hexdigest() if (summary.title or summary.workspace) else ""
     return SessionSource(conversation_id, inputs[0], inputs, lambda: parse_conversation(tree, inputs, summary, profile),
-                         project=summary.workspace, folded=inputs[1:])
+                         project=summary.workspace, folded=inputs[1:], metadata_digest=meta_digest)
 
 
 def session_source(path: Path) -> SessionSource:
@@ -204,7 +209,7 @@ def session_source(path: Path) -> SessionSource:
     raise ValueError(f"{path}: conversation is a subagent; convert its parent")
 
 
-def parse_conversation(tree: list[str], inputs: tuple[Path, ...], summary: Summary, profile: str) -> ev.Session:
+def parse_conversation(tree: tuple[str, ...], inputs: tuple[Path, ...], summary: Summary, profile: str) -> ev.Session:
     """Parse the main conversation and each folded subagent."""
     skipped: Counter[str] = Counter()
     models: set[str] = set()

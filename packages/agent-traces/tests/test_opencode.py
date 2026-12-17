@@ -171,3 +171,23 @@ def test_database_without_current_tables(tmp_path: Path) -> None:
     (home / "opencode.db").write_bytes(b"corrupt")
     with pytest.raises(ValueError, match="opencode.db"):
         opencode.discover(home)
+
+
+def test_opencode_metadata_digest_folded_count_and_since_filter(db: OpencodeDb, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Message metadata edits invalidate digests, folded children are counted, and --since filters per session."""
+    db.session("ses_child", parent="ses_main")
+    db.message("ses_child", "user", text="sub")
+    db.session("ses_old")
+    with closing(sqlite3.connect(db.path)) as conn, conn:
+        conn.execute("update session_v2 set time_created = ? where id = 'ses_old'", (1_000_000_000_000,))
+        conn.execute("insert into session_message values ('old-m0', 'ses_old', 'user', 0, ?, ?)",
+                     (1_000_000_000_000, orjson.dumps({"text": "ancient"}).decode()))
+    out_since: Path = tmp_path / "since"
+    summary_since = convert_all_main(ConvertAllConfig(home=db.path.parent, out=out_since, since="2026-01-01"))
+    assert summary_since.converted == 1
+    assert "folded-subagent" in capsys.readouterr().out
+    assert (out_since / "opencode/ses_main.rrd").is_file() and not (out_since / "opencode/ses_old.rrd").is_file()
+    with closing(sqlite3.connect(db.path)) as conn, conn:
+        conn.execute("update session_message set time_created = time_created + 5000 where id = 'ses_main-m1'")
+    summary_rebuilt = convert_all_main(ConvertAllConfig(home=db.path.parent, out=out_since, since="2026-01-01"))
+    assert summary_rebuilt.converted == 1

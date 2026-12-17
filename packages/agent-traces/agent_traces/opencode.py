@@ -16,9 +16,11 @@ import orjson
 from serde import SerdeError, field, from_dict, serde
 
 from agent_traces import events as ev
-from agent_traces.sources import Discovery, SessionSource, sqlite_snapshot
+from agent_traces.sources import AgentForest, Discovery, FirstRecord, SessionSource, SqliteSnapshot, fold_agent_tree, passthrough_field
 from agent_traces.timestamps import milliseconds_to_ns
 
+name: str = "opencode"
+"""Canonical provider identifier."""
 DATABASE: str = "opencode.db"
 V1_SCHEMA: str = "opencode_v1_schema"
 """A database from before the session_v2 tables."""
@@ -42,11 +44,6 @@ TOOL_KINDS: dict[str, ev.ToolKind] = {
     "todoread": "plan",
 }
 """Built-in tool names mapped to the shared kind vocabulary; MCP tools are named `<server>_<tool>`."""
-
-
-def passthrough() -> object:
-    """Keep a field uninterpreted at the decoding boundary."""
-    return field(default=None, serializer=lambda value: value, deserializer=lambda value: value)
 
 
 @serde
@@ -132,11 +129,11 @@ class ToolState:
 
     status: str = ""
     """completed, error, running or pending."""
-    input: object = passthrough()
+    input: object = passthrough_field(default=None)
     """Arguments, kept uninterpreted."""
     content: list[OutputItem] = field(default_factory=list)
     """Output items."""
-    metadata: object = passthrough()
+    metadata: object = passthrough_field(default=None)
     """Tool metadata, kept uninterpreted."""
     error: ErrorInfo | None = None
     """Failure."""
@@ -170,7 +167,7 @@ class MessageData:
     """User, system or synthetic text."""
     agent: str = ""
     """Agent name."""
-    previous: object = passthrough()
+    previous: object = passthrough_field(default=None)
     """Previous agent name or model on a switch."""
     model: ModelRef | None = None
     """Model in force."""
@@ -202,6 +199,10 @@ class SessionRow:
     """opencode version."""
     cost: float
     """Total cost in USD."""
+    time_created: int = 0
+    """Session creation time in Unix milliseconds."""
+    time_updated: int | None = None
+    """Session update time in Unix milliseconds, when present."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,7 +225,7 @@ class MessageRow:
 
 def tool_kind(name: str) -> ev.ToolKind:
     """Map a built-in name to the shared vocabulary; other names stay `other`."""
-    return TOOL_KINDS.get(name, "other")
+    return ev.classify_tool(name, TOOL_KINDS, mcp_prefixes=())
 
 
 def is_home(home: Path) -> bool:
@@ -232,55 +233,99 @@ def is_home(home: Path) -> bool:
     return (home / DATABASE).is_file()
 
 
-def read_rows(database: Path, result: Discovery) -> tuple[dict[str, SessionRow], dict[str, list[MessageRow]]]:
-    """Read the current tables from one private copy."""
-    with sqlite_snapshot(database) as connection:
-        try:
-            tables: set[str] = {name for (name,) in connection.execute("select name from sqlite_master where type = 'table'")}
-            if "session_v2" not in tables:
-                if "session" in tables:
-                    result.skipped[database] = V1_SCHEMA
-                return {}, {}
-            sessions: dict[str, SessionRow] = {
-                row[0]: SessionRow(row[0], row[1] or "", row[2], row[3] or "", row[4], float(row[5] or 0.0))
-                for row in connection.execute("select id, parent_id, directory, title, version, cost from session_v2")}
-            parts: dict[str, list[bytes]] = {}
-            if "session_part" in tables:
-                for message_id, data in connection.execute("select message_id, data from session_part order by message_id, ordinal"):
-                    parts.setdefault(message_id, []).append(data.encode())
-            messages: dict[str, list[MessageRow]] = {}
-            for message_id, session_id, kind, seq, time_created, data in connection.execute(
-                    "select id, session_id, type, seq, time_created, data from session_message order by session_id, seq"):
-                messages.setdefault(session_id, []).append(MessageRow(message_id, kind, seq, time_created, data.encode(), tuple(parts.get(message_id, ()))))
-        except sqlite3.Error as error:
-            raise ValueError(f"{database}: unexpected opencode schema ({error})") from None
-    return sessions, messages
+def matches_file(path: Path, first_record: FirstRecord | None) -> bool:
+    """Claim opencode SQLite databases by file suffix."""
+    return first_record is None and path.suffix == ".db"
+
+
+def _load_tree_messages(connection: sqlite3.Connection, tree: tuple[str, ...], has_parts: bool) -> dict[str, list[MessageRow]]:
+    """Query messages and streamed parts for one session tree on demand."""
+    placeholders: str = ",".join("?" for _ in tree)
+    parts: dict[str, list[bytes]] = {}
+    if has_parts:
+        for message_id, data in connection.execute(
+                f"select message_id, data from session_part where session_id in ({placeholders}) order by message_id, ordinal", tree):
+            parts.setdefault(message_id, []).append(data.encode())
+    messages: dict[str, list[MessageRow]] = {session_id: [] for session_id in tree}
+    for message_id, session_id, kind, seq, time_created, data in connection.execute(
+            f"select id, session_id, type, seq, time_created, data from session_message where session_id in ({placeholders}) order by session_id, seq", tree):
+        messages[session_id].append(MessageRow(message_id, kind, seq, time_created, data.encode(), tuple(parts.get(message_id, ()))))
+    return messages
+
+
+def _tree_digest(rows: list[SessionRow], trees: dict[str, list[MessageRow]]) -> str:
+    """Compute a framed SHA-256 over every consumed session, message and part field."""
+    digest = hashlib.sha256()
+    for session_row in rows:
+        digest.update(orjson.dumps(astuple(session_row)) + b"\n")
+        for message in trees.get(session_row.session_id, []):
+            header: bytes = orjson.dumps((message.message_id, message.kind, message.seq, message.time_created))
+            digest.update(header + b"\0" + message.data + b"\0" + str(len(message.parts)).encode("ascii") + b"\0")
+            for part in message.parts:
+                digest.update(str(len(part)).encode("ascii") + b":" + part + b"\0")
+    return digest.hexdigest()
 
 
 def discover(home: Path) -> Discovery:
-    """Read every session once, fold subagents under their root, and hash each tree's rows."""
-    result: Discovery = Discovery()
+    """Index sessions from one private snapshot and load message bodies lazily per tree."""
     database: Path = (home / DATABASE).resolve()
-    sessions, messages = read_rows(database, result)
-    children: dict[str, list[str]] = {}
-    for row in sessions.values():
-        if row.parent_id in sessions:
-            children.setdefault(row.parent_id, []).append(row.session_id)
-    for row in sessions.values():
-        if row.parent_id in sessions:
-            continue
-        tree: list[str] = [row.session_id]
-        for current in tree:
-            tree.extend(sorted(children.get(current, [])))
-        digest = hashlib.sha256()
-        for session_id in tree:
-            digest.update(orjson.dumps(astuple(sessions[session_id])))
-            for message in messages.get(session_id, []):
-                digest.update(message.message_id.encode() + b"\0" + message.data + b"\0" + b"\0".join(message.parts))
-        trees: dict[str, list[MessageRow]] = {session_id: messages.get(session_id, []) for session_id in tree}
-        result.sessions.append(SessionSource(
-            row.session_id, database, (database,), lambda tree=tree, trees=trees: parse_tree(database, [sessions[i] for i in tree], trees),
-            project=row.directory, digest=digest.hexdigest()))
+    snapshot: SqliteSnapshot = SqliteSnapshot(database)
+    result: Discovery = Discovery(_on_close=snapshot.close)
+    try:
+        connection: sqlite3.Connection = snapshot.connection
+        tables: set[str] = {table_name for (table_name,) in connection.execute("select name from sqlite_master where type = 'table'")}
+        if "session_v2" not in tables:
+            if "session" in tables:
+                result.skipped[database] = V1_SCHEMA
+            snapshot.close()
+            return result
+        has_parts: bool = "session_part" in tables
+        columns: set[str] = {row[1] for row in connection.execute("pragma table_info(session_v2)")}
+        updated_expr: str = "time_updated" if "time_updated" in columns else "null"
+        sessions: dict[str, SessionRow] = {
+            row[0]: SessionRow(row[0], row[1] or "", row[2], row[3] or "", row[4], float(row[5] or 0.0), int(row[6] or 0),
+                               int(row[7]) if row[7] is not None else None)
+            for row in connection.execute(f"select id, parent_id, directory, title, version, cost, time_created, {updated_expr} from session_v2")}
+        latest_msg: dict[str, int] = {
+            session_id: int(latest)
+            for session_id, latest in connection.execute("select session_id, max(time_created) from session_message group by session_id")
+            if latest is not None}
+        forest: AgentForest[str] = fold_agent_tree(sessions, lambda sid: sessions[sid].parent_id or None, sort_children=True)
+        if forest.cycles:
+            result.failed[database] = f"parent cycle in session_v2 ({', '.join(forest.cycles)})"
+        for root_id, tree in forest.trees.items():
+            root: SessionRow = sessions[root_id]
+            tree_rows: list[SessionRow] = [sessions[sid] for sid in tree]
+            tree_messages: dict[str, list[MessageRow]] = _load_tree_messages(connection, tree, has_parts)
+            digest: str = _tree_digest(tree_rows, tree_messages)
+            del tree_messages  # Release message bodies immediately; parse() reloads only selected trees.
+            latest_ms: int = max(
+                max((row.time_updated if row.time_updated is not None else row.time_created) for row in tree_rows),
+                max((latest_msg.get(sid, 0) for sid in tree), default=0),
+            )
+            def _make_parser(
+                snap: SqliteSnapshot = snapshot,
+                selected_rows: list[SessionRow] = tree_rows,
+                selected_ids: tuple[str, ...] = tree,
+                parts_present: bool = has_parts,
+            ) -> ev.Session:
+                try:
+                    loaded: dict[str, list[MessageRow]] = _load_tree_messages(snap.connection, selected_ids, parts_present)
+                except sqlite3.Error as error:
+                    raise ValueError(f"{database}: cannot read session {selected_ids[0]} ({error})") from None
+                return parse_tree(database, selected_rows, loaded)
+
+            result.sessions.append(SessionSource(
+                root.session_id, database, (database,), _make_parser,
+                project=root.directory, digest=digest, n_folded=len(tree) - 1,
+                updated_at=latest_ms / 1000.0 if latest_ms > 0 else None,
+            ))
+    except sqlite3.Error as error:
+        snapshot.close()
+        raise ValueError(f"{database}: unexpected opencode schema ({error})") from None
+    except Exception:
+        snapshot.close()
+        raise
     return result
 
 

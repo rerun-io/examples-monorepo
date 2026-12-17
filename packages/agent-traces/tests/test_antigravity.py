@@ -43,9 +43,10 @@ class StepWriter:
 
 
 def write_summaries(home: Path, rows: list[tuple[str, str, str, str]]) -> None:
-    """Create the summaries table with only the columns the reader uses."""
+    """Create or replace the summaries table with only the columns the reader uses."""
     with closing(sqlite3.connect(home / "conversation_summaries.db")) as db, db:
-        db.execute("create table conversation_summaries (conversation_id text primary key, title text, workspace_uris text, parent_conversation_id text)")
+        db.execute("create table if not exists conversation_summaries (conversation_id text primary key, title text, workspace_uris text, parent_conversation_id text)")
+        db.execute("delete from conversation_summaries")
         db.executemany("insert into conversation_summaries values (?, ?, ?, ?)", rows)
 
 
@@ -179,3 +180,21 @@ def test_shallow_transcript_and_corrupt_summaries_raise_value_error(tmp_path: Pa
     (home / "conversation_summaries.db").write_bytes(b"not a sqlite file")
     with pytest.raises(ValueError, match="conversation_summaries.db"):
         antigravity.discover(home)
+
+
+def test_summary_title_change_triggers_reconversion_and_cycles_fail(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Summary title edits invalidate the fingerprint; cyclic parent links are reported as failed."""
+    home: Path = tmp_path / "antigravity"
+    basic_conversation(home)
+    write_summaries(home, [("conv-main", "Before", orjson.dumps(["file:///work/repo"]).decode(), "")])
+    config: ConvertAllConfig = ConvertAllConfig(home=home, out=tmp_path / "out")
+    assert convert_all_main(config).converted == 1
+    capsys.readouterr()
+    write_summaries(home, [("conv-main", "After", orjson.dumps(["file:///work/repo"]).decode(), "")])
+    assert convert_all_main(config).converted == 1
+    assert read_entities(tmp_path / "out/antigravity/conv-main.rrd")["/__properties/session"]["title"].to_pylist() == [["After"]]
+    StepWriter(home, "cyc-a").add("USER_INPUT", source="USER_EXPLICIT", content="a")
+    StepWriter(home, "cyc-b").add("USER_INPUT", source="USER_EXPLICIT", content="b")
+    write_summaries(home, [("cyc-a", "", "", "cyc-b"), ("cyc-b", "", "", "cyc-a")])
+    disc = antigravity.discover(home)
+    assert len(disc.failed) == 2

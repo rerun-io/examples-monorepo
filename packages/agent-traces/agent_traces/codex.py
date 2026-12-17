@@ -19,8 +19,23 @@ from agent_traces import codex_records as cr
 from agent_traces import events as ev
 from agent_traces.codex_tools import NativeExecution, execution, model_tool
 from agent_traces.errors import SkipSession
-from agent_traces.sources import MISSING_INPUT, PARENT_FAILED, PARENT_SKIPPED, Discovery, SessionSource, iter_jsonl, open_transcript, transcript_size
+from agent_traces.sources import (
+    MISSING_INPUT,
+    PARENT_FAILED,
+    PARENT_SKIPPED,
+    AgentForest,
+    Discovery,
+    FirstRecord,
+    SessionSource,
+    fold_agent_tree,
+    iter_jsonl,
+    open_transcript,
+    transcript_size,
+)
 from agent_traces.timestamps import milliseconds_to_ns, parse_timestamp_ns
+
+name: str = "codex"
+"""Canonical provider identifier."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -527,49 +542,39 @@ def discover_rollouts(home: Path, result: Discovery) -> dict[Path, cr.SessionMet
     return index
 
 
-def child_index(index: dict[Path, cr.SessionMeta]) -> dict[str, list[Path]]:
-    """Index direct descendants once per home inventory."""
-    children: dict[str, list[Path]] = {}
-    for path, meta in index.items():
-        if meta.parent_thread_id:
-            children.setdefault(meta.parent_thread_id, []).append(path)
-    return children
-
-
 def is_home(home: Path) -> bool:
     """Whether this directory has the provider's transcript layout."""
     return any((home / name).is_dir() for name in ("sessions", "archived_sessions"))
+
+
+def matches_file(path: Path, first_record: FirstRecord | None) -> bool:
+    """Claim Codex JSONL rollouts by their envelope or legacy header."""
+    if first_record is None:
+        return False
+    return first_record.type == "session_meta" or (not first_record.type and bool(first_record.id) and first_record.timestamp is not None)
+
+
+def _rollout_forest(index: dict[Path, cr.SessionMeta]) -> AgentForest[Path]:
+    """Group indexed rollouts into root-owned trees using shared cycle-safe BFS."""
+    by_thread: dict[str, Path] = {meta.thread_id: path for path, meta in index.items()}
+    return fold_agent_tree(index, lambda path: by_thread.get(index[path].parent_thread_id or ""))
 
 
 def discover(home: Path) -> Discovery:
     """Inventory recording owners without decoding or retaining rollout bodies."""
     result: Discovery = Discovery()
     index: dict[Path, cr.SessionMeta] = discover_rollouts(home, result)
-    children: dict[str, list[Path]] = child_index(index)
-    thread_ids: set[str] = {meta.thread_id for meta in index.values()}
-    for path, meta in index.items():
-        if meta.parent_thread_id in thread_ids:
-            continue
-        descendants: list[Path] = rollout_tree(path, index, children)[1:]
-        folded: tuple[Path, ...] = tuple(child for child in descendants if child not in result.skipped and child not in result.failed)
+    forest: AgentForest[Path] = _rollout_forest(index)
+    for cycle_path in forest.cycles:
+        result.failed[cycle_path] = "parent cycle in rollout metadata"
+    for path, inputs in forest.trees.items():
+        folded: tuple[Path, ...] = tuple(child for child in inputs[1:] if child not in result.skipped and child not in result.failed)
         if path not in result.skipped and path not in result.failed:
-            result.sessions.append(rollout_source(path, index, children, result, folded))
+            result.sessions.append(rollout_source(inputs, index, result, folded))
         else:
             reason: str = PARENT_FAILED if path in result.failed else PARENT_SKIPPED
             result.skipped.update(dict.fromkeys(folded, reason))
     return result
-
-
-def rollout_tree(path: Path, index: dict[Path, cr.SessionMeta], children: dict[str, list[Path]]) -> list[Path]:
-    """Walk indexed children with constant-time checks for already visited paths."""
-    paths: list[Path] = [path]
-    seen: set[Path] = {path}
-    for current in paths:
-        for child in children.get(index[current].thread_id, []):
-            if child not in seen:
-                seen.add(child)
-                paths.append(child)
-    return paths
 
 
 def session_source(path: Path) -> SessionSource:
@@ -584,13 +589,31 @@ def session_source(path: Path) -> SessionSource:
     if main not in index:
         index[main] = rollout_header(main)
         check_version(index[main])
-    return rollout_source(main, index, child_index(index), result)
+    forest: AgentForest[Path] = _rollout_forest(index)
+    inputs: tuple[Path, ...] = forest.trees.get(main) or _descendants_from(main, index)
+    return rollout_source(inputs, index, result)
 
 
-def rollout_source(path: Path, index: dict[Path, cr.SessionMeta], children: dict[str, list[Path]], result: Discovery,
+def _descendants_from(root: Path, index: dict[Path, cr.SessionMeta]) -> tuple[Path, ...]:
+    """Walk descendants when single-file convert targets a non-root child rollout directly."""
+    children: dict[str, list[Path]] = {}
+    for candidate, meta in index.items():
+        if meta.parent_thread_id:
+            children.setdefault(meta.parent_thread_id, []).append(candidate)
+    tree: list[Path] = [root]
+    seen: set[Path] = {root}
+    for current in tree:
+        for child in children.get(index[current].thread_id, []):
+            if child not in seen:
+                seen.add(child)
+                tree.append(child)
+    return tuple(tree)
+
+
+def rollout_source(inputs: tuple[Path, ...], index: dict[Path, cr.SessionMeta], result: Discovery,
                    folded: tuple[Path, ...] = ()) -> SessionSource:
     """Capture transcript paths and header policy results for one recording."""
-    inputs: tuple[Path, ...] = tuple(rollout_tree(path, index, children))
+    path: Path = inputs[0]
     tree_index: dict[Path, cr.SessionMeta] = {member: index[member] for member in inputs}
     tree_skipped: dict[Path, str] = {member: result.skipped[member] for member in inputs if member in result.skipped}
     tree_failed: dict[Path, str] = {member: result.failed[member] for member in inputs if member in result.failed}

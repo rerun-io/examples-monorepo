@@ -1,6 +1,6 @@
 """Write typed agent records as deterministic Rerun columns."""
 
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TypeVar, cast
 
@@ -23,7 +23,7 @@ from agent_traces.events import (
     ToolResult,
     UsageSample,
 )
-from agent_traces.turns import Turn, TurnTimeline, aggregate_turns
+from agent_traces.turns import Turn, TurnTimeline, aggregate_assigned_turns
 
 TURN_TOKEN_KEYS: tuple[str, ...] = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "thinking_tokens")
 
@@ -142,9 +142,18 @@ def scalar_series_name(entity: str) -> str:
 
 def provenance(timed: TimedRecord) -> dict[str, Scalar]:
     """Typed source identity shared by text, image and scalar rows."""
-    return {"file_index": timed.file_index, "agent_id": timed.agent_id, **{
-        key: identity for key in ("turn_id", "prompt_id", "message_id", "model", "effort") if (identity := getattr(timed, key))
-    }}
+    values: dict[str, Scalar] = {"file_index": timed.file_index, "agent_id": timed.agent_id}
+    if timed.turn_id:
+        values["turn_id"] = timed.turn_id
+    if timed.prompt_id:
+        values["prompt_id"] = timed.prompt_id
+    if timed.message_id:
+        values["message_id"] = timed.message_id
+    if timed.model:
+        values["model"] = timed.model
+    if timed.effort:
+        values["effort"] = timed.effort
+    return values
 
 
 def content_values(timed: TimedRecord) -> dict[str, Scalar | None]:
@@ -243,10 +252,8 @@ def collect_rows(session: Session) -> Rows:
                 case Lifecycle() as lifecycle if lifecycle.name:
                     add(texts, f"lifecycle/{lifecycle.name}", TextRow(timed.timestamp_ns, lifecycle.text, lifecycle.level, content_values(timed)))
                 case UsageSample(usage=usage):
-                    for counter in fields(usage):
-                        value: int | None = getattr(usage, counter.name)
-                        if value is not None:
-                            add(scalars, f"usage/{counter.name}", ScalarRow(timed.timestamp_ns, float(value), provenance(timed)))
+                    for counter_name, value in usage.reported_items():
+                        add(scalars, f"usage/{counter_name}", ScalarRow(timed.timestamp_ns, float(value), provenance(timed)))
                 case ToolCall() as call:
                     add(texts, "tools", tool_call_row(timed, call))
                     n_tool_calls += 1
@@ -263,7 +270,7 @@ def collect_rows(session: Session) -> Rows:
                     add_conversation(timed, text, "inter_agent", agent_id)
                 case Execution() as execution:
                     add(texts, f"executions/{execution.kind}", execution_row(timed, execution))
-    turns: list[Turn] = aggregate_turns(session.main)
+    turns: list[Turn] = aggregate_assigned_turns(session.main, timeline)
     for turn in turns:
         turn_provenance: dict[str, Scalar] = {"turn_id": turn.turn_id, "model": turn.model, "effort": turn.effort, "agent_id": "",
                       "prompt_id": turn.prompt_id, "file_index": turn.file_index}
@@ -277,7 +284,7 @@ def collect_rows(session: Session) -> Rows:
                     "n_tool_calls": turn.n_tool_calls,
                     "n_assistant_messages": turn.n_assistant_messages,
                     "n_images": turn.n_images,
-                    **{key: getattr(turn.usage, key) or 0 for key in TURN_TOKEN_KEYS},
+                    **turn.usage.turn_totals(),
                 },
                 color=ROLE_COLORS["user"],
             ))

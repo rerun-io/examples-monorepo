@@ -1,6 +1,7 @@
 """Provider-neutral events at the parser, turn, and recording boundaries."""
 
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypeAlias
@@ -167,6 +168,44 @@ class Usage:
     cache_creation_1h_tokens: int | None = None
     """Tokens written to the one-hour cache."""
 
+    def reported_items(self) -> tuple[tuple[str, int], ...]:
+        """Return reported (non-None) counters in canonical schema order."""
+        pairs: tuple[tuple[str, int | None], ...] = (
+            ("input_tokens", self.input_tokens),
+            ("output_tokens", self.output_tokens),
+            ("cache_read_tokens", self.cache_read_tokens),
+            ("cache_creation_tokens", self.cache_creation_tokens),
+            ("thinking_tokens", self.thinking_tokens),
+            ("cache_creation_5m_tokens", self.cache_creation_5m_tokens),
+            ("cache_creation_1h_tokens", self.cache_creation_1h_tokens),
+        )
+        return tuple((name, value) for name, value in pairs if value is not None)
+
+    def turn_totals(self) -> dict[str, int]:
+        """Return the five turn-level token totals with absent counters as zero."""
+        return {
+            "input_tokens": self.input_tokens or 0,
+            "output_tokens": self.output_tokens or 0,
+            "cache_read_tokens": self.cache_read_tokens or 0,
+            "cache_creation_tokens": self.cache_creation_tokens or 0,
+            "thinking_tokens": self.thinking_tokens or 0,
+        }
+
+    def add(self, other: "Usage") -> "Usage":
+        """Sum two usage records while keeping absent counters None when neither reports them."""
+        def sum_opt(a: int | None, b: int | None) -> int | None:
+            return None if a is None and b is None else (a or 0) + (b or 0)
+
+        return Usage(
+            input_tokens=sum_opt(self.input_tokens, other.input_tokens),
+            output_tokens=sum_opt(self.output_tokens, other.output_tokens),
+            cache_read_tokens=sum_opt(self.cache_read_tokens, other.cache_read_tokens),
+            cache_creation_tokens=sum_opt(self.cache_creation_tokens, other.cache_creation_tokens),
+            thinking_tokens=sum_opt(self.thinking_tokens, other.thinking_tokens),
+            cache_creation_5m_tokens=sum_opt(self.cache_creation_5m_tokens, other.cache_creation_5m_tokens),
+            cache_creation_1h_tokens=sum_opt(self.cache_creation_1h_tokens, other.cache_creation_1h_tokens),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class UsageSample:
@@ -253,7 +292,26 @@ class Session:
     """Available child labels keyed by the original agent identifier."""
 
 
+def mcp_tool_path(server: str, tool: str) -> str:
+    """Build the canonical `mcp/<server>/<tool>` entity path."""
+    return f"mcp/{server}/{tool}"
+
+
 def tool_path(name: str) -> str:
     """Map a model MCP tool name to its shared server/tool entity path."""
     parts: list[str] = name.split("__", 2)
-    return f"mcp/{parts[1]}/{parts[2]}" if len(parts) == 3 and parts[0] == "mcp" else name
+    return mcp_tool_path(parts[1], parts[2]) if len(parts) == 3 and parts[0] == "mcp" else name
+
+
+def classify_tool(
+    name: str,
+    native_kinds: Mapping[str, ToolKind],
+    *,
+    mcp_prefixes: tuple[str, ...] = ("mcp/", "mcp__"),
+    strip_namespace: bool = False,
+) -> ToolKind:
+    """Map a native or MCP tool name to the shared kind vocabulary."""
+    if mcp_prefixes and name.startswith(mcp_prefixes):
+        return "mcp"
+    lookup: str = name.rsplit(".", 1)[-1] if strip_namespace else name
+    return native_kinds.get(lookup, "other")
