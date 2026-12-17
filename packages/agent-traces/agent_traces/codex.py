@@ -353,15 +353,18 @@ def inline_image(part: cr.Content) -> ev.Image | None:
     return ev.Image(blob, header[5:-7])
 
 
-def emit(facts: RolloutFacts) -> Emission:
+def emit(facts: RolloutFacts, *, seen_responses: set[str] | None = None,
+         seen_legacy: set[tuple[str, ev.Usage]] | None = None) -> Emission:
     """Emit once from complete facts, with usage and reasoning decisions settled."""
     skipped: Counter[str] = facts.skipped.copy()
     events: list[ev.TimedRecord] = []
-    seen_responses: set[str] = set()
+    if seen_responses is None:
+        seen_responses = set()
     seen_instructions: set[str] = set()
     seen_executions: set[str] = set()
     seen_tools: set[tuple[str, str]] = set()
-    seen_legacy: set[tuple[str, ev.Usage]] = set()
+    if seen_legacy is None:
+        seen_legacy = set()
     reasoning: dict[str, Iterator[str]] = {owner: iter(texts) for owner, texts in facts.reasoning_texts.items()}
     native_reasoning: Counter[str] = Counter(entry.turn_id for entry in facts.records
         if isinstance(entry.source.payload, cr.ItemCompleted)
@@ -639,6 +642,8 @@ def parse_rollout_inventory(inputs: tuple[Path, ...], index: dict[Path, cr.Sessi
     omitted: Counter[str] = Counter()
     extra_inputs: dict[str, str] = {}
     image_cache: dict[str, ev.Image | None] = {}
+    seen_responses: set[str] = set()
+    legacy_by_thread: dict[str, set[tuple[str, ev.Usage]]] = {}
     models: set[str] = set()
     versions: set[str] = set()
     for path in inputs:
@@ -649,7 +654,10 @@ def parse_rollout_inventory(inputs: tuple[Path, ...], index: dict[Path, cr.Sessi
             if path in failed:
                 raise ValueError(failed[path])
         facts: RolloutFacts = collect(path, index[path], image_cache)
-        emitted: Emission = emit(facts)
+        fork_origin: str = facts.meta.forked_from_id or ""
+        thread_legacy: set[tuple[str, ev.Usage]] = set(legacy_by_thread.get(fork_origin, ()))
+        emitted: Emission = emit(facts, seen_responses=seen_responses, seen_legacy=thread_legacy)
+        legacy_by_thread[facts.meta.thread_id] = thread_legacy
         for child_thread, call_id in facts.spawned_children.items():
             spawn_calls.setdefault(child_thread, call_id)
         if path == inputs[0]:
@@ -682,8 +690,10 @@ def parse_rollout_inventory(inputs: tuple[Path, ...], index: dict[Path, cr.Sessi
         properties={
             "cwd": meta.cwd, "git_branch": meta.git.branch if meta.git else "", "provider": meta.model_provider or "", "originator": meta.originator,
             "thread_source": meta.thread_source, "forked_from": meta.forked_from_id or "", "parent_thread": meta.parent_thread_id or "",
-            "total_input_tokens": usage_counters(total).input_tokens if total else None,
-            "total_cache_read_tokens": total.cached_input_tokens if total else None, "total_output_tokens": total.output_tokens if total else None, "total_cost_usd": None,
+            "main_total_input_tokens": usage_counters(total).input_tokens if total else None,
+            "main_total_cache_read_tokens": total.cached_input_tokens if total else None,
+            "main_total_output_tokens": total.output_tokens if total else None,
+            "total_cost_usd": None,
             "models": ",".join(sorted(models)), "cli_versions": ",".join(sorted(versions)),
         },
     )

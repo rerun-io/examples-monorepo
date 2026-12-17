@@ -413,7 +413,7 @@ def collect_rows(session: Session) -> Rows:
         "n_images": sum(len(batch) for batch in images.values()),
     }
     for total_key, total_value in derived_totals.items():
-        if total_value is not None and properties.get(total_key) is None:
+        if total_value is not None:
             properties[total_key] = total_value
     name: str = f"{session.agent} {session.session_id[:8]} {session.properties.get('title') or session.properties.get('cwd', '')}"
     return Rows(session.session_id, name, texts, documents, scalar_series, images, properties, dict(session.skipped), agents)

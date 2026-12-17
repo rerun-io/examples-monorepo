@@ -131,6 +131,7 @@ def test_streamed_parts_other_messages_and_children(db: OpencodeDb, tmp_path: Pa
     assert events.Lifecycle("agent_switched", "build -> plan") in payloads
     assert session.skipped == {"unknown_message:future-kind": 1}
     assert list(session.subagents) == ["ses_child"]
+    assert session.properties["total_cost_usd"] == 1.0
     tables = read_entities(write_session_rrd(session, tmp_path / "out.rrd").path)
     assert agent_rows(tables["/conversation/user"], "ses_child")["TextLog:text"].to_pylist() == [["[a0] sub task"]]
 
