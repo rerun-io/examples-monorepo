@@ -17,13 +17,6 @@ private func flagValue(_ args: [String], _ flag: String) -> String? {
     return args[i + 1]
 }
 
-private func normalizeRerunUrl(_ raw: String, suffix: String = "") -> String {
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmed.isEmpty { return "" }
-    if trimmed.contains("://") { return trimmed }
-    return "rerun+http://\(trimmed)\(suffix)"
-}
-
 /// Top-bar controller for both modes:
 /// 1. Live: iPad rear wide camera + CoreMotion 100 Hz IMU, slam-rs only or side by side with ARKit.
 /// 2. Catalog: direct rerun+http streaming of any exoego:v2 segment (EuRoC stereo, ARKitScenes mono, or custom).
@@ -121,32 +114,29 @@ final class RunModel: ObservableObject {
     }
 
     private func startCatalog() {
-        let url = normalizeRerunUrl(catalogHost)
+        let url = SlamConfig.normalizeRerunUrl(catalogHost)
         guard !url.isEmpty else {
             line = "error: set catalog host in Settings or -catalog"
             return
         }
-        var cat: [String: Any] = [
-            "url": url,
-            "dataset": dataset,
-            "segment": segment,
-            "downscale": max(1, downscale),
-        ]
-        let camList = cameras.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        if !camList.isEmpty { cat["cameras"] = camList }
-        let noiseVals = imuNoise.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
-        if noiseVals.count == 4 { cat["imu_noise"] = noiseVals }
-        if let shift = imuTimeShiftNs { cat["imu_time_shift_ns"] = shift }
-
+        let cat = SlamCatalogConfig(
+            url: url,
+            dataset: dataset,
+            segment: segment,
+            downscale: downscale,
+            cameras: SlamConfig.parseCSVStrings(cameras),
+            imuNoise: SlamConfig.parseImuNoise(imuNoise),
+            imuTimeShiftNs: imuTimeShiftNs
+        )
         var req: [String: Any] = [
-            "catalog": cat,
+            "catalog": cat.toJSON(),
             "backend": backend,
             "threads": max(1, threads),
         ]
         if !configName.isEmpty { req["config"] = configName }
         if let p = paceFps { req["pace_fps"] = p }
         if let m = maxFrames { req["max_frames"] = m }
-        let ext = normalizeRerunUrl(externalViewerHost, suffix: "/proxy")
+        let ext = SlamConfig.normalizeRerunUrl(externalViewerHost, suffix: "/proxy")
         if !ext.isEmpty { req["external_viewer_url"] = ext }
 
         guard let data = try? JSONSerialization.data(withJSONObject: req),
@@ -178,7 +168,7 @@ final class RunModel: ObservableObject {
             "backend": backend,
             "threads": max(1, threads),
         ]
-        let ext = normalizeRerunUrl(externalViewerHost, suffix: "/proxy")
+        let ext = SlamConfig.normalizeRerunUrl(externalViewerHost, suffix: "/proxy")
         if !ext.isEmpty { req["external_viewer_url"] = ext }
         guard let data = try? JSONSerialization.data(withJSONObject: req),
               let json = String(data: data, encoding: .utf8) else {
