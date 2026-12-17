@@ -13,7 +13,7 @@ use rerun::{
 };
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     path::Path,
     sync::{Arc, mpsc},
 };
@@ -415,36 +415,48 @@ pub fn write_grid<P: Into<Pixels> + Send + 'static>(
                     .all(|p| p[0].timestamp_ns < p[1].timestamp_ns),
             "missing or duplicate {tag:?} cameras"
         );
-        let mut pending = VecDeque::new();
-        let mut comparisons = vec![];
-        // Keep the GPU busy during compression, but cap queued uncompressed frames.
+        // Bound uncompressed frames and keep Arrow copies off the GPU submission thread.
         let window = (rayon::current_num_threads() + 8).clamp(8, 48);
-        let mut views = views.into_iter();
-        while views.len() != 0 || !pending.is_empty() {
-            while pending.len() < window
-                && let Some(view) = views.next()
-            {
+        let comparisons = std::thread::scope(|scope| -> Result<_> {
+            let (queue, pending) = mpsc::sync_channel::<mpsc::Receiver<Result<Product>>>(window);
+            let (depth, triage, means) = (&depth.rec, &triage.rec, &mut means);
+            let writer = scope.spawn(move || -> Result<_> {
+                let mut comparisons = vec![];
+                let mut pending = pending.into_iter();
+                loop {
+                    let mut batch = vec![];
+                    for rx in pending.by_ref().take(8) {
+                        batch.push(rx.recv()??);
+                    }
+                    if batch.is_empty() {
+                        return Ok(comparisons);
+                    }
+                    send_batch(depth, triage, tag, &mut batch)?;
+                    for p in batch {
+                        comparisons.push(p.comparison);
+                        if let Some(errors) = p.errors {
+                            means.push(errors.means);
+                        }
+                    }
+                }
+            });
+            for view in views {
                 let pixels = render(view)?;
                 let (tx, rx) = mpsc::sync_channel(1);
+                if queue.send(rx).is_err() {
+                    break;
+                }
                 let c = view.clone();
                 let refs = refs.clone();
                 rayon::spawn(move || {
                     let _ = tx.send(encode(&c, pixels.into(), &refs));
                 });
-                pending.push_back(rx);
             }
-            let mut batch = vec![];
-            for rx in pending.drain(..pending.len().min(8)) {
-                batch.push(rx.recv()??);
-            }
-            send_batch(&depth.rec, &triage.rec, tag, &mut batch)?;
-            for p in batch {
-                comparisons.push(p.comparison);
-                if let Some(errors) = p.errors {
-                    means.push(errors.means);
-                }
-            }
-        }
+            drop(queue);
+            writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("grid writer panicked"))?
+        })?;
         let count = if tag == CameraTag::Wide {
             refs.wide.len()
         } else {
