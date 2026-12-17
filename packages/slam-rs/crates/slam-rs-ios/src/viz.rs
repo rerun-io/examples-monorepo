@@ -14,6 +14,9 @@ use slam_rs::viz_colors::{
 };
 use std::path::Path;
 
+/// Without a source `VideoStream`, every 2nd frame logs the raw luma `Image`, which keeps the 3D frustum
+/// image responsive while staying well within iOS viewer memory.
+const IMAGE_EVERY: usize = 2;
 /// Trajectory strip and accumulated 3D map landmarks refresh every 10 frames.
 const MAP_EVERY: usize = 10;
 /// Cap accumulated map landmarks so long runs stay bounded in memory.
@@ -22,6 +25,7 @@ const MAX_MAP_LANDMARKS: usize = 8_000;
 pub mod paths {
     pub use crate::layers::{CAMERA, PINHOLE, RIG, TIMELINE, TRACKS, VIDEO};
     pub const WORLD: &str = "/world";
+    pub const IMAGE: &str = "/world/rig_00/cam_00/pinhole/image";
     pub const GYRO: &str = "/world/rig_00/imu_00/gyro";
     pub const ACCEL: &str = "/world/rig_00/imu_00/accel";
     pub const SLAM_TRAJECTORY: &str = "/world/runs/slam_rs/trajectory";
@@ -114,8 +118,6 @@ pub struct FrameEvent<'a> {
     pub track_ms: f64,
     pub world_from_rig: Option<(i64, [f64; 7])>,
     pub vio: &'a Vio<f32>,
-    /// Scale from SLAM luma coordinates to the viewer's pinhole/video pixel coordinates.
-    pub track_scale: f32,
 }
 
 pub struct Viz {
@@ -124,6 +126,10 @@ pub struct Viz {
     trajectory: Vec<[f32; 3]>,
     landmarks: std::collections::HashMap<u64, [f32; 3]>,
     obs_colors: ObservationColors,
+    /// Whether the source `VideoStream` is forwarded on [`paths::VIDEO`] (else raw luma goes to [`paths::IMAGE`]).
+    video: bool,
+    /// Scale from SLAM luma coordinates to the pinhole/video pixel coordinates (the track's downscale).
+    track_scale: f32,
 }
 
 impl Viz {
@@ -163,6 +169,8 @@ impl Viz {
             trajectory: Vec::new(),
             landmarks: std::collections::HashMap::new(),
             obs_colors: ObservationColors::default(),
+            video: false,
+            track_scale: 1.0,
         })
     }
 
@@ -171,11 +179,15 @@ impl Viz {
         self.t0_ns = Some(t0_ns);
     }
 
+    /// Log the static camera and, when `video` is given, the `VideoStream` codec; later frames then put
+    /// tracks in video pixel coordinates and skip the raw luma `Image`.
     pub fn camera(
-        &self,
+        &mut self,
         camera: &CameraModel,
-        video_codec: Option<ReplayVideoCodec>,
+        video: Option<&ReplayVideoTrack>,
     ) -> Result<(), String> {
+        self.video = video.is_some();
+        self.track_scale = video.map_or(1.0, |v| v.downscale.max(1) as f32);
         let fail = |e: rerun::RecordingStreamError| format!("rerun log: {e}");
         self.rec
             .log_static(paths::WORLD, &rerun::ViewCoordinates::RIGHT_HAND_Z_UP())
@@ -197,9 +209,9 @@ impl Viz {
                 .with_image_plane_distance(IMAGE_PLANE_DISTANCE_M),
             )
             .map_err(fail)?;
-        if let Some(codec) = video_codec {
+        if let Some(track) = video {
             self.rec
-                .log_static(paths::VIDEO, &rerun::VideoStream::new(to_rerun_codec(codec)))
+                .log_static(paths::VIDEO, &rerun::VideoStream::new(to_rerun_codec(track.codec)))
                 .map_err(fail)?;
         }
         self.rec
@@ -217,12 +229,7 @@ impl Viz {
     }
 
     /// Forward one original compressed `VideoStream` sample at full frame rate on `paths::VIDEO`.
-    pub fn video_sample(
-        &mut self,
-        t_ns: i64,
-        sample: &[u8],
-        is_keyframe: bool,
-    ) -> Result<(), String> {
+    pub fn video_sample(&mut self, t_ns: i64, sample: &[u8]) -> Result<(), String> {
         if sample.is_empty() {
             return Ok(());
         }
@@ -230,16 +237,11 @@ impl Viz {
         let t0 = *self.t0_ns.get_or_insert(t_ns);
         self.rec.reset_time();
         self.rec
-            .set_time(
-                paths::TIMELINE,
-                std::time::Duration::from_nanos((t_ns - t0).max(0) as u64),
-            );
+            .set_duration_secs(paths::TIMELINE, (t_ns - t0).max(0) as f64 * 1e-9);
         self.rec
             .log(
                 paths::VIDEO,
-                &rerun::VideoStream::update_fields()
-                    .with_sample(sample.to_vec())
-                    .with_is_keyframe(is_keyframe),
+                &rerun::VideoStream::update_fields().with_sample(sample.to_vec()),
             )
             .map_err(fail)
     }
@@ -305,7 +307,15 @@ impl Viz {
             .cameras
             .first()
             .map(|kpts| self.obs_colors.observe_flow_camera(kpts, &color_img, [1.0, 1.0]));
-        let scale = event.track_scale;
+        if !self.video && event.index.is_multiple_of(IMAGE_EVERY) {
+            self.rec
+                .log(
+                    paths::IMAGE,
+                    &rerun::Image::from_l8(event.gray.to_vec(), [w as u32, h as u32]),
+                )
+                .map_err(fail)?;
+        }
+        let scale = self.track_scale;
         let tracks = event
             .vio
             .frontend()
@@ -316,11 +326,7 @@ impl Viz {
                 (0..keypoints.ids.len())
                     .map(|slot| {
                         let warp: [f32; 6] = keypoints.transforms.coefficients(slot);
-                        if (scale - 1.0).abs() < 1e-6 {
-                            [warp[4], warp[5]]
-                        } else {
-                            [(warp[4] + 0.5) * scale - 0.5, (warp[5] + 0.5) * scale - 0.5]
-                        }
+                        [(warp[4] + 0.5) * scale - 0.5, (warp[5] + 0.5) * scale - 0.5]
                     })
                     .collect::<Vec<_>>()
             });
@@ -458,6 +464,8 @@ mod tests {
             trajectory: Vec::new(),
             landmarks: std::collections::HashMap::new(),
             obs_colors: ObservationColors::default(),
+            video: false,
+            track_scale: 1.0,
         };
         let text = r#"{"value0":{"T_imu_cam":[{"px":0,"py":0,"pz":0,"qx":0,"qy":0,"qz":0,"qw":1}],
             "intrinsics":[{"camera_type":"pinhole","intrinsics":{"fx":500,"fy":500,"cx":320,"cy":240}}],
@@ -468,10 +476,16 @@ mod tests {
             "cam_time_offset_ns":0}}"#;
         let calib = Calibration::from_json_str(text).unwrap();
         let camera = CameraModel::from_calibration(&calib).unwrap();
-        viz.camera(&camera, Some(ReplayVideoCodec::H264)).unwrap();
-        viz.video_sample(1_000, &[0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88], true)
+        let track = ReplayVideoTrack {
+            codec: ReplayVideoCodec::H264,
+            resolution_wh: [640, 480],
+            downscale: 1,
+            packets: Vec::new(),
+        };
+        viz.camera(&camera, Some(&track)).unwrap();
+        viz.video_sample(1_000, &[0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88])
             .unwrap();
-        viz.video_sample(34_333_333, &[0, 0, 0, 1, 0x41, 0x9A], false)
+        viz.video_sample(34_333_333, &[0, 0, 0, 1, 0x41, 0x9A])
             .unwrap();
         viz.summary("done");
         let decoder = re_log_encoding::Decoder::decode_eager(std::io::BufReader::new(

@@ -3,8 +3,10 @@
 mod extrinsics;
 mod reanchor;
 mod summary;
+mod video;
 
 pub use extrinsics::read_frame_extrinsics;
+pub use video::{ReplayVideoCodec, ReplayVideoPacket, ReplayVideoTrack};
 use reanchor::PosePublisher;
 pub use reanchor::PublishedPoses;
 #[cfg(feature = "backend")]
@@ -316,37 +318,6 @@ impl PixelSource {
             }
         }
     }
-}
-
-/// Compressed video codec carried on [`ReplayVideoTrack`] without coupling `slam-rs` core to `rerun`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum ReplayVideoCodec {
-    H264,
-    H265,
-    Av1,
-}
-
-/// One compressed video sample in decode/timestamp order from an `exoego:v2` `VideoStream`.
-#[derive(Debug, Clone)]
-pub struct ReplayVideoPacket {
-    /// Sample timestamp on the replay timeline (nanoseconds, matching [`Clip::frame_t_ns`]).
-    pub t_ns: i64,
-    /// Compressed Annex B (H.264/H.265) or low-overhead OBU (AV1) access unit bytes (zero-copy `Bytes`).
-    pub data: Bytes,
-    /// Whether this access unit is a random-access keyframe (IDR / IRAP / AV1 sequence header).
-    pub is_keyframe: bool,
-}
-
-/// Original compressed `VideoStream` track for one camera alongside decoded SLAM luma pixels.
-#[derive(Debug, Clone)]
-pub struct ReplayVideoTrack {
-    pub codec: ReplayVideoCodec,
-    /// Native encoded video resolution `[width, height]` before any SLAM `downscale`.
-    pub resolution_wh: [u32; 2],
-    /// Downscale factor applied between this track and [`Clip::resolution_wh`].
-    pub downscale: u32,
-    /// Compressed packets in decode/timestamp order covering the replay window.
-    pub packets: Vec<ReplayVideoPacket>,
 }
 
 /// Fully prepared inputs; neither loader does any work inside the replay clock.

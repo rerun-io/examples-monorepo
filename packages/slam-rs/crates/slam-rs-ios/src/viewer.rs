@@ -140,7 +140,7 @@ fn set_catalog_status(update: impl FnOnce(&mut CatalogRunStatus)) {
 
 #[allow(clippy::too_many_arguments)]
 fn run_visual_replay(
-    input: ReplayInput,
+    mut input: ReplayInput,
     config_file: &Path,
     backend_str: &str,
     threads: usize,
@@ -155,7 +155,7 @@ fn run_visual_replay(
     let backend: Backend =
         select_backend(backend_req).map_err(|e| format!("--backend {backend_str}: {e}"))?;
     let adapter = crate::adapter_name(backend);
-    let video_track = input.video_tracks.first().cloned();
+    let video_track = std::mem::take(&mut input.video_tracks).into_iter().next();
     let camera_model =
         CameraModel::from_calibration_for_video(&input.calibration, video_track.as_ref())?;
     let t0 = [
@@ -181,12 +181,11 @@ fn run_visual_replay(
             track.packets.len(),
         );
     }
-    viz.camera(&camera_model, video_track.as_ref().map(|v| v.codec))?;
+    viz.camera(&camera_model, video_track.as_ref())?;
 
     let framesets = input.clip.framesets;
     let cam0_res = input.clip.resolution_wh[0];
     let cam0_len = cam0_res.0 * cam0_res.1;
-    let track_scale = video_track.as_ref().map_or(1.0, |v| v.downscale as f32);
     let imu_for_viz: Vec<(i64, [f64; 3], [f64; 3])> = input
         .imu
         .iter()
@@ -238,7 +237,7 @@ fn run_visual_replay(
                     && track.packets[video_cursor].t_ns <= step.t_ns
                 {
                     let pkt = &track.packets[video_cursor];
-                    if let Err(err) = viz.video_sample(pkt.t_ns, &pkt.data, pkt.is_keyframe) {
+                    if let Err(err) = viz.video_sample(pkt.t_ns, &pkt.data) {
                         log_error = Some(err);
                         PROGRESS.stop.store(true, Ordering::Relaxed);
                         return;
@@ -254,7 +253,6 @@ fn run_visual_replay(
                 track_ms: step.track_ms,
                 world_from_rig: step.pose,
                 vio: step.vio,
-                track_scale,
             }) {
                 log_error = Some(err);
                 PROGRESS.stop.store(true, Ordering::Relaxed);
