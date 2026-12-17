@@ -20,13 +20,16 @@ pub enum NalError {
 
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 
+fn to_vt_codec(codec: VideoCodec) -> kornia_staging_vt::NalCodec {
+    match codec {
+        VideoCodec::H264 => kornia_staging_vt::NalCodec::H264,
+        VideoCodec::H265 => kornia_staging_vt::NalCodec::H265,
+    }
+}
+
 /// The `nal_unit_type` of a NAL: 5 bits for H.264 (ITU-T H.264 section 7.3.1), 6 bits for HEVC (H.265 section 7.3.1.2).
 pub fn nal_type(codec: VideoCodec, nal: &[u8]) -> u8 {
-    let first = nal.first().copied().unwrap_or(0);
-    match codec {
-        VideoCodec::H264 => first & 0x1f,
-        VideoCodec::H265 => (first >> 1) & 0x3f,
-    }
+    kornia_staging_vt::nal::nal_type(to_vt_codec(codec), nal)
 }
 
 /// Whether a NAL type starts a picture a decoder can begin at: an IDR slice (H.264 type 5) or an IRAP (HEVC 16-23).
@@ -39,82 +42,23 @@ fn is_random_access(codec: VideoCodec, t: u8) -> bool {
 
 /// The access-unit-delimiter NAL type of a codec.
 fn aud(codec: VideoCodec) -> u8 {
-    match codec {
-        VideoCodec::H264 => 9,
-        VideoCodec::H265 => 35,
-    }
-}
-
-/// Whether a NAL type is an out-of-band parameter set (H.264 SPS/PPS, HEVC VPS/SPS/PPS).
-fn is_parameter_set(codec: VideoCodec, t: u8) -> bool {
-    match codec {
-        VideoCodec::H264 => matches!(t, 7 | 8),
-        VideoCodec::H265 => matches!(t, 32..=34),
-    }
+    kornia_staging_vt::nal::aud_type(to_vt_codec(codec))
 }
 
 /// Split an Annex-B bitstream (`00 00 01` or `00 00 00 1` start codes) into non-empty NAL slices.
 pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
-    let mut nals = Vec::new();
-    let mut prev_payload: Option<usize> = None;
-    let mut i = 0usize;
-    while i + 3 <= data.len() {
-        let sc_len = if data[i] == 0 && data[i + 1] == 0 {
-            if data[i + 2] == 1 {
-                Some(3)
-            } else if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                Some(4)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(len) = sc_len {
-            if let Some(start) = prev_payload {
-                if start < i {
-                    nals.push(&data[start..i]);
-                }
-            }
-            prev_payload = Some(i + len);
-            i += len;
-        } else {
-            i += 1;
-        }
-    }
-    if let Some(start) = prev_payload {
-        if start < data.len() {
-            nals.push(&data[start..]);
-        }
-    }
-    nals
+    kornia_staging_vt::nal::split_annex_b(data)
 }
 
 /// Extract H.264 SPS/PPS or H.265 VPS/SPS/PPS parameter sets from an Annex-B access unit.
 pub fn extract_param_sets(codec: VideoCodec, data: &[u8]) -> Vec<&[u8]> {
-    split_annex_b(data)
-        .into_iter()
-        .filter(|nal| is_parameter_set(codec, nal_type(codec, nal)))
-        .collect()
+    kornia_staging_vt::nal::extract_param_sets(to_vt_codec(codec), data)
 }
 
 /// Convert an Annex-B access unit into 4-byte big-endian length-prefixed AVCC/HVCC framing,
 /// dropping parameter sets and access-unit delimiters.
 pub fn annex_b_to_length_prefixed(codec: VideoCodec, data: &[u8]) -> Vec<u8> {
-    let aud_type = aud(codec);
-    let mut out = Vec::with_capacity(data.len() + 16);
-    for nal in split_annex_b(data) {
-        let t = nal_type(codec, nal);
-        if is_parameter_set(codec, t) || t == aud_type {
-            continue;
-        }
-        let Ok(len) = u32::try_from(nal.len()) else {
-            continue;
-        };
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(nal);
-    }
-    out
+    kornia_staging_vt::nal::annex_b_to_length_prefixed(to_vt_codec(codec), data)
 }
 
 /// Convert one length-prefixed H.264 or HEVC sample into an Annex B access unit, appended to `out`.
@@ -337,7 +281,10 @@ mod tests {
         h264.extend_from_slice(&[0, 0, 1, 0x68, 0xce, 0x38, 0x80]);
         h264.extend_from_slice(&[0, 0, 0, 1, 0x65, 0xaa, 0xbb]);
         let params = extract_param_sets(VideoCodec::H264, &h264);
-        assert_eq!(params, vec![&[0x67, 0x42, 0x00, 0x1e][..], &[0x68, 0xce, 0x38, 0x80][..]]);
+        assert_eq!(
+            params,
+            vec![&[0x67, 0x42, 0x00, 0x1e][..], &[0x68, 0xce, 0x38, 0x80][..]]
+        );
         assert_eq!(
             annex_b_to_length_prefixed(VideoCodec::H264, &h264),
             vec![0, 0, 0, 3, 0x65, 0xaa, 0xbb]

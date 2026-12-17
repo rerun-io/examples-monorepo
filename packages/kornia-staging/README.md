@@ -31,6 +31,7 @@ Module paths mirror the destination module paths.
 | kornia-staging-3d | kornia-rs / kornia-3d |
 | kornia-staging-algebra | kornia-rs / kornia-algebra |
 | kornia-staging-io | kornia-rs / kornia-io |
+| kornia-staging-vt | kornia-rs / kornia-io (shared Apple VideoToolbox format + session crate) |
 | kornia-staging-sensors | kornia-slam / kornia-sensors |
 | kornia-staging-slam | kornia-slam |
 | kornia-staging-sensor-iio | sensor-rt / proposed sensor-iio |
