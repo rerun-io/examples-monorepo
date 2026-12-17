@@ -12,7 +12,7 @@ import torch
 from arkitscenes_download.cells import component_instance as _single_instance  # noqa: F401  # re-exported
 from arkitscenes_download.paths import CATALOG_NAME, TIMELINE
 from arkitscenes_download.timestamps import TimedeltaNs, match_exact_timestamps, table_timestamps  # noqa: F401  # re-exported
-from datafusion import col
+from datafusion import DataFrame, col
 from jaxtyping import Float32, Int64, UInt8
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry, DatasetSelection, OnDuplicateSegmentLayer, RegistrationOperation
@@ -123,11 +123,12 @@ class SegmentReader:
         """Return the unique segment-table row, loading and caching it on first use."""
         if self._cached_row is not None:
             return self._cached_row
-        segment_table: pa.Table = pa.Table.from_batches(self.dataset.segment_table().collect())
-        rows: list[dict[str, Any]] = segment_table.to_pylist()
-        matching_rows: list[dict[str, Any]] = [row for row in rows if str(row["rerun_segment_id"]) == self.video_id]
+        segment_table: DataFrame = self.dataset.segment_table()
+        batches: list[pa.RecordBatch] = segment_table.filter(col("rerun_segment_id") == self.video_id).collect()
+        matching_rows: list[dict[str, Any]] = [row for batch in batches for row in batch.to_pylist()]
         if not matching_rows:
-            available_ids: list[str] = [str(row["rerun_segment_id"]) for row in rows]
+            ids: pa.Table = segment_table.select("rerun_segment_id").to_arrow_table()
+            available_ids: list[str] = [str(value) for value in ids.column("rerun_segment_id").to_pylist()]
             raise SystemExit(f"video id {self.video_id!r} is absent; available ids: {', '.join(available_ids)}")
         if len(matching_rows) != 1:
             raise SystemExit(f"catalog dataset has {len(matching_rows)} rows for segment {self.video_id!r}")

@@ -6,6 +6,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 import torch
+from datafusion import DataFrame, Expr, SessionContext
 from jaxtyping import UInt8
 
 pytest.importorskip("rerun.catalog", reason="requires the rerun.catalog dependency in this environment")
@@ -19,17 +20,29 @@ from torch import Tensor
 from gauss_surf.catalog import SegmentReader
 
 
-class _CollectedSegmentTable:
+class _CollectedSegmentTable(DataFrame):
     """Minimal catalog segment-table query used by reader tests."""
 
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self._table: pa.Table = pa.Table.from_pylist(rows)
         self.collect_count: int = 0
 
+        self.query: DataFrame = SessionContext().from_arrow(self._table)
+        self.materialized_rows: int = 0
+
+    def filter(self, predicate: Expr) -> "_CollectedSegmentTable":
+        self.query = self.query.filter(predicate)
+        return self
+
+    def select(self, name: str) -> DataFrame:
+        return SessionContext().from_arrow(self._table).select(name)
+
     def collect(self) -> list[pa.RecordBatch]:
         """Return Arrow batches and record how often the table was read."""
         self.collect_count += 1
-        return self._table.to_batches()
+        batches: list[pa.RecordBatch] = self.query.collect()
+        self.materialized_rows += sum(batch.num_rows for batch in batches)
+        return batches
 
 
 class _Dataset(DatasetEntry):
@@ -164,3 +177,11 @@ def test_decode_frames_of_no_timestamps_opens_nothing(monkeypatch: pytest.Monkey
 
     assert list(reader.decode_frames("video/wide", np.empty(0, dtype="timedelta64[ns]"), device=torch.device("cpu"))) == []
     assert opened == []
+
+
+def test_segment_reader_materializes_only_the_requested_segment() -> None:
+    dataset: _Dataset = _Dataset([_row(), {**_row(), "rerun_segment_id": "segment-b"}])
+    reader: SegmentReader = SegmentReader(dataset, "segment-b")
+
+    assert reader.row()["rerun_segment_id"] == "segment-b"
+    assert dataset.table.materialized_rows == 1
