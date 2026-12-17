@@ -505,7 +505,14 @@ impl IncrementalTrainer {
             refiner.step_optimizer(&mut grads, self.config.lr_pose_opt);
         }
         timer.lap(&self.device, &mut self.stage_accum.ppisp_opt_s)?;
-        if schedule.packed_adam || schedule.flush_every != 0 || schedule.progressive_sh {
+        let relocate = schedule.relocate_every != 0
+            && (self.steps + 1).is_multiple_of(schedule.relocate_every);
+        let mut importance = None;
+        if schedule.packed_adam
+            || schedule.flush_every != 0
+            || schedule.progressive_sh
+            || schedule.relocate_every != 0
+        {
             let (mean, shape, sh_lr, opacity_lr) = if self.config.schedule.fast_converge {
                 self.config.schedule.rates(progress)
             } else {
@@ -522,10 +529,13 @@ impl IncrementalTrainer {
                 s.grad_remove(&mut grads).unwrap(),
                 o.grad_remove(&mut grads).unwrap(),
             );
+            if relocate {
+                importance = Some(gradients.0.clone());
+            }
             let options = crate::splat_adam::Options {
                 packed: self.config.schedule.packed_adam,
                 flush_every: self.config.schedule.flush_every,
-                flush: self.config.max_steps == Some(self.steps + 1),
+                flush: relocate || self.config.max_steps == Some(self.steps + 1),
                 active_sh_channels: active * 3,
             };
             let (t, s, o) = map.fast_adam.step(
@@ -572,6 +582,10 @@ impl IncrementalTrainer {
             map.opacity.put(&mut diff.raw_opacities, time, opacity);
         }
         map.splats = diff.valid();
+        if let Some(grad) = importance {
+            Box::pin(map.relocate(grad, self.config.max_gaussians)).await?;
+            self.occupancy = None;
+        }
         timer.lap(&self.device, &mut self.stage_accum.splat_opt_s)?;
         let elapsed = start.elapsed();
         if self.config.profile_stages {

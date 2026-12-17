@@ -250,6 +250,7 @@ async fn progressive_training_runs_through_all_levels() -> Result<()> {
     let cfg = IncrementalConfig {
         schedule: crate::fast_schedule::FastSchedule {
             packed_adam: true,
+            relocate_every: 2,
             flush_every: 4,
             short_loss: true,
             progressive_resolution: true,

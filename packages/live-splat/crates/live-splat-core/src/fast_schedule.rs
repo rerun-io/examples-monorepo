@@ -43,6 +43,9 @@ pub struct FastSchedule {
     /// Raise resolution at the first two SH milestones.
     #[arg(long)]
     pub progressive_resolution: bool,
+    /// Reuse low-opacity rows for high-gradient parents every N updates (zero disables).
+    #[arg(long, default_value_t = 0)]
+    pub relocate_every: usize,
 }
 
 impl FastSchedule {
@@ -71,7 +74,10 @@ impl FastSchedule {
         live_progress: Option<f32>,
         prune: bool,
     ) -> usize {
-        if prune && !(self.fast_converge && live_progress.is_some_and(|t| t >= 0.8)) {
+        if self.relocate_every == 0
+            && prune
+            && !(self.fast_converge && live_progress.is_some_and(|t| t >= 0.8))
+        {
             budget + budget / 20
         } else {
             budget
@@ -146,6 +152,11 @@ mod tests {
 
     #[test]
     fn late_live_admissions_fill_gaps_without_replacing_trained_rows() {
+        let fixed = FastSchedule {
+            relocate_every: 10,
+            ..Default::default()
+        };
+        assert_eq!(fixed.seed_budget(1000, None, true), 1000);
         let fast = preset();
         assert_eq!(fast.seed_budget(1000, Some(0.), true), 1050);
         assert_eq!(fast.seed_budget(1000, None, true), 1050);

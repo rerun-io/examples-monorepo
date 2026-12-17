@@ -84,7 +84,11 @@ impl IncrementalTrainer {
                 anchor_id: 0,
             }
         };
-        let warmup_n = self.config.max_gaussians.clamp(512, 100_000);
+        let warmup_n = if self.config.schedule.relocate_every > 0 {
+            self.config.max_gaussians.min(100_000)
+        } else {
+            self.config.max_gaussians.clamp(512, 100_000)
+        };
         let mut seeded = warmup_n.min(4_096);
         Map::append(
             &mut self.map,

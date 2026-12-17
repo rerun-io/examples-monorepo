@@ -16,6 +16,7 @@ pub mod map;
 pub mod metrics;
 pub mod pose_opt;
 pub mod ppisp;
+mod refine;
 pub mod render_budget;
 pub mod render_layer;
 pub mod rerun_log;
