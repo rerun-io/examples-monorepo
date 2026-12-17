@@ -4,8 +4,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <errno.h>
+#include <fcntl.h>
 #include <fstream>
 #include <stdexcept>
+#include <unistd.h>
 #include <vector>
 
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
@@ -15,6 +19,11 @@ inline void require(bool condition, const char *msg) {
         throw std::runtime_error(msg);
     }
 }
+inline int64_t now(clockid_t clock = CLOCK_MONOTONIC) {
+    timespec t;
+    clock_gettime(clock, &t);
+    return int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+}
 template <class T> T field(const uint8_t *buf, int off) {
     T v;
     std::memcpy(&v, buf + off, sizeof v);
@@ -23,6 +32,8 @@ template <class T> T field(const uint8_t *buf, int off) {
 struct Calib {
     int w, h;
     double fx, baseline;
+    // Rectified left intrinsics. Zero when the source does not carry them.
+    double fy = 0, cx = 0, cy = 0;
     int pixels() const {
         require(w > 0 && h > 0 && w <= 8192 && h <= 8192 && std::isfinite(fx) && fx > 0 &&
                     std::isfinite(baseline) && baseline > 0,
@@ -35,39 +46,6 @@ struct Pair {
     uint64_t timestamp = 0;
     explicit Pair(int n) : eye{Bytes(n), Bytes(n)} {}
 };
-struct Clip {
-    std::ifstream file;
-    Calib c;
-    explicit Clip(const char *path) : file(path, std::ios::binary) {
-        uint8_t b[72];
-        read(b, sizeof b);
-        require(!memcmp(b, "K1CLIP01", 8), "invalid clip magic");
-        c = {field<int32_t>(b, 8), field<int32_t>(b, 12), field<double>(b, 16), field<double>(b, 48)};
-        c.pixels();
-    }
-    void read(uint8_t *p, int n) {
-        require(bool(file.read(reinterpret_cast<char *>(p), n)), "cannot read clip or truncated record");
-    }
-    bool next(Pair &p) {
-        char tag;
-        uint8_t b[56];
-        while (file.get(tag)) {
-            if (tag == 'I') {
-                read(b, 56);
-                continue;
-            }
-            require(tag == 'F', "bad clip tag");
-            read(b, 8);
-            p.timestamp = field<uint64_t>(b, 0);
-            for (auto &eye : p.eye) {
-                read(eye.data(), c.pixels());
-            }
-            return true;
-        }
-        require(file.eof(), "clip read error");
-        return false;
-    }
-};
 
 inline int calib_size(const uint8_t *header) {
     auto n = field<uint32_t>(header, 4);
@@ -77,7 +55,8 @@ inline int calib_size(const uint8_t *header) {
 inline Calib parse_calib(const Bytes &payload) {
     require(payload.size() >= 490, "short calibration");
     auto b = payload.data();
-    Calib c{field<uint16_t>(b, 318), field<uint16_t>(b, 320), field<double>(b, 322), field<double>(b, 354)};
+    Calib c{field<uint16_t>(b, 318), field<uint16_t>(b, 320), field<double>(b, 322), field<double>(b, 354),
+            field<double>(b, 330),   field<double>(b, 338),   field<double>(b, 346)};
     require(!(c.w % 2 || c.h % 2) && c.pixels() <= 4096 * 2160, "invalid NV12 dimensions");
     return c;
 }
@@ -86,15 +65,23 @@ struct FrameHeader {
     uint32_t id;
     uint64_t timestamp;
     uint32_t length;
-    FrameHeader(const uint8_t *b, Calib c)
+    FrameHeader(const uint8_t *b, Calib c, bool allowLuma = false)
         : channel(b[4]), id(field<uint32_t>(b, 5)), timestamp(field<uint64_t>(b, 9)),
           length(field<uint32_t>(b, 21)) {
+        uint32_t nv12 = uint32_t(c.pixels() * 3 / 2);
+        uint32_t luma = uint32_t(c.pixels());
         require(field<uint32_t>(b, 0) == 0xc0ffee42 && field<uint16_t>(b, 17) == c.w &&
-                    field<uint16_t>(b, 19) == c.h && length == uint32_t(c.pixels() * 3 / 2),
+                    field<uint16_t>(b, 19) == c.h && (length == nv12 || (allowLuma && length == luma)),
                 "invalid X5 frame");
     }
 };
 
+// Pair time exactly as k1-slam-rs x5_cam.rs computes x5_t_ns:
+// left + (right - left) / 2 with signed division toward zero.
+inline uint64_t pair_time(uint64_t left, uint64_t right) {
+    auto l = int64_t(left), r = int64_t(right);
+    return uint64_t(l + (r - l) / 2);
+}
 struct StereoPairer {
     struct Pending {
         uint64_t t = 0;
@@ -134,7 +121,7 @@ struct StereoPairer {
             s.t = t;
             return false;
         }
-        p.timestamp = std::min(t, match->t) + best / 2;
+        p.timestamp = ch == 0 ? pair_time(t, match->t) : pair_time(match->t, t);
         p.eye[ch].swap(packet);
         p.eye[1 - ch].swap(match->data);
         auto cutoff = std::min(t, match->t);
@@ -147,5 +134,73 @@ struct StereoPairer {
             }
         }
         return true;
+    }
+};
+
+// Reads an X5 wire stream (0xca11b42e calib + 0xc0ffee42 luma or NV12 frames) from any fd
+// (stdin, regular file, or connected socket) and emits matched stereo pairs.
+struct X5StreamSource {
+    int fd = -1;
+    bool ownsFd = false;
+    Calib c{};
+    StereoPairer pairer;
+
+    explicit X5StreamSource(int streamFd, bool takeOwnership = false)
+        : fd(streamFd), ownsFd(takeOwnership), c(readCalib(streamFd, takeOwnership)), pairer(c) {}
+    ~X5StreamSource() {
+        if (ownsFd && fd >= 0) {
+            close(fd);
+        }
+    }
+    X5StreamSource(const X5StreamSource &) = delete;
+    X5StreamSource &operator=(const X5StreamSource &) = delete;
+
+    bool next(Pair &p) {
+        while (true) {
+            uint8_t b[25];
+            size_t got = readSome(fd, b, sizeof b);
+            if (got == 0) {
+                return false;
+            }
+            require(got == sizeof b, "truncated X5 frame header");
+            FrameHeader h(b, c, true);
+            require(readSome(fd, pairer.packet.data(), h.length) == h.length, "truncated X5 frame payload");
+            if (pairer.push(h, p)) {
+                return true;
+            }
+        }
+    }
+
+  private:
+    static size_t readSome(int streamFd, uint8_t *dst, size_t n) {
+        size_t total = 0;
+        while (total < n) {
+            ssize_t r = ::read(streamFd, dst + total, n - total);
+            if (r == 0) {
+                break;
+            }
+            if (r < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                throw std::runtime_error("X5 stream read failed");
+            }
+            total += size_t(r);
+        }
+        return total;
+    }
+    static Calib readCalib(int streamFd, bool closeOnError) {
+        try {
+            uint8_t head[8];
+            require(readSome(streamFd, head, sizeof head) == sizeof head, "truncated X5 calibration header");
+            Bytes payload(calib_size(head));
+            require(readSome(streamFd, payload.data(), payload.size()) == payload.size(), "truncated X5 calibration");
+            return parse_calib(payload);
+        } catch (...) {
+            if (closeOnError && streamFd >= 0) {
+                close(streamFd);
+            }
+            throw;
+        }
     }
 };

@@ -1,84 +1,101 @@
 #pragma once
+#include "depth_stream.hpp"
+#include "mailbox.hpp"
+#include "net.hpp"
 #include "pipeline.hpp"
-#include <arpa/inet.h>
-#include <atomic>
-#include <condition_variable>
-#include <mutex>
-#include <poll.h>
+#include <csignal>
+#include <limits>
+#include <optional>
 #include <thread>
 
-struct Socket {
-    int fd = -1;
-    ~Socket() {
-        if (fd >= 0) {
-            close(fd);
-        }
-    }
-    void open(const std::string &address, bool listener = false) {
-        auto colon = address.find(':');
-        require(colon != address.npos, "expected IPv4:port");
-        int port = integer(address.substr(colon + 1));
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(port);
-        require(port && port <= 65535 &&
-                    inet_pton(AF_INET, address.substr(0, colon).c_str(), &addr.sin_addr) == 1,
-                "bad address");
-        fd = socket(AF_INET, SOCK_STREAM, 0);
-        require(fd >= 0, "socket failed");
+// Set by SIGINT/SIGTERM during live capture. The reader stops, the pipeline
+// drains and the summary is written. A second signal uses the default action.
+// Lock-free atomics are async-signal-safe and visible to the reader thread.
+inline std::atomic<bool> interrupted{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
+inline void install_stop_signals() {
+    struct sigaction a{};
+    a.sa_handler = [](int) { interrupted.store(true); };
+    sigemptyset(&a.sa_mask);
+    a.sa_flags = SA_RESETHAND;  // no SA_RESTART: blocking calls see EINTR
+    sigaction(SIGINT, &a, nullptr);
+    sigaction(SIGTERM, &a, nullptr);
+}
+
+// Loopback single-client X5 packet tee (serves one client at a time; reconnectable).
+struct Tee {
+    int listener = -1;
+    int client = -1;
+    size_t clients = 0;
+    size_t packets = 0;
+
+    explicit Tee(const std::string &address) {
+        sockaddr_in addr = net::parse_address(address, "bad --tee-listen address");
+        require(ntohl(addr.sin_addr.s_addr) >> 24 == 127, "tee requires loopback");
+        listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        require(listener >= 0, "socket failed");
+        int one = 1;
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
         auto ptr = reinterpret_cast<sockaddr *>(&addr);
-        if (listener) {
-            require(ntohl(addr.sin_addr.s_addr) >> 24 == 127, "tee requires loopback");
-            int one = 1;
-            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-            require(bind(fd, ptr, sizeof addr) == 0 && listen(fd, 1) == 0 &&
-                        fcntl(fd, F_SETFL, O_NONBLOCK) == 0,
-                    "tee listen failed");
-        } else {
-            timeval t{5, 0};
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t);
-            require(connect(fd, ptr, sizeof addr) == 0, "X5 connect failed");
+        require(bind(listener, ptr, sizeof addr) == 0 && listen(listener, 1) == 0 &&
+                    fcntl(listener, F_SETFL, O_NONBLOCK) == 0,
+                "tee listen failed");
+    }
+    ~Tee() {
+        closeClient();
+        if (listener >= 0) {
+            close(listener);
         }
     }
-    bool read(uint8_t *p, size_t n, int64_t deadline, bool allowEOF = false) {
-        while (n) {
-            auto remaining = deadline - now();
-            if (remaining <= 0) {
-                return false;
-            }
-            pollfd f{fd, POLLIN, 0};
-            auto r = poll(&f, 1, int(std::min<int64_t>(2000, remaining / 1000000 + 1)));
-            if (r < 0 && errno == EINTR) {
-                continue;
-            }
-            if (!r && now() >= deadline) {
-                return false;
-            }
-            require(r > 0, "X5 read timeout or poll failure");
-            auto bytes = recv(fd, p, n, 0);
-            if (bytes < 0 && errno == EINTR) {
-                continue;
-            }
-            if (!bytes && allowEOF) {
-                return false;
-            }
-            require(bytes > 0, "X5 stream truncated");
-            allowEOF = false;
-            p += bytes;
-            n -= bytes;
+    Tee(const Tee &) = delete;
+    Tee &operator=(const Tee &) = delete;
+
+    // Tee clients may come and go (k1-slam-rs first connects only to read the calibration).
+    // A lost client never stops capture or inference: drop it and give the next client a
+    // fresh header and calibration.
+    void forward(const uint8_t head[8], const Bytes &calib, const uint8_t frameHead[25], const uint8_t *payload,
+                 size_t payloadLen) {
+        if (client >= 0 && peerClosed()) {
+            drop();
         }
-        return true;
+        if (client < 0) {
+            client = accept(listener, nullptr, nullptr);
+            if (client >= 0) {
+                ++clients;
+                auto deadline = now() + 1000000000LL;
+                if (!net::send_all_until(client, head, 8, deadline) ||
+                    !net::send_all_until(client, calib.data(), calib.size(), deadline)) {
+                    drop();
+                }
+            }
+        }
+        if (client >= 0) {
+            auto deadline = now() + 1000000000LL;
+            if (net::send_all_until(client, frameHead, 25, deadline) &&
+                net::send_all_until(client, payload, payloadLen, deadline)) {
+                ++packets;
+            } else {
+                drop();
+            }
+        }
     }
-    void sendAll(const uint8_t *p, size_t n) {
-        while (n) {
-            auto bytes = send(fd, p, n, MSG_NOSIGNAL);
-            if (bytes < 0 && errno == EINTR) {
-                continue;
-            }
-            require(bytes > 0, "tee disconnected or stalled");
-            p += bytes;
-            n -= bytes;
+
+  private:
+    // A tee client never sends, so readable EOF or an error means it hung up.
+    bool peerClosed() const {
+        uint8_t byte;
+        auto r = recv(client, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+        return r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+    }
+    void closeClient() {
+        if (client >= 0) {
+            close(client);
+            client = -1;
         }
+    }
+    void drop() {
+        closeClient();
+        fprintf(stderr, "warning: tee client disconnected; waiting for reconnect\n");
     }
 };
 
@@ -103,122 +120,136 @@ struct ClockMap {
 };
 
 inline std::string live(const Options &o, Engine &first, Engine &e) {
-    Socket source, listener, tee;
+    install_stop_signals();
+    std::optional<Tee> tee;
     if (!o.tee.empty()) {
-        listener.open(o.tee, true);
+        tee.emplace(o.tee);
     }
-    source.open(o.x5);
+    net::Socket source;
+    source.connect(o.x5);
     uint8_t head[8];
     auto timeout = now() + 5000000000LL;
-    require(source.read(head, 8, timeout), "X5 header timeout");
+    require(source.read(head, 8, timeout, interrupted), "X5 header timeout");
     Bytes calib(calib_size(head));
-    require(source.read(calib.data(), calib.size(), timeout), "X5 calibration timeout");
+    require(source.read(calib.data(), calib.size(), timeout, interrupted), "X5 calibration timeout");
     auto c = parse_calib(calib);
     first.prepare(c, o.depth, o.norm, o.pipeline, first.prompted && o.logits);
     if (&first != &e) e.prepare(c, true, o.refineNorm, o.pipeline, o.logits);
+    std::optional<k1dep::Sender> depthOut;
+    if (!o.depthConnect.empty()) {
+        auto l = e.tensors[2]->shape;
+        require(c.fy > 0 && c.cx > 0 && c.cy > 0, "--depth-connect needs fy/cx/cy in the X5 calibration");
+        depthOut.emplace(o.depthConnect, k1dep::scaled(c, l.w, l.h, o.depthMeter));
+    }
     StereoPairer pairer(c);
-    Pair incoming(pairer.size), pending(pairer.size), current(pairer.size);
-    Stats s(o, first, e, o.duration * 240 + 64);
+    struct LivePair {
+        Pair pair;
+        int64_t camera = 0, arrival = 0;
+        explicit LivePair(int size) : pair(size) {}
+    };
+    LivePair incoming(pairer.size), current(pairer.size);
+    Stats s(o, first, e);
+    if (depthOut) {
+        s.onDepth = [&](const float *z, size_t n, int64_t t_ns) { depthOut->submit(z, n, t_ns); };
+    }
     ClockMap clock;
     Pipeline pipeline(s);
-    auto &lock = pipeline.lock;
-    auto &signal = pipeline.changed;
-    bool ready = false, finished = false;
-    int64_t pendingTime = 0, pendingArrival = 0;
+    Mailbox<LivePair> mailbox(LivePair(pairer.size), pipeline.lock, pipeline.changed);
     std::exception_ptr receiveError;
     std::atomic<bool> stop{false};
-    auto start = now(), end = start + int64_t(o.duration) * 1000000000;
+    auto start = now();
+    auto end = o.duration ? start + int64_t(o.duration) * 1000000000 : std::numeric_limits<int64_t>::max();
+    // With a tee client, k1-slam-rs depends on this thread forwarding every
+    // packet. Never wait for a pipeline slot then: replace the unconsumed pair.
+    const bool blockForSlot = o.pipeline && !tee;
+    uint64_t pairIndex = 0;
+    bool warnedClock = false;
     std::thread reader([&] {
         try {
-            while (!stop && now() < end) {
+            while (!stop && !interrupted && now() < end) {
                 uint8_t b[25];
-                if (!source.read(b, 25, end, true)) {
+                if (!source.read(b, 25, end, interrupted, true)) {
                     break;
                 }
                 FrameHeader h(b, c);
-                if (!source.read(pairer.packet.data(), h.length, end)) {
+                if (!source.read(pairer.packet.data(), h.length, end, interrupted)) {
                     break;
                 }
                 auto arrival = now();
-                if (listener.fd >= 0 && tee.fd < 0) {
-                    tee.fd = accept(listener.fd, nullptr, nullptr);
-                    if (tee.fd >= 0) {
-                        timeval t{1, 0};
-                        setsockopt(tee.fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t);
-                        tee.sendAll(head, 8);
-                        tee.sendAll(calib.data(), calib.size());
-                    }
+                ++s.packets;
+                if (tee) {
+                    tee->forward(head, calib, b, pairer.packet.data(), h.length);
                 }
-                if (tee.fd >= 0) {
-                    tee.sendAll(b, 25);
-                    tee.sendAll(pairer.packet.data(), h.length);
-                }
-                if (!pairer.push(h, incoming)) {
+                if (!pairer.push(h, incoming.pair)) {
                     continue;
                 }
-                auto camera = clock.map(incoming.timestamp);
-                ++s.received;
-                {
-                    std::unique_lock<std::mutex> guard(lock);
-                    if (o.pipeline) {
-                        signal.wait(guard, [&] { return !ready || stop; });
-                        if (stop) {
-                            break;
-                        }
-                    }
-                    pendingArrival = arrival;
-                    std::swap(pending, incoming);
-                    pendingTime = camera;
-                    ready = true;
+                auto camera = clock.map(incoming.pair.timestamp);
+                if (clock.estimated && !warnedClock) {
+                    fprintf(stderr, "warning: X5 clock is not chrony-synced; depth t_ns carries raw X5 stamps "
+                                    "that will NOT match k1-slam-rs robot_time\n");
+                    warnedClock = true;
                 }
-                signal.notify_all();
+                ++s.received;
+                if (pairIndex++ % uint64_t(o.stride)) {
+                    continue;
+                }
+                ++s.selected;
+                incoming.camera = camera;
+                incoming.arrival = arrival;
+                mailbox.put(incoming, blockForSlot, &stop);
             }
         } catch (...) {
             receiveError = std::current_exception();
         }
-        {
-            std::lock_guard<std::mutex> guard(lock);
-            finished = true;
-        }
-        signal.notify_all();
+        mailbox.close();
     });
     try {
         while (true) {
-            std::unique_lock<std::mutex> guard(lock);
-            signal.wait(guard, [&] { return ready || finished || pipeline.completedLocked(); });
-            if (!ready && pipeline.completedLocked()) {
+            std::unique_lock<std::mutex> guard(pipeline.lock);
+            pipeline.changed.wait(
+                guard, [&] { return mailbox.readyLocked() || mailbox.closedLocked() || pipeline.completedLocked(); });
+            if (!mailbox.readyLocked() && pipeline.completedLocked()) {
                 guard.unlock();
                 pipeline.drain();
                 continue;
             }
-            if (!ready) {
+            if (!mailbox.readyLocked()) {
                 break;
             }
             auto begin = now();
-            std::swap(current, pending);
-            auto camera = pendingTime;
-            auto arrival = pendingArrival;
-            ready = false;
+            mailbox.takeLocked(current);
             guard.unlock();
-            signal.notify_all();
-            pipeline.submit(current, arrival, camera, begin);
+            pipeline.changed.notify_all();
+            pipeline.submit(current.pair, current.arrival, current.camera, begin);
         }
     } catch (...) {
         {
-            std::lock_guard<std::mutex> guard(lock);
+            std::lock_guard<std::mutex> guard(pipeline.lock);
             stop = true;
         }
-        signal.notify_all();
+        pipeline.changed.notify_all();
         shutdown(source.fd, SHUT_RDWR);
         reader.join();
         throw;
     }
     reader.join();
     pipeline.drain();
+    if (depthOut) {
+        depthOut->finish();
+    }
+    if (tee) {
+        s.teeClients = tee->clients;
+        s.teePackets = tee->packets;
+    }
     s.wall = (now() - start) / 1e9;
     s.estimated = clock.estimated;
     if (receiveError) {
         std::rethrow_exception(receiveError);
+    }
+    if (depthOut) {
+        s.depthStream = true;
+        s.depthSent = depthOut->sent;
+        s.depthDropped = depthOut->dropped;
     }
     return s.summary();
 }

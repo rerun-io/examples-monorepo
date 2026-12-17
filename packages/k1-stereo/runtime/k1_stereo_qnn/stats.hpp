@@ -1,15 +1,11 @@
 #pragma once
 #include "engine.hpp"
 #include "options.hpp"
-#include <ctime>
+#include "sample_window.hpp"
 #include <fcntl.h>
+#include <functional>
 #include <unistd.h>
 
-inline int64_t now(clockid_t clock = CLOCK_MONOTONIC) {
-    timespec t;
-    clock_gettime(clock, &t);
-    return int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
-}
 inline void save(const std::string &path, const void *data, size_t n) {
     int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
@@ -29,30 +25,30 @@ inline void save(const std::string &path, const void *data, size_t n) {
     }
     require(close(fd) == 0 && !n, "write failed");
 }
-struct Sample {
-    double pre, infer, post, total, camera, stage1, bridge, stage2;
-};
 struct Frame {
     int slot = 0;
     int64_t start = 0, camera = 0, pre = 0, infer = 0, stage1 = 0, bridge = 0, stage2 = 0;
+    int64_t t_ns = 0;  // X5 pair time (k1-slam-rs x5_t_ns), sent unchanged as K1DEP001 t_ns
 };
 struct Stats {
     const Options &opt;
     Engine &first, &e;
     std::optional<Prompt> bridge;
-    std::vector<Sample> samples;
+    SampleWindow samples;
     // Count exact output codes up to 16 bits. For f32 keep 12 mantissa bits.
     // Prompted outputs change scale each frame, so accumulate their metric float bins.
     bool floatBins;
     std::vector<uint64_t> hist;
     uint64_t valid = 0;
-    size_t received = 0;
+    size_t received = 0, selected = 0, packets = 0, teePackets = 0, teeClients = 0;
+    bool depthStream = false;  // K1DEP001 --depth-connect was active
+    uint64_t depthSent = 0, depthDropped = 0;
     bool estimated = false;
     double wall = 0;
-    Stats(const Options &options, Engine &engine, Engine &output, size_t capacity)
+    std::function<void(const float *, size_t, int64_t)> onDepth;
+    Stats(const Options &options, Engine &engine, Engine &output)
         : opt(options), first(engine), e(output), floatBins(output.prompted || output.lookup.empty()),
           hist(floatBins ? 1 << 20 : output.lookup.size() * omp_get_max_threads()) {
-        samples.reserve(capacity);
         if (&first != &e) {
             auto l = first.tensors[2]->shape;
             bridge.emplace(l.w, l.h);
@@ -84,23 +80,18 @@ struct Stats {
                 }
             }
         }
-        if (auto it = opt.dumps.find(samples.size()); it != opt.dumps.end()) {
-            save(it->second, e.depth.data(), e.depth.size() * 4);
+        if (onDepth) {
+            onDepth(e.depth.data(), e.depth.size(), frame.t_ns);
         }
-        require(samples.size() < samples.capacity(), "frame capacity exceeded");
         auto end = now();
-        samples.push_back({frame.pre / 1e6, frame.infer / 1e6, (end - post) / 1e6, (end - frame.start) / 1e6,
+        samples.push({frame.pre / 1e6, frame.infer / 1e6, (end - post) / 1e6, (end - frame.start) / 1e6,
                            (depthTime - frame.camera) / 1e6, frame.stage1 / 1e6, frame.bridge / 1e6,
                            frame.stage2 / 1e6});
     }
     std::string summary() {
-        const size_t n = samples.size();
+        const size_t n = samples.total;
         require(n > 0 && wall > 0, "no stereo frames processed");
-        auto pct = [&](double Sample::*member, double q) {
-            std::sort(samples.begin(), samples.end(),
-                      [&](const Sample &a, const Sample &b) { return a.*member < b.*member; });
-            return samples[size_t(std::ceil(q * n)) - 1].*member;
-        };
+        auto pct = [&](double Sample::*member, double q) { return samples.percentile(member, q); };
         float median = 0;
         uint64_t sum = 0;
         if (!floatBins) {
@@ -149,17 +140,24 @@ struct Stats {
           << "," << t[1]->dimensions << "]"
           << R"(,"output_dims":)" << t[2]->dimensions << R"(,"depth_valid_pct":)"
           << 100. * valid / n / e.depth.size() << R"(,"depth_median_m":)" << median;
+        s << R"(,"latency_window_frames":)" << samples.ring.size();
         s << R"(,"perf_profile":")" << opt.perf << R"(","target_fps":)" << opt.targetFps;
         if (bridge) {
             s << R"(,"stage1_p50_ms":)" << pct(&Sample::stage1, .5) << R"(,"bridge_p50_ms":)"
               << pct(&Sample::bridge, .5) << R"(,"stage2_p50_ms":)" << pct(&Sample::stage2, .5);
         }
         if (opt.mode == "live") {
-            s << R"(,"pairs_received":)" << received << R"(,"pairs_processed":)" << n
-              << R"(,"pairs_dropped":)" << received - n << R"(,"achieved_fps":)" << n / wall
+            s << R"(,"stride":)" << opt.stride << R"(,"x5_packets_received":)" << packets
+              << R"(,"tee_packets_forwarded":)" << teePackets << R"(,"tee_clients":)" << teeClients << R"(,"pairs_received":)" << received
+              << R"(,"pairs_selected":)" << selected << R"(,"pairs_processed":)" << n
+              << R"(,"pairs_dropped":)" << selected - n << R"(,"achieved_fps":)" << n / wall
               << R"(,"camera_to_depth_p50_ms":)" << pct(&Sample::camera, .5)
               << R"(,"camera_to_depth_p95_ms":)" << pct(&Sample::camera, .95)
               << R"(,"camera_clock_estimated":)" << (estimated ? "true" : "false");
+        }
+        if (depthStream) {
+            s << R"(,"depth_meter":)" << opt.depthMeter << R"(,"depth_frames_sent":)" << depthSent
+              << R"(,"depth_frames_dropped":)" << depthDropped;
         }
         s << "}\n";
         return s.str();

@@ -7,7 +7,7 @@ converts disparity to metres with `Z = fx * baseline_m / disparity`.
 Use `RectifiedStereoCalib.scaled_for` when the model runs at another resolution.
 Disparities at or below 0.5 pixels give zero depth. Depth saturates at 20 m.
 
-`read_clip_header` reads a 72-byte K1CLIP01 header. `parse_x5_calib_payload`
+`read_rrd_calib` reads rectified stereo calibration from an `exoego:v2` `.rrd` recording. `parse_x5_calib_payload`
 accepts the 490-byte calibration body or the 498-byte TCP record. The prefix
 contains little-endian magic `0xCA11B42E` and the body size. The captured
 format has no separate version field.
@@ -47,20 +47,22 @@ format has no separate version field.
    the `k1-stereo-runtime-*` pixi tasks (see its README). The model weights and
    Qualcomm QNN SDK remain external to this package.
 
-## Evaluate a saved dump
+## Evaluate a depth recording
 
 From this directory in the activated workspace environment, run
 
 ```sh
-python tools/eval_depth.py --dump-dir /data/dump --label las2-s \
-  --reference-dir /data/ref --reference-prefix fast_foundationstereo \
+python tools/depth_to_rrd.py --stream depth.k1dep --out /data/las2-s.rrd
+python tools/eval_depth.py --depth-rrd /data/las2-s.rrd --label las2-s \
+  --reference-rrd /data/fast_foundationstereo.rrd \
   --vio-cache /data/vio_obs_cache.json --json-out /tmp/k1-scores.json
 ```
 
-Supply either comparison source or both. The CLI reads little-endian float32
-metres from `depth_fNNNN.f32` and `<reference-prefix>_fNNNN.f32`. The dump's
-`header.json` supplies width and height. Without a header the CLI assumes
-the reference dimensions. Predictions resize bilinearly to the reference grid.
+Supply either comparison source or both. The CLI reads `DepthImage` frames
+(`/world/rig_00/cam_00/stereo/depth` by default, `--depth-entity` and
+`--reference-entity` to change) and matches prediction and reference on the
+`frame` timeline. The reference must be on the reference grid; predictions
+resize bilinearly to it.
 
 Dense scores average frames with valid pairs. Coverage counts all pixels.
 The existing VIO cache maps decimal frame IDs to three arrays of columns,

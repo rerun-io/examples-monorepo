@@ -1,4 +1,4 @@
-"""Evaluate existing K1 depth dumps against reference images and projected VIO."""
+"""Evaluate K1 stereo depth recordings (DepthImage in an .rrd) against a reference recording and projected VIO."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,8 +8,9 @@ import numpy as np
 import orjson
 from jaxtyping import Float32, Float64
 from serde import SerdeError, from_dict, serde
-from serde.json import from_json, to_json
+from serde.json import to_json
 
+from k1_stereo.depth_stream import DEPTH_PATH, read_depth_rrd
 from k1_stereo.metrics import (
     DepthComparisonMetrics,
     DumpEvalReport,
@@ -22,16 +23,18 @@ from k1_stereo.metrics import (
 
 @dataclass(frozen=True, slots=True)
 class EvalDepthConfig:
-    """Score all depth_fNNNN.f32 files in a dump."""
+    """Score every DepthImage frame of a runner recording (tools/depth_to_rrd.py output)."""
 
-    dump_dir: Path
-    """Directory containing predictions and optional header.json."""
+    depth_rrd: Path
+    """Recording with the runner's depth frames."""
     label: str
     """Name recorded in the report."""
-    reference_dir: Path | None = None
-    """Directory containing dense reference images."""
-    reference_prefix: str = "fast_foundationstereo"
-    """Reference filename prefix before _fNNNN.f32."""
+    depth_entity: str = DEPTH_PATH
+    """DepthImage entity of the predictions."""
+    reference_rrd: Path | None = None
+    """Recording with dense reference depth, matched on the ``frame`` timeline."""
+    reference_entity: str = DEPTH_PATH
+    """DepthImage entity of the reference."""
     reference_width: int = 544
     """Width of the reference and VIO pixel grid."""
     reference_height: int = 448
@@ -42,25 +45,10 @@ class EvalDepthConfig:
     """Optional output report path."""
 
     def __post_init__(self) -> None:
-        if self.reference_dir is None and self.vio_cache is None:
-            raise ValueError("Supply a reference directory or VIO cache")
+        if self.reference_rrd is None and self.vio_cache is None:
+            raise ValueError("Supply a reference recording or VIO cache")
         if min(self.reference_width, self.reference_height) <= 0:
             raise ValueError("Reference dimensions must be positive")
-
-
-@serde
-@dataclass(frozen=True, slots=True)
-class _DumpHeader:
-    """Dimensions from the external runtime header."""
-
-    width: int
-    """Prediction columns."""
-    height: int
-    """Prediction rows."""
-
-    def __post_init__(self) -> None:
-        if min(self.width, self.height) <= 0:
-            raise ValueError("Dump dimensions must be positive")
 
 
 @serde(deny_unknown_fields=True)
@@ -70,13 +58,6 @@ class _VioCache:
 
     frames: dict[str, Float64[np.ndarray, "3 n"]]
     """Rows contain u, v and camera depth in metres."""
-
-
-def _load_depth(path: Path, width: int, height: int) -> Float32[np.ndarray, "h w"]:
-    """Read one little-endian float32 image, rejecting short or trailing data."""
-    if path.stat().st_size != width * height * 4:
-        raise ValueError(f"{path}: expected {width} x {height} float32 depth values")
-    return np.fromfile(path, dtype="<f4").reshape(height, width)
 
 
 def _average_frames(scores: list[DepthComparisonMetrics]) -> DepthComparisonMetrics:
@@ -97,14 +78,6 @@ def _average_frames(scores: list[DepthComparisonMetrics]) -> DepthComparisonMetr
 
 def main(cfg: EvalDepthConfig) -> DumpEvalReport:
     """Evaluate one run, print its JSON report and optionally save it."""
-    header_path: Path = cfg.dump_dir / "header.json"
-    header: _DumpHeader = _DumpHeader(cfg.reference_width, cfg.reference_height)
-    if header_path.exists():
-        try:
-            header = from_json(_DumpHeader, header_path.read_bytes())
-        except (SerdeError, ValueError) as exc:
-            raise ValueError(f"{header_path}: {exc}") from exc
-
     cache: _VioCache = _VioCache({})
     if cfg.vio_cache is not None:
         try:
@@ -112,28 +85,31 @@ def main(cfg: EvalDepthConfig) -> DumpEvalReport:
         except (SerdeError, ValueError) as exc:
             raise ValueError(f"{cfg.vio_cache}: {exc}") from exc
 
-    paths: list[Path] = sorted(cfg.dump_dir.glob("depth_f[0-9]*.f32"))
-    if not paths:
-        raise ValueError(f"{cfg.dump_dir}: no depth frames")
+    predictions: dict[int, Float32[np.ndarray, "h w"]] = read_depth_rrd(cfg.depth_rrd, cfg.depth_entity)
+    if not predictions:
+        raise ValueError(f"{cfg.depth_rrd}: no depth frames on {cfg.depth_entity}")
+    references: dict[int, Float32[np.ndarray, "h w"]] = {}
+    if cfg.reference_rrd is not None:
+        references = read_depth_rrd(cfg.reference_rrd, cfg.reference_entity)
     scores: list[DepthComparisonMetrics] = []
     pairs: list[tuple[float, float]] = []
-    for path in paths:
-        frame: int = int(path.stem.removeprefix("depth_f"))
-        raw: Float32[np.ndarray, "h w"] = _load_depth(path, header.width, header.height)
+    for frame, raw in sorted(predictions.items()):
         depth: Float32[np.ndarray, "out_h out_w"] = resize_depth_bilinear(raw, cfg.reference_width, cfg.reference_height)
-        if cfg.reference_dir is not None:
-            reference_path: Path = cfg.reference_dir / f"{cfg.reference_prefix}_f{frame:04d}.f32"
-            reference: Float32[np.ndarray, "out_h out_w"] = _load_depth(reference_path, cfg.reference_width, cfg.reference_height)
+        reference: Float32[np.ndarray, "ref_h ref_w"] | None = references.get(frame)
+        if reference is not None:
+            if reference.shape != (cfg.reference_height, cfg.reference_width):
+                raise ValueError(f"{cfg.reference_rrd}: frame {frame} is {reference.shape}, expected the reference grid")
             scores.append(compute_depth_metrics(depth, reference))
         obs: Float64[np.ndarray, "3 n"] | None = cache.frames.get(str(frame))
         if obs is not None:
             pairs.extend(sample_vio_pairs(depth, obs[0], obs[1], obs[2]))
 
+    height, width = next(iter(predictions.values())).shape
     report: DumpEvalReport = DumpEvalReport(
         label=cfg.label,
-        width=header.width,
-        height=header.height,
-        n_frames=len(paths),
+        width=width,
+        height=height,
+        n_frames=len(predictions),
         vs_reference=_average_frames(scores) if scores else None,
         vs_vio=summarize_vio_pairs(pairs) if cfg.vio_cache is not None else None,
     )

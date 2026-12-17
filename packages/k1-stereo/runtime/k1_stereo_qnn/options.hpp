@@ -14,6 +14,17 @@ inline int integer(const std::string &s) {
     require(r.ec == std::errc() && r.ptr == end && i >= 0, "expected nonnegative integer");
     return i;
 }
+inline double real(const std::string &s, const char *err) {
+    size_t used = 0;
+    double v = 0;
+    try {
+        v = std::stod(s, &used);
+    } catch (const std::exception &) {
+        require(false, err);
+    }
+    require(used == s.size() && std::isfinite(v), err);
+    return v;
+}
 inline std::vector<int> indices(const std::string &s) {
     std::vector<int> ids;
     size_t pos = 0;
@@ -29,14 +40,15 @@ inline std::vector<int> indices(const std::string &s) {
 struct Options {
     std::string perf, profileJson, refineBin, refineLib, promptFile;
     double targetFps = 0;
-    std::string mode, kind, bin, lib, clip, x5, tee, json, dir;
+    std::string mode, kind, bin, lib, x5, tee, json, depthConnect, depthOut;
     int warmup, limit, duration;
+    int stride = 1;          // live: run inference on every stride-th matched pair
+    float depthMeter = 125;  // K1DEP001 codes per metre
     bool depth, color, pipeline, logits;
     Norm norm, refineNorm;
-    std::map<int, std::string> dumps;
     Options(int argc, char **argv) {
         require(argc >= 2, "usage: k1_stereo_qnn replay|live --backend htp|gpu|cpu (--context FILE | "
-                           "--model-lib FILE) (--clip FILE | --x5 IP:PORT)");
+                           "--model-lib FILE) --x5 (live: IP:PORT; replay: -|FILE|tcp:IP:PORT)");
         mode = argv[1];
         require(mode == "live" || mode == "replay", "unknown mode");
         std::map<std::string, std::string> args;
@@ -55,7 +67,9 @@ struct Options {
             return v.empty() ? def : v.mapped();
         };
         perf = get("--perf-profile", "burst");
-        powerConfig(perf, 0);
+        if (perf != "none") {
+            powerConfig(perf, 0);  // "none" skips the HTP power vote
+        }
         kind = get("--backend");
         require(kind == "htp" || kind == "gpu" || kind == "cpu", "invalid --backend");
         bin = get("--context");
@@ -92,28 +106,28 @@ struct Options {
             x5 = get("--x5");
             tee = get("--tee-listen");
             duration = integer(get("--duration", "15"));
-            require(!x5.empty() && duration > 0 && duration <= 86400,
-                    "live requires --x5 and 1..86400 seconds");
+            require(!x5.empty() && duration <= 86400,
+                    "live requires --x5 and --duration 0..86400 seconds (0 runs until SIGINT/SIGTERM)");
+            if (auto s = get("--stride"); !s.empty()) {
+                stride = integer(s);
+                require(stride >= 1, "--stride must be >= 1");
+            }
+            depthConnect = get("--depth-connect");
+            if (auto dm = get("--depth-meter"); !dm.empty()) {
+                require(!depthConnect.empty(), "--depth-meter requires --depth-connect");
+                double m = real(dm, "invalid --depth-meter");
+                require(m > 0 && m <= 1e6, "invalid --depth-meter");
+                depthMeter = float(m);
+            }
             color = get("--luma-only").empty();
         } else {
-            clip = get("--clip");
-            auto rate = get("--target-fps", "0");
-            size_t used;
-            targetFps = std::stod(rate, &used);
-            require(used == rate.size() && std::isfinite(targetFps) && targetFps >= 0 &&
-                        (!targetFps || 1e9 / targetFps < 9e18),
-                    "invalid --target-fps");
-            require(!clip.empty(), "replay requires --clip");
+            x5 = get("--x5");
+            targetFps = real(get("--target-fps", "0"), "invalid --target-fps");
+            require(targetFps >= 0 && (!targetFps || 1e9 / targetFps < 9e18), "invalid --target-fps");
+            require(!x5.empty(), "replay requires --x5 (-, FILE, or tcp:IP:PORT)");
             warmup = integer(get("--warmup", "10"));
             limit = integer(get("--max-frames", "0"));
-            dir = get("--dump-dir");
-            if (!dir.empty()) {
-                for (int i : indices(get("--dump-frames", "0,50,100,150,200,250,300,400,500,600"))) {
-                    char name[64];
-                    snprintf(name, sizeof name, "/depth_f%04d.f32", i);
-                    dumps[i] = dir + name;
-                }
-            }
+            depthOut = get("--depth-out");  // K1DEP001 float32 metres, every frame (PROTOCOL.md)
         }
         bool allow = !get("--allow-reserved-cpus").empty();
         cpu_set_t mask;

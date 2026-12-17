@@ -1,4 +1,4 @@
-"""K1 clip and X5 stereo calibration in pixels and metres."""
+"""K1 RRD and X5 stereo calibration in pixels and metres."""
 
 import math
 import struct
@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
+import rerun.chunk as rc
 from jaxtyping import Float32
 from serde import serde
 
@@ -72,25 +74,97 @@ class RectifiedStereoCalib:
         return np.minimum(depth, max_depth_m)
 
 
-@serde(deny_unknown_fields=True)
-@dataclass(frozen=True, slots=True)
-class ClipHeader(RectifiedStereoCalib):
-    """Geometry and head pose at the start of a K1CLIP01 recording."""
-
-    head_yaw_rad: float
-    """Head yaw in radians."""
-    head_pitch_rad: float
-    """Head pitch in radians."""
+# exoego:v2 entity paths (shared within k1_stereo until post-merge consolidation into dataforge.schema).
+CAM0_NODE_PATH: str = "/world/rig_00/cam_00"
+CAM1_NODE_PATH: str = "/world/rig_00/cam_01"
+CAM0_PINHOLE_PATH: str = "/world/rig_00/cam_00/pinhole"
+CAM0_LUMA_PATH: str = "/world/rig_00/cam_00/pinhole/luma"
+CAM1_LUMA_PATH: str = "/world/rig_00/cam_01/pinhole/luma"
 
 
-def read_clip_header(path: Path) -> ClipHeader:
-    """Read the first 72 bytes, rejecting truncated or unsupported clips."""
-    layout: struct.Struct = struct.Struct("<8sII7d")
-    with path.open("rb") as stream:
-        header: bytes = stream.read(layout.size)
-    if len(header) != layout.size or not header.startswith(b"K1CLIP01"):
-        raise ValueError(f"{path}: expected a 72-byte K1CLIP01 header")
-    return ClipHeader(*layout.unpack(header)[1:])
+def _first_float_vec(rb: pa.RecordBatch, key: str) -> list[float] | None:
+    if key not in rb.schema.names or rb.num_rows == 0:
+        return None
+    arr: pa.Array | None = rc.Selector(".[0]?").execute(rb[key])
+    if arr is None or len(arr) == 0:
+        return None
+    vec: object = arr[0].as_py()
+    if isinstance(vec, list):
+        return [float(x) for x in vec]
+    return None
+
+
+CALIB_ENTITY_PATHS: tuple[str, ...] = (CAM0_PINHOLE_PATH, CAM0_NODE_PATH, CAM1_NODE_PATH)
+"""Static entities that carry the rectified stereo calibration."""
+
+
+@dataclass(slots=True)
+class RrdCalibParts:
+    """Rectified stereo calibration collected from the static chunks of an ``exoego:v2`` recording."""
+
+    k_mat: list[float] | None = None
+    """Column-major ``Pinhole:image_from_camera`` of the left camera."""
+    resolution: list[float] | None = None
+    """Left ``Pinhole:resolution`` (width, height)."""
+    cam0_t: list[float] | None = None
+    """``cam_00`` translation in the rig."""
+    cam1_t: list[float] | None = None
+    """``cam_01`` translation in the rig."""
+
+    def add(self, chunk: rc.Chunk) -> None:
+        """Take the calibration fields a static chunk carries; other chunks are ignored."""
+        if not chunk.is_static or chunk.entity_path not in CALIB_ENTITY_PATHS:
+            return
+        rb: pa.RecordBatch = chunk.to_record_batch()
+        ep: str = chunk.entity_path
+        if ep == CAM0_PINHOLE_PATH:
+            self.k_mat = _first_float_vec(rb, "Pinhole:image_from_camera") or self.k_mat
+            self.resolution = _first_float_vec(rb, "Pinhole:resolution") or self.resolution
+        elif ep == CAM0_NODE_PATH:
+            self.cam0_t = _first_float_vec(rb, "Transform3D:translation") or self.cam0_t
+        else:
+            self.cam1_t = _first_float_vec(rb, "Transform3D:translation") or self.cam1_t
+
+    @property
+    def complete(self) -> bool:
+        """Whether every calibration field has been seen."""
+        return None not in (self.k_mat, self.resolution, self.cam0_t, self.cam1_t)
+
+    def finish(self, source: Path) -> RectifiedStereoCalib:
+        """Build the calibration, naming ``source`` when a field is missing."""
+        k_mat, resolution, cam0_t, cam1_t = self.k_mat, self.resolution, self.cam0_t, self.cam1_t
+        if k_mat is None or resolution is None or cam0_t is None or cam1_t is None:
+            raise ValueError(f"{source}: missing static Pinhole or cam_00/cam_01 Transform3D calibration")
+        # Column-major Mat3x3: [fx, 0, 0, 0, fy, 0, cx, cy, 1].
+        return RectifiedStereoCalib(
+            width=round(resolution[0]),
+            height=round(resolution[1]),
+            fx=k_mat[0],
+            fy=k_mat[4],
+            cx=k_mat[6],
+            cy=k_mat[7],
+            baseline_m=math.dist(cam0_t, cam1_t),
+        )
+
+
+def read_rrd_calib(path: Path) -> RectifiedStereoCalib:
+    """Read rectified stereo pinhole calibration and baseline from an ``exoego:v2`` ``.rrd`` recording.
+
+    Args:
+        path: Path to an ``.rrd`` recording containing static ``Pinhole`` on
+            ``/world/rig_00/cam_00/pinhole`` and static ``Transform3D`` on
+            ``/world/rig_00/cam_00`` and ``/world/rig_00/cam_01``.
+
+    Raises:
+        ValueError: If the file cannot be read as an ``.rrd`` or lacks required calibration.
+    """
+    parts: RrdCalibParts = RrdCalibParts()
+    try:
+        for chunk in rc.RrdReader(path).stream().filter(content=list(CALIB_ENTITY_PATHS), is_static=True):
+            parts.add(chunk)
+    except Exception as exc:
+        raise ValueError(f"{path}: failed to read RRD calibration: {exc}") from exc
+    return parts.finish(path)
 
 
 @serde(deny_unknown_fields=True)

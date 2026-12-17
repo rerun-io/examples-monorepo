@@ -17,15 +17,16 @@ above 2.34. The runner loads the QNN 2.28 libraries at run time: put the target
 SDK libraries on the dynamic loader path and configure the DSP search path for
 the v73 skel before running on hardware.
 
-`k1-stereo-runtime-test` runs the scalar tests and two QNN CPU graphs with a
-generated clip; the fixture uses `--refine-model-lib` to load a generated
-refinement graph. The unit suite also reads two shared K1 recordings on the
-NAS (`K1_CLIP`, `X5_CAPTURE` in the Makefile; override them for other copies).
-The x86 SDK libraries need libc++ and libc++abi, which the k1-stereo feature
-installs. `k1-stereo-runtime-integration` builds a host runner, checks all
-pixels on nine clip frames with a real QNN CPU subtraction graph and compares
-all 13 dumped maps and headers from serial and pipelined replay. The test graph
-only checks data flow.
+`k1-stereo-runtime-test` runs the scalar tests and two QNN CPU graphs on a
+generated `.rrd` streamed by `tools/rrd_replay.py`; the fixture uses
+`--refine-model-lib` to load a generated refinement graph. The unit suite also
+reads a shared X5 capture on the NAS (`X5_CAPTURE` in the Makefile; override it
+for another copy). The x86 SDK libraries need libc++ and libc++abi, which the
+k1-stereo feature installs. `k1-stereo-runtime-integration` builds a host
+runner, checks all pixels on nine frames of the NAS walk recording (`WALK_RRD`)
+with a real QNN CPU subtraction graph, compares the 13 `--depth-out` maps of
+serial and pipelined replay (also after the `.rrd` round trip) and runs the
+live loopback test below. The test graph only checks data flow.
 
 Run the same scalar comparisons against the ARM NEON paths on the server with
 `make test-arm` followed by
@@ -35,10 +36,12 @@ Emulation checks values only. Measure latency on hardware.
 ## Examples
 
 ```sh
-./k1_stereo_qnn replay --backend htp --context stereo.htp_ctx.bin \
-  --clip daytime_k1.clip --warmup 10 --max-frames 668 --threads 2 --pipeline \
+pixi run -e k1-stereo-dev python ../../tools/rrd_replay.py --rrd walk.rrd | \
+  ./k1_stereo_qnn replay --backend htp --context stereo.htp_ctx.bin \
+  --x5 - --warmup 10 --max-frames 668 --threads 2 --pipeline \
   --input-norm raw255 --output-mode disparity --cpus 0,1,2 \
-  --dump-dir maps --dump-frames 0,50,100,150,200,250,300,400,500,600 --json-out stats.json
+  --depth-out depth.k1dep --json-out stats.json
+pixi run -e k1-stereo-dev python ../../tools/depth_to_rrd.py --stream depth.k1dep --out depth.rrd
 
 ./k1_stereo_qnn live --backend gpu --model-lib ./libstereo.so \
   --x5 192.168.127.10:7654 --duration 15 --pipeline --tee-listen 127.0.0.1:7655
@@ -52,9 +55,11 @@ order and encodings on stderr. Fixed-point I/O needs per-tensor scale and offset
 Inputs default to raw255. Other choices are unit01 and imagenet. Replay
 replicates luma. Live RGB uses BT.601 limited range unless --luma-only is set.
 Disparity is in output pixels. Values at or below 0.5 produce invalid depth
-(zero). Use --output-mode depth for metre outputs. Dumps are row-major
-little-endian float32 metres in depth_f0000.f32 and subsequent files. The
-header.json file lists actual indices and the focal length in output pixels.
+(zero). Use --output-mode depth for metre outputs. Replay --depth-out PATH
+writes every depth map as a K1DEP001 stream with float32-metre payloads
+(PROTOCOL.md); PATH can be a file, FIFO or /dev/fd/N. tools/depth_to_rrd.py
+turns it into DepthImage frames on the robot_time and frame timelines, with
+the rectified pinhole scaled to the output, in an .rrd.
 Affinity defaults to 0,1,2. Cores 4 and 5 require --allow-reserved-cpus.
 The thread count controls OpenMP preprocessing and depth conversion.
 
@@ -99,10 +104,11 @@ and wall time. Omit the flag for throughput measurements.
 ## Prompted metric depth
 
 ```sh
-./k1_stereo_qnn replay --backend htp --clip daytime_k1.clip \
+pixi run -e k1-stereo-dev python ../../tools/rrd_replay.py --rrd walk.rrd | \
+  ./k1_stereo_qnn replay --backend htp --x5 - \
   --context coarse.htp_ctx.bin --output-mode disparity \
   --refine-context zipdepth_prompt.htp_ctx.bin --refine-input-norm raw255 \
-  --perf-profile balanced --target-fps 60 --pipeline --dump-dir maps
+  --perf-profile balanced --target-fps 60 --pipeline --depth-out depth.k1dep
 ```
 
 Set --output-mode depth if the coarse graph emits metres. The refiner
@@ -143,8 +149,9 @@ draining the pipeline. FPS is measured frames divided by wall seconds.
 Total latency includes all queue waits after frame start, so its reciprocal
 does not measure pipelined throughput.
 
-Replay rewinds after warmup. Frame zero is always the first camera record.
-Preprocessing includes clip and IMU reads. Inference times synchronous graph
+Replay reads `--x5 -` (stdin), a file path, or `--x5 tcp:IP:PORT` (an X5
+server). It caches the warmup pairs so non-seekable streams (stdin or TCP) still
+start measured output at frame zero. Preprocessing includes X5 stream reads. Inference times synchronous graph
 execution. Postprocessing includes depth conversion, statistics collection
 and requested map writes. Wall time spans the loop including bookkeeping.
 JSON formatting and header writing follow the loop. The median uses valid
@@ -157,9 +164,69 @@ for a free slot and processes every matched pair. If processing falls behind,
 TCP backpressure can increase camera latency. Dropped counts cover matched pairs
 that did not run. Unpaired packets do not count. Wall time includes capture,
 tee and queue drain. Total latency starts when the second packet of the pair arrives, before
-tee forwarding. Replay total latency starts before the clip read. Camera-to-depth latency
+tee forwarding. Replay total latency starts before the X5 stream read. Camera-to-depth latency
 runs from the midpoint of the two hardware stamps through depth conversion.
 For unsynchronized clocks, camera_clock_estimated is true and the estimate
 uses a rolling minimum offset and the X5 reference's assumed 4 ms pipeline.
-The loopback tee sends calibration and complete packets from client attachment.
-A slow client can delay capture. A stalled or disconnected tee fails the run.
+The loopback tee serves one client at a time and sends calibration and complete packets from client attachment.
+A slow client can delay capture by up to 1 s per packet. A client that closes, resets
+or misses the 1 s packet deadline is dropped with a warning. Capture and inference continue,
+and the next client gets a fresh header and calibration. k1-slam-rs connects
+once for the calibration only, then again to stream.
+
+## Live stride and unbounded runs
+
+```sh
+./k1_stereo_qnn live --backend htp --context stereo.htp_ctx.bin --perf-profile balanced \
+  --x5 192.168.127.10:7654 --tee-listen 127.0.0.1:7655 --stride 4 --duration 0
+```
+
+`--stride N` (default 1) runs inference on matched pairs 0, N, 2N and so on.
+The tee still forwards every X5 packet. `--duration 0` runs until SIGINT or
+SIGTERM, then drains the pipeline and writes the summary. A second signal
+kills the process. Positive durations work as before.
+
+With `--tee-listen`, the reader never waits for a pipeline slot. A newer
+selected pair replaces one that has not started, so slow inference cannot
+stall k1-slam-rs. These pairs count in `pairs_dropped` (selected minus
+processed). Without a tee, `--pipeline` still processes every selected pair.
+The summary also reports `stride`, `x5_packets_received`,
+`tee_packets_forwarded`, `tee_clients` and `pairs_selected`.
+
+The pair time is `left + (right - left) / 2` with signed division, the same
+as `x5_t_ns` in k1-slam-rs. With a chrony-synced X5 this is k1-slam-rs
+`robot_t_ns`. If the clock is estimated, stderr shows a warning, because the
+raw stamps then do not match `robot_time`. The calibration also supplies the
+rectified fy, cx and cy (CalibPayload offsets 330, 338 and 346; `.rrd` static
+`Pinhole` and `cam_0{0,1}` `Transform3D`).
+
+## K1DEP001 live depth stream
+
+```sh
+./k1_stereo_qnn live --backend htp --context stereo.htp_ctx.bin --perf-profile balanced \
+  --x5 192.168.127.10:7654 --tee-listen 127.0.0.1:7655 --stride 4 --duration 0 \
+  --depth-connect 127.0.0.1:7656 --depth-meter 125
+```
+
+`--depth-connect IPv4:port` sends K1DEP001 ([PROTOCOL.md](PROTOCOL.md)) as
+raw little-endian uint16 codes (flags 0, no compression). After connecting,
+the runner sends the 48-byte header. It carries fx, fy, cx and cy scaled to
+the depth map with pixel-center alignment, the baseline, and the meter. Each
+frame then carries the X5 pair `t_ns` and
+`code = clamp(lroundf(z * meter), 1, 1023)`. Invalid or non-positive depth
+gives 0. A dedicated thread sends frames from a one-slot mailbox. A newer
+frame replaces an unsent one, so the network never blocks inference or the
+tee. The sender connects in the background and retries every 0.5 s. A send
+that stalls for 2 s drops the connection. Each connection gets a new header,
+and `frame_idx` starts again at 0. The summary reports `depth_frames_sent`
+and `depth_frames_dropped`.
+
+`make test-live` (part of `make integration`) runs `test_live.py` with the
+k1-stereo-dev Python, which reuses the `k1_stereo` X5 and K1DEP001 codecs. A fake X5 sends 24 pairs and one unpaired packet. The
+test checks that the tee forwards all 49 packets byte for byte. With
+`--stride 4`, exactly 6 pairs reach the QNN CPU graph. The receiver must get
+the K1DEP001 header and 6 frames with the exact pair `t_ns` and every depth
+code. The test covers serial and `--pipeline` runs, a SIGTERM stop with
+`--duration 0`, a k1-slam-rs-style tee reconnect (the first client reads only
+the calibration), `--duration 2`, and `replay --x5 tcp:IP:PORT --depth-out`
+against the same fake X5.
