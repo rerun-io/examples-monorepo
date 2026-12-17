@@ -16,9 +16,9 @@ use slam_rs::config::VioConfig;
 use slam_rs::frontend::flow::FrontendOptions;
 #[cfg(feature = "catalog")]
 use slam_rs::lie::{Se3, So3};
-use slam_rs::live::{GuardedVio, ImuQueue, Step};
-use slam_rs::replay::{PixelSource, ReplayInput, load_clip, trajectory_csv};
-use slam_rs::{Backend, ImageView, Vio};
+use slam_rs::live::{GuardedVio, ImuQueue, InitGate, Step};
+use slam_rs::replay::{PixelSource, ReplayInput, ReplayOptions, load_clip, run_replay, trajectory_csv};
+use slam_rs::{Backend, ImageView, Vio, pose_from_xyzw};
 use slam_rs_ios::{Progress, ReplayRequest, run_request};
 
 /// Minimal pinhole stereo config (backend off, synchronous CPU) shared across entry points.
@@ -180,6 +180,14 @@ fn run_ios_csv(
 /// Drive [`GuardedVio::for_rig`] + [`ImuQueue`] through a [`ReplayInput`] frame-by-frame (the
 /// K1, iPad live, and RoboCap live construction) and return the trajectory CSV string.
 fn run_guarded_live_csv(input: ReplayInput, config: VioConfig) -> (usize, String) {
+    run_guarded_live_with_gate_csv(input, config, None)
+}
+
+fn run_guarded_live_with_gate_csv(
+    input: ReplayInput,
+    config: VioConfig,
+    init_gate: Option<InitGate>,
+) -> (usize, String) {
     let ReplayInput {
         clip,
         calibration,
@@ -198,6 +206,9 @@ fn run_guarded_live_csv(input: ReplayInput, config: VioConfig) -> (usize, String
     )
     .unwrap();
     let mut vio = GuardedVio::for_rig(vio_inner);
+    if let Some(gate) = init_gate {
+        vio = vio.with_init_gate(gate);
+    }
     let imu_q = ImuQueue::new(imu.len() + 16);
     for row in imu {
         imu_q.push(row);
@@ -787,6 +798,367 @@ mod rrd_parity {
             let err = (p_a - p_b).norm();
             assert!(err < 1e-4, "analytic live vs RRD diverged by {err} m at {t_a}");
         }
+    }
+
+    #[test]
+    fn synthetic_lying_to_standing_cli_ios_and_live_are_bit_identical() {
+        let dir = TempDir::new("lying_to_standing");
+        let (w, h) = (320usize, 240usize);
+        let focal = 180.0_f64;
+        let baseline_m = 0.07_f64;
+        let frame_ns = 33_333_333_i64;
+        let imu_ns = 5_000_000_i64;
+        let gravity = 9.81_f64;
+
+        let mut cfg = VioConfig::from_json_str(include_str!(
+            "../../../configs/msdmo_config.json"
+        ))
+        .unwrap();
+        cfg.port_redetect_survivor_ratio = 0.85;
+        cfg.port_frame_update_max_iterations = 5;
+        cfg.optical_flow_image_safe_radius = 0.0;
+        cfg.port_frontend_lag = true;
+        cfg.port_keyframe_solve_deferred = true;
+        cfg.optical_flow_detection_grid_size = 24;
+        cfg.backend_enabled = false;
+        let cfg_path = dir.0.join("lying_config.json");
+        std::fs::write(&cfg_path, cfg.to_json_string().unwrap()).unwrap();
+
+        let r_flu_rdf = So3::from_unit_quaternion(nalgebra::UnitQuaternion::from_rotation_matrix(
+            &nalgebra::Rotation3::from_matrix_unchecked(nalgebra::Matrix3::new(
+                0.0, 0.0, 1.0, //
+                -1.0, 0.0, 0.0, //
+                0.0, -1.0, 0.0,
+            )),
+        ));
+        let t_neck = Vector3::new(0.06, 0.035, 0.25);
+        let head_ext = |pitch: f64| -> [Se3<f64>; 2] {
+            let r_pitch = So3::exp(&Vector3::new(0.0, pitch, 0.0));
+            let left = Se3::new(r_pitch * r_flu_rdf, t_neck);
+            let right = left * Se3::new(So3::identity(), Vector3::new(baseline_m, 0.0, 0.0));
+            [left, right]
+        };
+        let hash_tex = |u: f64, v: f64, cell: f64| -> u8 {
+            let (gx, gy) = (u / cell, v / cell);
+            let (ix, iy) = (gx.floor(), gy.floor());
+            let (fx, fy) = (gx - ix, gy - iy);
+            let val = |i: f64, j: f64| {
+                let h = ((i as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (j as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
+                .wrapping_mul(0x1656_67B1_9E37_79F9);
+                30.0 + (h >> 56) as f64 * (195.0 / 255.0)
+            };
+            let top = val(ix, iy) * (1.0 - fx) + val(ix + 1.0, iy) * fx;
+            let bot = val(ix, iy + 1.0) * (1.0 - fx) + val(ix + 1.0, iy + 1.0) * fx;
+            (top * (1.0 - fy) + bot * fy).round() as u8
+        };
+        let render_room = |t_w_c: &Se3<f64>| -> Vec<u8> {
+            let mut pixels = vec![128u8; w * h];
+            let o = t_w_c.translation;
+            for v in 0..h {
+                let dy = (v as f64 - h as f64 / 2.0) / focal;
+                for u in 0..w {
+                    let dx = (u as f64 - w as f64 / 2.0) / focal;
+                    let d = t_w_c.rotation * Vector3::new(dx, dy, 1.0);
+                    let mut best_t = f64::INFINITY;
+                    let mut color = 128u8;
+                    if d.z < -1e-6 {
+                        let t = (0.0 - o.z) / d.z;
+                        if t > 0.05 && t < best_t {
+                            best_t = t;
+                            let p = o + d * t;
+                            color = hash_tex(p.x, p.y, 0.06);
+                        }
+                    }
+                    if d.z > 1e-6 {
+                        let t = (3.0 - o.z) / d.z;
+                        if t > 0.05 && t < best_t {
+                            best_t = t;
+                            let p = o + d * t;
+                            color = hash_tex(p.x + 11.0, p.y, 0.12);
+                        }
+                    }
+                    for (wall_x, seed) in [(3.0, 23.0), (-3.0, 37.0)] {
+                        if d.x.abs() > 1e-6 {
+                            let t = (wall_x - o.x) / d.x;
+                            if t > 0.05 && t < best_t {
+                                best_t = t;
+                                let p = o + d * t;
+                                color = hash_tex(p.y + seed, p.z, 0.10);
+                            }
+                        }
+                    }
+                    for (wall_y, seed) in [(3.0, 53.0), (-3.0, 71.0)] {
+                        if d.y.abs() > 1e-6 {
+                            let t = (wall_y - o.y) / d.y;
+                            if t > 0.05 && t < best_t {
+                                best_t = t;
+                                let p = o + d * t;
+                                color = hash_tex(p.x + seed, p.z, 0.10);
+                            }
+                        }
+                    }
+                    pixels[v * w + u] = color;
+                }
+            }
+            pixels
+        };
+        let walk_motion = |t_s: f64, t_start: f64, yaw: f64| -> (Vector3<f64>, Vector3<f64>) {
+            if t_s <= t_start {
+                return (Vector3::zeros(), Vector3::zeros());
+            }
+            let tau = t_s - t_start;
+            let omega = std::f64::consts::TAU / 3.0;
+            let (ax, ay) = (0.20, 0.10);
+            let local_p =
+                Vector3::new(ax * (1.0 - (omega * tau).cos()), ay * (1.0 - (omega * tau).cos()), 0.0);
+            let local_a = Vector3::new(
+                ax * omega * omega * (omega * tau).cos(),
+                ay * omega * omega * (omega * tau).cos(),
+                0.0,
+            );
+            let r = So3::exp(&Vector3::new(0.0, 0.0, yaw));
+            (r * local_p, r * local_a)
+        };
+
+        let t0 = 1_000_000_000_i64;
+        let yaw = 0.5_f64;
+        let r_yaw = So3::exp(&Vector3::new(0.0, 0.0, yaw));
+        let r_lying = r_yaw * So3::exp(&Vector3::new(0.0, std::f64::consts::FRAC_PI_2, 0.0));
+        let stand_start = 1.0_f64;
+        let stand_end = 2.4_f64;
+        let walk_start = 3.3_f64;
+        let n_frames = (5.3_f64 * 30.0) as usize;
+
+        let desc = ComponentDescriptor::partial;
+        let f64_arr = |v: &[f64]| -> ArrayRef { Arc::new(Float64Array::from(v.to_vec())) };
+        let str_arr = |v: &[&str]| -> ArrayRef { Arc::new(StringArray::from(v.to_vec())) };
+        let i64_arr = |v: &[i64]| -> ArrayRef { Arc::new(Int64Array::from(v.to_vec())) };
+        let timeline = Timeline::new_duration("robot_time");
+        let tp = |t_ns: i64| TimePoint::from([(timeline, TimeInt::new_temporal(t_ns))]);
+
+        let mut chunks: Vec<Chunk> = vec![
+            Chunk::builder("/world")
+                .with_row(
+                    RowId::new(),
+                    TimePoint::STATIC,
+                    [(desc("simplecv.Gravity:magnitude_ms2"), f64_arr(&[gravity]))],
+                )
+                .build()
+                .unwrap(),
+            Chunk::builder("/world/rig_00")
+                .with_row(
+                    RowId::new(),
+                    TimePoint::STATIC,
+                    [(desc("reference"), str_arr(&["imu_00"]))],
+                )
+                .build()
+                .unwrap(),
+            Chunk::builder("/world/rig_00/imu_00")
+                .with_row(
+                    RowId::new(),
+                    TimePoint::STATIC,
+                    [
+                        (desc("simplecv.ImuCalibration:gyro_noise_density"), f64_arr(&[5e-4])),
+                        (desc("simplecv.ImuCalibration:accel_noise_density"), f64_arr(&[1.5e-2])),
+                        (desc("simplecv.ImuCalibration:gyro_bias_random_walk"), f64_arr(&[2.5e-4])),
+                        (desc("simplecv.ImuCalibration:accel_bias_random_walk"), f64_arr(&[2e-3])),
+                        (desc("simplecv.ImuTimeShift:applied_ns"), i64_arr(&[0])),
+                    ],
+                )
+                .build()
+                .unwrap(),
+        ];
+
+        for idx in 0..2usize {
+            let cam = format!("/world/rig_00/cam_{idx:02}");
+            chunks.push(
+                Chunk::builder(cam.as_str())
+                    .with_row(
+                        RowId::new(),
+                        TimePoint::STATIC,
+                        [(desc("camera_model"), str_arr(&["pinhole"]))],
+                    )
+                    .build()
+                    .unwrap(),
+            );
+            chunks.push(
+                Chunk::builder(format!("{cam}/pinhole"))
+                    .with_archetype_auto_row(
+                        TimePoint::STATIC,
+                        &Pinhole::from_focal_length_and_resolution(
+                            [focal as f32, focal as f32],
+                            [w as f32, h as f32],
+                        ),
+                    )
+                    .build()
+                    .unwrap(),
+            );
+        }
+
+        let mut gyro_b = Chunk::builder("/world/rig_00/imu_00/gyro");
+        let mut accel_b = Chunk::builder("/world/rig_00/imu_00/accel");
+        let mut imu_t = t0 - 300_000_000;
+        let last_frame_ns = t0 + (n_frames as i64 - 1) * frame_ns;
+        while imu_t <= last_frame_ns + imu_ns {
+            let ts = (imu_t - t0) as f64 * 1e-9;
+            let (gyro, accel) = if ts < stand_start {
+                let a = r_lying.inverse() * Vector3::new(0.0, 0.0, gravity);
+                ([0.0; 3], [a.x, a.y, a.z])
+            } else if ts < stand_end {
+                let phase = (ts - stand_start) / (stand_end - stand_start);
+                let pitch = std::f64::consts::FRAC_PI_2 * (1.0 - phase);
+                let r = r_yaw * So3::exp(&Vector3::new(0.0, pitch, 0.0));
+                let shock = 9.0 * (ts * 30.0).sin();
+                let a = r.inverse() * Vector3::new(0.0, 0.0, gravity + shock);
+                ([0.2, -2.5, 0.1], [a.x, a.y, a.z])
+            } else {
+                let (_, world_a) = walk_motion(ts, walk_start, yaw);
+                let a = r_yaw.inverse() * (world_a + Vector3::new(0.0, 0.0, gravity));
+                ([0.0; 3], [a.x, a.y, a.z])
+            };
+            gyro_b = gyro_b.with_archetype_auto_row(tp(imu_t), &Scalars::new(gyro));
+            accel_b = accel_b.with_archetype_auto_row(tp(imu_t), &Scalars::new(accel));
+            imu_t += imu_ns;
+        }
+        chunks.extend([gyro_b.build().unwrap(), accel_b.build().unwrap()]);
+
+        let blank_img = vec![120u8; w * h];
+        let mut cam0_tf = Chunk::builder("/world/rig_00/cam_00");
+        let mut cam1_tf = Chunk::builder("/world/rig_00/cam_01");
+        let mut img_b0 = Chunk::builder("/world/rig_00/cam_00/pinhole/luma");
+        let mut img_b1 = Chunk::builder("/world/rig_00/cam_01/pinhole/luma");
+        for i in 0..n_frames {
+            let t_ns = t0 + i as i64 * frame_ns;
+            let t_s = (t_ns - t0) as f64 * 1e-9;
+            let head_pitch = if t_s < stand_start { 0.0 } else { 0.15 };
+            let ext = head_ext(head_pitch);
+            let q0 = ext[0].rotation.quaternion();
+            let q1 = ext[1].rotation.quaternion();
+            cam0_tf = cam0_tf.with_archetype_auto_row(
+                tp(t_ns),
+                &Transform3D::from_translation_rotation(
+                    [ext[0].translation.x as f32, ext[0].translation.y as f32, ext[0].translation.z as f32],
+                    RrQuat::from_xyzw([q0.i as f32, q0.j as f32, q0.k as f32, q0.w as f32]),
+                ),
+            );
+            cam1_tf = cam1_tf.with_archetype_auto_row(
+                tp(t_ns),
+                &Transform3D::from_translation_rotation(
+                    [ext[1].translation.x as f32, ext[1].translation.y as f32, ext[1].translation.z as f32],
+                    RrQuat::from_xyzw([q1.i as f32, q1.j as f32, q1.k as f32, q1.w as f32]),
+                ),
+            );
+            let imgs = if t_s < stand_start {
+                let t_w_i = Se3::new(r_lying, Vector3::new(0.0, 0.0, 0.65));
+                [render_room(&(t_w_i * ext[0])), render_room(&(t_w_i * ext[1]))]
+            } else if t_s < stand_end {
+                [blank_img.clone(), blank_img.clone()]
+            } else {
+                let (dp, _) = walk_motion(t_s, walk_start, yaw);
+                let t_w_i = Se3::new(r_yaw, Vector3::new(0.0, 0.0, 0.90) + dp);
+                [render_room(&(t_w_i * ext[0])), render_room(&(t_w_i * ext[1]))]
+            };
+            img_b0 = img_b0.with_archetype_auto_row(
+                tp(t_ns),
+                &Image::from_l8(imgs[0].as_slice(), [w as u32, h as u32]),
+            );
+            img_b1 = img_b1.with_archetype_auto_row(
+                tp(t_ns),
+                &Image::from_l8(imgs[1].as_slice(), [w as u32, h as u32]),
+            );
+        }
+        chunks.extend([
+            cam0_tf.build().unwrap(),
+            cam1_tf.build().unwrap(),
+            img_b0.build().unwrap(),
+            img_b1.build().unwrap(),
+        ]);
+
+        let rrd_path = dir.0.join("lying_to_standing.rrd");
+        let store_id = StoreId::recording("slam_rs_parity", "lying_to_standing");
+        let mut encoder = Encoder::local().unwrap();
+        for chunk in &chunks {
+            encoder
+                .append(&LogMsg::ArrowMsg(
+                    store_id.clone(),
+                    chunk.to_arrow_msg().unwrap(),
+                ))
+                .unwrap();
+        }
+        encoder.finish().unwrap();
+        std::fs::write(&rrd_path, encoder.into_inner().unwrap()).unwrap();
+
+        let (cli_n, cli_csv, cli_vio_csv) = run_cli_csv(
+            "lying_cli",
+            &dir.0,
+            &cfg_path,
+            &["--rrd".into(), rrd_path.as_os_str().to_owned()],
+        );
+        assert_eq!(cli_vio_csv, cli_csv);
+        let (ios_n, ios_csv) = run_ios_csv(
+            "lying_ios",
+            &dir.0,
+            &cfg_path,
+            json!({ "rrd": { "paths": [rrd_path] } }),
+        );
+        let (live_n, live_csv) =
+            run_guarded_live_csv(rrd_input(&rrd_path, None, None), cfg.clone());
+
+        assert_eq!((ios_n, live_n), (cli_n, cli_n));
+        assert_eq!(ios_csv, cli_csv, "iOS diverged from CLI on lying->standing");
+        assert_eq!(live_csv, cli_csv, "GuardedVio live diverged from CLI on lying->standing");
+
+        // Verify gravity-preserving recovery invariants across all entry points.
+        let rows: Vec<(i64, [f64; 7])> = cli_csv
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let c: Vec<f64> = l.split(',').map(|s| s.parse().unwrap()).collect();
+                (c[0] as i64, [c[1], c[2], c[3], c[5], c[6], c[7], c[4]])
+            })
+            .collect();
+        let lying: Vec<_> = rows
+            .iter()
+            .filter(|(t, _)| (*t - t0) as f64 * 1e-9 < stand_start)
+            .collect();
+        let standing: Vec<_> = rows
+            .iter()
+            .filter(|(t, _)| (*t - t0) as f64 * 1e-9 >= stand_end)
+            .collect();
+        assert!(lying.len() >= 15, "expected >= 15 lying poses, got {}", lying.len());
+        assert!(standing.len() >= 45, "expected >= 45 standing poses, got {}", standing.len());
+        let last_lying = pose_from_xyzw(&lying.last().unwrap().1).unwrap();
+        let first_standing = pose_from_xyzw(&standing[0].1).unwrap();
+        let last_standing = pose_from_xyzw(&standing.last().unwrap().1).unwrap();
+        let jump = (first_standing.translation - last_lying.translation).norm();
+        assert!(jump < 0.05, "re-anchor jump too large: {jump:.3} m");
+        let up = last_standing.rotation * Vector3::z();
+        assert!(up.z > 0.995, "world +Z must stay upright after stand-up, got {up:?}");
+
+        // Also verify `InitGate` parity between `run_replay` and `GuardedVio::with_init_gate`.
+        let gate = InitGate::new(gravity, 0.5, 0.8).with_min_calm_ns(250_000_000);
+        let replay_run = run_replay(
+            rrd_input(&rrd_path, None, None),
+            cfg.clone(),
+            ReplayOptions {
+                backend: Backend::Cpu,
+                threads: slam_rs::sched::default_estimator_threads(),
+                init_gate: Some(gate),
+                ..ReplayOptions::default()
+            },
+            None,
+            |_| {},
+        )
+        .unwrap();
+        let replay_gate_csv = trajectory_csv(replay_run.published.iter().copied());
+        let (_, live_gate_csv) =
+            run_guarded_live_with_gate_csv(rrd_input(&rrd_path, None, None), cfg, Some(gate));
+        assert_eq!(replay_run.resets.len(), 1, "expected exactly 1 recovery reset");
+        assert_eq!(
+            live_gate_csv, replay_gate_csv,
+            "InitGate GuardedVio live diverged from run_replay on lying->standing"
+        );
     }
 
     #[test]
