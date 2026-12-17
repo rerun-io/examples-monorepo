@@ -24,7 +24,7 @@ pub async fn write(splats: &Splats, views: &[SceneView], dir: &Path) -> anyhow::
             brush_render::TextureMode::Float,
         ))
         .await;
-        let pixels = render.into_data_async().await?.try_into_vec::<f32>()?;
+        let pixels = crate::readback::read_f32(render).await?;
         rgb16(width, height, pixels)?.save(dir.join(name))?;
     }
     Ok(())
