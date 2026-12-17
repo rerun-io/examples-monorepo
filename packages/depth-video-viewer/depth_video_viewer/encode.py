@@ -33,6 +33,11 @@ class LinearCodes:
     def __post_init__(self) -> None:
         require(0 < self.meter < math.inf, f"meter must be finite and positive, got {self.meter}")
 
+    def to_metres(self, codes: UInt16[ndarray, "..."]) -> Float64[ndarray, "..."]:
+        """Convert integer depth codes (0 = no depth) to metres by dividing by ``meter``."""
+        out: Float64[ndarray, "..."] = codes.astype(np.float64) / self.meter
+        return out
+
 
 @dataclass(frozen=True, slots=True)
 class LogCodes:
@@ -71,6 +76,21 @@ class LeRobotCodes:
             ref, viewer = np.exp(ref) - self.shift, np.exp(viewer) - self.shift
         viewer[[0, -1]] = self.depth_min, self.depth_max
         return np.clip(ref, self.depth_min, self.depth_max), viewer.astype(np.float32)
+
+    def to_metres(self, codes: UInt16[ndarray, "..."]) -> Float32[ndarray, "..."]:
+        """Map 12-bit LeRobot codes (0..4095) to metres via the viewer lookup table."""
+        require(int(codes.max(initial=0)) < 4096, "LeRobot codes must fit 12 bits (max 4095)")
+        tables: tuple[Float32[ndarray, "4096"], Float32[ndarray, "4096"]] = self.depth_tables()
+        viewer: Float32[ndarray, "4096"] = tables[1]
+        out: Float32[ndarray, "..."] = viewer[codes]
+        return out
+
+
+def gray16le_to_codes(raw16: UInt16[ndarray, "..."], bits: int = 10) -> UInt16[ndarray, "..."]:
+    """Shift MSB-aligned ``gray16le`` luma planes (e.g. from FFmpeg/PyAV) down to ``bits``-bit depth codes."""
+    require(1 <= bits <= 16, f"bits must be in [1, 16], got {bits}")
+    codes: UInt16[ndarray, "..."] = np.right_shift(raw16, 16 - bits)
+    return codes
 
 
 def to_log_codes(depth_m: Float64[ndarray, "n h w"], log: LogCodes) -> UInt16[ndarray, "n h w"]:
