@@ -27,6 +27,7 @@ def test_shared_ats_allows_tailscale_http_without_arbitrary_loads() -> None:
     ats: dict = json.loads(ATS_TEMPLATE.read_text())["targetTemplates"]["AppTransportSecurity"]["info"]["properties"]["NSAppTransportSecurity"]
     assert ats.get("NSAllowsLocalNetworking") is True, "LAN hosts (IP addresses, .local) need NSAllowsLocalNetworking"
     assert "NSAllowsArbitraryLoads" not in ats, "iOS ignores NSAllowsArbitraryLoads next to NSAllowsLocalNetworking; do not rely on it"
+    assert ats.keys() & NARROW_GLOBAL_KEYS == {"NSAllowsLocalNetworking"}, "the media and web-content keys open every domain; use NSExceptionDomains"
     tailnet: dict = ats["NSExceptionDomains"]["ts.net"]
     assert tailnet == {"NSIncludesSubdomains": True, "NSExceptionAllowsInsecureHTTPLoads": True}
 
