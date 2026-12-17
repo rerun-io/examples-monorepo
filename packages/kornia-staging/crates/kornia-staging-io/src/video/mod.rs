@@ -22,6 +22,11 @@ pub use decoder::Dav1dDecoder;
 #[cfg(feature = "decoder-rav1d")]
 pub use decoder::Rav1dDecoder;
 
+#[cfg(all(unix, feature = "decoder-ffmpeg"))]
+mod ffmpeg_decoder;
+#[cfg(all(unix, feature = "decoder-ffmpeg"))]
+pub use ffmpeg_decoder::{FfmpegCodec, FfmpegDecoder};
+
 #[cfg(all(target_vendor = "apple", feature = "decoder-videotoolbox"))]
 mod vt;
 #[cfg(all(target_vendor = "apple", feature = "decoder-videotoolbox"))]

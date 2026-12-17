@@ -39,6 +39,8 @@ enum Backend {
     Rav1d,
     #[cfg(feature = "catalog-decode-openh264")]
     OpenH264,
+    #[cfg(all(unix, feature = "catalog-decode-ffmpeg"))]
+    Ffmpeg,
 }
 
 #[cfg(all(target_vendor = "apple", feature = "catalog-decode-videotoolbox"))]
@@ -66,7 +68,11 @@ fn backends(codec: VideoCodec, pref: DecoderPref) -> Result<Vec<Backend>, String
             sw.push(Backend::OpenH264);
             "H.264"
         }
-        VideoCodec::H265 => "H.265",
+        VideoCodec::H265 => {
+            #[cfg(all(unix, feature = "catalog-decode-ffmpeg"))]
+            sw.push(Backend::Ffmpeg);
+            "H.265"
+        }
     };
     let mut list = Vec::new();
     match pref {
@@ -126,6 +132,10 @@ fn open_backend(
         Backend::Rav1d => Ok(Box::new(kornia_staging_io::video::Rav1dDecoder::open()?)),
         #[cfg(feature = "catalog-decode-openh264")]
         Backend::OpenH264 => Ok(Box::new(kornia_staging_io::video::OpenH264Decoder::open()?)),
+        #[cfg(all(unix, feature = "catalog-decode-ffmpeg"))]
+        Backend::Ffmpeg => Ok(Box::new(kornia_staging_io::video::FfmpegDecoder::open(
+            kornia_staging_io::video::FfmpegCodec::H265,
+        )?)),
     }
 }
 
@@ -528,8 +538,11 @@ mod tests {
             assert!(hw.unwrap_err().contains("Apple VideoToolbox"));
         }
 
-        // Sw never selects VideoToolbox and preserves explicit CPU priority (Dav1d -> Rav1d, OpenH264).
+        // Sw never selects VideoToolbox and preserves explicit CPU priority (Dav1d -> Rav1d, OpenH264, Ffmpeg).
         let sw_h265 = backends(VideoCodec::H265, DecoderPref::Sw);
+        #[cfg(all(unix, feature = "catalog-decode-ffmpeg"))]
+        assert_eq!(sw_h265.unwrap(), vec![Backend::Ffmpeg]);
+        #[cfg(not(all(unix, feature = "catalog-decode-ffmpeg")))]
         assert!(sw_h265.unwrap_err().contains("H.265"));
 
         #[cfg(all(target_vendor = "apple", feature = "catalog-decode-videotoolbox"))]

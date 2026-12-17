@@ -12,6 +12,7 @@ encoder = ["dep:libc"]
 decoder-openh264 = ["dep:openh264"]
 decoder-dav1d = ["dep:libc", "dep:cc"]
 decoder-rav1d = ["dep:re_rav1d"]
+decoder-ffmpeg = []
 decoder-videotoolbox = ["dep:cc"]
 
 [lints]
