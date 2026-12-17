@@ -147,6 +147,7 @@ impl Stages {
 }
 
 pub(crate) struct Kernels {
+    planes: std::sync::OnceLock<Kernel>,
     pub splats: Stages,
     pub hexels: Stages,
     pub images: Stages,
@@ -178,6 +179,17 @@ const RASTERS: [&str; 5] = [
 ];
 
 impl Kernels {
+    pub fn planes(&self, device: &wgpu::Device) -> &Kernel {
+        self.planes.get_or_init(|| {
+            let source = crate::shader::resolve_variant("planes.wgsl", false);
+            pipeline(
+                device,
+                &module(device, &source),
+                "raster_planes",
+                &[(0, U), (1, R), (2, R), (3, R), (5, W), (7, R), (11, R)],
+            )
+        })
+    }
     /// Pipelines for the device: the subgroup scan and sort where `SUBGROUP` is enabled, the
     /// workgroup-memory variant otherwise (same results; WebGPU without "subgroups").
     pub fn new(device: &wgpu::Device) -> Self {
@@ -209,6 +221,7 @@ impl Kernels {
             rasters: std::array::from_fn(|i| (i < targets).then(|| kernel(raster, RASTERS[i]))),
         };
         Self {
+            planes: Default::default(),
             splats: stages(
                 &projection,
                 "project_forward",

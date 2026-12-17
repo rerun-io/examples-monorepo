@@ -119,3 +119,9 @@ impl Target {
         }
     }
 }
+
+#[derive(Clone, PartialEq)]
+pub(crate) enum Destination {
+    Standard(Target),
+    Planes(wgpu::Buffer),
+}

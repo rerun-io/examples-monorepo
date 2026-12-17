@@ -37,6 +37,8 @@ pub(crate) fn resolve_variant(name: &'static str, subgroups: bool) -> String {
             "map.wgsl" => include_str!("../shader/map.wgsl"),
             "project.wgsl" => include_str!("../shader/project.wgsl"),
             "raster.wgsl" => include_str!("../shader/raster.wgsl"),
+            "splat_coverage.wgsl" => include_str!("../shader/splat_coverage.wgsl"),
+            "planes.wgsl" => include_str!("../shader/planes.wgsl"),
             "scan.wgsl" => include_str!("../shader/scan.wgsl"),
             "scan_block.wgsl" => include_str!("../shader/scan_block.wgsl"),
             "scan_common.wgsl" => include_str!("../shader/scan_common.wgsl"),
