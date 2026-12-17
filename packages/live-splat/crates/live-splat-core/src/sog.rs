@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use brush_serde::SplatData;
 use image::{ExtendedColorType, ImageEncoder, codecs::webp::WebPEncoder};
+use rayon::prelude::*;
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -203,11 +204,10 @@ impl<'a> Scene<'a> {
             "quats":{"files":["quats.webp"]},
             "sh0":{"codebook":dc,"files":["sh0.webp"]}
         });
-        let mut planes = BTreeMap::new();
-        let mut pack = |name, texel: &dyn Fn(usize) -> [u8; 4]| -> Result<()> {
+        let mut inputs = Vec::new();
+        let mut pack = |name, texel: &dyn Fn(usize) -> [u8; 4]| {
             let pixels = order.iter().flat_map(|&i| texel(i as usize)).collect();
-            planes.insert(name, webp(pixels, width)?);
-            Ok(())
+            inputs.push((name, pixels, width));
         };
         for (byte, name) in ["means_l", "means_u"].into_iter().enumerate() {
             pack(name, &|i| {
@@ -222,17 +222,17 @@ impl<'a> Scene<'a> {
                     rgba[a] = ((t * 65535.).round() as u16).to_le_bytes()[byte];
                 }
                 rgba
-            })?;
+            });
         }
-        pack("quats", &|i| smallest_three(self.rotation(i)))?;
+        pack("quats", &|i| smallest_three(self.rotation(i)));
         pack("scales", &|i| {
             let [r, g, b] = self.scales[i].map(|v| nearest(&scales, v));
             [r, g, b, 255]
-        })?;
+        });
         pack("sh0", &|i| {
             let [r, g, b] = self.sh[i * self.stride].map(|v| nearest(&dc, v));
             [r, g, b, self.alpha(i)]
-        })?;
+        });
         if self.degree > 0 {
             let rest = self.stride - 1;
             // Binary subdivision to at most 2^16 palette entries (v2 labels).
@@ -265,10 +265,14 @@ impl<'a> Scene<'a> {
                     [r, g, b, 255]
                 })
                 .collect();
-            planes.insert("shN_centroids", webp(pixels, 64 * rest)?);
-            planes.insert("shN_labels", webp(labels, width)?);
+            inputs.push(("shN_centroids", pixels, 64 * rest));
+            inputs.push(("shN_labels", labels, width));
             meta["shN"] = json!({"bands":self.degree,"count":count,"codebook":ac,"files":["shN_centroids.webp","shN_labels.webp"]});
         }
+        let planes = inputs
+            .into_par_iter()
+            .map(|(name, pixels, width)| Ok((name, webp(pixels, width)?)))
+            .collect::<Result<_>>()?;
         Ok(Encoded {
             meta: meta.to_string(),
             planes,
