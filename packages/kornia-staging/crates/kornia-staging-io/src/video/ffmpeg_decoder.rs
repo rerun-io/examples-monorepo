@@ -8,8 +8,11 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, channel, sync_channel,
+};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use kornia_image::ImageSize;
 
@@ -185,8 +188,11 @@ fn read_y4m_stream<R: Read>(
     }
 }
 
-/// Maximum packets submitted ahead of decoded frames before waiting for `ffmpeg` output.
+/// Maximum packets submitted ahead of decoded frames before pacing against `ffmpeg` output.
 const MAX_IN_FLIGHT_PACKETS: usize = 16;
+/// Bounded wait used when pacing `stdin` against `stdout`; timing out lets callers keep feeding
+/// packets if `ffmpeg` still needs more input (e.g., stream probing or leading non-IDR packets).
+const PACE_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Streaming `ffmpeg` subprocess packet decoder delivering native 8-bit luma planes via Y4M.
 pub struct FfmpegDecoder {
@@ -212,6 +218,10 @@ impl FfmpegDecoder {
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-flags",
+                "low_delay",
+                "-threads",
+                "1",
                 "-f",
                 codec.input_format(),
                 "-i",
@@ -322,10 +332,18 @@ impl PacketDecoder for FfmpegDecoder {
         }
         self.packets_in += 1;
         self.drain_ready(on_plane)?;
-        if self.packets_in.saturating_sub(self.frames_out) >= MAX_IN_FLIGHT_PACKETS {
-            if let Some(item) = self.rx.as_ref().and_then(|rx| rx.recv().ok()) {
-                self.emit_plane(item?, on_plane)?;
-                self.drain_ready(on_plane)?;
+        // Only pace after the first frame is out so initial stream probing never stalls.
+        if self.frames_out > 0
+            && self.packets_in.saturating_sub(self.frames_out) >= MAX_IN_FLIGHT_PACKETS
+        {
+            if let Some(rx) = self.rx.as_ref() {
+                match rx.recv_timeout(PACE_TIMEOUT) {
+                    Ok(item) => {
+                        self.emit_plane(item?, on_plane)?;
+                        self.drain_ready(on_plane)?;
+                    }
+                    Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+                }
             }
         }
         Ok(())
@@ -405,6 +423,7 @@ mod tests {
 
     #[test]
     fn decodes_h265_packets_to_luma_planes() {
+        const N_FRAMES: usize = 32; // > MAX_IN_FLIGHT_PACKETS to exercise steady-state pacing.
         let out = match Command::new("ffmpeg")
             .args([
                 "-hide_banner",
@@ -415,13 +434,13 @@ mod tests {
                 "-i",
                 "testsrc=size=64x48:rate=30",
                 "-frames:v",
-                "3",
+                "32",
                 "-c:v",
                 "libx265",
                 "-pix_fmt",
                 "yuv420p",
                 "-x265-params",
-                "bframes=0:keyint=3:repeat-headers=1:log-level=error",
+                "bframes=0:keyint=15:repeat-headers=1:log-level=error",
                 "-f",
                 "hevc",
                 "pipe:1",
@@ -437,7 +456,7 @@ mod tests {
         if let Some(last) = splitter.finish() {
             aus.push(last);
         }
-        assert_eq!(aus.len(), 3);
+        assert_eq!(aus.len(), N_FRAMES);
 
         let mut dec = FfmpegDecoder::open(FfmpegCodec::H265).unwrap();
         let mut frames = 0usize;
@@ -453,6 +472,6 @@ mod tests {
                 .unwrap();
         }
         dec.flush(&mut on_plane).unwrap();
-        assert_eq!(frames, 3);
+        assert_eq!(frames, N_FRAMES);
     }
 }
