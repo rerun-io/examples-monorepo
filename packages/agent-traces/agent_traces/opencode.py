@@ -7,6 +7,7 @@ host checked, so only the current tables are read, always from a private copy.
 """
 
 import hashlib
+import sqlite3
 from collections import Counter
 from dataclasses import astuple, dataclass
 from pathlib import Path
@@ -16,6 +17,7 @@ from serde import SerdeError, field, from_dict, serde
 
 from agent_traces import events as ev
 from agent_traces.sources import Discovery, SessionSource, sqlite_snapshot
+from agent_traces.timestamps import milliseconds_to_ns
 
 DATABASE: str = "opencode.db"
 V1_SCHEMA: str = "opencode_v1_schema"
@@ -233,22 +235,25 @@ def is_home(home: Path) -> bool:
 def read_rows(database: Path, result: Discovery) -> tuple[dict[str, SessionRow], dict[str, list[MessageRow]]]:
     """Read the current tables from one private copy."""
     with sqlite_snapshot(database) as connection:
-        tables: set[str] = {name for (name,) in connection.execute("select name from sqlite_master where type = 'table'")}
-        if "session_v2" not in tables:
-            if "session" in tables:
-                result.skipped[database] = V1_SCHEMA
-            return {}, {}
-        sessions: dict[str, SessionRow] = {
-            row[0]: SessionRow(row[0], row[1] or "", row[2], row[3] or "", row[4], float(row[5] or 0.0))
-            for row in connection.execute("select id, parent_id, directory, title, version, cost from session_v2")}
-        parts: dict[str, list[bytes]] = {}
-        if "session_part" in tables:
-            for message_id, data in connection.execute("select message_id, data from session_part order by message_id, ordinal"):
-                parts.setdefault(message_id, []).append(data.encode())
-        messages: dict[str, list[MessageRow]] = {}
-        for message_id, session_id, kind, seq, time_created, data in connection.execute(
-                "select id, session_id, type, seq, time_created, data from session_message order by session_id, seq"):
-            messages.setdefault(session_id, []).append(MessageRow(message_id, kind, seq, time_created, data.encode(), tuple(parts.get(message_id, ()))))
+        try:
+            tables: set[str] = {name for (name,) in connection.execute("select name from sqlite_master where type = 'table'")}
+            if "session_v2" not in tables:
+                if "session" in tables:
+                    result.skipped[database] = V1_SCHEMA
+                return {}, {}
+            sessions: dict[str, SessionRow] = {
+                row[0]: SessionRow(row[0], row[1] or "", row[2], row[3] or "", row[4], float(row[5] or 0.0))
+                for row in connection.execute("select id, parent_id, directory, title, version, cost from session_v2")}
+            parts: dict[str, list[bytes]] = {}
+            if "session_part" in tables:
+                for message_id, data in connection.execute("select message_id, data from session_part order by message_id, ordinal"):
+                    parts.setdefault(message_id, []).append(data.encode())
+            messages: dict[str, list[MessageRow]] = {}
+            for message_id, session_id, kind, seq, time_created, data in connection.execute(
+                    "select id, session_id, type, seq, time_created, data from session_message order by session_id, seq"):
+                messages.setdefault(session_id, []).append(MessageRow(message_id, kind, seq, time_created, data.encode(), tuple(parts.get(message_id, ()))))
+        except sqlite3.Error as error:
+            raise ValueError(f"{database}: unexpected opencode schema ({error})") from None
     return sessions, messages
 
 
@@ -298,9 +303,33 @@ def parse_tree(database: Path, rows: list[SessionRow], trees: dict[str, list[Mes
     )
 
 
-def ns(milliseconds: int) -> int:
-    """Millisecond Unix time to nanoseconds."""
-    return milliseconds * 1_000_000
+def _tool_payloads(item: ContentItem, stamp: int, skipped: Counter[str]) -> list[tuple[ev.Payload, int]]:
+    """Convert one completed or pending opencode tool item into neutral call/result payloads."""
+    state: ToolState | None = item.state
+    if state is None:
+        return []
+    kind: ev.ToolKind = tool_kind(item.name)
+    out: list[tuple[ev.Payload, int]] = [(ev.ToolCall(item.name, item.id, orjson.dumps(state.input).decode(), kind), stamp)]
+    if state.status not in {"completed", "error"}:
+        skipped["unfinished_tool"] += 1
+        return out
+    files: list[OutputItem] = [output for output in state.content if output.type != "text"]
+    if files:
+        skipped["tool_file_output"] += len(files)
+    text: str = "\n".join(output.text for output in state.content if output.type == "text")
+    if state.error is not None:
+        text = "\n".join(filter(None, (text, state.error.message)))
+    metadata: object = state.metadata
+    if isinstance(metadata, dict):
+        metadata = {key: value for key, value in metadata.items() if key != "output"}  # Same text as the output items.
+    native: dict[str, object] = {"status": state.status, "metadata": metadata,
+                                 "error": {"type": state.error.type} if state.error else None,
+                                 "files": [{"type": f.type, "mime": f.mime, "name": f.name} for f in files]}
+    began: int | None = item.time.ran if item.time.ran is not None else item.time.created
+    elapsed: float | None = float(item.time.completed - began) if item.time.completed is not None and began is not None else None
+    completed_stamp: int = milliseconds_to_ns(item.time.completed) if item.time.completed is not None else stamp
+    out.append((ev.ToolResult(item.name, item.id, text, orjson.dumps(native).decode(), kind, elapsed, is_error=state.status == "error"), completed_stamp))
+    return out
 
 
 def interpret(messages: list[MessageRow], skipped: Counter[str], models: set[str]) -> list[ev.TimedRecord]:
@@ -316,7 +345,7 @@ def interpret(messages: list[MessageRow], skipped: Counter[str], models: set[str
         effort: str = data.model.variant if data.model else ""
         if model and message.kind == "assistant":
             models.add(model)
-        start: int = ns(message.time_created)
+        start: int = milliseconds_to_ns(message.time_created)
 
         def add(payload: ev.Payload, stamp: int = start, turn_id: str = "", message: MessageRow = message, model: str = model, effort: str = effort) -> None:
             """Stamp one payload with this message's provenance."""
@@ -333,38 +362,18 @@ def interpret(messages: list[MessageRow], skipped: Counter[str], models: set[str
                 add(ev.Prompt(data.text, role="injected"))
             case "assistant":
                 for item in content:
-                    stamp: int = ns(item.time.created) if item.time.created is not None else start
+                    stamp: int = milliseconds_to_ns(item.time.created) if item.time.created is not None else start
                     match item.type:
                         case "text":
                             add(ev.AssistantText(item.text), stamp)
                         case "reasoning":
                             add(ev.Thinking(item.text), stamp)
                         case "tool" if item.state is not None:
-                            state: ToolState = item.state
-                            kind: ev.ToolKind = tool_kind(item.name)
-                            add(ev.ToolCall(item.name, item.id, orjson.dumps(state.input).decode(), kind), stamp)
-                            if state.status not in {"completed", "error"}:
-                                skipped["unfinished_tool"] += 1
-                                continue
-                            files: list[OutputItem] = [output for output in state.content if output.type != "text"]
-                            if files:
-                                skipped["tool_file_output"] += len(files)
-                            text: str = "\n".join(output.text for output in state.content if output.type == "text")
-                            if state.error is not None:
-                                text = "\n".join(filter(None, (text, state.error.message)))
-                            metadata: object = state.metadata
-                            if isinstance(metadata, dict):
-                                metadata = {key: value for key, value in metadata.items() if key != "output"}  # Same text as the output items.
-                            native: dict[str, object] = {"status": state.status, "metadata": metadata,
-                                                         "error": {"type": state.error.type} if state.error else None,
-                                                         "files": [{"type": f.type, "mime": f.mime, "name": f.name} for f in files]}
-                            began: int | None = item.time.ran if item.time.ran is not None else item.time.created
-                            elapsed: float | None = float(item.time.completed - began) if item.time.completed is not None and began is not None else None
-                            add(ev.ToolResult(item.name, item.id, text, orjson.dumps(native).decode(), kind, elapsed, is_error=state.status == "error"),
-                                ns(item.time.completed) if item.time.completed is not None else stamp)
+                            for payload, payload_stamp in _tool_payloads(item, stamp, skipped):
+                                add(payload, payload_stamp)
                         case _:
                             skipped[f"unknown_content:{item.type}"] += 1
-                end: int = ns(data.time.completed) if data.time.completed is not None else start
+                end: int = milliseconds_to_ns(data.time.completed) if data.time.completed is not None else start
                 if data.tokens is not None:
                     tokens: Tokens = data.tokens
                     add(ev.UsageSample(ev.Usage(input_tokens=tokens.input, output_tokens=tokens.output, cache_read_tokens=tokens.cache.read,

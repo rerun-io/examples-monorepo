@@ -32,15 +32,24 @@ def open_transcript(path: Path) -> io.BufferedReader:
     stream: io.BufferedReader = path.open("rb")
     if path.suffix != ".zst":
         return stream
-    return io.BufferedReader(zstandard.ZstdDecompressor().stream_reader(stream, read_across_frames=True))
+    try:
+        return io.BufferedReader(zstandard.ZstdDecompressor().stream_reader(stream, read_across_frames=True))
+    except zstandard.ZstdError as error:
+        stream.close()
+        raise ValueError(f"{path}: invalid zstd stream ({error})") from None
 
 
 def transcript_size(path: Path) -> int:
-    """Decompressed byte count of a transcript, read in blocks."""
+    """Decompressed byte count of a transcript, using stat for plain files."""
+    if path.suffix != ".zst":
+        return path.stat().st_size
     size: int = 0
-    with open_transcript(path) as stream:
-        while block := stream.read(1024 * 1024):
-            size += len(block)
+    try:
+        with open_transcript(path) as stream:
+            while block := stream.read(1024 * 1024):
+                size += len(block)
+    except zstandard.ZstdError as error:
+        raise ValueError(f"{path}: invalid zstd stream ({error})") from None
     return size
 
 
@@ -49,13 +58,17 @@ def sqlite_snapshot(path: Path) -> Iterator[sqlite3.Connection]:
     """Query a private copy of a database and its WAL files, so a live writer never sees our locks."""
     with tempfile.TemporaryDirectory(prefix="agent-traces-") as directory:
         copy: Path = Path(directory) / path.name
-        for suffix in ("", "-wal", "-shm"):
+        shutil.copyfile(path, copy)
+        for suffix in ("-wal", "-shm"):
             source: Path = path.with_name(path.name + suffix)
             if source.is_file():
                 shutil.copyfile(source, copy.with_name(copy.name + suffix))
-        connection: sqlite3.Connection = sqlite3.connect(copy)
         try:
+            connection: sqlite3.Connection = sqlite3.connect(copy)
             connection.execute("PRAGMA query_only = ON")
+        except sqlite3.Error as error:
+            raise ValueError(f"{path}: cannot open SQLite snapshot ({error})") from None
+        try:
             yield connection
         finally:
             connection.close()
@@ -87,26 +100,29 @@ def iter_jsonl(path: Path, decode: Callable[[dict[str, object], int], DecodedRec
         skipped[reason] += 1
         warnings.warn(f"{path}:{index + 1}: {reason}", stacklevel=3)
 
-    with open_transcript(path) as stream:
-        for index, original in enumerate(stream):
-            line: bytes = original.lstrip(b"\0")
-            if line != original:
-                warn(index, "nul-padded-line")
-            try:
-                raw: object = orjson.loads(line)
-            except orjson.JSONDecodeError:
-                recovered: DecodedRecord | None = recover_suffix(line, index, decode, validate_recovered)
-                warn(index, "damaged-line")
-                if recovered is not None:
-                    warn(index, "merged-line")
-                    yield recovered
-                continue
-            if not isinstance(raw, dict):
-                raise ValueError(f"{path}:{index + 1}: expected a JSON object")
-            try:
-                yield decode(raw, index)
-            except (SerdeError, ValueError) as error:
-                raise ValueError(f"{path}:{index + 1}: invalid record structure ({type(error).__name__})") from None
+    try:
+        with open_transcript(path) as stream:
+            for index, original in enumerate(stream):
+                line: bytes = original.lstrip(b"\0")
+                if line != original:
+                    warn(index, "nul-padded-line")
+                try:
+                    raw: object = orjson.loads(line)
+                except orjson.JSONDecodeError:
+                    recovered: DecodedRecord | None = recover_suffix(line, index, decode, validate_recovered)
+                    warn(index, "damaged-line")
+                    if recovered is not None:
+                        warn(index, "merged-line")
+                        yield recovered
+                    continue
+                if not isinstance(raw, dict):
+                    raise ValueError(f"{path}:{index + 1}: expected a JSON object")
+                try:
+                    yield decode(raw, index)
+                except (SerdeError, ValueError) as error:
+                    raise ValueError(f"{path}:{index + 1}: invalid record structure ({type(error).__name__})") from None
+    except zstandard.ZstdError as error:
+        raise ValueError(f"{path}: invalid zstd stream ({error})") from None
 
 
 FOLDED_SUBAGENT: str = "folded-subagent"
@@ -136,6 +152,11 @@ class SessionSource:
     digest: str = ""
     """Content hash for sources that share one database file; empty means hash the input files."""
 
+    def __post_init__(self) -> None:
+        """Require a safe single-component session identifier so output paths cannot escape."""
+        if not self.session_id or self.session_id in {".", ".."} or "/" in self.session_id or "\\" in self.session_id or "\0" in self.session_id:
+            raise ValueError(f"invalid session_id: {self.session_id!r}")
+
 
 @dataclass(frozen=True, slots=True)
 class Discovery:
@@ -158,8 +179,7 @@ def fingerprint(inputs: tuple[Path, ...]) -> str:
         digest.update(str(source.stat().st_size).encode("ascii"))
         digest.update(b"\0")
         with source.open("rb") as stream:
-            while block := stream.read(1024 * 1024):
-                digest.update(block)
+            hashlib.file_digest(stream, lambda: digest)
     return digest.hexdigest()
 
 

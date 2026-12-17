@@ -115,6 +115,8 @@ def main(config: Config) -> Summary:
     if config.profile is not None and not profiles:
         raise ValueError(f"Missing manifest: {config.out[0].expanduser() / config.profile / 'manifest.json'}; run convert-all first")
     total: Summary = Summary(0, 0, 0, 0)
+    client: CatalogClient | None = None
+    known_datasets: set[str] = set()
     for profile_paths in profiles.values():
         profile: Path = profile_paths[0]
         sessions_by_uri: dict[str, str]
@@ -122,9 +124,15 @@ def main(config: Config) -> Summary:
         missing: int
         sessions_by_uri, skipped_duplicates, missing = profile_sessions(profile_paths)
         name: str = config.dataset if config.dataset is not None else f"agent-traces-{profile.name}"
-        client: CatalogClient = CatalogClient(config.catalog_url)
-        entry: DatasetEntry = client.get_dataset(name) if name in client.dataset_names() else client.create_dataset(name)
-        existing: set[str] = set(entry.segment_ids())
+        if client is None:
+            client = CatalogClient(config.catalog_url)
+            known_datasets = set(client.dataset_names())
+        if name in known_datasets:
+            entry: DatasetEntry = client.get_dataset(name)
+        else:
+            entry = client.create_dataset(name)
+            known_datasets.add(name)
+        existing: set[str] = set(entry.segment_ids()) if sessions_by_uri and not config.replace else set()
         registered: int = 0
         errors: int = 0
         failed_uris: set[str] = set()
@@ -157,16 +165,30 @@ def main(config: Config) -> Summary:
             retired_files = owned_blueprint_files(table["rerun_storage_urls"].to_pylist(), profile)
         stamp: str = uuid4().hex
         recording_path: Path = (profile / f"agent-traces-{stamp}.rbl").resolve()
-        with atomic_write(recording_path) as temporary:
-            catalog_blueprint().save("agent_traces", temporary)
         table_path: Path = (profile / f"agent-traces-table-{stamp}.rbl").resolve()
-        save_table_blueprint(table_path, entry.segment_table().schema().names)
-        # Names are unique per dataset: the previous run's blueprints give theirs up until they retire below.
-        for blueprint_name in (BLUEPRINT_NAME, TABLE_BLUEPRINT_NAME):
-            if (holder := entry.get_blueprint_by_name(blueprint_name)) is not None:
-                holder.rename(f"{blueprint_name} (retiring {holder.id})")
-        entry.register_blueprint(recording_path.as_uri(), BLUEPRINT_NAME, set_default=True)
-        entry.register_table_blueprint(table_path.as_uri(), TABLE_BLUEPRINT_NAME, set_default=True)
+        unpublished: list[Path] = []
+        renamed: list[tuple[object, str]] = []
+        try:
+            with atomic_write(recording_path) as temporary:
+                catalog_blueprint().save("agent_traces", temporary)
+            unpublished.append(recording_path)
+            save_table_blueprint(table_path, entry.segment_table().schema().names)
+            unpublished.append(table_path)
+            # Names are unique per dataset: the previous run's blueprints give theirs up until they retire below.
+            for blueprint_name in (BLUEPRINT_NAME, TABLE_BLUEPRINT_NAME):
+                if (holder := entry.get_blueprint_by_name(blueprint_name)) is not None:
+                    holder.rename(f"{blueprint_name} (retiring {holder.id})")
+                    renamed.append((holder, blueprint_name))
+            entry.register_blueprint(recording_path.as_uri(), BLUEPRINT_NAME, set_default=True)
+            unpublished.remove(recording_path)
+            entry.register_table_blueprint(table_path.as_uri(), TABLE_BLUEPRINT_NAME, set_default=True)
+            unpublished.remove(table_path)
+        except Exception:
+            for path in unpublished:
+                path.unlink(missing_ok=True)
+            for holder, original_name in reversed(renamed):
+                holder.rename(original_name)  # type: ignore[attr-defined]
+            raise
         if previous is not None and retiring:
             previous.unregister(segments_to_drop=retiring, layers_to_drop=[]).wait()
             for path in retired_files:

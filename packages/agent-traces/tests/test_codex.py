@@ -99,20 +99,20 @@ def test_legacy_usage_deduplicates_within_each_turn(rollout_builder: RolloutBuil
 
 
 @pytest.mark.parametrize(
-    "native,name,kind,fields",
+    "native,fields",
     [
-        ("CommandExecution", "exec", "shell", {"command": ["bash", "-lc", "echo synthetic"], "aggregated_output": "synthetic", "exit_code": 0}),
-        ("FileChange", "apply_patch", "file_edit", {"changes": {"test.txt": {"type": "add", "unified_diff": "+test"}}}),
-        ("McpToolCall", "mcp/server/tool", "mcp", {"server": "server", "tool": "tool", "arguments": {"a": 1}}),
-        ("WebSearch", "web_search", "web_search", {}),
-        ("Plan", "update_plan", "plan", {}),
-        ("SubAgentActivity", "spawn_agent", "subagent", {"kind": "spawn_agent", "agent_thread_id": "child"}),
-        ("ImageView", "view_image", "image", {"path": "/synthetic/image.png"}),
-        ("Extension", "custom", "other", {"kind": "custom"}),
+        ("CommandExecution", {"command": ["bash", "-lc", "echo synthetic"], "aggregated_output": "synthetic", "exit_code": 0}),
+        ("FileChange", {"changes": {"test.txt": {"type": "add", "unified_diff": "+test"}}}),
+        ("McpToolCall", {"server": "server", "tool": "tool", "arguments": {"a": 1}}),
+        ("WebSearch", {}),
+        ("Plan", {}),
+        ("SubAgentActivity", {"kind": "spawn_agent", "agent_thread_id": "child"}),
+        ("ImageView", {"path": "/synthetic/image.png"}),
+        ("Extension", {"kind": "custom"}),
     ],
 )
 def test_tool_items_share_native_entities(
-    rollout_builder: RolloutBuilder, tmp_path: Path, native: str, name: str, kind: str, fields: dict[str, object]
+    rollout_builder: RolloutBuilder, tmp_path: Path, native: str, fields: dict[str, object]
 ) -> None:
     """Native execution items keep their own identities without fabricating model calls."""
     rollout_builder.meta()
@@ -120,14 +120,11 @@ def test_tool_items_share_native_entities(
     entities: dict[str, pa.Table] = read_entities(write_session_rrd(parse_rollout(rollout_builder.path), tmp_path / "tool.rrd").path)
     expected: dict[str, str] = {"CommandExecution": "command", "FileChange": "file_change", "McpToolCall": "mcp", "WebSearch": "web_search", "Plan": "update_plan", "SubAgentActivity": "subagent", "ImageView": "image_view", "Extension": "extension"}
     assert metadata_values(entities[f"/executions/{expected[native]}"], 'item_id') == [["item"]]
-    assert not any(entity.startswith("/tools/") for entity in entities)
+    assert "/tools" not in entities and not any(entity.startswith("/tools/") for entity in entities)
 
 
-def test_images_from_response_and_local_files(rollout_builder: RolloutBuilder, tmp_path: Path, png_bytes: bytes) -> None:
+def test_images_from_response_and_local_files(rollout_builder: RolloutBuilder, tmp_path: Path, png_bytes: bytes, png_base64: str) -> None:
     """Both image sources are decoded without replaying raw message text."""
-    import base64
-
-
     local: Path = tmp_path / "image.png"
     local.write_bytes(png_bytes)
     rollout_builder.meta()
@@ -140,7 +137,7 @@ def test_images_from_response_and_local_files(rollout_builder: RolloutBuilder, t
         type="message",
         content=[
             {"type": "text", "text": "not a second prompt"},
-            {"type": "input_image", "image_url": "data:image/png;base64," + base64.b64encode(png_bytes).decode()},
+            {"type": "input_image", "image_url": f"data:image/png;base64,{png_base64}"},
         ],
     )
     rollout_builder.add("event_msg", type="user_message", local_images=[str(local), str(tmp_path / "missing.png")])
@@ -347,7 +344,7 @@ def test_tool_elapsed_does_not_use_the_raw_call_output_span(rollout_builder: Rol
     rollout_builder.item("CommandExecution", id="c1", command=["bash", "-lc", "ls"], status="completed", exit_code=0, aggregated_output="ok",
                          )
     entities: dict[str, pa.Table] = read_entities(write_session_rrd(parse_rollout(rollout_builder.path), tmp_path / "elapsed.rrd").path)
-    assert "/elapsed/tools/exec" not in entities
+    assert not any(entity.startswith("/elapsed/tools/") for entity in entities)
 
 
 def test_message_identity_and_late_usage_across_turns(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
@@ -559,7 +556,7 @@ def test_model_calls_join_only_by_call_id(rollout_builder: RolloutBuilder, tmp_p
     assert metadata_values(executions, 'item_id') == [["model-call"], ["execution"]]
     assert executions["call_id"].to_pylist() == [[], ["model-call"]]
     assert entities["/__properties/session"]["n_tool_calls"].to_pylist() == [[1]]
-    assert not any("elapsed_ms/" in name for name in entities)
+    assert not any(name.startswith("/elapsed/tools/") for name in entities)
 
 
 def test_child_without_native_items_keeps_messages_once(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
@@ -746,13 +743,11 @@ def test_unknown_event_keeps_local_images(rollout_builder: RolloutBuilder, png_b
 
 
 @pytest.mark.parametrize("tag", ["function_call_output", "custom_tool_call_output"])
-def test_tool_output_images_are_media(rollout_builder: RolloutBuilder, tmp_path: Path, png_bytes: bytes, tag: str) -> None:
+def test_tool_output_images_are_media(rollout_builder: RolloutBuilder, tmp_path: Path, png_bytes: bytes, png_base64: str, tag: str) -> None:
     """Tool output images retain bytes and call provenance without base64 in text."""
-    import base64
-
     import orjson
 
-    encoded: str = base64.b64encode(png_bytes).decode()
+    encoded: str = png_base64
     rollout_builder.meta()
     rollout_builder.add("response_item", type="function_call", call_id="view", name="view_image", arguments="{}")
     output: list[dict[str, str]] = [

@@ -1,11 +1,27 @@
 """Explicit model calls and independent native execution details."""
 
+from dataclasses import dataclass
+
 import orjson
 
 from agent_traces import codex_records as cr
 from agent_traces import events as ev
 
 FAILED_STATUSES: frozenset[str] = frozenset({"failed", "declined", "cancelled"})
+
+
+@dataclass(frozen=True, slots=True)
+class NativeExecution:
+    """Native execution metadata captured at the decoding boundary."""
+
+    entity_name: str
+    """Execution entity suffix."""
+    input_json: str
+    """Native input fields only."""
+    raw_json: str
+    """Native metadata without duplicated text output."""
+    call_id: str = ""
+    """Explicit model call identity when present."""
 
 
 TOOL_KINDS: dict[str, ev.ToolKind] = {
@@ -42,8 +58,9 @@ TOOL_KINDS: dict[str, ev.ToolKind] = {
 
 def model_tool(item: cr.ModelTool, calls: dict[str, cr.ModelCall]) -> ev.ToolCall | ev.ToolResult:
     """Preserve raw call input and output, joining only the call identifier."""
-    call: cr.ModelCall | None = calls.get(item.call_id)
-    name: str = call.name if call is not None and call.name else "unknown"
+    call: cr.ModelCall | None = calls.get(item.call_id) if item.call_id else None
+    raw_name: str = item.name if isinstance(item, cr.ModelCall) else (call.name if call is not None else "")
+    name: str = raw_name or "unknown"
     kind: ev.ToolKind = "mcp" if name.startswith(("mcp__", "mcp/")) else TOOL_KINDS.get(name.rsplit(".", 1)[-1], "other")
     name = ev.tool_path(name)
     match item:
@@ -56,7 +73,7 @@ def model_tool(item: cr.ModelTool, calls: dict[str, cr.ModelCall]) -> ev.ToolCal
             return ev.ToolResult(name, item.call_id, text_output, "", kind, None)
 
 
-def execution(item: cr.CommandExecution | cr.FileChange | cr.McpToolCall | cr.OtherTool, raw_json: str, input_json: str, entity_name: str, call_id: str) -> ev.Execution:
+def execution(item: cr.CommandExecution | cr.FileChange | cr.McpToolCall | cr.OtherTool, native: NativeExecution) -> ev.Execution:
     """Keep native execution output, inputs and explicit relationships."""
     text: str = ""
     is_error: bool = False
@@ -69,4 +86,4 @@ def execution(item: cr.CommandExecution | cr.FileChange | cr.McpToolCall | cr.Ot
     elif isinstance(item, cr.McpToolCall):
         text = item.error.message if item.error else ""
         is_error = item.error is not None or item.status in FAILED_STATUSES
-    return ev.Execution(entity_name, item.id, text, input_json, raw_json, call_id, is_error)
+    return ev.Execution(native.entity_name, item.id, text, native.input_json, native.raw_json, native.call_id, is_error)

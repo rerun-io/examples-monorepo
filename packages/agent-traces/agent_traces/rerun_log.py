@@ -12,7 +12,7 @@ import rerun as rr
 
 from agent_traces.blueprint import session_blueprint
 from agent_traces.events import Scalar, Session
-from agent_traces.rows import FACT_TYPES, ImageRow, Row, Rows, ScalarRow, TextRow, collect_rows
+from agent_traces.rows import FACT_TYPES, ImageRow, Row, Rows, ScalarRow, TextRow, collect_rows, scalar_series_name
 from agent_traces.writing import atomic_write
 
 PROPERTY_TYPES: dict[str, pa.DataType] = {
@@ -71,7 +71,7 @@ def write_session_rrd(session: Session, out: Path, *, host: str | None = None) -
                 send(entity, texts, lambda batch: rr.TextLog.columns(text=[row.text for row in batch], level=[row.level for row in batch],
                                                        color=np.array([row.color for row in batch], dtype=np.uint32)))
             for entity, scalars in rows.scalars.items():
-                recording.log(entity, rr.SeriesLines(names=rows.series_names[entity]), static=True)
+                recording.log(entity, rr.SeriesLines(names=scalar_series_name(entity)), static=True)
                 send(entity, scalars, lambda batch: rr.Scalars.columns(scalars=[row.value for row in batch]))
             for entity, images in rows.images.items():
                 send(entity, images, lambda batch: rr.EncodedImage.columns(blob=[row.blob for row in batch], media_type=[row.media_type for row in batch]))

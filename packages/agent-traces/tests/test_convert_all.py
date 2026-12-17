@@ -459,9 +459,14 @@ raise SystemExit(summary.exit_code)
             assert second.poll() is None
     finally:
         (tmp_path / "release").touch()
-        first.communicate(timeout=15)
-        if second is not None:
-            second.communicate(timeout=15)
+        for proc in (first, second):
+            if proc is None:
+                continue
+            try:
+                proc.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate(timeout=5)
     assert first.returncode == 0
     assert second is not None and second.returncode == 0
     assert set(load_manifest(tmp_path / "out/shared/manifest.json").sessions) == {"first", "second"}
