@@ -88,6 +88,7 @@ async fn offline_multicam_improves_tilted_plane() -> Result<()> {
             split: FrameSplit::Train,
             rgb: vec![50; (w * h * 3) as usize],
             camera,
+            source_camera: None,
             position: Vec3::X * tx,
             rotation: Quat::IDENTITY,
             depth: Some(DepthObservation {
@@ -200,6 +201,7 @@ async fn offline_depth_seed_needs_no_surface_observations() -> Result<()> {
         split: FrameSplit::Train,
         rgb: vec![128; 16 * 16 * 3],
         camera,
+        source_camera: None,
         position: Vec3::ZERO,
         rotation: glam::Quat::IDENTITY,
         depth: Some(DepthObservation {

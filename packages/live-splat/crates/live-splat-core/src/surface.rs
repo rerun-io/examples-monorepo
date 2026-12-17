@@ -1,6 +1,6 @@
 //! Differentiable tangent planes for rectified RDF cameras.
 
-use crate::pose_opt::rotate_vecs_by_quat;
+use crate::{pose_opt::rotate_vecs_by_quat, render_budget::RenderBudgetCache};
 use brush_render::{
     bwd::render_splats_with_pass,
     camera::Camera,
@@ -150,6 +150,8 @@ pub struct SurfaceLossConfig {
     pub prior_weight: f32,
     pub consistency_weight: f32,
     pub final_consistency_weight: f32,
+    pub consistency_boost_start: usize,
+    pub consistency_boost_ramp: usize,
     pub flat_weight: f32,
     pub ratio_weight: f32,
     pub max_ratio: f32,
@@ -157,6 +159,8 @@ pub struct SurfaceLossConfig {
     pub ramp_steps: usize,
     pub gate_start: Option<usize>,
     pub gate_degrees: f32,
+    /// Optional cap on the longest edge of surface supervision renders and targets.
+    pub max_dim: Option<u32>,
 }
 
 impl Default for SurfaceLossConfig {
@@ -166,6 +170,8 @@ impl Default for SurfaceLossConfig {
             prior_weight: 1.,
             consistency_weight: 0.5,
             final_consistency_weight: 0.55,
+            consistency_boost_start: 5500,
+            consistency_boost_ramp: 500,
             flat_weight: 1.,
             ratio_weight: 0.1,
             max_ratio: 2.,
@@ -173,8 +179,23 @@ impl Default for SurfaceLossConfig {
             ramp_steps: 875,
             gate_start: Some(2625),
             gate_degrees: 30.,
+            max_dim: None,
         }
     }
+}
+
+pub fn capped_size(size: UVec2, max_dim: Option<u32>) -> UVec2 {
+    let Some(cap) = max_dim else {
+        return size;
+    };
+    let longest = size.max_element();
+    if longest <= cap || cap == 0 {
+        return size;
+    }
+    UVec2::new(
+        ((u64::from(size.x) * u64::from(cap)) / u64::from(longest)).max(1) as u32,
+        ((u64::from(size.y) * u64::from(cap)) / u64::from(longest)).max(1) as u32,
+    )
 }
 
 pub fn linear_ramp_weight(step: usize, start_step: usize, ramp_steps: usize) -> f32 {
@@ -256,7 +277,7 @@ pub fn compute_surface_losses(
     if let Some(n) = depth_normal {
         let weight = cfg.consistency_weight
             + (cfg.final_consistency_weight - cfg.consistency_weight)
-                * linear_ramp_weight(step, 5500, 500);
+                * linear_ramp_weight(step, cfg.consistency_boost_start, cfg.consistency_boost_ramp);
         loss = loss
             + masked_mean(
                 cosine(direct.clone(), n).neg() + 1.,
@@ -273,32 +294,80 @@ pub fn compute_surface_losses(
 }
 
 pub async fn render_surface(splats: &Splats, camera: &Camera, size: UVec2) -> SurfaceRender {
+    render_surface_inner(splats, camera, size, None).await
+}
+
+pub async fn render_surface_with_budget(
+    splats: &Splats,
+    camera: &Camera,
+    size: UVec2,
+    budgets: &mut RenderBudgetCache,
+) -> SurfaceRender {
+    render_surface_inner(splats, camera, size, Some(budgets)).await
+}
+
+async fn render_surface_inner(
+    splats: &Splats,
+    camera: &Camera,
+    size: UVec2,
+    mut budgets: Option<&mut RenderBudgetCache>,
+) -> SurfaceRender {
     let (normal, offset) = gaussian_plane_features(
         splats.means(),
         splats.log_scales(),
         splats.rotations(),
         camera.local_to_world().into(),
     );
-    let pass = async |dc: Tensor<2>| {
-        let mut planes = splats.clone();
-        planes.sh_coeffs = Param::initialized(ParamId::new(), dc.unsqueeze_dim::<3>(1));
-        render_splats_with_pass(
-            planes,
-            camera,
-            size,
-            glam::Vec3::ZERO,
-            RasterPass::backward_image(),
-        )
-        .await
-        .img
-    };
+    let tw = brush_render::shaders::helpers::TILE_WIDTH;
+    let num_tiles = size.x.div_ceil(tw) * size.y.div_ceil(tw);
+    let num_splats = splats.num_splats();
     // Brush clips negative RGB. Encode (n+1)/2 and remove the bias with live alpha.
-    let rgba = pass(normal / (2. * SH_C0)).await;
+    let rgba = {
+        let mut planes = splats.clone();
+        planes.sh_coeffs = Param::initialized(
+            ParamId::new(),
+            (normal / (2. * SH_C0)).unsqueeze_dim::<3>(1),
+        );
+        let budget = budgets
+            .as_deref_mut()
+            .and_then(|cache| cache.prepare(num_tiles, num_splats));
+        let mut pass = RasterPass::backward_image();
+        if let Some(handle) = &budget {
+            pass = pass.with_budget(handle.clone());
+        }
+        let img = render_splats_with_pass(planes, camera, size, glam::Vec3::ZERO, pass)
+            .await
+            .img;
+        if let (Some(cache), Some(handle)) = (budgets.as_deref_mut(), &budget) {
+            cache.finish(num_tiles, handle);
+        }
+        img
+    };
     let alpha = rgba.clone().slice(s![.., .., 3..4]);
     let normal_sum = rgba.slice(s![.., .., 0..3]) * 2. - alpha.clone();
     // Keep the full metric range below Brush's 100-unit color ceiling.
     let dc = (offset / 128. - 0.5) / SH_C0;
-    let offset_sum = pass(dc.repeat_dim(1, 3)).await.slice(s![.., .., 0..1]) * 128.;
+    let offset_sum = {
+        let mut planes = splats.clone();
+        planes.sh_coeffs = Param::initialized(
+            ParamId::new(),
+            dc.repeat_dim(1, 3).unsqueeze_dim::<3>(1),
+        );
+        let budget = budgets
+            .as_deref_mut()
+            .and_then(|cache| cache.prepare(num_tiles, num_splats));
+        let mut pass = RasterPass::backward_image();
+        if let Some(handle) = &budget {
+            pass = pass.with_budget(handle.clone());
+        }
+        let img = render_splats_with_pass(planes, camera, size, glam::Vec3::ZERO, pass)
+            .await
+            .img;
+        if let (Some(cache), Some(handle)) = (budgets, &budget) {
+            cache.finish(num_tiles, handle);
+        }
+        img.slice(s![.., .., 0..1]) * 128.
+    };
     let k = camera.build_pinhole_params(size);
     plane_depth_from_rendered(normal_sum, offset_sum, alpha, k.fx, k.fy, k.cx, k.cy)
 }
@@ -309,6 +378,23 @@ mod tests {
     use brush_render::gaussian_splats::SplatRenderMode;
     use burn::{backend::wgpu::WgpuDevice, module::Module};
     use glam::Vec3;
+
+    #[test]
+    fn capped_size_preserves_aspect_and_skips_smaller_views() {
+        assert_eq!(capped_size(UVec2::new(1920, 1440), None), UVec2::new(1920, 1440));
+        assert_eq!(
+            capped_size(UVec2::new(1920, 1440), Some(480)),
+            UVec2::new(480, 360)
+        );
+        assert_eq!(
+            capped_size(UVec2::new(640, 480), Some(640)),
+            UVec2::new(640, 480)
+        );
+        assert_eq!(
+            capped_size(UVec2::new(480, 640), Some(320)),
+            UVec2::new(240, 320)
+        );
+    }
 
     #[test]
     fn ramp_counts_the_start_step() {

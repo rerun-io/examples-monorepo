@@ -7,7 +7,7 @@ use crate::{
     ppisp::{PpispConfig, PpispModel},
     seeding::{SeedRayCache, build_inv_depth_target},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use brush_render::{camera::Camera, gaussian_splats::Splats};
 use burn::tensor::{Device, Int, Tensor, TensorData};
 use glam::{Quat, UVec2, Vec3, uvec2};
@@ -349,6 +349,116 @@ pub(crate) fn pack_pixels(rgb: &[u8], w: u32, h: u32, mask: Option<&[u8]>) -> Te
     TensorData::new(packed, [h as usize, w as usize])
 }
 
+fn downscale_rgb_box(rgb: &[u8], w: u32, h: u32, factor: u32) -> Vec<u8> {
+    let nw = w / factor;
+    let nh = h / factor;
+    if factor > 1 && w.is_multiple_of(factor) && h.is_multiple_of(factor) {
+        let f = factor as usize;
+        let area = (f * f) as u32;
+        let half = area / 2;
+        let sw = w as usize;
+        let mut out = vec![0u8; (nw * nh * 3) as usize];
+        for y in 0..nh as usize {
+            let sy0 = y * f;
+            for x in 0..nw as usize {
+                let sx0 = x * f;
+                let (mut r, mut g, mut b) = (half, half, half);
+                for dy in 0..f {
+                    let row = (sy0 + dy) * sw + sx0;
+                    for dx in 0..f {
+                        let base = (row + dx) * 3;
+                        r += u32::from(rgb[base]);
+                        g += u32::from(rgb[base + 1]);
+                        b += u32::from(rgb[base + 2]);
+                    }
+                }
+                let dst = (y * nw as usize + x) * 3;
+                out[dst] = (r / area) as u8;
+                out[dst + 1] = (g / area) as u8;
+                out[dst + 2] = (b / area) as u8;
+            }
+        }
+        return out;
+    }
+    let img = image::RgbImage::from_raw(w, h, rgb.to_vec()).expect("valid RGB buffer");
+    image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle).into_raw()
+}
+
+fn downscale_depth_valid(values: &[f32], src: UVec2, dst: UVec2) -> Vec<f32> {
+    if src == dst {
+        return values.to_vec();
+    }
+    let (sw, sh) = (src.x as usize, src.y as usize);
+    let (dw, dh) = (dst.x as usize, dst.y as usize);
+    let mut out = vec![0.0_f32; dw * dh];
+    for y in 0..dh {
+        let y0 = (y * sh) / dh;
+        let y1 = (((y + 1) * sh) / dh).max(y0 + 1).min(sh);
+        for x in 0..dw {
+            let x0 = (x * sw) / dw;
+            let x1 = (((x + 1) * sw) / dw).max(x0 + 1).min(sw);
+            let mut sum = 0.0_f32;
+            let mut count = 0u32;
+            for sy in y0..y1 {
+                let row = sy * sw;
+                for sx in x0..x1 {
+                    let z = values[row + sx];
+                    if z > 0.0 {
+                        sum += z;
+                        count += 1;
+                    }
+                }
+            }
+            if count > 0 {
+                out[y * dw + x] = sum / count as f32;
+            }
+        }
+    }
+    out
+}
+
+fn downscale_normals_valid(normals: &[[f32; 3]], src: UVec2, dst: UVec2) -> Vec<f32> {
+    if src == dst {
+        return normals.as_flattened().to_vec();
+    }
+    let (sw, sh) = (src.x as usize, src.y as usize);
+    let (dw, dh) = (dst.x as usize, dst.y as usize);
+    let mut out = vec![0.0_f32; dw * dh * 3];
+    for y in 0..dh {
+        let y0 = (y * sh) / dh;
+        let y1 = (((y + 1) * sh) / dh).max(y0 + 1).min(sh);
+        for x in 0..dw {
+            let x0 = (x * sw) / dw;
+            let x1 = (((x + 1) * sw) / dw).max(x0 + 1).min(sw);
+            let (mut nx, mut ny, mut nz) = (0.0_f32, 0.0_f32, 0.0_f32);
+            let mut count = 0u32;
+            for sy in y0..y1 {
+                let row = sy * sw;
+                for sx in x0..x1 {
+                    let n = normals[row + sx];
+                    let sq = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+                    if sq > 0.25 {
+                        nx += n[0];
+                        ny += n[1];
+                        nz += n[2];
+                        count += 1;
+                    }
+                }
+            }
+            if count > 0 {
+                let norm = (nx * nx + ny * ny + nz * nz).sqrt();
+                if norm > 1e-6 {
+                    let base = (y * dw + x) * 3;
+                    out[base] = nx / norm;
+                    out[base + 1] = ny / norm;
+                    out[base + 2] = nz / norm;
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) struct DepthTarget {
     pub(crate) camera: Camera,
     pub(crate) size: UVec2,
@@ -362,8 +472,20 @@ pub(crate) struct SurfaceTargets {
     prior: Option<Tensor<3>>,
 }
 
+pub(crate) struct PreparedViewData {
+    pub(crate) gt: TensorData,
+    pub(crate) half: Option<TensorData>,
+    pub(crate) quarter: Option<TensorData>,
+    pub(crate) surface_depth: Option<TensorData>,
+    pub(crate) surface_prior: Option<TensorData>,
+}
+
 impl SurfaceTargets {
-    fn new(frame: &PosedFrame, ray_cache: &mut SeedRayCache, device: &Device) -> Result<Self> {
+    fn prepare(
+        frame: &PosedFrame,
+        max_dim: Option<u32>,
+        ray_cache: &mut SeedRayCache,
+    ) -> Result<(Option<TensorData>, Option<TensorData>)> {
         ensure!(
             frame.camera.is_pinhole(),
             "surface supervision requires a rectified pinhole view"
@@ -374,7 +496,7 @@ impl SurfaceTargets {
                 obs.depth_m.len() == n && obs.confidence.as_ref().is_none_or(|c| c.len() == n),
                 "invalid depth buffer"
             );
-            let (size, values): (UVec2, Vec<f32>) =
+            let (src_size, values): (UVec2, Vec<f32>) =
                 if obs.camera == frame.camera && obs.rgb_t_depth == glam::Mat4::IDENTITY {
                     let values = obs
                         .depth_m
@@ -406,9 +528,11 @@ impl SurfaceTargets {
                             .collect(),
                     )
                 };
-            Some(Tensor::from_data(
-                TensorData::new(values, [size.y as usize, size.x as usize, 1]),
-                device,
+            let dst_size = crate::surface::capped_size(src_size, max_dim);
+            let values = downscale_depth_valid(&values, src_size, dst_size);
+            Some(TensorData::new(
+                values,
+                [dst_size.y as usize, dst_size.x as usize, 1],
             ))
         } else {
             None
@@ -420,17 +544,28 @@ impl SurfaceTargets {
                     && obs.normal_f32.len() == (obs.width * obs.height) as usize,
                 "invalid normal buffer"
             );
-            Some(Tensor::from_data(
-                TensorData::new(
-                    obs.normal_f32.as_flattened().to_vec(),
-                    [obs.height as usize, obs.width as usize, 3],
-                ),
-                device,
+            let src_size = uvec2(obs.width, obs.height);
+            let dst_size = crate::surface::capped_size(src_size, max_dim);
+            let values = downscale_normals_valid(&obs.normal_f32, src_size, dst_size);
+            Some(TensorData::new(
+                values,
+                [dst_size.y as usize, dst_size.x as usize, 3],
             ))
         } else {
             None
         };
-        Ok(Self { depth, prior })
+        Ok((depth, prior))
+    }
+
+    fn from_prepared(
+        depth: Option<TensorData>,
+        prior: Option<TensorData>,
+        device: &Device,
+    ) -> Self {
+        Self {
+            depth: depth.map(|data| Tensor::from_data(data, device)),
+            prior: prior.map(|data| Tensor::from_data(data, device)),
+        }
     }
 
     pub(crate) fn at_size(
@@ -485,57 +620,69 @@ pub(crate) struct View {
 }
 
 impl View {
-    pub(crate) fn new(
+    pub(crate) fn prepare_cpu(
         frame: &PosedFrame,
         packed: Option<TensorData>,
         config: &IncrementalConfig,
         lens_mask: Option<&[u8]>,
         ray_cache: &mut SeedRayCache,
-        device: &Device,
-    ) -> Result<Self> {
+    ) -> Result<PreparedViewData> {
         let (w, h) = (frame.width(), frame.height());
         ensure!(
             frame.rgb.len() == (w * h * 3) as usize,
             "invalid RGB buffer"
         );
-        let gt = Tensor::from_data(
-            packed.unwrap_or_else(|| pack_pixels(&frame.rgb, w, h, lens_mask)),
-            device,
-        );
-        let level = |factor: u32| -> Result<Tensor<2, Int>> {
+        let gt = packed.unwrap_or_else(|| pack_pixels(&frame.rgb, w, h, lens_mask));
+        let level = |factor: u32| -> Result<TensorData> {
             let size = frame.camera.size() / factor;
             ensure!(
                 size.min_element() > 0,
                 "pyramid level exceeds image dimensions"
             );
-            let rgb =
-                image::RgbImage::from_raw(w, h, frame.rgb.clone()).context("invalid RGB buffer")?;
-            let resized = image::imageops::resize(
-                &rgb,
-                size.x,
-                size.y,
-                image::imageops::FilterType::Triangle,
-            );
+            let resized = downscale_rgb_box(&frame.rgb, w, h, factor);
             let mask = lens_mask.map(|lm| {
                 let img = image::GrayImage::from_raw(w, h, lm.to_vec()).expect("valid lens mask");
                 image::imageops::resize(&img, size.x, size.y, image::imageops::FilterType::Nearest)
                     .into_raw()
             });
-            Ok(Tensor::from_data(
-                pack_pixels(resized.as_raw(), size.x, size.y, mask.as_deref()),
-                device,
-            ))
+            Ok(pack_pixels(&resized, size.x, size.y, mask.as_deref()))
         };
         let progressive = config.downscale_every.is_some();
         let half = (progressive || config.use_pyramid)
             .then(|| level(2))
             .transpose()?;
         let quarter = progressive.then(|| level(4)).transpose()?;
-        let surface = if config.surface_loss.is_some() {
-            SurfaceTargets::new(frame, ray_cache, device)?
+        let (surface_depth, surface_prior) = if let Some(scfg) = config.surface_loss {
+            SurfaceTargets::prepare(frame, scfg.max_dim, ray_cache)?
         } else {
-            SurfaceTargets::default()
+            (None, None)
         };
+        Ok(PreparedViewData {
+            gt,
+            half,
+            quarter,
+            surface_depth,
+            surface_prior,
+        })
+    }
+
+    pub(crate) fn from_prepared(
+        frame: &PosedFrame,
+        prepared: PreparedViewData,
+        config: &IncrementalConfig,
+        lens_mask: Option<&[u8]>,
+        ray_cache: &mut SeedRayCache,
+        device: &Device,
+    ) -> Result<Self> {
+        let (w, h) = (frame.width(), frame.height());
+        let gt = Tensor::from_data(prepared.gt, device);
+        let half = prepared.half.map(|d| Tensor::from_data(d, device));
+        let quarter = prepared.quarter.map(|d| Tensor::from_data(d, device));
+        let surface = SurfaceTargets::from_prepared(
+            prepared.surface_depth,
+            prepared.surface_prior,
+            device,
+        );
         let depth_target = if config.depth_loss_weight > 0.
             && let Some(obs) = &frame.depth
         {
@@ -573,6 +720,18 @@ impl View {
             surface,
             depth_target,
         })
+    }
+
+    pub(crate) fn new(
+        frame: &PosedFrame,
+        packed: Option<TensorData>,
+        config: &IncrementalConfig,
+        lens_mask: Option<&[u8]>,
+        ray_cache: &mut SeedRayCache,
+        device: &Device,
+    ) -> Result<Self> {
+        let prepared = Self::prepare_cpu(frame, packed, config, lens_mask, ray_cache)?;
+        Self::from_prepared(frame, prepared, config, lens_mask, ray_cache, device)
     }
 }
 

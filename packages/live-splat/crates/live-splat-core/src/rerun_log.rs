@@ -358,6 +358,7 @@ mod tests {
                 min_depth_m: 0.1,
                 max_depth_m: 10.0,
             }),
+            normal: None,
             sparse_points: None,
             pose_source: "test".into(),
         };

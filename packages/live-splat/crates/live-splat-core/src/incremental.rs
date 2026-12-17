@@ -66,9 +66,12 @@ impl IncrementalTrainer {
                 && config.ssim_every > 0
                 && config.downscale_every != Some(0)
                 && config.surface_loss_every > 0
-                && config
-                    .surface_loss
-                    .is_none_or(|s| s.ramp_steps > 0 && s.max_ratio > 0.)
+                && config.surface_loss.is_none_or(|s| {
+                    s.ramp_steps > 0
+                        && s.consistency_boost_ramp > 0
+                        && s.max_ratio > 0.
+                        && s.max_dim != Some(0)
+                })
                 && (0.0..=1.0).contains(&config.ssim_weight)
                 && config.batch_size > 0
                 && config.morton_every_batches > 0
@@ -349,11 +352,22 @@ impl IncrementalTrainer {
             loss = loss + refiner.prior_loss(self.views.len(), 1e-3);
         }
         if let Some((cfg, splats)) = surface_pass {
-            use crate::surface::{compute_surface_losses, normal_from_depth, render_surface};
-            let surface = render_surface(&splats, &view.camera, size).await;
+            use crate::surface::{
+                capped_size, compute_surface_losses, normal_from_depth, render_surface_with_budget,
+            };
+            let surface_size = capped_size(size, cfg.max_dim);
+            let surface = render_surface_with_budget(
+                &splats,
+                &view.camera,
+                surface_size,
+                &mut self.render_budgets,
+            )
+            .await;
             let active = self.steps >= cfg.start_step;
-            let (depth, prior) = view.surface.at_size(size, active && cfg.prior_weight > 0.);
-            let k = view.camera.build_pinhole_params(size);
+            let (depth, prior) = view
+                .surface
+                .at_size(surface_size, active && cfg.prior_weight > 0.);
+            let k = view.camera.build_pinhole_params(surface_size);
             let depth_normal = (active
                 && (cfg.consistency_weight > 0. || cfg.final_consistency_weight > 0.))
                 .then(|| {
@@ -798,8 +812,65 @@ impl IncrementalTrainer {
             progress: Progress::default(),
             stream: None,
         };
-        for frame in frames {
-            self.upload_view(frame, None)?;
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, frames.len().max(1));
+        let chunk_len = frames.len().div_ceil(threads);
+        let prepared: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = frames
+                .chunks(chunk_len)
+                .map(|chunk| {
+                    let config = &self.config;
+                    let lens_mask = self.lens_mask.as_ref();
+                    scope.spawn(move || {
+                        let mut local_rays = SeedRayCache::default();
+                        chunk
+                            .iter()
+                            .map(|frame| {
+                                ensure!(
+                                    frame.split == FrameSplit::Train,
+                                    "holdout in training pool"
+                                );
+                                let mask = crate::incremental_types::lens_for_size(
+                                    lens_mask,
+                                    frame.camera.size(),
+                                );
+                                View::prepare_cpu(
+                                    frame,
+                                    None,
+                                    config,
+                                    mask.as_deref(),
+                                    &mut local_rays,
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                })
+                .collect();
+            let mut all = Vec::with_capacity(frames.len());
+            for handle in handles {
+                all.extend(
+                    handle
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("view preparation thread panicked"))??,
+                );
+            }
+            Result::<_>::Ok(all)
+        })?;
+        for (frame, data) in frames.iter().zip(prepared) {
+            let mask = crate::incremental_types::lens_for_size(
+                self.lens_mask.as_ref(),
+                frame.camera.size(),
+            );
+            self.views.push(View::from_prepared(
+                frame,
+                data,
+                &self.config,
+                mask.as_deref(),
+                &mut self.ray_cache,
+                &self.device,
+            )?);
         }
         let budget = self.config.max_gaussians;
         if let Some(mesh) = mesh {
