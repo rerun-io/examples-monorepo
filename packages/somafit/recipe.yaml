@@ -49,7 +49,7 @@ requirements:
     - jaxtyping
     - safetensors
     - pyserde >=0.31.2
-    - orjson >=3.11,<4
+    - orjson[version='>=3.13.0,<4', build_number='>=2']
     - tomli-w >=1.2,<2
     # libKGENCompilerRTShared.so and libAsyncRTMojoBindings.so, which the extension links.
     - mojo-compiler ==1.2.0

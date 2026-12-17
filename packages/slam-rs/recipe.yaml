@@ -64,7 +64,7 @@ outputs:
         - rerun-sdk 0.46.*
         - pyserde >=0.31.2,<0.32
         - tomli-w >=1.2,<2
-        - orjson >=3.11,<4
+        - orjson[version='>=3.13.0,<4', build_number='>=2']
     tests:
       - python:
           imports: [slam_rs, slam_rs.blueprint, slam_rs.rig, slam_rs.frontend_log, slam_rs.config]
