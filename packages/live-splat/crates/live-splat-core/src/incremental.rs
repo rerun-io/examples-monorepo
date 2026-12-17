@@ -223,13 +223,29 @@ impl IncrementalTrainer {
         half: bool,
         stream: Option<&mut crate::live::Stream>,
     ) -> Result<Duration> {
-        let factor = if self.config.downscale_every.is_some() {
+        let schedule = self.config.schedule;
+        let (step, total) = self
+            .config
+            .max_steps
+            .map_or((self.views.len(), self.train_count), |n| (self.steps, n));
+        let degree = if schedule.progressive_sh {
+            crate::fast_schedule::sh_degree_for_step(step, total, self.config.sh_degree)
+        } else {
+            self.config.sh_degree
+        };
+        let active = (degree as usize + 1).pow(2);
+        let mut factor = if self.config.downscale_every.is_some() {
             self.config.downscale_factor(self.steps)
+        } else if schedule.progressive_resolution {
+            crate::fast_schedule::resolution_divisor(step, total)
         } else if half {
             2
         } else {
             1
         };
+        while factor > 1 && self.views[index].size.min_element() < factor {
+            factor /= 2;
+        }
         let size = self.views[index].size / factor;
         self.init_masks(size);
         let progress = self.progress();
@@ -245,6 +261,11 @@ impl IncrementalTrainer {
         let mask = &self.masks[&size];
         let mut diff = map.splats.clone().train();
         let mut render_splat = diff.clone();
+        if active < diff.sh_coeffs.val().dims()[1] {
+            // Keep the slice on the autodiff graph so dormant bands get zero gradients.
+            let coeffs = diff.sh_coeffs.val().slice(s![.., 0..active, ..]);
+            render_splat.sh_coeffs = Param::initialized(ParamId::new(), coeffs);
+        }
         if let Some(refiner) = &self.pose_refiner {
             let corrected = refiner.apply(diff.transforms.val(), index, view.position);
             render_splat.transforms = Param::initialized(ParamId::new(), corrected);
@@ -254,8 +275,22 @@ impl IncrementalTrainer {
             u64::from(size.x) * u64::from(size.y),
             progress,
         );
+        let ssim_weight = if schedule.short_loss {
+            0.3
+        } else {
+            self.config.ssim_weight
+        };
+        let l2 = if schedule.short_loss {
+            crate::fast_schedule::short_l2_weight(
+                self.config
+                    .max_steps
+                    .map_or(progress, |n| (self.steps + 1) as f32 / n as f32),
+            )
+        } else {
+            0.
+        };
         let ssim = if self.steps.is_multiple_of(ssim_every) {
-            self.config.ssim_weight * ssim_every as f32
+            ssim_weight * ssim_every as f32
         } else {
             0.
         };
@@ -333,13 +368,14 @@ impl IncrementalTrainer {
             out.img.clone()
         };
         timer.lap(&self.device, &mut self.stage_accum.ppisp_fwd_s)?;
-        let mut loss = mask.loss(
+        let mut loss = mask.loss_with_l2(
             pred,
             gt.clone(),
             gain,
             self.steps,
-            1.0 - self.config.ssim_weight,
+            1.0 - ssim_weight,
             ssim,
+            l2,
         );
         timer.lap(&self.device, &mut self.stage_accum.loss_fwd_s)?;
         if let Some(model) = &self.ppisp
@@ -469,7 +505,7 @@ impl IncrementalTrainer {
             refiner.step_optimizer(&mut grads, self.config.lr_pose_opt);
         }
         timer.lap(&self.device, &mut self.stage_accum.ppisp_opt_s)?;
-        if self.config.schedule.packed_adam || self.config.schedule.flush_every != 0 {
+        if schedule.packed_adam || schedule.flush_every != 0 || schedule.progressive_sh {
             let (mean, shape, sh_lr, opacity_lr) = if self.config.schedule.fast_converge {
                 self.config.schedule.rates(progress)
             } else {
@@ -490,7 +526,7 @@ impl IncrementalTrainer {
                 packed: self.config.schedule.packed_adam,
                 flush_every: self.config.schedule.flush_every,
                 flush: self.config.max_steps == Some(self.steps + 1),
-                active_sh_channels: s.dims()[1] * 3,
+                active_sh_channels: active * 3,
             };
             let (t, s, o) = map.fast_adam.step(
                 (t.inner(), s.inner(), o.inner()),
@@ -697,7 +733,7 @@ impl IncrementalTrainer {
             return Ok(timing);
         }
         timing.prepared = run.elapsed();
-        if self.config.downscale_every.is_none() {
+        if self.config.downscale_every.is_none() && !schedule.progressive_resolution {
             for view in &mut self.views[base..] {
                 view.half = None;
             }

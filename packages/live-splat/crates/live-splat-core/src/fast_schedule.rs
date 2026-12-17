@@ -1,5 +1,19 @@
 //! Opt-in short-horizon training schedules.
 
+pub fn short_l2_weight(progress: f32) -> f32 {
+    let x = ((progress - 0.73) / 0.27).clamp(0., 1.);
+    6. + 4.5 * (1. - (std::f32::consts::PI * x).cos())
+}
+
+/// Zero-based. The same frequency milestones unlock finer images and SH bands.
+pub fn sh_degree_for_step(step: usize, total: usize, max_degree: u32) -> u32 {
+    (step.saturating_mul(6) / total.max(1)).min(max_degree as usize) as u32
+}
+
+pub fn resolution_divisor(step: usize, total: usize) -> u32 {
+    4 >> sh_degree_for_step(step, total, 2)
+}
+
 pub(crate) fn paced_capacity(budget: usize, progress: f32) -> usize {
     let start = (budget * 3 / 10).max(1);
     start + ((budget - start) as f64 * f64::from((progress / 0.75).clamp(0., 1.))).round() as usize
@@ -20,6 +34,15 @@ pub struct FastSchedule {
     /// Skip invisible splats between flushes (zero keeps dense updates).
     #[arg(long, default_value_t = 0)]
     pub flush_every: u32,
+    /// Use SHORT (0.7 L1, 0.3 DSSIM and a cosine L2 ramp).
+    #[arg(long)]
+    pub short_loss: bool,
+    /// Unlock one SH degree per sixth of the training budget.
+    #[arg(long)]
+    pub progressive_sh: bool,
+    /// Raise resolution at the first two SH milestones.
+    #[arg(long)]
+    pub progressive_resolution: bool,
 }
 
 impl FastSchedule {
@@ -70,6 +93,26 @@ impl FastSchedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_and_frequency_schedule_follow_training_progress() {
+        assert_eq!(short_l2_weight(0.0), 6.);
+        assert_eq!(short_l2_weight(0.73), 6.);
+        assert!((short_l2_weight(0.865) - 10.5).abs() < 1e-5);
+        assert_eq!(short_l2_weight(1.), 15.);
+        for (step, degree, divisor) in [
+            (0, 0, 4),
+            (499, 0, 4),
+            (500, 1, 2),
+            (999, 1, 2),
+            (1000, 2, 1),
+            (1500, 3, 1),
+            (3000, 3, 1),
+        ] {
+            assert_eq!(sh_degree_for_step(step, 3000, 3), degree);
+            assert_eq!(sh_degree_for_step(step, 3000, 1), degree.min(1));
+            assert_eq!(resolution_divisor(step, 3000), divisor);
+        }
+    }
 
     fn preset() -> FastSchedule {
         FastSchedule {

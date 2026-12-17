@@ -41,17 +41,21 @@ impl IncrementalTrainer {
             ),
             &self.device,
         );
-        let half = (self.config.use_pyramid || self.config.downscale_every.is_some()).then(|| {
+        let level = |div: u32| {
             Tensor::from_data(
                 pack_pixels(
-                    &vec![128u8; ((w / 2) * (h / 2) * 3) as usize],
-                    w / 2,
-                    h / 2,
+                    &vec![128u8; ((w / div) * (h / div) * 3) as usize],
+                    w / div,
+                    h / div,
                     None,
                 ),
                 &self.device,
             )
-        });
+        };
+        let progressive = self.config.schedule.progressive_resolution
+            || self.config.downscale_every.is_some();
+        let half = ((self.config.use_pyramid || progressive) && w.min(h) >= 2).then(|| level(2));
+        let quarter = (progressive && w.min(h) >= 4).then(|| level(4));
         let camera = base_cam.to_brush_camera(Vec3::ZERO, Quat::IDENTITY)?;
         self.views.push(View {
             frame_id: u32::MAX,
@@ -62,10 +66,7 @@ impl IncrementalTrainer {
             size,
             gt,
             half,
-            quarter: self
-                .config
-                .downscale_every
-                .map(|_| Tensor::zeros([(h / 4) as usize, (w / 4) as usize], &self.device)),
+            quarter,
             surface: Default::default(),
             depth_target: None,
         });

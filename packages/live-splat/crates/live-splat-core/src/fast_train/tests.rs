@@ -568,3 +568,34 @@ fn stbn_density_and_temporal_expectation() {
         assert_eq!(tiled[128 * 131 + 128], stbn_weights(1, 1, 0, p)[0]);
     }
 }
+
+#[test]
+fn short_l2_preserves_stbn_lens_and_gain_gradients() {
+    let device = Device::from(WgpuDevice::default());
+    let lens: Vec<u8> = (0..64).map(|i| if i < 16 { 0 } else { 255 }).collect();
+    let mask =
+        StbnMask::new_with_lens_mask(glam::uvec2(8, 8), Density::Quarter, Some(&lens), &device);
+    let gt = Tensor::from_data(
+        crate::incremental::pack_pixels(&[0; 192], 8, 8, Some(&lens)),
+        &device,
+    );
+    let gain = Tensor::full([8, 8, 3], 2., &device);
+    let pred = Tensor::full([8, 8, 4], 0.25, &device.clone().autodiff()).require_grad();
+    let loss = mask.loss_with_l2(pred.clone(), gt, Some(gain), 7, 0., 0., 6.);
+    let grad = pred
+        .grad(&loss.backward())
+        .unwrap()
+        .into_data()
+        .try_into_vec::<f32>()
+        .unwrap();
+    for (i, w) in stbn_weights(8, 8, 7, Density::Quarter)
+        .into_iter()
+        .enumerate()
+    {
+        let expected = if i < 16 { 0. } else { 12. * w / (48. * 3.) };
+        for &x in &grad[i * 4..i * 4 + 3] {
+            assert!((x - expected).abs() < 1e-6, "pixel {i}: {x} vs {expected}");
+        }
+        assert_eq!(grad[i * 4 + 3], 0.);
+    }
+}

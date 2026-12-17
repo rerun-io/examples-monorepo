@@ -616,6 +616,7 @@ pub(crate) struct View {
     pub(crate) camera: Camera,
     pub(crate) size: UVec2,
     pub(crate) gt: Tensor<2, Int>,
+    pub(crate) quarter: Option<Tensor<2, Int>>,
     pub(crate) half: Option<Tensor<2, Int>>,
     pub(crate) quarter: Option<Tensor<2, Int>>,
     pub(crate) surface: SurfaceTargets,
@@ -636,25 +637,23 @@ impl View {
             "invalid RGB buffer"
         );
         let gt = packed.unwrap_or_else(|| pack_pixels(&frame.rgb, w, h, lens_mask));
-        let level = |factor: u32| -> Result<TensorData> {
+        let level = |factor: u32| -> Option<TensorData> {
             let size = frame.camera.size() / factor;
-            ensure!(
-                size.min_element() > 0,
-                "pyramid level exceeds image dimensions"
-            );
+            if size.min_element() == 0 {
+                return None;
+            }
             let resized = downscale_rgb_box(&frame.rgb, w, h, factor);
             let mask = lens_mask.map(|lm| {
                 let img = image::GrayImage::from_raw(w, h, lm.to_vec()).expect("valid lens mask");
                 image::imageops::resize(&img, size.x, size.y, image::imageops::FilterType::Nearest)
                     .into_raw()
             });
-            Ok(pack_pixels(&resized, size.x, size.y, mask.as_deref()))
+            Some(pack_pixels(&resized, size.x, size.y, mask.as_deref()))
         };
-        let progressive = config.downscale_every.is_some();
-        let half = (progressive || config.use_pyramid)
-            .then(|| level(2))
-            .transpose()?;
-        let quarter = progressive.then(|| level(4)).transpose()?;
+        let progressive =
+            config.downscale_every.is_some() || config.schedule.progressive_resolution;
+        let half = (progressive || config.use_pyramid).then(|| level(2)).flatten();
+        let quarter = progressive.then(|| level(4)).flatten();
         let (surface_depth, surface_prior) = if let Some(scfg) = config.surface_loss {
             SurfaceTargets::prepare(frame, scfg.max_dim, ray_cache)?
         } else {

@@ -70,6 +70,56 @@ pub struct StbnMask {
 }
 
 impl StbnMask {
+    pub fn loss_with_l2(
+        &self,
+        pred: Tensor<3>,
+        gt: Tensor<2, Int>,
+        gain: Option<Tensor<3>>,
+        step: usize,
+        l1_weight: f32,
+        ssim_weight: f32,
+        l2_weight: f32,
+    ) -> Tensor<1> {
+        use burn::tensor::s;
+        if l2_weight == 0. {
+            return self.loss(pred, gt, gain, step, l1_weight, ssim_weight);
+        }
+        let base = self.loss(
+            pred.clone(),
+            gt.clone(),
+            gain.clone(),
+            step,
+            l1_weight,
+            ssim_weight,
+        );
+        let [h, w, _] = pred.dims();
+        let sampling = self.sampling(step);
+        // Gate the added term on exactly the same rays as the fused backward pass.
+        let selected = (self.ranks.clone() + sampling.phase as i32)
+            .remainder_scalar(64)
+            .lower_elem(sampling.limit as i32);
+        let mut weights = selected
+            .float()
+            .repeat_dim(0, h.div_ceil(128))
+            .repeat_dim(1, w.div_ceil(128))
+            .slice(s![0..h, 0..w]);
+        if self.alpha_mask {
+            let alpha = gt
+                .clone()
+                .bitwise_right_shift_scalar(24)
+                .bitwise_and_scalar(255)
+                .float()
+                / 255.;
+            weights = weights * alpha;
+        }
+        let mut rgb = pred.slice(s![.., .., 0..3]);
+        if let Some(g) = gain {
+            rgb = (rgb * g.autodiff()).clamp(0., 1.);
+        }
+        let target = brush_loss::unpack_gt_rgb(gt, None).autodiff();
+        base + ((rgb - target).square() * weights.unsqueeze_dim::<3>(2).autodiff()).mean()
+            * (l2_weight * sampling.scale)
+    }
     pub fn new_with_lens_mask(
         size: glam::UVec2,
         density: Density,

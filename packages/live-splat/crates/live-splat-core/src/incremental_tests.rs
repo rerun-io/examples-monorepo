@@ -229,3 +229,56 @@ async fn offline_depth_seed_needs_no_surface_observations() -> Result<()> {
     assert_eq!(output.stats.train_steps, 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn progressive_training_runs_through_all_levels() -> Result<()> {
+    let device = Device::from(burn::backend::wgpu::WgpuDevice::default());
+    let source = FrameSource::from_frames(vec![PosedFrame {
+        camera: FrameCamera::pinhole(64, 64, 45., 45., 32., 32.)?,
+        position: Vec3::ZERO,
+        rotation: glam::Quat::IDENTITY,
+        frame_id: 0,
+        seq_index: 0,
+        timestamp_ns: 0,
+        split: FrameSplit::Train,
+        depth: None,
+        normal: None,
+        sparse_points: Some(vec![Vec3::new(0., 0., 1.), Vec3::new(0.3, 0., 1.)]),
+        rgb: vec![150; 64 * 64 * 3],
+        pose_source: String::new(),
+    }])?;
+    let cfg = IncrementalConfig {
+        schedule: crate::fast_schedule::FastSchedule {
+            packed_adam: true,
+            flush_every: 4,
+            short_loss: true,
+            progressive_resolution: true,
+            progressive_sh: true,
+            ..Default::default()
+        },
+        sh_degree: 3,
+        max_steps: Some(6),
+        max_gaussians: 16,
+        pixel_density: 0.25,
+        ..Default::default()
+    };
+    let out =
+        Box::pin(IncrementalTrainer::new(cfg, device)?.train(source, &[], None, None)).await?;
+    assert_eq!(out.stats.train_steps, 6);
+    assert_eq!(out.splats.sh_degree(), 3);
+    let sh = out
+        .splats
+        .sh_coeffs
+        .val()
+        .into_data_async()
+        .await?
+        .try_into_vec::<f32>()?;
+    assert!(sh.iter().all(|v| v.is_finite()));
+    assert!(
+        sh.as_chunks::<48>()
+            .0
+            .iter()
+            .any(|row| row[27..].iter().any(|v| *v != 0.))
+    );
+    Ok(())
+}
