@@ -64,7 +64,8 @@ Without a display, add `--rr-config.headless --rr-config.save out.rrd`.
 **Write the result to the catalog** as a `slam_rs` layer (NVDEC decode):
 
 ```bash
-pixi run -e slam-rs-cuda slam-rs-catalog-layer --segment msd-index__MIO_others__MIO10_short_2_panorama --output-dir data/layers
+pixi run -e slam-rs-cuda slam-rs-catalog-layer \
+  --segment msd-index__MIO_others__MIO10_short_2_panorama --output-dir data/layers
 ```
 
 **Live on an iPad.** SlamViewer runs slam-rs on the iPad camera and IMU and shows the
