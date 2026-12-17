@@ -485,6 +485,17 @@ pub struct ReplayOptions {
     pub drop_late: bool,
 }
 
+impl Default for ReplayOptions {
+    fn default() -> Self {
+        Self {
+            backend: Backend::Cpu,
+            threads: crate::sched::default_estimator_threads(),
+            pace_fps: None,
+            drop_late: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 /// Progress snapshot emitted after each frameset in [`run_replay`].
 pub struct ReplayStep<'a> {

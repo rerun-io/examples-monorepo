@@ -1,68 +1,13 @@
-//! Live sensor helpers: CoreMotion gyro/accel pairing, 3x area downscale, live mono calibration, and Umeyama drift.
+//! Live sensor helpers: 3x area downscale, live mono calibration, and Umeyama drift.
 
 use nalgebra::{Matrix3, Quaternion, UnitQuaternion, Vector3};
 use slam_rs::calib::{Calibration, CameraParts, ImuParts};
-use slam_rs::catalog::ImuRow;
-use std::collections::VecDeque;
 
 /// CoreMotion reports acceleration in g with the opposite sign of specific force.
 pub const STANDARD_GRAVITY: f64 = 9.80665;
 
 pub fn specific_force_from_coremotion(accel_g: [f64; 3]) -> [f64; 3] {
     accel_g.map(|a| -a * STANDARD_GRAVITY)
-}
-
-type Sample = (i64, [f64; 3]);
-
-/// Pair CoreMotion's separate gyro and accelerometer streams by interpolating accel onto each gyro timestamp.
-#[derive(Default)]
-pub struct ImuPairer {
-    gyro: VecDeque<Sample>,
-    accel: Option<(Sample, Option<Sample>)>,
-}
-
-impl ImuPairer {
-    pub fn push_gyro(&mut self, t_ns: i64, gyro: [f64; 3]) -> Vec<ImuRow> {
-        self.gyro.push_back((t_ns, gyro));
-        self.drain()
-    }
-
-    /// `accel` is specific force in m/s^2.
-    pub fn push_accel(&mut self, t_ns: i64, accel: [f64; 3]) -> Vec<ImuRow> {
-        self.accel = Some(match self.accel {
-            Some((last, _)) if last.0 < t_ns => ((t_ns, accel), Some(last)),
-            Some(pair) => pair,
-            None => ((t_ns, accel), None),
-        });
-        self.drain()
-    }
-
-    fn drain(&mut self) -> Vec<ImuRow> {
-        let mut out = Vec::new();
-        let Some((newest, previous)) = self.accel else {
-            return out;
-        };
-        while let Some(&(t, gyro)) = self.gyro.front() {
-            if t > newest.0 {
-                break;
-            }
-            self.gyro.pop_front();
-            let accel = match previous {
-                Some(older) if t >= older.0 => {
-                    let w = (t - older.0) as f64 / (newest.0 - older.0) as f64;
-                    std::array::from_fn(|k| older.1[k] + w * (newest.1[k] - older.1[k]))
-                }
-                Some(older) => older.1,
-                None => newest.1,
-            };
-            out.push(ImuRow {
-                t_ns: t,
-                gyro,
-                accel,
-            });
-        }
-        out
-    }
 }
 
 /// Area (box) downscale of an 8-bit luma plane by an integer factor, reusing `kornia-staging-imgproc`'s
@@ -194,7 +139,7 @@ pub fn calibration(
         gyro_bias_std: GYRO_BIAS,
         accel_bias_std: ACCEL_BIAS,
         cam_time_offset_ns: 0,
-        gravity_ms2: Some(9.81),
+        gravity_ms2: Some(STANDARD_GRAVITY),
     };
     Calibration::from_catalog_parts(&[camera], &imu).map_err(|e| format!("calib: {e:?}"))
 }
@@ -382,18 +327,6 @@ mod tests {
             specific_force_from_coremotion([0.0, 0.0, -1.0]),
             [-0.0, -0.0, STANDARD_GRAVITY]
         );
-    }
-
-    #[test]
-    fn gyro_waits_for_the_accelerometer_and_gets_it_interpolated() {
-        let mut pairer = ImuPairer::default();
-        assert!(pairer.push_gyro(10, [1.0, 0.0, 0.0]).is_empty());
-        assert!(pairer.push_accel(0, [0.0, 0.0, 0.0]).is_empty());
-        let rows = pairer.push_accel(20, [2.0, 0.0, 0.0]);
-        assert_eq!(rows.len(), 1);
-        assert_eq!((rows[0].t_ns, rows[0].accel[0]), (10, 1.0));
-        let rows = pairer.push_gyro(15, [0.0; 3]);
-        assert_eq!((rows[0].t_ns, rows[0].accel[0]), (15, 1.5));
     }
 
     #[test]

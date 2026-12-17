@@ -52,7 +52,7 @@ final class RunModel: ObservableObject {
     @Published var imuTimeShiftNs: Int64? = nil
     @Published var configName = ""
     @Published var backend = "gpu"
-    @Published var threads = 1
+    @Published var threads = Int(slam_ios_default_threads())
     @Published var paceFps: Double? = 60.0
     @Published var maxFrames: Int? = nil
     @Published var externalViewerHost = ""

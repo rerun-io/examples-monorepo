@@ -9,6 +9,7 @@ char *slam_ios_catalog_status(void);
 void slam_ios_progress(uint64_t *out);
 void slam_ios_stop(void);
 void slam_ios_free(char *text);
+size_t slam_ios_default_threads(void);
 
 char *slam_live_start(const char *request_json);
 void slam_live_push_gyro(int64_t t_ns, double x, double y, double z);

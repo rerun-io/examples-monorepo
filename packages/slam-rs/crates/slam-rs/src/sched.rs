@@ -63,7 +63,7 @@ pub fn little_core_count() -> Option<usize> {
     }
 }
 
-/// Default worker count for the GPU-lane estimator pool.
+/// Default worker count for the VIO estimator and frontend pool across CLI and live apps.
 pub fn default_estimator_threads() -> usize {
     big_core_count().unwrap_or_else(|| {
         std::thread::available_parallelism().map_or(2, |n| {

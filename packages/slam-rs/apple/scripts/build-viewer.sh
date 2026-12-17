@@ -32,7 +32,8 @@ printf '%s\n' \
   _slam_live_start _slam_live_push_gyro _slam_live_push_accel _slam_live_push_frame \
   _slam_live_push_frame_nv12 \
   _slam_live_status _slam_live_stop _slam_live_push_video \
-  _slam_ios_log_start _slam_ios_quarter_turns _slam_ios_viewer_port > "$OUTDIR/exported.txt"
+  _slam_ios_log_start _slam_ios_quarter_turns _slam_ios_viewer_port \
+  _slam_ios_default_threads > "$OUTDIR/exported.txt"
 xcrun -sdk "$SDK" ld -r -arch arm64 -platform_version "$PLATFORM" 17.0 27.2 -all_load \
   -exported_symbols_list "$OUTDIR/exported.txt" "$LIB" -o "$OUTDIR/slam_rs_ios_viewer.o"
 ls -lh "$OUTDIR/slam_rs_ios_viewer.o"

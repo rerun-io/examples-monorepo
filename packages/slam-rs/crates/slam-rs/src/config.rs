@@ -610,10 +610,37 @@ impl VioConfig {
 
     /// Apply a flat profile overlay to a wrapped config, validating keys and values.
     pub fn with_overlay(base: &str, overlay: &str) -> Result<Self, ConfigError> {
+        Self::with_overrides(base, Some(overlay), &[])
+    }
+
+    /// Apply an optional flat profile overlay and explicit `(key, value)` overrides to a wrapped
+    /// config, validating all keys and values.
+    ///
+    /// Override keys accept `config.<name>`, `port.<name>`, `backend.<name>`, bare `<name>`
+    /// (treated as `config.<name>`), and `config.port.<name>` / `config.backend.<name>`.
+    pub fn with_overrides(
+        base: &str,
+        overlay: Option<&str>,
+        overrides: &[(String, serde_json::Value)],
+    ) -> Result<Self, ConfigError> {
         let mut document: Value0<serde_json::Map<String, serde_json::Value>> =
             serde_json::from_str(base)?;
-        let fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(overlay)?;
-        document.value0.extend(fields);
+        if let Some(overlay) = overlay {
+            let fields: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(overlay)?;
+            document.value0.extend(fields);
+        }
+        for (key, value) in overrides {
+            let normalized = match key.strip_prefix("config.") {
+                Some(rest) if rest.starts_with("port.") || rest.starts_with("backend.") => {
+                    rest.to_owned()
+                }
+                Some(_) => key.clone(),
+                None if key.starts_with("port.") || key.starts_with("backend.") => key.clone(),
+                None => format!("config.{key}"),
+            };
+            document.value0.insert(normalized, value.clone());
+        }
         Self::from_json_str(&serde_json::to_string(&document)?)
     }
 
@@ -669,6 +696,20 @@ mod tests {
         ] {
             assert!(VioConfig::with_overlay(MSDMO_JSON, overlay).is_err());
         }
+        let overridden = VioConfig::with_overrides(
+            MSDMO_JSON,
+            Some(include_str!("../../../configs/profiles/live.json")),
+            &[
+                ("optical_flow_max_iterations".into(), serde_json::json!(4)),
+                (
+                    "config.port.keyframe_solve_deferred".into(),
+                    serde_json::json!(false),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(overridden.optical_flow_max_iterations, 4);
+        assert!(!overridden.port_keyframe_solve_deferred);
     }
 
     #[test]
