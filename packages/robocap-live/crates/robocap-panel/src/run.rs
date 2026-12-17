@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -68,6 +68,8 @@ pub struct RunRecord {
     pub last_exit: Option<String>,
     /// The form of the last run this panel started ([`StartRequest::to_json`]); a new browser fills its form from it.
     pub last_request: Option<Value>,
+    /// `.rrd` output path of the last run when `--save-dir` is configured.
+    pub last_save_rrd: Option<String>,
 }
 
 impl RunRecord {
@@ -144,10 +146,85 @@ pub fn alive(pid: u32) -> bool {
     crate::stat(pid).is_some_and(|stat| stat.state != 'Z')
 }
 
-/// The run's robocap-live processes: its session's programs under `bin/`, except the session's leader (the supervisor).
-pub fn live_processes(processes: &[Process], root: &Path, session: u32) -> Vec<u32> {
-    let bin = root.join("bin/").display().to_string();
-    processes.iter().filter(|p| p.session == session && p.pid != session && p.program.starts_with(&bin)).map(|p| p.pid).collect()
+/// Default low-disk free-space floor (GiB), matching `robocap-live --save-min-free-gib`.
+pub const DEFAULT_SAVE_MIN_FREE_GIB: f64 = 4.0;
+
+/// Panel-level run configuration from CLI flags; `Default` preserves stock panel behaviour.
+#[derive(Clone, Debug)]
+pub struct RunConfig {
+    pub live_bin: Option<PathBuf>,
+    pub display: Option<PathBuf>,
+    pub save_dir: Option<PathBuf>,
+    pub save_min_free_gib: f64,
+    pub grpc_server_port: Option<u16>,
+    pub max_a76_khz: Option<u32>,
+    pub max_a55_khz: Option<u32>,
+    pub max_npu_hz: Option<u64>,
+    pub threads_a55: Option<String>,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            live_bin: None,
+            display: None,
+            save_dir: None,
+            save_min_free_gib: DEFAULT_SAVE_MIN_FREE_GIB,
+            grpc_server_port: None,
+            max_a76_khz: None,
+            max_a55_khz: None,
+            max_npu_hz: None,
+            threads_a55: None,
+        }
+    }
+}
+
+impl RunConfig {
+    /// Resolve the `robocap-live` binary path once for both spawning and process discovery.
+    pub fn live_bin(&self, root: &Path) -> PathBuf {
+        self.live_bin.clone().unwrap_or_else(|| root.join("bin/robocap-live"))
+    }
+}
+
+/// RK3588 NPU devfreq `max_freq` sysfs control.
+const NPU_MAX_FREQ_PATH: &str = "/sys/class/devfreq/fdab0000.npu/max_freq";
+
+/// RAII guard that caps the RK3588 NPU frequency during a run and restores it on drop.
+struct NpuCap {
+    path: PathBuf,
+    original: String,
+}
+
+impl NpuCap {
+    fn apply(path: PathBuf, max_hz: u64) -> Option<Self> {
+        let original = read_trim(&path).filter(|s| !s.is_empty())?;
+        if let Err(error) = fs::write(&path, format!("{max_hz}\n")) {
+            eprintln!("robocap-panel: could not set NPU max_freq={max_hz}: {error}");
+            return None;
+        }
+        eprintln!("robocap-panel: capped NPU max_freq={max_hz} (was {original})");
+        Some(Self { path, original })
+    }
+}
+
+impl Drop for NpuCap {
+    fn drop(&mut self) {
+        if let Err(error) = fs::write(&self.path, format!("{}\n", self.original)) {
+            eprintln!("robocap-panel: could not restore NPU max_freq={}: {error}", self.original);
+        } else {
+            eprintln!("robocap-panel: restored NPU max_freq={}", self.original);
+        }
+    }
+}
+
+/// The run's robocap-live processes: its session's programs matching `live_bin`, except the session's leader (the supervisor).
+pub fn live_processes(processes: &[Process], live_bin: &Path, session: u32) -> Vec<u32> {
+    let target = live_bin.display().to_string();
+    processes
+        .iter()
+        .filter(|p| p.session == session && p.pid != session && p.program == target)
+        .map(|p| p.pid)
+        .collect()
 }
 
 /// The start form: what the live run streams, and for how long.
@@ -155,8 +232,10 @@ pub fn live_processes(processes: &[Process], root: &Path, session: u32) -> Vec<u
 pub struct StartRequest {
     /// `rerun+http://<host>:<port>/proxy`; empty = no viewer.
     viewer: String,
-    /// Cameras with an H.264 pane (0-5); empty = no video.
+    /// Cameras with an H.264 pane (0-5); empty = no video (or all 6 when serving colour video on `--grpc-server-port`).
     video_cameras: Vec<u8>,
+    /// Optional 1080p colour H.264 bit rate per camera (500 kbps – 8 Mbps).
+    video_bps: Option<u32>,
     hands: bool,
     /// `--hand-overlays`: fit, debug or verbose (each level costs more of the Wi-Fi link).
     hand_overlays: &'static str,
@@ -202,9 +281,20 @@ impl StartRequest {
             let value = value.as_deref().unwrap_or(default);
             allowed.iter().copied().find(|&v| v == value).ok_or_else(|| format!("{name}: {value:?} is not one of {}", allowed.join(", ")))
         };
+        let video_bps = match field("video_bps").filter(|v| !v.is_empty()) {
+            None => None,
+            Some(text) => {
+                let bps: u32 = text.parse().map_err(|_| "video_bps: not a number".to_string())?;
+                if !(500_000..=8_000_000).contains(&bps) {
+                    return Err(format!("video_bps: {bps} is outside 500000-8000000"));
+                }
+                Some(bps)
+            }
+        };
         Ok(Self {
             viewer,
             video_cameras,
+            video_bps,
             hands: flag("hands", true),
             hand_overlays: choice("hand_overlays", "fit", &["fit", "debug", "verbose"])?,
             slam_hz: number("slam_hz", 15, 1..=30)?,
@@ -222,42 +312,75 @@ impl StartRequest {
 
     /// The request in the form's field names (the values [`Self::parse`] read).
     fn to_json(&self) -> Value {
-        json!({
-            "viewer": self.viewer,
-            "video_cameras": self.video_cameras,
-            "hands": self.hands,
-            "hand_overlays": self.hand_overlays,
-            "slam_hz": self.slam_hz,
-            "slam_lane": self.slam_lane,
-            "slam_lag": self.slam_lag,
-            "uclamp": self.uclamp,
-            "duration_s": self.duration_s,
-            "frame_csv": self.frame_csv,
-        })
+        let mut fields = serde_json::Map::from_iter([
+            ("viewer".into(), json!(self.viewer)),
+            ("video_cameras".into(), json!(self.video_cameras)),
+            ("hands".into(), json!(self.hands)),
+            ("hand_overlays".into(), json!(self.hand_overlays)),
+            ("slam_hz".into(), json!(self.slam_hz)),
+            ("slam_lane".into(), json!(self.slam_lane)),
+            ("slam_lag".into(), json!(self.slam_lag)),
+            ("uclamp".into(), json!(self.uclamp)),
+            ("duration_s".into(), json!(self.duration_s)),
+            ("frame_csv".into(), json!(self.frame_csv)),
+        ]);
+        if let Some(bps) = self.video_bps {
+            fields.insert("video_bps".into(), json!(bps));
+        }
+        Value::Object(fields)
     }
 
     /// The robocap-live command line for this request (the program first).
-    fn command(&self, root: &Path, stamp: u64) -> Vec<String> {
+    fn command(&self, root: &Path, stamp: u64, config: &RunConfig, save_path: Option<&Path>) -> Vec<String> {
         let at = |rel: &str| root.join(rel).display().to_string();
-        let mut command = vec![at("bin/robocap-live"), "--source".into(), "live".into(), "--rig".into(), at("rig.json")];
+        let live_bin = config.live_bin(root).display().to_string();
+        let mut command = vec![live_bin, "--source".into(), "live".into(), "--rig".into(), at("rig.json")];
         command.extend(["--nets".into(), "rknn".into(), at("models"), "--hands".into(), if self.hands { "on" } else { "off" }.into()]);
         command.extend(["--hand-overlays".into(), self.hand_overlays.into()]);
         if !self.viewer.is_empty() {
             command.extend(["--viewer".into(), self.viewer.clone()]);
         }
+        if let Some(port) = config.grpc_server_port {
+            command.extend(["--grpc-server-port".into(), port.to_string()]);
+        }
         if self.video_cameras.is_empty() {
             command.extend(["--video".into(), "off".into()]);
         } else {
             let list: Vec<String> = self.video_cameras.iter().map(u8::to_string).collect();
-            command.extend(["--video".into(), "h264".into(), "--video-cameras".into(), list.join(",")]);
+            let mode = if config.grpc_server_port.is_some() && self.viewer.is_empty() { "colour" } else { "h264" };
+            command.extend(["--video".into(), mode.into(), "--video-cameras".into(), list.join(",")]);
+            if mode == "colour" || self.video_bps.is_some() {
+                command.extend(["--colour-video-bps".into(), self.video_bps.unwrap_or(2_500_000).to_string()]);
+            }
         }
-        command.extend(["--display".into(), at("assets/robocap-live-display.rrd"), "--slam-hz".into(), self.slam_hz.to_string()]);
+        let display = config
+            .display
+            .as_ref()
+            .map_or_else(|| at("assets/robocap-live-display.rrd"), |p| p.display().to_string());
+        command.extend(["--display".into(), display, "--slam-hz".into(), self.slam_hz.to_string()]);
         command.extend(["--slam-lane".into(), self.slam_lane.into()]);
         if self.slam_lag != "auto" {
             command.extend(["--slam-set".into(), format!("port.frontend_lag={}", self.slam_lag == "on")]);
         }
         let uclamp = if self.uclamp { "1024" } else { "none" };
         command.extend(["--slam-uclamp".into(), uclamp.into(), "--hands-uclamp".into(), uclamp.into()]);
+        if let Some(save_path) = save_path {
+            command.extend([
+                "--save".into(),
+                save_path.display().to_string(),
+                "--save-min-free-gib".into(),
+                format!("{:.2}", config.save_min_free_gib),
+            ]);
+        }
+        if let Some(khz) = config.max_a76_khz {
+            command.extend(["--max-a76-khz".into(), khz.to_string()]);
+        }
+        if let Some(khz) = config.max_a55_khz {
+            command.extend(["--max-a55-khz".into(), khz.to_string()]);
+        }
+        if let Some(mask) = &config.threads_a55 {
+            command.extend(["--threads-a55".into(), mask.clone()]);
+        }
         if self.duration_s > 0 {
             command.extend(["--duration".into(), self.duration_s.to_string()]);
         }
@@ -312,6 +435,7 @@ pub fn start(
     run: &Arc<Run>,
     root: &Path,
     supervisor: &[String],
+    config: &RunConfig,
     request: &StartRequest,
     preflight: impl FnOnce() -> Checks,
 ) -> Result<Value, String> {
@@ -323,26 +447,34 @@ pub fn start(
         record.owner = Owner::Starting { cancel: false };
     }
     let Checks { refusals, mut warnings } = preflight();
-    if request.viewer.is_empty() {
+    if request.viewer.is_empty() && config.grpc_server_port.is_none() && config.save_dir.is_none() {
         warnings.push("no viewer: nothing is recorded; the cap keeps only the run's log and summary".into());
     }
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let save_path_buf = config.save_dir.as_ref().map(|dir| {
+        let _ = fs::create_dir_all(dir);
+        dir.join(format!("robocap-live-{stamp}.rrd"))
+    });
+    let save_path = save_path_buf.as_ref().map(|p| p.display().to_string());
     // The supervisor, its time limit (0: none), then robocap-live: what is spawned and what run/live.cmd records.
     let mut argv = supervisor.to_vec();
     argv.push(if request.duration_s == 0 { 0 } else { request.duration_s + SUPERVISOR_MARGIN_S }.to_string());
-    argv.extend(request.command(root, stamp));
+    argv.extend(request.command(root, stamp, config, save_path_buf.as_deref()));
     let log_path = root.join(format!("logs/rt-{stamp}.log"));
     let mut record = run.record();
+    let mut npu_cap = None;
     let spawned = if record.stopping() {
         Err("stop was asked for while the run was starting; nothing started".to_string())
     } else if !refusals.is_empty() {
         Err(refusals.join("; "))
     } else {
+        npu_cap = config.max_npu_hz.and_then(|hz| NpuCap::apply(PathBuf::from(NPU_MAX_FREQ_PATH), hz));
         spawn_session(root, &argv, &log_path)
     };
     let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
+            drop(npu_cap);
             record.owner = Owner::Nobody;
             return Err(error);
         }
@@ -352,12 +484,14 @@ pub fn start(
     record.owner = Owner::Session { pid, stopping: false };
     record.last_exit = None;
     record.last_request = Some(request.to_json());
+    record.last_save_rrd = save_path.clone();
     let run_files =
         [("run/live.pid", format!("{pid}\n")), ("run/live.log", format!("{}\n", log_path.display())), ("run/live.cmd", format!("{command_line}\n"))];
     let written = run_files.iter().try_for_each(|(name, text)| fs::write(root.join(name), text).map_err(|e| format!("{name}: {e}")));
     drop(record);
     let waiter = run.clone();
     std::thread::spawn(move || {
+        let _npu_cap = npu_cap;
         let status = child.wait().map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
         waiter.finish(pid, status);
     });
@@ -365,7 +499,7 @@ pub fn start(
         let stopping = if stop(run, root).is_ok() { "it is being stopped" } else { "it has ended" };
         return Err(format!("{error}: the run started without its run files; {stopping}"));
     }
-    Ok(json!({"pid": pid, "log": log_path.display().to_string(), "cmd": command_line, "warnings": warnings}))
+    Ok(json!({"pid": pid, "log": log_path.display().to_string(), "save_path": save_path, "cmd": command_line, "warnings": warnings}))
 }
 
 /// `argv` in its own session (it becomes the session leader before exec, with the same pid), run from `root`, its output in
@@ -481,21 +615,23 @@ exit $status
     #[test]
     fn frame_csv_is_opt_in_and_uses_this_runs_log_path() -> Result<(), String> {
         let root = Path::new("/root/robocap-live");
-        assert!(!StartRequest::parse("")?.command(root, 7).iter().any(|arg| arg == "--frame-csv"));
-        let command = StartRequest::parse("frame_csv=on")?.command(root, 7);
+        let config = RunConfig::default();
+        assert!(!StartRequest::parse("")?.command(root, 7, &config, None).iter().any(|arg| arg == "--frame-csv"));
+        let command = StartRequest::parse("frame_csv=on")?.command(root, 7, &config, None);
         assert!(command.windows(2).any(|args| args == ["--frame-csv", "/root/robocap-live/logs/rt-7.frames.csv"]));
         Ok(())
     }
 
     #[test]
     fn the_start_form_builds_the_command_line_and_refuses_anything_else() -> Result<(), String> {
+        let config = RunConfig::default();
         let request = StartRequest::parse("viewer=rerun%2Bhttp%3A%2F%2F198.51.100.7%3A9876%2Fproxy&video_cameras=0%2C1%2C5&slam_hz=30&duration_s=600&hands=on")?;
         assert_eq!(request.viewer, "rerun+http://198.51.100.7:9876/proxy");
         assert_eq!((request.video_cameras.clone(), request.slam_hz, request.duration_s, request.hands, request.uclamp), (vec![0, 1, 5], 30, 600, true, false));
         let form = json!({"viewer": "rerun+http://198.51.100.7:9876/proxy", "video_cameras": [0, 1, 5], "hands": true, "hand_overlays": "fit",
             "slam_hz": 30, "slam_lane": "gpu", "slam_lag": "auto", "uclamp": false, "duration_s": 600, "frame_csv": false});
         assert_eq!(request.to_json(), form, "the page refills its form from these names");
-        let command = request.command(Path::new("/root/robocap-live"), 7).join(" ");
+        let command = request.command(Path::new("/root/robocap-live"), 7, &config, None).join(" ");
         assert_eq!(
             command,
             "/root/robocap-live/bin/robocap-live --source live --rig /root/robocap-live/rig.json --nets rknn /root/robocap-live/models --hands on \
@@ -505,21 +641,69 @@ exit $status
         assert!(StartRequest::parse("viewer=rerun%2Bhttp%3A%2F%2Fx%3B%20rm%20-rf%20%2F%3A9876%2Fproxy").is_err(), "a shell in the host");
         assert!(StartRequest::parse("video_cameras=0,6").is_err());
         assert!(StartRequest::parse("video_cameras=1,1").is_err());
+        assert!(StartRequest::parse("video_bps=100").is_err());
+        assert!(StartRequest::parse("video_bps=99999999").is_err());
         assert!(StartRequest::parse("duration_s=99999").is_err());
         assert!(StartRequest::parse("slam_hz=60").is_err());
         let defaults = StartRequest::parse("")?;
         assert_eq!((defaults.viewer.as_str(), defaults.video_cameras.is_empty(), defaults.slam_hz, defaults.duration_s), ("", true, 15, 0));
-        assert!(!defaults.command(Path::new("/r"), 1).iter().any(|a| a == "--duration"), "the default run has no time limit");
+        assert!(!defaults.command(Path::new("/r"), 1, &config, None).iter().any(|a| a == "--duration"), "the default run has no time limit");
         assert!(StartRequest::parse("duration_s=5").is_err());
-        assert!(defaults.command(Path::new("/r"), 1).join(" ").contains("--video off"));
+        assert!(defaults.command(Path::new("/r"), 1, &config, None).join(" ").contains("--video off"));
         Ok(())
     }
 
     #[test]
+    fn live_app_defaults_build_grpc_save_and_thermal_cap_flags() -> Result<(), String> {
+        let cfg = RunConfig {
+            live_bin: Some(PathBuf::from("/root/robocap-live/test/robocap-live")),
+            display: Some(PathBuf::from("/root/robocap-live/test/robocap-live-display-dataforge.rrd")),
+            save_dir: Some(PathBuf::from("/frodobots_disk/robocap-live-test")),
+            save_min_free_gib: 4.0,
+            grpc_server_port: Some(9877),
+            max_a76_khz: Some(1_008_000),
+            max_a55_khz: Some(1_008_000),
+            max_npu_hz: Some(500_000_000),
+            threads_a55: Some("0-5".into()),
+        };
+        let save = Path::new("/frodobots_disk/robocap-live-test/robocap-live-42.rrd");
+        let req = StartRequest::parse("video_cameras=0,1,2,3,4,5&video_bps=2500000&hands=on&slam_hz=15&duration_s=0")?;
+        let command = req.command(Path::new("/root/robocap-live"), 42, &cfg, Some(save)).join(" ");
+        assert!(command.starts_with("/root/robocap-live/test/robocap-live "), "{command}");
+        for expected in [
+            " --grpc-server-port 9877 ",
+            " --video colour --video-cameras 0,1,2,3,4,5 --colour-video-bps 2500000 ",
+            " --display /root/robocap-live/test/robocap-live-display-dataforge.rrd ",
+            " --save /frodobots_disk/robocap-live-test/robocap-live-42.rrd --save-min-free-gib 4.00 ",
+            " --max-a76-khz 1008000 --max-a55-khz 1008000 --threads-a55 0-5 ",
+        ] {
+            assert!(command.contains(expected), "missing {expected:?} in: {command}");
+        }
+        assert_eq!(req.to_json()["video_bps"], json!(2_500_000));
+        // Empty video_cameras means --video off even when serving on gRPC.
+        let no_vid = StartRequest::parse("hands=on")?.command(Path::new("/root/robocap-live"), 42, &cfg, None).join(" ");
+        assert!(no_vid.contains(" --video off "), "{no_vid}");
+        Ok(())
+    }
+
+    #[test]
+    fn npu_cap_applies_and_restores_on_drop() -> std::io::Result<()> {
+        let path = std::env::temp_dir().join(format!("panel-npu-cap-{}.txt", std::process::id()));
+        fs::write(&path, "1000000000\n")?;
+        {
+            let _guard = NpuCap::apply(path.clone(), 500_000_000).expect("apply NPU cap");
+            assert_eq!(read_trim(&path).as_deref(), Some("500000000"));
+        }
+        assert_eq!(read_trim(&path).as_deref(), Some("1000000000"));
+        fs::remove_file(path)
+    }
+
+    #[test]
     fn the_start_form_picks_the_hand_overlays() -> Result<(), String> {
-        let debug = StartRequest::parse("hand_overlays=debug")?.command(Path::new("/r"), 1).join(" ");
+        let config = RunConfig::default();
+        let debug = StartRequest::parse("hand_overlays=debug")?.command(Path::new("/r"), 1, &config, None).join(" ");
         assert!(debug.contains(" --hand-overlays debug "), "{debug}");
-        let default = StartRequest::parse("")?.command(Path::new("/r"), 1).join(" ");
+        let default = StartRequest::parse("")?.command(Path::new("/r"), 1, &config, None).join(" ");
         assert!(default.contains(" --hand-overlays fit "), "the live default: {default}");
         assert!(StartRequest::parse("hand_overlays=all").is_err());
         assert!(StartRequest::parse("hand_overlays=fit%3B%20reboot").is_err());
@@ -528,12 +712,13 @@ exit $status
 
     #[test]
     fn a_page_from_before_the_detnet_picker_went_still_starts() -> Result<(), String> {
+        let config = RunConfig::default();
         // An open page or a stored last request may still send the retired DetNet picker: its field is ignored.
         for body in ["detnet_version=mix1-upright", "detnet_version=0929", "detnet_version=mix2"] {
             let request = StartRequest::parse(body)?;
             assert_eq!(request, StartRequest::parse("")?, "{body}");
             assert!(request.to_json().get("detnet_version").is_none());
-            let command = request.command(Path::new("/r"), 1).join(" ");
+            let command = request.command(Path::new("/r"), 1, &config, None).join(" ");
             assert!(command.contains(" --nets rknn /r/models --hands on ") && !command.contains("detnet-version"), "{command}");
         }
         Ok(())
@@ -541,12 +726,13 @@ exit $status
 
     #[test]
     fn the_start_form_selects_the_slam_lane_and_lag() -> Result<(), String> {
-        let default = StartRequest::parse("")?.command(Path::new("/r"), 1).join(" ");
+        let config = RunConfig::default();
+        let default = StartRequest::parse("")?.command(Path::new("/r"), 1, &config, None).join(" ");
         assert!(default.contains(" --slam-lane gpu "));
         assert!(!default.contains("--slam-set"), "auto lets the actual lane choose, including CPU fallback");
-        let cpu = StartRequest::parse("slam_lane=cpu&slam_lag=on")?.command(Path::new("/r"), 1).join(" ");
+        let cpu = StartRequest::parse("slam_lane=cpu&slam_lag=on")?.command(Path::new("/r"), 1, &config, None).join(" ");
         assert!(cpu.contains(" --slam-lane cpu --slam-set port.frontend_lag=true "));
-        let sync = StartRequest::parse("slam_lane=gpu&slam_lag=off")?.command(Path::new("/r"), 1).join(" ");
+        let sync = StartRequest::parse("slam_lane=gpu&slam_lag=off")?.command(Path::new("/r"), 1, &config, None).join(" ");
         assert!(sync.contains(" --slam-set port.frontend_lag=false "));
         assert!(StartRequest::parse("slam_lane=other").is_err());
         assert!(StartRequest::parse("slam_lag=maybe").is_err());
@@ -582,7 +768,7 @@ exit $status
                 .map(|_| {
                     scope.spawn(|| {
                         both.wait();
-                        start(&run, &root, &supervisor, &request, slow_checks)
+                        start(&run, &root, &supervisor, &RunConfig::default(), &request, slow_checks)
                     })
                 })
                 .collect();
@@ -609,7 +795,7 @@ exit $status
         let (go, wait_for_go) = channel::<()>();
         let started = std::thread::scope(|scope| {
             let starting = scope.spawn(|| {
-                start(&run, &root, &supervisor, &request, move || {
+                start(&run, &root, &supervisor, &RunConfig::default(), &request, move || {
                     let _ = checking.send(());
                     let _ = wait_for_go.recv();
                     Checks::default()
@@ -632,10 +818,10 @@ exit $status
     fn a_stop_during_checks_also_stops_an_inherited_run() -> Result<(), Box<dyn std::error::Error>> {
         let (root, supervisor) = fake_root("inherited-stop-in-checks")?;
         let old = Arc::new(Run::default());
-        start(&old, &root, &supervisor, &StartRequest::parse("")?, Checks::default)?;
+        start(&old, &root, &supervisor, &RunConfig::default(), &StartRequest::parse("")?, Checks::default)?;
         assert!(supervisor_up(&root));
         let run = Arc::new(Run::default());
-        let result = start(&run, &root, &supervisor, &StartRequest::parse("")?, || {
+        let result = start(&run, &root, &supervisor, &RunConfig::default(), &StartRequest::parse("")?, || {
             assert!(stop(&run, &root).is_ok());
             Checks { refusals: vec!["a run is already going".into()], warnings: Vec::new() }
         });
@@ -654,7 +840,7 @@ exit $status
     fn a_stop_before_the_supervisor_takes_the_cap_launches_no_robocap_live() -> Result<(), Box<dyn std::error::Error>> {
         let (root, supervisor) = fake_root("stop-in-supervisor-checks")?;
         let run = Arc::new(Run::default());
-        let started = start(&run, &root, &supervisor, &StartRequest::parse("")?, Checks::default)?;
+        let started = start(&run, &root, &supervisor, &RunConfig::default(), &StartRequest::parse("")?, Checks::default)?;
         assert!(supervisor_up(&root));
         let stopped = stop(&run, &root)?;
         assert_eq!(stopped["session"], started["pid"], "the stop went to the supervisor");
@@ -669,11 +855,11 @@ exit $status
     fn a_stop_during_the_run_interrupts_robocap_live() -> Result<(), Box<dyn std::error::Error>> {
         let (root, supervisor) = fake_root("stop-in-run")?;
         let run = Arc::new(Run::default());
-        let started = start(&run, &root, &supervisor, &StartRequest::parse("")?, Checks::default)?;
+        let started = start(&run, &root, &supervisor, &RunConfig::default(), &StartRequest::parse("")?, Checks::default)?;
         let session = started["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()).ok_or("no session")?;
         let up = (0..100).any(|_| {
             std::thread::sleep(Duration::from_millis(50));
-            !live_processes(&processes(), &root, session).is_empty()
+            !live_processes(&processes(), &RunConfig::default().live_bin(&root), session).is_empty()
         });
         assert!(up, "robocap-live came up within 5 s");
         stop(&run, &root)?;
@@ -688,7 +874,7 @@ exit $status
         let (root, supervisor) = fake_root("no-run-files")?;
         fs::create_dir_all(root.join("run/live.pid"))?;
         let run = Arc::new(Run::default());
-        let started = start(&run, &root, &supervisor, &StartRequest::parse("")?, Checks::default);
+        let started = start(&run, &root, &supervisor, &RunConfig::default(), &StartRequest::parse("")?, Checks::default);
         assert!(started.as_ref().is_err_and(|e| e.contains("run/live.pid") && e.contains("being stopped")), "{started:?}");
         // The stop found the run through the record alone: run/live.pid never named it.
         let record = ended(&run)?;
