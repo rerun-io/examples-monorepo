@@ -554,7 +554,7 @@ def test_batch_rejects_transcript_as_home(tmp_path: Path, provider: str, capsys:
 
 def test_pluggable_session_link_source_attaches_cross_session_properties(tmp_path: Path) -> None:
     """An optional generic SessionLinkSource adds cross-session properties without altering unlinked runs."""
-    from agent_traces.events import SessionLink
+    from agent_traces.links import SessionLink
 
     home: Path = tmp_path / ".claude"
     SessionBuilder(home / "projects/one/linked.jsonl").add("user", message={"content": "hello"})

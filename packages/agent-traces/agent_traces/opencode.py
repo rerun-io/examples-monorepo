@@ -16,7 +16,7 @@ import orjson
 from serde import SerdeError, field, from_dict, serde
 
 from agent_traces import events as ev
-from agent_traces.sources import AgentForest, Discovery, FirstRecord, SessionSource, SqliteSnapshot, fold_agent_tree, passthrough_field
+from agent_traces.sources import AgentForest, Discovery, SessionSource, SqliteSnapshot, fold_agent_tree, passthrough_field
 from agent_traces.timestamps import milliseconds_to_ns
 
 name: str = "opencode"
@@ -230,7 +230,7 @@ class MessageRow:
 
 def tool_kind(name: str) -> ev.ToolKind:
     """Map a built-in name to the shared vocabulary; other names stay `other`."""
-    return ev.classify_tool(name, TOOL_KINDS, mcp_prefixes=())
+    return TOOL_KINDS.get(name, "other")
 
 
 def is_home(home: Path) -> bool:
@@ -238,9 +238,14 @@ def is_home(home: Path) -> bool:
     return (home / DATABASE).is_file()
 
 
-def matches_file(path: Path, first_record: FirstRecord | None) -> bool:
+def matches_path(path: Path) -> bool:
     """Claim opencode SQLite databases by file suffix."""
-    return first_record is None and path.suffix == ".db"
+    return path.suffix == ".db"
+
+
+def matches_record(raw: dict[str, object]) -> bool:
+    """opencode stores sessions in SQLite, not JSONL files."""
+    return False
 
 
 def _load_tree_messages(connection: sqlite3.Connection, tree: tuple[str, ...], has_parts: bool) -> dict[str, list[MessageRow]]:

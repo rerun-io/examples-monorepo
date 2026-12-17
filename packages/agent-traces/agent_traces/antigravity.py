@@ -19,7 +19,6 @@ from agent_traces import events as ev
 from agent_traces.sources import (
     AgentForest,
     Discovery,
-    FirstRecord,
     SessionSource,
     SqliteSnapshot,
     fingerprint,
@@ -140,7 +139,7 @@ def tool_name(call: ToolCallSpec) -> str:
 
 def tool_kind(name: str) -> ev.ToolKind:
     """Map a native or MCP name to the shared vocabulary."""
-    return ev.classify_tool(name, TOOL_KINDS, mcp_prefixes=("mcp/", "mcp_"))
+    return "mcp" if name.startswith(("mcp/", "mcp_")) else TOOL_KINDS.get(name, "other")
 
 
 def read_summaries(home: Path) -> dict[str, Summary]:
@@ -170,9 +169,14 @@ def is_home(home: Path) -> bool:
     return (home / "brain").is_dir()
 
 
-def matches_file(path: Path, first_record: FirstRecord | None) -> bool:
-    """Claim agy step logs by their filename when checking path-level dispatch."""
-    return first_record is None and path.name == TRANSCRIPT.name
+def matches_path(path: Path) -> bool:
+    """Claim agy step logs by their filename."""
+    return path.name == TRANSCRIPT.name
+
+
+def matches_record(raw: dict[str, object]) -> bool:
+    """Antigravity step logs are matched by filename, not JSONL header."""
+    return False
 
 
 def discover(home: Path) -> Discovery:

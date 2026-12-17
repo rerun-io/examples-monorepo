@@ -30,7 +30,7 @@ from agent_traces.claude_records import (
     Usage,
 )
 from agent_traces.claude_workflows import workflow_records
-from agent_traces.sources import Discovery, FirstRecord, SessionSource, fingerprint, iter_jsonl
+from agent_traces.sources import Discovery, SessionSource, fingerprint, iter_jsonl
 from agent_traces.timestamps import parse_timestamp_ns
 
 name: str = "claude"
@@ -182,9 +182,14 @@ def is_home(home: Path) -> bool:
     return (home / "projects").is_dir()
 
 
-def matches_file(path: Path, first_record: FirstRecord | None) -> bool:
+def matches_path(path: Path) -> bool:
+    """Claude JSONL transcripts are matched by record content after specific formats decline."""
+    return False
+
+
+def matches_record(raw: dict[str, object]) -> bool:
     """Fallback JSONL transcript handler once specific providers decline."""
-    return first_record is not None
+    return True
 
 
 def discover(home: Path) -> Discovery:
@@ -329,7 +334,7 @@ TOOL_KINDS: dict[str, ev.ToolKind] = {
 
 def tool_kind(name: str) -> ev.ToolKind:
     """Map Claude native names to the shared tool vocabulary."""
-    return ev.classify_tool(name, TOOL_KINDS, mcp_prefixes=("mcp__",))
+    return "mcp" if name.startswith("mcp__") else TOOL_KINDS.get(name, "other")
 
 
 RecordPayloads: TypeAlias = list[tuple[ev.Payload, dict[str, ev.Scalar]]]

@@ -1,7 +1,6 @@
 """Provider-neutral events at the parser, turn, and recording boundaries."""
 
 from collections import Counter
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypeAlias
@@ -272,22 +271,6 @@ class AgentMetadata:
 
 
 @dataclass(frozen=True, slots=True)
-class SessionLink:
-    """External cross-session lineage attached to a root recording (never folded)."""
-
-    orchestrator: str
-    """Orchestrator identifier."""
-    orchestrator_agent_id: str
-    """Orchestrator-assigned identifier for this session's agent or run."""
-    parent_session_id: str = ""
-    """Resolved provider session identifier of the parent session, when known."""
-    parent_orchestrator_agent_id: str = ""
-    """Orchestrator identifier of the spawning parent agent or run."""
-    parent_orchestrator_host: str = ""
-    """Remote host or server identifier of the parent when spawned cross-host."""
-
-
-@dataclass(frozen=True, slots=True)
 class Session:
     """Shared recording metadata and neutral main and child events."""
 
@@ -324,17 +307,3 @@ def tool_path(name: str) -> str:
     """Map a model MCP tool name to its shared server/tool entity path."""
     parts: list[str] = name.split("__", 2)
     return mcp_tool_path(parts[1], parts[2]) if len(parts) == 3 and parts[0] == "mcp" else name
-
-
-def classify_tool(
-    name: str,
-    native_kinds: Mapping[str, ToolKind],
-    *,
-    mcp_prefixes: tuple[str, ...] = ("mcp/", "mcp__"),
-    strip_namespace: bool = False,
-) -> ToolKind:
-    """Map a native or MCP tool name to the shared kind vocabulary."""
-    if mcp_prefixes and name.startswith(mcp_prefixes):
-        return "mcp"
-    lookup: str = name.rsplit(".", 1)[-1] if strip_namespace else name
-    return native_kinds.get(lookup, "other")
