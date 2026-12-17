@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Literal, TypeAlias
 
 import cv2
+import depth_png
 import numpy as np
 import pyarrow as pa
 import rerun as rr
@@ -227,11 +228,10 @@ def write_prior_layer(path: Path, segment_id: str, priors: ClipPriors, propertie
             depth_blobs: list[bytes] = []
             normal_blobs: list[bytes] = []
             for f in range(len(frames)):
-                ok_d, png_d = cv2.imencode(".png", depth_mm[f])
                 ok_n, png_n = cv2.imencode(".png", np.ascontiguousarray(normals[f].numpy()[..., ::-1]))  # cv2 writes BGR
-                if not (ok_d and ok_n):
+                if not ok_n:
                     raise RuntimeError(f"PNG encode failed for {camera} frame {int(frames[f])}")
-                depth_blobs.append(png_d.tobytes())
+                depth_blobs.append(depth_png.encode(depth_mm[f]))
                 normal_blobs.append(png_n.tobytes())
             index = [rr.TimeColumn(FRAME_TIMELINE, sequence=frames)]
             rec.send_columns(
@@ -302,7 +302,7 @@ def read_clip_priors(clip: MultiViewClip, catalog_url: str, dataset: str, segmen
             n_blob: bytes | None = None if row is None else _cell_bytes(n_cells[row])
             if d_blob is None or n_blob is None:
                 raise ValueError(f"{dataset}/{segment_id}: {name} has no prior at frame {frame} (window {frames[0]}..{frames[-1]} not covered)")
-            depth_mm: np.ndarray | None = cv2.imdecode(np.frombuffer(d_blob, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+            depth_mm: np.ndarray | None = depth_png.decode(d_blob)
             normal_bgr: np.ndarray | None = cv2.imdecode(np.frombuffer(n_blob, dtype=np.uint8), cv2.IMREAD_COLOR)
             if depth_mm is None or normal_bgr is None or depth_mm.shape != (height, width) or normal_bgr.shape[:2] != (height, width):
                 got = None if depth_mm is None else depth_mm.shape[::-1]

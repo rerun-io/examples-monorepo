@@ -1,6 +1,6 @@
 //! PNGs written by OpenCV and Pillow (scripts/make_fixtures.py) decode to the pixels they were written from.
 
-use depth_png::{decode, DepthImage, DepthPngError};
+use depth_png::{decode, decode_labels, DepthImage, DepthPngError};
 
 const WIDTH: u32 = 97;
 const HEIGHT: u32 = 61;
@@ -84,4 +84,52 @@ fn colour_pngs_are_refused() {
             depth: png::BitDepth::Eight
         })
     ));
+}
+
+fn expected_labels(bits: u32) -> (u32, u32, Vec<u8>) {
+    let data = (0..HEIGHT)
+        .flat_map(|y| (0..WIDTH).map(move |x| sample(x, y, bits) as u8))
+        .collect();
+    (WIDTH, HEIGHT, data)
+}
+
+#[test]
+fn indexed_pngs_decode_to_their_palette_indices_at_every_bit_depth() {
+    for bits in [1, 2, 4, 8] {
+        let name = format!("pillow_indexed{bits}.png");
+        assert_eq!(
+            decode_labels(&fixture(&name)).unwrap(),
+            expected_labels(bits),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        decode_labels(&fixture("pillow_indexed2_colour_palette.png")).unwrap(),
+        expected_labels(2)
+    );
+}
+
+#[test]
+fn greyscale_label_pngs_decode_to_their_sample_values() {
+    assert_eq!(
+        decode_labels(&fixture("pillow_grey1.png")).unwrap(),
+        expected_labels(1)
+    );
+    assert_eq!(
+        decode_labels(&fixture("pillow_u8_level6.png")).unwrap(),
+        expected_labels(8)
+    );
+}
+
+#[test]
+fn label_decoding_refuses_colour_and_16_bit_pngs() {
+    for name in ["pillow_rgb8.png", "pillow_u16_level6.png"] {
+        assert!(
+            matches!(
+                decode_labels(&fixture(name)),
+                Err(DepthPngError::NotLabels { .. })
+            ),
+            "{name}"
+        );
+    }
 }

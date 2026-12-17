@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Literal
 
+import depth_png
 import numpy as np
 import pytest
 import rerun as rr
@@ -17,7 +18,6 @@ from canonical_viewer.pixels import capture, spawn_viewer
 from jaxtyping import Float32, Float64, Int64, UInt8, UInt16
 
 from depth_video_viewer import segmentation as seg
-from depth_video_viewer.apis.comparison import png_u16
 from depth_video_viewer.encode import LeRobotCodes, LinearCodes, LogCodes, encode_av1, to_codes, to_log_codes
 from depth_video_viewer.log import DepthVideoProperties, log_depth_video
 
@@ -128,7 +128,7 @@ def write_scene(path: Path, mode: DepthMode, as_video: bool, *, hover: bool = Fa
     else:
         recording.log(DEPTH, rr.EncodedDepthImage.from_fields(media_type="image/png", meter=mapping.meter, depth_range=visible, colormap="turbo",
                                                               point_fill_ratio=1.0), static=True)  # fmt: skip
-        recording.send_columns(DEPTH, indexes=index, columns=rr.EncodedDepthImage.columns(blob=[png_u16(frame) for frame in codes]))
+        recording.send_columns(DEPTH, indexes=index, columns=rr.EncodedDepthImage.columns(blob=[depth_png.encode(frame) for frame in codes]))
     if "cloud+splats" in views:
         recording.log(SPLATS, rr.GaussianSplats3D(centers=[[-0.25, -0.15, 0.7], [0.25, 0.15, 0.8]], scales=[[0.08, 0.05, 0.02], [0.05, 0.08, 0.02]],
                                                   quaternions=[[0, 0, 0, 1], [0, 0, 0, 1]], colors=[[255, 60, 200, 255], [60, 255, 120, 255]]),

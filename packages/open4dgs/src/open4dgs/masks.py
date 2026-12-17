@@ -20,7 +20,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import cv2
+import depth_png
 import numpy as np
 import pyarrow as pa
 import rerun as rr
@@ -52,7 +52,7 @@ MatteNet = Callable[[Tensor], Sequence[Tensor]]
 """What ``predict_mattes`` calls: ImageNet-normalised fp16 crops (``b 3 MODEL_SIZE MODEL_SIZE``) -> a sequence whose last
 item is the matte logits (``b 1 MODEL_SIZE MODEL_SIZE``): the torch BiRefNet or ``birefnet_trt.BiRefNetTrt``."""
 DECODE_THREADS: int = min(16, os.cpu_count() or 1)
-"""PNG decode threads of ``read_clip_masks`` (``cv2.imdecode`` releases the GIL)."""
+"""PNG decode threads of ``read_clip_masks`` (``depth_png.decode`` releases the GIL)."""
 
 
 MESH_PAD_FRACTION: float = 0.15
@@ -233,12 +233,7 @@ def write_mask_layer(
         rec.send_property(MATTE_LAYER, any_values(properties.to_properties()))
         for camera, matte in zip(camera_names, mattes, strict=True):
             entity: str = mask_entity(camera)
-            blobs: list[bytes] = []
-            for frame in matte.numpy():
-                ok, png = cv2.imencode(".png", frame)
-                if not ok:
-                    raise RuntimeError(f"PNG encode failed for {entity}")
-                blobs.append(png.tobytes())
+            blobs: list[bytes] = [depth_png.encode(np.ascontiguousarray(frame)) for frame in matte.numpy()]
             rec.send_columns(
                 entity,
                 indexes=[rr.TimeColumn(FRAME_TIMELINE, sequence=frame_indices)],
@@ -255,10 +250,13 @@ def register_mask_layer(catalog_url: str, dataset: str, path: Path) -> None:
 
 
 def decode_mask_pngs(blobs: Sequence[bytes], threads: int = DECODE_THREADS) -> list[np.ndarray | None]:
-    """``cv2.imdecode`` (grayscale) of each blob on a thread pool, in order; None where a blob does not decode."""
+    """``depth_png.decode`` of each blob on a thread pool, in order; None where a blob is not a greyscale PNG."""
 
     def decode(blob: bytes) -> np.ndarray | None:
-        return cv2.imdecode(np.frombuffer(blob, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)  # type: ignore[arg-type]
+        try:
+            return depth_png.decode(blob, threads=1)
+        except ValueError:
+            return None
 
     if threads <= 1:
         return [decode(blob) for blob in blobs]

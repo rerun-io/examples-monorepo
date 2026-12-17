@@ -35,6 +35,7 @@ fsspec = ">=2025.3"
 platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 
 [feature.common.dependencies]
+depth-png = { path = "packages/depth-png" }  # simplecv.segmentation_media: class-ID PNGs
 av = "*"
 py-opencv = "*"
 numpy = "*"
@@ -83,6 +84,7 @@ simplecv = { path = "packages/simplecv", editable = true }
 platforms = ["linux-64", "linux-aarch64"]
 
 [feature.catalog-common.dependencies]
+depth-png = { path = "packages/depth-png" }
 av = "*"
 py-opencv = "*"
 numpy = "*"
@@ -902,6 +904,7 @@ description = "Run focused catalog-native MVAPI prediction-layer tests"
 platforms = ["osx-arm64"]
 
 [feature.mv-api-catalog-register-mac.dependencies]
+depth-png = { path = "packages/depth-png" }
 av = "*"
 # The macOS lane restates `common`'s rerun-sdk pin.
 rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
@@ -1364,6 +1367,7 @@ py-soma-x = "==0.3.0"
 platforms = ["linux-64-cuda13", "linux-aarch64-cuda13"]
 
 [feature.selfcap-soma.dependencies]
+depth-png = { path = "packages/depth-png" }
 python = "3.12.*"
 py-opencv = "*"
 pytorch-gpu = ">=2.12,<2.13"
@@ -1876,6 +1880,7 @@ description = "Launch MASt3R-SLAM Gradio web UI"
 platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 
 [feature.gsplat-rust-renderer.dependencies]
+depth-png = { path = "packages/depth-png" }
 brush-src = { path = "recipes/brush-src" }
 python = "3.12.*"
 # Pinned Rerun and Brush crates share this Rust toolchain.
@@ -2130,6 +2135,7 @@ PYREFLY_TARGET = "exoego_schema tests"
 platforms = ["linux-64", "linux-aarch64"]
 
 [feature.depth-video-viewer.dependencies]
+depth-png = { path = "packages/depth-png" }
 python = "3.12.*"
 # Pinned Rerun crates share this Rust toolchain (Rerun 0.46 requires rustc 1.98).
 rust = "1.98.*"
@@ -3122,6 +3128,7 @@ description = "Check the Adreno shim, probe and launcher on the host's lavapipe"
 platforms = ["osx-arm64"]
 
 [feature.slam-rs-osx.dependencies]
+depth-png = { path = "packages/depth-png" }
 av = "*"
 py-opencv = "*"
 numpy = "*"
@@ -4517,6 +4524,7 @@ description = "Run Galileo stage by stage and write the Rerun walkthrough to pac
 platforms = ["linux-64", "linux-aarch64"]
 
 [feature.fdanyone-rerun.dependencies]
+depth-png = { path = "packages/depth-png" }
 python = "3.12.*"
 # The app's viewer, so the 4D person plays in the app: gradio and gradio-rerun-canonical restate [feature.common]'s pins,
 # which these envs do not compose.

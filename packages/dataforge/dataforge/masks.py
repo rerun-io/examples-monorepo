@@ -34,7 +34,7 @@ def write_class_id_masks(
     recording: rr.RecordingStream, entity: str, context: rr.AnnotationContext, frames: Iterable[tuple[int, UInt8[ndarray, "h w"]]],
     *, times_ns: Int64[ndarray, "n"], frame_indices: Int64[ndarray, "n"], pool: Executor,
 ) -> int:
-    """Log static ``context`` and lossless indexed-PNG ``EncodedSegmentationImage`` batches; insert ``Clear`` on gaps.
+    """Log static ``context`` and lossless 8-bit greyscale PNG ``EncodedSegmentationImage`` batches; insert ``Clear`` on gaps.
 
     ``frames`` must yield ``(row, labels)`` pairs with strictly increasing zero-based row offsets in ``0..len(times_ns) - 1``.
     """

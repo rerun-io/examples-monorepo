@@ -1,17 +1,16 @@
 """Comparison recording: raw `DepthImage`, PNG `EncodedDepthImage`, `DepthVideoStream` and an error map."""
 
-import io
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+import depth_png
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
 import rerun.chunk as rrc
-from jaxtyping import Int64, UInt16
+from jaxtyping import Int64
 from numpy import ndarray
-from PIL import Image
 
 from depth_video_viewer.encode import LinearCodes, decode_av1, encode_av1, require, to_codes
 from depth_video_viewer.log import DepthVideoProperties, log_depth_video
@@ -68,12 +67,6 @@ def source_chunks(chunks: list[rrc.Chunk], timeline: str, end_ns: int | None) ->
             yield from rrc.Chunk.from_record_batch(kept)
 
 
-def png_u16(codes: UInt16[ndarray, "h w"]) -> bytes:
-    buf = io.BytesIO()
-    Image.fromarray(codes).save(buf, format="PNG")
-    return buf.getvalue()
-
-
 def main(config: Config) -> None:
     chunks: list[rrc.Chunk] = list(rrc.RrdReader(config.source).store().stream())
     times, pngs = read_depth_pngs(chunks, config.depth_entity, config.timeline)
@@ -82,7 +75,7 @@ def main(config: Config) -> None:
         kept: int = int(np.searchsorted(times, times[config.frames - 1], side="right"))
         times, pngs = times[:kept], pngs[:kept]
     require(bool(pngs), f"no EncodedDepthImage blobs at {config.depth_entity} in {config.source}")
-    depth_mm = np.stack([np.asarray(Image.open(io.BytesIO(p)), np.uint16) for p in pngs])
+    depth_mm = np.stack([depth_png.decode(p).astype(np.uint16, copy=False) for p in pngs])
     codes, unit = to_codes(depth_mm)
     samples = encode_av1(codes, gop=config.gop)
     decoded = decode_av1(samples, *codes.shape[1:])
@@ -113,7 +106,7 @@ def main(config: Config) -> None:
         static=True,
         recording=rec,
     )
-    rr.send_columns(f"{pinhole}/{CODES_PNG}", indexes=index, columns=rr.EncodedDepthImage.columns(blob=[png_u16(c) for c in codes]), recording=rec)
+    rr.send_columns(f"{pinhole}/{CODES_PNG}", indexes=index, columns=rr.EncodedDepthImage.columns(blob=[depth_png.encode(c) for c in codes]), recording=rec)
     raw_fmt = rr.components.ImageFormat(width=w, height=h, channel_datatype="U16")
     rr.log(
         f"{pinhole}/{RAW}",

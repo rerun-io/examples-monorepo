@@ -92,7 +92,7 @@ Paths are zip members, after the zip's name.
 | ✅ | `labels.zip: <seq>/<serial>/label_*.npz: hand_joints_3d` | 30 Hz, same index | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) | `/world/gt/coco133_xyz`; camera-to-world transform from an available camera per index |
 | ✅ | Same label: `hand_joints_2d` | 30 Hz, same index | hand_pose | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) | `<pinhole>/coco133_uv` on the 8 RealSense cameras; no HoloLens 2D labels are invented |
 | ❌ | Same label: `cam_K`, `obj_poses` | 30 Hz, same index | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`Pinhole`* · <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Copies of the calibration and the object poses, in camera frame |
-| ✅ | Same label: `seg_mask` | 30 Hz, same index | masks | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `EncodedSegmentationImage` (custom) | `<pinhole>/segmentation` at 640×480 as lossless indexed PNGs (renderings of the fitted meshes: no smaller exact mask exists), dataset-wide class ids |
+| ✅ | Same label: `seg_mask` | 30 Hz, same index | masks | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `EncodedSegmentationImage` (custom) | `<pinhole>/segmentation` at 640×480 as lossless 8-bit greyscale PNGs (renderings of the fitted meshes: no smaller exact mask exists), dataset-wide class ids |
 | ⚠️ | Same label: `obj_class_inds`, `obj_class_names` | 30 Hz, same index | masks | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `AnnotationContext` | One dataset-wide context on each segmentation entity instead: models.zip's 64 objects sorted, then the hands; each label's names check its mask |
 | ✅ | `models.zip: <id>/textured_mesh.obj`, `textured_mesh.mtl`, `textured_mesh_0.png` | static | object_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Asset3D` (GLB) · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/objects/<id>/mesh`: GLB built in memory from OBJ, MTL and PNG; confidence on the mesh entity |
 | ❌ | `models.zip: <id>/cleaned_mesh_{10000,2000}.obj` | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Asset3D`* | Untextured copies; the textured mesh is used |
@@ -144,7 +144,7 @@ samples go in chunks of 20 whole GOPs (200 frames, about 2 MB, the size of the c
 one chunk and never a second one for its keyframe. Only rerun-canonical draws the archetype; the stock viewer skips the layer.
 The descriptors are repeated in `simplecv/depth_video.py` (source of truth: `packages/depth-video-viewer`).
 
-**Masks** (`masks` layer): each label file's `seg_mask` becomes a lossless indexed-PNG
+**Masks** (`masks` layer): each label file's `seg_mask` becomes a lossless 8-bit greyscale PNG
 `EncodedSegmentationImage` (`EncodedSegmentationImage:blob` + `EncodedSegmentationImage:media_type = "image/png"`)
 at `<pinhole>/segmentation`, drawn over the video in `rerun-canonical` (the stock viewer skips the custom
 archetype). Mask values are fixed slots: 1–4 the sequence's objects in `meta.yaml` order, 5 the right hand,
