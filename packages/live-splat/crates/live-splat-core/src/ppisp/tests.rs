@@ -248,3 +248,23 @@ fn fused_color_kernel_matches_burn_autograd_forward_and_backward() {
     assert!(max_fwd < 1e-5, "fused PPISP forward mismatch: {max_fwd}");
     assert!(max_bwd < 1e-4, "fused PPISP backward mismatch: {max_bwd}");
 }
+
+#[test]
+fn mixed_resolution_rim_uses_the_active_principal_point() {
+    let device: Device = burn::backend::wgpu::WgpuDevice::default().into();
+    let cfg = PpispConfig {
+        rim_falloff: true,
+        ..Default::default()
+    };
+    let mut model = PpispModel::new(2, cfg, None, None, &device);
+    model.rim_knots =
+        Tensor::<1>::full([RIM_KNOTS], 0.5, &device.clone().autodiff()).require_grad();
+    let center = glam::vec2(8., 12.);
+    model.set_training_center(center);
+    let first = model.cached_gain(24, 32, &device);
+    model.set_training_center(glam::vec2(32., 24.));
+    let _ = model.cached_gain(48, 64, &device);
+    let white = Tensor::<3>::ones([24, 32, 3], &device);
+    let eval = model.eval_render_at(white, center);
+    assert!((eval - first).abs().max().into_scalar::<f32>() < 1e-5);
+}

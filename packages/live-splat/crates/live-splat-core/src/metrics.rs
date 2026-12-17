@@ -118,7 +118,7 @@ pub async fn evaluate_frames(
         .await;
         let rgb = image.slice(s![.., .., 0..3]);
         let pred = match ppisp {
-            Some(s) => s.eval_render_aligned(rgb),
+            Some(s) => s.eval_render_at(rgb, camera.center(uvec2(w, h))),
             None => rgb.clamp(0., 1.),
         };
         let gt: Vec<f32> = frame.rgb.iter().map(|&v| f32::from(v) / 255.).collect();

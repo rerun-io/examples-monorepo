@@ -164,6 +164,7 @@ pub struct PpispModel {
     crf: Tensor<2>,
     /// Cached spatial grids for `[h, w]`.
     spatial: Option<SpatialCache>,
+    alternate_grid: Option<(glam::Vec2, SpatialCache)>,
     /// Cached detached `[h, w, 3]` composite attenuation `V_c(u, v) * W(u, v)`.
     cached_vw: Option<(usize, usize, Tensor<3>)>,
     opt_exp: AdamBuf<1>,
@@ -226,6 +227,7 @@ impl PpispModel {
             color,
             crf,
             spatial,
+            alternate_grid: None,
             cached_vw: None,
             opt_exp: AdamBuf::zeros([views], &inner),
             opt_vig: AdamBuf::zeros([3, 5], &inner),
@@ -239,6 +241,19 @@ impl PpispModel {
 
     pub fn config(&self) -> PpispConfig {
         self.cfg
+    }
+
+    pub(crate) fn set_training_center(&mut self, center: glam::Vec2) {
+        let current = glam::vec2(self.cx_px, self.cy_px);
+        if current != center {
+            // Keep the other lens hot without retaining a full grid for every moving calibration.
+            let next = self.alternate_grid.take().filter(|(c, _)| *c == center);
+            self.alternate_grid = self.spatial.take().map(|grid| (current, grid));
+            self.spatial = next.map(|(_, grid)| grid);
+            self.cx_px = center.x;
+            self.cy_px = center.y;
+            self.cached_vw = None;
+        }
     }
 
     fn ensure_spatial(&mut self, h: usize, w: usize, device: &Device) -> SpatialCache {
@@ -599,19 +614,25 @@ impl PpispModel {
     /// Applies learned camera-fixed `V_c * W` and `CRF_c`; if `--ppisp-controller` is enabled
     /// and trained, predicts per-frame `(exposure, CCM)` from rendered radiance alone.
     pub fn eval_render_aligned(&self, render_rgb: Tensor<3>) -> Tensor<3> {
+        self.eval_render_at(render_rgb, glam::vec2(self.cx_px, self.cy_px))
+    }
+
+    pub(crate) fn eval_render_at(&self, render_rgb: Tensor<3>, center: glam::Vec2) -> Tensor<3> {
         let [h, w, _] = render_rgb.dims();
         let mut rgb = render_rgb.without_autodiff();
         let inner = rgb.device();
         let cache = match &self.spatial {
-            Some(c) if c.h == h && c.w == w => c.clone(),
+            Some(c) if c.h == h && c.w == w && (self.cx_px, self.cy_px) == (center.x, center.y) => {
+                c.clone()
+            }
             _ => {
-                let cx = if self.cx_px > 0.0 {
-                    self.cx_px
+                let cx = if center.x > 0.0 {
+                    center.x
                 } else {
                     w as f32 * 0.5
                 };
-                let cy = if self.cy_px > 0.0 {
-                    self.cy_px
+                let cy = if center.y > 0.0 {
+                    center.y
                 } else {
                     h as f32 * 0.5
                 };
@@ -862,6 +883,7 @@ impl PpispModel {
             color: self.color.clone().without_autodiff(),
             crf: self.crf.clone().without_autodiff(),
             spatial: self.spatial.clone(),
+            alternate_grid: None,
             cached_vw: self.cached_vw.clone(),
             opt_exp: self.opt_exp.clone_detached(),
             opt_vig: self.opt_vig.clone_detached(),
