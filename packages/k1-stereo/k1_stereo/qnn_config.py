@@ -104,7 +104,8 @@ def _u16_encoding(low: float, high: float) -> list[dict[str, object]]:
     if high <= low:
         raise ValueError(f"Expected high > low, got [{low}, {high}]")
     scale: float = (high - low) / 65535.0
-    offset: int = round(-low / scale)
+    # QNN dequantizes as (q + offset) * scale, so the offset is negative for a positive low.
+    offset: int = round(low / scale)
     return [{"bitwidth": 16, "dtype": "int", "is_symmetric": "False", "min": low, "max": high, "scale": scale, "offset": offset}]
 
 

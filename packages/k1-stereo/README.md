@@ -40,8 +40,8 @@ format has no separate version field.
    For ultra-fast (`104–237 fps` concurrent) or low-power (`power_saver` SVS)
    operation, `k1_stereo.zip_stereo` provides `ZipStereo` (0.15M) and `ZipStereoM`
    (1.46M) built on `QARepBlock` + 2D cost volume. The cross-compiled C++17
-   on-device runner V4.1 lives in `runtime/k1_stereo_qnn/` (supports `--pipeline`,
-   `--tee-listen`, `--imagenet` 256×3 LUT, `--power-profile`, `--target-fps`,
+   on-device runner lives in `runtime/k1_stereo_qnn/` (supports `--pipeline`,
+   `--tee-listen`, `--input-norm imagenet` 256×3 LUT, `--perf-profile`, `--target-fps`,
    `--output-mode logits_sigmoid`, and `--refine-context`). The model weights and
    Qualcomm QNN SDK remain external to this package.
 

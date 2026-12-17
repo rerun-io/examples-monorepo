@@ -5,6 +5,7 @@ from serde.json import from_json, to_json
 from k1_stereo.qnn_config import (
     HtpTargetConfig,
     QuantizationSpec,
+    _u16_encoding,
     build_16bit_overrides_from_node_names,
     build_head16_noclip_overrides,
 )
@@ -44,3 +45,12 @@ def test_head16_noclip_overrides() -> None:
     assert ov["param_encodings"] == {}
     with pytest.raises(ValueError):
         build_head16_noclip_overrides(max_disp_px=0.0)
+
+
+def test_u16_encoding_offset_round_trips_low_and_high() -> None:
+    """QNN dequantizes (q + offset) * scale, so q=0 must map to low and q=65535 to high."""
+    (enc,) = _u16_encoding(-2.0, 6.0)
+    scale = float(enc["scale"])  # type: ignore[arg-type]
+    offset = int(enc["offset"])  # type: ignore[call-overload]
+    assert (0 + offset) * scale == pytest.approx(-2.0, abs=scale)
+    assert (65535 + offset) * scale == pytest.approx(6.0, abs=scale)

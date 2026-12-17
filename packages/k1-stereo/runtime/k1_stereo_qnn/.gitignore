@@ -6,3 +6,6 @@
 /test_engine
 /test_graph.so
 /test-arm
+/test_chain
+/test_prompt.so
+/test_coarse.so
