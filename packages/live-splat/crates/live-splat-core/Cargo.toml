@@ -26,8 +26,8 @@ kornia-staging-3d.workspace = true
 kornia-staging-algebra.workspace = true
 lpips.workspace = true
 rand.workspace = true
-rayon = "1.12"
-tempfile = "3"
+rayon.workspace = true
+tempfile.workspace = true
 rerun = { workspace = true, features = ["sdk", "glam", "image"] }
 serde.workspace = true
 serde_json.workspace = true

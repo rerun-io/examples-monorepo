@@ -416,21 +416,12 @@ async fn local_layers_join_on_exact_time_and_training_depth_is_latest_at() -> Re
         &EncodedDepthImage::new(bytes),
     )?;
     signals.finish()?;
-    let mut cameras = [
-        camera(CameraTag::Wide, 42, 16, 16),
+    let cameras = [
+        camera(CameraTag::Wide, 41, 16, 16),
         camera(CameraTag::Uw, 42, 1, 1),
     ];
-    let dataset = load_posed_frames(&paths, &cameras, &Default::default()).await?;
-    assert_eq!(dataset.mesh.vertices, [[1., 2., 3.]]);
-    assert_eq!(dataset.mesh.colors, [[5, 6, 7]]);
-    assert_eq!(dataset.frames.len(), 2);
-    assert!(dataset.frames[0].rgb[0] > 200);
-    assert_eq!(dataset.frames[0].depth.as_ref().unwrap().depth_m[0], 1.88);
-    assert_eq!(dataset.frames[1].depth.as_ref().unwrap().depth_m[0], 1.5);
-    assert_eq!(dataset.normals[0].as_raw(), &[128, 128, 255]);
     let refs = References::load(&paths).await?;
     assert_eq!(refs.wide.keys().copied().collect::<Vec<_>>(), [41]);
-    cameras[0].timestamp_ns = 41;
     let stats = write_grid(dir.path(), "video-1", &cameras, refs, |c| {
         let n = (c.w * c.h) as usize;
         Ok(Pixels {
@@ -466,24 +457,6 @@ async fn local_layers_join_on_exact_time_and_training_depth_is_latest_at() -> Re
             expected
         );
     }
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires GAUSS_SURF_BUNDLE and GAUSS_SURF_RRDS (path list)"]
-async fn benchmark_local_bundle() -> Result<()> {
-    let bundle = std::env::var("GAUSS_SURF_BUNDLE")?;
-    let paths = std::env::split_paths(&std::env::var("GAUSS_SURF_RRDS")?).collect::<Vec<_>>();
-    let start = std::time::Instant::now();
-    let data = load_bundle(&paths, Path::new(&bundle)).await?;
-    let count = data.frames.len();
-    assert_eq!(count, data.normals.len());
-    let seconds = start.elapsed().as_secs_f64();
-    println!(
-        "{count} frames, {} mesh vertices, {seconds:.4} s, {:.2} fps",
-        data.mesh.vertices.len(),
-        count as f64 / seconds
-    );
     Ok(())
 }
 

@@ -673,6 +673,7 @@ async fn main() -> Result<()> {
             recording_id,
             out_json,
         } => {
+            let device = brush_process::burn_init_setup().await;
             let source = if !rrd_paths.is_empty() {
                 load_exoego_dataset(&ExoEgoLoadConfig {
                     rrd_paths,

@@ -15,6 +15,7 @@ from gauss_surf.train_gsplat.cache import load_gpu_cache
 from gauss_surf.train_gsplat.evaluation import evaluate_holdout
 from gauss_surf.train_gsplat.metadata import MetadataStats, metadata_files_complete, prepare_training_metadata
 from gauss_surf.train_gsplat.publish import PublishStats, publish_in_process
+from gauss_surf.train_gsplat.rust_publish import publish_via_rust
 from gauss_surf.train_gsplat.trainer import ITERATIONS, metric_training_constants, train
 
 
@@ -50,6 +51,14 @@ class Config:
     """Opacity reset interval; 3000 selects the measured Stage 2 path."""
     fused_training: bool = False
     """Opt into fused plane gradients for a future quality round; publication is always fused."""
+    rust_publish: bool = True
+    """Publish full-grid products and SOG v2 splats via Rust ``live-splat gauss-surf-publish`` (fails loudly if absent)."""
+    live_splat_bin: Path | None = None
+    """Optional explicit path to the ``live-splat`` executable for Rust publication."""
+    reference_rrds: tuple[Path, ...] = ()
+    """Local reference RRDs (PromptDA + ultrawide depth/normals) passed to Rust publication."""
+    register_layers: bool = True
+    """Register published splat layers back onto the catalog dataset."""
 
 
 def _run_dir(config: Config) -> Path:
@@ -84,21 +93,37 @@ def main(config: Config) -> None:
         fused_training=config.fused_training,
     )
     holdout_metrics: dict[str, float] = evaluate_holdout(result.splats, cache)
-    publish_stats: PublishStats = publish_in_process(
-        result.splats,
-        reader=reader,
-        video_id=config.video_id,
-        bundle_dir=bundle_dir,
-        splat_output_dir=config.splat_output_dir,
-        depth_output_dir=config.depth_output_dir,
-        triage_output_dir=config.triage_output_dir,
-        batch_size=config.publish_batch_size,
-        encoder_workers=config.encoder_workers,
-    )
+    publish_stats: PublishStats
+    if config.rust_publish:
+        publish_stats = publish_via_rust(
+            ply_path=_run_dir(config) / "splat.ply",
+            bundle_dir=bundle_dir,
+            video_id=config.video_id,
+            splat_output_dir=config.splat_output_dir,
+            depth_output_dir=config.depth_output_dir,
+            triage_output_dir=config.triage_output_dir,
+            reference_rrds=config.reference_rrds,
+            live_splat_bin=config.live_splat_bin,
+            reader=reader,
+            register_layers=config.register_layers,
+        )
+    else:
+        publish_stats = publish_in_process(
+            result.splats,
+            reader=reader,
+            video_id=config.video_id,
+            bundle_dir=bundle_dir,
+            splat_output_dir=config.splat_output_dir,
+            depth_output_dir=config.depth_output_dir,
+            triage_output_dir=config.triage_output_dir,
+            batch_size=config.publish_batch_size,
+            encoder_workers=config.encoder_workers,
+        )
     segment_wall_seconds: float = time.perf_counter() - segment_started_at
     summary: dict[str, Any] = {
         "seed": config.seed,
         "iterations": ITERATIONS,
+        "rust_publish": config.rust_publish,
         "dataset_read": config.dataset_name,
         "holdout_sha256": cache.holdout_sha256,
         "holdout_count": len(cache.holdout_indices),

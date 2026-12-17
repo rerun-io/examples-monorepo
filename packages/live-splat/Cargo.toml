@@ -17,9 +17,11 @@ half = "2.7"
 image = "0.25"
 pollster = "0.4"
 rand = "0.10"
+rayon = "1.12"
 rerun = { version = "0.46", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "fs", "sync"] }
 wgpu = { version = "30", default-features = false, features = ["naga-ir"] }

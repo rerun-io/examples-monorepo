@@ -3416,6 +3416,10 @@ PYREFLY_TARGET = "src/gauss_surf/apis src/gauss_surf/train_gsplat src/gauss_surf
 # install wins Pyrefly's global site-package resolution and lacks those kwargs.
 PYREFLY_EXTRA_ARGS = "--baseline pyrefly-baseline.json"
 
+[feature.gauss-surf.tasks.gauss-surf-build-publisher]
+depends-on = [{ task = "live-splat-build", environment = "live-splat" }]
+description = "Build the release live-splat Rust SOG v2 publisher binary"
+
 [feature.gauss-surf.tasks.gauss-surf-serve]
 cmd = "bash -c 'ulimit -n 524288 && exec rerun server --port 51236'"
 cwd = "packages/gauss-surf"
