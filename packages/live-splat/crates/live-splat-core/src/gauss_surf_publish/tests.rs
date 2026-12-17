@@ -139,6 +139,29 @@ fn grid_schema_and_depth_summary() -> Result<()> {
             assert_eq!(time.timeline().name().to_string(), "video_time");
             assert_eq!(time.times_raw(), [t]);
             assert_eq!(time.timeline().typ(), rerun::time::TimeType::DurationNs);
+            let mime = if layer == "splat_depth" {
+                EncodedDepthImage::descriptor_media_type()
+            } else {
+                rerun::EncodedImage::descriptor_media_type()
+            };
+            let value = chunk
+                .components()
+                .get_array(mime.component)
+                .unwrap()
+                .value(0);
+            let actual = value
+                .as_any()
+                .downcast_ref::<rerun::external::arrow::array::StringArray>()
+                .unwrap()
+                .value(0);
+            assert_eq!(
+                actual,
+                if chunk.entity_path().to_string().ends_with("rgb_splat") {
+                    "image/jpeg"
+                } else {
+                    "image/png"
+                }
+            );
             if layer == "splat_depth" {
                 let meter = chunk
                     .iter_component::<DepthMeter>(EncodedDepthImage::descriptor_meter().component)
@@ -173,6 +196,43 @@ fn grid_schema_and_depth_summary() -> Result<()> {
                 .collect::<Vec<_>>()
         );
         if layer == "splat_triage" {
+            use rerun::external::arrow::array::{Float64Array, Int64Array, StringArray};
+            let field = |suffix: &str, name: &'static str| {
+                store
+                    .physical_chunks()
+                    .filter(|c| c.is_static() && c.entity_path().to_string().ends_with(suffix))
+                    .find_map(|c| {
+                        c.components()
+                            .get_array(ComponentIdentifier::from_static_str(name))
+                    })
+                    .unwrap()
+                    .value(0)
+            };
+            assert_eq!(
+                field("rgb_splat", "jpeg_quality")
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0),
+                90
+            );
+            assert_eq!(
+                field("error_normal", "error_range")
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .values()
+                    .as_ref(),
+                &[0., 45.]
+            );
+            assert_eq!(
+                field("normals_splat", "normal_convention")
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .value(0),
+                "camera-space RDF, away-from-camera; direct Gaussian plane pass, no sign flip"
+            );
             for (suffix, field) in [
                 ("normals_splat", "normal_convention"),
                 ("rgb_splat", "jpeg_quality"),
@@ -243,5 +303,210 @@ fn benchmark_grid() -> Result<()> {
         1302. / elapsed,
         rayon::current_num_threads()
     );
+    Ok(())
+}
+#[tokio::test]
+#[ignore = "integration: GPU"]
+async fn tangent_plane_rdf_and_invalid_background() -> Result<()> {
+    let data = SplatData {
+        means: vec![0., 0., 2.],
+        rotations: Some(vec![1., 0., 0., 0.]),
+        log_scales: Some(vec![-2., -2., -6.]),
+        sh_coeffs: Some(vec![0.; 3]),
+        raw_opacities: Some(vec![5.]),
+    };
+    let mut gpu = PlaneRenderer::new(&data).await?;
+    let p: Pixels = gpu.render(&camera(CameraTag::Uw, 0, 33, 33))?.into();
+    let mid = 16 * 33 + 16;
+    assert_eq!(p.depth_mm[mid], 2000);
+    assert_eq!(&p.normal[mid * 3..mid * 3 + 3], &[128, 128, 255]);
+    assert_eq!(p.depth_mm[0], 0);
+    assert_eq!(&p.normal[..3], &[128; 3]);
+    assert_eq!(&p.rgb.unwrap()[..3], &[38, 42, 55]);
+    let (s, c) = std::f32::consts::FRAC_PI_8.sin_cos();
+    let tilted = SplatData {
+        rotations: Some(vec![c, 0., s, 0.]),
+        ..data
+    };
+    let mut gpu = PlaneRenderer::new(&tilted).await?;
+    for t in 0..2 {
+        let p: Pixels = gpu.render(&camera(CameraTag::Wide, t, 33, 33))?.into();
+        // For the tilted plane x + z = 2, z varies across even a single Gaussian.
+        assert_eq!(p.depth_mm[mid - 2], 2129);
+        assert_eq!(p.depth_mm[mid + 1], 1941);
+        assert_eq!(&p.normal[mid * 3..mid * 3 + 3], &[218, 128, 218]);
+        assert!(p.rgb.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_layers_join_on_exact_time_and_training_depth_is_latest_at() -> Result<()> {
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    use rerun::{
+        AnyValues, EncodedDepthImage, EncodedImage, Mesh3D, VideoStream,
+        components::{DepthMeter, VideoCodec, VideoSample},
+    };
+    let dir = tempfile::tempdir_in("/tmp")?;
+    let paths = ["rgb.rrd", "promptda.rrd", "normals.rrd"].map(|x| dir.path().join(x));
+    let rgb = Layer::new(&paths[0], "video-1")?;
+    let wide = "world/rig_00/cam_00/pinhole/video";
+    rgb.rec
+        .log_static(wide, &VideoStream::new(VideoCodec::AV1))?;
+    rgb.rec
+        .set_time("video_time", rerun::TimeCell::from_duration_nanos(42));
+    // Single 16x16 AV1 keyframes isolate packet and meter handling from the encoder.
+    let red = vec![
+        18u8, 0, 10, 10, 0, 0, 0, 1, 159, 249, 181, 243, 0, 128, 50, 20, 16, 0, 128, 0, 0, 20, 185,
+        185, 172, 110, 77, 20, 94, 145, 54, 186, 233, 188, 100, 160,
+    ];
+    rgb.rec.log(
+        wide,
+        &VideoStream::update_fields()
+            .with_sample(red)
+            .with_is_keyframe(true),
+    )?;
+    rgb.finish()?;
+    let prompt = Layer::new(&paths[1], "video-1")?;
+    prompt.rec.log_static(
+        "world/pred/promptda/mesh",
+        &Mesh3D::new([[1., 2., 3.]]).with_vertex_colors([rerun::Color::from_rgb(5, 6, 7)]),
+    )?;
+    let d = "world/rig_00/cam_00/pinhole/pred/promptda/depth";
+    prompt.rec.log_static(
+        d,
+        &AnyValues::default()
+            .with_component::<DepthMeter>("DepthVideoStream:meter", [500f32])
+            .with_component::<VideoCodec>("DepthVideoStream:codec", [VideoCodec::AV1]),
+    )?;
+    prompt
+        .rec
+        .set_time("video_time", rerun::TimeCell::from_duration_nanos(41));
+    let white = vec![
+        18u8, 0, 10, 10, 0, 0, 0, 1, 159, 249, 181, 243, 128, 128, 50, 11, 16, 0, 128, 0, 0, 20,
+        183, 135, 182, 168, 62,
+    ];
+    prompt.rec.log(
+        d,
+        &AnyValues::default().with_component::<VideoSample>("DepthVideoStream:sample", [white]),
+    )?;
+    prompt.finish()?;
+    let signals = Layer::new(&paths[2], "video-1")?;
+    signals
+        .rec
+        .set_time("video_time", rerun::TimeCell::from_duration_nanos(42));
+    let mut bytes = vec![];
+    PngEncoder::new(&mut bytes).write_image(&[128, 128, 255], 1, 1, ExtendedColorType::Rgb8)?;
+    for path in [
+        "world/rig_00/cam_00/pinhole_moge/normals",
+        "world/rig_00/cam_01/pinhole_rect/normals",
+        "world/rig_00/cam_01/pinhole_rect/rgb",
+    ] {
+        signals.rec.log(path, &EncodedImage::new(bytes.clone()))?;
+    }
+    let mut bytes = vec![];
+    PngEncoder::new(&mut bytes).write_image(
+        &1500u16.to_ne_bytes(),
+        1,
+        1,
+        ExtendedColorType::L16,
+    )?;
+    signals.rec.log(
+        "world/rig_00/cam_01/pinhole_rect/depth",
+        &EncodedDepthImage::new(bytes),
+    )?;
+    signals.finish()?;
+    let mut cameras = [
+        camera(CameraTag::Wide, 42, 16, 16),
+        camera(CameraTag::Uw, 42, 1, 1),
+    ];
+    let dataset = load_posed_frames(&paths, &cameras, &Default::default()).await?;
+    assert_eq!(dataset.mesh.vertices, [[1., 2., 3.]]);
+    assert_eq!(dataset.mesh.colors, [[5, 6, 7]]);
+    assert_eq!(dataset.frames.len(), 2);
+    assert!(dataset.frames[0].rgb[0] > 200);
+    assert_eq!(dataset.frames[0].depth.as_ref().unwrap().depth_m[0], 1.88);
+    assert_eq!(dataset.frames[1].depth.as_ref().unwrap().depth_m[0], 1.5);
+    assert_eq!(dataset.normals[0].as_raw(), &[128, 128, 255]);
+    let refs = References::load(&paths).await?;
+    assert_eq!(refs.wide.keys().copied().collect::<Vec<_>>(), [41]);
+    cameras[0].timestamp_ns = 41;
+    let stats = write_grid(dir.path(), "video-1", &cameras, refs, |c| {
+        let n = (c.w * c.h) as usize;
+        Ok(Pixels {
+            depth_mm: vec![1000; n],
+            normal: [128, 255, 128].repeat(n),
+            rgb: (c.camera == CameraTag::Uw).then(|| vec![128, 128, 255]),
+        })
+    })?;
+    assert_eq!(stats.diagnostic_frames, 1);
+    assert_eq!(stats.depth.mean, 0.5);
+    assert_eq!(stats.normal.mean, 90.);
+    assert_eq!(stats.rgb.mean, 0.);
+    let triage = read(&dir.path().join("splat_triage/video-1.rrd"))?;
+    for (suffix, expected) in [
+        ("error_rgb", [68, 1, 84]),
+        ("error_depth", [253, 231, 37]),
+        ("error_normal", [253, 231, 37]),
+    ] {
+        let entity = format!("/world/rig_00/cam_01/pinhole_rect/{suffix}");
+        let chunk = triage
+            .physical_chunks()
+            .find(|c| !c.is_static() && c.entity_path().to_string() == entity)
+            .unwrap();
+        assert_eq!(chunk.timelines().values().next().unwrap().times_raw(), [42]);
+        let blob = chunk
+            .iter_component::<rerun::components::Blob>(EncodedImage::descriptor_blob().component)
+            .next()
+            .unwrap();
+        assert_eq!(
+            image::load_from_memory(blob.as_slice()[0].as_ref())?
+                .into_rgb8()
+                .into_raw(),
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires GAUSS_SURF_BUNDLE and GAUSS_SURF_RRDS (path list)"]
+async fn benchmark_local_bundle() -> Result<()> {
+    let bundle = std::env::var("GAUSS_SURF_BUNDLE")?;
+    let paths = std::env::split_paths(&std::env::var("GAUSS_SURF_RRDS")?).collect::<Vec<_>>();
+    let start = std::time::Instant::now();
+    let data = load_bundle(&paths, Path::new(&bundle)).await?;
+    let count = data.frames.len();
+    assert_eq!(count, data.normals.len());
+    let seconds = start.elapsed().as_secs_f64();
+    println!(
+        "{count} frames, {} mesh vertices, {seconds:.4} s, {:.2} fps",
+        data.mesh.vertices.len(),
+        count as f64 / seconds
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "CPU SOG export benchmark"]
+fn benchmark_sog() -> Result<()> {
+    let dir = tempfile::tempdir_in("/tmp")?;
+    for n in [200000, 500000] {
+        let data = SplatData {
+            means: (0..3 * n).map(|i| (i as f32 * 0.003).sin()).collect(),
+            log_scales: Some((0..3 * n).map(|i| (i as f32 * 0.0003).cos() - 5.).collect()),
+            rotations: Some([1., 0., 0., 0.].repeat(n)),
+            sh_coeffs: Some((0..48 * n).map(|i| (i as f32 * 0.0047).sin()).collect()),
+            raw_opacities: Some(vec![0.; n]),
+        };
+        let out = dir.path().join("sog.rrd");
+        let start = std::time::Instant::now();
+        assert_eq!(write_splat_layer(&out, "bench", &data, false)?, n);
+        println!(
+            "{n} splats, {:.4} s, {} bytes",
+            start.elapsed().as_secs_f64(),
+            out.metadata()?.len()
+        );
+    }
     Ok(())
 }

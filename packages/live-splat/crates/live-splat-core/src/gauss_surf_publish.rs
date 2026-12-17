@@ -1,4 +1,12 @@
 //! Local dataforge layers. Registration belongs to the caller.
+mod gpu;
+mod grid;
+mod ingest;
+pub use gpu::{PackedPixels, PlaneRenderer};
+pub use grid::*;
+pub use ingest::{MeshSeed, TrainingData, load_bundle, load_posed_frames};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 pub mod metrics;
 #[cfg(test)]
 mod tests;
@@ -53,33 +61,24 @@ pub fn write_splat_layer(
 ) -> Result<usize> {
     let scene = Scene::new(data)?;
     let threshold = -254_f32.ln();
-    let mut filtered = SplatData {
-        means: vec![],
-        rotations: Some(vec![]),
-        log_scales: Some(vec![]),
-        raw_opacities: Some(vec![]),
-        sh_coeffs: Some(vec![]),
-    };
+    let filtered;
     let scene = if scene.logits.iter().any(|&x| x < threshold) {
-        for (i, &x) in scene.logits.iter().enumerate() {
-            if x >= threshold {
-                filtered.means.extend(scene.means[i]);
-                filtered
-                    .rotations
-                    .as_mut()
-                    .unwrap()
-                    .extend(scene.rotations[i]);
-                filtered
-                    .log_scales
-                    .as_mut()
-                    .unwrap()
-                    .extend(scene.scales[i]);
-                filtered.raw_opacities.as_mut().unwrap().push(x);
-                filtered.sh_coeffs.as_mut().unwrap().extend_from_slice(
-                    scene.sh[i * scene.stride..(i + 1) * scene.stride].as_flattened(),
-                );
-            }
-        }
+        let rows = (0..scene.num_splats()).filter(|&i| scene.logits[i] >= threshold);
+        filtered = SplatData {
+            means: rows.clone().flat_map(|i| scene.means[i]).collect(),
+            rotations: Some(rows.clone().flat_map(|i| scene.rotations[i]).collect()),
+            log_scales: Some(rows.clone().flat_map(|i| scene.scales[i]).collect()),
+            raw_opacities: Some(rows.clone().map(|i| scene.logits[i]).collect()),
+            sh_coeffs: Some(
+                rows.flat_map(|i| {
+                    scene.sh[i * scene.stride..(i + 1) * scene.stride]
+                        .as_flattened()
+                        .iter()
+                        .copied()
+                })
+                .collect(),
+            ),
+        };
         Scene::new(&filtered).context("empty opacity-filtered export")?
     } else {
         scene
@@ -96,11 +95,6 @@ pub fn write_splat_layer(
     layer.finish()?;
     Ok(scene.num_splats())
 }
-
-mod grid;
-pub use grid::*;
-use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -188,4 +182,81 @@ pub fn load_render_cameras(path: &Path) -> Result<Vec<RenderCamera>> {
         );
     }
     Ok(m.frames)
+}
+
+#[derive(Serialize)]
+pub struct PublishStats {
+    pub gaussian_count: usize,
+    pub wall_seconds: f64,
+    pub splat_seconds: f64,
+    pub grid_seconds: f64,
+    pub grid: GridStats,
+}
+
+pub async fn publish_splats(
+    root: &Path,
+    video_id: &str,
+    splats: &brush_render::gaussian_splats::Splats,
+    cameras: &[RenderCamera],
+    references: References,
+    raw: bool,
+) -> Result<PublishStats> {
+    let data = crate::rerun_log::read_snapshot(splats).await?.into_data();
+    publish(root, video_id, &data, cameras, references, raw).await
+}
+
+pub async fn publish(
+    root: &Path,
+    video_id: &str,
+    data: &SplatData,
+    cameras: &[RenderCamera],
+    references: References,
+    raw: bool,
+) -> Result<PublishStats> {
+    let start = std::time::Instant::now();
+    ensure!(
+        Path::new(video_id)
+            .file_name()
+            .is_some_and(|s| s == video_id),
+        "invalid video id"
+    );
+    std::fs::create_dir_all(root)?;
+    let staging = tempfile::tempdir_in(root)?;
+    let name = format!("{video_id}.rrd");
+    let mut gpu = PlaneRenderer::new(data).await?;
+    let timer = std::time::Instant::now();
+    let (grid, grid_seconds, gaussian_count, splat_seconds) =
+        std::thread::scope(|scope| -> Result<_> {
+            let splat = scope.spawn(|| -> Result<_> {
+                let count = write_splat_layer(
+                    &staging.path().join("splat").join(&name),
+                    video_id,
+                    data,
+                    raw,
+                )?;
+                Ok((count, timer.elapsed().as_secs_f64()))
+            });
+            let grid = write_grid(staging.path(), video_id, cameras, references, |c| {
+                gpu.render(c)
+            })?;
+            let grid_seconds = timer.elapsed().as_secs_f64();
+            let (count, splat_seconds) = splat
+                .join()
+                .map_err(|_| anyhow::anyhow!("splat writer panicked"))??;
+            Ok((grid, grid_seconds, count, splat_seconds))
+        })?;
+    for layer in ["splat", "splat_depth", "splat_triage"] {
+        std::fs::create_dir_all(root.join(layer))?;
+        std::fs::rename(
+            staging.path().join(layer).join(&name),
+            root.join(layer).join(&name),
+        )?;
+    }
+    Ok(PublishStats {
+        gaussian_count,
+        wall_seconds: start.elapsed().as_secs_f64(),
+        splat_seconds,
+        grid_seconds,
+        grid,
+    })
 }
