@@ -11,13 +11,11 @@ name = "slam-rs"
 path = "src/main.rs"
 
 [features]
-catalog = ["slam-rs/catalog", "dep:anyhow", "kornia-staging-io/decoder", "dep:kornia-image"]
+catalog = ["slam-rs/catalog-decode-host", "dep:anyhow"]
 # The CubeCL frontend through wgpu, which `replay --backend auto` (the default) selects when the host can run it.
 gpu-wgpu = ["slam-rs/gpu-wgpu"]
 
 [dependencies]
-kornia-staging-io = { workspace = true, optional = true }
-kornia-image = { workspace = true, optional = true }
 # The back end (persistent map) is host-only and always on for the CLI.
 slam-rs = { workspace = true, features = ["backend"] }
 clap = { workspace = true }

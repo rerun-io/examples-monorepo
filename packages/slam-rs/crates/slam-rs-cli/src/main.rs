@@ -14,8 +14,6 @@ use slam_rs::replay::{ReplayInput, load_clip, read_frame_extrinsics, write_clip}
 
 #[cfg(feature = "catalog")]
 mod catalog;
-#[cfg(feature = "catalog")]
-mod decode;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

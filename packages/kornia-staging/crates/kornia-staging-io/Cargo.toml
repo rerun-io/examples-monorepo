@@ -9,7 +9,10 @@ publish.workspace = true
 default = []
 v4l = ["dep:libc"]
 encoder = ["dep:libc"]
-decoder = ["dep:libc", "dep:openh264", "dep:cc"]
+decoder-openh264 = ["dep:openh264"]
+decoder-dav1d = ["dep:libc", "dep:cc"]
+decoder-rav1d = ["dep:re_rav1d"]
+decoder-videotoolbox = ["dep:cc"]
 
 [lints]
 workspace = true
@@ -19,6 +22,7 @@ kornia-image.workspace = true
 kornia-staging-3d = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
 openh264 = { workspace = true, optional = true }
+re_rav1d = { version = "0.1.3", default-features = false, features = ["bitdepth_8"], optional = true }
 
 [build-dependencies]
 cc = { workspace = true, optional = true }
