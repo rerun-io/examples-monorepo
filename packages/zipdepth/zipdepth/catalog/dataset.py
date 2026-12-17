@@ -69,7 +69,7 @@ PROMPT_SAMPLE_COLUMN: str = f"/{DEPTH}:DepthVideoStream:sample"
 TARGET_DECODE_THREADS: int = 2
 """Threads ``depth_png`` uses for one ultrawide target PNG; each producer thread decodes its own sample."""
 CONFIDENCE_ENCODED_COLUMN: str = f"/{CONFIDENCE}:EncodedSegmentationImage:blob"
-"""Catalog column containing indexed-PNG ARKit depth confidence."""
+"""Catalog column containing PNG ARKit depth confidence (indexed before 2026-12, 8-bit greyscale since)."""
 CONFIDENCE_COLUMN: str = f"/{CONFIDENCE}:SegmentationImage:buffer"
 """Legacy catalog column containing flattened uint8 ARKit depth confidence."""
 ULTRAWIDE_DEPTH_BLOB_COLUMN: str = f"/{DEPTH_ULTRAWIDE_RECT}:EncodedDepthImage:blob"

@@ -185,5 +185,5 @@ def write_masks_layer(recording: rr.RecordingStream, episode: FormHoiEpisode) ->
             if written != episode.count:
                 raise ValueError(f"{episode.sequence_id}: {cam.view} has {written} mask frames, expected {episode.count}")
             total += written
-    recording.send_property(paths.MASKS_LAYER, rr.AnyValues(encoding="EncodedSegmentationImage: indexed PNG of class ids at the source's full 1536x1152, lossless; 0 background, 1 human, 2 object (object where both source masks are set); labels in the AnnotationContext", kinds=pa.array([list(MASK_CLASSES)], type=pa.list_(pa.string())), num_frames=total))
+    recording.send_property(paths.MASKS_LAYER, rr.AnyValues(encoding="EncodedSegmentationImage: 8-bit greyscale PNG of class ids at the source's full 1536x1152, lossless; 0 background, 1 human, 2 object (object where both source masks are set); labels in the AnnotationContext", kinds=pa.array([list(MASK_CLASSES)], type=pa.list_(pa.string())), num_frames=total))
     return total

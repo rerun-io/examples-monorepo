@@ -23,18 +23,30 @@ def _load_simplecv_codec() -> ModuleType:
     return module
 
 
-@pytest.mark.parametrize(("maximum", "bits"), [(0, 1), (1, 1), (2, 2), (3, 2), (4, 4), (15, 4), (16, 8), (255, 8)])
-def test_png_preserves_packed_indices(maximum: int, bits: int) -> None:
-    """Palette expansion, grey scaling and row padding can all change IDs at odd widths."""
+@pytest.mark.parametrize("maximum", [0, 1, 3, 15, 16, 255])
+def test_png_preserves_class_ids_as_8_bit_greyscale(maximum: int) -> None:
     labels: UInt8[ndarray, "2 5"] = np.array([[maximum, 0, 1, 0, 1], [0, maximum, 0, maximum, 0]], dtype=np.uint8).clip(max=maximum)
     blob: bytes = seg.encode_segmentation_png(labels)
-    assert blob[24:26] == bytes([bits, 3])
+    assert blob[24:26] == bytes([8, 0])
     np.testing.assert_array_equal(seg.decode_segmentation_png(blob), labels, strict=True)
+
+
+@pytest.mark.parametrize("bits", [1, 2, 4, 8])
+def test_reader_keeps_palette_indices_of_earlier_indexed_pngs(bits: int) -> None:
+    """Masks written before 2026-12 are indexed PNGs at the fewest bits; row padding at odd widths must not leak in."""
+    top: int = (1 << bits) - 1
+    labels: UInt8[ndarray, "2 5"] = np.array([[top, 0, 1, 0, 1], [0, top, 0, top, 0]], dtype=np.uint8)
+    image: Image.Image = Image.fromarray(labels)
+    image.putpalette(bytes(i for i in range(1 << bits) for _ in range(3)))
+    out: BytesIO = BytesIO()
+    image.save(out, format="PNG", bits=bits)
+    assert out.getvalue()[24:26] == bytes([bits, 3])
+    np.testing.assert_array_equal(seg.decode_segmentation_png(out.getvalue()), labels, strict=True)
 
 
 @pytest.mark.parametrize("maximum", [15, 16, 255])
 def test_both_mask_codecs_interoperate_and_decode_legacy_grayscale(maximum: int) -> None:
-    """Both writers produce indexed PNGs readable by both readers; legacy grayscale PNGs still decode."""
+    """Each writer's PNGs decode with both readers; Pillow's greyscale PNGs decode too."""
     simplecv_seg: ModuleType = _load_simplecv_codec()
     labels: UInt8[ndarray, "2 5"] = np.array([[maximum, 0, 1, 0, 1], [0, maximum, 0, maximum, 0]], dtype=np.uint8)
     for writer in (seg, simplecv_seg):
@@ -68,5 +80,5 @@ def test_reject_color_masks(mode: str) -> None:
     """Dropping channels from color PNGs mislabels pixels with the first color component."""
     blob: BytesIO = BytesIO()
     Image.new(mode, (3, 2)).save(blob, format="PNG")
-    with pytest.raises(ValueError, match="indexed or grayscale"):
+    with pytest.raises(ValueError, match="label PNG"):
         seg.decode_segmentation_png(blob.getvalue())

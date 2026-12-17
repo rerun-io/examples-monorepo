@@ -23,28 +23,48 @@ def _load_viewer_codec() -> ModuleType:
     return module
 
 
-def test_palette_preserves_sparse_ids_and_unaligned_rows() -> None:
-    """Palette quantization can renumber classes or lose the last pixels in a partial byte."""
+def test_writer_emits_8_bit_greyscale_with_sparse_ids_and_unaligned_rows() -> None:
+    """Class IDs are stored as 8-bit grey values: no palette to renumber them, no partial byte to lose the row end."""
     from simplecv.segmentation_media import decode_segmentation_png, encode_segmentation_png
 
     labels: UInt8[ndarray, "2 5"] = np.array([[0, 2, 0, 2, 2], [2, 0, 0, 2, 0]], dtype=np.uint8)
     blob: bytes = encode_segmentation_png(labels)
-    assert blob[24:26] == bytes([2, 3])
+    assert blob[24:26] == bytes([8, 0])
     with Image.open(BytesIO(blob)) as image:
         np.testing.assert_array_equal(np.asarray(image), labels)
-    np.testing.assert_array_equal(decode_segmentation_png(blob), labels)
+    np.testing.assert_array_equal(decode_segmentation_png(blob), labels, strict=True)
+
+
+def _pillow_indexed(labels: UInt8[ndarray, "h w"], bits: int, palette: bytes | None = None) -> bytes:
+    """A class-ID PNG as the earlier PIL writer stored it (dataforge confidence and masks before depth_png)."""
+    image: Image.Image = Image.fromarray(labels)
+    image.putpalette(palette if palette is not None else bytes(i for i in range(1 << bits) for _ in range(3)))
+    out: BytesIO = BytesIO()
+    image.save(out, format="PNG", bits=bits)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("bits", [1, 2, 4, 8])
+def test_reader_keeps_class_ids_of_earlier_indexed_pngs(bits: int) -> None:
+    """Registered layers hold indexed PNGs at 1-8 bits; their class IDs must read back exactly."""
+    from simplecv.segmentation_media import decode_segmentation_png
+
+    labels: UInt8[ndarray, "3 7"] = (np.arange(21).reshape(3, 7) * 37 % (1 << bits)).astype(np.uint8)
+    np.testing.assert_array_equal(decode_segmentation_png(_pillow_indexed(labels, bits)), labels, strict=True)
+    colours: bytes = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 9, 9, 9] + [0] * (3 * 252))
+    np.testing.assert_array_equal(decode_segmentation_png(_pillow_indexed(labels, bits, colours[: 3 << bits])), labels, strict=True)
 
 
 @pytest.mark.parametrize("maximum", [15, 16, 255])
-def test_writers_interoperate_and_reader_accepts_legacy_grayscale(maximum: int) -> None:
-    """Both writers produce indexed PNGs accepted by both readers; legacy grayscale PNGs still decode."""
+def test_writers_interoperate_and_reader_accepts_greyscale(maximum: int) -> None:
+    """simplecv and the viewer's codec read each other's PNGs; plain 8-bit and 1-bit greyscale PNGs decode too."""
     from simplecv import segmentation_media
 
     viewer_seg: ModuleType = _load_viewer_codec()
     labels: UInt8[ndarray, "2 5"] = np.array([[maximum, 0, 1, 0, 1], [0, maximum, 0, maximum, 0]], dtype=np.uint8)
     for writer in (segmentation_media, viewer_seg):
         blob: bytes = writer.encode_segmentation_png(labels)
-        assert blob[25] == 3
+        assert blob[24:26] == bytes([8, 0])
         for reader in (segmentation_media, viewer_seg):
             np.testing.assert_array_equal(reader.decode_segmentation_png(blob), labels, strict=True)
     gray_out: BytesIO = BytesIO()
@@ -54,6 +74,16 @@ def test_writers_interoperate_and_reader_accepts_legacy_grayscale(maximum: int) 
     mono_out: BytesIO = BytesIO()
     Image.fromarray((mono_labels * 255).astype(np.uint8), mode="L").convert("1").save(mono_out, format="PNG")
     np.testing.assert_array_equal(segmentation_media.decode_segmentation_png(mono_out.getvalue()), mono_labels, strict=True)
+
+
+def test_reader_refuses_colour_pngs() -> None:
+    """An RGB image is not a class-ID map; reading it as one would return the wrong numbers."""
+    from simplecv.segmentation_media import decode_segmentation_png
+
+    out: BytesIO = BytesIO()
+    Image.fromarray(np.zeros((2, 2, 3), dtype=np.uint8)).save(out, format="PNG")
+    with pytest.raises(ValueError, match="label PNG"):
+        decode_segmentation_png(out.getvalue())
 
 
 def test_png_columns_keep_independent_masks_on_both_clocks(tmp_path: Path) -> None:
@@ -77,7 +107,7 @@ def test_png_columns_keep_independent_masks_on_both_clocks(tmp_path: Path) -> No
     assert batch.column("EncodedSegmentationImage:media_type").to_pylist() == [["image/png"]] * 4
     stored: list[bytes] = [bytes(row[0]) for row in batch.column("EncodedSegmentationImage:blob").to_pylist()]
     assert stored == blobs
-    assert [png[24] for png in stored] == [1, 2, 4, 8]
+    assert [png[24:26] for png in stored] == [bytes([8, 0])] * 4
 
 
 def test_changed_png_class_id_aborts_encoding(monkeypatch: pytest.MonkeyPatch) -> None:

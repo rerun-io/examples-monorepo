@@ -407,7 +407,7 @@ def kept_after_epoch(paths: list[Path], epoch: float) -> tuple[list[Path], Float
 
 def write_depth(recording: rr.RecordingStream, capture: Capture) -> None:
     """The ARKit depth camera ``cam_02``: its calibration, the depth maps as a 10-bit AV1 ``DepthVideoStream`` and the
-    confidence maps as an ``EncodedSegmentationImage`` (lossless indexed PNG).
+    confidence maps as an ``EncodedSegmentationImage`` (lossless 8-bit greyscale PNG).
 
     Depth is codes at ``DEPTH_METER`` (6 mm), clamped at the last code; the 3D cloud takes its colour from the wide video.
     ``frame_index`` is the nearest wide video frame.
