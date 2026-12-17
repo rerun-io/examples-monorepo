@@ -115,7 +115,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn noise() -> ImuNoise {
+pub(crate) fn noise() -> ImuNoise {
     ImuNoise {
         rate_hz: IMU_RATE_HZ,
         gyro: crate::live::GYRO_NOISE,

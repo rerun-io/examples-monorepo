@@ -110,13 +110,13 @@ struct IosViewerApp {
 }
 
 impl IosViewerApp {
-    fn drain_commands(&mut self) {
+    fn drain_commands(&mut self, ctx: &egui::Context) {
         let pending = std::mem::take(&mut *COMMANDS.lock());
         for command in pending {
             match command {
                 BridgeCommand::Open(target) => {
-                    re_log::info!("[ios] open {target}");
-                    self.inner.open_url_or_file(&target);
+                    re_log::debug!("[ios] open {target}");
+                    canonical_viewer::open_target(&self.inner, ctx, &target);
                 }
                 BridgeCommand::SetExtraInsets { top, bottom } => {
                     self.inner.set_extra_safe_area_insets(top, bottom);
@@ -165,7 +165,7 @@ impl eframe::App for IosViewerApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.drain_commands();
+        self.drain_commands(ctx);
         self.inner.logic(ctx, frame);
     }
 
@@ -258,7 +258,7 @@ pub extern "C" fn rerun_ios_main() {
             // A local .rbl applies to the live gRPC recording only when it streams into the store hub directly.
             app.app_options_mut().use_viewer_catalog = false;
             for target in &config.urls_or_paths {
-                app.open_url_or_file(target);
+                canonical_viewer::open_target(&app, &cc.egui_ctx, target);
             }
             Ok(Box::new(IosViewerApp {
                 inner: app,

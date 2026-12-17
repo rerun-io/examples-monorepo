@@ -9,7 +9,7 @@ use crate::live::Intrinsics;
 use crate::live_run::{LiveRequest, LiveRun};
 use crate::viz::{CameraModel, FrameEvent, Viz};
 use crate::{IosReplayReport, PROGRESS, ReplayExecParams, c_str_to_string, execute_replay, into_c_string};
-use rerun::RecordingStream;
+use rerun::grpc_server::GrpcServerSink;
 use slam_rs::replay::ReplayInput;
 use std::ffi::c_char;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
-static SERVER: OnceLock<RecordingStream> = OnceLock::new();
+static SERVER: OnceLock<GrpcServerSink> = OnceLock::new();
 static PORT: AtomicU16 = AtomicU16::new(0);
 static LIVE: RwLock<Option<Arc<LiveRun>>> = RwLock::new(None);
 static CATALOG_STATUS: Mutex<Option<CatalogRunStatus>> = Mutex::new(None);
@@ -268,6 +268,23 @@ fn run_visual_replay(
     Ok(report)
 }
 
+/// Start the in-app gRPC proxy server on `127.0.0.1:<port>` with bounded history for iOS memory headroom.
+///
+/// Uses a bare [`GrpcServerSink`] rather than `RecordingStreamBuilder::serve_grpc_opts` so the proxy
+/// never publishes an empty dummy recording ahead of real live/catalog runs. Pass `port == 0` for an
+/// ephemeral port and read the bound address from [`GrpcServerSink::uri`].
+pub(crate) fn serve_proxy(port: u16) -> Result<GrpcServerSink, String> {
+    let server_options = rerun::ServerOptions {
+        playback_behavior: rerun::PlaybackBehavior::OldestFirst,
+        memory_limit: rerun::MemoryLimit::from_bytes(128 * 1024 * 1024),
+        ..rerun::ServerOptions::default()
+    };
+    let server = GrpcServerSink::new("127.0.0.1", port, rerun::IfPortInUse::Fail, server_options)
+        .map_err(|e| format!("rerun serve :{port}: {e}"))?;
+    eprintln!("SLAMIOS rerun gRPC server listening on {}", server.uri());
+    Ok(server)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn slam_ios_start_viewer() -> u16 {
     crate::init_logger();
@@ -278,11 +295,12 @@ pub extern "C" fn slam_ios_start_viewer() -> u16 {
         .find(|w| w[0] == "-viewer_port")
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(9877);
-    match Viz::serve(port, "slam-rs iPad") {
-        Ok(viz) => {
-            let _ = SERVER.set(viz);
-            PORT.store(port, Ordering::Relaxed);
-            port
+    match serve_proxy(port) {
+        Ok(server) => {
+            let bound_port = server.uri().origin.port;
+            let _ = SERVER.set(server);
+            PORT.store(bound_port, Ordering::Relaxed);
+            bound_port
         }
         Err(error) => {
             eprintln!("SLAMIOS error {error}");
@@ -299,11 +317,6 @@ pub extern "C" fn slam_ios_log_start() {
             eprintln!("SLAMIOS error log tee: {error}");
         }
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn slam_ios_viewer_port() -> u16 {
-    PORT.load(Ordering::Relaxed)
 }
 
 #[unsafe(no_mangle)]
@@ -619,4 +632,119 @@ pub extern "C" fn slam_live_stop() -> *mut c_char {
     .unwrap_or_else(|_| serde_json::json!({"error": "panic in slam_live_stop"}));
     crate::logtee::set_run_log(None);
     c_json(&summary)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::layers::{IMU_BATCH_SIZE, Layers, recording_id};
+    use re_log_channel::{DataSourceMessage, LogReceiver, SmartMessagePayload};
+    use rerun::external::{re_grpc_client, re_log_msg::LogMsg};
+    use slam_rs::exoego::{self, ACCEL, GYRO, RIG};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::time::Duration;
+
+    fn collect_proxy_stores(
+        rx: &LogReceiver,
+        timeout: Duration,
+        done: impl Fn(&BTreeMap<String, BTreeSet<String>>) -> bool,
+    ) -> (Vec<String>, BTreeMap<String, BTreeSet<String>>) {
+        let mut stores_seen: Vec<String> = Vec::new();
+        let mut chunks_by_store: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(msg) => {
+                    if let SmartMessagePayload::Msg(DataSourceMessage::LogMsg(log_msg)) =
+                        msg.payload
+                    {
+                        match log_msg {
+                            LogMsg::SetStoreInfo(info) => {
+                                let rid = info.info.store_id.recording_id().as_str().to_owned();
+                                if !stores_seen.contains(&rid) {
+                                    stores_seen.push(rid);
+                                }
+                            }
+                            LogMsg::ArrowMsg(store_id, arrow) => {
+                                let rid = store_id.recording_id().as_str().to_owned();
+                                if let Ok(chunk) = re_chunk::Chunk::from_arrow_msg(&arrow) {
+                                    chunks_by_store
+                                        .entry(rid)
+                                        .or_default()
+                                        .insert(chunk.entity_path().to_string());
+                                }
+                            }
+                            LogMsg::BlueprintActivationCommand(_) => {}
+                        }
+                    }
+                }
+                Err(_) if done(&chunks_by_store) => break,
+                Err(_) => {}
+            }
+        }
+        (stores_seen, chunks_by_store)
+    }
+
+    #[test]
+    fn live_layers_stream_to_in_app_proxy_without_empty_dummy_recording() {
+        let server = serve_proxy(0).expect("ephemeral in-app gRPC proxy");
+        let uri = server.uri();
+        let proxy_url = uri.to_string();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let handle = re_async::AsyncRuntimeHandle::new_native(rt.handle().clone());
+        let rx = re_grpc_client::stream(&handle, uri);
+
+        let dir = std::env::temp_dir().join(format!(
+            "slam-ios-live-proxy-{}-{}",
+            std::process::id(),
+            server.uri().origin.port
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let layers = Layers::open(Some(&proxy_url), None, &dir, "live-unit", 1_000, 0).unwrap();
+        let noise = crate::live_run::noise();
+        layers
+            .statics(&noise, "slam-rs only", false, "iPad19,2")
+            .unwrap();
+        for i in 0..IMU_BATCH_SIZE {
+            let t = 1_000 + i as i64 * 10_000_000;
+            layers.imu(false, t, [0.1, 0.2, 0.3]);
+            layers.imu(true, t, [0.0, 0.0, 9.81]);
+        }
+        layers.frame(1_000, [1500.0, 1500.0, 960.0, 720.0], [1920, 1440], None);
+        layers.video_sample(1_000, &[0, 0, 0, 1, 0x65], true);
+        layers.slam_tracks(1_000, vec![[100.0, 200.0]], vec![[255, 200, 0]]);
+        layers.flush();
+
+        let expected_rec = recording_id("live-unit");
+        let required = [
+            exoego::pinhole_path(0),
+            exoego::video_path(0),
+            exoego::tracks_path(0),
+            GYRO.to_owned(),
+            ACCEL.to_owned(),
+            RIG.to_owned(),
+        ];
+        let (stores_seen, chunks_by_store) =
+            collect_proxy_stores(&rx, Duration::from_secs(5), |by_store| {
+                by_store
+                    .get(&expected_rec)
+                    .is_some_and(|paths| required.iter().all(|p| paths.contains(p)))
+            });
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Must NOT have an empty dummy recording ahead of the real live recording.
+        assert_eq!(
+            stores_seen,
+            vec![expected_rec.clone()],
+            "proxy must only carry the live recording, not an empty dummy store"
+        );
+        let paths = chunks_by_store
+            .get(&expected_rec)
+            .expect("live recording chunks received over proxy");
+        for path in &required {
+            assert!(paths.contains(path), "missing expected entity path {path}");
+        }
+    }
 }

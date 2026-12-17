@@ -3,7 +3,7 @@
 
 use crate::layers::{self, open_stream_with_sinks};
 use nalgebra::Vector3;
-use rerun::{RecordingStream, RecordingStreamBuilder};
+use rerun::RecordingStream;
 use slam_rs::Vio;
 use slam_rs::calib::Calibration;
 use slam_rs::exoego;
@@ -128,21 +128,6 @@ pub struct Viz {
 }
 
 impl Viz {
-    /// Start the in-app gRPC proxy server on `127.0.0.1:<port>` with bounded history for iOS memory headroom.
-    pub fn serve(port: u16, name: &str) -> Result<RecordingStream, String> {
-        let server_options = rerun::ServerOptions {
-            playback_behavior: rerun::PlaybackBehavior::OldestFirst,
-            memory_limit: rerun::MemoryLimit::from_bytes(128 * 1024 * 1024),
-            ..rerun::ServerOptions::default()
-        };
-        let rec = RecordingStreamBuilder::new(layers::DATASET)
-            .recording_name(name)
-            .serve_grpc_opts("127.0.0.1", port, server_options)
-            .map_err(|e| format!("rerun serve :{port}: {e}"))?;
-        eprintln!("SLAMIOS rerun gRPC server listening on 127.0.0.1:{port}");
-        Ok(rec)
-    }
-
     /// Open a recording stream for one catalog/replay run: in-app gRPC + optional external Rerun viewer + local `.rrd`.
     pub fn for_run(
         proxy_url: &str,

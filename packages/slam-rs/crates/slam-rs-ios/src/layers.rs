@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 pub const DATASET: &str = "ipad-live";
 pub const CONVERT_VERSION: &str = "1";
 /// Batch 100 Hz IMU samples into 250 ms columnar chunks (25x fewer Rerun chunks than per-sample logging).
-const IMU_BATCH_SIZE: usize = 25;
+pub(crate) const IMU_BATCH_SIZE: usize = 25;
 
 pub(crate) fn vec3_f32(v: Vector3<f64>) -> [f32; 3] {
     [v.x as f32, v.y as f32, v.z as f32]

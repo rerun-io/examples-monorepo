@@ -7148,7 +7148,9 @@ dependencies = [
  "libc",
  "log",
  "nalgebra",
+ "re_async",
  "re_chunk",
+ "re_log_channel",
  "re_log_encoding",
  "re_log_msg",
  "re_sdk_types",
@@ -7157,6 +7159,7 @@ dependencies = [
  "serde_json",
  "slam-rs",
  "slam-rs-cli",
+ "tokio",
 ]
 
 [[package]]
