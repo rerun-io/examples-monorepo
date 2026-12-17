@@ -408,21 +408,21 @@ def raycast_batch_z_depth(
     K_rect_33: Float32[ndarray, "3 3"],
     world_from_camera_b44: Float32[ndarray, "batch 4 4"],
     image_wh: tuple[int, int],
+    *,
+    rescale_to_camera_z: bool = False,
 ) -> Float32[ndarray, "batch h w"]:
     """Raycast several camera poses into z-depth with one Embree traversal.
 
-    ``create_rays_pinhole`` builds unnormalized camera directions ``(x, y, 1)``,
-    whose camera-space z component is exactly ``1.0``. ``t_hit`` is therefore
-    already z-depth and the per-ray rescale that :func:`raycast_z_depth`
-    performs is a no-op (measured maximum absolute difference 1.9e-6). Skipping
-    it, and casting a whole batch of frames in a single ``cast_rays`` call,
-    removes the dominant per-frame cost of the ultrawide depth pass.
+    The depth-only batch CLI uses the pinhole hit parameter. The paired signal
+    stage preserves the per-ray float32 rescale because even a sub-micrometre
+    difference can change the stored millimetre at a rounding boundary.
 
     Args:
         scene: Open3D tensor raycasting scene containing the world-space mesh.
         K_rect_33: float32 rectified pinhole intrinsics shaped ``3 3``.
         world_from_camera_b44: float32 camera-to-world transforms shaped ``batch 4 4``.
         image_wh: Output image width and height.
+        rescale_to_camera_z: Match the single-frame raycast exactly.
 
     Returns:
         float32 camera-space z-depth in metres shaped ``batch h w``. Misses are zero.
@@ -434,19 +434,14 @@ def raycast_batch_z_depth(
     if len(world_from_camera_b44) == 0:
         raise ValueError("Batched raycasting requires at least one camera pose")
     K_33: Float32[ndarray, "3 3"] = np.asarray(K_rect_33, dtype=np.float32)
+    camera_from_world: Float32[ndarray, "batch 4 4"] = np.linalg.inv(world_from_camera_b44)
     rays_bhw6: Float32[ndarray, "batch h w 6"] = np.stack(
-        [
-            scene.create_rays_pinhole(
-                o3d.core.Tensor(K_33),
-                o3d.core.Tensor(np.linalg.inv(world_from_camera_44).astype(np.float32)),
-                width,
-                height,
-            ).numpy()
-            for world_from_camera_44 in world_from_camera_b44
-        ]
+        [scene.create_rays_pinhole(o3d.core.Tensor(K_33), o3d.core.Tensor(pose), width, height).numpy() for pose in camera_from_world]
     )
-    raycast: dict[str, o3d.core.Tensor] = scene.cast_rays(o3d.core.Tensor(rays_bhw6.reshape(-1, 6)))
-    depth_bhw: Float32[ndarray, "batch h w"] = raycast["t_hit"].numpy().astype(np.float32).reshape(len(world_from_camera_b44), height, width)
+    raycast: dict[str, o3d.core.Tensor] = scene.cast_rays(o3d.core.Tensor.from_numpy(rays_bhw6))
+    depth_bhw: Float32[ndarray, "batch h w"] = raycast["t_hit"].numpy()
+    if rescale_to_camera_z:
+        depth_bhw *= np.einsum("bj,bhwj->bhw", camera_from_world[:, 2, :3], rays_bhw6[..., 3:])
     depth_bhw[~np.isfinite(depth_bhw)] = 0.0
     depth_bhw[depth_bhw <= 0.0] = 0.0
     return depth_bhw
