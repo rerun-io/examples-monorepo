@@ -522,11 +522,9 @@ final class OverlayRoot: UIViewController {
         tall = newTall
         let orient = newTall ? "portrait" : "landscape"
         let name = "slam_viewer_\(orient).rbl"
+        // main.m always connects the in-app gRPC proxy at launch; only push the blueprint here so
+        // orientation switches never trigger `try_make_recording_from_source_active` onto an older recording.
         rerun_ios_open_url("bundle:\(name)")
-        let port = slam_ios_viewer_port()
-        if port != 0 {
-            rerun_ios_open_url("rerun+http://127.0.0.1:\(port)/proxy")
-        }
         log("SLAMIOS layout \(name)")
     }
 

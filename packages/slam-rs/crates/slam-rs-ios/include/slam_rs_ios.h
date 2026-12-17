@@ -14,7 +14,6 @@ size_t slam_ios_default_threads(void);
 
 // SlamViewer in-app gRPC server & catalog streaming
 uint16_t slam_ios_start_viewer(void);
-uint16_t slam_ios_viewer_port(void);
 char *slam_ios_viewer_catalog(const char *request_json);
 char *slam_ios_catalog_status(void);
 void slam_ios_log_start(void);
