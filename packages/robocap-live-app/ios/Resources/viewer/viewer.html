@@ -37,7 +37,9 @@
     // so we boot empty, probe :9877 with backoff, watch ReadMessages, and close stale recordings before reopen.
     const P = new URLSearchParams(location.search);
     const grpcUrl = P.get("grpc") || "";
-    const layout = P.get("layout") || "full";
+    // Screen layout (dataforge RobocapLayout, bundled as layouts/robocap-<layout>.rbl). The app picks it with the shared
+    // LayoutVariant.swift and calls __robocapSetLayout at launch and on rotation; ?layout= forces one in a browser.
+    let layout = P.get("layout") || "";
     let grpcOrigin = "";
     try { grpcOrigin = new URL(grpcUrl.replace(/^rerun\+(https?:)/i, "$1")).origin; } catch {}
 
@@ -65,7 +67,8 @@
 
     const BACKOFF_MS = [200, 300, 500, 800, 1500, 2000];
     let viewer = null, conn = "idle", gen = 0, attempt = 0, backoff = 0, probing = false;
-    let lastDataAt = 0, connectAt = 0, probeTimer = null, phoneTimer = null, ready = false;
+    let lastDataAt = 0, connectAt = 0, probeTimer = null, ready = false;
+    let streamLayoutSeen = false, layoutSeq = 0;
     let capPhase = "idle", capTemp = 0, capRunning = false, capBusy = false;
 
     async function probe(delay = 0, reason = null) {
@@ -91,7 +94,7 @@
         }
         const closedPrior = attempt > 0;
         if (closedPrior) {
-          clearTimeout(phoneTimer);
+          streamLayoutSeen = false;
           await viewer.close(grpcUrl).catch(() => {});
           await viewer.close("all").catch(() => {});
         }
@@ -211,12 +214,25 @@
     const { WebViewer } = await import("./npm/index.js");
     const webgpu = !!(navigator.gpu && (await navigator.gpu.requestAdapter().catch(() => null)));
     viewer = new WebViewer();
-    if (layout === "phone") {
-      viewer.on("recording_open", () => {
-        clearTimeout(phoneTimer);
-        phoneTimer = setTimeout(() => viewer.open(new URL("robocap-phone.rbl", location.href).href).catch(() => {}), 1500);
-      });
-    }
+    // The live stream brings dataforge's default layout (robocap-live sends it first, active). Once it is in, the screen's
+    // variant replaces it; a variant opened earlier would lose to the stream's activation.
+    const applyLayout = async () => {
+      if (!layout || !streamLayoutSeen) return;
+      const seq = ++layoutSeq; // the query makes every open a new URL: re_viewer ignores a URL it already opened
+      await viewer.open(new URL(`layouts/robocap-${layout}.rbl?n=${seq}`, location.href).href)
+        .then(() => pageEvent({ event: "layout", layout }))
+        .catch((e) => pageEvent({ event: "layout_error", layout, msg: String(e) }));
+    };
+    window.__robocapSetLayout = (next) => { layout = next; applyLayout(); return true; };
+    viewer.on("recording_open", async () => {
+      streamLayoutSeen = false;
+      for (let i = 0; i < 80 && !streamLayoutSeen; i++) {
+        const st = await viewer.getState().catch(() => null);
+        if (st?.views?.length) streamLayoutSeen = true;
+        else await new Promise((r) => setTimeout(r, 250));
+      }
+      applyLayout();
+    });
     await viewer.start(null, $("app"), {
       width: "100%", height: "100%", hideWelcomeScreen: true, analytics: "off",
       memoryLimit: P.get("mem") || "512MB",

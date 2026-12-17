@@ -20,6 +20,7 @@ targets:
     configFiles: { Debug: Signing.xcconfig, Release: Signing.xcconfig }
     sources:
       - path: Sources
+      - path: ../../../scripts/ios/LayoutVariant.swift
       - { path: Resources/viewer, type: folder, buildPhase: resources }
     info:
       path: Info.plist

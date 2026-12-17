@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Sync ios/ and shared scripts/ios/ to the Mac mini, stage the canonical Rerun web viewer + phone blueprint,
-# generate the phone layout .rbl (dataforge env), build via xcodegen + shared scripts/ios/signing.sh (login keychain or Paseo GUI session), and optionally install.
+# Sync ios/ and shared scripts/ios/ to the Mac mini, stage the canonical Rerun web viewer + screen layouts,
+# generate the screen layouts (dataforge env), build via xcodegen + shared scripts/ios/signing.sh (login keychain or Paseo GUI session), and optionally install.
 # Usage: scripts/build-ios.sh [--sim] [--install] [--debug|--release]
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -32,21 +32,21 @@ if [[ ! -f "$VIEWER_NPM/re_viewer_bg.wasm" || ! -f "$VIEWER_NPM/index.js" ]]; th
     exit 1
 fi
 
-# The phone layout comes from dataforge's build_phone_blueprint on every build (viewer.html opens it when layout=phone).
-phone_rbl="$here/ios/build/robocap-phone.rbl"
-rm -f "$phone_rbl"
-pixi run --manifest-path "$repo/pixi.toml" -e dataforge --frozen robocap-phone-blueprint "$phone_rbl"
-if [[ ! -s "$phone_rbl" ]]; then
-    echo "error: robocap-phone-blueprint wrote no $phone_rbl" >&2
+# The screen layouts come from dataforge's build_layout on every build; LayoutVariant.swift picks one per screen shape.
+layouts_dir="$here/ios/build/layouts"
+rm -rf "$layouts_dir"
+pixi run --manifest-path "$repo/pixi.toml" -e dataforge --frozen robocap-layouts "$layouts_dir"
+if ! compgen -G "$layouts_dir/robocap-*.rbl" >/dev/null; then
+    echo "error: robocap-layouts wrote nothing to $layouts_dir" >&2
     exit 1
 fi
 
 ssh "$MAC_HOST" "mkdir -p '$IOS_DIR/Resources/viewer/npm' '$IOS_DIR/build' '$MAC_DIR/scripts/ios'"
 rsync -a "$repo/scripts/ios/" "${MAC_HOST}:${MAC_DIR}/scripts/ios/"
 rsync -av --delete --exclude 'build/' --exclude '*.xcodeproj/' --exclude 'Info.plist' \
-    --exclude 'Signing.local.xcconfig' --exclude 'Resources/viewer/npm/' --exclude 'Resources/viewer/robocap-phone.rbl' \
+    --exclude 'Signing.local.xcconfig' --exclude 'Resources/viewer/npm/' --exclude 'Resources/viewer/layouts/' \
     "$here/ios/" "${MAC_HOST}:${IOS_DIR}/"
-rsync -a "$phone_rbl" "${MAC_HOST}:${IOS_DIR}/Resources/viewer/robocap-phone.rbl"
+rsync -a --delete "$layouts_dir/" "${MAC_HOST}:${IOS_DIR}/Resources/viewer/layouts/"
 rsync -a --delete "$VIEWER_NPM/" "${MAC_HOST}:${IOS_DIR}/Resources/viewer/npm/"
 
 ssh "$MAC_HOST" "bash -lc '

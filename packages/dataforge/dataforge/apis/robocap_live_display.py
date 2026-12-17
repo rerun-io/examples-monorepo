@@ -6,8 +6,17 @@ from pathlib import Path
 import numpy as np
 from simplecv.camera_parameters import Fisheye62Parameters
 
-from dataforge.apis import robocap_phone_blueprint
-from dataforge.datasets.robocap import IMU_DEVICE, MAG_DEVICE, MAG_NAME, RIG, RobocapConfig, RobocapDataset, build_blueprint
+from dataforge.datasets.robocap import (
+    IMU_DEVICE,
+    LIVE_APPLICATION_ID,
+    MAG_DEVICE,
+    MAG_NAME,
+    RIG,
+    RobocapConfig,
+    RobocapDataset,
+    build_blueprint,
+    write_layouts,
+)
 from dataforge.logging_toolkit import ImuChannel, log_imu, log_magnetometer
 from dataforge.robocap_kalibr import CAMERA_DISPLAY_ORDER
 from dataforge.writing import atomic_recording
@@ -23,8 +32,8 @@ class Config:
     """Device identifier whose factory calibration supplies the display geometry."""
     root: Path = RobocapConfig.root
     """RoboCap dataset root containing factory calibration and mesh assets."""
-    phone_blueprint: Path | None = None
-    """Also write the phone layout (``build_phone_blueprint``) here as an ``.rbl``, for the live app to activate on a phone."""
+    layouts_dir: Path | None = None
+    """Also write every screen layout (``write_layouts``: ``robocap-<layout>.rbl``) here, for clients that pick one by screen."""
 
 
 def main(config: Config) -> None:
@@ -38,7 +47,7 @@ def main(config: Config) -> None:
         raise ValueError(f"Calibration for {config.source_device} is missing cameras: {', '.join(missing_cameras)}")
     with atomic_recording(
         config.output,
-        application_id=robocap_phone_blueprint.APPLICATION_ID,
+        application_id=LIVE_APPLICATION_ID,
         # Contract with the Rust display loader: "{calibration_device}-display".
         recording_id=f"{config.source_device}-display",
         default_blueprint=build_blueprint(list(CAMERA_DISPLAY_ORDER)),
@@ -48,5 +57,5 @@ def main(config: Config) -> None:
         empty: ImuChannel = ImuChannel(times_ns=np.zeros(0, dtype=np.int64), values_xyz=np.zeros((0, 3), dtype=np.float64))
         log_imu(recording, RIG, IMU_DEVICE, gyro=empty, accel=empty, name=f"dev{IMU_DEVICE}")
         log_magnetometer(recording, RIG, MAG_DEVICE, field=empty, name=MAG_NAME)
-    if config.phone_blueprint is not None:
-        robocap_phone_blueprint.main(robocap_phone_blueprint.Config(output=config.phone_blueprint))
+    if config.layouts_dir is not None:
+        write_layouts(config.layouts_dir)
