@@ -120,7 +120,11 @@ impl Target {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep the existing inline Target without a heap allocation on every render"
+)]
 pub(crate) enum Destination {
     Standard(Target),
     Planes(wgpu::Buffer),

@@ -168,10 +168,10 @@ impl ViewState {
             return Err(Error::Input("hexel scenes render with a pinhole camera"));
         }
         let stages = kernels.stages(&self.scene);
-        let (raster, binding, resource) = match &target {
+        let (raster, binding) = match &target {
             Destination::Standard(t) => {
                 let kind = t.layout(camera.size)?;
-                (stages.raster(kind)?, kind.binding(), t.resource())
+                (stages.raster(kind)?, kind.binding())
             }
             Destination::Planes(b) => {
                 if camera.model != CameraModel::Pinhole
@@ -185,7 +185,7 @@ impl ViewState {
                 {
                     return Err(Error::Input("planes require 8 storage bytes per pixel"));
                 }
-                (kernels.planes(&self.device), 5, b.as_entire_binding())
+                (kernels.planes(&self.device), 5)
             }
         };
         let tiles = self.prepare(queue, kernels, camera.size)?;
@@ -212,6 +212,10 @@ impl ViewState {
         frame.raster.take_if(|(cached, _)| cached != &target);
         let (_, raster_group) = frame.raster.get_or_insert_with(|| {
             let (_, ids) = scratch.intersections.sort.output(scratch.bits);
+            let resource = match &target {
+                Destination::Standard(t) => t.resource(),
+                Destination::Planes(b) => b.as_entire_binding(),
+            };
             let mut bindings = vec![
                 (0, frame.uniform.as_entire_binding()),
                 (1, ids.as_entire_binding()),
@@ -234,12 +238,13 @@ impl ViewState {
                     ]);
                 }
                 Destination::Planes(_) => {
-                    bindings.push((11, scene.transforms().unwrap().as_entire_binding()))
+                    let transforms = scene.transforms().expect("static splats have transforms");
+                    bindings.push((11, transforms.as_entire_binding()));
                 }
-                _ => {}
+                Destination::Standard(_) => {}
             }
             let group = bind(&self.device, &raster.layout, &bindings);
-            (target.clone(), group)
+            (target, group)
         });
         let timestamps = |start, end| {
             self.timing
