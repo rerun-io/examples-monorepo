@@ -371,6 +371,61 @@ enum Command {
         #[arg(long)]
         out_json: Option<PathBuf>,
     },
+    /// Render a `live` run's map from every logged camera pose as an AV1 `VideoStream` (+ `DepthVideoStream`) layer.
+    /// Pass the same input (`--rrd`/`--dataset` and frame flags) the run used; runs offline, after training.
+    RenderLayer {
+        /// The run's `.rrd` (`live --out-rrd`), with `SogSplats3D` snapshots and camera poses.
+        #[arg(long)]
+        splats: PathBuf,
+        /// Layer `.rrd` to write (same recording id as `--splats`, so it stacks onto it).
+        #[arg(long)]
+        out_rrd: PathBuf,
+        #[arg(long)]
+        dataset: Option<PathBuf>,
+        #[arg(long = "rrd")]
+        rrd_paths: Vec<PathBuf>,
+        #[arg(long, default_value = "/world/rig_00")]
+        rig: String,
+        #[arg(long, default_value = "cam_00")]
+        camera: String,
+        #[arg(long)]
+        timeline: Option<String>,
+        #[arg(long)]
+        max_frames: Option<usize>,
+        #[arg(long, default_value_t = 1)]
+        frame_stride: usize,
+        #[arg(long, default_value_t = 10)]
+        holdout_every: usize,
+        #[arg(long, default_value_t = 40)]
+        max_holdout: usize,
+        #[arg(long, default_value_t = 1)]
+        downscale: u32,
+        #[arg(long)]
+        force_pinhole: bool,
+        #[arg(long, default_value = "/world/rig_00/cam_00/pinhole/splat_rgb")]
+        rgb_entity: String,
+        #[arg(long, default_value = "/world/rig_00/cam_00/pinhole/splat_depth")]
+        depth_entity: String,
+        /// Skip the depth render.
+        #[arg(long)]
+        no_depth: bool,
+        /// Depth codes per metre (10-bit, so 1023 / meter m is the farthest depth).
+        #[arg(long, default_value_t = 100.0)]
+        depth_meter: f32,
+        /// Colormap range of the depth render (m).
+        #[arg(long, default_value_t = 4.0)]
+        depth_range_m: f32,
+        #[arg(long, default_value = "ffmpeg")]
+        ffmpeg: String,
+        #[arg(long, default_value_t = 30)]
+        crf: u32,
+        #[arg(long, default_value_t = 30)]
+        keyint: u32,
+        #[arg(long)]
+        recording_id: Option<String>,
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
     SogExport {
         #[arg(long)]
         ply: PathBuf,
@@ -575,6 +630,75 @@ async fn main() -> Result<()> {
             )
             .await?;
             write_json(out_json.as_ref(), &res)?;
+        }
+        Command::RenderLayer {
+            splats,
+            out_rrd,
+            dataset,
+            rrd_paths,
+            rig,
+            camera,
+            timeline,
+            max_frames,
+            frame_stride,
+            holdout_every,
+            max_holdout,
+            downscale,
+            force_pinhole,
+            rgb_entity,
+            depth_entity,
+            no_depth,
+            depth_meter,
+            depth_range_m,
+            ffmpeg,
+            crf,
+            keyint,
+            recording_id,
+            out_json,
+        } => {
+            let source = if !rrd_paths.is_empty() {
+                load_exoego_dataset(&ExoEgoLoadConfig {
+                    rrd_paths,
+                    read: ExoEgoReadOptions {
+                        rig_path: rig,
+                        camera_name: camera,
+                        depth_camera_name: None,
+                        timeline,
+                        max_frames,
+                        frame_stride,
+                        decode_depth: false,
+                        force_pinhole,
+                    },
+                    holdout_every,
+                    max_holdout,
+                    min_confidence: 0,
+                    downscale,
+                })
+                .await?
+                .train
+            } else {
+                let dataset = dataset.context("provide either --dataset <DIR> or --rrd <FILE>")?;
+                DatasetManifest::load(&dataset)?.train_source(&dataset, false)?
+            };
+            let frames: Vec<_> = source.frames.collect::<Result<_>>()?;
+            let stats = live_splat_core::render_layer::render_layer(
+                &frames,
+                &device,
+                &live_splat_core::render_layer::RenderLayerOptions {
+                    splat_rrd: splats,
+                    out_rrd,
+                    rgb_entity,
+                    depth_entity: (!no_depth).then_some(depth_entity),
+                    depth_meter,
+                    depth_range_m,
+                    ffmpeg,
+                    crf,
+                    keyint,
+                    recording_id,
+                },
+            )
+            .await?;
+            write_json(out_json.as_ref(), &stats)?;
         }
         Command::SogExport { ply, out_rrd } => {
             let msg =
