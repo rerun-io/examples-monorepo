@@ -281,6 +281,7 @@ def parse_session_inventory(source_path: Path, paths: dict[str, list[Path]], too
         for row in records_batch
         if isinstance(row.payload, ev.ToolResult) and row.payload.agent_id
     }
+    subagents_dir: Path = (source_path.with_suffix("") / "subagents").resolve()
     metadata: dict[str, ev.AgentMetadata] = {}
     for identity, files in paths.items():
         if not identity:
@@ -296,7 +297,10 @@ def parse_session_inventory(source_path: Path, paths: dict[str, list[Path]], too
         parent_agent_id: str = spawn_call_owners.get(spawn_call_id, result_link[0] if result_link is not None else "")
         if parent_agent_id == identity:
             parent_agent_id = ""
-        is_workflow: bool = any("workflows" in file_path.parts for file_path in files)
+        is_workflow: bool = any(
+            file_path.is_relative_to(subagents_dir) and "workflows" in file_path.relative_to(subagents_dir).parts
+            for file_path in files
+        )
         relation: ev.AgentRelation = "workflow" if is_workflow else "subagent"
         metadata[identity] = ev.AgentMetadata(labels.agentType, labels.description, parent_agent_id, spawn_call_id, relation)
     if workflows:

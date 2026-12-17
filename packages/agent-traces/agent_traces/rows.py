@@ -24,6 +24,7 @@ from agent_traces.events import (
     Usage,
     UsageSample,
 )
+from agent_traces.sources import AgentForest, fold_agent_tree
 from agent_traces.turns import Turn, TurnTimeline, aggregate_assigned_turns
 
 TURN_TOKEN_KEYS: tuple[str, ...] = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "thinking_tokens")
@@ -194,98 +195,54 @@ def execution_row(timed: TimedRecord, execution: Execution) -> TextRow:
                     **({"call_id": execution.call_id} if execution.call_id else {})})
 
 
-def _agent_depths(child_ids: list[str], metadata_by_id: dict[str, AgentMetadata]) -> dict[str, int]:
-    """Compute cycle-safe tree depth for each child (1 = direct child of main)."""
-    known: set[str] = set(child_ids)
-    depths: dict[str, int] = {}
-    for agent_id in child_ids:
-        if agent_id in depths:
-            continue
-        chain: list[str] = []
-        seen: set[str] = set()
-        current: str = agent_id
-        while current and current in known and current not in depths and current not in seen:
-            seen.add(current)
-            chain.append(current)
-            parent: str = metadata_by_id.get(current, AgentMetadata()).parent_agent_id
-            current = parent if parent in known else ""
-        base: int = depths.get(current, 0)
-        for depth_offset, member in enumerate(reversed(chain), start=1):
-            depths[member] = base + depth_offset
-    return depths
+@dataclass(frozen=True, slots=True)
+class ChildLineage:
+    """Cycle-safe child depths and owning main turns resolved from AgentMetadata."""
+
+    depths: dict[str, int]
+    """Tree depth per child (1 = direct child of main)."""
+    turns: dict[str, str]
+    """Owning main turn identifier per child."""
 
 
-def child_turn_ids(session: Session, timeline: TurnTimeline) -> dict[str, str]:
-    """Resolve each child's owning main turn via spawn call, parent lineage, or first event timestamp."""
-    records: dict[str, list[TimedRecord]] = {"": session.main, **session.subagents}
-    calls: dict[tuple[str, str], TimedRecord] = {
-        (agent, row.payload.call_id): row
-        for agent, batch in records.items()
-        for row in batch
+def resolve_child_lineage(session: Session, timeline: TurnTimeline, child_ids: list[str]) -> ChildLineage:
+    """Resolve child depths and owning main turns once via fold_agent_tree over AgentMetadata."""
+    main_calls: dict[str, TimedRecord] = {
+        row.payload.call_id: row
+        for row in session.main
         if isinstance(row.payload, ToolCall) and row.payload.call_id
     }
-    calls_by_id: dict[str, tuple[str, TimedRecord]] = {}
-    for (agent, call_id), row in calls.items():
-        calls_by_id.setdefault(call_id, (agent, row))
-    links: dict[str, tuple[str, TimedRecord]] = {
-        row.payload.agent_id: (agent, calls.get((agent, row.payload.call_id), row) if row.payload.call_id else row)
-        for agent, batch in records.items()
-        for row in batch
-        if isinstance(row.payload, ToolResult) and row.payload.agent_id
-    }
-    for agent_id, meta in session.agent_metadata.items():
-        if agent_id not in links and meta.spawn_call_id:
-            owner_key: tuple[str, str] = (meta.parent_agent_id, meta.spawn_call_id)
-            if owner_key in calls:
-                links[agent_id] = (meta.parent_agent_id, calls[owner_key])
-            elif meta.spawn_call_id in calls_by_id:
-                links[agent_id] = calls_by_id[meta.spawn_call_id]
     first_ts: dict[str, int | None] = {
         agent_id: min((row.timestamp_ns for row in batch), default=None)
         for agent_id, batch in session.subagents.items()
     }
-    resolved: dict[str, str] = {}
+    known: set[str] = set(child_ids)
 
-    def resolve(agent: str) -> str:
-        """Resolve one child iteratively with memoization and cycle detection."""
-        if agent in resolved:
-            return resolved[agent]
-        chain: list[str] = []
-        seen: set[str] = set()
-        current: str = agent
-        turn_id: str = ""
-        while current and current not in seen:
-            if current in resolved:
-                turn_id = resolved[current]
-                break
-            seen.add(current)
-            chain.append(current)
-            if current in links:
-                parent, call = links[current]
-                if not parent:
-                    turn_id = call.turn_id or timeline.turn_id_at(call.timestamp_ns)
-                    break
-                if parent in session.subagents:
-                    current = parent
-                    continue
-                turn_id = timeline.turn_id_at(call.timestamp_ns)
-                break
-            parent_id: str = session.agent_metadata.get(current, AgentMetadata()).parent_agent_id
-            if parent_id and parent_id in session.subagents:
-                current = parent_id
-                continue
-            start: int | None = first_ts.get(current)
-            turn_id = timeline.turn_id_at(start) if start is not None else ""
-            break
-        for member in chain:
-            if turn_id:
-                resolved[member] = turn_id
-            else:
-                start = first_ts.get(member)
-                resolved[member] = timeline.turn_id_at(start) if start is not None else ""
-        return resolved[agent]
+    def parent_of(agent_id: str) -> str | None:
+        parent: str = session.agent_metadata.get(agent_id, AgentMetadata()).parent_agent_id
+        return parent if parent and parent in known else None
 
-    return {agent: resolve(agent) for agent in session.subagents}
+    forest: AgentForest[str] = fold_agent_tree(child_ids, parent_of)
+    depths: dict[str, int] = {}
+    turns: dict[str, str] = {}
+    for root, members in forest.trees.items():
+        depths[root] = 1
+        meta: AgentMetadata = session.agent_metadata.get(root, AgentMetadata())
+        call: TimedRecord | None = main_calls.get(meta.spawn_call_id) if not meta.parent_agent_id and meta.spawn_call_id else None
+        if call is not None:
+            turns[root] = call.turn_id or timeline.turn_id_at(call.timestamp_ns)
+        else:
+            start: int | None = first_ts.get(root)
+            turns[root] = timeline.turn_id_at(start) if start is not None else ""
+        for member in members[1:]:
+            parent_id: str = session.agent_metadata.get(member, AgentMetadata()).parent_agent_id
+            depths[member] = depths[parent_id] + 1
+            turns[member] = turns[parent_id]
+    for member in forest.cycles:
+        depths[member] = 1
+        start = first_ts.get(member)
+        turns[member] = timeline.turn_id_at(start) if start is not None else ""
+    return ChildLineage(depths, turns)
 
 
 Row = TypeVar("Row", TextRow, ScalarRow, ImageRow)
@@ -295,7 +252,10 @@ def collect_rows(session: Session) -> Rows:
     """Collect provider-neutral rows without I/O or Rerun calls."""
     timeline: TurnTimeline = TurnTimeline.from_records(session.main)
     session = replace(session, main=timeline.assign(session.main))
-    spawn_turns: dict[str, str] = child_turn_ids(session, timeline)
+    child_ids: list[str] = sorted(session.subagents, key=lambda identity: (
+        min((row.timestamp_ns for row in session.subagents[identity]), default=2**63 - 1), identity))
+    lineage: ChildLineage = resolve_child_lineage(session, timeline, child_ids)
+    spawn_turns: dict[str, str] = lineage.turns
     texts: dict[str, list[TextRow]] = {}
     documents: dict[str, list[TextRow]] = {}
     scalars: dict[str, list[ScalarRow]] = {}
@@ -307,15 +267,12 @@ def collect_rows(session: Session) -> Rows:
         family.setdefault(entity, []).append(replace(row, event=emission_order))
         emission_order += 1
 
-    child_ids: list[str] = sorted(session.subagents, key=lambda identity: (
-        min((row.timestamp_ns for row in session.subagents[identity]), default=2**63 - 1), identity))
-    depths: dict[str, int] = _agent_depths(child_ids, session.agent_metadata)
     agents: list[AgentRow] = []
     for n, identity in enumerate(child_ids):
         batch_child: list[TimedRecord] = session.subagents[identity]
         start_ns: int | None = min((row.timestamp_ns for row in batch_child), default=None)
         end_ns: int | None = max((row.timestamp_ns for row in batch_child), default=None)
-        agents.append(AgentRow(n, identity, session.agent_metadata.get(identity, AgentMetadata()), depths[identity], start_ns, end_ns))
+        agents.append(AgentRow(n, identity, session.agent_metadata.get(identity, AgentMetadata()), lineage.depths[identity], start_ns, end_ns))
     def add_conversation(timed: TimedRecord, text: str, role: str, agent_id: str) -> None:
         """Add a role-colored message and, for main messages, the current document."""
         row: TextRow = TextRow(timed.timestamp_ns, text, "DEBUG" if role == "thinking" else "INFO",
