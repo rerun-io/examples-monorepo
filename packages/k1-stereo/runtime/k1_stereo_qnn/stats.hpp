@@ -1,6 +1,7 @@
 #pragma once
 #include "engine.hpp"
 #include "options.hpp"
+#include "sample_window.hpp"
 #include <fcntl.h>
 #include <functional>
 #include <unistd.h>
@@ -24,9 +25,6 @@ inline void save(const std::string &path, const void *data, size_t n) {
     }
     require(close(fd) == 0 && !n, "write failed");
 }
-struct Sample {
-    double pre, infer, post, total, camera, stage1, bridge, stage2;
-};
 struct Frame {
     int slot = 0;
     int64_t start = 0, camera = 0, pre = 0, infer = 0, stage1 = 0, bridge = 0, stage2 = 0;
@@ -36,7 +34,7 @@ struct Stats {
     const Options &opt;
     Engine &first, &e;
     std::optional<Prompt> bridge;
-    std::vector<Sample> samples;
+    SampleWindow samples;
     // Count exact output codes up to 16 bits. For f32 keep 12 mantissa bits.
     // Prompted outputs change scale each frame, so accumulate their metric float bins.
     bool floatBins;
@@ -48,10 +46,9 @@ struct Stats {
     bool estimated = false;
     double wall = 0;
     std::function<void(const float *, size_t, int64_t)> onDepth;
-    Stats(const Options &options, Engine &engine, Engine &output, size_t capacity)
+    Stats(const Options &options, Engine &engine, Engine &output)
         : opt(options), first(engine), e(output), floatBins(output.prompted || output.lookup.empty()),
           hist(floatBins ? 1 << 20 : output.lookup.size() * omp_get_max_threads()) {
-        samples.reserve(capacity ? capacity : 4096);
         if (&first != &e) {
             auto l = first.tensors[2]->shape;
             bridge.emplace(l.w, l.h);
@@ -87,18 +84,14 @@ struct Stats {
             onDepth(e.depth.data(), e.depth.size(), frame.t_ns);
         }
         auto end = now();
-        samples.push_back({frame.pre / 1e6, frame.infer / 1e6, (end - post) / 1e6, (end - frame.start) / 1e6,
+        samples.push({frame.pre / 1e6, frame.infer / 1e6, (end - post) / 1e6, (end - frame.start) / 1e6,
                            (depthTime - frame.camera) / 1e6, frame.stage1 / 1e6, frame.bridge / 1e6,
                            frame.stage2 / 1e6});
     }
     std::string summary() {
-        const size_t n = samples.size();
+        const size_t n = samples.total;
         require(n > 0 && wall > 0, "no stereo frames processed");
-        auto pct = [&](double Sample::*member, double q) {
-            std::sort(samples.begin(), samples.end(),
-                      [&](const Sample &a, const Sample &b) { return a.*member < b.*member; });
-            return samples[size_t(std::ceil(q * n)) - 1].*member;
-        };
+        auto pct = [&](double Sample::*member, double q) { return samples.percentile(member, q); };
         float median = 0;
         uint64_t sum = 0;
         if (!floatBins) {
@@ -147,6 +140,7 @@ struct Stats {
           << "," << t[1]->dimensions << "]"
           << R"(,"output_dims":)" << t[2]->dimensions << R"(,"depth_valid_pct":)"
           << 100. * valid / n / e.depth.size() << R"(,"depth_median_m":)" << median;
+        s << R"(,"latency_window_frames":)" << samples.ring.size();
         s << R"(,"perf_profile":")" << opt.perf << R"(","target_fps":)" << opt.targetFps;
         if (bridge) {
             s << R"(,"stage1_p50_ms":)" << pct(&Sample::stage1, .5) << R"(,"bridge_p50_ms":)"

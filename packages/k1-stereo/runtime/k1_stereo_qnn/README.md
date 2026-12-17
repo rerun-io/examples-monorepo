@@ -149,7 +149,8 @@ draining the pipeline. FPS is measured frames divided by wall seconds.
 Total latency includes all queue waits after frame start, so its reciprocal
 does not measure pipelined throughput.
 
-Replay caches the warmup pairs so non-seekable streams (`--x5 -` or TCP) still
+Replay reads `--x5 -` (stdin), a file path, or `--x5 tcp:IP:PORT` (an X5
+server). It caches the warmup pairs so non-seekable streams (stdin or TCP) still
 start measured output at frame zero. Preprocessing includes X5 stream reads. Inference times synchronous graph
 execution. Postprocessing includes depth conversion, statistics collection
 and requested map writes. Wall time spans the loop including bookkeeping.

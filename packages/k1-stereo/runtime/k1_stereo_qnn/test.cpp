@@ -3,6 +3,7 @@
 #include "options.hpp"
 #include "pixels.hpp"
 #include "depth_stream.hpp"
+#include "sample_window.hpp"
 
 #include <cassert>
 #include <cfloat>
@@ -354,9 +355,21 @@ static void depth_stream_tests() {
 static void pack(void *d, Layout l, Codec c, const Resize &r, const uint8_t *src, bool color, Norm n) {
     Packer(l, c, r, n).pack(d, src, color);
 }
+static void sample_window_tests() {
+    SampleWindow window(4);
+    for (int i = 0; i < 10; ++i) {
+        window.push({0, 0, 0, double(i), 0, 0, 0, 0});
+    }
+    // Only the newest 4 frames (6..9) stay; the run still counts all 10.
+    assert(window.total == 10 && window.ring.size() == 4);
+    assert(window.percentile(&Sample::total, 1) == 9 && window.percentile(&Sample::total, .25) == 6);
+    assert(window.percentile(&Sample::total, .5) == 7);
+    puts("PASS sample window keeps the newest frames, bounded memory, whole-run count");
+}
 int main(int argc, char **argv) {
     assert(argc == 2 && "usage: test_k1_stereo_qnn X5_CAPTURE");
     x5_stream_source_tests();
+    sample_window_tests();
     live_tests();
     depth_stream_tests();
     {

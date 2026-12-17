@@ -6,9 +6,9 @@ std::string replay(const Options &o, Engine &first, Engine &e) {
     bool ownsFd = false;
     if (o.x5 == "-") {
         fd = STDIN_FILENO;
-    } else if (o.x5.find(':') != std::string::npos && access(o.x5.c_str(), F_OK) != 0) {
+    } else if (o.x5.rfind("tcp:", 0) == 0) {
         sock.emplace();
-        sock->connect(o.x5);
+        sock->connect(o.x5.substr(4));
         fd = sock->fd;
     } else {
         fd = open(o.x5.c_str(), O_RDONLY);
@@ -21,7 +21,7 @@ std::string replay(const Options &o, Engine &first, Engine &e) {
     first.prepare(c, o.depth, o.norm, o.pipeline, first.prompted && o.logits);
     if (&first != &e)
         e.prepare(c, true, o.refineNorm, o.pipeline, o.logits);
-    Stats s(o, first, e, o.limit ? size_t(o.limit) : 4096);
+    Stats s(o, first, e);
     std::optional<k1dep::FileWriter> depthOut;
     if (!o.depthOut.empty()) {
         auto l = e.tensors[2]->shape;

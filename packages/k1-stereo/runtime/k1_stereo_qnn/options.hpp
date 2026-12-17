@@ -48,7 +48,7 @@ struct Options {
     Norm norm, refineNorm;
     Options(int argc, char **argv) {
         require(argc >= 2, "usage: k1_stereo_qnn replay|live --backend htp|gpu|cpu (--context FILE | "
-                           "--model-lib FILE) --x5 (-|FILE|IP:PORT)");
+                           "--model-lib FILE) --x5 (live: IP:PORT; replay: -|FILE|tcp:IP:PORT)");
         mode = argv[1];
         require(mode == "live" || mode == "replay", "unknown mode");
         std::map<std::string, std::string> args;
@@ -124,7 +124,7 @@ struct Options {
             x5 = get("--x5");
             targetFps = real(get("--target-fps", "0"), "invalid --target-fps");
             require(targetFps >= 0 && (!targetFps || 1e9 / targetFps < 9e18), "invalid --target-fps");
-            require(!x5.empty(), "replay requires --x5 (-, FILE, or IP:PORT)");
+            require(!x5.empty(), "replay requires --x5 (-, FILE, or tcp:IP:PORT)");
             warmup = integer(get("--warmup", "10"));
             limit = integer(get("--max-frames", "0"));
             depthOut = get("--depth-out");  // K1DEP001 float32 metres, every frame (PROTOCOL.md)

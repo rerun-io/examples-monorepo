@@ -148,7 +148,7 @@ inline std::string live(const Options &o, Engine &first, Engine &e) {
         explicit LivePair(int size) : pair(size) {}
     };
     LivePair incoming(pairer.size), current(pairer.size);
-    Stats s(o, first, e, o.duration ? size_t(o.duration) * 240 + 64 : 0);
+    Stats s(o, first, e);
     if (depthOut) {
         s.onDepth = [&](const float *z, size_t n, int64_t t_ns) { depthOut->submit(z, n, t_ns); };
     }
