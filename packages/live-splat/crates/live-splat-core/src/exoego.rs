@@ -137,7 +137,14 @@ pub async fn load_exoego_dataset(cfg: &ExoEgoLoadConfig) -> Result<ExoEgoDataset
         let (position, rotation) = iso_to_f32_parts(&f.world_t_cam);
         let src_w = f.camera.width;
         let src_h = f.camera.height;
+        let source_cam = FrameCamera {
+            width: f.camera.width,
+            height: f.camera.height,
+            model: f.camera.model,
+            valid_radius_px: None,
+        };
         let camera = scale_camera(f.camera, cfg.downscale)?;
+        let source_camera = (cfg.downscale > 1).then_some(source_cam);
         let rgb = downscale_rgb(f.rgb, src_w, src_h, cfg.downscale)?;
         let depth = if split == FrameSplit::Train {
             f.depth.map(|d| DepthObservation {
@@ -164,6 +171,7 @@ pub async fn load_exoego_dataset(cfg: &ExoEgoLoadConfig) -> Result<ExoEgoDataset
             split,
             rgb,
             camera,
+            source_camera,
             position,
             rotation,
             depth,

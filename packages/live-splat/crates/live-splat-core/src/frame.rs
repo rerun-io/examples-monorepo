@@ -36,6 +36,8 @@ pub struct PosedFrame {
     pub split: FrameSplit,
     pub rgb: Vec<u8>,
     pub camera: FrameCamera,
+    /// Unscaled source camera when `camera` was downscaled for training; `None` when unscaled.
+    pub source_camera: Option<FrameCamera>,
     pub position: Vec3,
     pub rotation: Quat,
     pub depth: Option<DepthObservation>,
@@ -52,6 +54,12 @@ impl PosedFrame {
     #[inline]
     pub fn height(&self) -> u32 {
         self.camera.height
+    }
+
+    /// Source-resolution camera for Rerun `Pinhole` logging (matches the recording's `VideoStream`).
+    #[inline]
+    pub fn log_camera(&self) -> FrameCamera {
+        self.source_camera.unwrap_or(self.camera)
     }
 }
 
@@ -464,6 +472,7 @@ pub fn load_frame(
         split: record.split,
         rgb,
         camera,
+        source_camera: None,
         position,
         rotation: rotation.normalize(),
         depth,

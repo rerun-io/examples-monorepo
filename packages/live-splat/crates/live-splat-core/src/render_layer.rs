@@ -6,7 +6,9 @@
 //! `DepthVideoStream` under the camera's pinhole, with the run's recording id, so the layer stacks onto the run's
 //! `.rrd`. It runs after training and never touches the training loop.
 
-use crate::rerun_log::{FRAME_TIMELINE, MAP_ENTITY, RIG_CAM_ENTITY, VIDEO_TIMELINE};
+use crate::rerun_log::{
+    FRAME_TIMELINE, MAP_ENTITY, PINHOLE_ENTITY, RIG_CAM_ENTITY, VIDEO_TIMELINE,
+};
 use crate::{camera::FrameCamera, frame::PosedFrame};
 use anyhow::{Context, Result, bail, ensure};
 use brush_render::{
@@ -213,6 +215,41 @@ pub async fn load_poses(seg: &mut Segment) -> Result<BTreeMap<i64, LoggedPose>> 
             })
         })
         .collect())
+}
+
+/// Resolution of `PINHOLE_ENTITY` logged in `seg`, if present.
+async fn load_pinhole_resolution(seg: &mut Segment) -> Result<Option<(u32, u32)>> {
+    let res_comp = ComponentIdentifier::from_static_str("Pinhole:resolution");
+    let tl = TimelineName::from(VIDEO_TIMELINE);
+    let ids = seg.temporal_ids_in(
+        &[(PINHOLE_ENTITY, res_comp)],
+        VIDEO_TIMELINE,
+        (i64::MIN, i64::MAX),
+    );
+    let mut found = None;
+    seg.fetch(&ids, |chunk| {
+        for (_, v) in chunk
+            .iter_component_indices(tl, res_comp)
+            .zip(chunk.iter_slices::<[f32; 2]>(res_comp))
+        {
+            if let Some(&[w, h]) = v.first()
+                && w > 0.0
+                && h > 0.0
+            {
+                found = Some((w.round() as u32, h.round() as u32));
+                break;
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(found)
+}
+
+fn is_child_of_pinhole(entity: &str) -> bool {
+    entity
+        .strip_prefix(PINHOLE_ENTITY)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn decode_snapshot(planes: &Planes, device: &burn::tensor::Device) -> Result<Splats> {
@@ -609,6 +646,22 @@ pub async fn render_layer(
         );
     }
 
+    if let Some((pw, ph)) = load_pinhole_resolution(&mut seg).await?
+        && (even(pw), even(ph)) != (w, h)
+    {
+        let child_matches = is_child_of_pinhole(&opts.rgb_entity)
+            || opts
+                .depth_entity
+                .as_deref()
+                .is_some_and(is_child_of_pinhole);
+        ensure!(
+            !child_matches,
+            "render resolution {w}x{h} does not match {PINHOLE_ENTITY} ({pw}x{ph}) in {}; \
+             omit --downscale to match the camera pinhole or log under a separate pinhole entity",
+            opts.splat_rrd.display()
+        );
+    }
+
     let recording_id = match &opts.recording_id {
         Some(id) => id.clone(),
         None => seg.manifest().store_id().recording_id().to_string(),
@@ -905,5 +958,30 @@ mod tests {
             [td, seq, key].concat(),
             "second keyframe gets the sequence header"
         );
+    }
+
+    #[tokio::test]
+    async fn load_pinhole_resolution_reads_logged_source_resolution() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("render-layer-pinhole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("pinhole.rrd");
+        {
+            let rec = rerun::RecordingStreamBuilder::new("live-splat").save(&path)?;
+            rec.set_time(VIDEO_TIMELINE, rerun::TimeCell::from_duration_nanos(0));
+            rec.log(
+                PINHOLE_ENTITY,
+                &rerun::Pinhole::from_focal_length_and_resolution(
+                    [1600.0, 1600.0],
+                    [1440.0, 1920.0],
+                ),
+            )?;
+            rec.flush_blocking()?;
+        }
+        let mut seg = Segment::open_local(std::slice::from_ref(&path)).await?;
+        assert_eq!(load_pinhole_resolution(&mut seg).await?, Some((1440, 1920)));
+        assert!(is_child_of_pinhole("/world/rig_00/cam_00/pinhole/splat_rgb"));
+        assert!(!is_child_of_pinhole("/world/rig_00/cam_00/splat_pinhole/splat_rgb"));
+        std::fs::remove_file(&path)?;
+        Ok(())
     }
 }
