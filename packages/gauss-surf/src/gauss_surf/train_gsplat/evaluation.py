@@ -30,9 +30,7 @@ def evaluate_holdout(
     started_at: float = time.perf_counter()
     with torch.inference_mode():
         for index, camera in enumerate(holdouts):
-            output: RenderOutput = render_splats(
-                splats, camera, downscale=1, sh_degree=3, background_3=background_3, absgrad=False
-            )
+            output: RenderOutput = render_splats(splats, camera, sh_degree=3, background_3=background_3)
             target: torch.Tensor = cache.wide_rgb_nhw3[camera.cache_index].to(device=device, dtype=torch.float32) / 255.0
             psnr: torch.Tensor = per_frame_average_psnr(output.rgb_hw3[None], target[None])
             psnr_values.append(float(psnr.item()))

@@ -105,20 +105,7 @@ def test_holdout_evaluation_reads_dynamic_targets_from_gpu_cache(monkeypatch: An
     ) -> RenderOutput:
         target: torch.Tensor = cache.wide_rgb_nhw3[camera.cache_index].to(torch.float32) / 255.0
         rgb_hw3: torch.Tensor = (target - 0.1).clamp(0.0, 1.0)
-        scalar_hw1: torch.Tensor = torch.ones((16, 16, 1))
-        normal_hw3: torch.Tensor = torch.zeros((16, 16, 3))
-        return RenderOutput(
-            rgb_hw3=rgb_hw3,
-            alpha_hw1=scalar_hw1,
-            center_depth_hw1=scalar_hw1,
-            plane_features_hw4=torch.zeros((16, 16, 4)),
-            surface_depth_hw1=scalar_hw1,
-            surface_valid_hw1=scalar_hw1.to(torch.bool),
-            direct_normal_hw3=normal_hw3,
-            depth_normal_hw3=normal_hw3,
-            background_3=torch.zeros(3),
-            appearance_info={},
-        )
+        return RenderOutput(rgb_hw3=rgb_hw3)
 
     monkeypatch.setattr("gauss_surf.train_gsplat.evaluation.render_splats", fake_render)
     monkeypatch.setattr(
