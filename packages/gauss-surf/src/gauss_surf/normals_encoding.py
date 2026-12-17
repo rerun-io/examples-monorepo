@@ -1,11 +1,14 @@
 """Pure lossless PNG encoding for signed camera-space normal maps."""
 
+import math
 from io import BytesIO
 
 import numpy as np
+import torch
 from jaxtyping import Float32, UInt8
 from numpy import ndarray
 from PIL import Image
+from torch import Tensor
 
 from gauss_surf.render_io import encode_rgb_png
 
@@ -23,6 +26,19 @@ def to_away_from_camera(normals_toward_hw3: Float32[ndarray, "h w 3"]) -> Float3
         raise ValueError("Normals must have shape (H, W, 3)")
     normals_away_hw3: Float32[ndarray, "h w 3"] = np.negative(normals_toward_hw3).astype(np.float32, copy=False)
     return normals_away_hw3
+
+
+def quantize_moge_normals(toward: Float32[Tensor, "b h w 3"]) -> UInt8[Tensor, "b h w 3"]:
+    """Validate float32 MoGe RDF normals and return away-facing uint8 RGB codes on the same device."""
+    if toward.ndim != 4 or toward.shape[-1] != 3:
+        raise ValueError("Normals must have shape (B, H, W, 3)")
+    # Amax propagates NaN, so one scalar transfer checks both bounds and finiteness.
+    peak: float = float(toward.abs().amax())
+    if not math.isfinite(peak):
+        raise ValueError("Normals must contain only finite values")
+    if peak > 1.0:
+        raise ValueError("Normal components must lie within [-1, 1]")
+    return torch.round((-toward + 1.0) * 127.5).to(dtype=torch.uint8).contiguous()
 
 
 def encode_normals_png(normals_hw3: Float32[ndarray, "h w 3"]) -> bytes:
