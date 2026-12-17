@@ -1,7 +1,7 @@
 //! Offline "splat render" layer: the live map, rendered from every logged camera pose, as AV1 video.
 //!
 //! Reads the `SogSplats3D` snapshots and the camera poses a `live` run wrote to its `.rrd`, decodes each snapshot with
-//! `gsplat-core`, renders RGB (and inverse-depth-weighted depth) with Brush at each frame's own camera model, encodes
+//! `gsplat-core`, renders RGB (and alpha-weighted mean depth) with Brush at each frame's own camera model, encodes
 //! both with ffmpeg (SVT-AV1, low delay, so one temporal unit per frame) and logs them as a `VideoStream` and a
 //! `DepthVideoStream` under the camera's pinhole, with the run's recording id, so the layer stacks onto the run's
 //! `.rrd`. It runs after training and never touches the training loop.
@@ -198,7 +198,12 @@ fn decode_snapshot(planes: &Planes, device: &burn::tensor::Device) -> Result<Spl
     ))
 }
 
-/// The same splats, coloured by scaled inverse camera depth through the DC term (the trainer's depth-loss trick).
+/// Far end (m) of the linear depth colour: a splat at `z` m gets colour `z / DEPTH_COLOR_MAX_M` through the DC term.
+const DEPTH_COLOR_MAX_M: f32 = 50.0;
+
+/// The same splats, coloured by their camera depth through the DC term (as the trainer's depth loss does, but linear in
+/// depth): the render divided by alpha is the alpha-weighted mean depth. Inverse depth, which the loss uses, lets
+/// near, faint floaters pull the whole pixel toward the camera; linear depth weighs them by their opacity only.
 async fn depth_splats(splats: &Splats, cam_pos: Vec3, cam_fwd: Vec3) -> Result<Splats> {
     let device = splats.device();
     let tr = splats
@@ -214,8 +219,8 @@ async fn depth_splats(splats: &Splats, cam_pos: Vec3, cam_fwd: Vec3) -> Result<S
     let mut dc = Vec::with_capacity(3 * n);
     for t in tr.as_chunks::<10>().0 {
         let m = Vec3::new(t[0], t[1], t[2]);
-        let z = (m - cam_pos).dot(cam_fwd).max(0.1);
-        let v = (0.1 / z - 0.5) / SH_C0;
+        let z = (m - cam_pos).dot(cam_fwd).clamp(0.0, DEPTH_COLOR_MAX_M);
+        let v = (z / DEPTH_COLOR_MAX_M - 0.5) / SH_C0;
         pos.extend_from_slice(&t[0..3]);
         rot.extend_from_slice(&t[3..7]);
         scale.extend_from_slice(&t[7..10]);
@@ -561,7 +566,7 @@ pub async fn render_layer(
                     let i = ((y * size.x + x) * 4) as usize;
                     let (c, a) = (d[i], d[i + 3]);
                     let code = if a > 0.05 && c > 0.0 {
-                        let z = 1.0 / (c / a * 10.0);
+                        let z = c / a * DEPTH_COLOR_MAX_M;
                         (z * opts.depth_meter).round().clamp(0.0, max_code) as u16
                     } else {
                         0
