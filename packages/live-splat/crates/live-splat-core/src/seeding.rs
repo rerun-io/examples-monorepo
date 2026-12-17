@@ -192,6 +192,9 @@ impl SeedRayCache {
             *dst = v.to_bits();
         }
         let key = (rgb.cache_key(), depth.cache_key(), mat_bits, stride.max(1));
+        if !self.entries.contains_key(&key) && self.entries.len() >= 64 {
+            self.entries.clear();
+        }
         self.entries
             .entry(key)
             .or_insert_with(|| SeedRays::new(rgb, depth, rgb_t_depth, stride))

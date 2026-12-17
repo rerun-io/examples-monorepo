@@ -232,6 +232,7 @@ pub async fn live(
     let mask = trainer.lens_mask.clone();
     let start = Instant::now();
     let count = offsets.len();
+    let need_every_frame_depth = trainer.config.depth_loss_weight > 0.0;
     let producer = thread::Builder::new()
         .name("capture".into())
         .spawn(move || {
@@ -243,6 +244,7 @@ pub async fn live(
                 loop_frame,
                 mask,
                 depth_provider,
+                need_every_frame_depth,
                 capture_flags,
             )
         })?;
