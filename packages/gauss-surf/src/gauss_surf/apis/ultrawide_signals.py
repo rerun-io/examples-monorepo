@@ -2,6 +2,7 @@
 
 import time
 from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,8 +25,7 @@ from arkitscenes_download.paths import (
     TIMELINE,
     VIDEO_ULTRAWIDE,
 )
-from einops import rearrange
-from jaxtyping import Float32, UInt8, UInt32
+from jaxtyping import Float32, UInt8, UInt16, UInt32
 from monopriors.models.moge_v2 import MoGeV2NormalOutput, MoGeV2TrtPredictor
 from numpy import ndarray
 from rerun.catalog import DatasetEntry, DatasetSelection
@@ -57,9 +57,10 @@ from gauss_surf.contracts import (
     ULTRAWIDE_QUATERNION_COLUMN,
     ULTRAWIDE_TRANSLATION_COLUMN,
 )
-from gauss_surf.normals_encoding import encode_normals_png, to_away_from_camera
-from gauss_surf.render_io import encode_rgb_jpeg
+from gauss_surf.normals_encoding import quantize_moge_normals
+from gauss_surf.render_io import encode_rgb_jpeg, encode_rgb_png
 from gauss_surf.uw_geometry import (
+    BatchedUndistortion,
     CameraPoses,
     CameraPoseTrack,
     Undistortion,
@@ -68,7 +69,6 @@ from gauss_surf.uw_geometry import (
     load_camera_pose_track,
     raycast_z_depth,
     resolve_camera_poses,
-    undistort_rgb,
     world_from_pose,
 )
 
@@ -267,11 +267,14 @@ def _load_inputs(reader: SegmentReader) -> UltrawideInputs:
     )
     if mesh_table.num_rows != 1:
         raise SystemExit(f"segment {reader.video_id} has no static PromptDA mesh row")
-    mesh_row: dict[str, Any] = mesh_table.to_pylist()[0]
-    mesh_vertices_n3: Float32[ndarray, "n_vertices 3"] = np.asarray(mesh_row[MESH_VERTICES_COLUMN], dtype=np.float32)
-    mesh_triangles_m3: UInt32[ndarray, "n_triangles 3"] = np.asarray(mesh_row[MESH_TRIANGLES_COLUMN], dtype=np.uint32)
-    if mesh_vertices_n3.ndim != 2 or mesh_vertices_n3.shape[1] != 3 or mesh_triangles_m3.ndim != 2 or mesh_triangles_m3.shape[1] != 3:
-        raise SystemExit(f"segment {reader.video_id} PromptDA mesh has invalid vertex or triangle shapes")
+    # Keep the fixed-size triples in Arrow buffers instead of allocating millions of Python lists.
+    vertices: pa.Array = mesh_table[MESH_VERTICES_COLUMN][0].values
+    triangles: pa.Array = mesh_table[MESH_TRIANGLES_COLUMN][0].values
+    for array in (vertices, triangles):
+        if not pa.types.is_fixed_size_list(array.type) or array.type.list_size != 3 or not len(array) or array.null_count:
+            raise SystemExit(f"segment {reader.video_id} PromptDA mesh has invalid vertex or triangle shapes")
+    mesh_vertices_n3: Float32[ndarray, "n_vertices 3"] = vertices.flatten().to_numpy().reshape(-1, 3)
+    mesh_triangles_m3: UInt32[ndarray, "n_triangles 3"] = triangles.flatten().to_numpy().reshape(-1, 3)
 
     return UltrawideInputs(
         timestamps=timestamps_n,
@@ -300,6 +303,27 @@ def _send_rectified_pinhole(recording: rr.RecordingStream, inputs: UltrawideInpu
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _SignalBatch:
+    """Pending images in timestamp order, including the last partial batch."""
+
+    timestamps: TimedeltaNs
+    """Exact chosen packet times."""
+    rgb: Iterator[bytes]
+    """Rectified RGB JPEGs."""
+    depth: Future[list[tuple[float, bytes]]]
+    """Coverage and depth PNG per frame."""
+    normals: Iterator[bytes]
+    """Away-facing normal PNGs."""
+
+
+def _encode_depth(depth: Float32[ndarray, "h w"]) -> tuple[float, bytes]:
+    """Measure coverage before rounding float32 metre depth to uint16 millimetres."""
+    coverage: float = float(np.count_nonzero(depth) / depth.size)
+    depth_mm: UInt16[ndarray, "h w"] = np.ascontiguousarray(depth_meters_to_uint16_mm(depth))
+    return coverage, depth_png.encode(depth_mm, level=2, threads=1)
+
+
 def _process_and_write(
     reader: SegmentReader,
     inputs: UltrawideInputs,
@@ -309,63 +333,35 @@ def _process_and_write(
     normals_recording: rr.RecordingStream,
 ) -> SignalStats:
     """Decode and rectify once, then fan each batch into both output layers."""
-    decoded_frames: Iterator[UInt8[Tensor, "3 h w"]] = reader.decode_frames(
-        VIDEO_ULTRAWIDE,
-        inputs.timestamps,
-        device=torch.device("cuda"),
+    device: torch.device = torch.device("cuda")
+    batches: Iterator[UInt8[Tensor, "b h w 3"]] = reader.decode_batches(
+        VIDEO_ULTRAWIDE, inputs.timestamps, device=device, batch_size=MOGE_INFERENCE_BATCH_SIZE
     )
+    rectify: BatchedUndistortion = BatchedUndistortion(inputs.undistortion, device)
     coverage_fractions: list[float] = []
-    processed_frames: int = 0
-    for start in range(0, len(inputs.timestamps), MOGE_INFERENCE_BATCH_SIZE):
-        batch_timestamps_n: TimedeltaNs = inputs.timestamps[start : start + MOGE_INFERENCE_BATCH_SIZE]
-        rectified_frames: list[UInt8[ndarray, "h=480 w=640 3"]] = []
-        rgb_jpeg_blobs: list[bytes] = []
+
+    def cast_depth(poses: Float32[ndarray, "b 4 4"], pool: ThreadPoolExecutor) -> list[tuple[float, bytes]]:
+        # Keep one owner of the scene. Open3D parallelizes traversal internally.
+        depths: Iterator[Float32[ndarray, "480 640"]] = (
+            raycast_z_depth(scene, inputs.undistortion.K_rect_33, pose, image_wh=(640, 480)) for pose in poses
+        )
+        return list(pool.map(_encode_depth, depths))
+
+    def send(batch: _SignalBatch) -> None:
+        batch_count: int = len(batch.timestamps)
         depth_png_blobs: list[bytes] = []
-        for batch_offset, _timestamp in enumerate(batch_timestamps_n):
-            frame_chw: UInt8[Tensor, "3 h w"] = next(decoded_frames)
-            frame_hwc: UInt8[Tensor, "h w 3"] = rearrange(frame_chw, "c h w -> h w c")
-            rgb_hw3: UInt8[ndarray, "h w 3"] = frame_hwc.cpu().numpy().astype(np.uint8, copy=False)
-            if rgb_hw3.shape != (ULTRAWIDE_IMAGE_HW[0], ULTRAWIDE_IMAGE_HW[1], 3):
-                raise RuntimeError(f"decoded ultrawide frame has shape {rgb_hw3.shape}, expected (480, 640, 3)")
-            rectified_hw3: UInt8[ndarray, "h=480 w=640 3"] = undistort_rgb(
-                rgb_hw3,
-                inputs.undistortion,
-            )
-            rectified_frames.append(rectified_hw3)
-            rgb_jpeg_blobs.append(encode_rgb_jpeg(rectified_hw3))
-
-            frame_index: int = start + batch_offset
-            depth_m_hw: Float32[ndarray, "h=480 w=640"] = raycast_z_depth(
-                scene,
-                inputs.undistortion.K_rect_33,
-                inputs.world_from_ultrawide_n44[frame_index],
-                image_wh=(ULTRAWIDE_IMAGE_HW[1], ULTRAWIDE_IMAGE_HW[0]),
-            )
-            coverage_fractions.append(float(np.count_nonzero(depth_m_hw) / depth_m_hw.size))
-            depth_mm_hw: ndarray = depth_meters_to_uint16_mm(depth_m_hw)
-            # Level 3 on the frame's two bands: as fast as libdeflate's level 1 was, 4 % smaller.
-            depth_png_blobs.append(depth_png.encode(np.ascontiguousarray(depth_mm_hw), level=3))
-
-        frames_bhw3: UInt8[ndarray, "batch h=480 w=640 3"] = np.stack(rectified_frames)
-        frames_cuda_bhw3: UInt8[Tensor, "batch h=480 w=640 3"] = torch.from_numpy(frames_bhw3).to(device="cuda", dtype=torch.uint8)
-        prediction: MoGeV2NormalOutput = predictor.predict_normals(frames_cuda_bhw3)
-        normals_toward_bhw3: Float32[ndarray, "batch h=480 w=640 3"] = (
-            prediction.normals_bhw3.detach().cpu().numpy().astype(np.float32, copy=False)
-        )
-        normals_away_bhw3: Float32[ndarray, "batch h=480 w=640 3"] = np.stack(
-            [to_away_from_camera(normals_toward_hw3) for normals_toward_hw3 in normals_toward_bhw3]
-        )
-        normals_png_blobs: list[bytes] = [encode_normals_png(normals_hw3) for normals_hw3 in normals_away_bhw3]
-        batch_count: int = len(batch_timestamps_n)
+        for coverage, blob in batch.depth.result():
+            coverage_fractions.append(coverage)
+            depth_png_blobs.append(blob)
         rr.send_columns(
             RGB_ULTRAWIDE_RECT,
-            indexes=[rr.TimeColumn(TIMELINE, duration=batch_timestamps_n)],
-            columns=rr.EncodedImage.columns(blob=rgb_jpeg_blobs, media_type=["image/jpeg"] * batch_count),
+            indexes=[rr.TimeColumn(TIMELINE, duration=batch.timestamps)],
+            columns=rr.EncodedImage.columns(blob=list(batch.rgb), media_type=["image/jpeg"] * batch_count),
             recording=depth_recording,
         )
         rr.send_columns(
             DEPTH_ULTRAWIDE_RECT,
-            indexes=[rr.TimeColumn(TIMELINE, duration=batch_timestamps_n)],
+            indexes=[rr.TimeColumn(TIMELINE, duration=batch.timestamps)],
             columns=rr.EncodedDepthImage.columns(
                 blob=depth_png_blobs,
                 media_type=["image/png"] * batch_count,
@@ -376,15 +372,31 @@ def _process_and_write(
         )
         rr.send_columns(
             NORMALS_ULTRAWIDE_RECT,
-            indexes=[rr.TimeColumn(TIMELINE, duration=batch_timestamps_n)],
-            columns=rr.EncodedImage.columns(blob=normals_png_blobs, media_type=["image/png"] * batch_count),
+            indexes=[rr.TimeColumn(TIMELINE, duration=batch.timestamps)],
+            columns=rr.EncodedImage.columns(blob=list(batch.normals), media_type=["image/png"] * batch_count),
             recording=normals_recording,
         )
-        processed_frames += batch_count
-        print(f"processed {processed_frames}/{len(inputs.timestamps)} ultrawide frames")
+
+    pending: _SignalBatch | None = None
+    with torch.inference_mode(), ThreadPoolExecutor(max_workers=8) as encoders, ThreadPoolExecutor(max_workers=1) as raycaster:
+        for start, frames in zip(range(0, len(inputs.timestamps), MOGE_INFERENCE_BATCH_SIZE), batches, strict=True):
+            if frames.shape[1:] != (*ULTRAWIDE_IMAGE_HW, 3):
+                raise RuntimeError(f"decoded ultrawide frame has shape {frames.shape[1:]}, expected (480, 640, 3)")
+            stop: int = start + MOGE_INFERENCE_BATCH_SIZE
+            depth: Future[list[tuple[float, bytes]]] = raycaster.submit(cast_depth, inputs.world_from_ultrawide_n44[start:stop], encoders)
+            rectified: UInt8[Tensor, "b 480 640 3"] = rectify(frames)
+            rgb: Iterator[bytes] = encoders.map(encode_rgb_jpeg, rectified.cpu().numpy())
+            prediction: MoGeV2NormalOutput = predictor.predict_normals(rectified)
+            codes: UInt8[ndarray, "b 480 640 3"] = quantize_moge_normals(prediction.normals_bhw3).cpu().numpy()
+            current: _SignalBatch = _SignalBatch(inputs.timestamps[start:stop], rgb, depth, encoders.map(encode_rgb_png, codes))
+            if pending is not None:
+                send(pending)
+            pending = current
+        if pending is not None:
+            send(pending)
 
     coverage_fraction_n: Float32[ndarray, "n"] = np.asarray(coverage_fractions, dtype=np.float32)
-    return SignalStats(frame_count=processed_frames, coverage_fraction_n=coverage_fraction_n)
+    return SignalStats(frame_count=len(coverage_fractions), coverage_fraction_n=coverage_fraction_n)
 
 
 def main(config: Config) -> None:

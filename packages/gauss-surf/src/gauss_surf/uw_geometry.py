@@ -7,10 +7,13 @@ import cv2
 import numpy as np
 import open3d as o3d
 import pyarrow as pa
+import torch
+import torch.nn.functional as functional
 from arkitscenes_download.paths import TIMELINE
 from jaxtyping import Float32, Int64, UInt8, UInt16
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
+from torch import Tensor
 
 from gauss_surf.catalog import SegmentReader, TimedeltaNs, _single_instance, match_exact_timestamps, table_timestamps
 from gauss_surf.contracts import RIG_QUATERNION_COLUMN, RIG_TRANSLATION_COLUMN, ULTRAWIDE_QUATERNION_COLUMN, ULTRAWIDE_TRANSLATION_COLUMN
@@ -217,6 +220,42 @@ def undistort_rgb(
         borderMode=cv2.BORDER_CONSTANT,
     )
     return rectified_hw3
+
+
+class BatchedUndistortion:
+    """Reuse one device grid with OpenCV INTER_LINEAR sampling and zero borders."""
+
+    def __init__(self, remap: Undistortion, device: torch.device) -> None:
+        source: Float32[Tensor, "h w 2"] = torch.from_numpy(np.stack((remap.source_x_hw, remap.source_y_hw), axis=-1)).to(device=device)
+        height: int = source.shape[0]
+        width: int = source.shape[1]
+        # One zero pixel on each edge covers the entire support of bilinear sampling.
+        source[..., 0].clamp_(-1.0, float(width))
+        source[..., 1].clamp_(-1.0, float(height))
+        base: Float32[Tensor, "h w 2"] = source.floor()
+        base[..., 0].clamp_(max=width - 1)
+        base[..., 1].clamp_(max=height - 1)
+        fraction: Float32[Tensor, "h w 2"] = source - base
+        self.dx: Float32[Tensor, "h w 1"] = fraction[..., :1]
+        self.dy: Float32[Tensor, "h w 1"] = fraction[..., 1:]
+        self.left: Int64[Tensor, "h w"] = base[..., 0].long() + 1
+        self.top: Int64[Tensor, "h w"] = base[..., 1].long() + 1
+
+    def __call__(self, frames: UInt8[Tensor, "b h w 3"]) -> UInt8[Tensor, "b h w 3"]:
+        """Rectify a uint8 RGB batch of shape (B,H,W,3) on its input device."""
+        if frames.shape[1:3] != self.left.shape or frames.shape[-1] != 3:
+            raise ValueError("Undistortion remap dimensions must match the RGB frame")
+        padded: UInt8[Tensor, "b ph pw 3"] = functional.pad(frames, (0, 0, 1, 1, 1, 1))
+
+        # OpenCV 5's RGB path interpolates horizontally then vertically with fused multiply-add.
+        def horizontal(y: Int64[Tensor, "h w"]) -> Float32[Tensor, "b h w 3"]:
+            left: Float32[Tensor, "b h w 3"] = padded[:, y, self.left].float()
+            right: Float32[Tensor, "b h w 3"] = padded[:, y, self.left + 1].float()
+            return torch.addcmul(left, right - left, self.dx)
+
+        upper: Float32[Tensor, "b h w 3"] = horizontal(self.top)
+        lower: Float32[Tensor, "b h w 3"] = horizontal(self.top + 1)
+        return torch.addcmul(upper, lower - upper, self.dy).round().to(torch.uint8)
 
 
 def depth_meters_to_uint16_mm(depth_m_hw: Float32[ndarray, "h w"]) -> UInt16[ndarray, "h w"]:
