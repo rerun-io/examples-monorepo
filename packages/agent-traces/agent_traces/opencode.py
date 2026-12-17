@@ -362,7 +362,8 @@ def parse_tree(database: Path, rows: list[SessionRow], trees: dict[str, list[Mes
         )
     properties: dict[str, ev.Scalar | None] = {
         "title": root.title, "cwd": root.directory, "models": ",".join(sorted(models)),
-        "cli_versions": ",".join(sorted({row.version for row in rows})), "total_cost_usd": root.cost,
+        "cli_versions": ",".join(sorted({row.version for row in rows})),
+        "total_cost_usd": sum(row.cost for row in rows),
     }
     if root.fork_session_id:
         properties["forked_from"] = root.fork_session_id

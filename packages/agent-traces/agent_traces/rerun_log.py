@@ -24,6 +24,7 @@ PROPERTY_TYPES: dict[str, pa.DataType] = {
     **dict.fromkeys((
         "n_turns", "n_subagents", "n_tool_calls", "n_images", "n_inlined_outputs",
         "total_input_tokens", "total_output_tokens", "total_cache_read_tokens", "total_cache_creation_tokens", "total_thinking_tokens",
+        "main_total_input_tokens", "main_total_output_tokens", "main_total_cache_read_tokens",
     ), pa.int64()),
     "total_cost_usd": pa.float64(),
 }

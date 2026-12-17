@@ -606,17 +606,76 @@ def test_event_messages_are_a_deduplicated_fallback(rollout_builder: RolloutBuil
 
 
 def test_totals_use_last_available_snapshot_or_null(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
-    """Unknown usage is distinct from zero, and response totals take precedence."""
+    """Unknown main snapshot is distinct from zero, and response totals take precedence under main_total_*."""
     rollout_builder.meta()
-    assert parse_rollout(rollout_builder.path).properties["total_input_tokens"] is None
+    assert parse_rollout(rollout_builder.path).properties["main_total_input_tokens"] is None
     rollout_builder.add("event_msg", type="token_count", info={"total_token_usage": {"input_tokens": 15, "output_tokens": 4}})
-    assert parse_rollout(rollout_builder.path).properties["total_input_tokens"] == 15
+    assert parse_rollout(rollout_builder.path).properties["main_total_input_tokens"] == 15
     rollout_builder.add("token_usage_record", response_id="response", thread_token_usage={"input_tokens": 25, "output_tokens": 7})
     rollout_builder.add("event_msg", type="token_count", info={"total_token_usage": {"input_tokens": 99, "output_tokens": 9}})
     session = parse_rollout(rollout_builder.path)
     entities = read_entities(write_session_rrd(session, tmp_path / "totals.rrd").path)
-    assert entities["/__properties/session"]["total_input_tokens"].to_pylist() == [[25]]
-    assert entities["/__properties/session"]["total_output_tokens"].to_pylist() == [[7]]
+    assert entities["/__properties/session"]["main_total_input_tokens"].to_pylist() == [[25]]
+    assert entities["/__properties/session"]["main_total_output_tokens"].to_pylist() == [[7]]
+
+
+def test_codex_child_and_forked_child_token_totals(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
+    """Whole-tree token totals sum main and children without double-counting replayed forked responses."""
+    home: Path = rollout_builder.path.parents[3]
+    rollout_builder.meta("main")
+    rollout_builder.add(
+        "token_usage_record", response_id="r-main",
+        usage={"input_tokens": 20, "cached_input_tokens": 5, "output_tokens": 4, "cache_write_input_tokens": 2, "reasoning_output_tokens": 1},
+        thread_token_usage={"input_tokens": 20, "cached_input_tokens": 5, "output_tokens": 4},
+    )
+    child: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-child.jsonl", index=5)
+    child.meta("child", parent_thread_id="main")
+    child.add(
+        "token_usage_record", response_id="r-child",
+        usage={"input_tokens": 10, "cached_input_tokens": 3, "output_tokens": 2, "cache_write_input_tokens": 1, "reasoning_output_tokens": 2},
+    )
+    forked: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-forked.jsonl", index=10)
+    forked.meta("forked", parent_thread_id="main", forked_from_id="main")
+    # Replays parent's response_id (must not count twice) plus adds its own unique response.
+    forked.add(
+        "token_usage_record", response_id="r-main",
+        usage={"input_tokens": 20, "cached_input_tokens": 5, "output_tokens": 4, "cache_write_input_tokens": 2, "reasoning_output_tokens": 1},
+    )
+    forked.add(
+        "token_usage_record", response_id="r-forked",
+        usage={"input_tokens": 8, "cached_input_tokens": 2, "output_tokens": 3, "cache_write_input_tokens": 0, "reasoning_output_tokens": 1},
+    )
+    entities = read_entities(write_session_rrd(parse_rollout(rollout_builder.path), tmp_path / "tree.rrd").path)
+    props = entities["/__properties/session"]
+    # Whole-tree uncached input: (20-5) + (10-3) + (8-2) = 15 + 7 + 6 = 28
+    assert props["total_input_tokens"].to_pylist() == [[28]]
+    assert props["total_cache_read_tokens"].to_pylist() == [[10]]
+    assert props["total_output_tokens"].to_pylist() == [[9]]
+    assert props["total_cache_creation_tokens"].to_pylist() == [[3]]
+    assert props["total_thinking_tokens"].to_pylist() == [[4]]
+    # Main snapshot preserved separately under main_total_*
+    assert props["main_total_input_tokens"].to_pylist() == [[15]]
+    assert props["main_total_cache_read_tokens"].to_pylist() == [[5]]
+    assert props["main_total_output_tokens"].to_pylist() == [[4]]
+
+
+def test_codex_forked_legacy_token_count_not_double_counted(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
+    """A forked child replaying legacy token_count records does not double-count parent turns."""
+    home: Path = rollout_builder.path.parents[3]
+    rollout_builder.meta("main")
+    rollout_builder.add("event_msg", type="task_started", turn_id="t1")
+    rollout_builder.add("event_msg", type="token_count", info={"last_token_usage": {"input_tokens": 20, "cached_input_tokens": 5, "output_tokens": 4}})
+    forked: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-forked-legacy.jsonl", index=10)
+    forked.meta("forked", parent_thread_id="main", forked_from_id="main")
+    forked.add("event_msg", type="task_started", turn_id="t1")
+    forked.add("event_msg", type="token_count", info={"last_token_usage": {"input_tokens": 20, "cached_input_tokens": 5, "output_tokens": 4}})
+    forked.add("event_msg", type="task_started", turn_id="t2")
+    forked.add("event_msg", type="token_count", info={"last_token_usage": {"input_tokens": 10, "cached_input_tokens": 2, "output_tokens": 3}})
+    entities = read_entities(write_session_rrd(parse_rollout(rollout_builder.path), tmp_path / "fork-legacy.rrd").path)
+    props = entities["/__properties/session"]
+    assert props["total_input_tokens"].to_pylist() == [[23]]
+    assert props["total_cache_read_tokens"].to_pylist() == [[7]]
+    assert props["total_output_tokens"].to_pylist() == [[7]]
 
 
 def test_project_filter_uses_codex_working_directory(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
