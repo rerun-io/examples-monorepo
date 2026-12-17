@@ -264,6 +264,15 @@ pub fn log_splats_raw_gaussian_at(
     scene: &Scene<'_>,
     is_static: bool,
 ) -> Result<()> {
+    log_raw_entity(rec, scene, is_static, MAP_ENTITY)
+}
+
+pub(crate) fn log_raw_entity(
+    rec: &RecordingStream,
+    scene: &Scene<'_>,
+    is_static: bool,
+    entity: &str,
+) -> Result<()> {
     let mut rows = gaussian_rows(scene, 0..scene.means.len());
     if scene.degree > 0 {
         rows = rows
@@ -275,9 +284,9 @@ pub fn log_splats_raw_gaussian_at(
             }));
     }
     if is_static {
-        rec.log_static(MAP_ENTITY, &rows)?;
+        rec.log_static(entity, &rows)?;
     } else {
-        rec.log(MAP_ENTITY, &rows)?;
+        rec.log(entity, &rows)?;
     }
     Ok(())
 }
@@ -287,6 +296,15 @@ pub fn log_splats_sog(rec: &RecordingStream, scene: &Scene<'_>) -> Result<()> {
 }
 
 pub fn log_splats_sog_at(rec: &RecordingStream, scene: &Scene<'_>, is_static: bool) -> Result<()> {
+    log_sog_entity(rec, scene, is_static, MAP_ENTITY)
+}
+
+pub(crate) fn log_sog_entity(
+    rec: &RecordingStream,
+    scene: &Scene<'_>,
+    is_static: bool,
+    entity: &str,
+) -> Result<()> {
     use rerun::external::arrow::array::{StringArray, UInt8Array};
     use rerun::{AsComponents, ComponentDescriptor, ComponentIdentifier, SerializedComponentBatch};
     use std::sync::Arc;
@@ -316,7 +334,7 @@ pub fn log_splats_sog_at(rec: &RecordingStream, scene: &Scene<'_>, is_static: bo
             array: Arc::new(UInt8Array::from(bytes)),
         });
     }
-    rec.log_serialized_batches(MAP_ENTITY, is_static, batches)?;
+    rec.log_serialized_batches(entity, is_static, batches)?;
     Ok(())
 }
 
