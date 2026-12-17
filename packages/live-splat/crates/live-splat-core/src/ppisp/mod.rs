@@ -599,19 +599,25 @@ impl PpispModel {
     /// Applies learned camera-fixed `V_c * W` and `CRF_c`; if `--ppisp-controller` is enabled
     /// and trained, predicts per-frame `(exposure, CCM)` from rendered radiance alone.
     pub fn eval_render_aligned(&self, render_rgb: Tensor<3>) -> Tensor<3> {
+        self.eval_render_at(render_rgb, glam::vec2(self.cx_px, self.cy_px))
+    }
+
+    pub(crate) fn eval_render_at(&self, render_rgb: Tensor<3>, center: glam::Vec2) -> Tensor<3> {
         let [h, w, _] = render_rgb.dims();
         let mut rgb = render_rgb.without_autodiff();
         let inner = rgb.device();
         let cache = match &self.spatial {
-            Some(c) if c.h == h && c.w == w => c.clone(),
+            Some(c) if c.h == h && c.w == w && (self.cx_px, self.cy_px) == (center.x, center.y) => {
+                c.clone()
+            }
             _ => {
-                let cx = if self.cx_px > 0.0 {
-                    self.cx_px
+                let cx = if center.x > 0.0 {
+                    center.x
                 } else {
                     w as f32 * 0.5
                 };
-                let cy = if self.cy_px > 0.0 {
-                    self.cy_px
+                let cy = if center.y > 0.0 {
+                    center.y
                 } else {
                     h as f32 * 0.5
                 };
