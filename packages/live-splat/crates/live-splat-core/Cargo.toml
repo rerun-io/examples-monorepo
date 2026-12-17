@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bytemuck.workspace = true
 brush-dataset.workspace = true
 brush-loss.workspace = true
 brush-process.workspace = true
@@ -36,4 +37,3 @@ wgpu.workspace = true
 
 [dev-dependencies]
 brush-sort.workspace = true
-bytemuck.workspace = true
