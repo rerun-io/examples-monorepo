@@ -1,17 +1,31 @@
+//! Unified pose-divergence recovery and 4-DoF gravity-preserving world-frame re-anchoring for
+//! mono and multi-camera rigs.
+
 use super::boundary::{
     Divergence, DivergenceLimits, VioPose, VioResult, VioStatus, pose_from_xyzw, pose_to_xyzw,
 };
+use crate::config::VioConfig;
+use crate::estimator::FrameStats;
 use crate::lie::{Se3, So3};
+use kornia_staging_algebra::Scalar;
 use kornia_staging_slam::init::inertial::ImuSample;
 use nalgebra::Vector3;
 use std::collections::VecDeque;
 
+/// Rolling IMU observation horizon (0.5 s = 15 frames at 30 Hz): shared by shock/quiet
+/// classification, stationary gyro-bias estimation, and sustained moving visual-loss confirmation
+/// (long enough to ride out brief motion blur while resetting before open-loop IMU drifts meters).
 const WINDOW_NS: i64 = 500_000_000;
+/// Stationary accelerometer noise std ceiling (m/s^2) for handheld quiet-IMU drift-hold.
 const QUIET_ACCEL_STD: f64 = 0.15;
+/// Impact/drop shock threshold (~0.3 g) in rolling accelerometer magnitude std.
 const SHOCK_ACCEL_STD: f64 = 3.0;
+/// Gyro RMS threshold (~17 deg/s, well above stationary sway < 0.1 rad/s) confirming active
+/// rotation during visual loss so staring at a blank wall while still never triggers a reset.
 const MOVING_GYRO_RMS: f64 = 0.3;
+/// Accelerometer magnitude std threshold (~0.15 g, half of `SHOCK_ACCEL_STD`) confirming active
+/// body acceleration during visual loss.
 const MOVING_ACCEL_STD: f64 = 1.5;
-const VISUAL_LOSS_RESET_NS: i64 = 500_000_000;
 
 /// 4-DoF gravity-preserving alignment (`R_z(delta_yaw)` + translation) from a newly initialized
 /// local VIO epoch (`raw_pose`) into the previous world frame (`last_world`).
@@ -77,33 +91,156 @@ impl Motion {
     }
 }
 
-/// A reset discards the local estimator, but the replay keeps one world frame.
+/// Shared 4-DoF epoch re-anchoring state: tracks the previous raw pose in the active estimator
+/// epoch (`last`), the last trusted world pose (`last_world`), and the rigid `world_from_local`
+/// alignment applied after a reset.
 #[derive(Debug, Default)]
-pub struct MonoRecovery {
-    limits: DivergenceLimits,
+struct Reanchor {
     last: Option<VioPose>,
     last_world: Option<Se3<f64>>,
     align: Option<Se3<f64>>,
-    imu: VecDeque<ImuSample>,
-    hold: Option<[f64; 3]>,
-    shock_until: Option<i64>,
-    pub resets: Vec<(i64, Divergence)>,
 }
 
-impl MonoRecovery {
-    pub fn for_config(config: &crate::config::VioConfig) -> Self {
-        Self {
-            // Walking with a phone allows much less speed and residual sensor bias than general rigs.
-            limits: if config.vio_handheld {
-                DivergenceLimits::handheld()
-            } else {
-                DivergenceLimits::default()
-            },
-            ..Default::default()
+impl Reanchor {
+    fn begin_epoch(&mut self) {
+        self.last = None;
+    }
+
+    fn apply(&mut self, pose: &mut VioPose, raw_pose: Se3<f64>) {
+        if self.last.is_none() {
+            self.align = self
+                .last_world
+                .map(|last| align_gravity_up(&last, &raw_pose));
+        }
+        self.last = Some(*pose);
+        if let Some(transform) = self.align {
+            pose.world_from_rig = pose_to_xyzw(&(transform * raw_pose));
+            pose.velocity = (transform.rotation * Vector3::from(pose.velocity)).into();
         }
     }
 
+    fn commit_world(&mut self, pose: &VioPose, trusted: bool) {
+        if trusted {
+            self.last_world = pose_from_xyzw(&pose.world_from_rig);
+        }
+    }
+
+    fn world_from_local(&self) -> Se3<f64> {
+        self.align.unwrap_or_else(Se3::identity)
+    }
+}
+
+#[derive(Debug)]
+enum RecoveryRule {
+    /// Pass-through: no divergence checks, no resets.
+    None,
+    /// Mono/handheld recovery: shock pose suppression and quiet-IMU stationary drift hold.
+    Mono {
+        hold: Option<[f64; 3]>,
+        shock_until: Option<i64>,
+    },
+    /// Multi-camera rig recovery: sustained moving visual-loss reset (`WINDOW_NS` = 0.5 s) and
+    /// shock-aware `last_world` anchor gating so non-resetting sequences pass through untouched.
+    Rig { visual_loss_since: Option<i64> },
+}
+
+/// Unified pose-divergence recovery shared by mono and multi-camera rigs across live and replay.
+///
+/// A reset discards the local estimator while preserving one gravity-aligned world frame via
+/// 4-DoF re-anchoring (translation + yaw around world `+Z`).
+#[derive(Debug)]
+pub struct Recovery {
+    limits: Option<DivergenceLimits>,
+    reanchor: Reanchor,
+    imu: VecDeque<ImuSample>,
+    rule: RecoveryRule,
+    pub resets: Vec<(i64, Divergence)>,
+}
+
+impl Default for Recovery {
+    fn default() -> Self {
+        Self::rig_with_limits(DivergenceLimits::default())
+    }
+}
+
+impl Recovery {
+    /// Pass-through recovery with no divergence checks or resets.
+    pub fn none() -> Self {
+        Self {
+            limits: None,
+            reanchor: Reanchor::default(),
+            imu: VecDeque::new(),
+            rule: RecoveryRule::None,
+            resets: Vec::new(),
+        }
+    }
+
+    /// Canonical recovery policy for a rig: mono rigs use [`Self::mono`], multi-camera rigs use
+    /// [`Self::rig`].
+    pub fn for_rig(config: &VioConfig, num_cameras: usize) -> Self {
+        if num_cameras == 1 {
+            Self::mono(config)
+        } else {
+            Self::rig(config)
+        }
+    }
+
+    /// Mono/handheld recovery (divergence + shock suppression + quiet-IMU hold).
+    pub fn mono(config: &VioConfig) -> Self {
+        Self {
+            // Walking with a phone allows much less speed and residual sensor bias than general rigs.
+            limits: Some(if config.vio_handheld {
+                DivergenceLimits::handheld()
+            } else {
+                DivergenceLimits::default()
+            }),
+            reanchor: Reanchor::default(),
+            imu: VecDeque::new(),
+            rule: RecoveryRule::Mono {
+                hold: None,
+                shock_until: None,
+            },
+            resets: Vec::new(),
+        }
+    }
+
+    /// Multi-camera rig recovery (divergence + sustained moving visual-loss reset).
+    pub fn rig(config: &VioConfig) -> Self {
+        let limits = if config.vio_handheld {
+            DivergenceLimits::handheld()
+        } else {
+            DivergenceLimits::default()
+        };
+        Self::rig_with_limits(limits)
+    }
+
+    /// Multi-camera rig recovery with explicit [`DivergenceLimits`].
+    pub fn rig_with_limits(limits: DivergenceLimits) -> Self {
+        Self {
+            limits: Some(limits),
+            reanchor: Reanchor::default(),
+            imu: VecDeque::new(),
+            rule: RecoveryRule::Rig {
+                visual_loss_since: None,
+            },
+            resets: Vec::new(),
+        }
+    }
+
+    /// Whether this recovery policy can trigger an estimator reset.
+    pub fn can_reset(&self) -> bool {
+        self.limits.is_some()
+    }
+
+    /// Whether this recovery policy uses mono handheld shock/hold rules.
+    pub fn is_mono(&self) -> bool {
+        matches!(self.rule, RecoveryRule::Mono { .. })
+    }
+
     pub fn push_imu(&mut self, t: i64, g: [f64; 3], a: [f64; 3]) {
+        if matches!(self.rule, RecoveryRule::None) {
+            return;
+        }
         self.imu.push_back(ImuSample {
             t_ns: t,
             gyro: g.into(),
@@ -116,162 +253,36 @@ impl MonoRecovery {
     }
 
     pub fn world_from_local(&self) -> Se3<f64> {
-        self.align.unwrap_or_else(Se3::identity)
+        self.reanchor.world_from_local()
     }
 
     pub fn on_external_reset(&mut self) {
-        self.last = None;
-        self.hold = None;
-    }
-
-    pub fn inspect(&mut self, result: &mut VioResult) -> Option<Divergence> {
-        let pose = result.pose.as_mut()?;
-        let t = result.t_ns;
-        let raw_pose = match pose.divergence(self.last.as_ref(), &self.limits) {
-            Some(reason) => Err(reason),
-            None => pose_from_xyzw(&pose.world_from_rig).ok_or(Divergence::NonFinite),
-        };
-        let raw_pose = match raw_pose {
-            Ok(p) => p,
-            Err(reason) => {
-                // A restart discards the local jump reference but retains the published anchor.
-                self.last = None;
-                self.hold = None;
-                self.resets.push((t, reason));
-                result.pose = None;
-                result.status = VioStatus::NoVisualFeatures;
-                return Some(reason);
-            }
-        };
-        if self.last.is_none() {
-            self.align = self
-                .last_world
-                .map(|last| align_gravity_up(&last, &raw_pose));
-        }
-        self.last = Some(*pose);
-        if let Some(transform) = self.align {
-            pose.world_from_rig = pose_to_xyzw(&(transform * raw_pose));
-            pose.velocity = (transform.rotation * Vector3::from(pose.velocity)).into();
-        }
-        if let Some(motion) = Motion::recent(&self.imu, t).filter(|m| m.count >= 5) {
-            let (std, rate) = (motion.accel_std, motion.gyro_rms);
-            if std > SHOCK_ACCEL_STD {
-                self.shock_until = Some(t + WINDOW_NS);
-            }
-            if self.shock_until.is_some_and(|end| t < end) {
-                self.hold = None;
-                result.pose = None;
-                result.status = VioStatus::NoVisualFeatures;
-                return None;
-            }
-            // The IMU cannot distinguish a steady glide from rest; bound hidden motion to one half-second at onset speed.
-            const MOTION_MPS: f64 = 0.05;
-            let position = Vector3::from_row_slice(&pose.world_from_rig[..3]);
-            let moved = self.hold.is_some_and(|held| {
-                (position - Vector3::from(held)).norm() > MOTION_MPS * WINDOW_NS as f64 * 1e-9
-            });
-            if rate > 0.5 || std > 0.5 || moved || Vector3::from(pose.velocity).norm() > MOTION_MPS
-            {
-                self.hold = None;
-            } else if rate < 0.1 && std < QUIET_ACCEL_STD && self.hold.is_none() {
-                self.hold = Some(position.into());
-            }
-            if let Some(position) = self.hold {
-                pose.world_from_rig[..3].copy_from_slice(&position);
-                pose.velocity = [0.; 3];
-            }
-        }
-        self.last_world = pose_from_xyzw(&pose.world_from_rig);
-        None
-    }
-}
-
-/// Multi-camera rig recovery: divergence reset, sustained visual-loss reset while moving,
-/// and 4-DoF gravity-preserving world-frame re-anchoring across resets.
-///
-/// Until a reset triggers ([`DivergenceLimits`] or sustained visual loss >= 0.5 s while moving),
-/// poses pass through untouched so brief landing/footstep shocks never drop frames; meanwhile
-/// `last_world` only advances on visually-supported, non-shocked poses so a subsequent reset
-/// re-anchors cleanly from the last good world state.
-#[derive(Debug)]
-pub struct RigRecovery {
-    limits: DivergenceLimits,
-    last: Option<VioPose>,
-    last_world: Option<Se3<f64>>,
-    align: Option<Se3<f64>>,
-    imu: VecDeque<ImuSample>,
-    visual_loss_since: Option<i64>,
-    visual_loss_reset_ns: i64,
-    pub resets: Vec<(i64, Divergence)>,
-}
-
-impl Default for RigRecovery {
-    fn default() -> Self {
-        Self::with_limits(DivergenceLimits::default())
-    }
-}
-
-impl RigRecovery {
-    pub fn for_config(config: &crate::config::VioConfig) -> Self {
-        let limits = if config.vio_handheld {
-            DivergenceLimits::handheld()
-        } else {
-            DivergenceLimits::default()
-        };
-        Self::with_limits(limits)
-    }
-
-    pub fn with_limits(limits: DivergenceLimits) -> Self {
-        Self {
-            limits,
-            last: None,
-            last_world: None,
-            align: None,
-            imu: VecDeque::new(),
-            visual_loss_since: None,
-            visual_loss_reset_ns: VISUAL_LOSS_RESET_NS,
-            resets: Vec::new(),
-        }
-    }
-
-    pub fn world_from_local(&self) -> Se3<f64> {
-        self.align.unwrap_or_else(Se3::identity)
-    }
-
-    pub fn on_external_reset(&mut self) {
-        self.last = None;
-        self.visual_loss_since = None;
-    }
-
-    pub fn push_imu(&mut self, t: i64, g: [f64; 3], a: [f64; 3]) {
-        self.imu.push_back(ImuSample {
-            t_ns: t,
-            gyro: g.into(),
-            accel: a.into(),
-        });
-        while self.imu.front().is_some_and(|s| s.t_ns < t - 2 * WINDOW_NS) {
-            self.imu.pop_front();
+        self.reanchor.begin_epoch();
+        match &mut self.rule {
+            RecoveryRule::None => {}
+            RecoveryRule::Mono { hold, .. } => *hold = None,
+            RecoveryRule::Rig { visual_loss_since } => *visual_loss_since = None,
         }
     }
 
     fn trigger_reset(&mut self, result: &mut VioResult, reason: Divergence) -> Option<Divergence> {
-        self.last = None;
-        self.visual_loss_since = None;
+        // A restart discards the local jump reference but retains the published world anchor.
+        self.on_external_reset();
         self.resets.push((result.t_ns, reason));
         result.pose = None;
         result.status = VioStatus::NoVisualFeatures;
         Some(reason)
     }
 
-    pub fn inspect(
+    pub fn inspect<S: Scalar>(
         &mut self,
         result: &mut VioResult,
-        visually_supported: bool,
-        opt_started: bool,
+        stats: Option<&FrameStats<S>>,
     ) -> Option<Divergence> {
+        let limits = self.limits?;
         let pose = result.pose.as_mut()?;
         let t = result.t_ns;
-        let raw_pose = match pose.divergence(self.last.as_ref(), &self.limits) {
+        let raw_pose = match pose.divergence(self.reanchor.last.as_ref(), &limits) {
             Some(reason) => Err(reason),
             None => pose_from_xyzw(&pose.world_from_rig).ok_or(Divergence::NonFinite),
         };
@@ -279,38 +290,76 @@ impl RigRecovery {
             Ok(p) => p,
             Err(reason) => return self.trigger_reset(result, reason),
         };
+
         let motion = Motion::recent(&self.imu, t).filter(|m| m.count >= 5);
-        let moving = motion
-            .as_ref()
-            .is_some_and(|m| m.gyro_rms > MOVING_GYRO_RMS || m.accel_std > MOVING_ACCEL_STD);
-        let shocked = motion
-            .as_ref()
-            .is_some_and(|m| m.accel_std > SHOCK_ACCEL_STD);
+        let (visually_supported, opt_started) =
+            stats.map_or((false, false), |s| (s.visually_supported, s.opt_started));
 
-        if opt_started && !visually_supported {
-            if moving {
-                let since = *self.visual_loss_since.get_or_insert(t);
-                let lost_ns = t.saturating_sub(since);
-                if self.visual_loss_reset_ns > 0 && lost_ns >= self.visual_loss_reset_ns {
-                    return self.trigger_reset(result, Divergence::VisualLoss(lost_ns as f64 * 1e-9));
+        if let RecoveryRule::Rig { visual_loss_since } = &mut self.rule {
+            let moving = motion
+                .as_ref()
+                .is_some_and(|m| m.gyro_rms > MOVING_GYRO_RMS || m.accel_std > MOVING_ACCEL_STD);
+            if opt_started && !visually_supported {
+                if moving {
+                    let since = *visual_loss_since.get_or_insert(t);
+                    let lost_ns = t.saturating_sub(since);
+                    if lost_ns >= WINDOW_NS {
+                        return self
+                            .trigger_reset(result, Divergence::VisualLoss(lost_ns as f64 * 1e-9));
+                    }
                 }
+            } else {
+                *visual_loss_since = None;
             }
-        } else {
-            self.visual_loss_since = None;
         }
 
-        if self.last.is_none() {
-            self.align = self
-                .last_world
-                .map(|last| align_gravity_up(&last, &raw_pose));
-        }
-        self.last = Some(*pose);
-        if let Some(transform) = self.align {
-            pose.world_from_rig = pose_to_xyzw(&(transform * raw_pose));
-            pose.velocity = (transform.rotation * Vector3::from(pose.velocity)).into();
-        }
-        if (visually_supported || !opt_started) && !shocked {
-            self.last_world = pose_from_xyzw(&pose.world_from_rig);
+        self.reanchor.apply(pose, raw_pose);
+
+        match &mut self.rule {
+            RecoveryRule::None => {}
+            RecoveryRule::Mono { hold, shock_until } => {
+                if let Some(m) = motion {
+                    let (std, rate) = (m.accel_std, m.gyro_rms);
+                    if std > SHOCK_ACCEL_STD {
+                        *shock_until = Some(t + WINDOW_NS);
+                    }
+                    if shock_until.is_some_and(|end| t < end) {
+                        *hold = None;
+                        result.pose = None;
+                        result.status = VioStatus::NoVisualFeatures;
+                        return None;
+                    }
+                    // The IMU cannot distinguish a steady glide from rest; bound hidden motion to
+                    // one half-second at onset speed.
+                    const MOTION_MPS: f64 = 0.05;
+                    let position = Vector3::from_row_slice(&pose.world_from_rig[..3]);
+                    let moved = hold.is_some_and(|held| {
+                        (position - Vector3::from(held)).norm()
+                            > MOTION_MPS * WINDOW_NS as f64 * 1e-9
+                    });
+                    if rate > 0.5
+                        || std > 0.5
+                        || moved
+                        || Vector3::from(pose.velocity).norm() > MOTION_MPS
+                    {
+                        *hold = None;
+                    } else if rate < 0.1 && std < QUIET_ACCEL_STD && hold.is_none() {
+                        *hold = Some(position.into());
+                    }
+                    if let Some(position) = *hold {
+                        pose.world_from_rig[..3].copy_from_slice(&position);
+                        pose.velocity = [0.; 3];
+                    }
+                }
+                self.reanchor.commit_world(pose, true);
+            }
+            RecoveryRule::Rig { .. } => {
+                let shocked = motion
+                    .as_ref()
+                    .is_some_and(|m| m.accel_std > SHOCK_ACCEL_STD);
+                self.reanchor
+                    .commit_world(pose, (visually_supported || !opt_started) && !shocked);
+            }
         }
         None
     }
@@ -333,34 +382,38 @@ mod tests {
         }
     }
 
+    fn frame_stats(visually_supported: bool, opt_started: bool) -> FrameStats<f32> {
+        FrameStats::for_recovery_test(visually_supported, opt_started)
+    }
+
     #[test]
     fn a_handheld_restart_uses_the_last_physical_pose() {
-        let mut guard = MonoRecovery::for_config(&crate::config::VioConfig {
+        let mut guard = Recovery::mono(&VioConfig {
             vio_handheld: true,
             ..Default::default()
         });
-        assert_eq!(guard.inspect(&mut tracking(0, 1., 0., 0.)), None);
+        assert_eq!(guard.inspect::<f32>(&mut tracking(0, 1., 0., 0.), None), None);
         for i in 1..=10 {
             guard.push_imu(i * 10_000_000, [0.; 3], [0., 0., 20. * (i % 2) as f64]);
         }
         let mut withheld = tracking(100_000_000, 1.02, 0., 0.);
-        assert!(guard.inspect(&mut withheld).is_none() && withheld.pose.is_none());
+        assert!(guard.inspect::<f32>(&mut withheld, None).is_none() && withheld.pose.is_none());
         for (t_ns, speed, bias) in [(110_000_000, 0.1, 0.5), (120_000_000, 3., 0.)] {
             let mut bad = tracking(t_ns, 1.1, speed, bias);
-            assert!(guard.inspect(&mut bad).is_some() && bad.pose.is_none());
+            assert!(guard.inspect::<f32>(&mut bad, None).is_some() && bad.pose.is_none());
         }
         let mut recovered = tracking(2_000_000_000, 0., 0., 0.);
-        assert_eq!(guard.inspect(&mut recovered), None);
+        assert_eq!(guard.inspect::<f32>(&mut recovered, None), None);
         assert_eq!(recovered.pose.map(|p| p.world_from_rig[0]), Some(1.));
     }
 
     #[test]
     fn quiet_imu_does_not_hide_steady_translation() {
-        let mut guard = MonoRecovery::default();
+        let mut guard = Recovery::mono(&VioConfig::default());
         let mut report = |t_ns, x, speed| {
             guard.push_imu(t_ns, [0.; 3], [0., 0., 9.81]);
             let mut result = tracking(t_ns, x, speed, 0.);
-            assert_eq!(guard.inspect(&mut result), None);
+            assert_eq!(guard.inspect::<f32>(&mut result, None), None);
             result.pose.map(|p| p.world_from_rig[0])
         };
         for i in 0..=50 {
@@ -379,11 +432,11 @@ mod tests {
 
     #[test]
     fn recovery_anchors_a_new_world_at_the_last_good_pose() {
-        let mut guard = MonoRecovery::default();
+        let mut guard = Recovery::mono(&VioConfig::default());
         let mut report = |x| {
             let mut result = tracking(0, x, 0., 0.);
             (
-                guard.inspect(&mut result),
+                guard.inspect::<f32>(&mut result, None),
                 result.pose.map(|p| p.world_from_rig[0]),
             )
         };
@@ -401,27 +454,25 @@ mod tests {
             * So3::exp(&Vector3::new(0., pitch_lying, 0.));
         let last_world = Se3::new(r_old, Vector3::new(1.5, -0.5, 0.2));
 
-        // After standing up and resetting, the new estimator initializes upright with arbitrary yaw.
         let r_new = So3::exp(&Vector3::new(0., 0., -0.4));
         let raw_pose = Se3::new(r_new, Vector3::new(0.1, 0.2, 0.0));
 
         let align = align_gravity_up(&last_world, &raw_pose);
         let anchored = align * raw_pose;
 
-        // World position stays continuous.
         assert!((anchored.translation - last_world.translation).norm() < 1e-12);
-        // Gravity (local +Z) stays strictly aligned with world +Z (no 90 deg tilt).
         let world_up = anchored.rotation * Vector3::z();
-        assert!((world_up - Vector3::z()).norm() < 1e-12, "world_up={world_up:?}");
-        // World yaw matches the previous heading `yaw_old`.
+        assert!(
+            (world_up - Vector3::z()).norm() < 1e-12,
+            "world_up={world_up:?}"
+        );
         let forward = anchored.rotation * Vector3::x();
         assert!((forward.y.atan2(forward.x) - yaw_old).abs() < 1e-12);
     }
 
     #[test]
     fn rig_recovery_resets_on_moving_visual_loss_and_reanchors_upright() {
-        let mut guard = RigRecovery::default();
-        // Lying pose: pitched 90 deg forward, facing yaw=0.3, at x=2.0.
+        let mut guard = Recovery::default();
         let r_lying = So3::exp(&Vector3::new(0., 0., 0.3))
             * So3::exp(&Vector3::new(0., std::f64::consts::FRAC_PI_2, 0.));
         let mut init = VioResult {
@@ -434,7 +485,10 @@ mod tests {
                 accel_bias: [0.; 3],
             }),
         };
-        assert_eq!(guard.inspect(&mut init, true, true), None);
+        let supported = frame_stats(true, true);
+        let lost = frame_stats(false, true);
+        let unopt = frame_stats(false, false);
+        assert_eq!(guard.inspect(&mut init, Some(&supported)), None);
 
         // Stand-up shock + visual loss for 0.6 s -> triggers VisualLoss reset without poisoning
         // `last_world` (which stays anchored at x=2.0 from the last visually-supported lying pose).
@@ -447,7 +501,7 @@ mod tests {
                 [0.0, 0.0, 15.0 + (step % 2) as f64 * 8.0],
             );
             let mut res = tracking(t_ns, 2.0 + step as f64 * 0.005, 0.5, 0.0);
-            if let Some(reason) = guard.inspect(&mut res, false, true) {
+            if let Some(reason) = guard.inspect(&mut res, Some(&lost)) {
                 reset_reason = Some(reason);
                 assert!(res.pose.is_none());
                 break;
@@ -461,7 +515,7 @@ mod tests {
             guard.push_imu(t_recover - (9 - i) * 10_000_000, [0.; 3], [0., 0., 9.81]);
         }
         let mut recovered = tracking(t_recover, 0.0, 0.0, 0.0);
-        assert_eq!(guard.inspect(&mut recovered, false, false), None);
+        assert_eq!(guard.inspect(&mut recovered, Some(&unopt)), None);
         let Some(pose) = recovered.pose else {
             panic!("re-anchored pose must be published");
         };
@@ -474,25 +528,30 @@ mod tests {
 
     #[test]
     fn rig_recovery_passes_through_visually_supported_footstep_shocks() {
-        let mut guard = RigRecovery::default();
+        let mut guard = Recovery::default();
         for i in 1..=10 {
             guard.push_imu(i * 10_000_000, [0.; 3], [0., 0., 20. * (i % 2) as f64]);
         }
         let mut res = tracking(100_000_000, 0.42, 0.5, 0.0);
-        assert_eq!(guard.inspect(&mut res, true, true), None);
+        assert_eq!(guard.inspect(&mut res, Some(&frame_stats(true, true))), None);
         assert_eq!(res.pose.map(|p| p.world_from_rig[0]), Some(0.42));
     }
 
     #[test]
     fn rig_recovery_does_not_withhold_brief_visual_dip_even_on_shock() {
-        let mut guard = RigRecovery::default();
-        // Brief landing / footstep shock + temporary visual dip (< VISUAL_LOSS_RESET_NS) must pass
-        // through without dropping frames so non-resetting sequences stay byte-identical.
+        let mut guard = Recovery::default();
         for i in 1..=10 {
-            guard.push_imu(i * 10_000_000, [0.0, 0.0, 1.0], [0.0, 0.0, 9.81 + 10.0 * (i % 2) as f64]);
+            guard.push_imu(
+                i * 10_000_000,
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 9.81 + 10.0 * (i % 2) as f64],
+            );
         }
         let mut res = tracking(100_000_000, 0.25, 0.4, 0.0);
-        assert_eq!(guard.inspect(&mut res, false, true), None);
+        assert_eq!(
+            guard.inspect(&mut res, Some(&frame_stats(false, true))),
+            None
+        );
         assert_eq!(res.pose.map(|p| p.world_from_rig[0]), Some(0.25));
     }
 }

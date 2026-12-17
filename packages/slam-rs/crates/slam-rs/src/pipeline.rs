@@ -19,7 +19,7 @@ pub use boundary::{
 };
 pub use lane::FrontendLane;
 use lane::build_frontend;
-pub use recovery::{MonoRecovery, RigRecovery};
+pub use recovery::Recovery;
 #[cfg(feature = "backend")]
 pub(crate) use recovery::align_gravity_up;
 pub use rolling_shutter::RollingShutter;
@@ -136,7 +136,6 @@ struct VioInputs {
     calibration: calib::Calibration<f64>,
     options: frontend::flow::FrontendOptions,
     backend: Backend,
-    calm_init: bool,
 }
 
 pub use lag::OverlapTimings;
@@ -209,7 +208,6 @@ impl<S: Scalar> Vio<S> {
             calibration: calibration.clone(),
             options,
             backend,
-            calm_init: false,
         });
         let camera_count: usize = calibration.t_i_c.len();
         let half: bool = !calibration.resolution.is_empty()
@@ -339,26 +337,14 @@ impl<S: Scalar> Vio<S> {
     ///
     /// # Errors
     /// As [`Self::with_backend`] with the same inputs.
-    /// Enable calm-window gravity initialization and initial roll/pitch + accel-bias priors on
-    /// the estimator (preserved across [`Self::reset`]). Called automatically when an enabled
-    /// [`crate::live::InitGate`] is attached.
-    pub fn enable_calm_init(&mut self) {
-        self.inputs.calm_init = true;
-        self.estimator.enable_calm_init();
-    }
-
     pub fn reset(&mut self) -> Result<(), VioError> {
         let VioInputs {
             config,
             calibration,
             options,
             backend,
-            calm_init,
         } = (*self.inputs).clone();
         *self = Self::with_backend(config, calibration, options, backend)?;
-        if calm_init {
-            self.enable_calm_init();
-        }
         Ok(())
     }
 

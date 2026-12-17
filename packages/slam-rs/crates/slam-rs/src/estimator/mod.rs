@@ -126,17 +126,34 @@ fn lm_converged<S: Scalar>(f_diff: S, step_norminf: S) -> bool {
         || step_norminf < S::from_literal(optimize::STEP_TOLERANCE)
 }
 
-/// `SqrtKeypointVioEstimator<Scalar>`.
-/// Pre-init accelerometer averaging span used by [`SqrtKeypointVio::enable_calm_init`].
-const CALM_INIT_ACCEL_WINDOW_NS: i64 = 200_000_000;
-/// Square-root roll/pitch prior weight (`sigma = 0.01 rad ≈ 0.57 deg`) on the initial state when
-/// initialized from a calm IMU window, preventing early unexcited BA solves from tilting gravity.
-const CALM_INIT_RP_SQRT_WEIGHT: f64 = 100.0;
-/// Minimum square-root accel-bias prior weight (`sigma = 0.01 m/s^2`) on the initial state when
-/// initialized from a calm IMU window, breaking the `(roll/pitch <-> accel_bias)` nullspace
-/// during footsteps or shocks before yaw rotation makes `ba` independently observable.
-const CALM_INIT_BA_SQRT_WEIGHT: f64 = 100.0;
+/// Tangent-space block offsets inside the 15-DoF `PoseVelBiasState` marginalization prior.
+const POS_IDX: usize = 0;
+const ROT_X_IDX: usize = 3;
+const ROT_Y_IDX: usize = 4;
+const ROT_Z_IDX: usize = 5;
+const BG_IDX: usize = 9;
+const BA_IDX: usize = 12;
 
+/// Upper bound on the pre-init accelerometer averaging window (0.2 s), coupled to
+/// `VioConfig::vio_init_min_calm_ms` (`window <= min_calm_ns` whenever a calm span is configured).
+const MAX_CALM_INIT_ACCEL_WINDOW_NS: i64 = 200_000_000;
+/// Residual vibration/settling floor (~0.01 g) combined in quadrature with calibrated white accel
+/// noise when deriving the calm-init roll/pitch tilt prior sigma.
+const CALM_INIT_ACCEL_FLOOR_MS2: f64 = 0.10;
+/// Early unexcited horizon (25 s) over which calibrated `accel_bias_std` random walk is integrated
+/// to bound initial accel-bias uncertainty on state 0 during calm initialization.
+const CALM_INIT_BA_HORIZON_S: f64 = 25.0;
+/// Minimum initial accel-bias sigma floor (`0.01 m/s^2`) so tiny synthetic bias-walk parameters do
+/// not over-constrain real static sensor bias.
+const CALM_INIT_BA_MIN_SIGMA_MS2: f64 = 0.01;
+
+fn raise_prior_diag<S: Scalar>(h: &mut DMatrix<S>, idx: usize, sqrt_w: S) {
+    if h[(idx, idx)] < sqrt_w {
+        h[(idx, idx)] = sqrt_w;
+    }
+}
+
+/// `SqrtKeypointVioEstimator<Scalar>`.
 #[derive(Debug, Clone)]
 pub struct SqrtKeypointVio<S: Scalar> {
     /// The sliding window: `frame_states`, `frame_poses`, `lmdb` and the
@@ -206,9 +223,9 @@ pub struct SqrtKeypointVio<S: Scalar> {
     /// A first state solved elsewhere (the inertial bootstrap); `None` keeps
     /// the stereo start. See [`Self::with_initial_state`].
     initial_state: Option<InitialState<S>>,
-    /// Average pre-init accelerometer samples and softly anchor initial roll/pitch + accel bias
-    /// when an [`crate::live::InitGate`] confirms stillness before initialization.
-    calm_init: bool,
+    /// Pre-init accelerometer averaging span in nanoseconds (`0` disables averaging and uses the
+    /// single boundary sample); derived from `VioConfig` so every rig shares the same policy.
+    calm_init_accel_window_ns: i64,
 
     /// `imu_data_queue`, unbounded here: Offline mode
     /// never drops a sample and never blocks (D17, D24).
@@ -372,6 +389,10 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
         let obs_std_dev: S = S::from_literal(config.vio_obs_std_dev);
         let huber_thresh: S = S::from_literal(config.vio_obs_huber_thresh);
+        let inv_sqrt3: S = S::from_literal(1.0 / 3.0_f64.sqrt());
+        let accel_noise_rms: S = calibration.accel_noise_std.norm() * inv_sqrt3;
+        let accel_bias_rms: S = calibration.accel_bias_std.norm() * inv_sqrt3;
+        let gravity_s: S = S::from_literal(calibration.gravity_ms2.max(1.0));
         let ba: BundleAdjustmentBase<S> =
             BundleAdjustmentBase::new(calibration, obs_std_dev, huber_thresh)?;
 
@@ -392,11 +413,40 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             (ba_weight_sqrt, bg_weight_sqrt)
         };
         for i in 0..3 {
-            marg_data.h[(i, i)] = pose_weight_sqrt;
-            marg_data.h[(9 + i, 9 + i)] = gyro;
-            marg_data.h[(12 + i, 12 + i)] = accel;
+            marg_data.h[(POS_IDX + i, POS_IDX + i)] = pose_weight_sqrt;
+            marg_data.h[(BG_IDX + i, BG_IDX + i)] = gyro;
+            marg_data.h[(BA_IDX + i, BA_IDX + i)] = accel;
         }
-        marg_data.h[(5, 5)] = pose_weight_sqrt;
+        marg_data.h[(ROT_Z_IDX, ROT_Z_IDX)] = pose_weight_sqrt;
+
+        let calm_init_accel_window_ns = if config.init_gate_enabled() {
+            let min_calm_ns = config.init_min_calm_ns();
+            if min_calm_ns > 0 {
+                min_calm_ns.min(MAX_CALM_INIT_ACCEL_WINDOW_NS)
+            } else {
+                MAX_CALM_INIT_ACCEL_WINDOW_NS
+            }
+        } else {
+            0
+        };
+        if calm_init_accel_window_ns > 0 {
+            let win_s: S = S::from_literal((calm_init_accel_window_ns as f64) * 1e-9);
+            let floor_a: S = S::from_literal(CALM_INIT_ACCEL_FLOOR_MS2);
+            let sigma_a: S = (accel_noise_rms / win_s.sqrt()).hypot(floor_a);
+            let sigma_rp: S =
+                (sigma_a / gravity_s).clamp(S::from_literal(0.005), S::from_literal(0.05));
+            let rp_sqrt: S = S::one() / sigma_rp;
+            raise_prior_diag(&mut marg_data.h, ROT_X_IDX, rp_sqrt);
+            raise_prior_diag(&mut marg_data.h, ROT_Y_IDX, rp_sqrt);
+
+            let horizon_sqrt: S = S::from_literal(CALM_INIT_BA_HORIZON_S.sqrt());
+            let min_ba_sigma: S = S::from_literal(CALM_INIT_BA_MIN_SIGMA_MS2);
+            let sigma_ba: S = (accel_bias_rms * horizon_sqrt).max(min_ba_sigma);
+            let ba_sqrt: S = S::one() / sigma_ba;
+            for i in 0..3 {
+                raise_prior_diag(&mut marg_data.h, BA_IDX + i, ba_sqrt);
+            }
+        }
 
         Ok(Self {
             ba,
@@ -433,7 +483,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             initial_bias_gyro: Vector3::zeros(),
             initial_bias_accel: Vector3::zeros(),
             initial_state: None,
-            calm_init: false,
+            calm_init_accel_window_ns,
             imu_queue: VecDeque::new(),
             pending: None,
             newest_imu_t_ns: None,
@@ -494,30 +544,6 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     /// Whether the window has a state (`initialized`).
     pub fn is_initialized(&self) -> bool {
         self.initialized
-    }
-
-    /// Stabilize gravity initialization after a verified calm IMU window: average pre-init
-    /// accelerometer samples over [`CALM_INIT_ACCEL_WINDOW_NS`] instead of trusting a single raw
-    /// sample, and add soft initial roll/pitch + accel-bias priors on state 0 so early BA solves
-    /// and footsteps before yaw excitation cannot drive the `(roll/pitch <-> accel_bias)`
-    /// nullspace.
-    pub fn enable_calm_init(&mut self) {
-        self.calm_init = true;
-        if !self.initialized {
-            let rp_sqrt: S = S::from_literal(CALM_INIT_RP_SQRT_WEIGHT);
-            let ba_sqrt: S = S::from_literal(CALM_INIT_BA_SQRT_WEIGHT);
-            if self.marg_data.h[(3, 3)] < rp_sqrt {
-                self.marg_data.h[(3, 3)] = rp_sqrt;
-            }
-            if self.marg_data.h[(4, 4)] < rp_sqrt {
-                self.marg_data.h[(4, 4)] = rp_sqrt;
-            }
-            for i in 0..3 {
-                if self.marg_data.h[(12 + i, 12 + i)] < ba_sqrt {
-                    self.marg_data.h[(12 + i, 12 + i)] = ba_sqrt;
-                }
-            }
-        }
     }
 
     /// `get_t_ns()`, the newest state's timestamp.
@@ -673,21 +699,28 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             // want one either — the coverage test above found a sample
             // strictly past the frameset and `push_imu` keeps the queue
             // ordered, so the skip stops on a sample at or after it.
-            let accel_win_start = frame.t_ns.saturating_sub(CALM_INIT_ACCEL_WINDOW_NS);
+            // Average pre-init samples within `calm_init_accel_window_ns` (plus the boundary
+            // sample at or after `frame.t_ns`). When no pre-frame sample falls inside the window
+            // (e.g. startup on frame 0 with 1 sample, or when the init gate is disabled so the
+            // window is 0), this reduces to the single boundary sample.
+            let accel_win_start = if self.calm_init_accel_window_ns > 0 {
+                frame.t_ns.saturating_sub(self.calm_init_accel_window_ns)
+            } else {
+                i64::MAX
+            };
             let mut accel_sum: Vector3<S> = Vector3::zeros();
             let mut accel_count: usize = 0;
             let accel: Vector3<S> = loop {
                 match self.pending {
                     Some((t_ns, _, accel)) if t_ns >= frame.t_ns => {
-                        if self.calm_init && accel_count > 0 {
-                            accel_sum += accel;
-                            accel_count += 1;
-                            break accel_sum / S::from_literal(accel_count as f64);
-                        }
-                        break accel;
+                        break if accel_count > 0 {
+                            (accel_sum + accel) / S::from_literal((accel_count + 1) as f64)
+                        } else {
+                            accel
+                        };
                     }
                     Some((t_ns, _, accel)) => {
-                        if self.calm_init && t_ns >= accel_win_start {
+                        if t_ns >= accel_win_start {
                             accel_sum += accel;
                             accel_count += 1;
                         }

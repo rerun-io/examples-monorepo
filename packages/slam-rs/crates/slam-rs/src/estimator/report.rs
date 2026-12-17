@@ -132,3 +132,31 @@ pub struct FrameStats<S: Scalar> {
     /// [`SqrtKeypointVio::finish_deferred_keyframe`] reports the rest.
     pub keyframe_deferred: bool,
 }
+
+#[cfg(test)]
+impl<S: Scalar> FrameStats<S> {
+    pub(crate) fn for_recovery_test(visually_supported: bool, opt_started: bool) -> Self {
+        Self {
+            t_ns: 0,
+            connected: Vec::new(),
+            unconnected: Vec::new(),
+            took_keyframe: false,
+            keyframe_vote: false,
+            frames_after_kf: 0,
+            num_points_added: 0,
+            kf_ids: Vec::new(),
+            ltkfs: Vec::new(),
+            num_landmarks: 0,
+            num_observations: 0,
+            num_lost_landmarks: 0,
+            opt_started,
+            visually_supported,
+            lm: Vec::new(),
+            termination: LmTermination::NotStarted,
+            marginalization: None,
+            frame_update: FrameUpdateOutcome::NotAttempted,
+            timings: StageTimings::default(),
+            keyframe_deferred: false,
+        }
+    }
+}

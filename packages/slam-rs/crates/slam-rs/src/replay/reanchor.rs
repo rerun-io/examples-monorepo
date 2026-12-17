@@ -1,14 +1,17 @@
-//! Published replay trajectory guard and mono-epoch re-anchoring.
+//! Published replay trajectory guard and recovery-epoch re-anchoring.
+
+use kornia_staging_algebra::Scalar;
 
 #[cfg(feature = "backend")]
 use crate::backend::MapResult;
-use crate::live::GuardPolicy;
-use crate::{Divergence, VioResult};
+use crate::estimator::FrameStats;
+use crate::live::GuardCore;
+use crate::{Divergence, Vio, VioError, VioResult};
 
 /// Published (recovery-filtered) replay trajectory poses `(t_ns, [tx, ty, tz, qx, qy, qz, qw])`.
 ///
 /// Distinct from `&[(i64, [f64; 7])]` so callers cannot accidentally pass a
-/// `MonoRecovery`-filtered trajectory directly to [`crate::backend::MapResult::reanchor`];
+/// recovery-filtered trajectory directly to [`crate::backend::MapResult::reanchor`];
 /// use [`super::ReplayRun::reanchor`] instead.
 #[cfg_attr(
     feature = "backend",
@@ -84,25 +87,24 @@ pub enum ReplayAnchorError {
     },
 }
 
-/// Estimator-frame bookkeeping for the active mono `Vio` epoch.
+/// Estimator-frame bookkeeping for the active `Vio` recovery epoch (mono or multi-camera).
 ///
-/// `MonoRecovery` filters and transforms [`super::ReplayRun::published`] after `Vio` has already
-/// tracked a frame and submitted any keyframe stamp to `MapBackend` (withholding
-/// poses during IMU shocks without resetting `Vio`, clamping stationary
-/// translations, or resetting `Vio` into a new world frame). Re-anchoring must
-/// compute `T_opt · T_raw⁻¹` against the active `Vio` epoch's unmodified
-/// estimator poses so every map keyframe has its raw pose in the map's world
+/// [`crate::Recovery`] filters and transforms [`super::ReplayRun::published`] after `Vio` has
+/// already tracked a frame and submitted any keyframe stamp to `MapBackend` (withholding poses
+/// during IMU shocks without resetting `Vio`, clamping stationary translations, or resetting `Vio`
+/// into a new world frame). Re-anchoring must compute `T_opt · T_raw⁻¹` against the active `Vio`
+/// epoch's unmodified estimator poses so every map keyframe has its raw pose in the map's world
 /// frame, then apply the resulting rigid corrections onto [`super::ReplayRun::published`].
 #[cfg(feature = "backend")]
 #[derive(Debug, Default)]
-pub(super) struct MonoReanchorEpoch {
+pub(super) struct RecoveryReanchorEpoch {
     estimator_raw: Vec<(i64, [f64; 7])>,
     raw_start: usize,
     anchor: Option<crate::lie::Se3<f64>>,
 }
 
 #[cfg(feature = "backend")]
-impl MonoReanchorEpoch {
+impl RecoveryReanchorEpoch {
     fn reset(&mut self, raw_start: usize, anchor: Option<crate::lie::Se3<f64>>) {
         self.estimator_raw.clear();
         self.raw_start = raw_start;
@@ -197,12 +199,13 @@ impl MonoReanchorEpoch {
 
 /// Re-anchors a replay's published trajectory ([`super::ReplayRun::published`]) onto its final map.
 ///
-/// Stereo and multi-camera runs delegate directly to [`crate::backend::MapResult::reanchor`];
-/// mono runs re-anchor through the active `Vio` epoch's unmodified estimator poses.
+/// When recovery is enabled, re-anchors through the active `Vio` epoch's unmodified estimator poses
+/// (handling both mono and multi-camera resets); otherwise delegates directly to
+/// [`crate::backend::MapResult::reanchor`].
 #[cfg(feature = "backend")]
 #[derive(Debug, Default)]
 pub(super) struct ReplayAnchor {
-    mono_epoch: Option<MonoReanchorEpoch>,
+    recovery_epoch: Option<RecoveryReanchorEpoch>,
 }
 
 #[cfg(feature = "backend")]
@@ -212,67 +215,71 @@ impl ReplayAnchor {
         published: &PublishedPoses,
         map: &MapResult,
     ) -> Result<Vec<[f64; 7]>, ReplayAnchorError> {
-        match &self.mono_epoch {
+        match &self.recovery_epoch {
             None => Ok(map.reanchor(published.as_slice())?),
             Some(epoch) => epoch.reanchor(published.as_slice(), map),
         }
     }
 }
 
-/// Owns the shared [`GuardPolicy`], the optional re-anchor epoch, and published pose rows so the
-/// replay loop and final flush share one publishing path with [`crate::live::GuardedVio`].
+/// Owns the shared [`GuardCore`] (`Recovery` + `InitGate`), the optional recovery re-anchor epoch,
+/// and published pose rows so the replay loop and final flush share one guard + publishing path
+/// with [`crate::live::GuardedVio`].
 pub(super) struct PosePublisher {
-    policy: GuardPolicy,
+    guard: GuardCore,
     #[cfg(feature = "backend")]
-    mono_epoch: Option<MonoReanchorEpoch>,
+    recovery_epoch: Option<RecoveryReanchorEpoch>,
     raw: Vec<(i64, [f64; 7])>,
 }
 
 impl PosePublisher {
     pub(super) fn new(
-        policy: GuardPolicy,
+        guard: GuardCore,
         #[cfg(feature = "backend")] backend_enabled: bool,
         capacity: usize,
     ) -> Self {
         #[cfg(feature = "backend")]
-        let mono_epoch = (!matches!(policy, GuardPolicy::None) && backend_enabled)
-            .then(MonoReanchorEpoch::default);
+        let recovery_epoch =
+            (guard.can_reset() && backend_enabled).then(RecoveryReanchorEpoch::default);
         Self {
-            policy,
+            guard,
             #[cfg(feature = "backend")]
-            mono_epoch,
+            recovery_epoch,
             raw: Vec::with_capacity(capacity),
         }
     }
 
     pub(super) fn push_imu(&mut self, t_ns: i64, gyro: [f64; 3], accel: [f64; 3]) {
-        self.policy.push_imu(t_ns, gyro, accel);
+        self.guard.push_imu(t_ns, gyro, accel);
     }
 
-    pub(super) fn has_mono_recovery(&self) -> bool {
-        matches!(self.policy, GuardPolicy::Mono(_))
+    pub(super) fn can_reset(&self) -> bool {
+        self.guard.can_reset()
+    }
+
+    pub(super) fn should_defer_init<S: Scalar>(&mut self, vio: &mut Vio<S>) -> Result<bool, VioError> {
+        self.guard.should_defer_init(vio)
     }
 
     pub(super) fn tracked(&self) -> usize {
         self.raw.len()
     }
 
-    /// Filter `result` through the shared [`GuardPolicy`], update the active re-anchor epoch, and
+    /// Filter `result` through the shared [`GuardCore`], update the active re-anchor epoch, and
     /// append any surviving published pose. When `reset_epoch` is true, divergence also starts a
     /// new epoch.
-    pub(super) fn publish(
+    pub(super) fn publish<S: Scalar>(
         &mut self,
         result: &mut VioResult,
-        visually_supported: bool,
-        opt_started: bool,
+        stats: Option<&FrameStats<S>>,
         reset_epoch: bool,
     ) -> Option<Divergence> {
         #[cfg(feature = "backend")]
         let est_pose: Option<[f64; 7]> = result.pose.as_ref().map(|p| p.world_from_rig);
-        let diverged = self.policy.inspect(result, visually_supported, opt_started);
+        let diverged = self.guard.inspect(result, stats);
         if diverged.is_some() {
             #[cfg(feature = "backend")]
-            if reset_epoch && let Some(epoch) = &mut self.mono_epoch {
+            if reset_epoch && let Some(epoch) = &mut self.recovery_epoch {
                 epoch.reset(
                     self.raw.len(),
                     self.raw.last().and_then(|(_, p)| crate::pose_from_xyzw(p)),
@@ -282,7 +289,7 @@ impl PosePublisher {
             return diverged;
         }
         #[cfg(feature = "backend")]
-        if let (Some(epoch), Some(pose)) = (&mut self.mono_epoch, est_pose) {
+        if let (Some(epoch), Some(pose)) = (&mut self.recovery_epoch, est_pose) {
             epoch.estimator_raw.push((result.t_ns, pose));
         }
         if let Some(estimate) = &result.pose {
@@ -293,11 +300,11 @@ impl PosePublisher {
 
     #[cfg(feature = "backend")]
     pub(super) fn into_parts(self) -> (PublishedPoses, ReplayAnchor, Vec<(i64, Divergence)>) {
-        let resets = self.policy.into_resets();
+        let resets = self.guard.into_resets();
         (
             PublishedPoses::from(self.raw),
             ReplayAnchor {
-                mono_epoch: self.mono_epoch,
+                recovery_epoch: self.recovery_epoch,
             },
             resets,
         )
@@ -305,7 +312,7 @@ impl PosePublisher {
 
     #[cfg(not(feature = "backend"))]
     pub(super) fn into_parts(self) -> (PublishedPoses, Vec<(i64, Divergence)>) {
-        let resets = self.policy.into_resets();
+        let resets = self.guard.into_resets();
         (PublishedPoses::from(self.raw), resets)
     }
 }
@@ -330,7 +337,7 @@ mod tests {
 
         // Estimator produced t=10, 15, 20, 30, 40; MonoRecovery held t=10 and non-keyframe t=15
         // at x=0.0 (estimator drifted to 0.01 and 0.02) and withheld t=20 during an IMU shock.
-        let epoch = MonoReanchorEpoch {
+        let epoch = RecoveryReanchorEpoch {
             estimator_raw: vec![
                 (10, pose_x(0.01)),
                 (15, pose_x(0.02)),
@@ -359,7 +366,7 @@ mod tests {
         };
         let published = PublishedPoses::from(raw.clone());
         let anchor = ReplayAnchor {
-            mono_epoch: Some(epoch),
+            recovery_epoch: Some(epoch),
         };
         let anchored_id = anchor.reanchor(&published, &identity_map).unwrap();
         assert!((anchored_id[0][0] - 0.0).abs() < 1e-12);
@@ -416,7 +423,7 @@ mod tests {
             (40, arr(raw_align * est40)),
             (50, arr(raw_align * est50)),
         ];
-        let mut epoch = MonoReanchorEpoch::default();
+        let mut epoch = RecoveryReanchorEpoch::default();
         epoch.reset(2, Some(anchor_w1));
         epoch.estimator_raw = vec![(30, arr(est30)), (40, arr(est40)), (50, arr(est50))];
 
@@ -430,7 +437,7 @@ mod tests {
         };
         let published = PublishedPoses::from(raw.clone());
         let anchor = ReplayAnchor {
-            mono_epoch: Some(epoch),
+            recovery_epoch: Some(epoch),
         };
         let anchored_id = anchor.reanchor(&published, &identity_map).unwrap();
         assert_eq!(anchored_id.len(), 4);
@@ -475,7 +482,7 @@ mod tests {
 
         // Stray keyframe with non-empty published rows is refused.
         let anchor_with_rows = ReplayAnchor {
-            mono_epoch: Some(MonoReanchorEpoch {
+            recovery_epoch: Some(RecoveryReanchorEpoch {
                 estimator_raw: vec![(10, pose_x(0.0)), (30, pose_x(2.0))],
                 raw_start: 0,
                 anchor: None,
@@ -491,7 +498,7 @@ mod tests {
 
         // Stray keyframe with an EMPTY published suffix (shock hid all post-reset rows) is still refused.
         let anchor_empty_suffix = ReplayAnchor {
-            mono_epoch: Some(MonoReanchorEpoch {
+            recovery_epoch: Some(RecoveryReanchorEpoch {
                 estimator_raw: vec![(10, pose_x(0.0)), (30, pose_x(2.0))],
                 raw_start: 2,
                 anchor: None,
@@ -507,7 +514,7 @@ mod tests {
 
         // Passing a shorter raw slice than `raw_start` returns a typed error instead of panicking.
         let anchor_after_reset = ReplayAnchor {
-            mono_epoch: Some(MonoReanchorEpoch {
+            recovery_epoch: Some(RecoveryReanchorEpoch {
                 estimator_raw: vec![(100, pose_x(0.0))],
                 raw_start: 5,
                 anchor: None,

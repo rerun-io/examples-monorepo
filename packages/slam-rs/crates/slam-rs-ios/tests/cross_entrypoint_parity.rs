@@ -813,7 +813,8 @@ mod rrd_parity {
             }),
             rrd_input(&rrd_path, Some(k1_noise), Some(0)),
             &env_path("SLAM_RS_PARITY_K1_CONFIG"),
-            2000,
+            // Canonical VioConfig InitGate defers ~140 violent startup frames on walk.rrd (~1977/3260 tracked).
+            1950,
         );
     }
 }

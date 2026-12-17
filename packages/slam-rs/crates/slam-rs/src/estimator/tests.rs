@@ -252,15 +252,24 @@ fn an_unconnected_keypoint_missing_from_its_own_frameset_is_refused() {
 
 #[test]
 fn calm_init_sets_roll_pitch_and_accel_bias_priors_and_averages_pre_init_accel() {
-    let mut est: SqrtKeypointVio<f32> = estimator();
-    assert_eq!(est.marg_data.h[(3, 3)], 0.0);
-    assert_eq!(est.marg_data.h[(4, 4)], 0.0);
+    // Disabling the init gate leaves roll/pitch unconstrained and uses the single boundary sample.
+    let mut cfg_off = VioConfig::from_json_str(CONFIG).unwrap();
+    cfg_off.vio_init_max_gyro_rad_s = 0.0;
+    cfg_off.vio_init_max_accel_err_ms2 = 0.0;
+    let est_off: SqrtKeypointVio<f32> = SqrtKeypointVio::new(
+        Calibration::<f64>::from_json_str(CALIB).unwrap().cast(),
+        cfg_off,
+    )
+    .unwrap();
+    assert_eq!(est_off.marg_data.h[(ROT_X_IDX, ROT_X_IDX)], 0.0);
+    assert_eq!(est_off.marg_data.h[(ROT_Y_IDX, ROT_Y_IDX)], 0.0);
 
-    est.enable_calm_init();
-    assert!((est.marg_data.h[(3, 3)] - 100.0).abs() < 1e-4);
-    assert!((est.marg_data.h[(4, 4)] - 100.0).abs() < 1e-4);
+    // Default VioConfig enables calm-init priors derived from IMU calibration noise.
+    let mut est: SqrtKeypointVio<f32> = estimator();
+    assert!(est.marg_data.h[(ROT_X_IDX, ROT_X_IDX)] > 50.0);
+    assert!(est.marg_data.h[(ROT_Y_IDX, ROT_Y_IDX)] > 50.0);
     for i in 0..3 {
-        assert!((est.marg_data.h[(12 + i, 12 + i)] - 100.0).abs() < 1e-4);
+        assert!(est.marg_data.h[(BA_IDX + i, BA_IDX + i)] > 20.0);
     }
 
     // Feed 100 calm samples at +Z gravity (0..198ms) plus one 15-deg vibration spike right at t=200ms.
@@ -280,7 +289,6 @@ fn calm_init_sets_roll_pitch_and_accel_bias_priors_and_averages_pre_init_accel()
     let mut kpt = 0u64;
     for ix in -2..=2 {
         for iy in -2..=2 {
-            // Place points in front of cam 0 along cam 0's optical +Z axis.
             let p_imu = est.ba.calib.t_i_c[0] * Vector3::new(ix as f32 * 0.4, iy as f32 * 0.4, 3.0);
             let mut projs = Vec::new();
             for cam in 0..2 {

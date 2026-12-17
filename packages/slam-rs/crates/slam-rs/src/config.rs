@@ -106,6 +106,19 @@ struct Value0<T> {
     value0: T,
 }
 
+/// Default peak gyroscope stillness limit for [`VioConfig::vio_init_max_gyro_rad_s`] (~57 deg/s):
+/// well above stationary/handheld startup jitter (< 0.1 rad/s), while rejecting active turns and
+/// stand-up pitches (> 1.1 rad/s).
+pub const DEFAULT_INIT_MAX_GYRO_RAD_S: f64 = 1.0;
+
+/// Default peak accelerometer gravity-magnitude error for [`VioConfig::vio_init_max_accel_err_ms2`]
+/// (~0.1 g): rejects footsteps, drops, and body-lift shocks while passing calm startups and sensor bias.
+pub const DEFAULT_INIT_MAX_ACCEL_ERR_MS2: f64 = 1.0;
+
+/// Default continuous calm IMU span after motion/shock or reset for [`VioConfig::vio_init_min_calm_ms`]:
+/// one quarter-second spans a landing/step transient and populates the calm-init accel averaging window.
+pub const DEFAULT_INIT_MIN_CALM_MS: u64 = 250;
+
 /// VIO configuration with explicit scalar widths for numerical fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -314,6 +327,15 @@ pub struct VioConfig {
     /// Prior weight on the initial gyroscope bias.
     #[serde(rename = "config.vio_init_bg_weight")]
     pub vio_init_bg_weight: f64,
+    /// Defer VIO initialization while `|gyro| > vio_init_max_gyro_rad_s` (rad/s); `0` disables.
+    #[serde(rename = "config.vio_init_max_gyro_rad_s")]
+    pub vio_init_max_gyro_rad_s: f64,
+    /// Defer VIO initialization while `||accel| - gravity| > vio_init_max_accel_err_ms2` (m/s^2); `0` disables.
+    #[serde(rename = "config.vio_init_max_accel_err_ms2")]
+    pub vio_init_max_accel_err_ms2: f64,
+    /// Continuous calm IMU span (ms) required after motion/shock or reset before initializing; `0` disables.
+    #[serde(rename = "config.vio_init_min_calm_ms")]
+    pub vio_init_min_calm_ms: u64,
     /// Marginalize a landmark as soon as its track is lost.
     #[serde(rename = "config.vio_marg_lost_landmarks")]
     pub vio_marg_lost_landmarks: bool,
@@ -499,6 +521,9 @@ impl Default for VioConfig {
             vio_init_pose_weight: 1e8,
             vio_init_ba_weight: 1e1,
             vio_init_bg_weight: 1e2,
+            vio_init_max_gyro_rad_s: DEFAULT_INIT_MAX_GYRO_RAD_S,
+            vio_init_max_accel_err_ms2: DEFAULT_INIT_MAX_ACCEL_ERR_MS2,
+            vio_init_min_calm_ms: DEFAULT_INIT_MIN_CALM_MS,
             vio_marg_lost_landmarks: false,
             vio_fix_long_term_keyframes: false,
             vio_kf_marg_feature_ratio: 0.1,
@@ -592,6 +617,19 @@ impl VioConfig {
         if let Some(&(key, value)) = positive.iter().find(|(_, v)| v.is_nan() || *v <= 0.0) {
             return out(key, value, "> 0");
         }
+        let non_negative: [(&'static str, f64); 2] = [
+            ("config.vio_init_max_gyro_rad_s", self.vio_init_max_gyro_rad_s),
+            (
+                "config.vio_init_max_accel_err_ms2",
+                self.vio_init_max_accel_err_ms2,
+            ),
+        ];
+        if let Some(&(key, value)) = non_negative
+            .iter()
+            .find(|(_, v)| !v.is_finite() || *v < 0.0)
+        {
+            return out(key, value, ">= 0 and finite");
+        }
         let eta: f64 = self.gba_cg_eta;
         if eta.is_nan() || eta <= 0.0 || eta >= 1.0 {
             return out("backend.gba_cg_eta", eta, "in (0, 1)");
@@ -606,6 +644,20 @@ impl VioConfig {
             );
         }
         Ok(self)
+    }
+
+    /// Whether the calm-IMU initialization gate has at least one active stillness limit.
+    pub fn init_gate_enabled(&self) -> bool {
+        (self.vio_init_max_gyro_rad_s.is_finite() && self.vio_init_max_gyro_rad_s > 0.0)
+            || (self.vio_init_max_accel_err_ms2.is_finite()
+                && self.vio_init_max_accel_err_ms2 > 0.0)
+    }
+
+    /// Continuous calm IMU span in nanoseconds derived from [`Self::vio_init_min_calm_ms`].
+    pub fn init_min_calm_ns(&self) -> i64 {
+        i64::try_from(self.vio_init_min_calm_ms)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1_000_000)
     }
 
     /// Apply a flat profile overlay to a wrapped config, validating keys and values.

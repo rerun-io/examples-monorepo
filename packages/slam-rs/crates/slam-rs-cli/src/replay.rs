@@ -81,7 +81,6 @@ pub(super) fn replay(
             threads,
             pace_fps: pacing.fps,
             drop_late: pacing.drop_late,
-            ..ReplayOptions::default()
         },
         None,
         |_| {},
