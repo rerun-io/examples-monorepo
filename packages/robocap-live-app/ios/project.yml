@@ -1,4 +1,7 @@
 name: RoboCapLive
+# App Transport Security for every iOS app (plain HTTP to LAN hosts and Tailscale *.ts.net): scripts/ios/ats.json.
+include:
+  - ../../../scripts/ios/ats.json
 options:
   bundleIdPrefix: com.emve
   deploymentTarget: { iOS: "18.0" }
@@ -13,6 +16,7 @@ targets:
   RoboCapLive:
     type: application
     platform: iOS
+    templates: [AppTransportSecurity]
     configFiles: { Debug: Signing.xcconfig, Release: Signing.xcconfig }
     sources:
       - path: Sources
@@ -21,7 +25,6 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: RoboCap Live
-        NSAppTransportSecurity: { NSAllowsArbitraryLoads: true, NSAllowsLocalNetworking: true }
         NSLocalNetworkUsageDescription: Connects to the RoboCap cap and its Rerun stream on your local network.
         UILaunchScreen: {}
         UIRequiresFullScreen: true

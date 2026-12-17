@@ -1,4 +1,7 @@
 name: SlamNative
+# App Transport Security for every iOS app (plain HTTP to LAN hosts and Tailscale *.ts.net): scripts/ios/ats.json.
+include:
+  - ../../../scripts/ios/ats.json
 options:
   bundleIdPrefix: com.emve
   deploymentTarget:
@@ -71,6 +74,7 @@ targets:
   SlamViewer:
     type: application
     platform: iOS
+    templates: [AppTransportSecurity]
     configFiles:
       Debug: Signing.xcconfig
       Release: Signing.xcconfig
@@ -87,7 +91,6 @@ targets:
         NSCameraUsageDescription: Live mode runs slam-rs on the camera (and ARKit for the side-by-side comparison).
         NSMotionUsageDescription: Live mode runs slam-rs on the gyroscope and accelerometer.
         NSLocalNetworkUsageDescription: Reads exoego:v2 segments over rerun+http and streams to an optional external Rerun viewer.
-        NSAppTransportSecurity: { NSAllowsArbitraryLoads: true, NSAllowsLocalNetworking: true }
         UIFileSharingEnabled: true
         CADisableMinimumFrameDurationOnPhone: true
         UIApplicationSceneManifest:
