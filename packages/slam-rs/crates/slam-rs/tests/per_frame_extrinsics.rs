@@ -265,6 +265,7 @@ fn run_replay_rejects_mismatched_frame_extrinsics_len() {
         imu: Vec::new(),
         pixels: PixelSource::Memory(vec![0u8; 2 * 2 * w * h]),
         frame_extrinsics: Some(Vec::new()),
+        video_tracks: Vec::new(),
     };
     let err = match run_replay(
         input,

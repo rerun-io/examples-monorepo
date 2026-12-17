@@ -5,8 +5,10 @@ mod extrinsics;
 pub mod lying_fixture;
 mod reanchor;
 mod summary;
+mod video;
 
 pub use extrinsics::read_frame_extrinsics;
+pub use video::{ReplayVideoCodec, ReplayVideoPacket, ReplayVideoTrack};
 use reanchor::PosePublisher;
 pub use reanchor::PublishedPoses;
 #[cfg(feature = "backend")]
@@ -330,6 +332,9 @@ pub struct ReplayInput {
     /// Optional per-frameset camera-to-IMU extrinsics (`T_i_c`, `framesets x num_cameras`) for
     /// articulated rigs. `None` uses the static `calibration.t_i_c`.
     pub frame_extrinsics: Option<Vec<Vec<crate::lie::Se3<f64>>>>,
+    /// Original compressed `VideoStream` tracks per fed camera when loaded from a catalog segment or
+    /// `.rrd` with `VideoStream` chunks (empty for local `clip_dir` or raw-luma-only inputs).
+    pub video_tracks: Vec<ReplayVideoTrack>,
 }
 
 pub fn load_clip(
@@ -414,6 +419,7 @@ pub fn load_clip(
         imu,
         pixels,
         frame_extrinsics: None,
+        video_tracks: Vec::new(),
     })
 }
 
@@ -615,6 +621,7 @@ pub fn run_replay(
         imu,
         pixels,
         frame_extrinsics,
+        video_tracks: _,
     } = input;
     let mut pixels = ReplayPixels::from_source(pixels);
     let guard = GuardCore::for_rig(&config, clip.num_cameras, calibration.gravity_ms2);

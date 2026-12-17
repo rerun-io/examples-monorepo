@@ -188,6 +188,7 @@ fn run_guarded_live_csv(input: ReplayInput, config: VioConfig) -> (usize, String
         imu,
         pixels,
         frame_extrinsics,
+        video_tracks: _,
     } = input;
     let vio_inner = Vio::<f32>::with_backend(
         config,
@@ -582,6 +583,7 @@ mod rrd_parity {
             imu: imu_rows,
             pixels: PixelSource::Memory(pixels),
             frame_extrinsics: articulated.then(|| analytic_extrinsics.clone()),
+            video_tracks: Vec::new(),
         };
 
         let clip_dir = dir.join("clip");

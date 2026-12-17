@@ -94,6 +94,8 @@ pub struct SegmentRead {
     /// Encoded video packets per camera (empty when [`Self::raw_luma`] is `Some`).
     pub videos: Vec<Vec<Packet>>,
     pub codecs: Vec<VideoCodec>,
+    /// Native un-downscaled camera resolutions `[width, height]` matching [`Self::videos`].
+    pub source_resolution_wh: Vec<[u32; 2]>,
     /// Lossless raw 8-bit luma frames per camera (`cam_NN/pinhole/luma`), when present.
     pub raw_luma: Option<Vec<Vec<Packet>>>,
     /// Per-frameset `T_imu_cam` (`framesets x cameras`) when the rig has articulated/temporal extrinsics.
@@ -109,6 +111,7 @@ pub struct SegmentParts {
     pub raw_luma: Option<Vec<Vec<Packet>>>,
     pub framesets: Vec<Frameset>,
     pub codecs: Vec<VideoCodec>,
+    pub source_resolution_wh: Vec<[u32; 2]>,
     pub cameras: Vec<String>,
     pub rig_cameras: usize,
     pub frame_extrinsics: Option<Vec<Vec<Se3<f64>>>>,
@@ -138,6 +141,7 @@ impl SegmentRead {
             raw_luma: self.raw_luma,
             framesets: self.framesets,
             codecs: self.codecs,
+            source_resolution_wh: self.source_resolution_wh,
             cameras: self.cameras,
             rig_cameras: self.rig_cameras,
             frame_extrinsics: self.frame_extrinsics,
@@ -145,8 +149,17 @@ impl SegmentRead {
     }
 }
 
+fn to_replay_codec(codec: VideoCodec) -> crate::replay::ReplayVideoCodec {
+    match codec {
+        VideoCodec::H264 => crate::replay::ReplayVideoCodec::H264,
+        VideoCodec::H265 => crate::replay::ReplayVideoCodec::H265,
+        VideoCodec::Av1 => crate::replay::ReplayVideoCodec::Av1,
+    }
+}
+
 impl SegmentParts {
-    /// Build a [`crate::replay::ReplayInput`] from raw luma or encoded video packets.
+    /// Build a [`crate::replay::ReplayInput`] from raw luma or encoded video packets, preserving the
+    /// original compressed `VideoStream` packets zero-copy on `video_tracks` when present.
     #[cfg(feature = "catalog-decode")]
     pub fn into_replay_input(
         self,
@@ -155,6 +168,33 @@ impl SegmentParts {
         streaming: bool,
     ) -> std::result::Result<crate::replay::ReplayInput, String> {
         let frameset_bytes = self.clip.frameset_bytes();
+        let downscale = downscale.max(1);
+        let cam_offset = self.calibration.cam_time_offset_ns;
+        let video_tracks = if self.raw_luma.is_none() && !self.videos.is_empty() {
+            self.videos
+                .iter()
+                .enumerate()
+                .map(|(cam, packets)| {
+                    let codec = self.codecs[cam];
+                    let resolution_wh = self.source_resolution_wh[cam];
+                    let out_packets = packets
+                        .iter()
+                        .map(|pkt| crate::replay::ReplayVideoPacket {
+                            t_ns: pkt.t.saturating_add(cam_offset),
+                            data: bytes::Bytes::from_owner(pkt.data.clone()),
+                        })
+                        .collect();
+                    crate::replay::ReplayVideoTrack {
+                        codec: to_replay_codec(codec),
+                        resolution_wh,
+                        downscale,
+                        packets: out_packets,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let pixels = if let Some(luma) = self.raw_luma {
             super::raw_luma::pack_raw_luma(
                 &luma,
@@ -189,6 +229,7 @@ impl SegmentParts {
             imu: self.imu,
             pixels,
             frame_extrinsics: self.frame_extrinsics,
+            video_tracks,
         })
     }
 }
@@ -383,6 +424,10 @@ async fn read_segment(
     for (camera, track) in tracks.iter_mut().enumerate() {
         track.truncate(sets[sets.len() - 1].1[camera] + 1);
     }
+    let source_resolution_wh: Vec<[u32; 2]> = intrinsics
+        .iter()
+        .map(|i| i.resolution_wh.map(|v| v as u32))
+        .collect();
     let (videos, raw_luma) = if use_luma {
         (Vec::new(), Some(tracks))
     } else {
@@ -398,6 +443,7 @@ async fn read_segment(
         frame_t_ns,
         videos,
         codecs,
+        source_resolution_wh,
         raw_luma,
         frame_extrinsics,
     })
