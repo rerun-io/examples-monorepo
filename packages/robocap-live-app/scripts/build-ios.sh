@@ -8,6 +8,8 @@ repo=$(cd "$here/../.." && pwd)
 MAC_HOST=${MAC_HOST:-mac-mini}
 MAC_DIR=${MAC_DIR:-/Volumes/cvbuild/robocap-ipad}
 IPAD_UDID=${IPAD_UDID:-${IOS_DEVICE_UDID:-}}
+# Mirror the repo layout under MAC_DIR: ios/project.yml includes ../../../scripts/ios/ats.json.
+IOS_DIR="$MAC_DIR/packages/robocap-live-app/ios"
 PHONE_RBL=${PHONE_RBL:-$here/ios/Resources/viewer/robocap-phone.rbl}
 VIEWER_NPM=${VIEWER_NPM:-$here/../canonical-viewer/target/web/npm}
 CONFIG=Release INSTALL=0 SIM=0
@@ -31,33 +33,33 @@ if [[ ! -f "$VIEWER_NPM/re_viewer_bg.wasm" || ! -f "$VIEWER_NPM/index.js" ]]; th
     exit 1
 fi
 
-ssh "$MAC_HOST" "mkdir -p '$MAC_DIR/ios/Resources/viewer/npm' '$MAC_DIR/ios/build' '$MAC_DIR/scripts/ios'"
+ssh "$MAC_HOST" "mkdir -p '$IOS_DIR/Resources/viewer/npm' '$IOS_DIR/build' '$MAC_DIR/scripts/ios'"
 rsync -a "$repo/scripts/ios/" "${MAC_HOST}:${MAC_DIR}/scripts/ios/"
 rsync -av --delete --exclude 'build/' --exclude '*.xcodeproj/' --exclude 'Info.plist' \
     --exclude 'Signing.local.xcconfig' --exclude 'Resources/viewer/npm/' --exclude 'Resources/viewer/robocap-phone.rbl' \
-    "$here/ios/" "${MAC_HOST}:${MAC_DIR}/ios/"
-[[ -f "$PHONE_RBL" ]] && rsync -a "$PHONE_RBL" "${MAC_HOST}:${MAC_DIR}/ios/Resources/viewer/robocap-phone.rbl" || true
-rsync -a --delete "$VIEWER_NPM/" "${MAC_HOST}:${MAC_DIR}/ios/Resources/viewer/npm/"
+    "$here/ios/" "${MAC_HOST}:${IOS_DIR}/"
+[[ -f "$PHONE_RBL" ]] && rsync -a "$PHONE_RBL" "${MAC_HOST}:${IOS_DIR}/Resources/viewer/robocap-phone.rbl" || true
+rsync -a --delete "$VIEWER_NPM/" "${MAC_HOST}:${IOS_DIR}/Resources/viewer/npm/"
 
 ssh "$MAC_HOST" "bash -lc '
 set -euo pipefail
 export PATH=\"\$HOME/.local/bin:\$HOME/.pixi/bin:/opt/homebrew/bin:\$PATH\"
 source \"$MAC_DIR/scripts/ios/signing.sh\"
-cd \"$MAC_DIR/ios\"
+cd \"$IOS_DIR\"
 if (( $SIM )); then
     : > Signing.local.xcconfig
     xcodegen generate
-    ios_xcodebuild_unsigned \"$MAC_DIR/ios/build/dd\" \
+    ios_xcodebuild_unsigned \"$IOS_DIR/build/dd\" \
         -project RoboCapLive.xcodeproj -scheme RoboCapLive -configuration \"$CONFIG\" \
         -destination \"generic/platform=iOS Simulator\"
 else
-    ios_ensure_signing \"$MAC_DIR/ios\"
+    ios_ensure_signing \"$IOS_DIR\"
     xcodegen generate
-    ios_xcodebuild_signed \"$MAC_DIR\" \"$MAC_DIR/ios\" \"$MAC_DIR/ios/build/dd\" robocap-ios-build com.emve.RoboCapLive \
+    ios_xcodebuild_signed \"$MAC_DIR\" \"$IOS_DIR\" \"$IOS_DIR/build/dd\" robocap-ios-build com.emve.RoboCapLive \
         -project RoboCapLive.xcodeproj -scheme RoboCapLive -configuration \"$CONFIG\" \
         -destination \"id=$IPAD_UDID\" -derivedDataPath build/dd -allowProvisioningDeviceRegistration
 fi
 '"
 if (( INSTALL && ! SIM )); then
-    ssh "$MAC_HOST" "xcrun devicectl device install app --device '$IPAD_UDID' '$MAC_DIR/ios/build/dd/Build/Products/${CONFIG}-iphoneos/RoboCapLive.app'"
+    ssh "$MAC_HOST" "xcrun devicectl device install app --device '$IPAD_UDID' '$IOS_DIR/build/dd/Build/Products/${CONFIG}-iphoneos/RoboCapLive.app'"
 fi
