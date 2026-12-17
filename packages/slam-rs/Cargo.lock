@@ -7034,6 +7034,7 @@ dependencies = [
  "re_uri",
  "serde",
  "serde_json",
+ "slam-rs",
  "thiserror",
  "tokio",
  "tokio-stream",
