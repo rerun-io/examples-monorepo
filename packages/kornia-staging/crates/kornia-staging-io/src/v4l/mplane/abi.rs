@@ -117,6 +117,17 @@ pub struct Buffer {
     pub request_fd: i32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExportBuffer {
+    pub kind: u32,
+    pub index: u32,
+    pub plane: u32,
+    pub flags: u32,
+    pub fd: c_int,
+    pub reserved: [u32; 11],
+}
+
 macro_rules! zero_default {
     ($($ty:ty),+ $(,)?) => {$(
         impl Default for $ty {
@@ -128,7 +139,7 @@ macro_rules! zero_default {
         }
     )+};
 }
-zero_default!(Format, RequestBuffers, Plane, Buffer);
+zero_default!(Format, RequestBuffers, Plane, Buffer, ExportBuffer);
 
 // asm-generic ioctl encoding used by Linux x86_64 and aarch64.
 const fn ioc<T>(direction: u32, number: u32) -> c_ulong {
@@ -140,6 +151,7 @@ pub const S_FMT: c_ulong = ioc::<Format>(3, 5);
 pub const REQBUFS: c_ulong = ioc::<RequestBuffers>(3, 8);
 pub const QUERYBUF: c_ulong = ioc::<Buffer>(3, 9);
 pub const QBUF: c_ulong = ioc::<Buffer>(3, 15);
+pub const EXPBUF: c_ulong = ioc::<ExportBuffer>(3, 16);
 pub const DQBUF: c_ulong = ioc::<Buffer>(3, 17);
 pub const STREAMON: c_ulong = ioc::<c_int>(1, 18);
 pub const STREAMOFF: c_ulong = ioc::<c_int>(1, 19);
@@ -178,7 +190,8 @@ mod tests {
         assert!(offset_of!(Buffer, request_fd) == 80);
         assert!(G_FMT == 0xc0d05604 && S_FMT == 0xc0d05605);
         assert!(REQBUFS == 0xc0145608 && QUERYBUF == 0xc0585609);
-        assert!(QBUF == 0xc058560f && DQBUF == 0xc0585611);
+        assert!(QBUF == 0xc058560f && EXPBUF == 0xc0405610 && DQBUF == 0xc0585611);
+        assert!(size_of::<ExportBuffer>() == 64 && align_of::<ExportBuffer>() == 4);
         assert!(STREAMON == 0x40045612 && STREAMOFF == 0x40045613);
     };
 

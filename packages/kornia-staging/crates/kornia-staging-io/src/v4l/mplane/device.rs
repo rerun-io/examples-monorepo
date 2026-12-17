@@ -277,6 +277,25 @@ impl<S: Syscalls> Device<S> {
         self.count
     }
 
+    pub(super) fn export_dmabuf(&self, index: u32, plane: u32) -> io::Result<c_int> {
+        if index >= self.count || plane >= self.format.planes {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let mut exp = ExportBuffer {
+            kind: CAPTURE_MPLANE,
+            index,
+            plane,
+            flags: (libc::O_RDONLY | libc::O_CLOEXEC) as u32,
+            ..ExportBuffer::default()
+        };
+        // SAFETY: EXPBUF takes a plain ExportBuffer struct and writes a new DMA-BUF fd into `exp.fd`.
+        unsafe { self.sys.ioctl(self.fd, EXPBUF, &mut exp) }?;
+        if exp.fd < 0 {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        Ok(exp.fd)
+    }
+
     pub(super) fn queue(&self, index: u32) -> io::Result<()> {
         if index >= self.count {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
