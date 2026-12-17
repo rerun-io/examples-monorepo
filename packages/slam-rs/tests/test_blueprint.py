@@ -66,7 +66,7 @@ def test_blueprint_matches_dataforge_schema_and_chase_constants() -> None:
     assert TRAJECTORY_RADIUS_UI_POINTS == dataforge_blueprints.DIM_TRAJECTORY_RADIUS_UI_POINTS
 
     expected_eye: rrb.EyeControls3D = dataforge_blueprints.chase_eye_controls(
-        dataforge_blueprints.ChaseEye(world_up="z", distance_m=CHASE_DISTANCE_M),
+        dataforge_blueprints.ChaseEye(world_up="+z", distance_m=CHASE_DISTANCE_M),
         dataforge_schema.SLAM_RS_SOURCE,
     )
     actual_eye: rrb.EyeControls3D = chase_eye_controls()
