@@ -190,6 +190,7 @@ pub struct PublishStats {
     pub wall_seconds: f64,
     pub splat_seconds: f64,
     pub grid_seconds: f64,
+    pub render_readback_seconds: f64,
     pub grid: GridStats,
 }
 
@@ -225,6 +226,7 @@ pub async fn publish(
     let name = format!("{video_id}.rrd");
     let mut gpu = PlaneRenderer::new(data).await?;
     let timer = std::time::Instant::now();
+    let mut render_time = std::time::Duration::ZERO;
     let (grid, grid_seconds, gaussian_count, splat_seconds) =
         std::thread::scope(|scope| -> Result<_> {
             let splat = scope.spawn(|| -> Result<_> {
@@ -237,7 +239,10 @@ pub async fn publish(
                 Ok((count, timer.elapsed().as_secs_f64()))
             });
             let grid = write_grid(staging.path(), video_id, cameras, references, |c| {
-                gpu.render(c)
+                let start = std::time::Instant::now();
+                let pixels = gpu.render(c)?;
+                render_time += start.elapsed();
+                Ok(pixels)
             })?;
             let grid_seconds = timer.elapsed().as_secs_f64();
             let (count, splat_seconds) = splat
@@ -257,6 +262,7 @@ pub async fn publish(
         wall_seconds: start.elapsed().as_secs_f64(),
         splat_seconds,
         grid_seconds,
+        render_readback_seconds: render_time.as_secs_f64(),
         grid,
     })
 }

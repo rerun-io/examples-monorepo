@@ -23,7 +23,8 @@ the complete trained scene.
 
 The CLI prints JSON. `total_seconds` includes input loading and reference
 decode. `publication.wall_seconds` includes GPU setup. The grid and splat
-writers overlap. Missing metrics are null. The diagnostic count follows
+writers overlap. `render_readback_seconds` sums the time inside the render
+calls, including transfer to mapped buffers. Missing metrics are null. The diagnostic count follows
 the rectified RGB timestamps when depth and normals are present.
 
 In Rust, use `live_splat_core::gauss_surf_publish::publish_splats` for live
