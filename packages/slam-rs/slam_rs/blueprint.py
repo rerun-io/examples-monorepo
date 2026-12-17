@@ -59,7 +59,7 @@ DIM_TRAJECTORY_COLOR: tuple[int, int, int] = (90, 110, 140)
 TRAJECTORY_RADIUS_UI_POINTS: float = 1.0
 """Stroke of the thin full path in screen space (matches ``dataforge.blueprints.DIM_TRAJECTORY_RADIUS_UI_POINTS``)."""
 CHASE_DISTANCE_M: float = 2.5
-"""Orbital follow distance (m) behind/above the tracked trail (matches ``dataforge.datasets.arkitscenes_blueprint.CHASE``)."""
+"""Orbital follow distance (m) behind/above the tracked trail (a ``dataforge.blueprints.ChaseEye`` at this distance; ``test_blueprint`` checks the eye)."""
 CHASE_RISE: float = 0.6
 """Eye elevation ratio (matches ``dataforge.blueprints.CHASE_RISE``): looks down at ~31 degrees."""
 FLOOR_M: float = -1.2
