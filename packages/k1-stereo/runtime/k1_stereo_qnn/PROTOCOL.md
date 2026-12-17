@@ -1,4 +1,4 @@
-# K1DEP001 live depth stream
+# K1DEP001 depth stream
 
 `k1_stereo_qnn live --depth-connect IPv4:port` connects to a depth receiver
 (for example `k1-slam-rs --depth-listen 127.0.0.1:7656` on the K1) and sends
@@ -21,7 +21,7 @@ calibration.
 | 32 | `f32` | `cy` | Rectified left principal point y, scaled to `height` |
 | 36 | `f32` | `baseline_m` | Stereo baseline in metres |
 | 40 | `f32` | `meter` | Codes per metre (default 125: 1 code = 8 mm) |
-| 44 | `u32` | `flags` | Reserved, must be 0; receivers reject non-zero. |
+| 44 | `u32` | `flags` | 0: uint16 codes. 1: float32 metres (replay `--depth-out` only). Other bits reserved. |
 
 Intrinsics scale with pixel-center alignment, as the runner resamples images:
 `fx' = fx * W / w` and `cx' = (cx + 0.5) * W / w - 0.5`. The same applies to
@@ -44,7 +44,7 @@ A frame is row-major `uint16[width * height]`, for example
 |---:|---|---|---|
 | 0 | `i64` | `t_ns` | X5 pair time in nanoseconds (see below) |
 | 8 | `u32` | `frame_idx` | 0, 1, 2 … on this connection |
-| 12 | `u32` | `flags` | Reserved, must be 0; receivers reject non-zero. |
+| 12 | `u32` | `flags` | Same value as the header `flags`. |
 | 16 | `u32` | `payload_len` | Payload bytes (`width * height * 2` for raw codes) |
 | 20 | `u8[payload_len]` | `payload` | Raw little-endian `uint16` codes |
 
@@ -67,3 +67,14 @@ connection whose frame send does not complete within 2 s. Each new connection st
 with a new header and `frame_idx` 0. The run summary counts
 `depth_frames_sent` and `depth_frames_dropped`. Frames produced while no
 receiver is connected count as dropped.
+
+## Replay `--depth-out`
+
+`k1_stereo_qnn replay --depth-out PATH` writes the same framing to a file,
+FIFO or `/dev/fd/N`, once per run, for offline evaluation and tests. It writes
+every frame in order (blocking writes, nothing dropped) with header and frame
+`flags = 1`: each payload is row-major little-endian `float32` metres
+(`width * height * 4` bytes, 0 or non-finite meaning invalid) and the header
+`meter` is 1. Live receivers such as k1-slam-rs accept only `flags = 0` and
+reject this variant. `tools/depth_to_rrd.py` (`k1_stereo.depth_stream`) reads
+either variant and writes Rerun `DepthImage` frames to an `.rrd`.

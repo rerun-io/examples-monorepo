@@ -1,6 +1,6 @@
 #pragma once
-// K1DEP001 live depth stream (see PROTOCOL.md).
-// Raw little-endian uint16 codes only (flags = 0). All fields little-endian.
+// K1DEP001 depth stream (see PROTOCOL.md). All fields little-endian.
+// Live --depth-connect sends uint16 codes (flags = 0); replay --depth-out writes float32 metres (flags = 1).
 #include "mailbox.hpp"
 #include "net.hpp"
 #include <algorithm>
@@ -12,6 +12,7 @@
 namespace k1dep {
 
 constexpr uint16_t kMaxCode = 1023;
+constexpr uint32_t kFloat32Metres = 1;  // header and frame flag: the payload is float32 metres
 
 // z (metres) -> 10-bit code. Invalid or non-positive depth is 0. Positive
 // depth never rounds to 0 and saturates at 1023.
@@ -64,6 +65,42 @@ inline StreamHeader scaled(const Calib &c, int width, int height, float meter) {
     h.meter = meter;
     return h;
 }
+
+// Replay --depth-out: every frame in order with blocking writes, as float32 metres, so evaluation and
+// tests see the exact maps. tools/depth_to_rrd.py turns the file into DepthImage frames in an .rrd.
+class FileWriter {
+    int fd = -1;
+    uint32_t index = 0;
+    void writeAll(const void *data, size_t n) {
+        auto p = static_cast<const uint8_t *>(data);
+        while (n) {
+            ssize_t w = ::write(fd, p, n);
+            if (w < 0 && errno == EINTR) {
+                continue;
+            }
+            require(w > 0, "--depth-out write failed");
+            p += w;
+            n -= size_t(w);
+        }
+    }
+
+  public:
+    FileWriter(const std::string &path, StreamHeader header) {
+        fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        require(fd >= 0, "cannot open --depth-out");
+        header.meter = 1;
+        header.flags = kFloat32Metres;
+        writeAll(&header, sizeof header);
+    }
+    FileWriter(const FileWriter &) = delete;
+    FileWriter &operator=(const FileWriter &) = delete;
+    ~FileWriter() { close(fd); }
+    void write(const float *z, size_t n, int64_t t_ns) {
+        FrameHeader head{t_ns, index++, kFloat32Metres, uint32_t(n * sizeof(float))};
+        writeAll(&head, sizeof head);
+        writeAll(z, n * sizeof(float));
+    }
+};
 
 // One producer (Stats::onDepth) and one sender thread share a single mailbox
 // slot. submit() never waits for the network: a newer frame replaces an

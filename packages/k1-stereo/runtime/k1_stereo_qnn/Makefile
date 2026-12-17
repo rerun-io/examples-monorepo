@@ -56,22 +56,18 @@ verify: k1_stereo_qnn
 	@test "$$(readelf -V $< | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1 | cut -d_ -f2 | awk -F. '{print ($$1==2 && $$2<=34)}')" = 1
 
 .PHONY: test-pipeline
-test-pipeline: runner-host test_graph.so
+test-pipeline: runner-host test_graph.so test_depth_check.py
 	@set -eu; dir=$$(mktemp -d); trap 'rm -r "$$dir"' EXIT; \
 	export LD_LIBRARY_PATH=$(QNN_LIBS); \
 	set -- replay --x5 - \
-	  --backend cpu --model-lib ./test_graph.so --max-frames 13 --warmup 3 \
-	  --dump-frames 0,1,2,3,4,5,6,7,8,9,10,11,12; \
+	  --backend cpu --model-lib ./test_graph.so --max-frames 13 --warmup 3; \
 	$(RRD_STREAM) --rrd $(WALK_RRD) --max-pairs 13 | \
-	  ./runner-host "$$@" --dump-dir "$$dir/serial" > "$$dir/serial.json"; \
+	  ./runner-host "$$@" --depth-out "$$dir/serial.k1dep" > "$$dir/serial.json"; \
 	$(RRD_STREAM) --rrd $(WALK_RRD) --max-pairs 13 | \
-	  ./runner-host "$$@" --pipeline --dump-dir "$$dir/pipeline" > "$$dir/pipeline.json"; \
+	  ./runner-host "$$@" --pipeline --depth-out "$$dir/pipeline.k1dep" > "$$dir/pipeline.json"; \
 	grep -q '"pipeline":true' "$$dir/pipeline.json"; \
 	grep -q '"pipeline":false' "$$dir/serial.json"; \
-	test "$$(find "$$dir/serial" -name '*.f32' | wc -l)" = 13; \
-	if cmp -s "$$dir/serial/depth_f0000.f32" "$$dir/serial/depth_f0012.f32"; then exit 1; fi; \
-	diff -rq "$$dir/serial" "$$dir/pipeline"; \
-	echo 'PASS serial/pipeline bit-identical 13 depth maps and header'
+	$(PYTHON) test_depth_check.py "$$dir/serial.k1dep" "$$dir/pipeline.k1dep" 13
 
 test-arm: test.cpp Makefile $(wildcard *.hpp)
 	$(CROSS) $(FLAGS) $(ARM_FLAGS) -static -s $< -o $@
@@ -84,21 +80,20 @@ test-chain: runner-host test_coarse.so test_prompt.so test_chain test_chain_fixt
 	@set -eu; dir=$$(mktemp -d); trap 'rm -r "$$dir"' EXIT; \
 	export LD_LIBRARY_PATH=$(QNN_LIBS); \
 	$(PYTHON) test_chain_fixture.py "$$dir"; \
-	set -- replay --x5 - --backend cpu --warmup 2 --dump-frames 0,1,2,3,4,5; \
+	set -- replay --x5 - --backend cpu --warmup 2; \
 	$(RRD_STREAM) --rrd "$$dir/scene.rrd" | ./runner-host "$$@" --model-lib ./test_coarse.so --output-mode depth --pipeline \
-	  --profile-json "$$dir/profile" --refine-model-lib ./test_prompt.so --refine-input-norm unit01 --dump-dir "$$dir/maps" > "$$dir/stats"; \
+	  --profile-json "$$dir/profile" --refine-model-lib ./test_prompt.so --refine-input-norm unit01 --depth-out "$$dir/chain.k1dep" > "$$dir/stats"; \
 	jq -e '.frame == 0 and (.ops | length > 0 and length <= 30) and ([.ops[].stage] | unique == [1,2]) and all(.ops[]; (.identifier | type == "string") and .type == 404 and .unit == 1 and (.value_us | type == "number"))' "$$dir/profile"; \
 	jq -e '.frames == 6 and .stage1_p50_ms > 0 and .bridge_p50_ms > 0 and .stage2_p50_ms > 0 and .total_p50_ms > .stage2_p50_ms and .fps > 0' "$$dir/stats"; \
-	jq -e '.width == 544 and .height == 448 and .frame_indices == [0,1,2,3,4,5]' "$$dir/maps/header.json"; \
-	./test_chain "$$dir/maps" chain; \
+	./test_chain "$$dir/chain.k1dep" chain; \
 	$(RRD_STREAM) --rrd "$$dir/scene.rrd" | ./runner-host "$$@" --model-lib ./test_prompt.so --input-norm unit01 --prompt-file "$$dir/prompt.f32" \
-	  --pipeline --target-fps 60 --dump-dir "$$dir/single" > "$$dir/solo"; \
+	  --pipeline --target-fps 60 --depth-out "$$dir/single.k1dep" > "$$dir/solo"; \
 	jq -e '.frames == 6 and .fps <= 60.01' "$$dir/solo"; \
-	./test_chain "$$dir/single" standalone; \
+	./test_chain "$$dir/single.k1dep" standalone; \
 	$(RRD_STREAM) --rrd "$$dir/scene.rrd" | ./runner-host "$$@" --model-lib ./test_prompt.so --input-norm unit01 --prompt-file "$$dir/prompt.f32" \
-	  --output-mode logits_sigmoid --dump-dir "$$dir/logits" > "$$dir/standalone_logits"; \
-	./test_chain "$$dir/logits" single_logits; \
+	  --output-mode logits_sigmoid --depth-out "$$dir/logits.k1dep" > "$$dir/standalone_logits"; \
+	./test_chain "$$dir/logits.k1dep" single_logits; \
 	$(RRD_STREAM) --rrd "$$dir/scene.rrd" | ./runner-host "$$@" --model-lib ./test_coarse.so --output-mode depth --pipeline \
 	  --refine-model-lib ./test_prompt.so --refine-input-norm unit01 --refine-output-mode logits_sigmoid \
-	  --dump-dir "$$dir/refined" > "$$dir/refined_logits"; \
-	./test_chain "$$dir/refined" chain_logits
+	  --depth-out "$$dir/refined.k1dep" > "$$dir/refined_logits"; \
+	./test_chain "$$dir/refined.k1dep" chain_logits

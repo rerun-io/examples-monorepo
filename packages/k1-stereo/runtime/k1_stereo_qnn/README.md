@@ -24,7 +24,8 @@ NAS (`K1_CLIP`, `X5_CAPTURE` in the Makefile; override them for other copies).
 The x86 SDK libraries need libc++ and libc++abi, which the k1-stereo feature
 installs. `k1-stereo-runtime-integration` builds a host runner, checks all
 pixels on nine clip frames with a real QNN CPU subtraction graph and compares
-all 13 dumped maps and headers from serial and pipelined replay. The test graph
+the 13 --depth-out maps of serial and pipelined replay, also after the
+.rrd round trip. The test graph
 only checks data flow.
 
 Run the same scalar comparisons against the ARM NEON paths on the server with
@@ -39,7 +40,8 @@ pixi run -e k1-stereo-dev python ../../tools/rrd_replay.py --rrd walk.rrd | \
   ./k1_stereo_qnn replay --backend htp --context stereo.htp_ctx.bin \
   --x5 - --warmup 10 --max-frames 668 --threads 2 --pipeline \
   --input-norm raw255 --output-mode disparity --cpus 0,1,2 \
-  --dump-dir maps --dump-frames 0,50,100,150,200,250,300,400,500,600 --json-out stats.json
+  --depth-out depth.k1dep --json-out stats.json
+pixi run -e k1-stereo-dev python ../../tools/depth_to_rrd.py --stream depth.k1dep --out depth.rrd
 
 ./k1_stereo_qnn live --backend gpu --model-lib ./libstereo.so \
   --x5 192.168.127.10:7654 --duration 15 --pipeline --tee-listen 127.0.0.1:7655
@@ -53,9 +55,11 @@ order and encodings on stderr. Fixed-point I/O needs per-tensor scale and offset
 Inputs default to raw255. Other choices are unit01 and imagenet. Replay
 replicates luma. Live RGB uses BT.601 limited range unless --luma-only is set.
 Disparity is in output pixels. Values at or below 0.5 produce invalid depth
-(zero). Use --output-mode depth for metre outputs. Dumps are row-major
-little-endian float32 metres in depth_f0000.f32 and subsequent files. The
-header.json file lists actual indices and the focal length in output pixels.
+(zero). Use --output-mode depth for metre outputs. Replay --depth-out PATH
+writes every depth map as a K1DEP001 stream with float32-metre payloads
+(PROTOCOL.md); PATH can be a file, FIFO or /dev/fd/N. tools/depth_to_rrd.py
+turns it into DepthImage frames on the robot_time and frame timelines, with
+the rectified pinhole scaled to the output, in an .rrd.
 Affinity defaults to 0,1,2. Cores 4 and 5 require --allow-reserved-cpus.
 The thread count controls OpenMP preprocessing and depth conversion.
 
@@ -104,7 +108,7 @@ pixi run -e k1-stereo-dev python ../../tools/rrd_replay.py --rrd walk.rrd | \
   ./k1_stereo_qnn replay --backend htp --x5 - \
   --context coarse.htp_ctx.bin --output-mode disparity \
   --refine-context zipdepth_prompt.htp_ctx.bin --refine-input-norm raw255 \
-  --perf-profile balanced --target-fps 60 --pipeline --dump-dir maps
+  --perf-profile balanced --target-fps 60 --pipeline --depth-out depth.k1dep
 ```
 
 Set --output-mode depth if the coarse graph emits metres. The refiner

@@ -1,7 +1,5 @@
 #include "live.hpp"
 
-#include <sys/stat.h>
-
 std::string replay(const Options &o, Engine &first, Engine &e) {
     std::optional<net::Socket> sock;
     int fd = -1;
@@ -24,8 +22,11 @@ std::string replay(const Options &o, Engine &first, Engine &e) {
     if (&first != &e)
         e.prepare(c, true, o.refineNorm, o.pipeline, o.logits);
     Stats s(o, first, e, o.limit ? size_t(o.limit) : 4096);
-    if (!o.dir.empty()) {
-        require(!mkdir(o.dir.c_str(), 0755) || errno == EEXIST, "mkdir failed");
+    std::optional<k1dep::FileWriter> depthOut;
+    if (!o.depthOut.empty()) {
+        auto l = e.tensors[2]->shape;
+        depthOut.emplace(o.depthOut, k1dep::scaled(c, l.w, l.h, 1));
+        s.onDepth = [&](const float *z, size_t n, int64_t t_ns) { depthOut->write(z, n, t_ns); };
     }
     Pipeline pipeline(s);
     // Cache the warmup pairs so non-seekable streams (stdin/TCP) still start measured output at pair 0.
@@ -57,26 +58,6 @@ std::string replay(const Options &o, Engine &first, Engine &e) {
     }
     pipeline.drain();
     s.wall = (now() - start) / 1e9;
-    if (!o.dir.empty()) {
-        auto l = e.tensors[2]->shape;
-        std::ostringstream h;
-        h.precision(14);
-        h << R"({"width":)" << l.w << R"(,"height":)" << l.h << R"(,"fx":)" << c.fx * l.w / c.w
-          << R"(,"baseline_m":)" << c.baseline << R"(,"frame_indices":[)";
-        bool firstIndex = true;
-        for (auto &item : o.dumps) {
-            if (size_t(item.first) < s.samples.size()) {
-                if (!firstIndex) {
-                    h << ",";
-                }
-                h << item.first;
-                firstIndex = false;
-            }
-        }
-        h << "]}\n";
-        auto str = h.str();
-        save(o.dir + "/header.json", str.data(), str.size());
-    }
     return s.summary();
 }
 int main(int argc, char **argv) try {

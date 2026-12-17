@@ -83,9 +83,6 @@ struct Stats {
                 }
             }
         }
-        if (auto it = opt.dumps.find(samples.size()); it != opt.dumps.end()) {
-            save(it->second, e.depth.data(), e.depth.size() * 4);
-        }
         if (onDepth) {
             onDepth(e.depth.data(), e.depth.size(), frame.t_ns);
         }

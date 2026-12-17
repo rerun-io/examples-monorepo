@@ -40,13 +40,12 @@ inline std::vector<int> indices(const std::string &s) {
 struct Options {
     std::string perf, profileJson, refineBin, refineLib, promptFile;
     double targetFps = 0;
-    std::string mode, kind, bin, lib, x5, tee, json, dir, depthConnect;
+    std::string mode, kind, bin, lib, x5, tee, json, depthConnect, depthOut;
     int warmup, limit, duration;
     int stride = 1;          // live: run inference on every stride-th matched pair
     float depthMeter = 125;  // K1DEP001 codes per metre
     bool depth, color, pipeline, logits;
     Norm norm, refineNorm;
-    std::map<int, std::string> dumps;
     Options(int argc, char **argv) {
         require(argc >= 2, "usage: k1_stereo_qnn replay|live --backend htp|gpu|cpu (--context FILE | "
                            "--model-lib FILE) --x5 (-|FILE|IP:PORT)");
@@ -128,14 +127,7 @@ struct Options {
             require(!x5.empty(), "replay requires --x5 (-, FILE, or IP:PORT)");
             warmup = integer(get("--warmup", "10"));
             limit = integer(get("--max-frames", "0"));
-            dir = get("--dump-dir");
-            if (!dir.empty()) {
-                for (int i : indices(get("--dump-frames", "0,50,100,150,200,250,300,400,500,600"))) {
-                    char name[64];
-                    snprintf(name, sizeof name, "/depth_f%04d.f32", i);
-                    dumps[i] = dir + name;
-                }
-            }
+            depthOut = get("--depth-out");  // K1DEP001 float32 metres, every frame (PROTOCOL.md)
         }
         bool allow = !get("--allow-reserved-cpus").empty();
         cpu_set_t mask;
