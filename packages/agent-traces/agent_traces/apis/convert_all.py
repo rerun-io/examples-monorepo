@@ -31,7 +31,6 @@ from agent_traces.sources import (
     fingerprint_with_extras,
     input_digest,
     parse_fingerprinted,
-    source_fingerprint,
 )
 
 
@@ -118,11 +117,9 @@ def main(config: Config, *, link_source: SessionLinkSource | None = None) -> Sum
                 folded_count: int = source.folded_count
                 session: Session | None = None
                 try:
-                    if since is not None:
-                        updated_at: float = source.updated_at if source.updated_at is not None else path.stat().st_mtime
-                        if updated_at < since:
-                            continue
-                    transcript_hash: str = source_fingerprint(source)
+                    if since is not None and source.updated_at < since:
+                        continue
+                    transcript_hash: str = source.fingerprint()
                     entry: ManifestEntry | None = manifest.sessions.get(session_id)
                     if (
                         entry is not None

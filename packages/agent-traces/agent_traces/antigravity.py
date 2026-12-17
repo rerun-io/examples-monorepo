@@ -16,7 +16,17 @@ import orjson
 from serde import field, from_dict, serde
 
 from agent_traces import events as ev
-from agent_traces.sources import AgentForest, Discovery, FirstRecord, SessionSource, fold_agent_tree, iter_jsonl, passthrough_field, sqlite_snapshot
+from agent_traces.sources import (
+    AgentForest,
+    Discovery,
+    FirstRecord,
+    SessionSource,
+    SqliteSnapshot,
+    fingerprint,
+    fold_agent_tree,
+    iter_jsonl,
+    passthrough_field,
+)
 from agent_traces.timestamps import parse_timestamp_ns
 
 name: str = "antigravity"
@@ -139,7 +149,7 @@ def read_summaries(home: Path) -> dict[str, Summary]:
     if not database.is_file():
         return {}
     summaries: dict[str, Summary] = {}
-    with sqlite_snapshot(database) as connection:
+    with SqliteSnapshot(database) as connection:
         try:
             rows: list[tuple[str, str, str, str]] = connection.execute(
                 "select conversation_id, title, workspace_uris, parent_conversation_id from conversation_summaries").fetchall()
@@ -197,8 +207,18 @@ def conversation_source(tree: tuple[str, ...], transcripts: dict[str, Path],
     meta_digest: str = hashlib.sha256(orjson.dumps(meta_payload)).hexdigest() if any(
         item[1] or item[2] or item[3] for item in meta_payload
     ) else ""
-    return SessionSource(conversation_id, inputs[0], inputs, lambda: parse_conversation(tree, inputs, tree_summaries, profile),
-                         project=summary.workspace, folded=inputs[1:], metadata_digest=meta_digest)
+    def _fingerprint() -> str:
+        base: str = fingerprint(inputs)
+        if not meta_digest:
+            return base
+        return hashlib.sha256(base.encode() + b"\0" + meta_digest.encode()).hexdigest()
+
+    return SessionSource(
+        conversation_id, inputs[0], inputs,
+        lambda: parse_conversation(tree, inputs, tree_summaries, profile),
+        _fingerprint, inputs[0].stat().st_mtime,
+        project=summary.workspace, folded_count=len(inputs) - 1,
+    )
 
 
 def session_source(path: Path) -> SessionSource:
