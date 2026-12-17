@@ -36,4 +36,5 @@ re_chunk.workspace = true
 re_log_encoding = { workspace = true, features = ["encoder"] }
 re_log_msg = "0.46"
 re_sdk_types = { version = "0.46", default-features = false, features = ["glam"] }
+slam-rs = { path = "../slam-rs", features = ["test-fixtures"] }
 slam-rs-cli = { path = "../slam-rs-cli", features = ["catalog-core"] }
