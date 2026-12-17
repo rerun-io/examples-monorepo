@@ -1964,6 +1964,66 @@ cwd = "packages/gsplat-rust-renderer"
 depends-on = [{ task = "canonical-viewer-build", environment = "canonical-viewer" }]
 description = "Run Python and whole-target Rust integration contracts"
 
+# ═══════════════════════════════════════════════════════════════════════════
+# live-splat
+# ═══════════════════════════════════════════════════════════════════════════
+[feature.live-splat]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.live-splat.dependencies]
+brush-src = { path = "recipes/brush-src" }
+python = "3.12.*"
+rust = "1.98.*"
+cmake = "*"
+pkg-config = "*"
+numpy = "*"
+jaxtyping = "*"
+tyro = "*"
+rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
+
+[feature.live-splat.target.linux-64.dependencies]
+clang = "*"
+nasm = "*"
+sysroot_linux-64 = ">=2.34"
+
+[feature.live-splat.target.linux-aarch64.dependencies]
+clang = "*"
+sysroot_linux-aarch64 = ">=2.34"
+
+[feature.live-splat.pypi-dependencies]
+live-splat = { path = "packages/live-splat", editable = true }
+
+[feature.live-splat.activation]
+scripts = ["packages/live-splat/activate.sh"]
+
+[feature.live-splat.activation.env]
+PACKAGE_DIR = "packages/live-splat"
+PYREFLY_TARGET = "live_splat tools tests"
+CARGO_PROFILE_DEV_DEBUG = "0"
+CARGO_PROFILE_TEST_DEBUG = "0"
+CARGO_INCREMENTAL = "0"
+PKG_CONFIG_PATH = "${CONDA_PREFIX}/lib/pkgconfig"
+
+[feature.live-splat.target.linux-64.activation.env]
+CC_x86_64_unknown_linux_gnu = "x86_64-conda-linux-gnu-cc"
+
+[feature.live-splat.target.linux-aarch64.activation.env]
+CC_aarch64_unknown_linux_gnu = "aarch64-conda-linux-gnu-cc"
+
+[feature.live-splat.tasks.live-splat-build]
+cmd = "cargo build --release --workspace"
+cwd = "packages/live-splat"
+description = "Build the pure-Rust live-splat CLI and core"
+
+[feature.live-splat.tasks.live-splat-rust-check]
+cmd = "cargo-fmt -p live-splat-core -p live-splat-cli -- --check && cargo-clippy clippy --workspace --all-targets -- -D warnings && cargo test --release --workspace"
+cwd = "packages/live-splat"
+description = "Check Rust formatting, Clippy (-D warnings), and release unit tests"
+
+[feature.live-splat.tasks.gate]
+depends-on = ["lint", "typecheck", "deadcode", "tests", "live-splat-rust-check"]
+description = "Run Python and Rust author checks for live-splat"
+
 [feature.gsplat-rust-renderer.tasks.tests-golden]
 cmd = "pytest -q -ra -m golden"
 cwd = "packages/gsplat-rust-renderer"
@@ -4988,6 +5048,15 @@ gsplat-rust-renderer-dev = { features = [
     "dev",
     "ffmpeg",
 ], solve-group = "gsplat-rust-renderer", no-default-feature = true }
+live-splat = { features = [
+    "live-splat",
+    "ffmpeg",
+], solve-group = "live-splat", no-default-feature = true }
+live-splat-dev = { features = [
+    "live-splat",
+    "dev",
+    "ffmpeg",
+], solve-group = "live-splat", no-default-feature = true }
 canonical-viewer = { features = [
     "canonical-viewer",
     "ffmpeg",
