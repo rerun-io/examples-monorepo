@@ -23,6 +23,7 @@ from simplecv.rerun_walk_path import TRAIL
 from simplecv.stage_times import StageTimes
 
 from slam_rs import _core
+from slam_rs.blueprint import chase_eye_controls, ground_grid
 from slam_rs.catalog_feed import RIG_ENTITY, TIMELINE, CameraCalib, Frameset
 from slam_rs.columns import ColumnLog
 from slam_rs.frontend_log import KEYPOINT_RADIUS_PX, camera_entity, track_colors
@@ -810,6 +811,8 @@ def vio_blueprint(camera_positions: Sequence[int]) -> rrb.Blueprint:
                     origin="/world",
                     name="world",
                     contents=["/world/**"],
+                    line_grid=ground_grid(),
+                    eye_controls=chase_eye_controls(tracking_entity=f"{RUN_ENTITY}/{TRAIL}"),
                     overrides={f"{run}/{TRAIL}": trail for run in (RUN_ENTITY, VIO_RUN_ENTITY, GT_ENTITY)},
                 ),
                 rrb.Vertical(*views),
