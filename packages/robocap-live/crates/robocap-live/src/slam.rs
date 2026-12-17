@@ -555,7 +555,10 @@ mod tests {
             CAP_A_CALIBRATION,
             1,
             SlamProfile::Live,
-            &[parse_override("port.frontend_lag=true")?],
+            &[
+                parse_override("port.frontend_lag=true")?,
+                parse_override("config.vio_init_min_calm_ms=0")?,
+            ],
         )?;
         let image = Image::<u8, 1>::from_size_val(SMALL_SIZE, 0)?;
         for tick in 0..50 {
@@ -596,7 +599,10 @@ mod tests {
             CAP_A_CALIBRATION,
             1,
             SlamProfile::Live,
-            &[parse_override("port.frontend_lag=true")?],
+            &[
+                parse_override("port.frontend_lag=true")?,
+                parse_override("config.vio_init_min_calm_ms=0")?,
+            ],
         )?;
         let image = Image::<u8, 1>::from_size_val(SMALL_SIZE, 0)?;
         for first in [1_000_000_000, 2_000_000_000] {

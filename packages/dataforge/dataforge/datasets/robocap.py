@@ -102,6 +102,11 @@ RIG_REFERENCE: str = "imu_00"
 so the rig's reference sensor is the IMU node, not a camera."""
 IMU_DEVICE: int = 0
 """v1 logs the middle IMU (``dev0``) only. TODO(dataforge): also emit dev1/dev2."""
+MAG_DEVICE: int = 0
+"""The cap's one magnetometer (``MAGWriter_dev3``), ``mag_00``. The live recorder logs its field; the converter does not read
+the ``MAGWriter`` db yet."""
+MAG_NAME: str = "dev3"
+"""The vendor's name for that magnetometer (``MAGWriter_dev3``), logged as the node's name."""
 RUN_SOURCE: str = schema.SLAM_RS_SOURCE
 """Pose run the chase eye tracks: the slam-rs catalog result layer's final, loop-closed poses."""
 EXTRA_RUN_SOURCES: tuple[str, ...] = (schema.SLAM_RS_VIO_SOURCE,)
@@ -321,7 +326,7 @@ def video_epoch_ns(video_path: Path) -> int:
 
 
 def build_blueprint(camera_names: list[str]) -> rrb.Blueprint:
-    """Default layout: 3D rig + a grid of camera panes over gyro/accel plots.
+    """Default layout: 3D rig + a grid of camera panes over gyro/accel/magnetometer plots.
 
     Mirrors basalt's ``basalt_vio_blueprint.py`` layout, on exoego:v2 paths.
 
@@ -339,13 +344,55 @@ def build_blueprint(camera_names: list[str]) -> rrb.Blueprint:
         run_source=RUN_SOURCE,
         extra_run_sources=EXTRA_RUN_SOURCES,
         chase=CHASE,
-        plots=[
+        plots=sensor_plots(),
+    )
+
+
+def sensor_plots() -> list[rrb.TimeSeriesView]:
+    """The three sensor panes both layouts share: gyroscope and accelerometer of ``imu_00``, the field of ``mag_00``."""
+    return [
+        *(
             blueprints.sensor_plot(name, schema.imu_path(RIG, IMU_DEVICE), contents)
             for name, contents in (
                 ("Gyroscope", schema.gyro_path(RIG, IMU_DEVICE)),
                 ("Accelerometer", schema.accel_path(RIG, IMU_DEVICE)),
             )
-        ],
+        ),
+        blueprints.sensor_plot("Magnetometer", schema.mag_path(RIG, MAG_DEVICE), schema.field_path(RIG, MAG_DEVICE)),
+    ]
+
+
+def build_phone_blueprint(camera_names: list[str]) -> rrb.Blueprint:
+    """Phone layout (the live app on a 5.4-inch screen): the chase 3D view (frusta without their videos) over the first
+    camera, and the other cameras and the sensor plots as tabs below, one visible at a time. Same entities and view
+    builders as ``build_blueprint``.
+
+    Args:
+        camera_names: Full canonical camera labels in ``cam_00..cam_NN`` order (``list(CAMERA_DISPLAY_ORDER)``).
+
+    Returns:
+        The blueprint the live app activates on a phone; recordings keep ``build_blueprint``.
+    """
+    sources: tuple[str, ...] = (RUN_SOURCE, *EXTRA_RUN_SOURCES)
+    panes: list[rrb.Spatial2DView] = [blueprints.camera_view(name, RIG, index) for index, name in enumerate(camera_names)]
+    return rrb.Blueprint(
+        rrb.Vertical(
+            # The frustum videos stay out of 3D: a hidden tab decodes nothing, so the phone decodes the two shown cameras,
+            # not all six (measured on WebKit: ~180 -> ~70 decodes/s).
+            blueprints.now_view(
+                CHASE,
+                RUN_SOURCE,
+                sources,
+                window_s=blueprints.NOW_TRAIL_S,
+                colors={},
+                exclude=[f"- {schema.video_path(RIG, index)}" for index in range(len(camera_names))],
+            ),
+            panes[0],
+            rrb.Tabs(*panes[1:], *sensor_plots(), active_tab=0),
+            row_shares=[3, 3, 3],
+        ),
+        blueprints.time_panel(),
+        collapse_panels=True,
     )
 
 

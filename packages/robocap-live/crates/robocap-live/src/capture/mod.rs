@@ -14,6 +14,7 @@ pub mod camera;
 pub mod device;
 pub mod iio;
 pub mod imu;
+pub mod mag;
 
 use std::path::PathBuf;
 

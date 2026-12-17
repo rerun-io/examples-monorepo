@@ -12,9 +12,8 @@ use rerun::sink::{GrpcSinkConnectionState, LogSink};
 use super::display::APPLICATION_ID;
 use super::scene::{DeliveredState, SceneSnapshot};
 use super::video::VideoSample;
-use super::worker::{log_image, log_video_sample};
+use super::worker::log_video_sample;
 use super::{LogCounters, LogError, Prelude, Shutdown, scene};
-use crate::frame::Luma;
 use crate::frame::NUM_CAMERAS;
 
 /// What travels to the preview sender.
@@ -23,11 +22,6 @@ pub(super) enum PreviewItem {
     Video {
         seq: u64,
         sample: VideoSample,
-    },
-    Image {
-        camera: usize,
-        t_ns: i64,
-        luma: Luma,
     },
     Frame(Arc<SceneSnapshot>),
 }
@@ -195,6 +189,7 @@ impl PreviewSender {
                                     &fresh.0,
                                     &delivered.record(snapshot),
                                     self.prelude.content,
+                                    self.prelude.space,
                                 )
                             {
                                 self.counters.error("preview scene restore", &error);
@@ -228,15 +223,8 @@ impl PreviewSender {
                     log_video_sample(rec, sample);
                     Ok(())
                 }
-                PreviewItem::Image { camera, t_ns, luma } => {
-                    LogCounters::add(
-                        &self.counters.preview_payload_bytes,
-                        luma.as_slice().len() as u64,
-                    );
-                    log_image(rec, *camera, *t_ns, luma)
-                }
                 PreviewItem::Frame(record) => {
-                    scene::write_record(rec, &delivered.record(record), self.prelude.content)
+                    scene::write_record(rec, &delivered.record(record), self.prelude.content, self.prelude.space)
                 }
             };
             match result {

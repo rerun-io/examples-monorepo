@@ -7,6 +7,16 @@ mod process_encoder;
 #[cfg(all(unix, feature = "encoder"))]
 pub use process_encoder::{EncodedSample, EncoderConfig, EncoderStats, ProcessEncoder, VideoError};
 
+#[cfg(all(target_os = "linux", feature = "encoder"))]
+mod mpp;
+#[cfg(all(target_os = "linux", feature = "encoder"))]
+pub use mpp::{is_available as mpp_is_available, MppDirectEncoder};
+
+#[cfg(all(unix, feature = "encoder"))]
+mod h264;
+#[cfg(all(unix, feature = "encoder"))]
+pub use h264::H264Encoder;
+
 mod decoder;
 pub use decoder::{
     validate_y_plane, ColorRange, DecodeError, DecodedLuma16Frame, DecodedRgbFrame,
