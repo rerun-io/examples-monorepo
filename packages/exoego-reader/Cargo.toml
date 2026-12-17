@@ -1,0 +1,29 @@
+[package]
+name = "exoego-reader"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+arrow = { version = "=58.4.1", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
+kornia-staging-3d = { path = "../kornia-staging/crates/kornia-staging-3d" }
+kornia-staging-io = { path = "../kornia-staging/crates/kornia-staging-io", features = ["decoder-openh264", "decoder-rav1d"] }
+nalgebra = "0.35"
+re_chunk = "0.46.1"
+re_chunk_index = "0.46.1"
+re_chunk_store = { version = "0.46.1", default-features = false }
+re_entity_db = { version = "0.46.1", default-features = false }
+re_log_encoding = { version = "0.46.1", default-features = false, features = ["decoder", "encoder"] }
+re_log_msg = "0.46.1"
+re_log_types = "0.46.1"
+re_protos = "0.46.1"
+re_redap_client = "0.46.1"
+re_sdk_types = { version = "0.46.1", default-features = false, features = ["glam"] }
+re_tf = { version = "0.46.1", default-features = false }
+re_uri = "0.46.1"
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
+tokio-stream = "0.1"
+tonic = { version = "=0.14.6", default-features = false, features = ["transport"] }

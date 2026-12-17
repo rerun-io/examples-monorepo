@@ -9,15 +9,15 @@ use crate::calib::catalog::CatalogError;
 #[cfg(feature = "catalog-decode")]
 pub mod decode;
 #[cfg(feature = "catalog")]
-pub mod luma;
-#[cfg(feature = "catalog")]
 mod extrinsics;
+#[cfg(feature = "catalog")]
+pub mod luma;
 #[cfg(feature = "catalog-decode")]
 mod raw_luma;
 #[cfg(feature = "catalog")]
 pub mod reader;
 #[cfg(feature = "catalog")]
-mod source;
+pub use exoego_reader::source;
 #[cfg(feature = "catalog")]
 mod statics;
 
@@ -415,60 +415,11 @@ pub fn frameset_tolerance_ns(cameras: &[&[i64]]) -> Result<i64, CatalogError> {
 }
 
 /// Per-element median of per-frame values (mean of middle two when even) and max absolute deviation.
-pub fn median_rows(rows: &[Vec<f64>]) -> Result<(Vec<f64>, f64), CatalogError> {
-    let width = rows
-        .first()
-        .map(Vec::len)
-        .ok_or_else(|| CatalogError("no per-frame values to take a median of".into()))?;
-    if rows
-        .iter()
-        .any(|r| r.len() != width || r.iter().any(|v| !v.is_finite()))
-    {
-        return Err(CatalogError(
-            "per-frame values differ in length or are not finite".into(),
-        ));
-    }
-    let median: Vec<f64> = (0..width)
-        .map(|col| {
-            let mut vals: Vec<f64> = rows.iter().map(|r| r[col]).collect();
-            vals.sort_by(f64::total_cmp);
-            let m = vals.len() / 2;
-            if vals.len() % 2 == 1 {
-                vals[m]
-            } else {
-                (vals[m - 1] + vals[m]) / 2.0
-            }
-        })
-        .collect();
-    let deviation = rows
-        .iter()
-        .flat_map(|r| r.iter().zip(&median).map(|(a, b)| (a - b).abs()))
-        .fold(0.0, f64::max);
-    Ok((median, deviation))
-}
+#[cfg(feature = "catalog")]
+pub use exoego_reader::intrinsics::median_rows;
 
-/// The video codecs a `VideoStream:codec` static names (`rerun::components::VideoCodec`, a FourCC).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VideoCodec {
-    H264,
-    H265,
-    Av1,
-}
-
-impl VideoCodec {
-    /// The codec of a `VideoStream:codec` value.
-    pub fn from_fourcc(value: u32) -> Result<Self, CatalogError> {
-        match &value.to_be_bytes() {
-            b"avc1" => Ok(Self::H264),
-            b"hev1" => Ok(Self::H265),
-            b"av01" => Ok(Self::Av1),
-            other => Err(CatalogError(format!(
-                "unsupported video codec {:?}",
-                String::from_utf8_lossy(other)
-            ))),
-        }
-    }
-}
+#[cfg(feature = "catalog")]
+pub use exoego_reader::video::VideoCodec;
 
 /// Static `Transform3D` as stored: `mat3x3` (column-major) or `quaternion_xyzw`, `translation`, and `relation` (1 ParentFromChild, 2 ChildFromParent).
 #[derive(Debug, Clone, Copy)]
@@ -736,6 +687,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "catalog")]
     #[test]
     fn the_median_of_an_even_count_is_the_middle_mean() -> Result<(), CatalogError> {
         let (median, deviation) = median_rows(&[
@@ -743,12 +695,14 @@ mod tests {
             vec![3.0, 10.0],
             vec![2.0, 13.0],
             vec![9.0, 10.0],
-        ])?;
+        ])
+        .map_err(|e| CatalogError(e.to_string()))?;
         assert_eq!(median, [2.5, 10.0]);
         assert_eq!(deviation, 6.5);
         Ok(())
     }
 
+    #[cfg(feature = "catalog")]
     #[test]
     fn codecs_are_read_from_their_fourcc() {
         assert_eq!(

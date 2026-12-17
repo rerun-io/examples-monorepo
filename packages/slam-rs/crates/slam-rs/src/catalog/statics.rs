@@ -1,90 +1,14 @@
-//! Typed reads of a segment's static components, keyed `"{entity}:{component}"`.
+//! SLAM-specific static component reads built on `exoego_reader::statics`.
 
-use std::collections::BTreeMap;
+use anyhow::{Result, bail, ensure};
+use arrow::array::{Float64Array, Int64Array};
 
-use anyhow::{Context, Result, bail, ensure};
-use arrow::array::{Array, ArrayRef, FixedSizeListArray, Float64Array, Int64Array, ListArray, StringArray};
-use arrow::compute::cast;
-use arrow::datatypes::DataType;
+pub(super) use exoego_reader::statics::{
+    Statics, WORLD, flat_values, numbers, optional_number, optional_string, typed_scalar,
+};
 
 use super::{RigLayout, StoredTransform};
 
-pub(super) const WORLD: &str = "/world";
-pub(super) type Statics = BTreeMap<String, ArrayRef>;
-
-fn unwrap_lists(mut array: ArrayRef) -> ArrayRef {
-    loop {
-        if let Some(list) = array.as_any().downcast_ref::<FixedSizeListArray>() {
-            array = list.values().clone();
-        } else if let Some(list) = array.as_any().downcast_ref::<ListArray>() {
-            // `values()` is the whole child buffer; one row's list is only its offsets' span of it.
-            let offsets = list.value_offsets();
-            let (start, end) = (offsets[0] as usize, offsets[list.len()] as usize);
-            array = list.values().slice(start, end - start);
-        } else {
-            return array;
-        }
-    }
-}
-fn flat(statics: &Statics, key: &str) -> Result<ArrayRef> {
-    let array = unwrap_lists(
-        statics
-            .get(key)
-            .with_context(|| format!("missing static {key}"))?
-            .clone(),
-    );
-    ensure!(array.null_count() == 0, "null static {key}");
-    Ok(array)
-}
-pub(super) fn flat_values(value: &ArrayRef) -> Result<Vec<f64>> {
-    let array = cast(&unwrap_lists(value.clone()), &DataType::Float64)?;
-    let values = array
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .context("expected numbers")?;
-    ensure!(
-        values.null_count() == 0 && values.values().iter().all(|v| v.is_finite()),
-        "expected finite numbers"
-    );
-    Ok(values.values().to_vec())
-}
-pub(super) fn numbers<const N: usize>(statics: &Statics, key: &str) -> Result<[f64; N]> {
-    let value = statics
-        .get(key)
-        .with_context(|| format!("missing static {key}"))?;
-    flat_values(value)?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("{key}: expected {N} finite values"))
-}
-pub(super) fn optional_number(statics: &Statics, key: &str) -> Result<Option<f64>> {
-    statics
-        .contains_key(key)
-        .then(|| numbers::<1>(statics, key).map(|v| v[0]))
-        .transpose()
-}
-fn typed_scalar<A: Array + 'static, T>(
-    statics: &Statics,
-    key: &str,
-    expected: &str,
-    extract: impl FnOnce(&A) -> Result<T>,
-) -> Result<T> {
-    let array = flat(statics, key)?;
-    let typed = array
-        .as_any()
-        .downcast_ref::<A>()
-        .with_context(|| format!("{key}: expected {expected}"))?;
-    ensure!(typed.len() == 1, "{key}: expected one {expected}");
-    extract(typed)
-}
-fn string(statics: &Statics, key: &str) -> Result<String> {
-    typed_scalar::<StringArray, _>(statics, key, "string", |a| Ok(a.value(0).into()))
-}
-pub(super) fn optional_string(statics: &Statics, key: &str) -> Result<Option<String>> {
-    statics
-        .contains_key(key)
-        .then(|| string(statics, key))
-        .transpose()
-}
 fn refuse_untyped(statics: &Statics, typed: &str, untyped: &[String]) -> Result<bool> {
     if statics.contains_key(typed) {
         return Ok(true);
@@ -172,7 +96,10 @@ pub(super) fn imu_t_rig(statics: &Statics, layout: &RigLayout) -> Result<[f64; 1
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, StringArray};
 
     use super::*;
 

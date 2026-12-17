@@ -1,19 +1,17 @@
 //! Read any `exoego:v2` segment from a Rerun catalog (`GetRrdManifest` + `FetchChunks`) or local
 //! `.rrd` recording(s), resolving static and articulated named-frame camera-to-IMU extrinsics.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use super::extrinsics::{load_extrinsics, se3_to_row_major, tf_components};
 use super::source::{LocalRrd, Segment, chunk_span};
 use super::statics::{
-    Statics, WORLD, applied_imu_shift_ns, flat_values, gravity_ms2, imu_t_rig, numbers,
-    optional_number, optional_string, stored_transform,
+    Statics, WORLD, applied_imu_shift_ns, gravity_ms2, imu_t_rig, numbers, optional_number,
+    optional_string, stored_transform,
 };
 use super::{
     Frameset, ImuRow, LayoutColumn, RigLayout, VideoCodec, frameset_tolerance_ns, imu_t_cam,
-    match_framesets, median_rows, pair_imu, rig_layout, select_cameras,
+    match_framesets, pair_imu, rig_layout, select_cameras,
 };
 use crate::calib::{
     Calibration, CameraParts, ImuParts,
@@ -22,6 +20,9 @@ use crate::calib::{
 use crate::lie::Se3;
 use anyhow::{Context, Result, bail, ensure};
 use arrow::array::{Array, ArrayRef, Float64Array, ListArray, UInt8Array};
+use exoego_reader::intrinsics::{
+    StaticIntrinsics as Intrinsics, load_static_intrinsics as load_intrinsics,
+};
 use re_chunk::{Chunk, ChunkId, ComponentIdentifier, EntityPath};
 use re_entity_db::EntityDb;
 use re_log_types::{StoreId, StoreKind};
@@ -155,7 +156,12 @@ impl SegmentParts {
     ) -> std::result::Result<crate::replay::ReplayInput, String> {
         let frameset_bytes = self.clip.frameset_bytes();
         let pixels = if let Some(luma) = self.raw_luma {
-            super::raw_luma::pack_raw_luma(&luma, &self.framesets, &self.clip.resolution_wh, downscale)?
+            super::raw_luma::pack_raw_luma(
+                &luma,
+                &self.framesets,
+                &self.clip.resolution_wh,
+                downscale,
+            )?
         } else if streaming {
             let reader = super::decode::spawn_streaming_decoder(
                 self.videos,
@@ -193,7 +199,10 @@ pub fn read(request: &CatalogRequest) -> Result<SegmentRead> {
 
 /// Read an `exoego:v2` recording from one or more local `.rrd` files (stacked layers).
 pub fn read_rrd(request: &RrdRequest) -> Result<SegmentRead> {
-    ensure!(!request.paths.is_empty(), "at least one .rrd path is required");
+    ensure!(
+        !request.paths.is_empty(),
+        "at least one .rrd path is required"
+    );
     read_from(Location::Rrd(&request.paths), &request.options)
 }
 
@@ -234,14 +243,25 @@ fn read_from(location: Location<'_>, options: &ReadOptions) -> Result<SegmentRea
     })
 }
 
-fn choose_timeline(segment: &Segment, entity: &str, component: &'static str, requested: Option<&str>) -> Result<String> {
+fn choose_timeline(
+    segment: &Segment,
+    entity: &str,
+    component: &'static str,
+    requested: Option<&str>,
+) -> Result<String> {
     if let Some(tl) = requested {
         return Ok(tl.to_owned());
     }
-    if !segment.temporal_chunks(entity, DEFAULT_TIMELINE, component).is_empty() {
+    if !segment
+        .temporal_chunks(entity, DEFAULT_TIMELINE, component)
+        .is_empty()
+    {
         return Ok(DEFAULT_TIMELINE.to_owned());
     }
-    if !segment.temporal_chunks(entity, FALLBACK_TIMELINE, component).is_empty() {
+    if !segment
+        .temporal_chunks(entity, FALLBACK_TIMELINE, component)
+        .is_empty()
+    {
         return Ok(FALLBACK_TIMELINE.to_owned());
     }
     bail!("{entity}: no {component} samples on {DEFAULT_TIMELINE} or {FALLBACK_TIMELINE}");
@@ -275,11 +295,9 @@ async fn read_segment(
 
     let luma_paths: Vec<String> = fed.iter().map(|c| RigLayout::luma(c)).collect();
     let video_paths: Vec<String> = fed.iter().map(|c| RigLayout::video(c)).collect();
-    let use_luma = luma_paths.iter().all(|p| {
-        columns
-            .iter()
-            .any(|(e, c)| e == p && c == "Image:buffer")
-    });
+    let use_luma = luma_paths
+        .iter()
+        .all(|p| columns.iter().any(|(e, c)| e == p && c == "Image:buffer"));
     let (track_paths, track_component) = if use_luma {
         (&luma_paths, "Image:buffer")
     } else {
@@ -289,21 +307,33 @@ async fn read_segment(
         Segment::Remote { .. } => Some(DEFAULT_TIMELINE),
         Segment::Local(_) => options.timeline.as_deref(),
     };
-    let timeline = choose_timeline(segment, &track_paths[0], track_component, requested_timeline)?;
+    let timeline = choose_timeline(
+        segment,
+        &track_paths[0],
+        track_component,
+        requested_timeline,
+    )?;
     let codecs = if use_luma {
         Vec::new()
     } else {
         video_paths
             .iter()
             .map(|path| {
-                let fourcc = numbers::<1>(&statics, &format!("{path}:VideoStream:codec"))?[0] as u32;
+                let fourcc =
+                    numbers::<1>(&statics, &format!("{path}:VideoStream:codec"))?[0] as u32;
                 VideoCodec::from_fourcc(fourcc).with_context(|| path.clone())
             })
             .collect::<Result<Vec<_>>>()?
     };
 
-    let (mut tracks, sets) =
-        load_packet_tracks(segment, track_paths, track_component, &timeline, options.limit).await?;
+    let (mut tracks, sets) = load_packet_tracks(
+        segment,
+        track_paths,
+        track_component,
+        &timeline,
+        options.limit,
+    )
+    .await?;
     let window = (sets[0].0, sets[sets.len() - 1].0);
     let intrinsics = load_intrinsics(segment, &statics, &fed, &timeline, window).await?;
     let imu_rate_hz = imu_rate_hz(segment, &statics, &layout.imu, &timeline)?;
@@ -385,30 +415,8 @@ async fn load_statics(segment: &mut Segment, layout: &RigLayout) -> Result<(Stat
     entities.extend(segment.entities_under(&layout.rig, None, &tf_components()));
     entities.sort();
     entities.dedup();
-    let ids = segment.static_chunks(&entities);
-    let mut statics = Statics::new();
     let mut db = EntityDb::new(StoreId::random(StoreKind::Recording, "slam_rs_tf"));
-    segment
-        .fetch(&ids, |chunk| {
-            for column in chunk.components().values() {
-                let key = format!("{}:{}", chunk.entity_path(), column.descriptor.component);
-                // A static written more than once keeps its last write, as in the viewer.
-                let Some(row) = (0..column.list_array.len())
-                    .rev()
-                    .find(|&row| column.list_array.is_valid(row))
-                else {
-                    continue;
-                };
-                let value = column.list_array.value(row);
-                if let Some(previous) = statics.insert(key.clone(), value.clone()) {
-                    ensure!(previous == value, "conflicting static {key}");
-                }
-            }
-            db.add_chunk(&Arc::new(chunk))
-                .context("insert static chunk into re_tf EntityDb")?;
-            Ok(())
-        })
-        .await?;
+    let statics = exoego_reader::statics::load_statics(segment, &entities, &mut db).await?;
     Ok((statics, db))
 }
 
@@ -422,7 +430,10 @@ async fn load_packet_tracks(
     let mut index: Vec<(i64, ChunkId)> = Vec::new();
     for path in track_paths {
         let chunks = segment.temporal_chunks(path, timeline, component);
-        ensure!(!chunks.is_empty(), "{path}: no {component} samples on {timeline}");
+        ensure!(
+            !chunks.is_empty(),
+            "{path}: no {component} samples on {timeline}"
+        );
         index.extend(chunks.into_iter().map(|(start, _, _, id)| (start, id)));
     }
     index.sort();
@@ -479,121 +490,20 @@ fn extract_bytes(value: &ArrayRef) -> Result<arrow::buffer::ScalarBuffer<u8>> {
             .context("sample must contain uint8 bytes")?;
         return Ok(bytes.values().clone());
     }
-    bail!("expected uint8 buffer or list of uint8 buffers, got {:?}", value.data_type());
+    bail!(
+        "expected uint8 buffer or list of uint8 buffers, got {:?}",
+        value.data_type()
+    );
 }
-
-
-/// One camera's pinhole intrinsics and distortion, as read by [`load_intrinsics`].
-struct Intrinsics {
-    camera: String,
-    image_from_camera: [f64; 9],
-    resolution_wh: [f64; 2],
-    distortion_model: String,
-    coefficients: Vec<f64>,
-}
-
-/// Per camera: `Pinhole:image_from_camera`, `Pinhole:resolution` and `DistortionCoefficients`, static or, for a
-/// camera that ships them per frame, the median over the replayed frames (`slam_rs::catalog::median_rows`).
-async fn load_intrinsics(
-    segment: &mut Segment,
-    statics: &Statics,
-    cameras: &[String],
-    timeline: &str,
-    window: (i64, i64),
-) -> Result<Vec<Intrinsics>> {
-    const K: &str = "Pinhole:image_from_camera";
-    const RESOLUTION: &str = "Pinhole:resolution";
-    const COEFFICIENTS: &str = "simplecv.components.DistortionCoefficients";
-    let mut result = Vec::with_capacity(cameras.len());
-    for camera in cameras {
-        let pinhole = format!("{camera}/pinhole");
-        let distortion_model =
-            match optional_string(statics, &format!("{pinhole}:simplecv.components.DistortionModel"))? {
-                Some(model) => model,
-                None => match optional_string(statics, &format!("{camera}:camera_model"))? {
-                    Some(model) => model,
-                    None => bail!(
-                        "missing static {pinhole}:simplecv.components.DistortionModel"
-                    ),
-                },
-            };
-        let static_of = |c: &str| statics.contains_key(&format!("{pinhole}:{c}"));
-        let has_coefficients = distortion_model != "pinhole" || static_of(COEFFICIENTS);
-        let mut needed: Vec<&str> = vec![K, RESOLUTION];
-        if has_coefficients {
-            needed.push(COEFFICIENTS);
-        }
-        let temporal: Vec<&str> = needed.into_iter().filter(|c| !static_of(c)).collect();
-        let queries: Vec<_> = temporal
-            .iter()
-            .map(|&c| (pinhole.as_str(), ComponentIdentifier::from(c)))
-            .collect();
-        let ids = segment.temporal_ids_in(&queries, timeline, window);
-        let mut per_frame: BTreeMap<&str, Vec<Vec<f64>>> = BTreeMap::new();
-        segment
-            .fetch(&ids, |chunk| {
-                for &component in &temporal {
-                    for (t, value) in rows(&chunk, timeline, component)? {
-                        if (window.0..=window.1).contains(&t) {
-                            per_frame
-                                .entry(component)
-                                .or_default()
-                                .push(flat_values(&value)?);
-                        }
-                    }
-                }
-                Ok(())
-            })
-            .await?;
-        let value = |component: &str| -> Result<Vec<f64>> {
-            if static_of(component) {
-                return flat_values(&statics[&format!("{pinhole}:{component}")]);
-            }
-            let rows = per_frame.get(component).with_context(|| {
-                format!("{pinhole}: no {component}, neither static nor in the replayed frames")
-            })?;
-            let (median, deviation) = median_rows(rows)?;
-            if deviation > 0.0 {
-                eprintln!(
-                    "catalog: {pinhole}: {component} changes per frame; the median of {} frames is used (largest deviation {deviation:.3e})",
-                    rows.len()
-                );
-            }
-            Ok(median)
-        };
-        let (k, resolution) = (value(K)?, value(RESOLUTION)?);
-        ensure!(
-            k.len() == 9 && resolution.len() == 2,
-            "{pinhole}: malformed intrinsics"
-        );
-        let coefficients = if has_coefficients {
-            value(COEFFICIENTS)?
-        } else {
-            Vec::new()
-        };
-        result.push(Intrinsics {
-            camera: camera.clone(),
-            image_from_camera: std::array::from_fn(|i| k[i]),
-            resolution_wh: [resolution[0], resolution[1]],
-            distortion_model,
-            coefficients,
-        });
-    }
-    Ok(result)
-}
-
 
 fn imu_rate_hz(segment: &Segment, statics: &Statics, imu: &str, timeline: &str) -> Result<f64> {
     if let Some(rate) = optional_number(statics, &format!("{imu}:simplecv.ImuCalibration:rate_hz"))?
     {
         return Ok(rate);
     }
-    let (span, rows) = chunk_span(&segment.temporal_chunks(
-        &format!("{imu}/gyro"),
-        timeline,
-        "Scalars:scalars",
-    ))
-    .context("IMU has no gyro samples")?;
+    let (span, rows) =
+        chunk_span(&segment.temporal_chunks(&format!("{imu}/gyro"), timeline, "Scalars:scalars"))
+            .context("IMU has no gyro samples")?;
     ensure!(
         rows > 1 && span > 0,
         "{imu}: too few gyro samples to tell their rate"
@@ -806,6 +716,7 @@ fn calibration(
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::Arc;
 
     use arrow::array::{Int64Array, StringArray};
     use nalgebra::Vector3;
@@ -841,10 +752,18 @@ mod tests {
 
         let mut chunks: Vec<Chunk> = vec![
             Chunk::builder("/world")
-                .with_row(RowId::new(), TimePoint::STATIC, [(desc("simplecv.Gravity:magnitude_ms2"), f64_arr(&[9.794]))])
+                .with_row(
+                    RowId::new(),
+                    TimePoint::STATIC,
+                    [(desc("simplecv.Gravity:magnitude_ms2"), f64_arr(&[9.794]))],
+                )
                 .build()?,
             Chunk::builder("/world/rig_00")
-                .with_row(RowId::new(), TimePoint::STATIC, [(desc("reference"), str_arr(&["imu_00"]))])
+                .with_row(
+                    RowId::new(),
+                    TimePoint::STATIC,
+                    [(desc("reference"), str_arr(&["imu_00"]))],
+                )
                 .build()?,
             Chunk::builder("/world/rig_00/imu_00")
                 .with_row(RowId::new(), TimePoint::STATIC, imu_cols)
@@ -872,7 +791,11 @@ mod tests {
             );
             chunks.push(
                 Chunk::builder(cam.as_str())
-                    .with_row(RowId::new(), TimePoint::STATIC, [(desc("camera_model"), str_arr(&["pinhole"]))])
+                    .with_row(
+                        RowId::new(),
+                        TimePoint::STATIC,
+                        [(desc("camera_model"), str_arr(&["pinhole"]))],
+                    )
                     .build()?,
             );
             chunks.push(
@@ -889,14 +812,20 @@ mod tests {
             let (s, c) = (yaw * 0.5).sin_cos();
             joint_b = joint_b.with_archetype_auto_row(
                 tp(t_ns),
-                &Transform3D::from_translation_rotation([0.0, 0.0, 0.25], RrQuat::from_xyzw([0.0, 0.0, s as f32, c as f32]))
-                    .with_parent_frame("Trunk")
-                    .with_child_frame("Head_2"),
+                &Transform3D::from_translation_rotation(
+                    [0.0, 0.0, 0.25],
+                    RrQuat::from_xyzw([0.0, 0.0, s as f32, c as f32]),
+                )
+                .with_parent_frame("Trunk")
+                .with_child_frame("Head_2"),
             );
         }
         chunks.push(joint_b.build()?);
 
-        let (mut gyro_b, mut accel_b) = (Chunk::builder("/world/rig_00/imu_00/gyro"), Chunk::builder("/world/rig_00/imu_00/accel"));
+        let (mut gyro_b, mut accel_b) = (
+            Chunk::builder("/world/rig_00/imu_00/gyro"),
+            Chunk::builder("/world/rig_00/imu_00/accel"),
+        );
         for step in 0..=30_i64 {
             let t = tp(step * 5_000_000);
             gyro_b = gyro_b.with_archetype_auto_row(t.clone(), &Scalars::new([0.0, 0.0, 0.01]));
@@ -908,7 +837,10 @@ mod tests {
             let mut img_b = Chunk::builder(format!("/world/rig_00/cam_{cam_idx:02}/pinhole/luma"));
             for (fi, &t_ns) in [0_i64, 50_000_000, 100_000_000].iter().enumerate() {
                 let px = (fi * 30 + cam_idx * 7 + 10) as u8;
-                img_b = img_b.with_archetype_auto_row(tp(t_ns), &Image::from_l8([px; 16 * 12].as_slice(), [16, 12]));
+                img_b = img_b.with_archetype_auto_row(
+                    tp(t_ns),
+                    &Image::from_l8([px; 16 * 12].as_slice(), [16, 12]),
+                );
             }
             chunks.push(img_b.build()?);
         }
@@ -947,7 +879,8 @@ mod tests {
         let t0 = Vector3::new(0.03, 0.0, 0.35);
         assert!((per_frame[0][0].translation - t0).norm() < 1e-6);
         assert!((per_frame[1][0].translation - t0).norm() < 1e-6);
-        let t100 = So3::exp(&Vector3::new(0.0, 0.0, 0.4)) * Vector3::new(0.03, 0.0, 0.1) + Vector3::new(0.0, 0.0, 0.25);
+        let t100 = So3::exp(&Vector3::new(0.0, 0.0, 0.4)) * Vector3::new(0.03, 0.0, 0.1)
+            + Vector3::new(0.0, 0.0, 0.25);
         assert!((per_frame[2][0].translation - t100).norm() < 1e-6);
 
         #[cfg(feature = "catalog-decode")]
