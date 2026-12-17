@@ -126,8 +126,25 @@ def test_holdout_evaluation_reads_dynamic_targets_from_gpu_cache(monkeypatch: An
         lambda *_args, **_kwargs: torch.tensor(0.75),
     )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
+    lpips_inputs: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    class FakeLpips:
+        def __init__(self, **kwargs: Any) -> None:
+            assert kwargs == {"net_type": "alex", "normalize": True}
+
+        def to(self, _device: torch.device) -> "FakeLpips":
+            return self
+
+        def __call__(self, rendered: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+            lpips_inputs.append((rendered, target))
+            return torch.tensor(0.25 * len(lpips_inputs))
+
+    monkeypatch.setattr("gauss_surf.train_gsplat.evaluation.LearnedPerceptualImagePatchSimilarity", FakeLpips)
 
     metrics: dict[str, float] = evaluate_holdout({"means": torch.zeros((1, 3))}, cache)
 
     assert np.isfinite(metrics["psnr"])
     assert metrics["ssim"] == 0.75
+    assert metrics["lpips"] == 0.375
+    assert [tuple(rendered.shape) for rendered, _ in lpips_inputs] == [(1, 3, 16, 16), (1, 3, 16, 16)]
+    assert all(float(target.min()) >= 0.0 and float(target.max()) <= 1.0 for _, target in lpips_inputs)

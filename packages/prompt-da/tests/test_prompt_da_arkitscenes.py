@@ -23,7 +23,7 @@ from arkitscenes_download.paths import CONFIDENCE, DEPTH_METER, DEPTH_PROMPTDA, 
 from rerun.catalog import DatasetEntry  # noqa: E402
 from rerun.experimental.dataloader import RerunIterableDataset  # noqa: E402
 from simplecv.depth_video import DEPTH_GOP, DEPTH_QP, DepthVideo, iter_depth_codes, read_depth_video  # noqa: E402
-from simplecv.rerun_dataloader import SegmentNvdecDecoder  # noqa: E402
+from simplecv.rerun_dataloader import EncodedSegmentationDecoder, SegmentNvdecDecoder  # noqa: E402
 from simplecv.rerun_live_mesh import front_faced_mesh  # noqa: E402
 from simplecv.testing import encode_depth_av1  # noqa: E402
 
@@ -110,7 +110,8 @@ def test_promptda_dataset_uses_nvdec_and_fetches_fusion_confidence(monkeypatch: 
     assert captured["decoder_args"] == (dataset, VIDEO_WIDE, "video_time", torch.device("cuda"))
     fields = captured["dataset_kwargs"]["fields"]  # type: ignore[index]
     assert fields["video"].decode is decoder  # type: ignore[index]
-    assert fields["conf"].path == f"/{CONFIDENCE}:SegmentationImage:buffer"  # type: ignore[index]
+    assert fields["conf"].path == f"/{CONFIDENCE}:EncodedSegmentationImage:blob"  # type: ignore[index]
+    assert isinstance(fields["conf"].decode, EncodedSegmentationDecoder)  # type: ignore[index]
     assert captured["dataset_kwargs"]["fetch_block_size"] == 1024  # type: ignore[index]
 
 
@@ -156,6 +157,17 @@ def test_promptda_collate_keeps_stored_confidence_and_honors_ingest_rotation() -
     ])
     assert second_batch is not None
     assert second_batch.timestamps_ns == [112]
+    no_confidence = collate([
+        {
+            "video": torch.arange(18, dtype=torch.uint8).reshape(3, 3, 2),
+            "depth": torch.zeros((1, 256, 192), dtype=torch.uint16),
+            "conf": None,
+            "k": torch.eye(3, dtype=torch.float32).T.reshape(9),
+            "pose_t": torch.tensor([1.0, 2.0, 3.0]),
+            "pose_q": torch.tensor([0.0, 0.0, 0.0, 1.0]),
+        }
+    ])
+    assert no_confidence is None
 
 
 def test_fuse_and_log_batch_preserves_frame_order_and_fusion_inputs(monkeypatch: pytest.MonkeyPatch) -> None:

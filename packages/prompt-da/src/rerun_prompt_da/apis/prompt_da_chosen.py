@@ -38,6 +38,7 @@ from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer
 from simplecv.catalog_video_reader import ChunkedVideoDecoder, open_decoders
 from simplecv.depth_video import DepthVideo, depth_codes_at, millimetres_per_code, read_catalog_depth_video
+from simplecv.segmentation_media import decode_segmentation_png
 
 from rerun_prompt_da.apis.arkitscenes_shared import connect_catalog, world_t_cam_from_pose
 from rerun_prompt_da.apis.prompt_da_arkitscenes import (
@@ -51,7 +52,7 @@ from rerun_prompt_da.trt_predictor import PromptDATrtPredictor
 
 CHOSEN_SHARPNESS_COLUMN: str = f"/{FRAME_SELECTION_WIDE}:sharpness"
 """Sparse chosen-wide-frame component written by gauss-surf frame selection."""
-CONFIDENCE_COLUMN: str = f"/{CONFIDENCE}:SegmentationImage:buffer"
+CONFIDENCE_COLUMN: str = f"/{CONFIDENCE}:EncodedSegmentationImage:blob"
 INTRINSICS_COLUMN: str = f"/{PINHOLE_WIDE}:Pinhole:image_from_camera"
 POSE_TRANSLATION_COLUMN: str = f"/{RIG}:Transform3D:translation"
 POSE_QUATERNION_COLUMN: str = f"/{RIG}:Transform3D:quaternion"
@@ -138,7 +139,7 @@ def chosen_batches(
             list(decoder.get_frames_at(packet_indices)),
             [torch.from_numpy(prompt_hw) for prompt_hw in prompts_hw],
             [
-                torch.from_numpy(np.asarray(component_instance(row[CONFIDENCE_COLUMN], CONFIDENCE_COLUMN), dtype=np.uint8).reshape(prompt_hw.shape))
+                torch.from_numpy(decode_segmentation_png(bytes(component_instance(row[CONFIDENCE_COLUMN], CONFIDENCE_COLUMN))).reshape(prompt_hw.shape))
                 for row, prompt_hw in zip(batch_rows, prompts_hw, strict=True)
             ],
             # Rerun stores Pinhole image_from_camera flattened column-major.

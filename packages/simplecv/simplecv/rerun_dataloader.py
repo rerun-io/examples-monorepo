@@ -38,6 +38,7 @@ from simplecv.catalog_video_codec import CatalogCodecName
 from simplecv.catalog_video_reader import ChunkedVideoDecoder, open_decoders
 from simplecv.nvdec_color import StreamFormat, rgb_from_frame
 from simplecv.packet_decode import PROBE_KEYFRAMES, EncodedSample, RunFormat, decode_window, open_stream, probe_run
+from simplecv.segmentation_media import decode_segmentation_png
 
 TimedeltaNs: TypeAlias = Shaped[ndarray, " n_samples"]
 """Catalog index values in timeline order, preserving the timeline dtype."""
@@ -46,6 +47,37 @@ FrameRgbChw: TypeAlias = UInt8[Tensor, "3 h w"]
 RECOMMENDED_FETCH_BLOCK_SIZE: int = 1024
 """Recommended samples per query when a decoder ignores the shipped payloads."""
 DecodedT = TypeVar("DecodedT")
+
+
+class EncodedSegmentationDecoder(ColumnDecoder[Tensor]):
+    """Decode ``EncodedSegmentationImage:blob`` PNG rows to flat uint8 class-ID tensors."""
+
+    def decode(self, batch: FieldBatch, requests: Sequence[DecodeRequest]) -> Sequence[Tensor | None]:
+        """Decode each request's PNG blob into a flat uint8 tensor."""
+        column: pa.Array = batch.column
+        decoded: list[Tensor | None] = []
+        request: DecodeRequest
+        for request in requests:
+            row: int = request.output_row_indices[0]
+            cell = column[row]
+            if not cell.is_valid:
+                decoded.append(None)
+                continue
+            items = cell.as_py()
+            if not items:
+                decoded.append(None)
+                continue
+            raw_blob: object = items[0] if not isinstance(items[0], int) else items
+            if raw_blob is None:
+                decoded.append(None)
+                continue
+            if isinstance(raw_blob, (bytes, bytearray, memoryview, list)):
+                blob_bytes: bytes = bytes(raw_blob)
+            else:
+                raise TypeError(f"expected PNG bytes in EncodedSegmentationImage:blob, got {type(raw_blob).__name__}")
+            labels: UInt8[ndarray, "h w"] = decode_segmentation_png(blob_bytes)
+            decoded.append(torch.from_numpy(labels.reshape(-1).copy()))
+        return decoded
 
 
 class SegmentNvdecDecoder(ColumnDecoder[Tensor]):
