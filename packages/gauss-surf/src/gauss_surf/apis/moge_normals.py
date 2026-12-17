@@ -2,6 +2,7 @@
 
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,6 @@ from einops import rearrange
 from jaxtyping import Float32, UInt8
 from monopriors.models.moge_v2 import DEFAULT_IMAGE_HW, MoGeV2NormalOutput, MoGeV2TrtPredictor
 from numpy import ndarray
-from rerun.catalog import DatasetEntry
 from simplecv.camera_parameters import Intrinsics, rescale_intri
 from simplecv.catalog_layers import atomic_recording
 from torch import Tensor
@@ -39,7 +39,8 @@ from gauss_surf.contracts import (
     WIDE_INTRINSICS_COLUMN,
     WIDE_RESOLUTION_COLUMN,
 )
-from gauss_surf.normals_encoding import encode_normals_png, to_away_from_camera
+from gauss_surf.normals_encoding import quantize_moge_normals
+from gauss_surf.render_io import encode_rgb_png
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,11 +67,12 @@ class ChosenFrameInputs:
     """Wide intrinsics rescaled per axis from native size to 1008×756."""
 
 
-def _load_chosen_frame_inputs(reader: SegmentReader) -> ChosenFrameInputs:
+def _load_chosen_frame_inputs(reader: SegmentReader, timestamps: TimedeltaNs | None = None) -> ChosenFrameInputs:
     """Read chosen times and latest-at temporal wide intrinsics from the catalog."""
     table: pa.Table = reader.chosen_table(
         WIDE_CHOSEN_SHARPNESS_COLUMN,
         (WIDE_INTRINSICS_COLUMN, WIDE_RESOLUTION_COLUMN),
+        timestamps=timestamps,
     )
 
     timestamps_n: TimedeltaNs = table_timestamps(table)
@@ -128,24 +130,29 @@ def _infer_and_write_normals(
     inputs: ChosenFrameInputs,
     predictor: MoGeV2TrtPredictor,
     recording: rr.RecordingStream,
+    device: torch.device,
 ) -> int:
     """Decode exact chosen frames, infer batches, and stream PNG columns."""
-    decoded_frames: Iterator[UInt8[Tensor, "3 h w"]] = reader.decode_frames(
-        VIDEO_WIDE,
-        inputs.timestamps,
-        device=torch.device("cuda"),
+    batches: Iterator[UInt8[Tensor, "b h w 3"]] = reader.decode_batches(
+        VIDEO_WIDE, inputs.timestamps, device=device, batch_size=MOGE_INFERENCE_BATCH_SIZE
     )
-    inferred_frames: int = 0
-    with torch.inference_mode():
-        for start in range(0, len(inputs.timestamps), MOGE_INFERENCE_BATCH_SIZE):
-            batch_timestamps_n: TimedeltaNs = inputs.timestamps[start : start + MOGE_INFERENCE_BATCH_SIZE]
-            frames_hwc: list[UInt8[Tensor, "h w 3"]] = []
-            for _timestamp in batch_timestamps_n:
-                frame_chw: UInt8[Tensor, "3 h w"] = next(decoded_frames)
-                frame_hwc: UInt8[Tensor, "h w 3"] = rearrange(frame_chw, "c h w -> h w c")
-                frames_hwc.append(frame_hwc)
 
-            frames_bhw3: UInt8[Tensor, "batch h w 3"] = torch.stack(frames_hwc)
+    def send(timestamps: TimedeltaNs, encoded: Iterator[bytes]) -> int:
+        blobs: list[bytes] = list(encoded)
+        rr.send_columns(
+            NORMALS_MOGE,
+            indexes=[rr.TimeColumn(TIMELINE, duration=timestamps)],
+            columns=rr.EncodedImage.columns(blob=blobs, media_type=["image/png"] * len(blobs)),
+            recording=recording,
+        )
+        print(f"inferred {inferred_frames + len(blobs)}/{len(inputs.timestamps)} frames")
+        return len(blobs)
+
+    inferred_frames: int = 0
+    pending: Iterator[bytes] | None = None
+    pending_times: TimedeltaNs = inputs.timestamps[:0]
+    with torch.inference_mode(), ThreadPoolExecutor(max_workers=8) as encoders:
+        for start, frames_bhw3 in zip(range(0, len(inputs.timestamps), MOGE_INFERENCE_BATCH_SIZE), batches, strict=True):
             frames_b3hw: Float32[Tensor, "batch 3 h w"] = rearrange(frames_bhw3, "b h w c -> b c h w").to(torch.float32)
             resized_b3hw: Float32[Tensor, "batch 3 net_h=756 net_w=1008"] = functional.interpolate(
                 frames_b3hw,
@@ -158,25 +165,38 @@ def _infer_and_write_normals(
                 "b c h w -> b h w c",
             )
             prediction: MoGeV2NormalOutput = predictor.predict_normals(resized_bhw3)
-            # MoGe emits toward-camera RDF normals; the layer stores the negated
-            # away-from-camera convention — the gaussurf training target and the
-            # colorization the mvsanywhere fork's figures use.
-            normals_toward_bhw3: Float32[ndarray, "batch net_h=756 net_w=1008 3"] = (
-                prediction.normals_bhw3.detach().cpu().numpy().astype(np.float32, copy=False)
-            )
-            normals_bhw3: Float32[ndarray, "batch net_h=756 net_w=1008 3"] = np.stack(
-                [to_away_from_camera(normals_toward_hw3) for normals_toward_hw3 in normals_toward_bhw3]
-            )
-            png_blobs: list[bytes] = [encode_normals_png(normals_hw3) for normals_hw3 in normals_bhw3]
-            batch_count: int = len(png_blobs)
-            rr.send_columns(
-                NORMALS_MOGE,
-                indexes=[rr.TimeColumn(TIMELINE, duration=batch_timestamps_n)],
-                columns=rr.EncodedImage.columns(blob=png_blobs, media_type=["image/png"] * batch_count),
-                recording=recording,
-            )
-            inferred_frames += batch_count
-            print(f"inferred {inferred_frames}/{len(inputs.timestamps)} frames")
+            codes: UInt8[ndarray, "b 756 1008 3"] = quantize_moge_normals(prediction.normals_bhw3).cpu().numpy()
+            # map submits eagerly. Drain in order one batch behind to bound the queue and overlap TRT.
+            current: Iterator[bytes] = encoders.map(encode_rgb_png, codes)
+            if pending is not None:
+                inferred_frames += send(pending_times, pending)
+            pending = current
+            pending_times = inputs.timestamps[start : start + MOGE_INFERENCE_BATCH_SIZE]
+        if pending is not None:
+            inferred_frames += send(pending_times, pending)
+    return inferred_frames
+
+
+def write_layer(
+    reader: SegmentReader, predictor: MoGeV2TrtPredictor | None, rrd_path: Path, *, device: torch.device, timestamps: TimedeltaNs | None = None
+) -> int:
+    """Infer wide normals from a fresh or registered selection and write the same layer in either case."""
+    if timestamps is None:
+        reader.require_layers((FRAME_SELECTION_LAYER,))
+    reader.require_zero_orientation("MoGe normal inference")
+    inputs: ChosenFrameInputs = _load_chosen_frame_inputs(reader, timestamps)
+    if predictor is None:
+        predictor = MoGeV2TrtPredictor(
+            heads="normal",
+            network_hw_options=(DEFAULT_IMAGE_HW,),
+            batch_size=MOGE_INFERENCE_BATCH_SIZE,
+        )
+    rrd_path.parent.mkdir(parents=True, exist_ok=True)
+    with atomic_recording(rrd_path, application_id=APPLICATION_ID, recording_id=reader.video_id, send_properties=False) as recording:
+        _send_pinhole_columns(recording, inputs)
+        inferred_frames: int = _infer_and_write_normals(reader, inputs, predictor, recording, device)
+        if inferred_frames != len(inputs.timestamps):
+            raise RuntimeError(f"inferred {inferred_frames} normal maps for {len(inputs.timestamps)} chosen timestamps")
     return inferred_frames
 
 
@@ -186,24 +206,10 @@ def main(config: Config) -> None:
     if not torch.cuda.is_available():
         raise SystemExit("MoGe normal inference requires CUDA for NVDEC and TensorRT")
     reader: SegmentReader = SegmentReader.open(config.catalog_url, config.dataset_name, config.video_id)
-    reader.require_layers((FRAME_SELECTION_LAYER,))
-    reader.require_zero_orientation("MoGe normal inference")
-    dataset: DatasetEntry = reader.dataset
-    inputs: ChosenFrameInputs = _load_chosen_frame_inputs(reader)
-    predictor: MoGeV2TrtPredictor = MoGeV2TrtPredictor(
-        heads="normal",
-        network_hw_options=(DEFAULT_IMAGE_HW,),
-        batch_size=MOGE_INFERENCE_BATCH_SIZE,
-    )
 
-    config.output_dir.mkdir(parents=True, exist_ok=True)
     rrd_path: Path = config.output_dir / f"{config.video_id}.rrd"
-    with atomic_recording(rrd_path, application_id=APPLICATION_ID, recording_id=config.video_id, send_properties=False) as recording:
-        _send_pinhole_columns(recording, inputs)
-        inferred_frames: int = _infer_and_write_normals(reader, inputs, predictor, recording)
-    if inferred_frames != len(inputs.timestamps):
-        raise RuntimeError(f"inferred {inferred_frames} normal maps for {len(inputs.timestamps)} chosen timestamps")
-    register_layer(dataset, rrd_path, MOGE_NORMALS_LAYER)
+    inferred_frames: int = write_layer(reader, None, rrd_path, device=torch.device("cuda"))
+    register_layer(reader.dataset, rrd_path, MOGE_NORMALS_LAYER)
     wall_seconds: float = time.perf_counter() - started_at
     throughput: float = inferred_frames / wall_seconds
     print(f"rrd: {rrd_path}")
