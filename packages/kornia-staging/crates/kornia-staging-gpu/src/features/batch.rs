@@ -77,6 +77,14 @@ impl<R: Runtime> GpuCornerScan<R> {
         let image = sizes.clone().nth(first)?;
         let (width, height) = (image.width, image.height);
         let geometry = kernels::CellSelectGeometry::new(width, height, &select)?;
+        // Only batch complete cells. Custom grids with an overhanging
+        // rim use the immediate path, which pads that rim.
+        let cell = geometry.cell;
+        if geometry.x_start + geometry.cells_x * cell > width
+            || geometry.y_start + geometry.cells_y * cell > height
+        {
+            return None;
+        }
         let count = end - first;
         if count > kernels::MAX_CUBES_PER_DIM as usize
             || !kernels::uses_cell_kernel(select.grid.cell, &self.client)

@@ -1,15 +1,44 @@
 //! Deterministic dense scatter from packed column-major landmark rows.
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod avx512;
+#[cfg(target_arch = "aarch64")]
+mod neon;
+mod pose6;
+#[cfg(test)]
+mod tests;
+
 use super::{LandmarkQr, SqrtBaError};
 use kornia_staging_algebra::Scalar;
 use nalgebra::{DMatrix, DVector};
+use pose6::{accumulate_chunk, accumulate_chunk_into};
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use pose6::{as_f32_blocks, pose_pair_kernel, reduce_pose_panels};
 use rayon::prelude::*;
 const LANES: usize = 8;
+
+/// Minimum landmark blocks to parallelize across 6-column pose panels.
+/// Preserves serial block summation order (does not change floating-point bits).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const POSE_PANEL_MIN_BLOCKS: usize = 32;
+
+/// Minimum landmark blocks to switch from serial/panel reduction to `FIXED_CHUNKS` chunked
+/// reduction. Crossing this threshold changes floating-point summation order (and therefore bits).
+const FOUR_CHUNK_MIN_BLOCKS: usize = 200;
+
+#[inline]
+pub(super) const fn packed_row_stride(live_cols: usize) -> usize {
+    (live_cols + 1).next_multiple_of(LANES)
+}
 /// Borrowed numerical Q₂ rows; no landmark identity or state is retained.
 #[derive(Clone, Copy, Debug)]
 pub struct DenseBlock<'a, S: Scalar> {
-    qr: &'a LandmarkQr<S>,
-    storage: &'a [S],
+    pub(super) qr: &'a LandmarkQr<S>,
+    pub(super) storage: &'a [S],
+    pub(super) packed: Option<&'a [S]>,
     compact: bool,
+    undamped: bool,
 }
 impl<'a, S: Scalar> DenseBlock<'a, S> {
     /// Borrow storage belonging to this validated landmark layout.
@@ -17,11 +46,13 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
     /// The packed storage length must match the layout.
     #[inline]
     pub fn new(qr: &'a LandmarkQr<S>, storage: &'a [S]) -> Self {
-        debug_assert_eq!(storage.len(), qr.rows() * qr.columns());
+        assert_eq!(storage.len(), qr.rows() * qr.columns());
         Self {
             qr,
             storage,
+            packed: None,
             compact: false,
+            undamped: false,
         }
     }
     /// Borrow compact `[active_cols | J_l(3) | r(1)]` storage belonging to this landmark layout.
@@ -29,12 +60,56 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
     /// The compact storage length must match `qr.rows() * qr.compact_columns()`.
     #[inline]
     pub fn new_compact(qr: &'a LandmarkQr<S>, storage: &'a [S]) -> Self {
-        debug_assert_eq!(storage.len(), qr.rows() * qr.compact_columns());
+        assert_eq!(storage.len(), qr.rows() * qr.compact_columns());
         Self {
             qr,
             storage,
+            packed: None,
             compact: true,
+            undamped: false,
         }
+    }
+    /// Borrow undamped compact storage together with optional pre-packed Q₂ rows.
+    /// # Panics
+    /// `rows`, when `Some`, must have length `active_rows() * packed_stride()`.
+    #[inline]
+    pub fn packed(qr: &'a LandmarkQr<S>, storage: &'a [S], rows: Option<&'a [S]>) -> Self {
+        let mut block = Self::new_compact(qr, storage);
+        block.undamped = true;
+        if let Some(rows) = rows {
+            assert_eq!(rows.len(), block.active_rows() * block.packed_stride());
+            block.packed = Some(rows);
+        }
+        block
+    }
+    /// Omit the final three rows from normal-equation assembly when
+    /// the caller guarantees that landmark damping is zero. Stacked QR
+    /// export retains them to preserve its row alignment.
+    #[must_use]
+    pub fn undamped(mut self) -> Self {
+        self.undamped = true;
+        self
+    }
+
+    /// Pack Q2 before the QR worker releases the block. Empty rows request checked assembly.
+    pub fn pack_rows(&self, rows: &mut Vec<S>) {
+        rows.clear();
+        if self
+            .fill_rows_checked(self.qr.active_columns(), rows)
+            .is_none()
+        {
+            rows.clear();
+        }
+    }
+    pub(super) fn active_rows(&self) -> usize {
+        if self.undamped {
+            self.rows().saturating_sub(3)
+        } else {
+            self.rows()
+        }
+    }
+    pub(super) fn packed_stride(&self) -> usize {
+        packed_row_stride(self.qr.active_columns().len())
     }
     #[inline]
     fn q2(&self, row: usize, column: usize) -> S {
@@ -49,7 +124,7 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
     }
     fn fill_rows(&self, columns: impl ExactSizeIterator<Item = usize>, rows: &mut Vec<S>) -> usize {
         let live = columns.len();
-        let stride = (live + 1).div_ceil(LANES) * LANES;
+        let stride = packed_row_stride(live);
         rows.clear();
         rows.resize(self.rows() * stride, S::zero());
         let active = self.qr.active_columns();
@@ -75,7 +150,7 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
     /// Copy active columns + residual into row-major `rows`, returning `None` if any active or
     /// residual entry is non-finite (or inactive columns are non-zero when `used_full_width()`).
     #[allow(unsafe_code)]
-    fn fill_rows_checked(&self, columns: &[usize], rows: &mut Vec<S>) -> Option<usize> {
+    pub(super) fn fill_rows_checked(&self, columns: &[usize], rows: &mut Vec<S>) -> Option<usize> {
         if !self.compact && self.qr.used_full_width() {
             if !self.active_writeback_is_exact() {
                 return None;
@@ -83,8 +158,8 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
             return Some(self.fill_rows(columns.iter().copied(), rows));
         }
         let live = columns.len();
-        let nrows = self.rows();
-        let stride = (live + 1).div_ceil(LANES) * LANES;
+        let nrows = self.active_rows();
+        let stride = packed_row_stride(live);
         let col_stride = self.qr.rows();
         let total = nrows * stride;
         if rows.len() < total {
@@ -92,19 +167,23 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
         } else {
             rows.truncate(total);
         }
-        if self.compact && std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
-            // SAFETY: TypeId guarantees `S == f32`; `rows.len() == nrows * stride`,
-            // `self.storage.len() == col_stride * self.qr.compact_columns()`, and
-            // `live < self.qr.compact_columns()` with `res_col = self.qr.compact_residual_column()`.
-            let ok = unsafe {
-                let src_base = self.storage.as_ptr().cast::<f32>().add(3);
-                let dst_base = rows.as_mut_ptr().cast::<f32>();
-                let res_col = self.qr.compact_residual_column();
-                fill_compact_f32_transpose(
-                    src_base, dst_base, nrows, live, col_stride, stride, res_col,
-                )
-            };
-            return ok.then_some(stride);
+        if self.compact {
+            if let (Some(storage_f32), Some(rows_f32)) = (
+                kornia_staging_algebra::linalg::simd::as_f32_slice(self.storage),
+                kornia_staging_algebra::linalg::simd::as_f32_slice_mut(rows),
+            ) {
+                // SAFETY: `rows_f32.len() == nrows * stride`, `storage_f32.len() == col_stride * compact_columns()`,
+                // and `live < compact_columns()` with `res_col = compact_residual_column()`.
+                let ok = unsafe {
+                    let src_base = storage_f32.as_ptr().add(3);
+                    let dst_base = rows_f32.as_mut_ptr();
+                    let res_col = self.qr.compact_residual_column();
+                    fill_compact_f32_transpose(
+                        src_base, dst_base, nrows, live, col_stride, stride, res_col,
+                    )
+                };
+                return ok.then_some(stride);
+            }
         }
         // Only padding lanes `(live + 1)..stride` need zeroing; live + residual are overwritten below.
         for r in 0..nrows {
@@ -255,11 +334,11 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
     }
 }
 #[derive(Debug, Clone)]
-struct ChunkScratch<S: Scalar> {
-    rows: Vec<S>,
-    h: Vec<S>,
-    b: Vec<S>,
-    has_nonexact: bool,
+pub(super) struct ChunkScratch<S: Scalar> {
+    pub(super) rows: Vec<S>,
+    pub(super) h: Vec<S>,
+    pub(super) b: Vec<S>,
+    pub(super) has_nonexact: bool,
 }
 
 impl<S: Scalar> Default for ChunkScratch<S> {
@@ -308,7 +387,7 @@ fn scatter_lane<S: Scalar>(
 
 /// Accumulate one chunk of dense blocks into chunk-local lower-triangle `h` and `b`.
 #[inline(always)]
-fn accumulate_chunk_body<S: Scalar>(
+pub(super) fn accumulate_chunk_body<S: Scalar>(
     chunk: &[DenseBlock<'_, S>],
     n: usize,
     rows: &mut Vec<S>,
@@ -501,181 +580,15 @@ unsafe fn fill_compact_f32_transpose(
         slot += 1;
     }
 
-    // Write residual column and zero padding lanes `(live + 1)..stride` per row.
+    // Padded lanes never scatter. Reused buffers already contain initialized values.
     let res_ptr = src_base.add(res_col * col_stride);
-    let pad = stride - (live + 1);
     for r in 0..nrows {
         let v = *res_ptr.add(r);
         nonfinite |= (v.to_bits() & EXP_MASK) == EXP_MASK;
         let dp = dst_base.add(r * stride + live);
         *dp = v;
-        for p in 1..=pad {
-            *dp.add(p) = 0.0;
-        }
     }
     !nonfinite
-}
-
-/// True when `columns` is a sequence of contiguous 6-column pose blocks (all VIO landmarks).
-#[inline]
-fn is_pose6_blocked(columns: &[usize]) -> bool {
-    let live = columns.len();
-    live >= 6
-        && live.is_multiple_of(6)
-        && (0..live / 6).all(|p| columns[p * 6 + 5] == columns[p * 6] + 5)
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[allow(unsafe_code)]
-#[inline]
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
-unsafe fn add_f32x8_6(dst: *mut f32, v: kornia_staging_algebra::linalg::simd::F32x8) {
-    let tmp = v.to_array();
-    for (k, &val) in tmp.iter().enumerate().take(6) {
-        *dst.add(k) += val;
-    }
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-// `k` indexes the pose row of `rp`, `acc` and `h_ptr` together; iterator chains over three of them read worse.
-#[allow(unsafe_code, clippy::too_many_arguments, clippy::needless_range_loop)]
-#[inline]
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
-unsafe fn accum_offdiag_simd<const TILES: usize>(
-    rows: &[f32],
-    stride: usize,
-    columns: &[usize],
-    off_i: usize,
-    base_i: usize,
-    pj: usize,
-    n: usize,
-    h_ptr: *mut f32,
-) {
-    use kornia_staging_algebra::linalg::simd::F32x8;
-    let bases: [usize; TILES] = std::array::from_fn(|t| *columns.get_unchecked((pj + t) * 6));
-    let offs: [usize; TILES] = std::array::from_fn(|t| (pj + t) * 6);
-    debug_assert!(offs[TILES - 1] + 8 <= stride);
-    let mut acc = [[F32x8::zero(); 6]; TILES];
-    for row in rows.chunks_exact(stride) {
-        let rp = row.as_ptr();
-        let mut vj = [F32x8::zero(); TILES];
-        for t in 0..TILES {
-            vj[t] = F32x8::load(rp.add(offs[t]));
-        }
-        for k in 0..6 {
-            let vi = F32x8::splat(*rp.add(off_i + k));
-            for t in 0..TILES {
-                acc[t][k] = vi.mul_add(vj[t], acc[t][k]);
-            }
-        }
-    }
-    for k in 0..6 {
-        for t in 0..TILES {
-            add_f32x8_6(h_ptr.add((base_i + k) * n + bases[t]), acc[t][k]);
-        }
-    }
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[allow(unsafe_code)]
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
-unsafe fn accumulate_pose6_simd_f32(
-    rows: &[f32],
-    stride: usize,
-    columns: &[usize],
-    n: usize,
-    h: &mut [f32],
-    b: &mut [f32],
-) {
-    use kornia_staging_algebra::linalg::simd::F32x8;
-    let (live, num_poses) = (columns.len(), columns.len() / 6);
-    let (h_ptr, b_ptr) = (h.as_mut_ptr(), b.as_mut_ptr());
-    for pi in 0..num_poses {
-        let (base_i, off_i) = (*columns.get_unchecked(pi * 6), pi * 6);
-        debug_assert!(off_i + 8 <= stride);
-        let (mut ab, mut diag) = (F32x8::zero(), [F32x8::zero(); 6]);
-        for row in rows.chunks_exact(stride) {
-            let rp = row.as_ptr();
-            let vi = F32x8::load(rp.add(off_i));
-            ab = F32x8::splat(*rp.add(live)).mul_add(vi, ab);
-            for (k, dk) in diag.iter_mut().enumerate() {
-                *dk = F32x8::splat(*rp.add(off_i + k)).mul_add(vi, *dk);
-            }
-        }
-        add_f32x8_6(b_ptr.add(base_i), ab);
-        for (k, &dk) in diag.iter().enumerate() {
-            let tmp = dk.to_array();
-            let hp = h_ptr.add((base_i + k) * n + base_i);
-            for (l, &val) in tmp.iter().enumerate().take(6).skip(k) {
-                *hp.add(l) += val;
-            }
-        }
-        let mut pj = pi + 1;
-        while pj + 2 <= num_poses {
-            accum_offdiag_simd::<2>(rows, stride, columns, off_i, base_i, pj, n, h_ptr);
-            pj += 2;
-        }
-        if pj < num_poses {
-            accum_offdiag_simd::<1>(rows, stride, columns, off_i, base_i, pj, n, h_ptr);
-        }
-    }
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[allow(unsafe_code)]
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
-unsafe fn accumulate_chunk_simd_f32(
-    chunk: &[DenseBlock<'_, f32>],
-    n: usize,
-    rows: &mut Vec<f32>,
-    h: &mut [f32],
-    b: &mut [f32],
-) -> bool {
-    for block in chunk {
-        let columns = block.qr.active_columns();
-        let Some(stride) = block.fill_rows_checked(columns, rows) else {
-            return false;
-        };
-        if is_pose6_blocked(columns) {
-            accumulate_pose6_simd_f32(rows, stride, columns, n, h, b);
-        } else {
-            accumulate_chunk_body(std::slice::from_ref(block), n, rows, h, b);
-        }
-    }
-    true
-}
-
-fn accumulate_chunk<S: Scalar>(
-    chunk: &[DenseBlock<'_, S>],
-    n: usize,
-    scratch: &mut ChunkScratch<S>,
-) {
-    scratch.h.clear();
-    scratch.h.resize(n * n, S::zero());
-    scratch.b.clear();
-    scratch.b.resize(n, S::zero());
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    #[allow(unsafe_code)]
-    if kornia_staging_algebra::linalg::simd::has_f32_simd::<S>() {
-        // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support.
-        let ok = unsafe {
-            let chunk_f32: &[DenseBlock<'_, f32>] = std::mem::transmute(chunk);
-            let rows_f32: &mut Vec<f32> = &mut *std::ptr::from_mut(&mut scratch.rows).cast();
-            let h_f32 = std::slice::from_raw_parts_mut(
-                scratch.h.as_mut_ptr().cast::<f32>(),
-                scratch.h.len(),
-            );
-            let b_f32 = std::slice::from_raw_parts_mut(
-                scratch.b.as_mut_ptr().cast::<f32>(),
-                scratch.b.len(),
-            );
-            accumulate_chunk_simd_f32(chunk_f32, n, rows_f32, h_f32, b_f32)
-        };
-        scratch.has_nonexact = !ok;
-        return;
-    }
-    scratch.has_nonexact =
-        !accumulate_chunk_body(chunk, n, &mut scratch.rows, &mut scratch.h, &mut scratch.b);
 }
 
 /// Reusable row-transpose scratch. Output buffers remain owned by the caller.
@@ -683,12 +596,24 @@ fn accumulate_chunk<S: Scalar>(
 pub struct DenseHbWorkspace<S: Scalar> {
     rows: Vec<S>,
     chunks: Vec<ChunkScratch<S>>,
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    transposed: Vec<(Vec<f32>, usize)>,
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    panels: Vec<Vec<(usize, usize)>>,
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    active_bases: Vec<usize>,
 }
 impl<S: Scalar> Default for DenseHbWorkspace<S> {
     fn default() -> Self {
         Self {
             rows: Vec::new(),
             chunks: Vec::new(),
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            transposed: Vec::new(),
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            panels: Vec::new(),
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            active_bases: Vec::new(),
         }
     }
 }
@@ -704,8 +629,9 @@ fn mirror_lower_to_upper<S: Copy>(h: &mut [S], n: usize) {
 
 impl<S: Scalar> DenseHbWorkspace<S> {
     /// Accumulate a slice of dense blocks into `h` and `b`, optionally parallelizing across `pool`.
-    /// Splits blocks into a fixed number of chunks, accumulates each chunk into a local `n x n`
-    /// lower-triangle buffer, and merges chunks in fixed order so results are bit-for-bit identical
+    /// Small windows partition by output pose to preserve the serial sum.
+    /// Larger ones split blocks into fixed chunks, accumulate each chunk into a local `n x n`
+    /// lower-triangle buffer, and merge chunks in fixed order so results are bit-for-bit identical
     /// across worker thread counts (D31) without an intermediate per-block scatter buffer.
     pub fn reduce_blocks_into(
         &mut self,
@@ -718,7 +644,7 @@ impl<S: Scalar> DenseHbWorkspace<S> {
         if h.shape() != (n, n) {
             return Err(SqrtBaError::Shape);
         }
-        if blocks.len() < 32 {
+        if blocks.is_empty() {
             return self.reduce_into(blocks.iter().copied(), h, b);
         }
         for block in blocks {
@@ -729,9 +655,48 @@ impl<S: Scalar> DenseHbWorkspace<S> {
                 });
             }
         }
-        let n_chunks = if blocks.len() < 200 { 1 } else { FIXED_CHUNKS };
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        if let Some(tp) = pool.filter(|tp| {
+            (POSE_PANEL_MIN_BLOCKS..FOUR_CHUNK_MIN_BLOCKS).contains(&blocks.len())
+                && tp.current_num_threads() > 1
+                && pose_pair_kernel().is_some()
+        }) {
+            if let (Some(blocks_f32), Some(h_f32), Some(b_f32)) = (
+                as_f32_blocks(blocks),
+                kornia_staging_algebra::linalg::simd::as_f32_slice_mut(h.as_mut_slice()),
+                kornia_staging_algebra::linalg::simd::as_f32_slice_mut(b.as_mut_slice()),
+            ) {
+                let ok = reduce_pose_panels(
+                    blocks_f32,
+                    &mut self.transposed,
+                    &mut self.panels,
+                    &mut self.active_bases,
+                    h_f32,
+                    b_f32,
+                    tp,
+                );
+                if ok {
+                    return Ok(());
+                }
+            }
+        }
+        let n_chunks = if blocks.len() < FOUR_CHUNK_MIN_BLOCKS {
+            1
+        } else {
+            FIXED_CHUNKS
+        };
         let chunk_size = blocks.len().div_ceil(n_chunks);
         let actual_chunks = blocks.len().div_ceil(chunk_size);
+        if actual_chunks == 1 {
+            h.fill(S::zero());
+            b.fill(S::zero());
+            let (h_slice, b_slice) = (h.as_mut_slice(), b.as_mut_slice());
+            if !accumulate_chunk_into(blocks, n, &mut self.rows, h_slice, b_slice) {
+                return self.reduce_into(blocks.iter().copied(), h, b);
+            }
+            mirror_lower_to_upper(h_slice, n);
+            return Ok(());
+        }
         if self.chunks.len() < actual_chunks {
             self.chunks
                 .resize_with(actual_chunks, ChunkScratch::default);
@@ -754,27 +719,19 @@ impl<S: Scalar> DenseHbWorkspace<S> {
             return self.reduce_into(blocks.iter().copied(), h, b);
         }
         let (h_slice, b_slice) = (h.as_mut_slice(), b.as_mut_slice());
-        if actual_chunks == 4 {
-            let [c0, c1, c2, c3] = &active_chunks[..4] else {
-                unreachable!()
-            };
-            for col in 0..n {
-                let (lo, hi) = (col * n + col, col * n + n);
-                for (i, d) in h_slice[lo..hi].iter_mut().enumerate() {
-                    let k = lo + i;
-                    *d = ((c0.h[k] + c1.h[k]) + c2.h[k]) + c3.h[k];
-                }
+        debug_assert_eq!(actual_chunks, 4);
+        let [c0, c1, c2, c3] = &active_chunks[..4] else {
+            unreachable!()
+        };
+        for col in 0..n {
+            let (lo, hi) = (col * n + col, col * n + n);
+            for (i, d) in h_slice[lo..hi].iter_mut().enumerate() {
+                let k = lo + i;
+                *d = ((c0.h[k] + c1.h[k]) + c2.h[k]) + c3.h[k];
             }
-            for (i, d) in b_slice.iter_mut().enumerate() {
-                *d = ((c0.b[i] + c1.b[i]) + c2.b[i]) + c3.b[i];
-            }
-        } else {
-            debug_assert_eq!(actual_chunks, 1);
-            for col in 0..n {
-                let (lo, hi) = (col * n + col, col * n + n);
-                h_slice[lo..hi].copy_from_slice(&active_chunks[0].h[lo..hi]);
-            }
-            b_slice.copy_from_slice(&active_chunks[0].b);
+        }
+        for (i, d) in b_slice.iter_mut().enumerate() {
+            *d = ((c0.b[i] + c1.b[i]) + c2.b[i]) + c3.b[i];
         }
         mirror_lower_to_upper(h_slice, n);
         Ok(())
@@ -877,12 +834,15 @@ fn contract_rows_k<const K: usize, S: Scalar>(
 ) -> [[S; LANES]; K] {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(unsafe_code)]
-    if kornia_staging_algebra::linalg::simd::has_f32_simd::<S>() {
-        // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support; bounds hold per caller.
-        unsafe {
-            let rows_f32 = std::slice::from_raw_parts(rows.as_ptr().cast::<f32>(), rows.len());
-            let out = contract_rows_k_simd_f32::<K>(rows_f32, stride, slot, lo);
-            return std::mem::transmute_copy(&out);
+    if kornia_staging_algebra::linalg::simd::simd_tier()
+        != kornia_staging_algebra::linalg::simd::SimdTier::Scalar
+    {
+        if let Some(rows_f32) = kornia_staging_algebra::linalg::simd::as_f32_slice(rows) {
+            // SAFETY: active SIMD tier guarantees ISA support; `S == f32` and bounds hold per caller.
+            unsafe {
+                let out = contract_rows_k_simd_f32::<K>(rows_f32, stride, slot, lo);
+                return std::mem::transmute_copy(&out);
+            }
         }
     }
     let mut partial = [[S::zero(); LANES]; K];
@@ -902,159 +862,4 @@ fn contract_rows_k<const K: usize, S: Scalar>(
 #[inline]
 fn contract_rows<S: Scalar>(rows: &[S], stride: usize, slot: usize, lo: usize) -> [S; LANES] {
     contract_rows_k::<1, S>(rows, stride, slot, lo)[0]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn dense_rejects_wrong_output_shape_or_width() {
-        let qr = LandmarkQr::<f64>::new(2, 2, vec![0, 1]).unwrap();
-        let data = vec![0.0; qr.rows() * qr.columns()];
-        let block = DenseBlock::new(&qr, &data);
-        assert!(DenseHbWorkspace::default()
-            .reduce_into([block], &mut DMatrix::zeros(1, 1), &mut DVector::zeros(2))
-            .is_err());
-        assert!(DenseHbWorkspace::default()
-            .reduce_into([block], &mut DMatrix::zeros(1, 1), &mut DVector::zeros(1))
-            .is_err());
-    }
-    fn compare<S: Scalar>(nan: bool, width: usize) {
-        let qr = LandmarkQr::<S>::new(4, width, vec![0, 2, width - 1]).unwrap();
-        let mut data = vec![S::zero(); qr.rows() * qr.columns()];
-        for col in [0, 2, width - 1, qr.residual_column()] {
-            for r in 3..qr.rows() {
-                data[r + col * qr.rows()] = S::from_literal(((r * 13 + col * 7) as f64).sin());
-            }
-        }
-        // Inactive signed zero is safe, but nonfinite residuals require every column.
-        data[3 + qr.rows()] = -S::zero();
-        let first_data = data.clone();
-        let first = DenseBlock::new(&qr, &first_data);
-        if nan {
-            data[3 + qr.residual_column() * qr.rows()] = S::from_literal(f64::NAN);
-        }
-        let block = DenseBlock::new(&qr, &data);
-        assert_eq!(block.active_writeback_is_exact(), !nan);
-        let mut actual_h = DMatrix::repeat(width, width, S::one());
-        let mut actual_b = DVector::repeat(width, S::one());
-        DenseHbWorkspace::default()
-            .reduce_into([first, block], &mut actual_h, &mut actual_b)
-            .unwrap();
-        let mut h = vec![S::zero(); width * width];
-        let mut b = vec![S::zero(); width];
-        for data in [&first_data, &data] {
-            for i in 0..width {
-                for j in 0..width {
-                    let mut sum = S::zero();
-                    for r in 3..qr.rows() {
-                        sum += data[r + i * qr.rows()] * data[r + j * qr.rows()];
-                    }
-                    h[i + j * width] += sum;
-                }
-                let mut sum = S::zero();
-                for r in 3..qr.rows() {
-                    sum += data[r + i * qr.rows()] * data[r + qr.residual_column() * qr.rows()];
-                }
-                b[i] += sum;
-            }
-        }
-        for (actual, expected) in actual_h.iter().chain(&actual_b).zip(h.iter().chain(&b)) {
-            assert_eq!(actual.to_f64().to_bits(), expected.to_f64().to_bits());
-        }
-    }
-    #[test]
-    fn row_fold_and_full_width_nan_bits_are_preserved() {
-        for width in [6, 17] {
-            compare::<f32>(false, width);
-            compare::<f64>(false, width);
-            compare::<f32>(true, width);
-            compare::<f64>(true, width);
-        }
-    }
-    fn check_reduce_blocks(width: usize, blocks: &[DenseBlock<'_, f32>]) {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
-        let (mut ser_h, mut ser_b) = (DMatrix::zeros(width, width), DVector::zeros(width));
-        let (mut par_h, mut par_b) = (DMatrix::zeros(width, width), DVector::zeros(width));
-        let (mut ref_h, mut ref_b) = (DMatrix::zeros(width, width), DVector::zeros(width));
-        DenseHbWorkspace::default()
-            .reduce_blocks_into(blocks, &mut ser_h, &mut ser_b, None)
-            .unwrap();
-        DenseHbWorkspace::default()
-            .reduce_blocks_into(blocks, &mut par_h, &mut par_b, Some(&pool))
-            .unwrap();
-        DenseHbWorkspace::default()
-            .reduce_into(blocks.iter().copied(), &mut ref_h, &mut ref_b)
-            .unwrap();
-        for (a, b) in par_h.iter().chain(&par_b).zip(ser_h.iter().chain(&ser_b)) {
-            assert_eq!(a.to_bits(), b.to_bits());
-        }
-        for (a, b) in par_h.iter().chain(&par_b).zip(ref_h.iter().chain(&ref_b)) {
-            assert!((a - b).abs() <= 1e-4 * (1.0 + b.abs()), "got {a}, want {b}");
-        }
-    }
-    #[test]
-    fn reduce_blocks_into_matches_serial_bit_exact() {
-        let (width, mut qrs, mut datas) = (36usize, Vec::new(), Vec::new());
-        for idx in 0..48usize {
-            let active: Vec<usize> = (0..12)
-                .map(|k| (idx * 3 + k) % 30)
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let qr = LandmarkQr::<f32>::new(3 + (idx % 3), width, active.clone()).unwrap();
-            let mut data = vec![0.0f32; qr.rows() * qr.columns()];
-            for r in 3..qr.rows() {
-                for &col in active.iter().chain(&[qr.residual_column()]) {
-                    data[r + col * qr.rows()] =
-                        (((idx * 31 + r * 17 + col * 13) % 97) as f32 - 48.0) * 0.05;
-                }
-            }
-            qrs.push(qr);
-            datas.push(data);
-        }
-        let blocks: Vec<_> = qrs
-            .iter()
-            .zip(&datas)
-            .map(|(q, d)| DenseBlock::new(q, d))
-            .collect();
-        check_reduce_blocks(width, &blocks);
-    }
-
-    #[test]
-    fn reduce_blocks_into_pose6_matches_reference() {
-        let (width, mut qrs, mut datas) = (48usize, Vec::new(), Vec::new());
-        for idx in 0..48usize {
-            let mut active: Vec<usize> = (0..3)
-                .flat_map(|p| {
-                    let pose = ((idx + p * 2) % 8) * 6;
-                    pose..pose + 6
-                })
-                .collect();
-            active.sort_unstable();
-            active.dedup();
-            assert!(is_pose6_blocked(&active));
-            let qr = LandmarkQr::<f32>::new(3 + (idx % 4), width, active.clone()).unwrap();
-            let mut data = vec![0.0f32; qr.rows() * qr.compact_columns()];
-            for r in 3..qr.rows() {
-                for slot in 0..active.len() {
-                    data[r + slot * qr.rows()] =
-                        (((idx * 29 + r * 17 + slot * 11) % 97) as f32 - 48.0) * 0.05;
-                }
-                data[r + qr.compact_residual_column() * qr.rows()] =
-                    ((idx * 13 + r * 7) % 41) as f32 * 0.02;
-            }
-            qrs.push(qr);
-            datas.push(data);
-        }
-        let blocks: Vec<_> = qrs
-            .iter()
-            .zip(&datas)
-            .map(|(q, d)| DenseBlock::new_compact(q, d))
-            .collect();
-        check_reduce_blocks(width, &blocks);
-    }
 }

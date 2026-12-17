@@ -1,10 +1,10 @@
 //! Observation input and per-frame results reported by the estimator.
 
-use kornia_staging_algebra::Scalar;
 #[cfg(doc)]
 use super::SqrtKeypointVio;
 use super::{FrameUpdateOutcome, LmIteration, LmTermination, MarginalizationStats};
 use crate::types::{FrameId, KeypointId};
+use kornia_staging_algebra::Scalar;
 use nalgebra::Vector2;
 use std::collections::BTreeMap;
 
@@ -67,6 +67,20 @@ pub struct StageTimings {
     pub marginalize_ns: u64,
     /// The whole `measure`.
     pub measure_ns: u64,
+}
+
+impl std::ops::AddAssign<&Self> for StageTimings {
+    fn add_assign(&mut self, rhs: &Self) {
+        self.predict_ns += rhs.predict_ns;
+        self.keyframe_ns += rhs.keyframe_ns;
+        self.optimize_ns += rhs.optimize_ns;
+        self.linearize_ns += rhs.linearize_ns;
+        self.solver_ns += rhs.solver_ns;
+        self.back_substitution_ns += rhs.back_substitution_ns;
+        self.error_ns += rhs.error_ns;
+        self.marginalize_ns += rhs.marginalize_ns;
+        self.measure_ns += rhs.measure_ns;
+    }
 }
 
 /// Everything one frame decided, in one value.

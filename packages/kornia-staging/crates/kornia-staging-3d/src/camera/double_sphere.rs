@@ -38,6 +38,19 @@ impl<S: Scalar> DoubleSphere<S> {
         }
         Ok(Self { param, w2 })
     }
+    #[inline]
+    fn domain(&self, point: [S; 3]) -> Result<(), ProjectionReject> {
+        let d1 = (point[0] * point[0] + point[1] * point[1] + point[2] * point[2]).sqrt();
+        if !finite(point) || !d1.is_finite() {
+            Err(ProjectionReject::NonFinite)
+        } else if d1 == S::zero() {
+            Err(ProjectionReject::BelowMinDepth)
+        } else if point[2] <= -self.w2 * d1 {
+            Err(ProjectionReject::OutsideDomain)
+        } else {
+            Ok(())
+        }
+    }
     /// Intrinsics in constructor order.
     pub fn params(&self) -> [S; 6] {
         self.param
@@ -53,6 +66,15 @@ impl<S: Scalar> CameraModel<S> for DoubleSphere<S> {
     #[inline]
     fn project(&self, point: [S; 3]) -> Result<[S; 2], ProjectionReject> {
         self.project_with_jacobians(point, None, None)
+    }
+    #[inline]
+    fn project_four(&self, points: [[S; 3]; 4]) -> [Result<[S; 2], ProjectionReject>; 4] {
+        // Evaluate independent roots before branching on per-lane rejection.
+        let pixels = points.map(|p| self.project_unchecked_with_jacobians(p, None, None));
+        std::array::from_fn(|i| {
+            self.domain(points[i])
+                .and_then(|()| checked_pixel(pixels[i]))
+        })
     }
     #[inline]
     fn project_with_jacobians(
@@ -106,16 +128,7 @@ impl<S: Scalar> CameraModel<S> for DoubleSphere<S> {
         jp: Option<&mut [[S; 3]; 2]>,
         ji: Option<&mut Self::IntrinsicJacobian>,
     ) -> ([S; 2], Result<(), ProjectionReject>) {
-        let d1 = (point[0] * point[0] + point[1] * point[1] + point[2] * point[2]).sqrt();
-        let status = if !finite(point) || !d1.is_finite() {
-            Err(ProjectionReject::NonFinite)
-        } else if d1 == S::zero() {
-            Err(ProjectionReject::BelowMinDepth)
-        } else if point[2] <= -self.w2 * d1 {
-            Err(ProjectionReject::OutsideDomain)
-        } else {
-            Ok(())
-        };
+        let status = self.domain(point);
         let pixel = self.project_unchecked_with_jacobians(point, jp, ji);
         (
             pixel,

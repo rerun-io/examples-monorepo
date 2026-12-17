@@ -30,6 +30,7 @@ impl<S: Scalar> Vio<S> {
     /// # Errors
     /// The estimator's measurement, joint-solve or marginalization errors.
     pub fn flush(&mut self) -> Result<Option<VioResult>, VioError> {
+        self.frontend.discard_lookahead();
         self.last_deferred = None;
         self.overlap_timings = OverlapTimings::default();
         let result = if let Some(observations) = self.pending_observations.take() {

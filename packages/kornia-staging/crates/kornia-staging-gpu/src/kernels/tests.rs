@@ -1,4 +1,4 @@
-use super::{finite, trig};
+use super::{cell_select, finite, trig};
 use crate::{runtime::gpu_client, GpuRuntime};
 use cubecl::frontend::CompilationArg;
 #[cubecl::prelude::cube(launch_unchecked)]
@@ -160,4 +160,36 @@ fn native_inverse_trig_error_against_f64() {
     println!("native f32 atan2 worst |error| = {atan2_worst:e} rad, acos = {acos_worst:e} rad");
     // 1e-3 px at 1000 px/rad needs 1e-6 rad; the camera parity tests hold the tighter per-model bound.
     assert!(atan2_worst < 1e-6, "atan2 error {atan2_worst:e} rad");
+}
+
+#[cubecl::prelude::cube(launch_unchecked)]
+fn key_limit_probe(output: &mut [u32]) {
+    use cubecl::prelude::*;
+    let i = usize::cast_from(ABSOLUTE_POS);
+    let x = 4095usize - (i % 2usize);
+    let y = 4095usize - (i / 2usize);
+    output[i] = cell_select::cell_key(x, y, 1u32, 4096.0f32, 4096.0f32, 0.0f32, 0.0f32, 0.0f32);
+}
+
+/// The image edge mask normally excludes the last 20 pixels. Probe the full
+/// 12-bit fields directly, including the lowest positive score next to NO_WINNER.
+#[test]
+fn cell_key_preserves_both_full_coordinate_fields() {
+    use cubecl::prelude::*;
+    let client = gpu_client().unwrap();
+    let output = client.empty(4 * size_of::<u32>());
+    // SAFETY: Each of four threads writes exactly its own output word.
+    unsafe {
+        key_limit_probe::launch_unchecked::<GpuRuntime>(
+            &client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(4),
+            BufferArg::from_raw_parts(output.clone(), 4),
+        );
+    }
+    let bytes = client.read_one(output).unwrap();
+    assert_eq!(
+        u32::from_bytes(&bytes),
+        [0xfeff_ffff, 0xfeff_fffe, 0xfeff_efff, 0xfeff_effe]
+    );
 }

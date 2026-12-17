@@ -3,7 +3,7 @@
 use kornia_staging_algebra::Scalar;
 use nalgebra::Matrix6;
 
-use crate::lie::{Se3};
+use crate::lie::Se3;
 use crate::types::PoseStateWithLin;
 use kornia_staging_slam::factors::compute_rel_pose;
 

@@ -14,7 +14,22 @@ pub struct KannalaBrandt4<S: Scalar> {
     r_max: S,
 }
 impl<S: Scalar> KannalaBrandt4<S> {
-    #[inline]
+    #[inline(always)]
+    fn radial(&self, theta: S) -> (S, S) {
+        let [.., k1, k2, k3, k4] = self.param;
+        // Equidistant lenses have a unit slope everywhere on the physical branch.
+        if (k1 == S::zero()) & (k2 == S::zero()) & (k3 == S::zero()) & (k4 == S::zero()) {
+            return (theta, S::one());
+        }
+        let t2 = theta * theta;
+        let rt = ((((k4 * t2 + k3) * t2 + k2) * t2 + k1) * t2 + S::one()) * theta;
+        let slope = (((c::<S>(9.0) * k4 * t2 + c::<S>(7.0) * k3) * t2 + c::<S>(5.0) * k2) * t2
+            + c::<S>(3.0) * k1)
+            * t2
+            + S::one();
+        (rt, slope)
+    }
+    #[inline(always)]
     fn project_core(
         &self,
         [x, y, z]: [S; 3],
@@ -23,7 +38,7 @@ impl<S: Scalar> KannalaBrandt4<S> {
         r: S,
         theta: S,
     ) -> [S; 2] {
-        let [fx, fy, cx, cy, k1, k2, k3, k4] = self.param;
+        let [fx, fy, cx, cy, ..] = self.param;
         let r2 = x * x + y * y;
         if r == S::zero() {
             let pinhole = Pinhole {
@@ -44,17 +59,12 @@ impl<S: Scalar> KannalaBrandt4<S> {
             return pixel;
         }
         let t2 = theta * theta;
-        // Preserve the SLAM Horner evaluation order on the projection hot path.
-        let rt = ((((k4 * t2 + k3) * t2 + k2) * t2 + k1) * t2 + S::one()) * theta;
+        let (rt, slope) = self.radial(theta);
         let inv_r = S::one() / r;
         let rt_over_r = rt * inv_r;
         let mx = x * rt_over_r;
         let my = y * rt_over_r;
         if let Some(j) = jp {
-            let slope = (((c::<S>(9.0) * k4 * t2 + c::<S>(7.0) * k3) * t2 + c::<S>(5.0) * k2) * t2
-                + c::<S>(3.0) * k1)
-                * t2
-                + S::one();
             let slope_over_tmp = slope / (z * z + r2);
             let coeff = (z * slope_over_tmp - rt_over_r) / r2;
             let xyc = x * y * coeff;
@@ -86,6 +96,13 @@ impl<S: Scalar> KannalaBrandt4<S> {
             }
         }
         [fx * mx + cx, fy * my + cy]
+    }
+    #[inline(always)]
+    fn pixel(&self, [x, y, _]: [S; 3], r: S, theta: S) -> [S; 2] {
+        let [fx, fy, cx, cy, ..] = self.param;
+        // Pixel-only projection divides directly, while project_core multiplies by 1/r.
+        let rt_over_r = self.radial(theta).0 / r;
+        [fx * (x * rt_over_r) + cx, fy * (y * rt_over_r) + cy]
     }
     #[cold]
     fn project_tiny(&self, point: [S; 3]) -> Result<[S; 2], ProjectionReject> {
@@ -161,10 +178,30 @@ impl<S: Scalar> CameraModel<S> for KannalaBrandt4<S> {
         if theta > self.theta_max {
             return Err(ProjectionReject::OutsideDomain);
         }
-        let [fx, fy, cx, cy, k1, k2, k3, k4] = self.param;
-        let t2 = theta * theta;
-        let rt_over_r = ((((k4 * t2 + k3) * t2 + k2) * t2 + k1) * t2 + S::one()) * theta / r;
-        Ok([fx * (x * rt_over_r) + cx, fy * (y * rt_over_r) + cy])
+        Ok(self.pixel([x, y, z], r, theta))
+    }
+    #[inline]
+    fn project_four(&self, points: [[S; 3]; 4]) -> [Result<[S; 2], ProjectionReject>; 4] {
+        let r2 = points.map(|[x, y, _]| x * x + y * y);
+        // The optical axis and subnormal radii need the scalar pinhole fallback.
+        if !(0..4).fold(true, |ok, i| {
+            ok & (r2[i] >= S::MIN_POSITIVE_NORMAL)
+                & (r2[i] <= S::largest())
+                & points[i][2].is_finite()
+        }) {
+            return points.map(|p| self.project(p));
+        }
+        let r = r2.map(|v| v.sqrt());
+        let theta: [S; 4] =
+            std::array::from_fn(|i| c::<S>(r[i].to_f64().atan2(points[i][2].to_f64())));
+        let pixels: [[S; 2]; 4] = std::array::from_fn(|i| self.pixel(points[i], r[i], theta[i]));
+        std::array::from_fn(|i| {
+            if theta[i] > self.theta_max {
+                Err(ProjectionReject::OutsideDomain)
+            } else {
+                Ok(pixels[i])
+            }
+        })
     }
     #[inline]
     fn project_with_jacobians(
@@ -187,7 +224,7 @@ impl<S: Scalar> CameraModel<S> for KannalaBrandt4<S> {
         let theta = c::<S>(r.to_f64().atan2(point[2].to_f64()));
         self.project_core(point, jp, ji, r, theta)
     }
-    #[inline]
+    #[inline(always)]
     fn project_with_status(
         &self,
         point: [S; 3],

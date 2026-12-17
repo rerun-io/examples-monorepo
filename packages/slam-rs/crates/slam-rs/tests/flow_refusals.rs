@@ -209,10 +209,12 @@ fn a_config_asking_for_more_levels_than_the_ceiling_is_refused() {
                 .unwrap_err();
         assert_eq!(
             error,
-            FrontendError::Tracker(kornia_staging_imgproc::optical_flow::patch_tracker::TrackerError::TooManyLevels {
-                num_levels: levels as usize + 1,
-                ceiling: MAX_LEVELS,
-            })
+            FrontendError::Tracker(
+                kornia_staging_imgproc::optical_flow::patch_tracker::TrackerError::TooManyLevels {
+                    num_levels: levels as usize + 1,
+                    ceiling: MAX_LEVELS,
+                }
+            )
         );
     }
     // The shipped depth is three levels plus the base.
@@ -347,11 +349,13 @@ fn a_camera_smaller_than_a_cell_is_refused() {
             .unwrap_err();
     assert_eq!(
         error,
-        FrontendError::Grid(kornia_staging_imgproc::features::CellGridError::InvalidGeometry {
-            width: 30,
-            height: 30,
-            cell: 50
-        })
+        FrontendError::Grid(
+            kornia_staging_imgproc::features::CellGridError::InvalidGeometry {
+                width: 30,
+                height: 30,
+                cell: 50
+            }
+        )
     );
 }
 
@@ -370,11 +374,13 @@ fn a_calibration_whose_occupancy_grid_is_past_the_ceiling_is_refused() {
         vast.resolution = vec![[side, side]; 2];
         let mut fine: VioConfig = config();
         fine.optical_flow_detection_grid_size = 1;
-        let expected: FrontendError = FrontendError::Grid(kornia_staging_imgproc::features::CellGridError::TooManyCells {
-            rows: side as usize + 1,
-            columns: side as usize + 1,
-            ceiling: MAX_CELLS,
-        });
+        let expected: FrontendError = FrontendError::Grid(
+            kornia_staging_imgproc::features::CellGridError::TooManyCells {
+                rows: side as usize + 1,
+                columns: side as usize + 1,
+                ceiling: MAX_CELLS,
+            },
+        );
         let error = FrameToFrameOpticalFlow::<Pattern51>::new(
             fine.clone(),
             &vast,

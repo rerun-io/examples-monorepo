@@ -2837,8 +2837,8 @@ cwd = "packages/slam-rs"
 description = "Run native catalog tests and explicitly select fixture parity when its assets are configured"
 
 [feature.slam-rs.tasks.gate]
-depends-on = ["lint", "typecheck", "deadcode", "tests", "tests-integration", "slam-rs-rust-test", "slam-rs-recorder-test", "slam-rs-clippy", "slam-rs-wgpu-clippy"]
-description = "Run Python, core native and recorder live-slam author checks; catalog and wgpu have named lanes"
+depends-on = ["lint", "typecheck", "deadcode", "tests", "tests-integration", "slam-rs-rust-test", "slam-rs-recorder-test", "slam-rs-clippy", "slam-rs-wgpu-clippy", "slam-rs-wgpu-test"]
+description = "Run Python, core native, wgpu GPU and recorder live-slam author checks; catalog has its own lane"
 
 [feature.slam-rs.tasks.slam-rs-fmt]
 cmd = "cargo-fmt --all"
@@ -4105,8 +4105,8 @@ cwd = "packages/kornia-staging"
 description = "Run the global-BA golden lanes against rootba bal (MGO07, TM1)"
 
 [feature.kornia-staging.tasks.gate]
-depends-on = ["lint", "typecheck", "deadcode", "kornia-staging-fmt-check", "kornia-staging-clippy", "kornia-staging-test", "kornia-staging-patch-test", "kornia-staging-patch-integration", "bow-vocab-rust-check"]
-description = "Run the Rust author checks for staged Kornia code"
+depends-on = ["lint", "typecheck", "deadcode", "kornia-staging-fmt-check", "kornia-staging-clippy", "kornia-staging-test", "kornia-staging-gpu-test", "kornia-staging-patch-test", "kornia-staging-patch-integration", "bow-vocab-rust-check"]
+description = "Run the Rust and GPU author checks for staged Kornia code"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # metrictrail — NVIDIA MetricTrail (ViPE @ ead2e00, recipes/vipe-src) + our benchmark/eval/catalog code

@@ -1,10 +1,10 @@
 //! Construction of the public window snapshot.
 
-use kornia_staging_algebra::Scalar;
 use super::SqrtKeypointVio;
 use crate::landmark::StereographicParam;
-use crate::lie::{Se3};
+use crate::lie::Se3;
 use crate::types::{FrameId, LandmarkId, PoseVelBiasState, TimeCamId};
+use kornia_staging_algebra::Scalar;
 use nalgebra::{Vector3, Vector4};
 
 /// The nine degrees of freedom a 15-dof state carries beyond its pose.

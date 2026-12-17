@@ -299,6 +299,17 @@ impl<S: Scalar> PoseVelBiasState<S> {
         NavState::new(self.t_ns, self.t_w_i, self.vel_w_i)
     }
 
+    /// Widen every state component into `f64`.
+    pub(crate) fn to_f64(self) -> PoseVelBiasState<f64> {
+        PoseVelBiasState {
+            t_ns: self.t_ns,
+            t_w_i: self.t_w_i.cast(),
+            vel_w_i: self.vel_w_i.map(Scalar::to_f64),
+            bias_gyro: self.bias_gyro.map(Scalar::to_f64),
+            bias_accel: self.bias_accel.map(Scalar::to_f64),
+        }
+    }
+
     /// Apply a 15-vector increment, `PoseVelBiasState::applyInc`
     ///
     /// The layout is `[trans(3), rot(3), vel(3), bias_gyro(3), bias_accel(3)]`:

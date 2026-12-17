@@ -103,7 +103,11 @@ fn the_whole_gpu_path_holds_the_pool_flat() {
         .collect();
     let positions: PointsSoA = grid_positions(960);
     let guesses: FlowTransforms = guesses_at(&positions);
-    let input = TrackInput { ids: (0..positions.len() as u64).collect(), positions, guesses };
+    let input = TrackInput {
+        ids: (0..positions.len() as u64).collect(),
+        positions,
+        guesses,
+    };
 
     let mut reserved: Vec<u64> = Vec::with_capacity(FRAMES);
     let mut in_use: Vec<u64> = Vec::with_capacity(FRAMES);
@@ -120,7 +124,15 @@ fn the_whole_gpu_path_holds_the_pool_flat() {
         // source and camera 1's the target, which is one frame pair per
         // frameset through the whole KLT.
         let (previous, next) = pyramids.split_at_mut(1);
-        tracker.submit_batch(previous, next, TrackPhase::Temporal(std::slice::from_ref(&input)), &mut patches, &mut slots).unwrap();
+        tracker
+            .submit_batch(
+                previous,
+                next,
+                TrackPhase::Temporal(std::slice::from_ref(&input)),
+                &mut patches,
+                &mut slots,
+            )
+            .unwrap();
         tracker.collect().unwrap();
         let result = tracker.result(slots[0]);
         // `.unwrap()`, not `if let Ok`: a runtime that stops reporting its

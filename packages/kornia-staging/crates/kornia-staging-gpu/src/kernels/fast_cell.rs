@@ -10,6 +10,27 @@ const BORDER: usize = kornia_staging_imgproc::features::FAST_BORDER;
 const EDGE: f32 = kornia_staging_imgproc::features::EDGE_THRESHOLD;
 const FILTER_LANES: usize = kornia_staging_imgproc::features::backend::FAST_FILTER_LANES;
 const FILTER_LAST: usize = FILTER_LANES - 1;
+const STRIP_SPLIT_CELL: usize = 48;
+
+/// Rows owned by a strip, splitting cells above 48px in two so shared memory stays <= 4 KiB on Mali-G610.
+const fn fast_cell_strip_rows(cell: usize) -> usize {
+    let side = cell.saturating_sub(2 * BORDER);
+    if cell <= STRIP_SPLIT_CELL {
+        side
+    } else {
+        side.div_ceil(2)
+    }
+}
+
+/// Rows of packed scores including one shared boundary row for split cells.
+const fn fast_cell_score_buf_rows(cell: usize) -> usize {
+    let side = cell.saturating_sub(2 * BORDER);
+    if cell <= STRIP_SPLIT_CELL {
+        side
+    } else {
+        side.div_ceil(2) + 1
+    }
+}
 
 #[cube]
 fn tile_pixel(tile: &Shared<[u32]>, slot: usize) -> u32 {
@@ -41,27 +62,28 @@ fn kept_score(
 
 #[cube]
 fn arc_max(diff: &Array<i32>, #[comptime] sign: i32) -> i32 {
-    let mut m4 = Array::<i32>::new(16usize);
+    // Adjacent nine-pixel arcs share eight pixels. Take the better of
+    // their two endpoints before applying the common minimum.
+    let mut m2 = Array::<i32>::new(8usize);
     #[unroll]
-    for k in 0..16usize {
-        m4[k] = min(
-            min(sign * diff[k], sign * diff[(k + 1usize) % 16usize]),
-            min(
-                sign * diff[(k + 2usize) % 16usize],
-                sign * diff[(k + 3usize) % 16usize],
-            ),
+    for k in 0..8usize {
+        m2[k] = min(
+            sign * diff[2usize * k + 1usize],
+            sign * diff[(2usize * k + 2usize) % 16usize],
         );
     }
     let mut best = 0i32;
     #[unroll]
-    for k in 0..16usize {
-        best = max(
-            best,
-            min(
-                min(m4[k], m4[(k + 4usize) % 16usize]),
-                sign * diff[(k + 8usize) % 16usize],
-            ),
+    for k in 0..8usize {
+        let common = min(
+            min(m2[k], m2[(k + 1usize) % 8usize]),
+            min(m2[(k + 2usize) % 8usize], m2[(k + 3usize) % 8usize]),
         );
+        let endpoint = max(
+            sign * diff[2usize * k],
+            sign * diff[(2usize * k + 9usize) % 16usize],
+        );
+        best = max(best, min(common, endpoint));
     }
     best
 }
@@ -124,10 +146,8 @@ fn score_tile(
     score
 }
 
-/// High-threshold first-pass cutoff: any valid local max with score > FAST_PASS1_THRESHOLD
-/// strictly dominates every pixel with score <= FAST_PASS1_THRESHOLD in both 3x3 NMS and
-/// cell_key ordering, skipping ~90% of low-threshold 16-ring evaluations bit-identically.
-const FAST_PASS1_THRESHOLD: u32 = 32;
+const FAST_PASS1_THRESHOLD: u32 =
+    kornia_staging_imgproc::features::backend::FAST_PASS1_THRESHOLD as u32;
 
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::manual_div_ceil)]
@@ -164,19 +184,12 @@ fn fast_cell_kernel(
     let score_w = comptime!(cell - 2 * BORDER + 2 * halo);
     // Split score tile into two strips for cell > 48 to stay <= 4 KiB on Mali-G610.
     let side_ct = comptime!(cell - 2 * BORDER);
-    let strip_rows = comptime!(if cell <= 48 {
-        side_ct
-    } else {
-        side_ct.div_ceil(2)
-    });
+    let strip_rows = comptime!(fast_cell_strip_rows(cell));
     let num_strips = comptime!(side_ct.div_ceil(strip_rows));
-    let score_buf_rows = comptime!(if num_strips == 1 {
-        side_ct
-    } else {
-        strip_rows + 1
-    });
+    let score_buf_rows = comptime!(fast_cell_score_buf_rows(cell));
     let mut tile = Shared::<[u32]>::new_slice((tile_w * cell).div_ceil(4).max(UNITS));
-    let mut scores = Shared::<[u32]>::new_slice((score_buf_rows * score_w).div_ceil(4).max(UNITS));
+    let mut scores =
+        Shared::<[u32]>::new_slice(comptime!(score_buf_rows * score_w).div_ceil(4).max(UNITS));
     for word in range_stepped(unit, (tile_w * cell).div_ceil(4), UNITS) {
         let i0 = word * 4usize;
         let col0 = i0 % tile_w;
@@ -201,7 +214,6 @@ fn fast_cell_kernel(
                 (w0 >> 8u32) | (w1 << 8u32) | ((w2 & 255u32) << 24u32)
             };
         } else {
-            #[unroll]
             for byte in 0..4usize {
                 let i = i0 + byte;
                 let col = i % tile_w;
@@ -301,11 +313,11 @@ fn fast_cell_kernel(
                                             let mut rival = 0u32;
                                             // Branchless neighbour reads: the Adreno 740 compiler miscompiles
                                             // the guarded, fully unrolled form and rejects true maxima.
-                                            #[unroll]
+                                            // Roll the rows so the block filter is emitted only three times.
                                             for dy in 0..3usize {
                                                 #[unroll]
                                                 for dx in 0..3usize {
-                                                    if comptime!(dx != 1 || dy != 1) {
+                                                    if dx != 1usize || dy != 1usize {
                                                         let nx = x + dx;
                                                         let ny = y + dy;
                                                         let inside = nx > 0usize
@@ -380,12 +392,7 @@ fn fast_cell_kernel(
 /// block-filter halo and stripped score tile for cell > 48).
 pub(crate) fn cell_shared_bytes(cell: usize) -> usize {
     let side = cell - 2 * BORDER;
-    let strip_rows = if cell <= 48 { side } else { side.div_ceil(2) };
-    let score_buf_rows = if side.div_ceil(strip_rows) == 1 {
-        side
-    } else {
-        strip_rows + 1
-    };
+    let score_buf_rows = fast_cell_score_buf_rows(cell);
     (((cell + 2) * cell).div_ceil(4).max(UNITS)
         + (score_buf_rows * (side + 2)).div_ceil(4).max(UNITS))
         * size_of::<u32>()

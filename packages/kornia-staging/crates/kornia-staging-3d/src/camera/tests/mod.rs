@@ -252,3 +252,34 @@ fn to_f32_narrows_every_parameter_and_refuses_an_invalid_narrowed_model() {
     let huge = CameraModelKind::Pinhole(Pinhole::new([1e300, 400.0, 320.0, 240.0]).unwrap());
     assert!(huge.to_f32().is_none());
 }
+
+#[test]
+fn four_projections_preserve_scalar_pixels_and_rejections() {
+    fn check(model: impl CameraModel<f32>) {
+        let mut points = [
+            [0.1, -0.4, 0.9],
+            [-0.2, 0.3, 0.6],
+            [0.05, 0.2, 0.4],
+            [-0.3, -0.1, 1.0],
+        ];
+        for p in [
+            points[1],
+            [0.0, 0.0, 1.0],
+            [0.0; 3],
+            [1.0, 1.0, -1.0],
+            [f32::NAN, 1.0, 0.5],
+            [f32::MAX, 2.0, 1.0],
+        ] {
+            points[1] = p;
+            assert_eq!(
+                model.project_four(points),
+                points.map(|point| model.project(point))
+            );
+        }
+    }
+    let mut params = [0.0; 18];
+    params[..8].copy_from_slice(&[320.0, 318.0, 240.0, 210.0, -0.1, 0.03, 0.001, -0.001]);
+    check(BrownConrady::new(params, Some(1.0)).unwrap());
+    check(KannalaBrandt4::new([320.0, 318.0, 240.0, 210.0, -0.1, 0.03, 0.001, -0.001]).unwrap());
+    check(DoubleSphere::new([320.0, 318.0, 240.0, 210.0, 0.4, 0.55]).unwrap());
+}

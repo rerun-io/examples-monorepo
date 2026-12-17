@@ -72,6 +72,58 @@ impl<R: Runtime> GpuFrame<R> {
     }
 }
 
+struct PreSubmitted {
+    prediction: crate::frontend::flow::PosePrediction,
+    read: super::track::PendingRead,
+    depth: f32,
+}
+
+enum SpeculativeRead {
+    Idle,
+    Submitting(std::sync::mpsc::Receiver<Result<PreSubmitted, FrontendError>>),
+    Ready(PreSubmitted),
+}
+
+/// Exclusive-access wrapper restoring `Sync` on [`GpuStages`] for PyO3 `#[pyclass]` hosts
+/// (`mpsc::Receiver` and `Pin<Box<dyn Future + Send>>` are `Send` but not `Sync`).
+/// Every access goes through `&mut self` via `Mutex::get_mut`, so no lock is ever taken.
+struct SpeculativeSlot(std::sync::Mutex<SpeculativeRead>);
+
+impl SpeculativeSlot {
+    fn idle() -> Self {
+        Self(std::sync::Mutex::new(SpeculativeRead::Idle))
+    }
+
+    fn get_mut(&mut self) -> &mut SpeculativeRead {
+        self.0
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn is_ready(&mut self) -> bool {
+        matches!(self.get_mut(), SpeculativeRead::Ready(_))
+    }
+
+    fn take_ready(&mut self) -> Option<PreSubmitted> {
+        let slot = self.get_mut();
+        match std::mem::replace(slot, SpeculativeRead::Idle) {
+            SpeculativeRead::Ready(seed) => Some(seed),
+            other => {
+                *slot = other;
+                None
+            }
+        }
+    }
+}
+
+/// Whether the current frame consumes a presubmitted speculative KLT batch or runs fresh.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum FrameMode {
+    #[default]
+    Fresh,
+    Presubmitted,
+}
+
 /// Frame storage and scheduling stay here; the KLT tracker owns only point work.
 pub struct GpuStages<P: Pattern, R: Runtime> {
     client: ComputeClient<R>,
@@ -81,8 +133,16 @@ pub struct GpuStages<P: Pattern, R: Runtime> {
     tracker: GpuPatchTracker<P, R>,
     patches: GpuPatchSources<P, R>,
     one_wait: Option<onewait::OneWait<P, R>>,
+    speculative: SpeculativeSlot,
+    frame_mode: FrameMode,
     guard: Option<submission::FrameBatch>,
     launches: submission::LaunchList,
+}
+
+impl<P: Pattern, R: Runtime> Drop for GpuStages<P, R> {
+    fn drop(&mut self) {
+        self.abort_speculation();
+    }
 }
 
 impl<P: Pattern, R: Runtime> GpuStages<P, R> {
@@ -110,6 +170,8 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             previous: Vec::new(),
             next: None,
             one_wait: None,
+            speculative: SpeculativeSlot::idle(),
+            frame_mode: FrameMode::Fresh,
             guard: None,
             launches,
         })
@@ -136,7 +198,110 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         Ok(())
     }
 
+    // Join outside the CubeCL server and never from the overlap worker itself
+    // (receiving on a job queued behind the caller on a 1-thread pool would deadlock).
+    fn join_submission(&mut self) {
+        debug_assert!(
+            std::thread::current().name() != Some(crate::pipeline::OVERLAP_THREAD_NAME),
+            "join_submission must not run on the overlap worker thread"
+        );
+        if let SpeculativeRead::Submitting(rx) =
+            std::mem::replace(self.speculative.get_mut(), SpeculativeRead::Idle)
+        {
+            match rx.recv().unwrap_or_else(|_| {
+                Err(GpuError::DeviceReadFailed {
+                    what: "KLT submission",
+                }
+                .into())
+            }) {
+                Ok(seed) => *self.speculative.get_mut() = SpeculativeRead::Ready(seed),
+                Err(error) => {
+                    self.tracker.discard();
+                    self.current.input = None;
+                    log::warn!("discarding failed GPU submission: {error}");
+                }
+            }
+        }
+    }
+
+    fn abort_speculation(&mut self) {
+        self.join_submission();
+        self.cancel_read();
+        self.frame_mode = FrameMode::Fresh;
+    }
+
+    #[cfg(feature = "gpu-wgpu")]
+    pub(crate) fn validate_prediction(
+        &mut self,
+        depth: f32,
+        prediction: &crate::frontend::flow::PosePrediction,
+        temporal_matches: impl FnOnce() -> bool,
+    ) {
+        self.join_submission();
+        // Identical poses and depth reproduce every projected seed. Even
+        // tiny depth changes can flip stereo recovery, so always reject them.
+        if let SpeculativeRead::Ready(seed) = self.speculative.get_mut()
+            && (seed.depth != depth || (seed.prediction != *prediction && !temporal_matches()))
+        {
+            self.cancel_read();
+        }
+    }
+
+    pub(crate) fn presubmit(
+        &mut self,
+        context: StereoContext<'_>,
+        prediction: crate::frontend::flow::PosePrediction,
+        worker: &rayon::ThreadPool,
+        selects: &[Option<CellSelect>],
+        inputs: &[TrackInput],
+        slots: &mut [usize],
+    ) -> Result<(), FrontendError> {
+        self.abort_speculation();
+        let depth = context.depth;
+        if !matches!(self.current.input, Some(FrameInput::Ready(_)))
+            || !self.prepare_one_wait(context, selects)?
+        {
+            return Ok(());
+        }
+        let guard = self.launches.begin()?;
+        self.submit_tracks(inputs, slots)?;
+        let Some(state) = self
+            .one_wait
+            .as_ref()
+            .filter(|s| matches!(s.phase, onewait::Phase::Submitted))
+        else {
+            self.tracker.discard();
+            return Ok(());
+        };
+        let mut reads = vec![state.io.clone()];
+        // Keep the selection staged until validation so a masked retry can reuse its keys.
+        if let Some(keys) = self.current.detector.scanner_mut().inner.staged_handles() {
+            reads.extend_from_slice(keys);
+        }
+        let read = self.tracker.prepare_read(reads, guard)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = self.client.clone();
+        worker.spawn(move || {
+            let result =
+                kornia_staging_gpu::transfer::execute_exclusive(&client, "KLT submission", read);
+            let _ = tx.send(result.map(|read| PreSubmitted {
+                read,
+                depth,
+                prediction,
+            }));
+        });
+        *self.speculative.get_mut() = SpeculativeRead::Submitting(rx);
+        Ok(())
+    }
+
+    fn cancel_read(&mut self) {
+        if self.speculative.take_ready().is_some() {
+            self.tracker.discard();
+        }
+    }
+
     pub(crate) fn discard_lookahead(&mut self) {
+        self.abort_speculation();
         self.current.input = None;
         if let Some(next) = &mut self.next {
             next.input = None;
@@ -156,6 +321,26 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             Some(self.current.images.clone_packed())
         } else {
             None
+        }
+    }
+
+    pub(crate) fn promote_lookahead(&mut self) -> Result<(), FrontendError> {
+        Self::submit_lookahead(
+            &mut self.next,
+            self.tracker.num_levels() - 1,
+            &self.client,
+            &self.launches,
+        )?;
+        self.activate_next();
+        Ok(())
+    }
+
+    fn activate_next(&mut self) {
+        // Keep the completed hint in current while the next call queues its successor.
+        if let Some(next) = &mut self.next
+            && matches!(next.input, Some(FrameInput::Ready(_)))
+        {
+            std::mem::swap(&mut self.current, next);
         }
     }
 
@@ -195,39 +380,58 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         Ok(())
     }
 
+    fn submit_tracks(
+        &mut self,
+        inputs: &[TrackInput],
+        slots: &mut [usize],
+    ) -> Result<(), FrontendError> {
+        self.tracker.submit_batch(
+            &self.previous,
+            &self.current.pyramids,
+            TrackPhase::Temporal(inputs),
+            &mut self.patches,
+            slots,
+        )?;
+        self.submit_stereo()
+    }
+
     fn collect(
         &mut self,
         timings: &mut FlowTimings,
         overlap_lookahead: bool,
     ) -> Result<(), FrontendError> {
-        let mut reads = Vec::new();
-        let stereo_read = if let Some(state) = self
+        let stereo = self
             .one_wait
             .as_ref()
-            .filter(|s| matches!(s.phase, onewait::Phase::Submitted))
-        {
-            reads.push(state.io.clone());
-            true
-        } else {
-            false
-        };
+            .filter(|s| matches!(s.phase, onewait::Phase::Submitted));
+        let stereo_read = stereo.is_some();
         let mut staged = self.current.detector.scanner_mut().inner.take_staged();
-        if let Some(selection) = &mut staged {
-            reads.extend(selection.take_handles());
-        }
         let levels = self.tracker.num_levels() - 1;
-        let mut bytes = self.tracker.collect_with(reads, || {
-            if stereo_read || overlap_lookahead {
-                Self::submit_lookahead(&mut self.next, levels, &self.client, &self.launches)
-                    .map_err(|error| {
-                        log::warn!("lookahead preparation failed: {error}");
-                        GpuError::DeviceLost {
-                            what: "lookahead preparation",
-                        }
-                    })?;
+        let mut bytes = if let Some(pending) = self.speculative.take_ready() {
+            Self::submit_lookahead(&mut self.next, levels, &self.client, &self.launches)?;
+            self.tracker.finish_read(pending.read)?
+        } else {
+            // A presubmitted read already includes stereo and the cell keys.
+            let mut reads = Vec::new();
+            if let Some(state) = stereo {
+                reads.push(state.io.clone());
             }
-            Ok(())
-        })?;
+            if let Some(selection) = &mut staged {
+                reads.extend(selection.take_handles());
+            }
+            self.tracker.collect_with(reads, || {
+                if stereo_read || overlap_lookahead {
+                    Self::submit_lookahead(&mut self.next, levels, &self.client, &self.launches)
+                        .map_err(|error| {
+                            log::warn!("lookahead preparation failed: {error}");
+                            GpuError::DeviceLost {
+                                what: "lookahead preparation",
+                            }
+                        })?;
+                }
+                Ok(())
+            })?
+        };
         let outputs = usize::from(stereo_read);
         if let Some(selection) = staged.filter(|_| bytes.len() >= outputs) {
             self.current
@@ -278,12 +482,14 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
     ) -> Result<(), FrontendError> {
         self.guard = Some(self.launches.begin()?);
         let mark = std::time::Instant::now();
+        self.frame_mode = FrameMode::Fresh;
         // A hint is reusable only for the exact retained byte input.
         if self.current.input == Some(FrameInput::Ready(t_ns))
             && matches!(images, FrameImages::Packed(images) if self.current.images.same_pixels(images))
         {
             timings.gpu_lookahead = true;
         } else {
+            self.cancel_read();
             self.current.input = None;
             if let Err(error) = self.current.build(images, levels) {
                 self.guard.take();
@@ -300,6 +506,15 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         context: StereoContext<'_>,
         timings: &mut FlowTimings,
     ) -> Result<(), FrontendError> {
+        // Decide once per frame whether the presubmitted KLT+stereo batch is usable.
+        if self.speculative.is_ready() && context.eligible && selects == self.current.selects {
+            self.current.input = None;
+            self.frame_mode = FrameMode::Presubmitted;
+            timings.gpu_presubmitted = true;
+            return Ok(());
+        }
+        self.frame_mode = FrameMode::Fresh;
+        self.cancel_read();
         let one_wait = self.prepare_one_wait(context, selects)?;
         let mark = std::time::Instant::now();
         self.current.selects.clear();
@@ -327,14 +542,9 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         slots: &mut [usize],
         timings: &mut FlowTimings,
     ) -> Result<(), FrontendError> {
-        self.tracker.submit_batch(
-            &self.previous,
-            &self.current.pyramids,
-            TrackPhase::Temporal(inputs),
-            &mut self.patches,
-            slots,
-        )?;
-        self.submit_stereo()?;
+        if self.frame_mode != FrameMode::Presubmitted {
+            self.submit_tracks(inputs, slots)?;
+        }
         self.collect(timings, false)
     }
     fn stereo_ready(&self) -> bool {
@@ -389,6 +599,7 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         Ok(())
     }
     fn finish(&mut self) -> Result<(), FrontendError> {
+        self.frame_mode = FrameMode::Fresh;
         if let Some(guard) = self.guard.take() {
             guard.finish(&self.client)?;
         }
@@ -399,15 +610,11 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
             &self.launches,
         )?;
         std::mem::swap(&mut self.previous, &mut self.current.pyramids);
-        // Keep the completed hint in current while the next call queues its successor.
-        if let Some(next) = &mut self.next
-            && matches!(next.input, Some(FrameInput::Ready(_)))
-        {
-            std::mem::swap(&mut self.current, next);
-        }
+        self.activate_next();
         Ok(())
     }
     fn discard(&mut self) {
+        self.abort_speculation();
         self.guard.take();
         self.tracker.discard();
         if let Some(state) = &mut self.one_wait {

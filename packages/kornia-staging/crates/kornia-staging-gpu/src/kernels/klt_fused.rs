@@ -43,6 +43,8 @@ pub(crate) struct FusedParams {
     pub exit_step_px: Option<f32>,
     /// True when either pyramid stores level 0 as packed gray8 bytes (2 pixels per u16).
     pub packed_level0: bool,
+    /// Unroll paired target-tap sampling (disabled on Metal where MSL JIT bloats and FMA contracts differently).
+    pub overlap_taps: bool,
 }
 
 const FUSED_CUBE_UNITS: usize = 64;
@@ -94,6 +96,7 @@ pub(crate) unsafe fn launch_fused<R: Runtime>(
             params.exit_step_px.is_some(),
             plane_is_16,
             params.packed_level0,
+            params.overlap_taps,
         );
     }
 }
@@ -313,7 +316,7 @@ fn write_slot(arr: &mut Array<f32>, slot: usize, val: f32, #[comptime] slots: us
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
-fn sample_pair(
+fn sample_one(
     even: &[u16],
     odd: &[u16],
     base: usize,
@@ -330,6 +333,167 @@ fn sample_pair(
     } else {
         interp(odd, base, width, x, y)
     }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn sample_slots(
+    image: &[u16],
+    base: usize,
+    width: usize,
+    xs: &Array<f32>,
+    ys: &Array<f32>,
+    sampled: &mut Array<f32>,
+    #[comptime] slots: usize,
+    #[comptime] packed: bool,
+) {
+    // Independent loads can overlap when every tap uses the same pyramid binding.
+    #[unroll]
+    for slot in 0..slots {
+        let x = xs[slot];
+        let y = ys[slot];
+        let v = if comptime!(packed) {
+            interp_packed_u8(image, base, width, x, y)
+        } else {
+            interp(image, base, width, x, y)
+        };
+        sampled[slot] = v;
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn sample_pair(
+    even: &[u16],
+    odd: &[u16],
+    base: usize,
+    width: usize,
+    parity: usize,
+    xs: &Array<f32>,
+    ys: &Array<f32>,
+    sampled: &mut Array<f32>,
+    #[comptime] slots: usize,
+    #[comptime] packed_level0: bool,
+) {
+    if comptime!(packed_level0) && parity == 2usize {
+        sample_slots(even, base, width, xs, ys, sampled, slots, true);
+    } else if parity == 0usize {
+        sample_slots(even, base, width, xs, ys, sampled, slots, false);
+    } else {
+        sample_slots(odd, base, width, xs, ys, sampled, slots, false);
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn sample_target_taps(
+    prev_a: &[u16],
+    prev_b: &[u16],
+    next_a: &[u16],
+    next_b: &[u16],
+    pass: usize,
+    db: usize,
+    dw: usize,
+    dh: usize,
+    dp: usize,
+    pat_x: &Shared<[f32]>,
+    pat_y: &Shared<[f32]>,
+    state: &Array<f32>,
+    lane: usize,
+    sampled: &mut Array<f32>,
+    #[comptime] taps: usize,
+    #[comptime] lanes: usize,
+    #[comptime] slots: usize,
+    #[comptime] exact_slots: bool,
+    #[comptime] packed_level0: bool,
+    #[comptime] overlap_taps: bool,
+) -> (f32, f32) {
+    let mut sum_t = 0.0f32;
+    let mut pts_t = 0.0f32;
+    let s0 = state[0usize];
+    let s1 = state[1usize];
+    let s2 = state[2usize];
+    let s3 = state[3usize];
+    let s4 = state[4usize];
+    let s5 = state[5usize];
+    if comptime!(overlap_taps) {
+        let mut xs = Array::<f32>::new(slots);
+        let mut ys = Array::<f32>::new(slots);
+        let mut valid = Array::<bool>::new(slots);
+        #[unroll]
+        for slot in 0..slots {
+            let tap = slot * lanes + lane;
+            let safe = min(tap, taps - 1usize);
+            let tx = pat_x[safe];
+            let ty = pat_y[safe];
+            let x = s0 * tx + s1 * ty + s4;
+            let y = s2 * tx + s3 * ty + s5;
+            let ok = tap < taps && in_bounds(x, y, PATCH_BORDER, dw, dh);
+            valid[slot] = ok;
+            xs[slot] = select(ok, x, 0.0f32);
+            ys[slot] = select(ok, y, 0.0f32);
+        }
+        // Even the masked lanes need a readable 2x2 footprint at the origin.
+        if dw >= 2usize && dh >= 2usize {
+            if pass == 0usize {
+                sample_pair(
+                    next_a,
+                    next_b,
+                    db,
+                    dw,
+                    dp,
+                    &xs,
+                    &ys,
+                    sampled,
+                    slots,
+                    packed_level0,
+                );
+            } else {
+                sample_pair(
+                    prev_a,
+                    prev_b,
+                    db,
+                    dw,
+                    dp,
+                    &xs,
+                    &ys,
+                    sampled,
+                    slots,
+                    packed_level0,
+                );
+            }
+            #[unroll]
+            for slot in 0..slots {
+                let v = sampled[slot];
+                sampled[slot] = select(valid[slot], v, -1.0f32);
+                sum_t += select(valid[slot], v, 0.0f32);
+                pts_t += select(valid[slot], 1.0f32, 0.0f32);
+            }
+        }
+    } else {
+        // Apple Metal: keep the compact single-tap loop to avoid
+        // +120ms cold MSL JIT bloat while preserving exact Metal ATE.
+        for slot in 0..slots {
+            let tap = slot * lanes + lane;
+            if comptime!(exact_slots) || tap < taps {
+                let tx = pat_x[tap];
+                let ty = pat_y[tap];
+                let x = s0 * tx + s1 * ty + s4;
+                let y = s2 * tx + s3 * ty + s5;
+                if in_bounds(x, y, PATCH_BORDER, dw, dh) {
+                    let v = if pass == 0usize {
+                        sample_one(next_a, next_b, db, dw, dp, x, y, packed_level0)
+                    } else {
+                        sample_one(prev_a, prev_b, db, dw, dp, x, y, packed_level0)
+                    };
+                    write_slot(sampled, slot, v, slots);
+                    sum_t += v;
+                    pts_t += 1.0f32;
+                }
+            }
+        }
+    }
+    (sum_t, pts_t)
 }
 
 #[cube]
@@ -519,6 +683,7 @@ fn fused_kernel(
     #[comptime] exit_enabled: bool,
     #[comptime] plane_is_16: bool,
     #[comptime] packed_level0: bool,
+    #[comptime] overlap_taps: bool,
 ) {
     let lanes = comptime!(16usize);
     let slots = comptime!(taps.div_ceil(16usize));
@@ -722,33 +887,28 @@ fn fused_kernel(
                         for slot in 0..slots {
                             sampled[slot] = -1.0f32;
                         }
-                        let mut sum_t = 0.0f32;
-                        let mut pts_t = 0.0f32;
-                        let s0 = state[0usize];
-                        let s1 = state[1usize];
-                        let s2 = state[2usize];
-                        let s3 = state[3usize];
-                        let s4 = state[4usize];
-                        let s5 = state[5usize];
-                        for slot in 0..slots {
-                            let tap = slot * lanes + lane;
-                            if comptime!(exact_slots) || tap < taps {
-                                let tx = pat_x[tap];
-                                let ty = pat_y[tap];
-                                let x = s0 * tx + s1 * ty + s4;
-                                let y = s2 * tx + s3 * ty + s5;
-                                if in_bounds(x, y, PATCH_BORDER, dw, dh) {
-                                    let v = if pass == 0usize {
-                                        sample_pair(next_a, next_b, db, dw, dp, x, y, packed_level0)
-                                    } else {
-                                        sample_pair(prev_a, prev_b, db, dw, dp, x, y, packed_level0)
-                                    };
-                                    write_slot(&mut sampled, slot, v, slots);
-                                    sum_t += v;
-                                    pts_t += 1.0f32;
-                                }
-                            }
-                        }
+                        let (sum_t, pts_t) = sample_target_taps(
+                            prev_a,
+                            prev_b,
+                            next_a,
+                            next_b,
+                            pass,
+                            db,
+                            dw,
+                            dh,
+                            dp,
+                            &pat_x,
+                            &pat_y,
+                            &state,
+                            lane,
+                            &mut sampled,
+                            taps,
+                            lanes,
+                            slots,
+                            exact_slots,
+                            packed_level0,
+                            overlap_taps,
+                        );
                         let sum = reduce_16(sum_t, plane_is_16);
                         let points = reduce_16(pts_t, plane_is_16);
                         // Compute exact per-tap residuals before summing to avoid f32 cancellation,

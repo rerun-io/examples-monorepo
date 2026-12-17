@@ -36,6 +36,9 @@ pub enum MarginalizationError {
         /// The offending index.
         index: usize,
     },
+    /// An index slice is unsorted or contains duplicates.
+    #[error("index slice must be strictly increasing without duplicates")]
+    UnsortedOrDuplicateIndices,
     /// The residual length differs from the Jacobian row count.
     #[error("the system has {rows} rows and the right-hand side {rhs}")]
     RhsLengthMismatch {
@@ -85,16 +88,24 @@ fn active_span(
 
 #[inline]
 fn nz_span<S: Scalar>(slice: &[S]) -> (usize, usize) {
-    match slice.iter().position(|&v| v != S::zero()) {
-        None => (slice.len(), 0),
-        Some(first) => (
-            first,
-            slice
-                .iter()
-                .rposition(|&v| v != S::zero())
-                .map_or(0, |i| i + 1),
-        ),
+    // A branch per zero is costly for tall stacks with empty camera blocks.
+    let empty = |block: &[S]| block.iter().fold(true, |zero, &v| zero & (v == S::zero()));
+    let mut lo = 0;
+    let mut hi = slice.len();
+    while hi - lo >= 16 && empty(&slice[lo..lo + 16]) {
+        lo += 16;
     }
+    while hi - lo >= 16 && empty(&slice[hi - 16..hi]) {
+        hi -= 16;
+    }
+    let Some(first) = slice[lo..hi].iter().position(|&v| v != S::zero()) else {
+        return (slice.len(), 0);
+    };
+    lo += first;
+    while slice[hi - 1] == S::zero() {
+        hi -= 1;
+    }
+    (lo, hi)
 }
 
 #[inline]
@@ -137,20 +148,40 @@ unsafe fn reflect_cols_simd_f32(
     let (end_row, len, ncols) = (start_row + axis.len(), axis.len(), data.len() / rows);
     let (base_ptr, ax_base) = (data.as_mut_ptr(), axis.as_ptr());
     let mut c = 0usize;
+    // A span reaching both edge groups already uses the entire aligned
+    // dot range. Include it in the panel even if a few edge entries are zero.
+    let first_end = (start_row + 8).min(end_row);
+    let last_start = start_row + ((len - 1) & !7);
     while c < ncols {
-        if c + 4 <= ncols
-            && spans
-                .as_deref()
-                .is_none_or(|s| (0..4).all(|k| s[c + k].0 <= start_row && s[c + k].1 >= end_row))
+        // Dispatch once per contiguous run of dense panels. Sparse columns
+        // still use their individually aligned dot ranges below.
+        let mut stop = c;
+        while stop + 4 <= ncols
+            && spans.as_deref().is_none_or(|s| {
+                s[stop..stop + 4].iter().fold(true, |ok, &(lo, hi)| {
+                    ok & (lo < first_end) & (hi > last_start)
+                })
+            })
         {
+            stop += 4;
+        }
+        if stop != c {
+            // Spans are conservative bounds. A zero dot can leave the
+            // newly included entries zero, but never changes their values.
+            if let Some(s) = spans.as_deref_mut() {
+                for (lo, hi) in &mut s[c..stop] {
+                    *lo = (*lo).min(start_row);
+                    *hi = (*hi).max(end_row);
+                }
+            }
             crate::linalg::qr::apply_householder_simd_f32(
                 base_ptr.add(c * rows + start_row),
                 ax_base,
                 len,
-                4,
+                stop - c,
                 rows,
             );
-            c += 4;
+            c = stop;
             continue;
         }
         let span = spans.as_deref_mut().map(|s| &mut s[c]);
@@ -190,15 +221,17 @@ fn reflect_cols<S: Scalar>(
     }
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(unsafe_code)]
-    if crate::linalg::simd::has_f32_simd::<S>() {
-        // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support.
-        unsafe {
-            let data_f32 =
-                std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f32>(), data.len());
-            let axis_f32 = std::slice::from_raw_parts(axis.as_ptr().cast::<f32>(), axis.len());
-            reflect_cols_simd_f32(data_f32, rows, start_row, axis_f32, spans);
+    if crate::linalg::simd::simd_tier() != crate::linalg::simd::SimdTier::Scalar {
+        if let (Some(data_f32), Some(axis_f32)) = (
+            crate::linalg::simd::as_f32_slice_mut(data),
+            crate::linalg::simd::as_f32_slice(axis),
+        ) {
+            // SAFETY: active SIMD tier guarantees ISA support.
+            unsafe {
+                reflect_cols_simd_f32(data_f32, rows, start_row, axis_f32, spans);
+            }
+            return;
         }
-        return;
     }
     for (c, col) in data.chunks_exact_mut(rows).enumerate() {
         reflect_col(
@@ -210,10 +243,10 @@ fn reflect_cols<S: Scalar>(
     }
 }
 
-/// Validate complete, disjoint, in-range keep/marginalize index sets.
+/// Validate complete, disjoint, in-range sorted keep/marginalize index slices.
 fn check_indices(
-    idx_to_keep: &BTreeSet<usize>,
-    idx_to_marg: &BTreeSet<usize>,
+    idx_to_keep: &[usize],
+    idx_to_marg: &[usize],
     total: usize,
 ) -> Result<(usize, usize), MarginalizationError> {
     let keep_size: usize = idx_to_keep.len();
@@ -225,16 +258,26 @@ fn check_indices(
             total,
         });
     }
-    for index in idx_to_keep.iter().chain(idx_to_marg.iter()) {
-        if *index >= total {
-            return Err(MarginalizationError::IndexOutOfRange {
-                index: *index,
-                total,
-            });
+    for &index in idx_to_keep.iter().chain(idx_to_marg.iter()) {
+        if index >= total {
+            return Err(MarginalizationError::IndexOutOfRange { index, total });
         }
     }
-    if let Some(index) = idx_to_keep.intersection(idx_to_marg).next() {
-        return Err(MarginalizationError::IndexInBothSets { index: *index });
+    if !idx_to_keep.windows(2).all(|w| w[0] < w[1]) || !idx_to_marg.windows(2).all(|w| w[0] < w[1])
+    {
+        return Err(MarginalizationError::UnsortedOrDuplicateIndices);
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < keep_size && j < marg_size {
+        match idx_to_keep[i].cmp(&idx_to_marg[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                return Err(MarginalizationError::IndexInBothSets {
+                    index: idx_to_keep[i],
+                });
+            }
+        }
     }
     Ok((keep_size, marg_size))
 }
@@ -242,184 +285,253 @@ fn check_indices(
 /// Marginalize `idx_to_marg` columns from `(q2jp, q2r)` via rank-revealing Householder QR
 /// (`|beta| > sqrt(epsilon)`).
 pub fn marginalize<S: Scalar>(
-    q2jp: DMatrix<S>,
-    q2r: DVector<S>,
-    idx_to_keep: &BTreeSet<usize>,
-    idx_to_marg: &BTreeSet<usize>,
-) -> Result<ReducedSystem<S>, MarginalizationError> {
-    marginalize_with_pool(q2jp, q2r, idx_to_keep, idx_to_marg, None)
-}
-
-/// Marginalize `idx_to_marg` columns from `(q2jp, q2r)` with optional parallel Householder
-/// column reflections across `pool`. Results are bit-for-bit identical to [`marginalize`].
-pub fn marginalize_with_pool<S: Scalar>(
     mut q2jp: DMatrix<S>,
     mut q2r: DVector<S>,
     idx_to_keep: &BTreeSet<usize>,
     idx_to_marg: &BTreeSet<usize>,
-    pool: Option<&rayon::ThreadPool>,
 ) -> Result<ReducedSystem<S>, MarginalizationError> {
-    let (rows, cols) = q2jp.shape();
-    let (keep_size, marg_size) = check_indices(idx_to_keep, idx_to_marg, cols)?;
-    if q2r.nrows() != rows {
-        return Err(MarginalizationError::RhsLengthMismatch {
-            rows,
-            rhs: q2r.nrows(),
-        });
-    }
+    let keep: Vec<usize> = idx_to_keep.iter().copied().collect();
+    let marg: Vec<usize> = idx_to_marg.iter().copied().collect();
+    ReducedSystem::from_stacked(&mut q2jp, &mut q2r, &keep, &marg, None)
+}
 
-    // Permute marginalized columns first in place using a single-column cycle scratch buffer
-    // to avoid allocating and zeroing a second full `rows x cols` matrix on every frame.
-    let indices: Vec<usize> = idx_to_marg
-        .iter()
-        .chain(idx_to_keep.iter())
-        .copied()
-        .collect();
-    // Reuse a full-height scratch buffer for both the in-place column permutation and reflections.
-    let mut essential: Vec<S> = vec![S::zero(); rows];
-    if rows > 0 && indices.iter().enumerate().any(|(i, &src)| i != src) {
-        let mut visited = vec![false; cols];
-        let data = q2jp.as_mut_slice();
-        for start in 0..cols {
-            if visited[start] || indices[start] == start {
-                visited[start] = true;
-                continue;
-            }
-            essential.copy_from_slice(&data[start * rows..(start + 1) * rows]);
-            let mut dst = start;
-            loop {
-                visited[dst] = true;
-                let src = indices[dst];
-                if src == start {
-                    data[dst * rows..(dst + 1) * rows].copy_from_slice(&essential);
-                    break;
-                }
-                data.copy_within(src * rows..(src + 1) * rows, dst * rows);
-                dst = src;
-            }
+// Reuse the QR kernel's eight-lane order for both norms. Both divisions
+// matter near the rank threshold, so neither can become a reciprocal multiply.
+/// Build a unit Householder axis for `column` using 8-way SIMD dot products.
+///
+/// # Safety
+/// - The CPU must support AVX2 (on x86_64) or NEON (on aarch64).
+/// - `column` must be non-empty and `axis.len() >= column.len()`.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+unsafe fn make_axis_f32(column: &[f32], axis: &mut [f32]) -> (bool, f32) {
+    use crate::linalg::qr::dot8_simd_f32;
+    let n = column.len();
+    debug_assert!(n > 0 && axis.len() >= n);
+    let squared = dot8_simd_f32(column.as_ptr(), column.as_ptr(), n);
+    let norm = squared.sqrt();
+    let signed = if column[0] >= 0. { norm } else { -norm };
+    let factor = (squared + column[0].abs() * norm) * 2.;
+    if factor == 0. {
+        return (false, signed);
+    }
+    let scale = factor.sqrt();
+    axis[0] = (column[0] + signed) / scale;
+    for (a, &v) in axis[1..n].iter_mut().zip(&column[1..]) {
+        *a = v / scale;
+    }
+    let scale = dot8_simd_f32(axis.as_ptr(), axis.as_ptr(), n).sqrt();
+    for a in &mut axis[..n] {
+        *a /= scale;
+    }
+    (true, -signed)
+}
+
+#[inline]
+fn make_axis<S: Scalar>(column: &[S], axis: &mut [S]) -> (bool, S) {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[allow(unsafe_code)]
+    if crate::linalg::simd::simd_tier() != crate::linalg::simd::SimdTier::Scalar {
+        let axis_prefix = &mut axis[..column.len()];
+        if let (Some(col), Some(out)) = (
+            crate::linalg::simd::as_f32_slice(column),
+            crate::linalg::simd::as_f32_slice_mut(axis_prefix),
+        ) {
+            // SAFETY: active SIMD tier guarantees ISA support.
+            let (active, beta) = unsafe { make_axis_f32(col, out) };
+            return (active, S::from_literal(f64::from(beta)));
         }
     }
-    let all_finite: bool = q2jp.iter().all(|v| v.is_finite());
+    make_householder_unchecked(column, axis)
+}
 
-    let mut col_spans: Vec<(usize, usize)> = if all_finite && rows > 0 {
-        q2jp.as_slice().chunks_exact(rows).map(nz_span).collect()
-    } else {
-        vec![(rows, 0); cols * usize::from(all_finite)]
-    };
+impl<S: Scalar> ReducedSystem<S> {
+    /// Reduce a stacked Jacobian and residual in place. The input buffers are
+    /// overwritten by QR and can be reused for the next window.
+    /// Both `idx_to_keep` and `idx_to_marg` must be strictly increasing, disjoint,
+    /// and partition `0..q2jp.ncols()`.
+    pub fn from_stacked(
+        q2jp: &mut DMatrix<S>,
+        q2r: &mut DVector<S>,
+        idx_to_keep: &[usize],
+        idx_to_marg: &[usize],
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<Self, MarginalizationError> {
+        let (rows, cols) = q2jp.shape();
+        let (keep_size, marg_size) = check_indices(idx_to_keep, idx_to_marg, cols)?;
+        if q2r.nrows() != rows {
+            return Err(MarginalizationError::RhsLengthMismatch {
+                rows,
+                rhs: q2r.nrows(),
+            });
+        }
 
-    let rank_threshold: S = S::default_epsilon().sqrt();
-    let mut marg_rank: usize = 0;
-    let mut total_rank: usize = 0;
-
-    // Enter the worker pool once for the whole column sweep so inner parallel panels avoid per-column futex wakeups.
-    let active_pool =
-        pool.filter(|tp| cols >= 32 && rows * cols >= 65_536 && tp.current_num_threads() > 1);
-    let mut sweep = || {
-        let num_threads = active_pool.map_or(1, rayon::ThreadPool::current_num_threads);
-        for k in 0..cols {
-            if total_rank >= rows {
-                break;
+        // Permute marginalized columns first in place using a single-column cycle scratch buffer
+        // to avoid allocating and zeroing a second full `rows x cols` matrix on every frame.
+        let indices: Vec<usize> = idx_to_marg
+            .iter()
+            .chain(idx_to_keep.iter())
+            .copied()
+            .collect();
+        // Reuse a full-height scratch buffer for both the in-place column permutation and reflections.
+        let mut essential: Vec<S> = vec![S::zero(); rows];
+        if rows > 0 && indices.iter().enumerate().any(|(i, &src)| i != src) {
+            let mut visited = vec![false; cols];
+            let data = q2jp.as_mut_slice();
+            for start in 0..cols {
+                if visited[start] || indices[start] == start {
+                    visited[start] = true;
+                    continue;
+                }
+                essential.copy_from_slice(&data[start * rows..(start + 1) * rows]);
+                let mut dst = start;
+                loop {
+                    visited[dst] = true;
+                    let src = indices[dst];
+                    if src == start {
+                        data[dst * rows..(dst + 1) * rows].copy_from_slice(&essential);
+                        break;
+                    }
+                    data.copy_within(src * rows..(src + 1) * rows, dst * rows);
+                    dst = src;
+                }
             }
-            let (base, remaining_rows, remaining_cols) =
-                (total_rank, rows - total_rank, cols - k - 1);
+        }
+        // A branch per coefficient inhibits vectorization of this full matrix scan.
+        let all_finite = q2jp
+            .as_slice()
+            .iter()
+            .fold(true, |finite, v| finite & v.is_finite());
 
-            if all_finite && col_spans[k].1 <= base {
+        let finite_system = all_finite && q2r.iter().all(|v| v.is_finite());
+        let mut col_spans: Vec<(usize, usize)> = if all_finite && rows > 0 {
+            q2jp.as_slice().chunks_exact(rows).map(nz_span).collect()
+        } else {
+            vec![(rows, 0); cols * usize::from(all_finite)]
+        };
+
+        let rank_threshold: S = S::default_epsilon().sqrt();
+        let mut marg_rank: usize = 0;
+        let mut total_rank: usize = 0;
+
+        // Enter the worker pool once for the whole column sweep so inner parallel panels avoid per-column futex wakeups.
+        let active_pool =
+            pool.filter(|tp| cols >= 32 && rows * cols >= 65_536 && tp.current_num_threads() > 1);
+        let mut sweep = || {
+            let num_threads = active_pool.map_or(1, rayon::ThreadPool::current_num_threads);
+            for k in 0..cols {
+                if total_rank >= rows {
+                    break;
+                }
+                let base = total_rank;
+                let remaining_cols = cols - k - 1;
+
+                if all_finite && col_spans[k].1 <= base {
+                    if k + 1 == marg_size {
+                        marg_rank = total_rank;
+                    }
+                    continue;
+                }
+
+                // A zero suffix contributes nothing to the axis norm or residual
+                // dot. Keep complete eight-lane groups so the reduction order
+                // matches the full column, including its scalar remainder.
+                let end = if finite_system {
+                    align8(base, col_spans[k].1, base, rows).1
+                } else {
+                    rows
+                };
+                let remaining_rows = end - base;
+                let (h_coeff, beta) = make_axis(
+                    &q2jp.as_slice()[k * rows + base..k * rows + end],
+                    &mut essential,
+                );
+
+                if beta.abs() > rank_threshold {
+                    q2jp[(base, k)] = beta;
+                    if h_coeff && remaining_cols > 0 {
+                        let full_axis = &essential[..remaining_rows];
+                        let (start_row, axis) = if all_finite {
+                            let (raw_first, raw_last) = nz_span(full_axis);
+                            if raw_first < raw_last {
+                                let (lo, hi) = align8(raw_first, raw_last, 0, remaining_rows);
+                                (base + lo, &full_axis[lo..hi])
+                            } else {
+                                (base, &full_axis[0..0])
+                            }
+                        } else {
+                            (base, full_axis)
+                        };
+                        if !axis.is_empty() {
+                            let tail = &mut q2jp.as_mut_slice()[(k + 1) * rows..cols * rows];
+                            let par_cc = (num_threads > 1
+                                && remaining_cols >= 24
+                                && axis.len() * remaining_cols >= 32_768)
+                                .then(|| remaining_cols.div_ceil(num_threads).max(4));
+                            if let Some(cc) = par_cc {
+                                if all_finite {
+                                    tail.par_chunks_mut(cc * rows)
+                                        .zip(col_spans[k + 1..cols].par_chunks_mut(cc))
+                                        .for_each(|(c, s)| {
+                                            reflect_cols(c, rows, start_row, axis, Some(s))
+                                        });
+                                } else {
+                                    tail.par_chunks_mut(cc * rows)
+                                        .for_each(|c| reflect_cols(c, rows, start_row, axis, None));
+                                }
+                            } else {
+                                let spans = all_finite.then(|| &mut col_spans[k + 1..cols]);
+                                reflect_cols(tail, rows, start_row, axis, spans);
+                            }
+                        }
+                    }
+                    // the same reflection on the residual, in lockstep.
+                    apply_householder_unchecked(
+                        &mut q2r.as_mut_slice()[base..],
+                        remaining_rows,
+                        1,
+                        rows,
+                        &essential[..remaining_rows],
+                        h_coeff,
+                    );
+                    total_rank += 1;
+                } else {
+                    q2jp[(base, k)] = S::zero();
+                }
+
+                let zero_end = if all_finite { col_spans[k].1 } else { rows };
+                if zero_end > base + 1 {
+                    q2jp.as_mut_slice()[k * rows + base + 1..k * rows + zero_end].fill(S::zero());
+                }
+
                 if k + 1 == marg_size {
                     marg_rank = total_rank;
                 }
-                continue;
             }
-
-            let (h_coeff, beta) = make_householder_unchecked(
-                &q2jp.as_slice()[k * rows + base..(k + 1) * rows],
-                &mut essential,
-            );
-
-            if beta.abs() > rank_threshold {
-                q2jp[(base, k)] = beta;
-                if h_coeff && remaining_cols > 0 {
-                    let full_axis = &essential[..remaining_rows];
-                    let (start_row, axis) = if all_finite {
-                        let (raw_first, raw_last) = nz_span(full_axis);
-                        if raw_first < raw_last {
-                            let (lo, hi) = align8(raw_first, raw_last, 0, remaining_rows);
-                            (base + lo, &full_axis[lo..hi])
-                        } else {
-                            (base, &full_axis[0..0])
-                        }
-                    } else {
-                        (base, full_axis)
-                    };
-                    if !axis.is_empty() {
-                        let tail = &mut q2jp.as_mut_slice()[(k + 1) * rows..cols * rows];
-                        let par_cc = (num_threads > 1
-                            && remaining_cols >= 24
-                            && axis.len() * remaining_cols >= 32_768)
-                            .then(|| remaining_cols.div_ceil(num_threads).max(4));
-                        if let Some(cc) = par_cc {
-                            if all_finite {
-                                tail.par_chunks_mut(cc * rows)
-                                    .zip(col_spans[k + 1..cols].par_chunks_mut(cc))
-                                    .for_each(|(c, s)| {
-                                        reflect_cols(c, rows, start_row, axis, Some(s))
-                                    });
-                            } else {
-                                tail.par_chunks_mut(cc * rows)
-                                    .for_each(|c| reflect_cols(c, rows, start_row, axis, None));
-                            }
-                        } else {
-                            let spans = all_finite.then(|| &mut col_spans[k + 1..cols]);
-                            reflect_cols(tail, rows, start_row, axis, spans);
-                        }
-                    }
-                }
-                // the same reflection on the residual, in lockstep.
-                apply_householder_unchecked(
-                    &mut q2r.as_mut_slice()[base..],
-                    remaining_rows,
-                    1,
-                    rows,
-                    &essential[..remaining_rows],
-                    h_coeff,
-                );
-                total_rank += 1;
-            } else {
-                q2jp[(base, k)] = S::zero();
-            }
-
-            let zero_end = if all_finite { col_spans[k].1 } else { rows };
-            if zero_end > base + 1 {
-                q2jp.as_mut_slice()[k * rows + base + 1..k * rows + zero_end].fill(S::zero());
-            }
-
-            if k + 1 == marg_size {
-                marg_rank = total_rank;
-            }
+        };
+        if let Some(tp) = active_pool {
+            tp.install(sweep);
+        } else {
+            sweep();
         }
-    };
-    if let Some(tp) = active_pool {
-        tp.install(sweep);
-    } else {
-        sweep();
+
+        let keep_valid_rows: usize = (total_rank - marg_rank).max(1);
+        if marg_rank == rows {
+            return Ok(ReducedSystem {
+                h: DMatrix::zeros(1, keep_size),
+                b: DVector::zeros(1),
+            });
+        }
+        // Every output cell is overwritten, including the rank-zero sentinel row.
+        let mut data = Vec::with_capacity(keep_valid_rows * keep_size);
+        for col in q2jp.as_slice()[marg_size * rows..].chunks_exact(rows) {
+            data.extend_from_slice(&col[marg_rank..marg_rank + keep_valid_rows]);
+        }
+        let h = DMatrix::from_vec(keep_valid_rows, keep_size, data);
+        let b = DVector::from_column_slice(&q2r.as_slice()[marg_rank..marg_rank + keep_valid_rows]);
+        Ok(ReducedSystem { h, b })
     }
-
-    let keep_valid_rows: usize = (total_rank - marg_rank).max(1);
-    let mut h: DMatrix<S> = DMatrix::zeros(keep_valid_rows, keep_size);
-    let mut b: DVector<S> = DVector::zeros(keep_valid_rows);
-    for i in 0..keep_valid_rows {
-        let row: usize = marg_rank + i;
-        // If marginalized variables exhaust the rank, leave the minimum output row zero:
-        // no remaining constraint acts on kept variables.
-        if row >= rows {
-            break;
-        }
-        for j in 0..keep_size {
-            h[(i, j)] = q2jp[(row, marg_size + j)];
-        }
-        b[i] = q2r[row];
-    }
-
-    Ok(ReducedSystem { h, b })
 }
 
 #[cfg(test)]
@@ -444,6 +556,60 @@ mod tests {
             assert_eq!(result.h.shape(), (1, 1));
             assert_eq!(result.h.as_slice(), [0.0]);
             assert_eq!(result.b.as_slice(), [0.0]);
+        }
+    }
+
+    #[test]
+    fn zero_padding_preserves_the_reduced_prior() {
+        let (keep, marg) = index_sets(&[0, 2, 3, 4, 6, 7], &[1, 5]);
+        let reduce = |rows| {
+            let h = DMatrix::from_fn(rows, 8, |r, c| {
+                if (c * 8..c * 8 + 24).contains(&r) {
+                    ((r * 13 + c * 3) % 17) as f32 - 8.
+                } else {
+                    0.
+                }
+            });
+            let b = DVector::from_fn(rows, |r, _| if r < 80 { r as f32 } else { 0. });
+            marginalize(h, b, &keep, &marg).unwrap()
+        };
+        let prior = reduce(96);
+        for rows in 97..=113 {
+            assert_eq!(reduce(rows), prior);
+        }
+    }
+
+    #[test]
+    fn panel_updates_match_isolated_columns_at_span_edges() {
+        // Interleaved zero columns do not advance the rank. They prevent
+        // four live columns from sharing a panel, giving a single-column
+        // reference with exactly the same reflectors and residual.
+        for rows in 297..=305 {
+            let reduce = |spacing: usize| {
+                let cols = 1 + 8 * spacing;
+                let h = DMatrix::from_fn(rows, cols, |r, c| {
+                    let j = c / spacing;
+                    if !c.is_multiple_of(spacing) || r < j % 8 || r >= rows - (j * 3) % 8 {
+                        0.0f32
+                    } else {
+                        ((r * (13 + j) + j * 7) % 101) as f32 / 17. - 3.
+                    }
+                });
+                let b = DVector::from_fn(rows, |r, _| r as f32 / 11.);
+                marginalize(h, b, &(1..cols).collect(), &[0].into_iter().collect()).unwrap()
+            };
+            let dense = reduce(1);
+            let isolated = reduce(2);
+            assert_eq!(dense.h.shape(), (8, 8));
+            for c in 0..8 {
+                assert!(dense
+                    .h
+                    .column(c)
+                    .iter()
+                    .zip(isolated.h.column(c * 2 + 1).iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+            assert_eq!(dense.b.map(f32::to_bits), isolated.b.map(f32::to_bits));
         }
     }
 
@@ -662,6 +828,64 @@ mod tests {
         // zero, so the prior says nothing about it.
         for i in 0..reduced.h.nrows() {
             assert_eq!(reduced.h[(i, 1)], 0.0);
+        }
+    }
+
+    #[test]
+    fn from_stacked_refuses_unsorted_or_duplicate_indices() {
+        let mut j: DMatrix<f64> = DMatrix::identity(3, 3);
+        let mut r: DVector<f64> = DVector::zeros(3);
+        assert_eq!(
+            ReducedSystem::from_stacked(&mut j, &mut r, &[0, 0], &[1], None),
+            Err(MarginalizationError::UnsortedOrDuplicateIndices)
+        );
+        assert_eq!(
+            ReducedSystem::from_stacked(&mut j, &mut r, &[2, 0], &[1], None),
+            Err(MarginalizationError::UnsortedOrDuplicateIndices)
+        );
+        assert_eq!(
+            ReducedSystem::from_stacked(&mut j, &mut r, &[0], &[2, 1], None),
+            Err(MarginalizationError::UnsortedOrDuplicateIndices)
+        );
+    }
+
+    #[test]
+    fn make_axis_matches_make_householder_unchecked_bits_across_tiers() {
+        use crate::linalg::simd::{supported_simd_tiers, with_simd_tier_cap};
+        let mut ref_axis = Vec::new();
+        let mut got_axis = Vec::new();
+        for n in (1usize..=72).chain(297usize..=313) {
+            let col: Vec<f32> = (0..n)
+                .map(|i| {
+                    let x = (i as f32 * 0.37 + n as f32 * 0.13).sin();
+                    if i == 0 && n % 2 == 0 {
+                        -x.abs() - 0.1
+                    } else {
+                        x
+                    }
+                })
+                .collect();
+            ref_axis.resize(n, 0.0);
+            let (ref_active, ref_beta) = make_householder_unchecked(&col, &mut ref_axis);
+            for tier in supported_simd_tiers() {
+                with_simd_tier_cap(tier, || {
+                    got_axis.resize(n, 0.0);
+                    let (got_active, got_beta) = make_axis(&col, &mut got_axis);
+                    assert_eq!(got_active, ref_active, "n={n} tier={tier:?}");
+                    assert_eq!(
+                        got_beta.to_bits(),
+                        ref_beta.to_bits(),
+                        "n={n} tier={tier:?}"
+                    );
+                    for i in 0..n {
+                        assert_eq!(
+                            got_axis[i].to_bits(),
+                            ref_axis[i].to_bits(),
+                            "n={n} i={i} tier={tier:?}"
+                        );
+                    }
+                });
+            }
         }
     }
 }

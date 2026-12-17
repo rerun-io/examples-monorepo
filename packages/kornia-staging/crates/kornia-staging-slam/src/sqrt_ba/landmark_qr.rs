@@ -126,6 +126,10 @@ impl<S: Scalar> LandmarkQr<S> {
     pub fn active_columns(&self) -> &[usize] {
         &self.active_cols
     }
+    /// Recover the active column buffer for the next window layout.
+    pub fn into_active_columns(self) -> Vec<usize> {
+        self.active_cols
+    }
     /// Whether the last elimination transformed every column, including inactive columns.
     #[inline]
     pub fn used_full_width(&self) -> bool {
@@ -182,7 +186,74 @@ impl<S: Scalar> LandmarkQr<S> {
     /// Three reflections over compact `[active_cols | J_l(3) | r(1)]` storage; returns `false` if
     /// any axis is non-finite (caller expands to full width for NaN propagation).
     pub fn eliminate_householder_compact(&mut self, compact: &mut [S]) -> bool {
+        self.eliminate_compact(compact, None)
+    }
+
+    /// Eliminate the landmark and pack finite, undamped Q₂ rows for dense assembly.
+    /// Like compact elimination, returns false on a non-finite axis.
+    pub fn eliminate_householder_packed(&mut self, compact: &mut [S], packed: &mut Vec<S>) -> bool {
+        self.eliminate_compact(compact, Some(packed))
+    }
+
+    fn eliminate_compact(&mut self, compact: &mut [S], mut packed: Option<&mut Vec<S>>) -> bool {
         self.qr_full_width = false;
+        let rows = self.num_rows;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let live = rows - 3;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let cols = self.compact_landmark_column();
+        assert_eq!(compact.len(), rows * self.compact_columns());
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[allow(unsafe_code)]
+        if kornia_staging_algebra::linalg::simd::simd_tier()
+            != kornia_staging_algebra::linalg::simd::SimdTier::Scalar
+            && cols >= 4
+        {
+            type ReflectTracksFn = unsafe fn(*mut f32, usize, Option<*mut f32>) -> Option<bool>;
+            let kernel: Option<ReflectTracksFn> = match live {
+                4 => Some(reflect_tracks::<4>),
+                6 => Some(reflect_tracks::<6>),
+                8 => Some(reflect_tracks::<8>),
+                10 => Some(reflect_tracks::<10>),
+                12 => Some(reflect_tracks::<12>),
+                14 => Some(reflect_tracks::<14>),
+                _ => None,
+            };
+            if let (Some(kernel), Some(compact_f32)) = (
+                kernel,
+                kornia_staging_algebra::linalg::simd::as_f32_slice_mut(compact),
+            ) {
+                let stride = super::dense::packed_row_stride(cols);
+                let dst = packed.as_mut().and_then(|out| {
+                    out.resize((live - 3) * stride, S::zero());
+                    kornia_staging_algebra::linalg::simd::as_f32_slice_mut(out.as_mut_slice())
+                        .map(<[f32]>::as_mut_ptr)
+                });
+                // SAFETY: active SIMD tier guarantees AVX2 or NEON. Each of cols + 4 columns
+                // has live + 3 rows. Optional output holds live - 3 padded rows.
+                let result = unsafe { kernel(compact_f32.as_mut_ptr(), cols, dst) };
+                if let Some(finite) = result {
+                    if !finite {
+                        if let Some(out) = packed {
+                            out.clear();
+                        }
+                    }
+                    return true;
+                }
+                // A non-finite axis leaves compact unchanged. Replay the ordinary
+                // path to preserve partial updates before full-width fallback.
+            }
+        }
+        let ok = self.eliminate_standard(compact);
+        if let Some(out) = packed {
+            super::DenseBlock::new_compact(self, compact)
+                .undamped()
+                .pack_rows(out);
+        }
+        ok
+    }
+
+    fn eliminate_standard(&mut self, compact: &mut [S]) -> bool {
         let (compact_cols, lm_col) = (self.compact_columns(), self.compact_landmark_column());
         debug_assert_eq!(compact.len(), self.num_rows * compact_cols);
         with_zero_buf(self.num_rows, S::zero(), |work| {
@@ -191,13 +262,11 @@ impl<S: Scalar> LandmarkQr<S> {
                 if remaining_rows == 0 {
                     continue;
                 }
-                let (tau, _beta) = make_householder_unchecked(
-                    &compact[(lm_col + k) * self.num_rows + k
-                        ..(lm_col + k) * self.num_rows + k + remaining_rows],
-                    work,
-                );
+                let start = (lm_col + k) * self.num_rows + k;
+                let column = &compact[start..start + remaining_rows];
+                let (tau, _) = make_householder_unchecked(column, &mut work[..remaining_rows]);
                 let axis = &work[..remaining_rows];
-                if !axis.iter().all(|value| value.is_finite()) {
+                if !axis.iter().fold(true, |ok, value| ok & value.is_finite()) {
                     return false;
                 }
                 apply_householder_unchecked(
@@ -212,7 +281,6 @@ impl<S: Scalar> LandmarkQr<S> {
             true
         })
     }
-
     fn back_substitute_common(
         &self,
         storage: &[S],
@@ -248,18 +316,18 @@ impl<S: Scalar> LandmarkQr<S> {
             inc = -inc;
             let half = S::from_literal(0.5);
             let res_slice = &storage[res_col * self.num_rows..res_col * self.num_rows + q2_rows];
-            let mut diff: S = S::zero();
-            for r in 0..q2_rows {
-                let mut qj: S = qj_buf[r];
-                if r < 3 {
-                    // Separate accumulator keeps addition order bit-exact with `qjinc[r] += (Q1Jl * inc)[r]`.
-                    let mut lm = S::zero();
-                    for k in r..3 {
-                        lm += storage[(lm_col + k) * self.num_rows + r] * inc[k];
-                    }
-                    qj += lm;
+            // Only the first three rows contain the triangular landmark block.
+            // Fold each landmark term separately before adding it to QJ.
+            for r in 0..3 {
+                let mut lm = S::zero();
+                for k in r..3 {
+                    lm += q1jl[(r, k)] * inc[k];
                 }
-                diff += qj * (half * qj + res_slice[r]);
+                qj_buf[r] += lm;
+            }
+            let mut diff = S::zero();
+            for (&qj, &res) in qj_buf.iter().zip(res_slice) {
+                diff += qj * (half * qj + res);
             }
             if !inc.iter().all(|v| v.is_finite()) || !diff.is_finite() {
                 return BackSubstitution::NonFinite;
@@ -354,56 +422,39 @@ impl<S: Scalar> LandmarkQr<S> {
     }
 }
 
+/// Accumulate `qj = sum_i compact_col[i] * pose[active[i]]` across `VECTORS` 8-lane SIMD vectors.
+///
+/// # Safety
+/// - The CPU must support AVX2 (on x86_64) or NEON (on aarch64).
+/// - `8 <= qj.len() <= 8 * VECTORS` and `stride >= qj.len()`.
+/// - `compact` must be readable for `active.len()` columns of stride `stride` (each covering at least
+///   `qj.len()` elements), and every `col` in `active` must satisfy `col < pose.len()`.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
-unsafe fn accumulate_compact_qj_simd_f32(
+unsafe fn accumulate_compact_qj_simd_f32<const VECTORS: usize>(
     compact: *const f32,
-    num_rows: usize,
-    xs: &[f32],
+    stride: usize,
+    active: &[usize],
+    pose: &[f32],
     qj: &mut [f32],
 ) {
-    use kornia_staging_algebra::linalg::simd::{F32x4, F32x8};
-    let (m, qp, mut r) = (qj.len(), qj.as_mut_ptr(), 0usize);
-    while r + 16 <= m {
-        let (mut a0, mut a1) = (F32x8::zero(), F32x8::zero());
-        let mut col_ptr = compact.add(r);
-        for &x in xs {
-            let vx = F32x8::splat(x);
-            a0 = F32x8::load(col_ptr).mul_add(vx, a0);
-            a1 = F32x8::load(col_ptr.add(8)).mul_add(vx, a1);
-            col_ptr = col_ptr.add(num_rows);
+    use kornia_staging_algebra::linalg::simd::F32x8;
+    debug_assert!(qj.len() >= 8 && qj.len() <= 8 * VECTORS && stride >= qj.len());
+    // Each output lane uses exactly the same ascending column order.
+    // Overlap the final vector to avoid a scalar tail. Gather each pose
+    // coefficient only once, even for a long track.
+    let offsets: [usize; VECTORS] = std::array::from_fn(|i| (8 * i).min(qj.len() - 8));
+    let mut sums = [F32x8::zero(); VECTORS];
+    for (i, &col) in active.iter().enumerate() {
+        let x = F32x8::splat(pose[col]);
+        let p = compact.add(i * stride);
+        for j in 0..VECTORS {
+            sums[j] = F32x8::load(p.add(offsets[j])).mul_add(x, sums[j]);
         }
-        a0.store(qp.add(r));
-        a1.store(qp.add(r + 8));
-        r += 16;
     }
-    if r + 8 <= m {
-        let (mut a0, mut col_ptr) = (F32x8::zero(), compact.add(r));
-        for &x in xs {
-            a0 = F32x8::load(col_ptr).mul_add(F32x8::splat(x), a0);
-            col_ptr = col_ptr.add(num_rows);
-        }
-        a0.store(qp.add(r));
-        r += 8;
-    }
-    if r + 4 <= m {
-        let (mut a0, mut col_ptr) = (F32x4::zero(), compact.add(r));
-        for &x in xs {
-            a0 = F32x4::load(col_ptr).mul_add(F32x4::splat(x), a0);
-            col_ptr = col_ptr.add(num_rows);
-        }
-        a0.store(qp.add(r));
-        r += 4;
-    }
-    while r < m {
-        let (mut acc, mut col_ptr) = (0.0f32, compact.add(r));
-        for &x in xs {
-            acc += *col_ptr * x;
-            col_ptr = col_ptr.add(num_rows);
-        }
-        *qp.add(r) = acc;
-        r += 1;
+    for j in 0..VECTORS {
+        sums[j].store(qj.as_mut_ptr().add(offsets[j]));
     }
 }
 
@@ -415,29 +466,50 @@ fn accumulate_compact_qj<S: Scalar>(
     pose_inc: &[S],
     qj: &mut [S],
 ) {
-    let (m, ncols) = (qj.len(), active_cols.len());
-    debug_assert!(m <= num_rows && ncols * num_rows <= compact.len());
+    let m = qj.len();
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(unsafe_code)]
-    if kornia_staging_algebra::linalg::simd::has_f32_simd::<S>() {
-        with_zero_buf(ncols, 0.0f32, |xs| {
-            // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support.
+    if (4..=48).contains(&m)
+        && kornia_staging_algebra::linalg::simd::simd_tier()
+            != kornia_staging_algebra::linalg::simd::SimdTier::Scalar
+    {
+        use kornia_staging_algebra::linalg::simd::{as_f32_slice, as_f32_slice_mut, F32x4};
+        if let (Some(pose), Some(dst), Some(compact_f32)) = (
+            as_f32_slice(pose_inc),
+            as_f32_slice_mut(qj),
+            as_f32_slice(compact),
+        ) {
+            assert!(m <= num_rows && active_cols.len() <= compact_f32.len() / num_rows);
+            let src = compact_f32.as_ptr();
+            // SAFETY: active SIMD tier guarantees ISA support. All columns
+            // contain at least m values. The first and last vectors, including
+            // overlapping lanes, lie inside the m-row slice.
             unsafe {
-                let pose_f32 =
-                    std::slice::from_raw_parts(pose_inc.as_ptr().cast::<f32>(), pose_inc.len());
-                for (dst, &col) in xs.iter_mut().zip(active_cols) {
-                    *dst = pose_f32[col];
+                if m < 8 {
+                    let mut lo = F32x4::zero();
+                    let mut hi = F32x4::zero();
+                    for (i, &col) in active_cols.iter().enumerate() {
+                        let x = F32x4::splat(pose[col]);
+                        let p = src.add(i * num_rows);
+                        lo = F32x4::load(p).mul_add(x, lo);
+                        hi = F32x4::load(p.add(m - 4)).mul_add(x, hi);
+                    }
+                    lo.store(dst.as_mut_ptr());
+                    hi.store(dst.as_mut_ptr().add(m - 4));
+                } else {
+                    macro_rules! dispatch {
+                        ($($n:literal),*) => {
+                            match m.div_ceil(8) {
+                                $($n => accumulate_compact_qj_simd_f32::<$n>(src, num_rows, active_cols, pose, dst),)*
+                                _ => unreachable!(),
+                            }
+                        };
+                    }
+                    dispatch!(1, 2, 3, 4, 5, 6);
                 }
-                let qj_f32 = std::slice::from_raw_parts_mut(qj.as_mut_ptr().cast::<f32>(), m);
-                accumulate_compact_qj_simd_f32(
-                    compact.as_ptr().cast::<f32>(),
-                    num_rows,
-                    xs,
-                    qj_f32,
-                );
             }
-        });
-        return;
+            return;
+        }
     }
     qj.fill(S::zero());
     for (slot, &col) in active_cols.iter().enumerate() {
@@ -449,10 +521,181 @@ fn accumulate_compact_qj<S: Scalar>(
     }
 }
 
+/// Apply three landmark Householder reflections in register-transposed 4-column panels and
+/// optionally write packed Q₂ rows to `packed`.
+///
+/// Returns `None` if any reflection axis is non-finite (leaving `mat` unchanged), or
+/// `Some(all_finite)` after updating `mat` (and `packed` if provided).
+///
+/// # Safety
+/// - The CPU must support AVX2 (on x86_64) or NEON (on aarch64).
+/// - `N >= 4` and `cols >= 4`.
+/// - `mat` must point to a writable column-major `(N + 3) × (cols + 4)` `f32` matrix.
+/// - If `packed` is `Some(dst)`, `dst` must be writable for `(N - 3) * packed_row_stride(cols)`
+///   `f32` elements and must not overlap `mat`.
+// Each lane holds one pose column. The row-major panel stays in registers
+// across all three axes and can be written directly to the packed output.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[allow(unsafe_code)]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+unsafe fn reflect_tracks<const N: usize>(
+    mat: *mut f32,
+    cols: usize,
+    packed: Option<*mut f32>,
+) -> Option<bool> {
+    use kornia_staging_algebra::linalg::simd::F32x4 as V;
+    debug_assert!(N >= 4 && cols >= 4);
+    let rows = N + 3;
+    let stride = super::dense::packed_row_stride(cols);
+    let load = |ptrs: [*mut f32; 4]| {
+        let mut panel = [V::zero(); N];
+        for r in (0..N).step_by(4) {
+            let values = V::transpose(ptrs.map(|p| V::load(p.add(r))));
+            let count = (N - r).min(4);
+            panel[r..r + count].copy_from_slice(&values[..count]);
+        }
+        panel
+    };
+    let store = |ptrs: [*mut f32; 4], panel: [V; N]| {
+        for r in (0..N - 3).step_by(4) {
+            let columns = V::transpose(std::array::from_fn(|j| panel[r + j]));
+            for (p, v) in ptrs.into_iter().zip(columns) {
+                v.store(p.add(r));
+            }
+        }
+        for (r, v) in panel.iter().enumerate().skip(N & !3) {
+            for (p, x) in ptrs.into_iter().zip(v.to_array()) {
+                *p.add(r) = x;
+            }
+        }
+    };
+    let reflect = |panel: &mut [V; N], axes: &[[f32; N]; 3], active: [bool; 3], k: usize| {
+        if !active[k] {
+            return;
+        }
+        // Match dot8: accumulate groups of eight, fold high into low,
+        // then add the remaining products in increasing row order.
+        let product = |r: usize| V::splat(axes[k][r]).mul(panel[r]);
+        let mut dot = V::zero();
+        // At most one complete group for these track sizes.
+        let mut start = k;
+        if N - k >= 8 {
+            for j in k..k + 4 {
+                dot = dot.add(product(j).add(product(j + 4)));
+            }
+            start += 8;
+        }
+        for r in start..N {
+            dot = dot.add(product(r));
+        }
+        let factor = dot.mul(V::splat(-2.));
+        for (v, &a) in panel[k..].iter_mut().zip(&axes[k][k..]) {
+            *v = factor.update_nonzero(V::splat(a), *v);
+        }
+    };
+    let last = std::array::from_fn(|j| mat.add((cols + j) * rows));
+    let mut tail = load(last);
+    let mut axes = [[0.; N]; 3];
+    let mut active = [false; 3];
+    let mut build = |k: usize| {
+        let column = tail.map(|v| v.to_array()[k]);
+        active[k] = make_householder_unchecked(&column[k..], &mut axes[k][k..]).0;
+        if !axes[k].iter().fold(true, |ok, v| ok & v.is_finite()) {
+            return None;
+        }
+        reflect(&mut tail, &axes, active, k);
+        Some(())
+    };
+    build(0)?;
+    build(1)?;
+    build(2)?;
+    store(last, tail);
+    let mut finite = V::zero();
+    for c in (0..cols).step_by(4) {
+        // Duplicate the last column into unused lanes. All reads precede
+        // all stores, so those lanes write identical bits at the same address.
+        let ptrs: [_; 4] = std::array::from_fn(|j| mat.add((c + j).min(cols - 1) * rows));
+        let mut panel = load(ptrs);
+        reflect(&mut panel, &axes, active, 0);
+        reflect(&mut panel, &axes, active, 1);
+        reflect(&mut panel, &axes, active, 2);
+        store(ptrs, panel);
+        if let Some(dst) = packed {
+            for (r, v) in panel.into_iter().enumerate() {
+                if r >= 3 {
+                    let out = dst.add((r - 3) * stride + c);
+                    v.store(out);
+                    finite = v.mul_add(V::zero(), finite);
+                }
+            }
+        }
+    }
+    if let Some(dst) = packed {
+        for r in 3..N {
+            let out = dst.add((r - 3) * stride + cols);
+            *out = *mat.add((cols + 3) * rows + r);
+            if !(*out).is_finite() {
+                return Some(false);
+            }
+            std::ptr::write_bytes(out.add(1), 0, stride - cols - 1);
+        }
+    }
+    Some(finite.to_array().iter().all(|v| v.is_finite()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use nalgebra::DMatrix;
+    #[test]
+    fn compact_reflections_match_full_columns_bit_for_bit() {
+        for observations in 2..=26 {
+            for cols in [4, 5, 6, 7, 12, 18, 24, 30] {
+                let mut qr =
+                    LandmarkQr::<f32>::new(observations, cols, (0..cols).collect()).unwrap();
+                let mut full = DMatrix::zeros(qr.rows(), qr.columns());
+                for c in (0..cols).chain(qr.landmark_column()..qr.columns()) {
+                    for r in 0..2 * observations {
+                        if (r + c) % 3 != 0 {
+                            full[(r, c)] = ((17 * r + 31 * c) as f32).sin();
+                        }
+                    }
+                }
+                let mut compact: Vec<_> = (0..cols)
+                    .chain(qr.landmark_column()..qr.columns())
+                    .flat_map(|c| full.column(c).as_slice().to_vec())
+                    .collect();
+                qr.eliminate_householder_unchecked(full.as_mut_slice());
+                let mut packed = vec![f32::NAN; 512];
+                assert!(qr.eliminate_householder_packed(&mut compact, &mut packed));
+                let mut expected = Vec::new();
+                super::super::DenseBlock::new_compact(&qr, &compact)
+                    .undamped()
+                    .pack_rows(&mut expected);
+                assert_eq!(
+                    packed.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                );
+                let step: Vec<_> = (0..cols).map(|i| (i as f32).cos()).collect();
+                assert_eq!(
+                    qr.back_substitute_compact(&compact, &step, true),
+                    qr.back_substitute_unchecked(full.as_slice(), &step, true)
+                );
+                for (actual, c) in compact
+                    .chunks_exact(qr.rows())
+                    .zip((0..cols).chain(qr.landmark_column()..qr.columns()))
+                {
+                    for (&a, &b) in actual.iter().zip(full.column(c).iter()) {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "{observations} observations, column {c}"
+                        );
+                    }
+                }
+            }
+        }
+    }
     fn schur_equivalence<S: Scalar>(tolerance: f64) {
         for givens in [false, true] {
             let mut qr = LandmarkQr::<S>::new(4, 6, vec![0, 1, 2, 3, 4, 5]).unwrap();

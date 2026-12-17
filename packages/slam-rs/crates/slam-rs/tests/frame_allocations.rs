@@ -278,11 +278,9 @@ fn band_scan_bound(grid: &CellGrid, cameras: usize) -> usize {
 }
 
 /// A steady-state textured frame stays within the band scanner's structural bound.
-/// On aarch64 with kornia NEON enabled, cell selection reuses its score scratch.
-/// Other targets (and aarch64 with KORNIA_FAST_NEON=0) use kornia's band walk,
-/// whose row buffers account for a few hundred allocations on this scene.
-/// This test bounds and reports each frame independently; the flat-frame test
-/// below checks the allocation cost of the selected detector path.
+/// Default CPU cell selection (`CpuCornerScan::select_tiles`) reuses its tile buffers
+/// across frames on all architectures; this test bounds and reports each frame
+/// independently while the flat-frame test below checks the selected detector path.
 #[test]
 fn a_steady_state_frame_reports_its_allocation_count() {
     let mut flow: FrameToFrameOpticalFlow<Pattern51> =

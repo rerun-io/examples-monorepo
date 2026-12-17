@@ -15,8 +15,8 @@ mod submission;
 pub use submission::LaunchList;
 #[cfg(test)]
 mod runtime;
-use kornia_staging_gpu::runtime::gpu_client;
 use kornia_staging_gpu::runtime::default_capabilities;
+use kornia_staging_gpu::runtime::gpu_client;
 mod frontend;
 pub use frontend::GpuStages;
 mod track;

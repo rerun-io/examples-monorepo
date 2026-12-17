@@ -49,7 +49,6 @@ pub struct FusedKltPlan<P: Pattern, R: Runtime> {
     capacity: usize,
     cameras: usize,
     geometry: Vec<u32>,
-    points: Vec<f32>,
     pattern: std::marker::PhantomData<P>,
 }
 impl<P: Pattern, R: Runtime> FusedKltPlan<P, R> {
@@ -146,11 +145,11 @@ impl<P: Pattern, R: Runtime> FusedKltPlan<P, R> {
                         max_dist2,
                         exit_step_px: None,
                         packed_level0: false,
+                        overlap_taps: !crate::runtime::is_metal_backend(),
                     },
                     capacity,
                     cameras,
                     geometry: Vec::with_capacity(meta_len(levels, cameras, P::OFFSETS.len())),
-                    points: Vec::with_capacity(capacity * cameras * FUSED_RUNS),
                     client,
                     pattern: std::marker::PhantomData,
                 })
@@ -259,10 +258,13 @@ impl<P: Pattern, R: Runtime> FusedKltPlan<P, R> {
                 self.params.levels,
             )?;
         }
-        self.points.clear();
+        let count = inputs.iter().map(|input| input.guesses.len()).sum();
+        let launch = self.prepare_geometry(pairs, arena, count)?;
+        // Build directly in the allocation transferred to CubeCL.
+        let mut points = Vec::with_capacity(count * FUSED_RUNS);
         for (camera, input) in inputs.iter().enumerate() {
             for index in 0..input.guesses.len() {
-                self.points.extend(encode_point(
+                points.extend(encode_point(
                     input.guesses.coefficients(index),
                     f32::from(u8::from(input.selected.is_none_or(|mask| mask[index]))),
                     input.positions.get(index),
@@ -270,17 +272,13 @@ impl<P: Pattern, R: Runtime> FusedKltPlan<P, R> {
                 ));
             }
         }
-        let count = self.points.len() / FUSED_RUNS;
-        let launch = self.prepare_geometry(pairs, arena, count)?;
         guarded(
             GpuError::DeviceLost {
                 what: "tracker inputs",
             },
             || {
                 if count != 0 {
-                    // Copy directly into one CubeCL aligned buffer without cloning `self.points`.
-                    let mut payload = cubecl::bytes::Bytes::from_elems(Vec::<u8>::new());
-                    payload.extend_from_byte_slice(f32::as_bytes(&self.points));
+                    let payload = cubecl::bytes::Bytes::from_elems(points);
                     self.client.write(self.buffers.io(), payload);
                 }
                 Ok::<_, TrackingError>(launch)

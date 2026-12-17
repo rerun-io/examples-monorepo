@@ -80,7 +80,154 @@ pub(crate) unsafe fn apply_householder_simd_f32(
     cols: usize,
     stride: usize,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if rows >= 64 && cols >= 4 && super::simd::simd_tier() == super::simd::SimdTier::Avx512 {
+        let full = cols & !3;
+        reflect_wide(mat, ax, rows, full, stride);
+        if full < cols {
+            reflect_panel(mat.add(full * stride), ax, rows, cols - full, stride);
+        }
+        return;
+    }
+    reflect_panel(mat, ax, rows, cols, stride);
+}
+
+/// Reflect `cols` columns in groups of four using AVX-512.
+///
+/// # Safety
+/// - The CPU must support AVX-512F.
+/// - `cols` must be a multiple of 4.
+/// - `ax` must be valid for reads of `rows` `f32` elements.
+/// - `mat` must be valid for reads and writes of `cols` columns of length `rows` spaced by
+///   `stride`, pairwise non-overlapping and disjoint from `ax`.
+// Keep the dot and update in the same AVX-512 function for a whole run of
+// dense panels. Products may widen, but each eight-lane sum must consume
+// the low half first, then the high half (no reassociation or FMA).
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx512f")]
+unsafe fn reflect_wide(mat: *mut f32, ax: *const f32, rows: usize, cols: usize, stride: usize) {
     use super::simd::{F32x4, F32x8};
+    use std::arch::x86_64::*;
+    debug_assert!(cols.is_multiple_of(4));
+    debug_assert!(cols == 0 || rows == 0 || stride >= rows);
+    for c in (0..cols).step_by(4) {
+        let cs: [_; 4] = std::array::from_fn(|j| mat.add((c + j) * stride));
+        let mut acc = [_mm256_setzero_ps(); 4];
+        let mut i = 0;
+        while i + 16 <= rows {
+            let x = _mm512_loadu_ps(ax.add(i));
+            for j in 0..4 {
+                let p = _mm512_mul_ps(x, _mm512_loadu_ps(cs[j].add(i)));
+                acc[j] = _mm256_add_ps(acc[j], _mm512_castps512_ps256(p));
+                acc[j] = _mm256_add_ps(
+                    acc[j],
+                    _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(p))),
+                );
+            }
+            i += 16;
+        }
+        if i + 8 <= rows {
+            let x = _mm256_loadu_ps(ax.add(i));
+            for j in 0..4 {
+                acc[j] = _mm256_add_ps(acc[j], _mm256_mul_ps(x, _mm256_loadu_ps(cs[j].add(i))));
+            }
+            i += 8;
+        }
+        let mut d = fold_four([0.; 4], acc.map(|v| F32x8::from(v).fold_sum_4()));
+        if i + 4 <= rows {
+            let x = F32x4::load(ax.add(i));
+            d = fold_four(d, cs.map(|p| x.mul(F32x4::load(p.add(i)))));
+            i += 4;
+        }
+        while i < rows {
+            for j in 0..4 {
+                d[j] += *ax.add(i) * *cs[j].add(i);
+            }
+            i += 1;
+        }
+        let f = d.map(|v| v * -2.);
+        if f.iter().all(|&v| v != 0.) {
+            update_panel_wide(cs, ax, f, rows);
+        } else {
+            for j in 0..4 {
+                if f[j] != 0. {
+                    axpy_simd_f32(cs[j], ax, f[j], rows);
+                }
+            }
+        }
+    }
+}
+
+/// Apply a four-column AVX-512 AXPY (`cs[k] += f[k] * ax`) over `rows` elements.
+///
+/// # Safety
+/// - The CPU must support AVX-512F.
+/// - `ax` must be valid for reads of `rows` `f32` elements.
+/// - Each `cs[k]` must be valid for reads and writes of `rows` `f32` elements, pairwise
+///   non-overlapping and disjoint from `ax`.
+// The trailing panel in marginalization can be hundreds of rows tall.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx512f")]
+unsafe fn update_panel_wide(cs: [*mut f32; 4], ax: *const f32, f: [f32; 4], rows: usize) {
+    use std::arch::x86_64::*;
+    let factors = f.map(|x| _mm512_set1_ps(x));
+    let mut j = 0;
+    while j + 16 <= rows {
+        let x = _mm512_loadu_ps(ax.add(j));
+        for k in 0..4 {
+            let p = cs[k].add(j);
+            _mm512_storeu_ps(
+                p,
+                _mm512_add_ps(_mm512_loadu_ps(p), _mm512_mul_ps(factors[k], x)),
+            );
+        }
+        j += 16;
+    }
+    if j < rows {
+        let mask = (1u16 << (rows - j)) - 1;
+        let x = _mm512_maskz_loadu_ps(mask, ax.add(j));
+        for k in 0..4 {
+            let p = cs[k].add(j);
+            let y = _mm512_maskz_loadu_ps(mask, p);
+            _mm512_mask_storeu_ps(p, mask, _mm512_add_ps(y, _mm512_mul_ps(factors[k], x)));
+        }
+    }
+}
+
+/// Sum each of four 4-lane columns into `sums` in strict lane order via a 4×4 transpose.
+///
+/// # Safety
+/// The CPU must support SSE (on x86_64) or NEON (on aarch64).
+// Transpose before folding so the four column sums share instructions
+// without changing the left-to-right order inside a single dot product.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+#[inline]
+unsafe fn fold_four(sums: [f32; 4], columns: [super::simd::F32x4; 4]) -> [f32; 4] {
+    use super::simd::F32x4;
+    let mut acc = F32x4::load(sums.as_ptr());
+    for row in F32x4::transpose(columns) {
+        acc = acc.add(row);
+    }
+    acc.to_array()
+}
+
+/// Reflect a strided column-major `rows × cols` `f32` panel in groups of four columns.
+///
+/// # Safety
+/// - The CPU must support AVX2 (on x86_64) or NEON (on aarch64).
+/// - `ax` must be valid for reads of `rows` `f32` elements.
+/// - `mat` must be valid for reads and writes of `cols` columns of length `rows` spaced by
+///   `stride`, pairwise non-overlapping and disjoint from `ax`.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+#[inline]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+unsafe fn reflect_panel(mat: *mut f32, ax: *const f32, rows: usize, cols: usize, stride: usize) {
+    use super::simd::{F32x4, F32x8};
+    debug_assert!(cols <= 1 || rows == 0 || stride >= rows);
     let mut col = 0usize;
     while col + 4 <= cols {
         let cs = [
@@ -99,9 +246,12 @@ pub(crate) unsafe fn apply_householder_simd_f32(
                 }
                 i += 8;
             }
-            for k in 0..4 {
-                d[k] = acc[k].fold_dot8();
-            }
+            d = fold_four(d, acc.map(|v| v.fold_sum_4()));
+        }
+        if i + 4 <= rows {
+            let x = F32x4::load(ax.add(i));
+            d = fold_four(d, cs.map(|c| x.mul(F32x4::load(c.add(i)))));
+            i += 4;
         }
         while i < rows {
             let xv = *ax.add(i);
@@ -176,27 +326,32 @@ pub fn apply_householder_unchecked<S: Scalar>(
     }
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(unsafe_code)]
-    if super::simd::has_f32_simd::<S>() && rows >= 4 {
-        assert!(
-            axis.len() >= rows
-                && (cols == 0
-                    || (cols - 1)
-                        .checked_mul(stride)
-                        .and_then(|off| off.checked_add(rows))
-                        .is_some_and(|end| end <= matrix.len())),
-            "insufficient matrix/axis storage"
-        );
-        // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support; bounds asserted above.
-        unsafe {
-            apply_householder_simd_f32(
-                matrix.as_mut_ptr().cast::<f32>(),
-                axis.as_ptr().cast::<f32>(),
-                rows,
-                cols,
-                stride,
+    if super::simd::simd_tier() != super::simd::SimdTier::Scalar && (rows >= 4 || cols >= 4) {
+        if let (Some(matrix_f32), Some(axis_f32)) = (
+            super::simd::as_f32_slice_mut(matrix),
+            super::simd::as_f32_slice(axis),
+        ) {
+            assert!(
+                axis_f32.len() >= rows
+                    && (cols == 0
+                        || (cols - 1)
+                            .checked_mul(stride)
+                            .and_then(|off| off.checked_add(rows))
+                            .is_some_and(|end| end <= matrix_f32.len())),
+                "insufficient matrix/axis storage"
             );
+            // SAFETY: active SIMD tier is vectorized and bounds are asserted above.
+            unsafe {
+                apply_householder_simd_f32(
+                    matrix_f32.as_mut_ptr(),
+                    axis_f32.as_ptr(),
+                    rows,
+                    cols,
+                    stride,
+                );
+            }
+            return;
         }
-        return;
     }
     let axis = DVectorView::from_slice(&axis[..rows], rows);
     for col in 0..cols {
@@ -270,7 +425,7 @@ mod tests {
         fn check<S: Scalar>() {
             use nalgebra::linalg::{givens::GivensRotation, householder::reflection_axis_mut};
             use nalgebra::{DMatrix, DVector, Reflection, Unit, Vector2};
-            for rows in [1, 2, 3, 4, 7, 8, 17, 32] {
+            for rows in (1..=72).chain(297..=313) {
                 let input = DVector::from_iterator(
                     rows,
                     (0..rows).map(|i| S::from_literal((i as f64 + 0.7).sin())),
@@ -281,7 +436,7 @@ mod tests {
                 let result = make_householder_unchecked(input.as_slice(), &mut axis);
                 assert_eq!(result, (active, beta));
                 assert_eq!(axis, reference_axis.as_slice());
-                let mut reference = DMatrix::from_fn(rows, 5, |r, c| {
+                let mut reference = DMatrix::from_fn(rows, 9, |r, c| {
                     S::from_literal((r as f64 + c as f64 * 0.3).cos())
                 });
                 let mut actual = reference.clone();
@@ -289,7 +444,7 @@ mod tests {
                     Reflection::new(Unit::new_unchecked(reference_axis), S::zero())
                         .reflect(&mut reference);
                 }
-                apply_householder_unchecked(actual.as_mut_slice(), rows, 5, rows, &axis, active);
+                apply_householder_unchecked(actual.as_mut_slice(), rows, 9, rows, &axis, active);
                 for (a, b) in actual.iter().zip(reference.iter()) {
                     assert_eq!(a.to_f64().to_bits(), b.to_f64().to_bits());
                 }
@@ -531,4 +686,34 @@ mod tests {
     }
     pivot_boundary_properties!(pivot_boundary_f32, f32);
     pivot_boundary_properties!(pivot_boundary_f64, f64);
+
+    #[test]
+    fn householder_simd_tiers_match_scalar_bits_across_tall_and_short_panels() {
+        use super::super::simd::{supported_simd_tiers, with_simd_tier_cap, SimdTier};
+        for &(rows, cols) in &[(5, 6), (17, 9), (64, 8), (83, 11)] {
+            let stride = rows + 3;
+            let mut axis = vec![0.0f32; rows];
+            let col0: Vec<f32> = (0..rows)
+                .map(|r| ((r * 19 + 7) % 41) as f32 * 0.05 - 1.0)
+                .collect();
+            let (active, _) = make_householder_unchecked(&col0, &mut axis);
+            assert!(active);
+            let initial: Vec<f32> = (0..cols * stride)
+                .map(|i| ((i * 29 + 11) % 67) as f32 * 0.03 - 1.0)
+                .collect();
+            let mut expected = initial.clone();
+            with_simd_tier_cap(SimdTier::Scalar, || {
+                apply_householder_unchecked(&mut expected, rows, cols, stride, &axis, true);
+            });
+            for tier in supported_simd_tiers() {
+                let mut actual = initial.clone();
+                with_simd_tier_cap(tier, || {
+                    apply_householder_unchecked(&mut actual, rows, cols, stride, &axis, true);
+                });
+                let got_bits: Vec<u32> = actual.iter().map(|v| v.to_bits()).collect();
+                let want_bits: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(got_bits, want_bits, "tier={tier:?} rows={rows} cols={cols}");
+            }
+        }
+    }
 }

@@ -1333,18 +1333,18 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             #[allow(unsafe_code)]
             if kornia_staging_algebra::linalg::simd::has_fma_f32_simd::<S>() {
-                // SAFETY: `has_fma_f32_simd` guarantees `S == f32` and CPU support; slices match arena.
-                unsafe {
-                    let q2_f32 =
-                        std::slice::from_raw_parts(q2_vals.as_ptr().cast::<f32>(), q2_vals.len());
-                    let x_f32 = std::slice::from_raw_parts(x.as_ptr().cast::<f32>(), x.len());
-                    let out_f32 = std::slice::from_raw_parts_mut(
-                        out_chunk.as_mut_ptr().cast::<f32>(),
-                        out_chunk.len(),
-                    );
-                    eval_arena_chunk_simd_f32(slice, kfs, q2_f32, x_f32, c_base, out_f32);
+                use kornia_staging_algebra::linalg::simd::{as_f32_slice, as_f32_slice_mut};
+                if let (Some(q2_f32), Some(x_f32), Some(out_f32)) = (
+                    as_f32_slice(q2_vals),
+                    as_f32_slice(x),
+                    as_f32_slice_mut(out_chunk),
+                ) {
+                    // SAFETY: `has_fma_f32_simd` guarantees ISA support; slices match arena.
+                    unsafe {
+                        eval_arena_chunk_simd_f32(slice, kfs, q2_f32, x_f32, c_base, out_f32);
+                    }
+                    return;
                 }
-                return;
             }
             let mut t_stack = [S::zero(); 64];
             let mut t_heap: Vec<S> = Vec::new();

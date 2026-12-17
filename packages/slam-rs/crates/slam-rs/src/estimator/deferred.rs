@@ -51,9 +51,17 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     pub(super) fn lost_landmarks(&self, frame: &FlowObservations) -> BTreeSet<LandmarkId> {
         let mut lost_landmarks: BTreeSet<LandmarkId> = BTreeSet::new();
         if self.config.vio_marg_lost_landmarks {
+            let mut tracks: Vec<_> = frame
+                .cameras
+                .iter()
+                .map(|cam| cam.keys().copied().peekable())
+                .collect();
             for lm in self.ba.lmdb.landmarks() {
                 let kpt: KeypointId = KeypointId::from(lm.id);
-                if !frame.cameras.iter().any(|cam| cam.contains_key(&kpt)) {
+                if !tracks.iter_mut().any(|cam| {
+                    while cam.next_if(|&id| id < kpt).is_some() {}
+                    cam.peek() == Some(&kpt)
+                }) {
                     lost_landmarks.insert(lm.id);
                 }
             }
@@ -104,7 +112,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         timings.keyframe_ns = keyframe_ns;
         let marg: MarginalizationOutcome = self.marginalize(
             &deferred.num_points_connected,
-            &deferred.lost_landmarks,
+            deferred.lost_landmarks,
             pool,
         )?;
         timings.marginalize_ns = marg.elapsed_ns;

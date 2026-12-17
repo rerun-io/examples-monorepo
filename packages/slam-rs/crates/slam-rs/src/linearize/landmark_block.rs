@@ -64,6 +64,7 @@ struct BlockObservation<S: Scalar> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LandmarkBlock<S: Scalar> {
     compact: Vec<S>,
+    packed: Vec<S>,
     full: Option<DMatrix<S>>,
     observations: Vec<BlockObservation<S>>,
     qr: LandmarkQr<S>,
@@ -91,32 +92,61 @@ pub fn compute_error_weight<S: Scalar>(
     }
 }
 
+// Store the two Jacobians in the lane order used by the two residuals.
+// One image pair typically serves many landmarks. Its lower-left block is zero.
+pub(super) type PoseProducts<S> = [nalgebra::Vector4<S>; 27];
+
+#[inline]
+fn pose_term<S: Scalar>(rel: &RelPoseLin<S>, i: usize) -> nalgebra::Vector4<S> {
+    let (k, col) = if i < 9 {
+        (i % 3, i / 3)
+    } else {
+        ((i - 9) % 6, 3 + (i - 9) / 6)
+    };
+    let h = rel.d_rel_d_h[(k, col)];
+    let t = rel.d_rel_d_t[(k, col)];
+    nalgebra::Vector4::new(h, h, t, t)
+}
+
+pub(super) fn pose_products<S: Scalar>(rel: &RelPoseLin<S>) -> PoseProducts<S> {
+    std::array::from_fn(|i| pose_term(rel, i))
+}
+
 #[inline(always)]
-fn accum_pose_block<S: Scalar>(
+fn accum_pose_blocks<S: Scalar>(
     compact: &mut [S],
     stride: usize,
     obs_idx: usize,
-    local_slot: usize,
+    obs: &BlockObservation<S>,
     d_res_d_xi: &Matrix2x6<S>,
-    d_rel: &nalgebra::Matrix6<S>,
+    coefficients: impl Fn(usize) -> nalgebra::Vector4<S>,
 ) {
-    assert!((local_slot + POSE_SIZE - 1) * stride + obs_idx + 1 < compact.len());
-    let x0: [S; 6] = std::array::from_fn(|k| d_res_d_xi[(0, k)]);
-    let x1: [S; 6] = std::array::from_fn(|k| d_res_d_xi[(1, k)]);
-    let mut off = local_slot * stride + obs_idx;
-    for col in 0..3 {
-        let (m0, m1, m2) = (d_rel[(0, col)], d_rel[(1, col)], d_rel[(2, col)]);
-        compact[off] += x0[0] * m0 + x0[1] * m1 + x0[2] * m2;
-        compact[off + 1] += x1[0] * m0 + x1[1] * m1 + x1[2] * m2;
-        off += stride;
-    }
-    for col in 3..POSE_SIZE {
-        let m: [S; 6] = std::array::from_fn(|r| d_rel[(r, col)]);
-        compact[off] +=
-            x0[0] * m[0] + x0[1] * m[1] + x0[2] * m[2] + x0[3] * m[3] + x0[4] * m[4] + x0[5] * m[5];
-        compact[off + 1] +=
-            x1[0] * m[0] + x1[1] * m[1] + x1[2] * m[2] + x1[3] * m[3] + x1[4] * m[4] + x1[5] * m[5];
-        off += stride;
+    // Pair the two residual rows for host and target in one four-lane product.
+    let term = |k: usize, col: usize| {
+        let u = d_res_d_xi[(0, k)];
+        let v = d_res_d_xi[(1, k)];
+        let i = if col < 3 {
+            col * 3 + k
+        } else {
+            9 + (col - 3) * 6 + k
+        };
+        nalgebra::Vector4::new(u, v, u, v).component_mul(&coefficients(i))
+    };
+    let columns: [_; POSE_SIZE] = std::array::from_fn(|col| {
+        let mut d = term(0, col) + term(1, col) + term(2, col);
+        if col >= 3 {
+            d = d + term(3, col) + term(4, col) + term(5, col);
+        }
+        d
+    });
+    // Overlapping slots require every host addition to precede its target addition.
+    for (slot, lane) in [(obs.local_h_slot, 0), (obs.local_t_slot, 2)] {
+        let start = slot * stride + obs_idx;
+        let end = start + (POSE_SIZE - 1) * stride + 2;
+        for (dst, d) in compact[start..end].chunks_mut(stride).zip(&columns) {
+            dst[0] += d[lane];
+            dst[1] += d[lane + 1];
+        }
     }
 }
 
@@ -140,6 +170,24 @@ impl<S: Scalar> LandmarkBlock<S> {
         aom: &AbsOrderMap,
         is_fixed: bool,
     ) -> Result<Self, LinearizeError> {
+        let mut block =
+            Self::allocate_reusing(None, lm, aom, is_fixed, &mut Vec::new(), |target, _| {
+                aom.get(target.frame_id)
+                    .map(|(idx, _)| (idx, rel_pose_index(lm.host_kf_id, target)))
+            })?;
+        block.lm_id = lm_id;
+        Ok(block)
+    }
+
+    pub(super) fn allocate_reusing(
+        previous: Option<Self>,
+        lm: &Landmark<S>,
+        aom: &AbsOrderMap,
+        is_fixed: bool,
+        active_poses: &mut Vec<usize>,
+        mut resolve: impl FnMut(TimeCamId, Vector2<S>) -> Option<(usize, Option<usize>)>,
+    ) -> Result<Self, LinearizeError> {
+        let lm_id = lm.id;
         let host: TimeCamId = lm.host_kf_id;
         let (abs_h_idx, _) = aom
             .get(host.frame_id)
@@ -147,40 +195,49 @@ impl<S: Scalar> LandmarkBlock<S> {
                 frame_id: host.frame_id,
             })?;
 
-        let mut observations: Vec<BlockObservation<S>> = Vec::with_capacity(lm.obs.len());
-        let mut obs_abs_t: Vec<usize> = Vec::with_capacity(lm.obs.len());
-        let mut active_poses: Vec<usize> = Vec::with_capacity(lm.obs.len() + 1);
+        let (mut observations, mut active_cols, mut compact, mut packed) = match previous {
+            Some(old) => (
+                old.observations,
+                old.qr.into_active_columns(),
+                old.compact,
+                old.packed,
+            ),
+            None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+        };
+        packed.clear();
+        observations.clear();
+        observations.reserve(lm.obs.len());
+        active_poses.clear();
         for (&tcid_t, &pixel) in &lm.obs {
-            let (rel_pose, abs_t_idx): (Option<usize>, usize) = match aom.get(tcid_t.frame_id) {
-                Some((idx, _)) => {
-                    let rp = rel_pose_index(host, tcid_t).ok_or(
-                        LinearizeError::MissingRelativePose {
-                            host: host.frame_id,
-                            host_cam: host.cam_id,
-                            target: tcid_t.frame_id,
-                            target_cam: tcid_t.cam_id,
-                        },
-                    )?;
-                    active_poses.push(abs_h_idx);
+            let (rel_pose, abs_t_idx): (Option<usize>, usize) = match resolve(tcid_t, pixel) {
+                Some((idx, relative)) => {
+                    let rp = relative.ok_or(LinearizeError::MissingRelativePose {
+                        host: host.frame_id,
+                        host_cam: host.cam_id,
+                        target: tcid_t.frame_id,
+                        target_cam: tcid_t.cam_id,
+                    })?;
+                    if active_poses.is_empty() {
+                        active_poses.push(abs_h_idx);
+                    }
                     active_poses.push(idx);
                     (Some(rp), idx)
                 }
                 None => (None, 0),
             };
-            obs_abs_t.push(abs_t_idx);
             observations.push(BlockObservation {
                 tcid_t,
                 pixel,
                 rel_pose,
                 local_h_slot: 0,
-                local_t_slot: 0,
+                local_t_slot: abs_t_idx,
             });
         }
 
         let padding_idx = aom.total_size();
         active_poses.sort_unstable();
         active_poses.dedup();
-        for &offset in &active_poses {
+        for &offset in active_poses.iter() {
             let end: usize = offset
                 .checked_add(POSE_SIZE)
                 .ok_or(kornia_staging_slam::sqrt_ba::SqrtBaError::LayoutOverflow)?;
@@ -192,8 +249,9 @@ impl<S: Scalar> LandmarkBlock<S> {
             }
         }
 
-        let mut active_cols: Vec<usize> = Vec::with_capacity(active_poses.len() * POSE_SIZE);
-        for &offset in &active_poses {
+        active_cols.clear();
+        active_cols.reserve(active_poses.len() * POSE_SIZE);
+        for &offset in active_poses.iter() {
             active_cols.extend(offset..offset + POSE_SIZE);
         }
         let overlapping = active_poses.windows(2).any(|w| w[0] + POSE_SIZE > w[1]);
@@ -209,17 +267,20 @@ impl<S: Scalar> LandmarkBlock<S> {
             }
         };
         let local_h_slot = slot_of(abs_h_idx);
-        for (obs, &abs_t_idx) in observations.iter_mut().zip(&obs_abs_t) {
+        // Resolve the temporary absolute offsets in place.
+        for obs in &mut observations {
             if obs.rel_pose.is_some() {
                 obs.local_h_slot = local_h_slot;
-                obs.local_t_slot = slot_of(abs_t_idx);
+                obs.local_t_slot = slot_of(obs.local_t_slot);
             }
         }
 
         let qr = LandmarkQr::new(observations.len(), padding_idx, active_cols)?;
-        let compact = vec![S::zero(); qr.rows() * qr.compact_columns()];
+        compact.clear();
+        compact.resize(qr.rows() * qr.compact_columns(), S::zero());
         Ok(Self {
             compact,
+            packed,
             full: None,
             observations,
             qr,
@@ -239,11 +300,40 @@ impl<S: Scalar> LandmarkBlock<S> {
         cameras: &[SlamCamera<S>],
         options: &LandmarkBlockOptions<S>,
     ) -> Result<S, LinearizeError> {
+        self.linearize_with_pairs(lm, rel_pose_lin, cameras, options, |slot, i| {
+            pose_term(&rel_pose_lin[slot], i)
+        })
+    }
+
+    pub(super) fn linearize_with_pairs(
+        &mut self,
+        lm: &Landmark<S>,
+        rel_pose_lin: &[RelPoseLin<S>],
+        cameras: &[SlamCamera<S>],
+        options: &LandmarkBlockOptions<S>,
+        coefficients: impl Fn(usize, usize) -> nalgebra::Vector4<S>,
+    ) -> Result<S, LinearizeError> {
         self.full = None;
-        self.compact.fill(S::zero());
+        self.packed.clear();
         let stride = self.qr.rows();
         let lm_col = self.qr.compact_landmark_column();
         let res_col = self.qr.compact_residual_column();
+        // Valid observations overwrite the landmark and residual rows.
+        if self.state != LandmarkBlockState::Allocated {
+            let first_written = if self.is_fixed { res_col } else { lm_col };
+            let (sparse, dense) = self.compact.split_at_mut(first_written * stride);
+            sparse.fill(S::zero());
+            for col in dense.chunks_exact_mut(stride) {
+                col[stride - 3..].fill(S::zero());
+            }
+        }
+        // If a lookup fails mid-pass, a retry must clear the partial writes.
+        self.state = LandmarkBlockState::Uninitialized;
+        let clear_skipped = |data: &mut [S], i: usize| {
+            for col in data[lm_col * stride..].chunks_exact_mut(stride) {
+                col[2 * i..2 * i + 2].fill(S::zero());
+            }
+        };
 
         let mut error_sum: S = S::zero();
         let inv_obs_std: S = S::one() / options.obs_std_dev;
@@ -262,7 +352,7 @@ impl<S: Scalar> LandmarkBlock<S> {
 
         for (i, obs) in self.observations.iter().enumerate() {
             let Some(rel_idx) = obs.rel_pose else {
-                // `if (pose_lin_vec[i])` : a dropped measurement.
+                clear_skipped(&mut self.compact, i);
                 continue;
             };
             let rel: &RelPoseLin<S> =
@@ -306,11 +396,12 @@ impl<S: Scalar> LandmarkBlock<S> {
             .is_ok();
 
             if options.use_valid_projections_only && !valid {
+                clear_skipped(&mut self.compact, i);
                 continue;
             }
 
             // zeroed, never fatal.
-            if !same_image && !d_res_d_xi.iter().all(|v| v.is_finite()) {
+            if !same_image && !d_res_d_xi.iter().fold(true, |ok, v| ok & v.is_finite()) {
                 log::warn!(
                     "d_res_d_xi is not valid, lm = Landmark(id={:?}, host_kf_id={:?})",
                     self.lm_id,
@@ -318,7 +409,7 @@ impl<S: Scalar> LandmarkBlock<S> {
                 );
                 d_res_d_xi.fill(S::zero());
             }
-            if !self.is_fixed && !d_res_d_p.iter().all(|v| v.is_finite()) {
+            if !self.is_fixed && !d_res_d_p.iter().fold(true, |ok, v| ok & v.is_finite()) {
                 log::warn!(
                     "d_res_d_p is not valid, lm = Landmark(id={:?}, host_kf_id={:?})",
                     self.lm_id,
@@ -352,22 +443,9 @@ impl<S: Scalar> LandmarkBlock<S> {
             if !same_image {
                 d_res_d_xi *= sqrt_weight;
                 // Both `d_rel_d_h` and `d_rel_d_t` are block upper-triangular (`rows 3..6, cols 0..3 == 0`).
-                accum_pose_block(
-                    &mut self.compact,
-                    stride,
-                    obs_idx,
-                    obs.local_h_slot,
-                    &d_res_d_xi,
-                    &rel.d_rel_d_h,
-                );
-                accum_pose_block(
-                    &mut self.compact,
-                    stride,
-                    obs_idx,
-                    obs.local_t_slot,
-                    &d_res_d_xi,
-                    &rel.d_rel_d_t,
-                );
+                accum_pose_blocks(&mut self.compact, stride, obs_idx, obs, &d_res_d_xi, |j| {
+                    coefficients(rel_idx, j)
+                });
             }
         }
 
@@ -392,6 +470,14 @@ impl<S: Scalar> LandmarkBlock<S> {
 
     /// `performQR` : eliminate the three landmark columns.
     pub fn perform_qr(&mut self, options: &LandmarkBlockOptions<S>) -> Result<(), LinearizeError> {
+        self.eliminate(options, false)
+    }
+
+    pub(super) fn eliminate(
+        &mut self,
+        options: &LandmarkBlockOptions<S>,
+        pack: bool,
+    ) -> Result<(), LinearizeError> {
         if self.state != LandmarkBlockState::Linearized {
             return Err(LinearizeError::WrongState {
                 expected: LandmarkBlockState::Linearized,
@@ -399,7 +485,13 @@ impl<S: Scalar> LandmarkBlock<S> {
             });
         }
         if options.use_householder {
-            if !self.qr.eliminate_householder_compact(&mut self.compact) {
+            let finite = if pack {
+                self.qr
+                    .eliminate_householder_packed(&mut self.compact, &mut self.packed)
+            } else {
+                self.qr.eliminate_householder_compact(&mut self.compact)
+            };
+            if !finite {
                 let mut full = self.expand_compact_to_full();
                 self.qr.eliminate_householder_unchecked(full.as_mut_slice());
                 self.full = Some(full);
@@ -535,7 +627,11 @@ impl<S: Scalar> LandmarkBlock<S> {
     pub(super) fn dense_block(&self) -> DenseBlock<'_, S> {
         match &self.full {
             Some(full) => DenseBlock::new(&self.qr, full.as_slice()),
-            None => DenseBlock::new_compact(&self.qr, &self.compact),
+            None => DenseBlock::packed(
+                &self.qr,
+                &self.compact,
+                (!self.packed.is_empty()).then_some(self.packed.as_slice()),
+            ),
         }
     }
 
@@ -818,6 +914,28 @@ mod tests {
             spread,
             "the QR was supposed to spread the NaN off the block's own columns"
         );
+    }
+
+    #[test]
+    fn rejected_rows_do_not_retain_the_previous_qr() {
+        for fixed in [false, true] {
+            let (aom, lm, mut rel) = fixture(1);
+            let mut block = LandmarkBlock::allocate(lm.id, &lm, &index, &aom, fixed).unwrap();
+            let mut fresh = block.clone();
+            block
+                .linearize_landmark(&lm, &rel, &cameras(), &options())
+                .unwrap();
+            block.perform_qr(&options()).unwrap();
+            rel[1].t_t_h = Matrix4::zeros();
+            let cost = block
+                .linearize_landmark(&lm, &rel, &cameras(), &options())
+                .unwrap();
+            let expected = fresh
+                .linearize_landmark(&lm, &rel, &cameras(), &options())
+                .unwrap();
+            assert_eq!(cost, expected);
+            assert_eq!(block.storage(), fresh.storage());
+        }
     }
 
     /// A measurement dropped during marginalization writes no pose columns.

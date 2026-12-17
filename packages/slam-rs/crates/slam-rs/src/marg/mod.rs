@@ -8,10 +8,10 @@
 //! scores belong to the estimator module.
 
 mod window;
+pub(crate) use window::{MargScratch, marginalize_with_scratch};
 
 pub use window::{
     MarginalizeInputs, MarginalizeOptions, MarginalizeOutput, MarginalizeSchedule, marginalize,
-    marginalize_with_pool,
 };
 
 use crate::ba_base::BaError;

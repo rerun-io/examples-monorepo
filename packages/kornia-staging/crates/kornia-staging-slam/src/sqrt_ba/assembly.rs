@@ -22,6 +22,7 @@ pub fn linearize_blocks<S: Scalar, B: Send, E: Send>(
         pool.install(|| {
             blocks
                 .par_iter_mut()
+                .with_min_len(8)
                 .enumerate()
                 .map(|(i, block)| body(i, block))
                 .collect::<Vec<_>>()

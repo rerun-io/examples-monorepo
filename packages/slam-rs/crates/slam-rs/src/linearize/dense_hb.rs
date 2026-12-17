@@ -31,16 +31,25 @@ impl<S: Scalar> DenseSystem<S> {
             self.b = DVector::zeros(n);
         }
         let tp = pool.and_then(crate::frontend::parallel::WorkPool::thread_pool);
-        if blocks.len() >= 32 {
+        const STACK_CAP: usize = 32;
+        if blocks.is_empty() {
+            self.numerical
+                .reduce_blocks_into(&[], &mut self.h, &mut self.b, tp)?;
+        } else if blocks.len() <= STACK_CAP {
+            let mut stack = [blocks[0].dense_block(); STACK_CAP];
+            for (slot, block) in stack[1..].iter_mut().zip(&blocks[1..]) {
+                *slot = block.dense_block();
+            }
+            self.numerical.reduce_blocks_into(
+                &stack[..blocks.len()],
+                &mut self.h,
+                &mut self.b,
+                tp,
+            )?;
+        } else {
             let dense_blocks: Vec<_> = blocks.iter().map(LandmarkBlock::dense_block).collect();
             self.numerical
                 .reduce_blocks_into(&dense_blocks, &mut self.h, &mut self.b, tp)?;
-        } else {
-            self.numerical.reduce_into(
-                blocks.iter().map(LandmarkBlock::dense_block),
-                &mut self.h,
-                &mut self.b,
-            )?;
         }
         Ok((&mut self.h, &mut self.b))
     }
@@ -149,6 +158,7 @@ mod tests {
             candidate.push_imu(imu);
         }
         let mut solved = false;
+        let mut scratch = None;
         for frame in 0..16 {
             observations.t_ns = frame * 20_000_000;
             let frame = Arc::new(observations.clone());
@@ -175,6 +185,22 @@ mod tests {
                 .linearize_problem(&candidate.ba, &inputs, None)
                 .unwrap();
             linearizer.perform_qr(None).unwrap();
+            let reused = crate::linearize::LinearizationAbsQR::new_or_reuse(
+                &mut scratch,
+                &candidate.ba,
+                &order,
+                crate::linearize::LinearizationOptions::default(),
+                &inputs,
+            )
+            .unwrap();
+            reused
+                .linearize_and_qr(&candidate.ba, &inputs, None)
+                .unwrap();
+            assert_eq!(reused.landmark_blocks(), linearizer.landmark_blocks());
+            assert_eq!(
+                reused.compute_error(&candidate.ba, None).unwrap(),
+                linearizer.compute_error(&candidate.ba, None).unwrap()
+            );
             let (h, b) = reference_reduce(order.total_size(), linearizer.landmark_blocks());
             let mut workspace = DenseSystem::default();
             let (actual_h, actual_b) = workspace

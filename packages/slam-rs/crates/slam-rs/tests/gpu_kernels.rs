@@ -23,10 +23,10 @@ use kornia_image::Image;
 use kornia_staging_gpu::runtime::gpu_client;
 use kornia_staging_imgproc::optical_flow::patch_se2::AffineCompact2f;
 use kornia_staging_imgproc::optical_flow::patch_se2::Pattern51;
-use kornia_staging_imgproc::optical_flow::patch_tracker::{FlowResult, FlowTransforms, PointsSoA, PatchTrackerPlan, PatchSoA};
-use kornia_staging_slam::tracking::optical_flow::{
-    PatchTracker, TrackInput, TrackPhase,
+use kornia_staging_imgproc::optical_flow::patch_tracker::{
+    FlowResult, FlowTransforms, PatchSoA, PatchTrackerPlan, PointsSoA,
 };
+use kornia_staging_slam::tracking::optical_flow::{PatchTracker, TrackInput, TrackPhase};
 use nalgebra::Vector2;
 use slam_rs::frontend::parallel::WorkPool;
 use slam_rs::gpu::{GpuPatchSources, GpuPatchTracker, GpuPyramidBuilder};
@@ -117,13 +117,38 @@ fn a_batch_of_two_passes_answers_what_two_calls_do() {
     .unwrap();
     let mut patches: GpuPatchSources<Pattern51, _> = tracker.make_patches().unwrap();
 
-    let inputs: Vec<_> = (0..2).map(|lane| TrackInput { ids: (0..points[lane].len() as u64).collect(), positions: points[lane].clone(), guesses: guesses[lane].clone() }).collect();
+    let inputs: Vec<_> = (0..2)
+        .map(|lane| TrackInput {
+            ids: (0..points[lane].len() as u64).collect(),
+            positions: points[lane].clone(),
+            guesses: guesses[lane].clone(),
+        })
+        .collect();
     let mut alone = Vec::new();
     for input in &inputs {
         let mut slot = [0];
-        tracker.submit_batch(std::slice::from_ref(&prev), std::slice::from_ref(&next), TrackPhase::Temporal(std::slice::from_ref(input)), &mut patches, &mut slot).unwrap();
+        tracker
+            .submit_batch(
+                std::slice::from_ref(&prev),
+                std::slice::from_ref(&next),
+                TrackPhase::Temporal(std::slice::from_ref(input)),
+                &mut patches,
+                &mut slot,
+            )
+            .unwrap();
         // A second submit must preserve the first result until collection.
-        assert!(matches!(tracker.submit_batch(std::slice::from_ref(&prev), std::slice::from_ref(&next), TrackPhase::Temporal(std::slice::from_ref(input)), &mut patches, &mut slot), Err(slam_rs::frontend::flow::FrontendError::Tracker(kornia_staging_imgproc::optical_flow::patch_tracker::TrackerError::PendingBatch))));
+        assert!(matches!(
+            tracker.submit_batch(
+                std::slice::from_ref(&prev),
+                std::slice::from_ref(&next),
+                TrackPhase::Temporal(std::slice::from_ref(input)),
+                &mut patches,
+                &mut slot
+            ),
+            Err(slam_rs::frontend::flow::FrontendError::Tracker(
+                kornia_staging_imgproc::optical_flow::patch_tracker::TrackerError::PendingBatch
+            ))
+        ));
         tracker.collect().unwrap();
         alone.push(tracker.result(slot[0]).clone());
     }
@@ -132,7 +157,15 @@ fn a_batch_of_two_passes_answers_what_two_calls_do() {
     let mut next_second = builder.allocate(SIZE, SIZE, LEVELS).unwrap();
     builder.build(1, &first, &mut prev_second).unwrap();
     builder.build(1, &second, &mut next_second).unwrap();
-    tracker.submit_batch(&[prev, prev_second], &[next, next_second], TrackPhase::Temporal(&inputs), &mut patches, &mut passes).unwrap();
+    tracker
+        .submit_batch(
+            &[prev, prev_second],
+            &[next, next_second],
+            TrackPhase::Temporal(&inputs),
+            &mut patches,
+            &mut passes,
+        )
+        .unwrap();
     tracker.collect().unwrap();
 
     for lane in 0..2 {

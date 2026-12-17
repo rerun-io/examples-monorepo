@@ -14,6 +14,120 @@ use nalgebra::{Matrix4, Vector2, Vector3, Vector4};
 /// image, so the tracker never finds it.
 const UNTRACKABLE: [f32; 2] = [-1.0e6; 2];
 
+fn temporal_transform(prediction: &PosePrediction, t_i_c: Se3<f32>) -> Se3<f32> {
+    let previous = prediction.t_w_i_previous * t_i_c;
+    let current = prediction.t_w_i_current * t_i_c;
+    (previous.inverse() * current).inverse()
+}
+
+#[cfg(feature = "gpu-wgpu")]
+impl<P: crate::frontend::patterns::ConfiguredPattern>
+    FrameToFrameOpticalFlow<P, crate::gpu::GpuStages<P, kornia_staging_gpu::GpuRuntime>>
+{
+    pub(crate) fn validate_prediction(&mut self, prediction: &PosePrediction) {
+        // If poses changed, validate each projected seed. A motion norm
+        // cannot bound projection error near a fisheye image boundary.
+        let passes = &self.passes;
+        let cameras = &self.cameras;
+        let calib = &self.calib;
+        let rays = &self.hint_rays;
+        let depth = self.depth_guess;
+        self.stages.validate_prediction(depth, prediction, || {
+            passes.iter().enumerate().all(|(camera, pass)| {
+                let pose_inv = temporal_transform(prediction, calib.t_i_c[camera]);
+                (0..pass.positions.len()).all(|i| {
+                    let expected =
+                        temporal_seed(&cameras[camera], rays[camera][i], depth, &pose_inv);
+                    pass.guesses.translation(i) == expected
+                })
+            })
+        });
+    }
+
+    pub(crate) fn prepare_lookahead(&mut self) {
+        use crate::frontend::stages::FrameExecutor;
+        if let Some(executor) = self.stages.executor()
+            && let Err(error) = executor.run(|| self.stages.promote_lookahead())
+        {
+            self.discard_lookahead();
+            log::warn!("discarding GPU lookahead: {error}");
+        }
+        // Side detection appended camera-overlap masks. The caller has
+        // checked that the next temporal pass has no external masks.
+        for mask in &mut self.masks {
+            mask.masks.clear();
+        }
+        if !self.stereo_eligible() {
+            return;
+        }
+        // Undistortion depends only on the source frame. Do it while the
+        // estimator computes the new depth and IMU state, once for both the
+        // speculative projection and its validation.
+        self.hint_rays.resize_with(self.passes.len(), Vec::new);
+        for (camera, pass) in self.passes.iter_mut().enumerate() {
+            let rays = &mut self.hint_rays[camera];
+            rays.clear();
+            pass.ids.clear();
+            pass.positions.clear();
+            let source = &self.frame.cameras[camera];
+            pass.guesses.clone_from(&source.transforms);
+            for (i, id) in source.ids.iter().enumerate() {
+                let position = source.transforms.translation(i);
+                pass.ids.push(id.0);
+                pass.positions.push(position);
+                let mut ray = Vector4::zeros();
+                rays.push(
+                    self.cameras[camera]
+                        .model
+                        .unproject(&Vector2::from(position), &mut ray)
+                        .then_some(ray),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn presubmit(&mut self, prediction: &PosePrediction, worker: &rayon::ThreadPool) {
+        use crate::frontend::stages::FrameExecutor;
+        if !self.stereo_eligible() {
+            return;
+        }
+        let Some(executor) = self.stages.executor() else {
+            return;
+        };
+        let outcome = executor.run(|| {
+            for (camera, pass) in self.passes.iter_mut().enumerate() {
+                let pose_inv = temporal_transform(prediction, self.calib.t_i_c[camera]);
+                for (i, ray) in self.hint_rays[camera].iter().enumerate() {
+                    let mut guess = pass.guesses.get(i);
+                    guess.translation =
+                        temporal_seed(&self.cameras[camera], *ray, self.depth_guess, &pose_inv);
+                    pass.guesses.set(i, &guess);
+                }
+            }
+            self.stages.presubmit(
+                crate::frontend::stages::StereoContext {
+                    cameras: &self.cameras,
+                    calib: &self.calib,
+                    config: &self.config,
+                    depth: self.depth_guess,
+                    last_detect_count: self.last_detect_count,
+                    eligible: true,
+                },
+                *prediction,
+                worker,
+                &self.cell_selects,
+                &self.passes,
+                &mut self.result_slots,
+            )
+        });
+        if let Err(error) = outcome {
+            self.stages.discard();
+            self.discard_lookahead();
+            log::warn!("discarding GPU hint: {error}");
+        }
+    }
+}
+
 impl<
     P: crate::frontend::patterns::ConfiguredPattern,
     F: FrameStages<Tracker: PatchTracker<Pattern = P>>,
@@ -22,6 +136,13 @@ impl<
     /// Mask and predict every camera's inputs independently, then submit them
     /// together. `None` selects camera-zero stereo matches of new detections.
     pub(super) fn prepare_tracks(&mut self, prediction: Option<&PosePrediction>) {
+        if prediction.is_some() && self.timings.gpu_presubmitted {
+            return;
+        }
+        self.build_tracks(prediction);
+    }
+
+    fn build_tracks(&mut self, prediction: Option<&PosePrediction>) {
         let Self {
             passes,
             matching_guesses,
@@ -67,9 +188,7 @@ impl<
         };
         if let Some(prediction) = prediction {
             let prepare = |(camera, pass): (usize, &mut TrackInput)| {
-                let previous = prediction.t_w_i_previous * calib.t_i_c[camera];
-                let current = prediction.t_w_i_current * calib.t_i_c[camera];
-                let pose_inv = (previous.inverse() * current).inverse();
+                let pose_inv = temporal_transform(prediction, calib.t_i_c[camera]);
                 pass.ids.clear();
                 pass.positions.clear();
                 pass.guesses.clear();
@@ -267,7 +386,31 @@ fn project_between_cams_inv(
     j: usize,
 ) -> (bool, Vector2<f32>) {
     let mut ci_xyzw: Vector4<f32> = Vector4::zeros();
-    let mut valid: bool = cameras[i].model.unproject(ci_uv, &mut ci_xyzw);
+    let valid = cameras[i].model.unproject(ci_uv, &mut ci_xyzw);
+    let (projected, pixel) = project_ray(&cameras[j], ci_xyzw, ci_depth, t_cj_ci);
+    (valid && projected, pixel)
+}
+
+#[cfg(feature = "gpu-wgpu")]
+fn temporal_seed(
+    camera: &RigCamera<f32>,
+    ray: Option<Vector4<f32>>,
+    depth: f32,
+    pose_inv: &Se3<f32>,
+) -> [f32; 2] {
+    let Some(ray) = ray else {
+        return UNTRACKABLE;
+    };
+    let (valid, pixel) = project_ray(camera, ray, depth, pose_inv);
+    if valid { pixel.into() } else { UNTRACKABLE }
+}
+
+fn project_ray(
+    camera: &RigCamera<f32>,
+    mut ci_xyzw: Vector4<f32>,
+    ci_depth: f32,
+    t_cj_ci: &Se3<f32>,
+) -> (bool, Vector2<f32>) {
     ci_xyzw *= ci_depth;
     ci_xyzw.w = 1.0;
 
@@ -277,7 +420,7 @@ fn project_between_cams_inv(
     let cj_xyzw: Vector4<f32> = Vector4::new(point.x, point.y, point.z, ci_xyzw.w);
 
     let mut cj_uv: Vector2<f32> = Vector2::zeros();
-    valid &= cameras[j].model.project_point(&cj_xyzw, &mut cj_uv, None);
+    let valid = camera.model.project_point(&cj_xyzw, &mut cj_uv, None);
     (valid, cj_uv)
 }
 

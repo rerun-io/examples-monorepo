@@ -3,7 +3,9 @@
 
 use kornia_staging_imgproc::optical_flow::patch_se2::AffineCompact2f;
 use kornia_staging_imgproc::optical_flow::patch_se2::Pattern51;
-use kornia_staging_imgproc::optical_flow::patch_tracker::{FlowResult, PointsSoA, PatchTrackerPlan};
+use kornia_staging_imgproc::optical_flow::patch_tracker::{
+    FlowResult, PatchTrackerPlan, PointsSoA,
+};
 use kornia_staging_slam::tracking::optical_flow::{
     CpuPatchTracker, PatchTracker, TrackInput, TrackPhase,
 };
@@ -106,9 +108,16 @@ fn cached_templates_track_like_rebuilt_templates_with_new_points_between_them() 
             let mut fresh = tracker.make_patches().unwrap();
             fresh.build(&pyramid, &second.positions, None).unwrap();
             let mut expected = FlowResult::default();
-            PatchTrackerPlan::<Pattern51>::new(13, 3, 5, 0.09, WorkPool::new(threads).unwrap().rayon_pool()).unwrap()
-                .track(&pyramid, &target, &fresh, &second.guesses, &mut expected)
-                .unwrap();
+            PatchTrackerPlan::<Pattern51>::new(
+                13,
+                3,
+                5,
+                0.09,
+                WorkPool::new(threads).unwrap().rayon_pool(),
+            )
+            .unwrap()
+            .track(&pyramid, &target, &fresh, &second.guesses, &mut expected)
+            .unwrap();
             tracker
                 .submit_batch(
                     std::slice::from_ref(&pyramid),

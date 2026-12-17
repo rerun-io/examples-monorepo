@@ -5,6 +5,19 @@
 
 use std::ops::{Add, Div, Mul, Sub};
 
+/// Deinterleave the sealed patterns at compile time for contiguous loads.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(super) const fn axes<P: super::Pattern>() -> [[f32; super::MAX_PATTERN_SIZE]; 2] {
+    let mut axes = [[0.; super::MAX_PATTERN_SIZE]; 2];
+    let mut i = 0;
+    while i < super::MAX_PATTERN_SIZE {
+        axes[0][i] = P::OFFSETS[i][0];
+        axes[1][i] = P::OFFSETS[i][1];
+        i += 1;
+    }
+    axes
+}
+
 #[derive(Clone, Copy, Debug)]
 #[repr(C, align(16))]
 pub(crate) struct F32x4(pub [f32; 4]);

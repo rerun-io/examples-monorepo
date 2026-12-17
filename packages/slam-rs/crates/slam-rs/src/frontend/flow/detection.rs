@@ -345,11 +345,16 @@ impl<
         let essential: Matrix4<f32> = self.essential[camera];
         let threshold: f32 = self.config.optical_flow_epipolar_error;
 
+        let reference = &self.frame.cameras[0];
+        let mut cursor = 0;
         for index in 0..self.frame.cameras[camera].ids.len() {
             let id: KeypointId = self.frame.cameras[camera].ids[index];
-            let Some(in_cam0) = self.frame.cameras[0].get(id) else {
+            while reference.ids.get(cursor).is_some_and(|other| *other < id) {
+                cursor += 1;
+            }
+            if reference.ids.get(cursor) != Some(&id) {
                 continue;
-            };
+            }
             let proj1: Vector2<f32> = self.frame.cameras[camera]
                 .transforms
                 .translation(index)
@@ -359,7 +364,7 @@ impl<
             let mut p3d1: Vector4<f32> = Vector4::zeros();
             let ok0: bool = self.cameras[0]
                 .model
-                .unproject(&in_cam0.translation.into(), &mut p3d0);
+                .unproject(&reference.transforms.translation(cursor).into(), &mut p3d0);
             let ok1: bool = self.cameras[camera].model.unproject(&proj1, &mut p3d1);
 
             if ok0 && ok1 && checkable {

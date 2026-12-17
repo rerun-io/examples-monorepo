@@ -112,7 +112,7 @@ pub fn linearize_point<S: Scalar>(
 
 /// Variant of [`linearize_point`] taking a precomputed stereographic bearing and chart Jacobian
 /// so callers with multiple observations of one landmark unproject the host direction once.
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub fn linearize_point_bearing<S: Scalar>(
     observation: &Vector2<S>,
@@ -133,8 +133,9 @@ pub fn linearize_point_bearing<S: Scalar>(
     });
     let mut point_j = [[S::zero(); 3]; 2];
     let needs_jacobian = out.d_res_d_xi.is_some() || out.d_res_d_p.is_some();
-    let (pixel, status) =
-        camera.project_with_status([px, py, pz], needs_jacobian.then_some(&mut point_j));
+    let target = [px, py, pz];
+    let jac = needs_jacobian.then_some(&mut point_j);
+    let (pixel, status) = camera.project_with_status(target, jac);
     *residual = Vector2::from(pixel);
     if let Some(proj) = out.proj.as_deref_mut() {
         proj[0] = pixel[0];

@@ -49,29 +49,6 @@ fn transpose_prior_f32(
     }
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[allow(unsafe_code, clippy::too_many_arguments)]
-#[inline]
-unsafe fn add_sym_dot(
-    jp: *const f32,
-    hp: *mut f32,
-    nrows: usize,
-    h_rows: usize,
-    col_j: usize,
-    r: usize,
-    cj: *const f32,
-    k_end: usize,
-) {
-    let acc = dot(
-        std::slice::from_raw_parts(jp.add(r * nrows), k_end),
-        std::slice::from_raw_parts(cj, k_end),
-    );
-    *hp.add(col_j * h_rows + r) += acc;
-    if r != col_j {
-        *hp.add(r * h_rows + col_j) += acc;
-    }
-}
-
 // Shared outer-product SYRK preserving exact left-to-right `k = 0..k_lim` non-FMA order.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[allow(unsafe_code, clippy::too_many_arguments)]
@@ -97,56 +74,36 @@ unsafe fn add_dense_syrk_simd_f32(
         h_slice.as_mut_ptr(),
         b_slice.as_mut_ptr(),
     );
-    let mut j = 0usize;
-    while j + 4 <= ncols {
-        let cjs = [
-            jp.add(j * nrows),
-            jp.add((j + 1) * nrows),
-            jp.add((j + 2) * nrows),
-            jp.add((j + 3) * nrows),
-        ];
-        let nz_max_j = col_nz[j..j + 4].iter().copied().max().unwrap_or(0);
-        let mut i = 0usize;
-        while i + 8 <= j {
-            let k_lim = col_nz[i..i + 8]
+    // The transpose has zero padding up to an eight-column boundary.
+    // Include diagonal and partial tiles in the vector loop, then scatter
+    // only the upper triangle and mirror each off-diagonal contribution.
+    for j in (0..ncols).step_by(4) {
+        let end = (j + 4).min(ncols);
+        let nz_max_j = col_nz[j..end].iter().copied().max().unwrap_or(0);
+        let cjs: [_; 4] = std::array::from_fn(|k| jp.add((j + k).min(end - 1) * nrows));
+        for i in (0..end).step_by(8) {
+            let k_lim = col_nz[i..(i + 8).min(end)]
                 .iter()
                 .copied()
                 .max()
                 .unwrap_or(0)
                 .min(nz_max_j);
             let mut acc = [F32x8::zero(); 4];
-            let mut row_p = jtp.add(i);
             for k in 0..k_lim {
-                let vi = F32x8::load(row_p);
+                let vi = F32x8::load(jtp.add(k * stride + i));
                 for jj in 0..4 {
                     acc[jj] = vi.mul_add(F32x8::splat(*cjs[jj].add(k)), acc[jj]);
                 }
-                row_p = row_p.add(stride);
             }
-            for (jj, a) in acc.into_iter().enumerate() {
-                let col_j = j + jj;
-                let dst_col = hp.add(col_j * h_rows + i);
-                for (ii, v) in a.to_array().into_iter().enumerate() {
-                    *dst_col.add(ii) += v;
-                    *hp.add((i + ii) * h_rows + col_j) += v;
+            for (col, a) in (j..end).zip(acc) {
+                for (row, v) in (i..=col).zip(a.to_array()) {
+                    *hp.add(col * h_rows + row) += v;
+                    if row != col {
+                        *hp.add(row * h_rows + col) += v;
+                    }
                 }
             }
-            i += 8;
         }
-        for jj in 0..4 {
-            let (col_j, cj, nz_j) = (j + jj, cjs[jj], col_nz[j + jj]);
-            for (r, &nz_r) in col_nz.iter().enumerate().take(col_j + 1).skip(i) {
-                add_sym_dot(jp, hp, nrows, h_rows, col_j, r, cj, nz_r.min(nz_j));
-            }
-        }
-        j += 4;
-    }
-    while j < ncols {
-        let (cj, nz_j) = (jp.add(j * nrows), col_nz[j]);
-        for (i, &nz_i) in col_nz.iter().enumerate().take(j + 1) {
-            add_sym_dot(jp, hp, nrows, h_rows, j, i, cj, nz_i.min(nz_j));
-        }
-        j += 1;
     }
     let mut c = 0usize;
     while c + 8 <= ncols {
@@ -155,10 +112,9 @@ unsafe fn add_dense_syrk_simd_f32(
         } else {
             nrows
         };
-        let (mut acc, mut row_p) = (F32x8::zero(), jtp.add(c));
+        let mut acc = F32x8::zero();
         for k in 0..k_lim {
-            acc = F32x8::load(row_p).mul_add(F32x8::splat(*rp.add(k)), acc);
-            row_p = row_p.add(stride);
+            acc = F32x8::load(jtp.add(k * stride + c)).mul_add(F32x8::splat(*rp.add(k)), acc);
         }
         let bp_c = bp.add(c);
         F32x8::load(bp_c).add(acc).store(bp_c);
@@ -214,6 +170,24 @@ impl<'a, S: Scalar> PriorLinearization<'a, S> {
             self.error_from_displacement(h_delta)
         })
     }
+    /// Add Jᵀ(J delta + r) when the caller already holds the frozen JᵀJ.
+    /// The destination must cover the prior prefix.
+    pub fn add_rhs(&self, b: &mut DVector<S>) {
+        let rows = self.j.nrows();
+        with_zero_buf(rows, S::zero(), |rhs| {
+            self.displacement_into(rhs);
+            for (v, &r) in rhs.iter_mut().zip(self.residual.iter()) {
+                *v = r + *v;
+            }
+            for (dst, col) in b.as_mut_slice()[..self.j.ncols()]
+                .iter_mut()
+                .zip(self.j.column_iter())
+            {
+                *dst += dot(col.as_slice(), rhs);
+            }
+        });
+    }
+
     /// Add the prior normal equations into an already-validated destination and return its cost.
     /// The caller guarantees room for the prior columns in both matrix dimensions
     /// and the vector. The destination need not be square.
@@ -247,36 +221,29 @@ impl<'a, S: Scalar> PriorLinearization<'a, S> {
                         (h.nrows(), h.as_mut_slice(), b.as_mut_slice());
                     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                     #[allow(unsafe_code)]
-                    if kornia_staging_algebra::linalg::simd::has_f32_simd::<S>() {
-                        let stride = ncols.next_multiple_of(8);
-                        PRIOR_JT_SCRATCH.with(|cell| {
-                            let mut jt = cell.borrow_mut();
-                            // SAFETY: `has_f32_simd` guarantees `S == f32` and CPU support; caller guarantees `h`/`b` cover `ncols`.
-                            unsafe {
-                                let j_f32 = std::slice::from_raw_parts(
-                                    j_slice.as_ptr().cast::<f32>(),
-                                    j_slice.len(),
-                                );
-                                let r_f32 = std::slice::from_raw_parts(
-                                    rhs_term.as_ptr().cast::<f32>(),
-                                    rhs_term.len(),
-                                );
-                                let h_f32 = std::slice::from_raw_parts_mut(
-                                    h_slice.as_mut_ptr().cast::<f32>(),
-                                    h_slice.len(),
-                                );
-                                let b_f32 = std::slice::from_raw_parts_mut(
-                                    b_slice.as_mut_ptr().cast::<f32>(),
-                                    b_slice.len(),
-                                );
-                                transpose_prior_f32(j_f32, nrows, ncols, stride, &mut jt);
-                                add_dense_syrk_simd_f32(
-                                    j_f32, &jt, r_f32, col_nz, nrows, ncols, stride, rhs_finite,
-                                    h_rows, h_f32, b_f32,
-                                );
-                            }
-                        });
-                        return;
+                    if kornia_staging_algebra::linalg::simd::simd_tier()
+                        != kornia_staging_algebra::linalg::simd::SimdTier::Scalar
+                    {
+                        if let (Some(j_f32), Some(r_f32), Some(h_f32), Some(b_f32)) = (
+                            kornia_staging_algebra::linalg::simd::as_f32_slice(j_slice),
+                            kornia_staging_algebra::linalg::simd::as_f32_slice(rhs_term),
+                            kornia_staging_algebra::linalg::simd::as_f32_slice_mut(h_slice),
+                            kornia_staging_algebra::linalg::simd::as_f32_slice_mut(b_slice),
+                        ) {
+                            let stride = ncols.next_multiple_of(8);
+                            PRIOR_JT_SCRATCH.with(|cell| {
+                                let mut jt = cell.borrow_mut();
+                                // SAFETY: active SIMD tier guarantees ISA support; caller guarantees `h`/`b` cover `ncols`.
+                                unsafe {
+                                    transpose_prior_f32(j_f32, nrows, ncols, stride, &mut jt);
+                                    add_dense_syrk_simd_f32(
+                                        j_f32, &jt, r_f32, col_nz, nrows, ncols, stride,
+                                        rhs_finite, h_rows, h_f32, b_f32,
+                                    );
+                                }
+                            });
+                            return;
+                        }
                     }
                     for j in 0..ncols {
                         let (cj, nz_j) = (&j_slice[j * nrows..(j + 1) * nrows], col_nz[j]);
@@ -345,6 +312,38 @@ impl<'a, S: Scalar> PriorLinearization<'a, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ops::AddAssign;
+    #[test]
+    fn prior_adds_partial_tiles_to_a_larger_system() {
+        for width in 1..=19 {
+            let j = DMatrix::from_fn(
+                13,
+                width,
+                |i, k| {
+                    if i > k {
+                        0.0
+                    } else {
+                        (i + k) as f32 - 3.0
+                    }
+                },
+            );
+            let residual = DVector::repeat(13, 2.0);
+            let delta = DVector::zeros(width);
+            let mut h = DMatrix::repeat(width + 3, width + 1, 1.0);
+            let mut b = DVector::repeat(width + 2, 3.0);
+            let mut expected = h.clone();
+            let mut rhs = b.clone();
+            expected
+                .view_mut((0, 0), (width, width))
+                .add_assign(j.transpose() * &j);
+            rhs.rows_mut(0, width).add_assign(j.transpose() * &residual);
+            PriorLinearization::new(&j, &residual, &delta)
+                .unwrap()
+                .add_dense(&mut h, &mut b);
+            assert_eq!(h, expected);
+            assert_eq!(b, rhs);
+        }
+    }
     #[test]
     fn prior_preserves_constant_free_cost_and_rejects_shapes() {
         let j = DMatrix::from_column_slice(2, 1, &[2.0, 3.0]);
@@ -353,6 +352,51 @@ mod tests {
         assert!(PriorLinearization::new(&j, &DVector::zeros(1), &delta).is_err());
         let prior = PriorLinearization::new(&j, &r, &delta).unwrap();
         assert_eq!(prior.error(), 24.0);
+        let mut rhs = DVector::repeat(2, 1.0);
+        prior.add_rhs(&mut rhs);
+        assert_eq!(rhs.as_slice(), &[26.0, 1.0]);
         assert_eq!(prior.model_cost_change(&DVector::repeat(1, -1.0)), 18.5);
+    }
+
+    #[test]
+    fn prior_add_rhs_matches_add_dense_b_bits() {
+        use kornia_staging_algebra::linalg::simd::{supported_simd_tiers, with_simd_tier_cap};
+        for tier in supported_simd_tiers() {
+            with_simd_tier_cap(tier, || {
+                for width in 1..=19 {
+                    for nonfinite_rhs in [false, true] {
+                        let nrows = 15;
+                        let j = DMatrix::from_fn(nrows, width, |i, k| {
+                            if i > k + 2 {
+                                0.0
+                            } else {
+                                ((i * 7 + k * 13) as f32 * 0.23).sin()
+                            }
+                        });
+                        let mut residual =
+                            DVector::from_fn(nrows, |i, _| ((i * 5 + 1) as f32).cos());
+                        if nonfinite_rhs {
+                            residual[nrows - 1] = f32::NAN;
+                        }
+                        let delta = DVector::from_fn(width, |k, _| (k as f32 * 0.17).sin());
+                        let prior = PriorLinearization::new(&j, &residual, &delta).unwrap();
+
+                        let mut h = DMatrix::zeros(width + 2, width + 2);
+                        let mut b_dense = DVector::from_fn(width + 2, |k, _| (k as f32) * 0.25);
+                        let mut b_rhs = b_dense.clone();
+                        prior.add_dense(&mut h, &mut b_dense);
+                        prior.add_rhs(&mut b_rhs);
+
+                        for i in 0..b_dense.len() {
+                            assert_eq!(
+                                b_rhs[i].to_bits(),
+                                b_dense[i].to_bits(),
+                                "tier={tier:?} width={width} nonfinite={nonfinite_rhs} i={i}"
+                            );
+                        }
+                    }
+                }
+            });
+        }
     }
 }

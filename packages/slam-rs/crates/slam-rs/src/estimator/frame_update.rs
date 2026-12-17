@@ -66,10 +66,9 @@ struct RelPose<S: Scalar> {
 struct FrameObs<S: Scalar> {
     lm_id: LandmarkId,
     tcid_t: TimeCamId,
-    host_kf_id: TimeCamId,
     // `usize::MAX` when `host_kf_id == tcid_t`.
     rel_idx: usize,
-    direction: Vector2<S>,
+    bearing: [S; 4],
     inv_dist: S,
     kpt_obs: Vector2<S>,
 }
@@ -142,7 +141,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             return Ok(Err(FrameUpdateDecline::PriorOrdersState));
         }
 
-        let mut lm: Vec<LmIteration<S>> = Vec::new();
+        let mut lm: Vec<LmIteration<S>> = Vec::with_capacity(4);
         let mut timings: StageTimings = StageTimings::default();
         let options: LandmarkBlockOptions<S> = LandmarkBlockOptions {
             huber_parameter: ba.huber_thresh,
@@ -211,7 +210,9 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 // one inside the loop.
                 return Err(EstimatorError::PreviousStateMissing { t_ns });
             };
-            state.backup();
+            if backtrack == 0 {
+                state.backup();
+            }
             state.apply_inc(&inc);
 
             // folded left to right like the window's.
@@ -306,9 +307,8 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     }
 }
 
-/// Use the host-to-target adjacency to visit only observations in this frame,
-/// resolving fixed landmark geometry and unique `(host, target_cam)` pair indices once before LM.
-/// Sorting restores the former landmark-by-camera accumulation order.
+/// Both the landmark store and each observation map are sorted, so visiting
+/// them directly preserves the LM accumulation order without a second sort.
 fn frame_observations<S: Scalar>(
     ba: &BundleAdjustmentBase<S>,
     t_ns: FrameId,
@@ -318,43 +318,39 @@ fn frame_observations<S: Scalar>(
     observations.clear();
     pair_keys.clear();
     let start = TimeCamId::new(t_ns, 0);
-    let end = TimeCamId::new(t_ns, ba.cameras().len());
-    for targets in ba.lmdb.observations().values() {
-        for (&target, landmarks) in targets.range(start..end) {
-            for &lm_id in landmarks {
-                let lm = ba
-                    .lmdb
-                    .get_landmark(lm_id)
-                    .ok_or(crate::ba_base::BaError::InconsistentLandmark(lm_id))?;
-                let kpt_obs = lm
-                    .obs
-                    .get(&target)
-                    .ok_or(crate::ba_base::BaError::InconsistentLandmark(lm_id))?;
-                observations.push(FrameObs {
-                    lm_id,
-                    tcid_t: target,
-                    host_kf_id: lm.host_kf_id,
-                    rel_idx: usize::MAX,
-                    direction: lm.direction,
-                    inv_dist: lm.inv_dist,
-                    kpt_obs: *kpt_obs,
-                });
+    for lm in ba.lmdb.landmarks() {
+        // The host landmark is fixed across cameras and all LM trials.
+        let mut bearing = None;
+        for (&target, &pixel) in lm.obs.range(start..) {
+            if target.frame_id != t_ns {
+                break;
             }
-        }
-    }
-    observations.sort_unstable_by_key(|o| (o.lm_id, o.tcid_t));
-    for obs in observations.iter_mut() {
-        if obs.host_kf_id == obs.tcid_t {
-            obs.rel_idx = usize::MAX;
-        } else if let Some(idx) = pair_keys
-            .iter()
-            .position(|&(h, c)| h == obs.host_kf_id && c == obs.tcid_t.cam_id)
-        {
-            obs.rel_idx = idx;
-        } else {
-            let idx = pair_keys.len();
-            pair_keys.push((obs.host_kf_id, obs.tcid_t.cam_id));
-            obs.rel_idx = idx;
+            if target.cam_id >= ba.cameras().len() {
+                return Err(crate::linearize::LinearizeError::UnknownCamera {
+                    cam_id: target.cam_id,
+                    camera_count: ba.cameras().len(),
+                }
+                .into());
+            }
+            let pair = (lm.host_kf_id, target.cam_id);
+            let rel_idx = if lm.host_kf_id == target {
+                usize::MAX
+            } else if let Some(idx) = pair_keys.iter().position(|&key| key == pair) {
+                idx
+            } else {
+                pair_keys.push(pair);
+                pair_keys.len() - 1
+            };
+            observations.push(FrameObs {
+                lm_id: lm.id,
+                tcid_t: target,
+                rel_idx,
+                bearing: *bearing.get_or_insert_with(|| {
+                    kornia_staging_3d::pose::stereographic_unproject(lm.direction.into())
+                }),
+                inv_dist: lm.inv_dist,
+                kpt_obs: pixel,
+            });
         }
     }
     Ok(())
@@ -445,9 +441,10 @@ fn linearize_state<S: Scalar>(
         let need_obs_jac = want_jac && obs.rel_idx != usize::MAX;
         let mut res: Vector2<S> = Vector2::zeros();
         let mut d_res_d_xi: Matrix2x6<S> = Matrix2x6::zeros();
-        let valid: bool = kornia_staging_slam::factors::linearize_point(
+        let valid: bool = kornia_staging_slam::factors::linearize_point_bearing(
             &obs.kpt_obs,
-            &obs.direction,
+            obs.bearing,
+            None,
             obs.inv_dist,
             t_t_h,
             &camera.inner,

@@ -1,16 +1,62 @@
-//! Internal fixed-width SIMD helpers shared by `kornia-staging-{algebra,slam}` solvers.
+//! Internal fixed-width SIMD helpers shared by `kornia-staging-{algebra,imgproc,slam}`.
 //!
 //! `mul_add` / `mul_sub` are strictly non-FMA (`add`/`sub` after `mul`) for scalar bit-exactness;
 //! `fmadd` is separate for FMA-enabled kernels.
 #![allow(unsafe_code)]
 
-/// True when `S` is `f32` and the CPU supports AVX2 (x86_64) or NEON (aarch64).
-#[inline]
-pub fn has_f32_simd<S: 'static>() -> bool {
-    std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() && {
+use std::any::TypeId;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// Runtime SIMD dispatch tier, detected once per process and optionally capped in tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SimdTier {
+    /// Portable scalar fallback.
+    Scalar = 0,
+    /// x86_64 AVX2 (256-bit vectors without AVX-512).
+    Avx2 = 1,
+    /// x86_64 AVX2 + AVX-512F (512-bit vectors).
+    Avx512 = 2,
+    /// AArch64 NEON (128-bit vectors).
+    Neon = 3,
+}
+
+static DETECTED_TIER: OnceLock<SimdTier> = OnceLock::new();
+static DETECTED_FMA: OnceLock<bool> = OnceLock::new();
+static TEST_TIER_CAP: AtomicU8 = AtomicU8::new(u8::MAX);
+static TEST_TIER_LOCK: Mutex<()> = Mutex::new(());
+
+fn detected_tier() -> SimdTier {
+    *DETECTED_TIER.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]
         {
-            std::is_x86_feature_detected!("avx2")
+            if std::is_x86_feature_detected!("avx2") {
+                if std::is_x86_feature_detected!("avx512f") {
+                    SimdTier::Avx512
+                } else {
+                    SimdTier::Avx2
+                }
+            } else {
+                SimdTier::Scalar
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            SimdTier::Neon
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            SimdTier::Scalar
+        }
+    })
+}
+
+fn detected_fma() -> bool {
+    *DETECTED_FMA.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::is_x86_feature_detected!("fma")
         }
         #[cfg(target_arch = "aarch64")]
         {
@@ -20,22 +66,88 @@ pub fn has_f32_simd<S: 'static>() -> bool {
         {
             false
         }
+    })
+}
+
+/// Active SIMD dispatch tier, respecting any test-only tier cap.
+#[inline]
+pub fn simd_tier() -> SimdTier {
+    let detected = detected_tier();
+    let cap = TEST_TIER_CAP.load(Ordering::Relaxed);
+    if cap == u8::MAX {
+        return detected;
+    }
+    match (detected, cap) {
+        (_, 0) => SimdTier::Scalar,
+        (SimdTier::Avx512, 1) => SimdTier::Avx2,
+        _ => detected,
     }
 }
 
-/// True when `S` is `f32` and the CPU supports AVX2+FMA (x86_64) or NEON (aarch64).
-#[inline]
-pub fn has_fma_f32_simd<S: 'static>() -> bool {
-    has_f32_simd::<S>() && {
-        #[cfg(target_arch = "x86_64")]
-        {
-            std::is_x86_feature_detected!("fma")
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            true
+/// Every SIMD tier supported by this host, from scalar up to the native maximum.
+pub fn supported_simd_tiers() -> Vec<SimdTier> {
+    match detected_tier() {
+        SimdTier::Scalar => vec![SimdTier::Scalar],
+        SimdTier::Avx2 => vec![SimdTier::Scalar, SimdTier::Avx2],
+        SimdTier::Avx512 => vec![SimdTier::Scalar, SimdTier::Avx2, SimdTier::Avx512],
+        SimdTier::Neon => vec![SimdTier::Scalar, SimdTier::Neon],
+    }
+}
+
+/// Run `f` with the active SIMD tier capped at `cap` (test-only seam so lower tiers run on AVX-512 hosts).
+///
+/// The cap is process-global: concurrent tests that read [`simd_tier`] while `f` is executing
+/// also observe the capped tier.
+#[doc(hidden)]
+pub fn with_simd_tier_cap<R>(cap: SimdTier, f: impl FnOnce() -> R) -> R {
+    struct Reset(u8);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_TIER_CAP.store(self.0, Ordering::Release);
         }
     }
+    let _lock = TEST_TIER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let prev = TEST_TIER_CAP.swap(cap as u8, Ordering::AcqRel);
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Narrow a generic slice to `&[f32]` when `S` is `f32`.
+#[inline(always)]
+pub fn as_f32_slice<S: 'static>(slice: &[S]) -> Option<&[f32]> {
+    if TypeId::of::<S>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` equality guarantees `S` is `f32`, with identical layout and alignment.
+        Some(unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<f32>(), slice.len()) })
+    } else {
+        None
+    }
+}
+
+/// Narrow a generic mutable slice to `&mut [f32]` when `S` is `f32`.
+#[inline(always)]
+pub fn as_f32_slice_mut<S: 'static>(slice: &mut [S]) -> Option<&mut [f32]> {
+    if TypeId::of::<S>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` equality guarantees `S` is `f32`, with identical layout and alignment.
+        Some(unsafe {
+            std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<f32>(), slice.len())
+        })
+    } else {
+        None
+    }
+}
+
+/// True when `S` is `f32` and the active SIMD tier is vectorized (AVX2/AVX-512/NEON).
+#[inline]
+pub fn has_f32_simd<S: 'static>() -> bool {
+    TypeId::of::<S>() == TypeId::of::<f32>() && simd_tier() != SimdTier::Scalar
+}
+
+/// True when `S` is `f32`, the active SIMD tier is vectorized, and the host has hardware FMA.
+#[inline]
+pub fn has_fma_f32_simd<S: 'static>() -> bool {
+    has_f32_simd::<S>() && detected_fma()
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -70,6 +182,7 @@ mod imp {
     simd_wrap!(F32x4, float32x4_t, f32, , vdupq_n_f32, vld1q_f32, vst1q_f32, vmulq_f32, vaddq_f32, mul_add);
     simd_wrap!(F64x2, float64x2_t, f64, , vdupq_n_f64, vld1q_f64, vst1q_f64, vmulq_f64, vsubq_f64, mul_sub);
     simd_f32_extra!(F32x4, 4, , vdupq_n_f32(0.0), |a, b, acc| Self(vfmaq_f32(acc.0, a.0, b.0)),
+        update_nonzero(x: Self, y: Self) -> Self { |s| Self(vbslq_f32(vceqzq_f32(s.0), y.0, s.mul_add(x,y).0)) },
         add(b: Self) -> Self { |s| Self(vaddq_f32(s.0, b.0)) },
         mul(b: Self) -> Self { |s| Self(vmulq_f32(s.0, b.0)) });
     macro_rules! pair_simd {
@@ -115,10 +228,19 @@ mod imp {
     simd_wrap!(F64x2, __m128d, f64, , _mm_set1_pd, _mm_loadu_pd, _mm_storeu_pd, _mm_mul_pd, _mm_sub_pd, mul_sub);
     simd_wrap!(F64x4, __m256d, f64, #[target_feature(enable = "avx2")], _mm256_set1_pd, _mm256_loadu_pd, _mm256_storeu_pd, _mm256_mul_pd, _mm256_sub_pd, mul_sub);
     simd_f32_extra!(F32x4, 4, , _mm_setzero_ps(), |a, b, acc| Self(_mm_fmadd_ps(a.0, b.0, acc.0)),
+        add(b: Self) -> Self { |s| Self(_mm_add_ps(s.0, b.0)) },
+        update_nonzero(x: Self, y: Self) -> Self { |s| { let mask = _mm_cmpeq_ps(s.0,_mm_setzero_ps()); Self(_mm_or_ps(_mm_and_ps(mask,y.0),_mm_andnot_ps(mask,s.mul_add(x,y).0))) } },
         mul(b: Self) -> Self { |s| Self(_mm_mul_ps(s.0, b.0)) });
     simd_f32_extra!(F32x8, 8, #[target_feature(enable = "avx2")], _mm256_setzero_ps(), |a, b, acc| Self(_mm256_fmadd_ps(a.0, b.0, acc.0)),
         #[target_feature(enable = "avx2")] add(b: Self) -> Self { |s| Self(_mm256_add_ps(s.0, b.0)) },
         #[target_feature(enable = "avx2")] fold_sum_4() -> F32x4 { |s| F32x4(_mm_add_ps(_mm256_castps256_ps128(s.0), _mm256_extractf128_ps(s.0, 1))) });
+
+    impl From<__m256> for F32x8 {
+        #[inline(always)]
+        fn from(v: __m256) -> Self {
+            Self(v)
+        }
+    }
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -191,5 +313,35 @@ mod tests {
             }
         });
         assert_eq!(got, want);
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+impl F32x4 {
+    /// Transpose four 4-lane column vectors into four 4-lane row vectors.
+    ///
+    /// # Safety
+    /// The CPU must support SSE (on x86_64) or NEON (on aarch64).
+    #[inline]
+    pub unsafe fn transpose(columns: [Self; 4]) -> [Self; 4] {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let [mut a, mut b, mut c, mut d] = columns.map(|v| v.0);
+            std::arch::x86_64::_MM_TRANSPOSE4_PS(&mut a, &mut b, &mut c, &mut d);
+            [a, b, c, d].map(Self)
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            let [a, b, c, d] = columns.map(|v| v.0);
+            let (ac, bd) = (vzipq_f32(a, c), vzipq_f32(b, d));
+            [
+                vzip1q_f32(ac.0, bd.0),
+                vzip2q_f32(ac.0, bd.0),
+                vzip1q_f32(ac.1, bd.1),
+                vzip2q_f32(ac.1, bd.1),
+            ]
+            .map(Self)
+        }
     }
 }

@@ -59,8 +59,6 @@ impl<P: Pattern, R: Runtime> SourcePatches for GpuPatchSources<P, R> {
             .extend((0..positions.len()).map(|index| selected.is_none_or(|flags| flags[index])));
         Ok(())
     }
-
-
 }
 
 use kornia_staging_imgproc::optical_flow::patch_tracker::limits::{

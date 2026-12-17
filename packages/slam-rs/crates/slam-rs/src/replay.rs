@@ -5,6 +5,7 @@ use crate::catalog::ImuRow;
 use crate::config::VioConfig;
 use crate::frontend::flow::FrontendOptions;
 use crate::{Backend, Divergence, ImageView, MonoRecovery, Vio, VioResult};
+use bytes::{Bytes, BytesMut};
 use nalgebra::Vector3;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -191,39 +192,97 @@ fn read_pgm(path: &Path) -> Result<(usize, usize, Vec<u8>), String> {
     Ok((width, height, pixels))
 }
 
-/// Frameset pixels: preloaded in RAM or streamed through a two-frameset ring buffer.
-pub enum PixelSource {
-    Memory(Vec<u8>),
-    Stream {
-        reader: Box<dyn std::io::Read>,
-        bufs: [Vec<u8>; 2],
-        loaded: [Option<usize>; 2],
-        next_frame: usize,
-        last_frame: Option<usize>,
-        read_ns: u64,
-    },
+// Current and hinted frames can coexist with two previous uploads in the GPU lane.
+const STREAM_SLOTS: usize = 4;
+
+type StreamPair<'a> = (&'a Bytes, Option<&'a Bytes>);
+
+/// Streaming frameset ring backed by a sequential reader.
+pub struct StreamSource {
+    reader: Box<dyn std::io::Read>,
+    bufs: Box<[Bytes; STREAM_SLOTS]>,
+    loaded: [Option<usize>; STREAM_SLOTS],
+    next_frame: usize,
+    last_frame: Option<usize>,
+    read_ns: u64,
 }
 
-impl PixelSource {
-    pub fn from_reader(reader: impl std::io::Read + 'static, frameset_bytes: usize) -> Self {
-        Self::Stream {
+impl StreamSource {
+    fn new(reader: impl std::io::Read + 'static, frameset_bytes: usize) -> Self {
+        Self {
             reader: Box::new(reader),
-            bufs: [vec![0u8; frameset_bytes], vec![0u8; frameset_bytes]],
-            loaded: [None, None],
+            bufs: Box::new(std::array::from_fn(|_| {
+                BytesMut::zeroed(frameset_bytes).freeze()
+            })),
+            loaded: [None; STREAM_SLOTS],
             next_frame: 0,
             last_frame: None,
             read_ns: 0,
         }
     }
 
+    fn read_s(&self) -> f64 {
+        self.read_ns as f64 / 1e9
+    }
+
+    fn pair(&mut self, frame: usize, need_next: bool) -> Result<StreamPair<'_>, String> {
+        if self.last_frame.is_some_and(|prev| frame < prev) {
+            return Err(format!(
+                "stream frameset {frame} asked after {:?}",
+                self.last_frame
+            ));
+        }
+        self.last_frame = Some(frame);
+        let target_end = frame + usize::from(need_next);
+        while self.next_frame <= target_end {
+            let f = self.next_frame;
+            let slot = f % STREAM_SLOTS;
+            // A retained keyframe can outlive the ring. Never overwrite its pixels.
+            let mut bytes = std::mem::take(&mut self.bufs[slot])
+                .try_into_mut()
+                .unwrap_or_else(|held| BytesMut::zeroed(held.len()));
+            let started = Instant::now();
+            let result = self.reader.read_exact(&mut bytes);
+            self.read_ns += started.elapsed().as_nanos() as u64;
+            self.bufs[slot] = bytes.freeze();
+            result.map_err(|e| format!("stream frameset {f}: {e}"))?;
+            self.loaded[slot] = Some(f);
+            self.next_frame += 1;
+        }
+        let slot = |f: usize, index: usize| -> Result<&Bytes, String> {
+            (self.loaded[index] == Some(f))
+                .then(|| &self.bufs[index])
+                .ok_or_else(|| format!("stream buffer missed frameset {f}"))
+        };
+        let current = frame % STREAM_SLOTS;
+        Ok((
+            slot(frame, current)?,
+            need_next
+                .then(|| slot(frame + 1, (frame + 1) % STREAM_SLOTS))
+                .transpose()?,
+        ))
+    }
+}
+
+/// Frameset pixels preloaded in RAM or streamed through a bounded ring.
+pub enum PixelSource {
+    Memory(Vec<u8>),
+    Stream(StreamSource),
+}
+
+impl PixelSource {
+    pub fn from_reader(reader: impl std::io::Read + 'static, frameset_bytes: usize) -> Self {
+        Self::Stream(StreamSource::new(reader, frameset_bytes))
+    }
+
     pub fn read_s(&self) -> f64 {
         match self {
             Self::Memory(_) => 0.0,
-            Self::Stream { read_ns, .. } => *read_ns as f64 / 1e9,
+            Self::Stream(stream) => stream.read_s(),
         }
     }
 
-    /// Ensure `frame` (and optionally `frame + 1` for GPU lookahead) are loaded, then return slices.
+    /// Ensure `frame` (and optionally `frame + 1` for lookahead) are loaded, then return slices.
     pub fn pair(
         &mut self,
         frame: usize,
@@ -236,40 +295,9 @@ impl PixelSource {
                 let next = need_next.then(|| &pixels[s + frameset_bytes..s + 2 * frameset_bytes]);
                 Ok((&pixels[s..s + frameset_bytes], next))
             }
-            Self::Stream {
-                reader,
-                bufs,
-                loaded,
-                next_frame,
-                last_frame,
-                read_ns,
-            } => {
-                if last_frame.is_some_and(|prev| frame < prev) {
-                    return Err(format!(
-                        "stream frameset {frame} asked after {last_frame:?}"
-                    ));
-                }
-                *last_frame = Some(frame);
-                let target_end = frame + usize::from(need_next);
-                let started = Instant::now();
-                while *next_frame <= target_end {
-                    let f = *next_frame;
-                    reader
-                        .read_exact(&mut bufs[f % 2])
-                        .map_err(|e| format!("stream frameset {f}: {e}"))?;
-                    loaded[f % 2] = Some(f);
-                    *next_frame += 1;
-                }
-                *read_ns += started.elapsed().as_nanos() as u64;
-                let slot = |f: usize| -> Result<&[u8], String> {
-                    (loaded[f % 2] == Some(f))
-                        .then(|| bufs[f % 2].as_slice())
-                        .ok_or_else(|| format!("stream buffer missed frameset {f}"))
-                };
-                Ok((
-                    slot(frame)?,
-                    need_next.then(|| slot(frame + 1)).transpose()?,
-                ))
+            Self::Stream(stream) => {
+                let (current, next) = stream.pair(frame, need_next)?;
+                Ok((current, next.map(Bytes::as_ref)))
             }
         }
     }
@@ -468,8 +496,53 @@ pub struct ReplayRun {
     pub track_ns: u64,
     pub stereo_ns: u64,
     pub imu_ns: u64,
+    pub estimator_timings: crate::estimator::StageTimings,
+    pub overlap_estimator_ns: u64,
+    pub overlap_wait_ns: u64,
+    pub keyframes: usize,
+    pub lm_iters: usize,
     pub gpu_lookahead_frames: usize,
     pub gpu_one_wait_frames: usize,
+    pub gpu_presubmitted_frames: usize,
+}
+
+enum ReplayPixels {
+    Memory(Bytes),
+    Stream(StreamSource),
+}
+
+impl ReplayPixels {
+    fn from_source(source: PixelSource) -> Self {
+        match source {
+            PixelSource::Memory(data) => Self::Memory(Bytes::from(data)),
+            PixelSource::Stream(stream) => Self::Stream(stream),
+        }
+    }
+
+    fn pair(
+        &mut self,
+        frame: usize,
+        need_next: bool,
+        frameset_bytes: usize,
+    ) -> Result<(Bytes, Option<Bytes>), String> {
+        match self {
+            Self::Memory(data) => {
+                let slice = |f: usize| data.slice(f * frameset_bytes..(f + 1) * frameset_bytes);
+                Ok((slice(frame), need_next.then(|| slice(frame + 1))))
+            }
+            Self::Stream(source) => {
+                let (current, next) = source.pair(frame, need_next)?;
+                Ok((current.clone(), next.cloned()))
+            }
+        }
+    }
+
+    fn read_s(&self) -> f64 {
+        match self {
+            Self::Memory(_) => 0.0,
+            Self::Stream(source) => source.read_s(),
+        }
+    }
 }
 
 pub fn run_replay(
@@ -483,8 +556,9 @@ pub fn run_replay(
         clip,
         calibration,
         imu,
-        mut pixels,
+        pixels,
     } = input;
+    let mut pixels = ReplayPixels::from_source(pixels);
     let mut recovery = (clip.num_cameras == 1).then(|| MonoRecovery::for_config(&config));
     let framesets = clip.framesets;
     let frameset_bytes = clip.frameset_bytes();
@@ -510,6 +584,10 @@ pub fn run_replay(
     let (mut dropped_frames, mut late_frames, mut processed_frames) = (0usize, 0, 0);
     let (mut pyramid_ns, mut detect_ns, mut track_ns, mut stereo_ns, mut imu_ns) =
         (0u64, 0, 0, 0, 0);
+    let mut estimator_timings = crate::estimator::StageTimings::default();
+    let (mut overlap_estimator_ns, mut overlap_wait_ns) = (0u64, 0u64);
+    let (mut keyframes, mut lm_iters) = (0usize, 0usize);
+    let mut gpu_presubmitted_frames = 0;
     let (mut gpu_lookahead_frames, mut gpu_one_wait_frames) = (0usize, 0usize);
     let pace_period_s: Option<f64> = options
         .pace_fps
@@ -544,10 +622,21 @@ pub fn run_replay(
         if let Some(arrival) = frame_arrival {
             arrival_by_t_ns.insert(t_ns, arrival);
         }
+        // In paced mode, lookahead is only available if the next frame has already arrived.
+        let lookahead_ready = pace_period_s.is_none_or(|p| {
+            Instant::now() >= started + Duration::from_secs_f64((frame + 1) as f64 * p)
+        });
+        let gpu_hint = options.backend == Backend::Gpu && frame + 1 < framesets && lookahead_ready;
         feed_imu_through(
             &imu,
             &mut cursor,
-            t_ns,
+            // A mono recovery reset would lose the next interval. Only the
+            // synchronous multi-camera path can consume speculative stereo.
+            if gpu_hint && recovery.is_none() && !vio.frontend().config().port_frontend_lag {
+                clip.frame_t_ns[frame + 1]
+            } else {
+                t_ns
+            },
             |row| row.t_ns,
             |row| {
                 if let Some(guard) = &mut recovery {
@@ -557,21 +646,32 @@ pub fn run_replay(
                     .map_err(|error| format!("imu: {error}"))
             },
         )?;
-        // In paced mode, lookahead is only available if the next frame has already arrived.
-        let lookahead_ready = pace_period_s.is_none_or(|p| {
-            Instant::now() >= started + Duration::from_secs_f64((frame + 1) as f64 * p)
-        });
-        let need_next = options.backend == Backend::Gpu && frame + 1 < framesets && lookahead_ready;
+        // CPU hints need only pixels. Keep IMU delivery on the current frame.
+        let need_next = gpu_hint
+            || (options.backend == Backend::Cpu
+                && options.threads > 1
+                && !vio.frontend().config().port_frontend_lag
+                && frame + 1 < framesets
+                && lookahead_ready);
         let (cur_bytes, next_bytes) = pixels.pair(frame, need_next, frameset_bytes)?;
-        let views = slice_views(&clip.resolution_wh, cur_bytes);
+        let views = slice_views(&clip.resolution_wh, &cur_bytes);
         let next_views = next_bytes
+            .as_ref()
             .map(|bytes| slice_views(&clip.resolution_wh, bytes))
             .unwrap_or_default();
-        let lookahead =
-            (!next_views.is_empty()).then(|| (clip.frame_t_ns[frame + 1], next_views.as_slice()));
+        let lookahead = (!next_views.is_empty()).then(|| {
+            crate::pipeline::Frameset::with_owner(
+                clip.frame_t_ns[frame + 1],
+                next_views.as_slice(),
+                next_bytes.as_ref(),
+            )
+        });
         let call = Instant::now();
         let mut result: VioResult = vio
-            .track_with_lookahead(t_ns, &views, lookahead)
+            .track_frameset(
+                crate::pipeline::Frameset::with_owner(t_ns, &views, Some(&cur_bytes)),
+                lookahead,
+            )
             .map_err(|error| format!("frameset {frame}: {error}"))?;
         if recovery
             .as_mut()
@@ -603,8 +703,21 @@ pub fn run_replay(
                 as f64
                 / 1e6,
         );
+        gpu_presubmitted_frames += usize::from(flow.gpu_presubmitted);
         gpu_lookahead_frames += usize::from(flow.gpu_lookahead);
         gpu_one_wait_frames += usize::from(flow.gpu_one_wait);
+        let overlap = vio.overlap_timings();
+        overlap_estimator_ns += overlap.estimator_ns;
+        overlap_wait_ns += overlap.wait_ns;
+        if let Some(stats) = vio.last_stats() {
+            estimator_timings += &stats.timings;
+            keyframes += usize::from(stats.took_keyframe);
+            lm_iters += stats.lm.len();
+        }
+        if let Some(def) = vio.last_deferred_keyframe() {
+            estimator_timings += &def.timings;
+            lm_iters += def.lm.len();
+        }
         if let Some(estimate) = &result.pose {
             raw.push((result.t_ns, estimate.world_from_rig));
             if let Some(pose_arrival) = arrival_by_t_ns.remove(&result.t_ns) {
@@ -656,8 +769,14 @@ pub fn run_replay(
         track_ns,
         stereo_ns,
         imu_ns,
+        estimator_timings,
+        overlap_estimator_ns,
+        overlap_wait_ns,
+        keyframes,
+        lm_iters,
         gpu_lookahead_frames,
         gpu_one_wait_frames,
+        gpu_presubmitted_frames,
     })
 }
 
@@ -739,6 +858,18 @@ mod tests {
         assert_eq!(rows[0].gyro, [0.1, 0.2, 0.3]);
         assert_eq!(rows[1].accel, [0.0, 0.0, 9.81]);
         assert!(parse_imu("10,0.1,0.2\n").is_err());
+    }
+
+    #[test]
+    fn streamed_hint_keeps_its_storage_and_survives_ring_wrap() {
+        let mut source = StreamSource::new(std::io::Cursor::new((0u8..32).collect::<Vec<_>>()), 4);
+        let (_, hint) = source.pair(0, true).unwrap();
+        let hint = hint.unwrap().clone();
+        let (current, _) = source.pair(1, true).unwrap();
+        assert_eq!(current.as_ptr(), hint.as_ptr());
+        let (later, _) = source.pair(5, false).unwrap();
+        assert_eq!(&later[..], &[20, 21, 22, 23]);
+        assert_eq!(&hint[..], &[4, 5, 6, 7]);
     }
 
     #[test]
