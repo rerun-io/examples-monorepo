@@ -18,6 +18,11 @@ enum SlamConfig {
         let vals = raw.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
         return vals.count == 4 ? vals : nil
     }
+
+    static func encodeJSON(_ obj: [String: Any]) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
 }
 
 /// Typed `rerun+http` catalog request payload shared by SlamNative and SlamViewer JSON FFI calls.

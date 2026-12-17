@@ -3,8 +3,7 @@
 
 use crate::layers::{self, SLAM_COLOR, open_stream_with_sinks};
 use nalgebra::Vector3;
-use rerun::RecordingStream;
-use rerun::RecordingStreamBuilder;
+use rerun::{RecordingStream, RecordingStreamBuilder, TimeColumn};
 use slam_rs::Vio;
 use slam_rs::calib::Calibration;
 use slam_rs::replay::{ReplayVideoCodec, ReplayVideoTrack};
@@ -244,13 +243,34 @@ impl Viz {
             .map_err(fail)
     }
 
-    pub fn imu(&mut self, t_ns: i64, gyro: [f64; 3], accel: [f64; 3]) {
-        let t0 = *self.t0_ns.get_or_insert(t_ns);
-        self.rec.reset_time();
-        self.rec
-            .set_duration_secs(paths::TIMELINE, (t_ns - t0).max(0) as f64 * 1e-9);
-        let _ = self.rec.log(paths::GYRO, &rerun::Scalars::new(gyro));
-        let _ = self.rec.log(paths::ACCEL, &rerun::Scalars::new(accel));
+    /// Log a slice of `(t_ns, gyro, accel)` IMU rows as two columnar chunks (preserving 100% of samples).
+    pub fn imu_batch(&mut self, rows: &[(i64, [f64; 3], [f64; 3])]) {
+        let Some(&(first_t, _, _)) = rows.first() else {
+            return;
+        };
+        let t0 = *self.t0_ns.get_or_insert(first_t);
+        let n = rows.len();
+        let times: Vec<i64> = rows.iter().map(|&(t, _, _)| (t - t0).max(0)).collect();
+        let mut gyros = Vec::with_capacity(n * 3);
+        let mut accels = Vec::with_capacity(n * 3);
+        for &(_, g, a) in rows {
+            gyros.extend_from_slice(&g);
+            accels.extend_from_slice(&a);
+        }
+        if let Ok(cols) = rerun::Scalars::new(gyros).columns(std::iter::repeat_n(3, n)) {
+            let _ = self.rec.send_columns(
+                paths::GYRO,
+                [TimeColumn::new_duration_nanos(paths::TIMELINE, times.clone())],
+                cols,
+            );
+        }
+        if let Ok(cols) = rerun::Scalars::new(accels).columns(std::iter::repeat_n(3, n)) {
+            let _ = self.rec.send_columns(
+                paths::ACCEL,
+                [TimeColumn::new_duration_nanos(paths::TIMELINE, times)],
+                cols,
+            );
+        }
     }
 
     pub fn frame(&mut self, event: &FrameEvent<'_>) -> Result<(), String> {

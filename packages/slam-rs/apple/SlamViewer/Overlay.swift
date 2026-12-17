@@ -139,8 +139,7 @@ final class RunModel: ObservableObject {
         let ext = SlamConfig.normalizeRerunUrl(externalViewerHost, suffix: "/proxy")
         if !ext.isEmpty { req["external_viewer_url"] = ext }
 
-        guard let data = try? JSONSerialization.data(withJSONObject: req),
-              let json = String(data: data, encoding: .utf8) else {
+        guard let json = SlamConfig.encodeJSON(req) else {
             line = "error: could not encode catalog request"
             return
         }
@@ -170,8 +169,7 @@ final class RunModel: ObservableObject {
         ]
         let ext = SlamConfig.normalizeRerunUrl(externalViewerHost, suffix: "/proxy")
         if !ext.isEmpty { req["external_viewer_url"] = ext }
-        guard let data = try? JSONSerialization.data(withJSONObject: req),
-              let json = String(data: data, encoding: .utf8) else {
+        guard let json = SlamConfig.encodeJSON(req) else {
             motion.stop()
             running = false
             line = "error: could not encode live request"
@@ -190,7 +188,7 @@ final class RunModel: ObservableObject {
             let probe = IntrinsicsProbe()
             probe.run { [weak self] k in
                 _ = probe
-                guard let self else { return }
+                guard let self, self.running else { return }
                 if k == nil {
                     self.motion.stop()
                     _ = takeJSON(slam_live_stop())

@@ -50,7 +50,7 @@ final class Runner: ObservableObject {
         }
         if let p = launch.paceFps { request["pace_fps"] = p }
         if let n = launch.maxFrames { request["max_frames"] = n }
-        guard let data = try? JSONSerialization.data(withJSONObject: request), let json = String(data: data, encoding: .utf8) else { return }
+        guard let json = SlamConfig.encodeJSON(request) else { return }
         let thermalStart = Device.thermal()
         log("SLAMIOS start target=\(label) backend=\(launch.backend) threads=\(launch.threads.map(String.init) ?? "auto") pace=\(launch.paceFps.map { String($0) } ?? "max") metal_device=\"\(Device.gpuName())\" thermal=\(thermalStart)")
         running = true

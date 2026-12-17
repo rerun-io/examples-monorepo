@@ -6,10 +6,9 @@ import VideoToolbox
 /// OpenH264 decodes it), no B-frames (Rerun's VideoStream needs decode order = presentation order), a keyframe every
 /// second, parameter sets in front of each keyframe (Annex B).
 final class VideoEncoder {
+    private static let startCode: [UInt8] = [0, 0, 0, 1]
     private let stateLock = NSLock()
     private var session: VTCompressionSession?
-    private let queue = DispatchQueue(label: "slam-encoder")
-    private(set) var failures = 0
     /// Turns each frame upright before encoding (dataforge's upright rule); nil at q = 0.
     private var rotation: VTPixelRotationSession?
     private var pool: CVPixelBufferPool?
@@ -60,24 +59,19 @@ final class VideoEncoder {
             var turned: CVPixelBuffer?
             guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &turned) == kCVReturnSuccess, let turned,
                   VTPixelRotationSessionRotateImage(rotation, sensor, turned) == noErr else {
-                queue.async { [weak self] in self?.failures += 1 }
                 return
             }
             buffer = turned
         }
         let pts = CMTime(value: CMTimeValue((t * 1e9).rounded()), timescale: 1_000_000_000)
-        let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: pts, duration: .invalid,
-                                                     frameProperties: nil, infoFlagsOut: nil) { [weak self] status, _, sample in
-            guard status == noErr, let sample, let packet = VideoEncoder.annexB(sample) else {
-                self?.queue.async { self?.failures += 1 }
-                return
-            }
+        _ = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: pts, duration: .invalid,
+                                            frameProperties: nil, infoFlagsOut: nil) { status, _, sample in
+            guard status == noErr, let sample, let packet = VideoEncoder.annexB(sample) else { return }
             let tNs = Int64((CMSampleBufferGetPresentationTimeStamp(sample).seconds * 1e9).rounded())
             packet.data.withUnsafeBytes { raw in
                 slam_live_push_video(tNs, raw.bindMemory(to: UInt8.self).baseAddress, packet.data.count, packet.isKeyframe)
             }
         }
-        if status != noErr { queue.async { [weak self] in self?.failures += 1 } }
     }
 
     func finish() {
@@ -96,8 +90,11 @@ final class VideoEncoder {
     /// AVCC (4-byte lengths) to Annex B (start codes), with SPS and PPS in front of a keyframe.
     static func annexB(_ sample: CMSampleBuffer) -> (data: Data, isKeyframe: Bool)? {
         guard let block = CMSampleBufferGetDataBuffer(sample) else { return nil }
-        var out = Data()
-        let startCode: [UInt8] = [0, 0, 0, 1]
+        var length = 0
+        var pointer: UnsafeMutablePointer<CChar>?
+        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &pointer) == noErr,
+              let pointer else { return nil }
+        var out = Data(capacity: length + 64)
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
         let keyframe = !(attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false)
         if keyframe, let format = CMSampleBufferGetFormatDescription(sample) {
@@ -105,27 +102,23 @@ final class VideoEncoder {
             CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: 0, parameterSetPointerOut: nil,
                                                                parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil)
             for index in 0..<count {
-                var pointer: UnsafePointer<UInt8>?
+                var paramPtr: UnsafePointer<UInt8>?
                 var size = 0
-                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: index, parameterSetPointerOut: &pointer,
+                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: index, parameterSetPointerOut: &paramPtr,
                                                                       parameterSetSizeOut: &size, parameterSetCountOut: nil,
-                                                                      nalUnitHeaderLengthOut: nil) == noErr, let pointer {
-                    out.append(contentsOf: startCode)
-                    out.append(pointer, count: size)
+                                                                      nalUnitHeaderLengthOut: nil) == noErr, let paramPtr {
+                    out.append(contentsOf: Self.startCode)
+                    out.append(paramPtr, count: size)
                 }
             }
         }
-        var length = 0
-        var pointer: UnsafeMutablePointer<CChar>?
-        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &pointer) == noErr,
-              let pointer else { return nil }
         let bytes = UnsafeRawPointer(pointer).assumingMemoryBound(to: UInt8.self)
         var offset = 0
         while offset + 4 <= length {
             let nalLength = Int(bytes[offset]) << 24 | Int(bytes[offset + 1]) << 16 | Int(bytes[offset + 2]) << 8 | Int(bytes[offset + 3])
             offset += 4
             guard offset + nalLength <= length else { return nil }
-            out.append(contentsOf: startCode)
+            out.append(contentsOf: Self.startCode)
             out.append(bytes + offset, count: nalLength)
             offset += nalLength
         }

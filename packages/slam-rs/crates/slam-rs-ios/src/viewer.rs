@@ -209,14 +209,12 @@ fn run_visual_replay(
             });
         },
         |step| {
-            let mut logged_imu = false;
+            let imu_start = imu_cursor;
             while imu_cursor < imu_for_viz.len() && imu_for_viz[imu_cursor].0 <= step.t_ns {
-                if !logged_imu {
-                    let (t, gyro, accel) = imu_for_viz[imu_cursor];
-                    viz.imu(t, gyro, accel);
-                    logged_imu = true;
-                }
                 imu_cursor += 1;
+            }
+            if imu_cursor > imu_start {
+                viz.imu_batch(&imu_for_viz[imu_start..imu_cursor]);
             }
             if let Some(track) = &video_track {
                 while video_cursor < track.packets.len()
@@ -586,14 +584,17 @@ pub unsafe extern "C" fn slam_live_push_frame_nv12(
     let Some(run) = live() else {
         return false;
     };
-    if plane.is_null() || k.is_null() {
+    if plane.is_null() || k.is_null() || width == 0 || height == 0 || stride < width {
         return false;
     }
-    let plane = unsafe { std::slice::from_raw_parts(plane, stride * height) };
-    let uv = (!uv_plane.is_null() && uv_stride > 0 && height >= 2).then(|| {
-        let uv_slice = unsafe { std::slice::from_raw_parts(uv_plane, uv_stride * (height / 2)) };
-        (uv_slice, uv_stride)
-    });
+    let Some(plane_len) = stride.checked_mul(height) else {
+        return false;
+    };
+    let plane = unsafe { std::slice::from_raw_parts(plane, plane_len) };
+    let uv = (!uv_plane.is_null() && uv_stride >= width && height >= 2)
+        .then(|| uv_stride.checked_mul(height / 2))
+        .flatten()
+        .map(|uv_len| (unsafe { std::slice::from_raw_parts(uv_plane, uv_len) }, uv_stride));
     let k = unsafe { std::slice::from_raw_parts(k, 4) };
     let arkit = (!arkit_world_from_camera.is_null())
         .then(|| unsafe { std::ptr::read_unaligned(arkit_world_from_camera.cast::<[f32; 16]>()) });
