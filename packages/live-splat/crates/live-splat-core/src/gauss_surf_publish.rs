@@ -96,3 +96,96 @@ pub fn write_splat_layer(
     layer.finish()?;
     Ok(scene.num_splats())
 }
+
+mod grid;
+pub use grid::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CameraTag {
+    Wide,
+    Uw,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct RenderCamera {
+    pub stem: String,
+    pub camera: CameraTag,
+    pub timestamp_ns: i64,
+    pub w: u32,
+    pub h: u32,
+    pub fl_x: f64,
+    pub fl_y: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub transform_matrix: [[f32; 4]; 4],
+}
+
+impl RenderCamera {
+    pub fn rdf(&self) -> gsplat_core::Camera {
+        use gsplat_core::glam::{Affine3A, Mat4, UVec2, Vec2};
+        let pose = Mat4::from_cols_array_2d(&self.transform_matrix).transpose();
+        let fov = |pixels: u32, f: f64| 2. * (pixels as f64 / (2. * f)).atan();
+        let mut cam = gsplat_core::Camera::from_view(
+            Affine3A::from_mat4(pose),
+            fov(self.h, self.fl_y),
+            UVec2::new(self.w, self.h),
+        );
+        cam.fov_x = fov(self.w, self.fl_x);
+        cam.center_uv = Vec2::new(self.cx as f32, self.cy as f32) / cam.size.as_vec2();
+        cam
+    }
+}
+
+pub fn load_render_cameras(path: &Path) -> Result<Vec<RenderCamera>> {
+    #[derive(Deserialize)]
+    struct Counts {
+        wide: usize,
+        uw: usize,
+        total: usize,
+    }
+    #[derive(Deserialize)]
+    struct Manifest {
+        schema_version: u32,
+        camera_model: String,
+        frames: Vec<RenderCamera>,
+        counts: Counts,
+    }
+    let m: Manifest = serde_json::from_slice(&std::fs::read(path)?)?;
+    ensure!(
+        m.schema_version == 1 && m.camera_model == "OPENCV",
+        "unsupported camera manifest"
+    );
+    let wide = m
+        .frames
+        .iter()
+        .filter(|c| c.camera == CameraTag::Wide)
+        .count();
+    ensure!(
+        m.counts.total == m.frames.len()
+            && m.counts.wide == wide
+            && m.counts.uw == m.frames.len() - wide,
+        "wrong manifest counts"
+    );
+    let mut stems = HashSet::new();
+    let mut keys = HashSet::new();
+    for c in &m.frames {
+        ensure!(
+            stems.insert(&c.stem) && keys.insert((c.camera, c.timestamp_ns)),
+            "duplicate frame {}",
+            c.stem
+        );
+        ensure!(
+            c.w > 0
+                && c.h > 0
+                && c.fl_x > 0.
+                && c.fl_y > 0.
+                && c.transform_matrix.iter().flatten().all(|x| x.is_finite()),
+            "invalid camera {}",
+            c.stem
+        );
+    }
+    Ok(m.frames)
+}
