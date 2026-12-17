@@ -171,3 +171,26 @@ def test_rrd_stereo_pairs_stream_past_a_dropped_frame(monkeypatch: pytest.Monkey
     assert first.timestamp_ns == 2000
     np.testing.assert_array_equal(first.left, np.full((2, 4), 2, dtype=np.uint8))
     np.testing.assert_array_equal(first.right, np.full((2, 4), 3, dtype=np.uint8))
+
+
+def test_write_x5_stream_reads_the_rrd_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Calibration and luma pairs come from a single pass over the recording."""
+    calib: RectifiedStereoCalib = RectifiedStereoCalib(width=4, height=2, fx=207.5, fy=207.5, cx=2.0, cy=1.0, baseline_m=0.07)
+    pairs: list[StereoLumaPair] = [
+        StereoLumaPair(timestamp_ns=1000 * (i + 1), left=np.full((2, 4), i, np.uint8), right=np.full((2, 4), 9 - i, np.uint8)) for i in range(3)
+    ]
+    rrd_path: Path = tmp_path / "once.rrd"
+    write_stereo_luma_rrd(rrd_path, calib, pairs)
+
+    opened: list[Path] = []
+    real_reader: type[rc.RrdReader] = rc.RrdReader
+
+    def counting_reader(path: Path) -> rc.RrdReader:
+        opened.append(path)
+        return real_reader(path)
+
+    monkeypatch.setattr(rrd_stream.rc, "RrdReader", counting_reader)
+    buf: io.BytesIO = io.BytesIO()
+    assert write_x5_stream(rrd_path, buf) == 3
+    assert opened == [rrd_path]
+    assert buf.getvalue().startswith(pack_x5_calib(read_rrd_calib(rrd_path)))

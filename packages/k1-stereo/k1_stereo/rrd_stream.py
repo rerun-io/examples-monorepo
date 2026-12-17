@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import heapq
 import io
+import itertools
 import struct
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -16,13 +17,14 @@ import rerun.chunk as rc
 from jaxtyping import Bool, Float32, Int, Int64, UInt8
 
 from k1_stereo.calib import (
+    CALIB_ENTITY_PATHS,
     CAM0_LUMA_PATH,
     CAM0_NODE_PATH,
     CAM0_PINHOLE_PATH,
     CAM1_LUMA_PATH,
     CAM1_NODE_PATH,
     RectifiedStereoCalib,
-    read_rrd_calib,
+    RrdCalibParts,
 )
 
 X5_CALIB_MAGIC: int = 0xCA11B42E
@@ -100,6 +102,29 @@ def _extract_luma_rows(chunk: rc.Chunk, width: int, height: int) -> list[tuple[i
     return rows
 
 
+_LUMA_PATHS: tuple[str, str] = (CAM0_LUMA_PATH, CAM1_LUMA_PATH)
+
+
+def open_rrd_stereo(path: Path, *, max_pairs: int | None = None) -> tuple[RectifiedStereoCalib, Iterator[StereoLumaPair]]:
+    """Read the calibration and stream timestamp-matched stereo luma pairs in one pass over an ``.rrd``.
+
+    The static calibration chunks of an ``exoego:v2`` recording come first; luma chunks that arrive before
+    the calibration is complete are held until it is.
+    """
+    chunks: Iterator[rc.Chunk] = iter(rc.RrdReader(path).stream().filter(content=[*CALIB_ENTITY_PATHS, *_LUMA_PATHS]))
+    parts: RrdCalibParts = RrdCalibParts()
+    held: list[rc.Chunk] = []
+    for chunk in chunks:
+        if chunk.is_static:
+            parts.add(chunk)
+        else:
+            held.append(chunk)
+        if parts.complete:
+            break
+    calib: RectifiedStereoCalib = parts.finish(path)
+    return calib, _pair_luma_chunks(itertools.chain(held, chunks), calib, max_pairs)
+
+
 def iter_rrd_stereo_pairs(
     path: Path,
     calib: RectifiedStereoCalib | None = None,
@@ -107,7 +132,13 @@ def iter_rrd_stereo_pairs(
     max_pairs: int | None = None,
 ) -> Iterator[StereoLumaPair]:
     """Stream timestamp-matched stereo luma pairs from an ``exoego:v2`` ``.rrd`` via ``rerun.chunk.RrdReader``."""
-    resolved_calib: RectifiedStereoCalib = calib if calib is not None else read_rrd_calib(path)
+    if calib is None:
+        return open_rrd_stereo(path, max_pairs=max_pairs)[1]
+    return _pair_luma_chunks(rc.RrdReader(path).stream().filter(content=list(_LUMA_PATHS), is_static=False), calib, max_pairs)
+
+
+def _pair_luma_chunks(chunks: Iterable[rc.Chunk], calib: RectifiedStereoCalib, max_pairs: int | None) -> Iterator[StereoLumaPair]:
+    """Match left and right luma rows by ``robot_time``; non-luma and static chunks are skipped."""
     if max_pairs is not None and max_pairs <= 0:
         return
 
@@ -127,13 +158,11 @@ def iter_rrd_stereo_pairs(
         emitted += 1
         return StereoLumaPair(timestamp_ns=t_ns, left=left_img, right=right_img)
 
-    stream: rc.LazyChunkStream = rc.RrdReader(path).stream().filter(
-        content=[CAM0_LUMA_PATH, CAM1_LUMA_PATH],
-        is_static=False,
-    )
-    for chunk in stream:
+    for chunk in chunks:
+        if chunk.is_static or chunk.entity_path not in _LUMA_PATHS:
+            continue
         side: int = 0 if chunk.entity_path == CAM0_LUMA_PATH else 1
-        for t_ns, frame in _extract_luma_rows(chunk, resolved_calib.width, resolved_calib.height):
+        for t_ns, frame in _extract_luma_rows(chunk, calib.width, calib.height):
             newest_t: int | None = newest[side]
             newest[side] = t_ns if newest_t is None else max(newest_t, t_ns)
             mate: UInt8[np.ndarray, "h w"] | None = pending[1 - side].pop(t_ns, None)
@@ -168,12 +197,12 @@ def write_x5_stream(path: Path, out: io.BufferedIOBase | io.RawIOBase | BinaryIO
     Returns the number of stereo pairs written. Stops cleanly on ``BrokenPipeError``
     when the downstream consumer exits early (for example via ``--max-frames``).
     """
-    calib: RectifiedStereoCalib = read_rrd_calib(path)
+    calib, pairs = open_rrd_stereo(path, max_pairs=max_pairs)
     frame_bytes: int = calib.width * calib.height
     count: int = 0
     try:
         out.write(pack_x5_calib(calib))
-        for frame_id, pair in enumerate(iter_rrd_stereo_pairs(path, calib, max_pairs=max_pairs)):
+        for frame_id, pair in enumerate(pairs):
             if pair.timestamp_ns <= 0:
                 raise ValueError(f"{path}: expected positive robot_time timestamp, got {pair.timestamp_ns}")
             out.write(pack_x5_frame_header(0, frame_id, pair.timestamp_ns, calib.width, calib.height, frame_bytes))

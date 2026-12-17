@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
+import rerun.chunk as rc
 from jaxtyping import Float32
 from serde import serde
 
@@ -82,8 +83,6 @@ CAM1_LUMA_PATH: str = "/world/rig_00/cam_01/pinhole/luma"
 
 
 def _first_float_vec(rb: pa.RecordBatch, key: str) -> list[float] | None:
-    import rerun.chunk as rc
-
     if key not in rb.schema.names or rb.num_rows == 0:
         return None
     arr: pa.Array | None = rc.Selector(".[0]?").execute(rb[key])
@@ -93,6 +92,59 @@ def _first_float_vec(rb: pa.RecordBatch, key: str) -> list[float] | None:
     if isinstance(vec, list):
         return [float(x) for x in vec]
     return None
+
+
+CALIB_ENTITY_PATHS: tuple[str, ...] = (CAM0_PINHOLE_PATH, CAM0_NODE_PATH, CAM1_NODE_PATH)
+"""Static entities that carry the rectified stereo calibration."""
+
+
+@dataclass(slots=True)
+class RrdCalibParts:
+    """Rectified stereo calibration collected from the static chunks of an ``exoego:v2`` recording."""
+
+    k_mat: list[float] | None = None
+    """Column-major ``Pinhole:image_from_camera`` of the left camera."""
+    resolution: list[float] | None = None
+    """Left ``Pinhole:resolution`` (width, height)."""
+    cam0_t: list[float] | None = None
+    """``cam_00`` translation in the rig."""
+    cam1_t: list[float] | None = None
+    """``cam_01`` translation in the rig."""
+
+    def add(self, chunk: rc.Chunk) -> None:
+        """Take the calibration fields a static chunk carries; other chunks are ignored."""
+        if not chunk.is_static or chunk.entity_path not in CALIB_ENTITY_PATHS:
+            return
+        rb: pa.RecordBatch = chunk.to_record_batch()
+        ep: str = chunk.entity_path
+        if ep == CAM0_PINHOLE_PATH:
+            self.k_mat = _first_float_vec(rb, "Pinhole:image_from_camera") or self.k_mat
+            self.resolution = _first_float_vec(rb, "Pinhole:resolution") or self.resolution
+        elif ep == CAM0_NODE_PATH:
+            self.cam0_t = _first_float_vec(rb, "Transform3D:translation") or self.cam0_t
+        else:
+            self.cam1_t = _first_float_vec(rb, "Transform3D:translation") or self.cam1_t
+
+    @property
+    def complete(self) -> bool:
+        """Whether every calibration field has been seen."""
+        return None not in (self.k_mat, self.resolution, self.cam0_t, self.cam1_t)
+
+    def finish(self, source: Path) -> RectifiedStereoCalib:
+        """Build the calibration, naming ``source`` when a field is missing."""
+        k_mat, resolution, cam0_t, cam1_t = self.k_mat, self.resolution, self.cam0_t, self.cam1_t
+        if k_mat is None or resolution is None or cam0_t is None or cam1_t is None:
+            raise ValueError(f"{source}: missing static Pinhole or cam_00/cam_01 Transform3D calibration")
+        # Column-major Mat3x3: [fx, 0, 0, 0, fy, 0, cx, cy, 1].
+        return RectifiedStereoCalib(
+            width=round(resolution[0]),
+            height=round(resolution[1]),
+            fx=k_mat[0],
+            fy=k_mat[4],
+            cx=k_mat[6],
+            cy=k_mat[7],
+            baseline_m=math.dist(cam0_t, cam1_t),
+        )
 
 
 def read_rrd_calib(path: Path) -> RectifiedStereoCalib:
@@ -106,43 +158,13 @@ def read_rrd_calib(path: Path) -> RectifiedStereoCalib:
     Raises:
         ValueError: If the file cannot be read as an ``.rrd`` or lacks required calibration.
     """
-    import rerun.chunk as rc
-
-    k_mat: list[float] | None = None
-    resolution: list[float] | None = None
-    cam0_t: list[float] | None = None
-    cam1_t: list[float] | None = None
+    parts: RrdCalibParts = RrdCalibParts()
     try:
-        static_stream: rc.LazyChunkStream = rc.RrdReader(path).stream().filter(
-            content=[CAM0_PINHOLE_PATH, CAM0_NODE_PATH, CAM1_NODE_PATH],
-            is_static=True,
-        )
-        for chunk in static_stream:
-            rb: pa.RecordBatch = chunk.to_record_batch()
-            ep: str = chunk.entity_path
-            if ep == CAM0_PINHOLE_PATH:
-                k_mat = _first_float_vec(rb, "Pinhole:image_from_camera") or k_mat
-                resolution = _first_float_vec(rb, "Pinhole:resolution") or resolution
-            elif ep == CAM0_NODE_PATH:
-                cam0_t = _first_float_vec(rb, "Transform3D:translation") or cam0_t
-            elif ep == CAM1_NODE_PATH:
-                cam1_t = _first_float_vec(rb, "Transform3D:translation") or cam1_t
+        for chunk in rc.RrdReader(path).stream().filter(content=list(CALIB_ENTITY_PATHS), is_static=True):
+            parts.add(chunk)
     except Exception as exc:
         raise ValueError(f"{path}: failed to read RRD calibration: {exc}") from exc
-
-    if k_mat is None or resolution is None or cam0_t is None or cam1_t is None:
-        raise ValueError(f"{path}: missing static Pinhole or cam_00/cam_01 Transform3D calibration")
-    baseline_m: float = math.dist(cam0_t, cam1_t)
-    # Column-major Mat3x3: [fx, 0, 0, 0, fy, 0, cx, cy, 1].
-    return RectifiedStereoCalib(
-        width=round(resolution[0]),
-        height=round(resolution[1]),
-        fx=k_mat[0],
-        fy=k_mat[4],
-        cx=k_mat[6],
-        cy=k_mat[7],
-        baseline_m=baseline_m,
-    )
+    return parts.finish(path)
 
 
 @serde(deny_unknown_fields=True)
