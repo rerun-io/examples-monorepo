@@ -254,7 +254,6 @@ fn run_visual_replay(
                 track_ms: step.track_ms,
                 world_from_rig: step.pose,
                 vio: step.vio,
-                has_video: video_track.is_some(),
                 track_scale,
             }) {
                 log_error = Some(err);

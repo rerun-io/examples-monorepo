@@ -14,8 +14,6 @@ use slam_rs::viz_colors::{
 };
 use std::path::Path;
 
-/// Fallback image stride when replaying raw-pixel clips without a compressed `VideoStream`.
-const IMAGE_EVERY: usize = 2;
 /// Trajectory strip and accumulated 3D map landmarks refresh every 10 frames.
 const MAP_EVERY: usize = 10;
 /// Cap accumulated map landmarks so long runs stay bounded in memory.
@@ -24,7 +22,6 @@ const MAX_MAP_LANDMARKS: usize = 8_000;
 pub mod paths {
     pub use crate::layers::{CAMERA, PINHOLE, RIG, TIMELINE, TRACKS, VIDEO};
     pub const WORLD: &str = "/world";
-    pub const IMAGE: &str = "/world/rig_00/cam_00/pinhole/image";
     pub const GYRO: &str = "/world/rig_00/imu_00/gyro";
     pub const ACCEL: &str = "/world/rig_00/imu_00/accel";
     pub const SLAM_TRAJECTORY: &str = "/world/runs/slam_rs/trajectory";
@@ -117,8 +114,6 @@ pub struct FrameEvent<'a> {
     pub track_ms: f64,
     pub world_from_rig: Option<(i64, [f64; 7])>,
     pub vio: &'a Vio<f32>,
-    /// True when the original compressed `VideoStream` is forwarded on `paths::VIDEO` (no raw `Image` logged).
-    pub has_video: bool,
     /// Scale from SLAM luma coordinates to the viewer's pinhole/video pixel coordinates.
     pub track_scale: f32,
 }
@@ -310,44 +305,34 @@ impl Viz {
             .cameras
             .first()
             .map(|kpts| self.obs_colors.observe_flow_camera(kpts, &color_img, [1.0, 1.0]));
-        if !event.has_video && event.index.is_multiple_of(IMAGE_EVERY) {
+        let scale = event.track_scale;
+        let tracks = event
+            .vio
+            .frontend()
+            .frame()
+            .cameras
+            .first()
+            .map(|keypoints| {
+                (0..keypoints.ids.len())
+                    .map(|slot| {
+                        let warp: [f32; 6] = keypoints.transforms.coefficients(slot);
+                        if (scale - 1.0).abs() < 1e-6 {
+                            [warp[4], warp[5]]
+                        } else {
+                            [(warp[4] + 0.5) * scale - 0.5, (warp[5] + 0.5) * scale - 0.5]
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            });
+        if let (Some(points), Some(colors)) = (tracks, track_colors) {
             self.rec
                 .log(
-                    paths::IMAGE,
-                    &rerun::Image::from_l8(event.gray.to_vec(), [w as u32, h as u32]),
+                    paths::TRACKS,
+                    &rerun::Points2D::new(points)
+                        .with_radii([rerun::Radius::new_ui_points(KEYPOINT_RADIUS_UI_POINTS)])
+                        .with_colors(colors),
                 )
                 .map_err(fail)?;
-        }
-        if event.has_video || event.index.is_multiple_of(IMAGE_EVERY) {
-            let scale = event.track_scale;
-            let tracks = event
-                .vio
-                .frontend()
-                .frame()
-                .cameras
-                .first()
-                .map(|keypoints| {
-                    (0..keypoints.ids.len())
-                        .map(|slot| {
-                            let warp: [f32; 6] = keypoints.transforms.coefficients(slot);
-                            if (scale - 1.0).abs() < 1e-6 {
-                                [warp[4], warp[5]]
-                            } else {
-                                [(warp[4] + 0.5) * scale - 0.5, (warp[5] + 0.5) * scale - 0.5]
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                });
-            if let (Some(points), Some(colors)) = (tracks, track_colors) {
-                self.rec
-                    .log(
-                        paths::TRACKS,
-                        &rerun::Points2D::new(points)
-                            .with_radii([rerun::Radius::new_ui_points(KEYPOINT_RADIUS_UI_POINTS)])
-                            .with_colors(colors),
-                    )
-                    .map_err(fail)?;
-            }
         }
         if event.index.is_multiple_of(MAP_EVERY) {
             if self.trajectory.len() >= 2 {
@@ -501,7 +486,7 @@ mod tests {
                 let entity = chunk.entity_path().to_string();
                 if entity == paths::VIDEO {
                     video_chunks += 1;
-                } else if entity == paths::IMAGE {
+                } else if entity.ends_with("/image") {
                     image_chunks += 1;
                 }
             }
