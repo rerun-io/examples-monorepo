@@ -5,6 +5,7 @@ import time
 import numpy as np
 import torch
 from torchmetrics.functional.image import structural_similarity_index_measure
+from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
 
 from gauss_surf.contracts import RENDER_BACKGROUND
 from gauss_surf.train_gsplat.cache import GpuTrainingCache, TrainingCamera
@@ -24,6 +25,8 @@ def evaluate_holdout(
     background_3: torch.Tensor = torch.tensor(RENDER_BACKGROUND, dtype=torch.float32, device=device)
     psnr_values: list[float] = []
     ssim_values: list[float] = []
+    lpips_values: list[float] = []
+    lpips_metric = LearnedPerceptualImagePatchSimilarity(net_type="alex", normalize=True).to(device)
     started_at: float = time.perf_counter()
     with torch.inference_mode():
         for index, camera in enumerate(holdouts):
@@ -40,11 +43,13 @@ def evaluate_holdout(
                 raise RuntimeError("SSIM metric unexpectedly returned a full image")
             ssim: torch.Tensor = ssim_value
             ssim_values.append(float(ssim.item()))
+            lpips_values.append(float(lpips_metric(output.rgb_hw3.permute(2, 0, 1).unsqueeze(0).clamp(0.0, 1.0), target.permute(2, 0, 1).unsqueeze(0)).item()))
             if (index + 1) % 10 == 0 or index + 1 == len(holdouts):
                 print(f"evaluated {index + 1}/{len(holdouts)} holdout frames", flush=True)
     torch.cuda.synchronize(device)
     return {
         "psnr": float(np.mean(psnr_values)),
         "ssim": float(np.mean(ssim_values)),
+        "lpips": float(np.mean(lpips_values)),
         "wall_seconds": time.perf_counter() - started_at,
     }
