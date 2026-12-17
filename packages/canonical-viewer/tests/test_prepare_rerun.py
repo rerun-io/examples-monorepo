@@ -11,7 +11,12 @@ from canonical_viewer.apis.prepare_rerun import (
     PATCHED_CRATES,
     RERUN_PATCHES,
     RERUN_TAG,
+    SDK_PATCHES,
+    PrepareRerunConfig,
     prepare_tree,
+)
+from canonical_viewer.apis.prepare_rerun import (
+    main as prepare_main,
 )
 
 
@@ -80,3 +85,15 @@ def test_patches_over_100_added_lines_are_approved() -> None:
         assert added <= 100 or patch in APPROVED_LARGE_PATCHES, (
             f"{patch} adds {added} lines: a hook, build fix or dependency swap, or an approved exception"
         )
+
+
+def test_sdk_patch_set_prepares_only_rerun_with_sdk_patches(tmp_path: Path, monkeypatch) -> None:
+    calls: list[tuple[Path, list[Path]]] = []
+
+    def fake_prepare_tree(destination: Path, archive, *, source_id: str, patches: list[Path]) -> bool:
+        calls.append((destination, patches))
+        return True
+
+    monkeypatch.setattr("canonical_viewer.apis.prepare_rerun.prepare_tree", fake_prepare_tree)
+    prepare_main(PrepareRerunConfig(target_dir=tmp_path, patch_set="sdk"))
+    assert calls == [(tmp_path / "patch" / f"rerun-{RERUN_TAG}", [PACKAGE_DIR / p for p in SDK_PATCHES])]

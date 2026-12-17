@@ -13,16 +13,20 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import Literal
 
 from canonical_viewer import PACKAGE_DIR
 
 RERUN_URL, RERUN_COMMIT = "https://github.com/rerun-io/rerun", "cbc4c16f4af28891557a228e0148ec82b38386c0"
 RERUN_TAG: str = "0.46.1"
+PROXY_SLOW_READER_PATCH: str = "patches/rerun-0.46.1-proxy-slow-reader.patch"
+SDK_PATCHES: tuple[str, ...] = (PROXY_SLOW_READER_PATCH,)
 RERUN_PATCHES: tuple[str, ...] = (
     "patches/re_viewer-0.46.1-extension-hooks.patch",
     "patches/re_renderer-0.46.1-remapped-shader-path.patch",  # kache remaps crate root to /proc/self/cwd
     "patches/re_renderer-0.46.1-webkit-webgpu.patch",  # iPadOS/iOS WebKit WebGPU for gsplat compute kernels
-    "patches/rerun-0.46.1-proxy-slow-reader.patch",  # stalled live-proxy reader skips oldest messages instead of blocking
+    "patches/re_renderer-0.46.1-zero-copy-video-frame.patch",  # WebGPU importExternalTexture avoids WebKit's blocking 3 ms video copy
+    PROXY_SLOW_READER_PATCH,  # stalled live-proxy reader skips oldest messages instead of blocking
     "patches/re_chunk_store-0.46.1-time-index-inline-ids.patch",  # catalog index memory: inline single chunk id
     "patches/rerun-0.46.1-footer-manifest-compact.patch",  # catalog index memory: compact footer manifest
     "patches/re_log_encoding-0.46.1-shared-schema-fields.patch",  # catalog index memory: share equal schema Arrow fields
@@ -50,6 +54,11 @@ PATCHED_CRATES: tuple[PatchedCrate, ...] = (
     PatchedCrate("wgpu", "30.0.0", "6d8f4bd44d92da5270f03409dba9f952dab24f128e05d6a554926101d1bf9114", "patches/wgpu-30.0.0-webgpu-subgroups.patch"),
     PatchedCrate("re_rav1d", "0.1.3", "e5eb64c43c68024d96d99d52ef0525030d17bdcc6a6b4ddba048ec8f713c91fc", "patches/re_rav1d-0.1.3-wasm-libc.patch"),
 )
+PatchSet = Literal["viewer", "sdk"]
+PATCH_SETS: dict[PatchSet, tuple[tuple[str, ...], tuple[PatchedCrate, ...]]] = {
+    "viewer": (RERUN_PATCHES, PATCHED_CRATES),
+    "sdk": (SDK_PATCHES, ()),
+}
 
 
 def prepare_tree(destination: Path, archive: Callable[[], bytes], *, source_id: str, patches: list[Path]) -> bool:
@@ -110,12 +119,22 @@ def crate_archive(crate: PatchedCrate, cargo_home: Path) -> bytes:
 @dataclass
 class PrepareRerunConfig:
     cargo_home: Path = Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")))
+    """Cargo home whose git clones may already hold the tag's commit."""
     target_dir: Path = PACKAGE_DIR / "target"
+    """Directory that holds ``patch/`` (the paths a workspace's ``[patch]`` sections name)."""
+    patch_set: PatchSet = "viewer"
+    """Which named patch set to prepare: ``viewer`` (all viewer patches + patched crates) or ``sdk`` (SDK-only patches)."""
 
 
 def main(config: PrepareRerunConfig) -> None:
-    for dest, archive, source_id, patches in [
-        (config.target_dir / "patch" / f"rerun-{RERUN_TAG}", lambda: rerun_archive(config.cargo_home), RERUN_COMMIT, [PACKAGE_DIR / p for p in RERUN_PATCHES]),
-        *((config.target_dir / "patch" / f"{c.name}-{c.version}", partial(crate_archive, c, config.cargo_home), c.sha256, [PACKAGE_DIR / c.patch]) for c in PATCHED_CRATES),
-    ]:
+    rerun_patch_names, patched_crates = PATCH_SETS[config.patch_set]
+    rerun_patches: list[Path] = [PACKAGE_DIR / p for p in rerun_patch_names]
+    entries: list[tuple[Path, Callable[[], bytes], str, list[Path]]] = [
+        (config.target_dir / "patch" / f"rerun-{RERUN_TAG}", lambda: rerun_archive(config.cargo_home), RERUN_COMMIT, rerun_patches),
+        *(
+            (config.target_dir / "patch" / f"{c.name}-{c.version}", partial(crate_archive, c, config.cargo_home), c.sha256, [PACKAGE_DIR / c.patch])
+            for c in patched_crates
+        ),
+    ]
+    for dest, archive, source_id, patches in entries:
         print(f"{dest}: {'prepared' if prepare_tree(dest, archive, source_id=source_id, patches=patches) else 'unchanged'}")
