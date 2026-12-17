@@ -647,6 +647,9 @@ pub fn run_replay(
     let mut vio: Vio<f32> =
         Vio::with_backend(config, calibration, frontend_options, options.backend)
             .map_err(|error| format!("Vio: {error}"))?;
+    if init_gate.is_some_and(|g| g.is_enabled()) {
+        vio.enable_calm_init();
+    }
     if options.pace_fps.is_some() && options.backend == Backend::Gpu {
         vio.warm_up()
             .map_err(|error| format!("Vio warm_up: {error}"))?;

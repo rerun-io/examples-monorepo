@@ -230,11 +230,16 @@ impl InitGate {
         self.last_t_ns = None;
     }
 
+    /// Whether at least one stillness threshold is enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.max_gyro_rad_s.is_some() || self.max_accel_err_ms2.is_some()
+    }
+
     /// Whether initialization must be deferred (either an IMU sample in the current inter-frame
     /// window exceeded the stillness limits, or post-motion/post-reset stillness is shorter than
     /// `min_calm_ns`). Always resets the inter-frame window for the next frame.
     pub fn blocks(&mut self) -> bool {
-        let enabled = self.max_gyro_rad_s.is_some() || self.max_accel_err_ms2.is_some();
+        let enabled = self.is_enabled();
         let window_blocked = self.seen
             && self.is_sample_over_limit(self.window_max_gyro, self.window_max_accel_err);
         let span_blocked = enabled
@@ -300,7 +305,12 @@ impl<S: Scalar> GuardedVio<S> {
     }
 
     /// Attach an optional calm-IMU gate that defers initialization until the rig is still.
+    /// When at least one stillness threshold is active, also enables calm-window gravity
+    /// averaging and initial roll/pitch + accel-bias priors on the underlying [`Vio`].
     pub fn with_init_gate(mut self, gate: InitGate) -> Self {
+        if gate.is_enabled() {
+            self.vio.enable_calm_init();
+        }
         self.init_gate = Some(gate);
         self
     }

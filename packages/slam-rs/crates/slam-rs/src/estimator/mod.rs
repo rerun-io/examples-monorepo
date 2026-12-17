@@ -127,6 +127,16 @@ fn lm_converged<S: Scalar>(f_diff: S, step_norminf: S) -> bool {
 }
 
 /// `SqrtKeypointVioEstimator<Scalar>`.
+/// Pre-init accelerometer averaging span used by [`SqrtKeypointVio::enable_calm_init`].
+const CALM_INIT_ACCEL_WINDOW_NS: i64 = 200_000_000;
+/// Square-root roll/pitch prior weight (`sigma = 0.01 rad ≈ 0.57 deg`) on the initial state when
+/// initialized from a calm IMU window, preventing early unexcited BA solves from tilting gravity.
+const CALM_INIT_RP_SQRT_WEIGHT: f64 = 100.0;
+/// Minimum square-root accel-bias prior weight (`sigma = 0.01 m/s^2`) on the initial state when
+/// initialized from a calm IMU window, breaking the `(roll/pitch <-> accel_bias)` nullspace
+/// during footsteps or shocks before yaw rotation makes `ba` independently observable.
+const CALM_INIT_BA_SQRT_WEIGHT: f64 = 100.0;
+
 #[derive(Debug, Clone)]
 pub struct SqrtKeypointVio<S: Scalar> {
     /// The sliding window: `frame_states`, `frame_poses`, `lmdb` and the
@@ -196,6 +206,9 @@ pub struct SqrtKeypointVio<S: Scalar> {
     /// A first state solved elsewhere (the inertial bootstrap); `None` keeps
     /// the stereo start. See [`Self::with_initial_state`].
     initial_state: Option<InitialState<S>>,
+    /// Average pre-init accelerometer samples and softly anchor initial roll/pitch + accel bias
+    /// when an [`crate::live::InitGate`] confirms stillness before initialization.
+    calm_init: bool,
 
     /// `imu_data_queue`, unbounded here: Offline mode
     /// never drops a sample and never blocks (D17, D24).
@@ -420,6 +433,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             initial_bias_gyro: Vector3::zeros(),
             initial_bias_accel: Vector3::zeros(),
             initial_state: None,
+            calm_init: false,
             imu_queue: VecDeque::new(),
             pending: None,
             newest_imu_t_ns: None,
@@ -480,6 +494,30 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     /// Whether the window has a state (`initialized`).
     pub fn is_initialized(&self) -> bool {
         self.initialized
+    }
+
+    /// Stabilize gravity initialization after a verified calm IMU window: average pre-init
+    /// accelerometer samples over [`CALM_INIT_ACCEL_WINDOW_NS`] instead of trusting a single raw
+    /// sample, and add soft initial roll/pitch + accel-bias priors on state 0 so early BA solves
+    /// and footsteps before yaw excitation cannot drive the `(roll/pitch <-> accel_bias)`
+    /// nullspace.
+    pub fn enable_calm_init(&mut self) {
+        self.calm_init = true;
+        if !self.initialized {
+            let rp_sqrt: S = S::from_literal(CALM_INIT_RP_SQRT_WEIGHT);
+            let ba_sqrt: S = S::from_literal(CALM_INIT_BA_SQRT_WEIGHT);
+            if self.marg_data.h[(3, 3)] < rp_sqrt {
+                self.marg_data.h[(3, 3)] = rp_sqrt;
+            }
+            if self.marg_data.h[(4, 4)] < rp_sqrt {
+                self.marg_data.h[(4, 4)] = rp_sqrt;
+            }
+            for i in 0..3 {
+                if self.marg_data.h[(12 + i, 12 + i)] < ba_sqrt {
+                    self.marg_data.h[(12 + i, 12 + i)] = ba_sqrt;
+                }
+            }
+        }
     }
 
     /// `get_t_ns()`, the newest state's timestamp.
@@ -635,10 +673,26 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             // want one either — the coverage test above found a sample
             // strictly past the frameset and `push_imu` keeps the queue
             // ordered, so the skip stops on a sample at or after it.
+            let accel_win_start = frame.t_ns.saturating_sub(CALM_INIT_ACCEL_WINDOW_NS);
+            let mut accel_sum: Vector3<S> = Vector3::zeros();
+            let mut accel_count: usize = 0;
             let accel: Vector3<S> = loop {
                 match self.pending {
-                    Some((t_ns, _, accel)) if t_ns >= frame.t_ns => break accel,
-                    Some(_) => self.pending = self.pop_calibrated(),
+                    Some((t_ns, _, accel)) if t_ns >= frame.t_ns => {
+                        if self.calm_init && accel_count > 0 {
+                            accel_sum += accel;
+                            accel_count += 1;
+                            break accel_sum / S::from_literal(accel_count as f64);
+                        }
+                        break accel;
+                    }
+                    Some((t_ns, _, accel)) => {
+                        if self.calm_init && t_ns >= accel_win_start {
+                            accel_sum += accel;
+                            accel_count += 1;
+                        }
+                        self.pending = self.pop_calibrated();
+                    }
                     None => return Err(EstimatorError::ImuQueueRanDry { t_ns: frame.t_ns }),
                 }
             };
