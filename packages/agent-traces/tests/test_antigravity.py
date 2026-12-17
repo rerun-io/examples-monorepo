@@ -211,3 +211,36 @@ def test_summary_title_change_triggers_reconversion_and_cycles_fail(tmp_path: Pa
     write_summaries(home, [("cyc-a", "", "", "cyc-b"), ("cyc-b", "", "", "cyc-a")])
     disc = antigravity.discover(home)
     assert len(disc.failed) == 2
+
+
+def test_antigravity_lineage_properties_spawn_call_and_nested_depth(tmp_path: Path) -> None:
+    """Antigravity wires invoke_subagent conversationId -> spawn_call_id and nested parent depths."""
+    home: Path = tmp_path / "antigravity"
+    main: StepWriter = StepWriter(home, "conv-main")
+    main.add("USER_INPUT", source="USER_EXPLICIT", content="turn one")
+    main.add("PLANNER_RESPONSE", model="gemini-test", tool_calls=[{"name": "invoke_subagent", "args": {"Role": "Scout"}}])
+    main.add("GENERIC", content='Launched: {"conversationId": "conv-child"}', exit_code=0)
+    main.add("USER_INPUT", source="USER_EXPLICIT", content="turn two")
+    child: StepWriter = StepWriter(home, "conv-child", index=10)
+    child.add("USER_INPUT", source="USER_EXPLICIT", content="child task")
+    child.add("PLANNER_RESPONSE", model="gemini-test", tool_calls=[{"name": "invoke_subagent", "args": {"Role": "Helper"}}])
+    child.add("GENERIC", content='{"conversationId": "conv-grand"}', exit_code=0)
+    grand: StepWriter = StepWriter(home, "conv-grand", index=20)
+    grand.add("USER_INPUT", source="USER_EXPLICIT", content="grand task")
+    write_summaries(home, [
+        ("conv-main", "Main", orjson.dumps(["file:///work/repo"]).decode(), ""),
+        ("conv-child", "Child title", "", "conv-main"),
+        ("conv-grand", "Grand title", "", "conv-child"),
+    ])
+    session: events.Session = antigravity.discover(home).sessions[0].parse()
+    entities = read_entities(write_session_rrd(session, tmp_path / "agy-lineage.rrd").path)
+    agents = entities["/__properties/agents"]
+    assert agents["agent_id"].to_pylist() == [["conv-child", "conv-grand"]]
+    assert agents["parent_agent_id"].to_pylist() == [["", "conv-child"]]
+    assert agents["spawn_call_id"].to_pylist() == [["1.0", "11.0"]]
+    assert agents["description"].to_pylist() == [["Child title", "Grand title"]]
+    assert agents["relation"].to_pylist() == [["subagent", "subagent"]]
+    assert agents["depth"].to_pylist() == [[1, 2]]
+    first_turn: str = entities["/turns"]["turn_id"].to_pylist()[0][0]
+    assert agent_rows(entities["/conversation/user"], "conv-child")["turn_id"].to_pylist() == [[first_turn]]
+    assert agent_rows(entities["/conversation/user"], "conv-grand")["turn_id"].to_pylist() == [[first_turn]]

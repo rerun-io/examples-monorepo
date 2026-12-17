@@ -956,3 +956,45 @@ def test_one_thread_in_several_files_converts_the_longest_copy(rollout_builder: 
     assert "converted=1 skipped=2 failed=0" in output
     assert '"duplicate-thread":2' in output
     assert load_manifest(tmp_path / "out/codex/manifest.json").sessions["thread"].source_path == str(longest.resolve())
+
+
+def test_codex_lineage_properties_and_subagent_activity_spawn_call(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
+    """Codex SubAgentActivity links spawn_call_id and nested children populate /__properties/agents."""
+    home: Path = rollout_builder.path.parents[3]
+    rollout_builder.meta("main")
+    rollout_builder.add("event_msg", type="task_started", turn_id="t1")
+    rollout_builder.item("UserMessage", turn_id="t1", content=[{"type": "text", "text": "delegate"}])
+    rollout_builder.add("response_item", type="function_call", name="spawn_agent", call_id="call-spawn-1", arguments="{}")
+    rollout_builder.item("SubAgentActivity", turn_id="t1", id="act-1", call_id="call-spawn-1", agent_thread_id="child-1")
+    rollout_builder.add("event_msg", type="task_started", turn_id="t2")
+    rollout_builder.item("UserMessage", turn_id="t2", content=[{"type": "text", "text": "later"}])
+    child: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-child.jsonl", index=20)
+    child.meta("child-1", parent_thread_id="main", agent_role="researcher", agent_nickname="Scout")
+    child.item("AgentMessage", content=[{"type": "text", "text": "found"}])
+    grand: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-grand.jsonl", index=30)
+    grand.meta("grand-1", parent_thread_id="child-1", agent_role="worker", agent_nickname="Helper")
+    grand.item("AgentMessage", content=[{"type": "text", "text": "done"}])
+    entities = read_entities(write_session_rrd(parse_rollout(rollout_builder.path), tmp_path / "codex-lineage.rrd").path)
+    agents = entities["/__properties/agents"]
+    assert agents["agent_id"].to_pylist() == [["child-1", "grand-1"]]
+    assert agents["parent_agent_id"].to_pylist() == [["", "child-1"]]
+    assert agents["spawn_call_id"].to_pylist() == [["call-spawn-1", ""]]
+    assert agents["agent_type"].to_pylist() == [["researcher", "worker"]]
+    assert agents["description"].to_pylist() == [["Scout", "Helper"]]
+    assert agents["relation"].to_pylist() == [["subagent", "subagent"]]
+    assert agents["depth"].to_pylist() == [[1, 2]]
+    assert agent_rows(entities["/conversation/assistant"], "child-1")["turn_id"].to_pylist() == [["t1"]]
+    assert agent_rows(entities["/conversation/assistant"], "grand-1")["turn_id"].to_pylist() == [["t1"]]
+
+
+def test_codex_parent_cycle_reported_as_failed(tmp_path: Path) -> None:
+    """Cyclic Codex parent_thread_id links are reported in Discovery.failed."""
+    home: Path = tmp_path / ".codex"
+    first: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-a.jsonl")
+    first.meta("cyc-a", parent_thread_id="cyc-b")
+    second: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-b.jsonl")
+    second.meta("cyc-b", parent_thread_id="cyc-a")
+    disc = codex.discover(home)
+    assert disc.sessions == []
+    assert set(disc.failed) == {first.path.resolve(), second.path.resolve()}
+    assert all("parent cycle" in reason for reason in disc.failed.values())

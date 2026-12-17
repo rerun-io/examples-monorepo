@@ -584,3 +584,46 @@ def test_pluggable_session_link_source_attaches_cross_session_properties(tmp_pat
     assert convert_all_main(ConvertAllConfig(home=home, out=out_plain)).converted == 1
     plain_props = read_entities(out_plain / "claude/linked.rrd")["/__properties/session"]
     assert "orchestrator" not in plain_props.column_names
+
+
+def test_link_source_invalidates_manifest_and_applies_in_single_file_convert(tmp_path: Path) -> None:
+    """Adding or changing a session link triggers incremental reconversion and works in single-file convert."""
+    from agent_traces.apis.convert import Config as ConvertConfig
+    from agent_traces.apis.convert import main as convert_main
+    from agent_traces.links import SessionLink
+
+    home: Path = tmp_path / ".claude"
+    transcript: Path = home / "projects/one/linked.jsonl"
+    SessionBuilder(transcript).add("user", message={"content": "hello"})
+
+    class MutableLinkSource:
+        def __init__(self) -> None:
+            self.current: SessionLink | None = None
+
+        def lookup(self, agent: str, session_id: str) -> SessionLink | None:
+            return self.current if agent == "claude" and session_id == "linked" else None
+
+    source: MutableLinkSource = MutableLinkSource()
+    out: Path = tmp_path / "batch"
+    config: ConvertAllConfig = ConvertAllConfig(home=home, out=out)
+    # First conversion without link: no orchestrator property.
+    assert convert_all_main(config, link_source=source).converted == 1
+    assert "orchestrator" not in read_entities(out / "claude/linked.rrd")["/__properties/session"].column_names
+    # Link arrives later: fingerprint changes, triggering reconversion.
+    source.current = SessionLink(orchestrator="runner", orchestrator_agent_id="run-1", parent_session_id="parent-1")
+    assert convert_all_main(config, link_source=source).converted == 1
+    props = read_entities(out / "claude/linked.rrd")["/__properties/session"]
+    assert props["orchestrator"].to_pylist() == [["runner"]]
+    assert props["parent_session_id"].to_pylist() == [["parent-1"]]
+    # Unchanged link skips on the next run.
+    assert convert_all_main(config, link_source=source).converted == 0
+    # Updated link invalidates again.
+    source.current = SessionLink(orchestrator="runner", orchestrator_agent_id="run-1", parent_session_id="parent-2")
+    assert convert_all_main(config, link_source=source).converted == 1
+    assert read_entities(out / "claude/linked.rrd")["/__properties/session"]["parent_session_id"].to_pylist() == [["parent-2"]]
+    # Single-file convert applies links identically.
+    single_rrd: Path = tmp_path / "single.rrd"
+    assert convert_main(ConvertConfig(session=transcript, out=single_rrd), link_source=source).failed == 0
+    single_props = read_entities(single_rrd)["/__properties/session"]
+    assert single_props["orchestrator"].to_pylist() == [["runner"]]
+    assert single_props["parent_session_id"].to_pylist() == [["parent-2"]]
