@@ -426,6 +426,20 @@ enum Command {
         #[arg(long)]
         out_json: Option<PathBuf>,
     },
+    GaussSurfPublish {
+        #[arg(long)]
+        ply: PathBuf,
+        #[arg(long)]
+        cameras: PathBuf,
+        #[arg(long)]
+        video_id: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        reference: Vec<PathBuf>,
+        #[arg(long)]
+        raw: bool,
+    },
     SogExport {
         #[arg(long)]
         ply: PathBuf,
@@ -449,7 +463,6 @@ fn write_json(path: Option<&PathBuf>, value: &impl serde::Serialize) -> Result<(
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let device = brush_process::burn_init_setup().await;
     match cli.command {
         Command::Train {
             train,
@@ -459,6 +472,7 @@ async fn main() -> Result<()> {
             save_renders,
             out_json,
         } => {
+            let device = brush_process::burn_init_setup().await;
             let dataset = train
                 .dataset
                 .as_ref()
@@ -535,6 +549,7 @@ async fn main() -> Result<()> {
             downscale,
             force_pinhole,
         } => {
+            let device = brush_process::burn_init_setup().await;
             let cfg = train.to_config(true);
             let opts = LiveConfig {
                 rate_hz,
@@ -597,6 +612,7 @@ async fn main() -> Result<()> {
             save_renders,
             out_json,
         } => {
+            let device = brush_process::burn_init_setup().await;
             let m = DatasetManifest::load(&dataset)?;
             let eval = evaluate_frames(
                 &m.load_holdout(&dataset)?,
@@ -619,6 +635,7 @@ async fn main() -> Result<()> {
             ppisp_controller,
             out_json,
         } => {
+            let device = brush_process::burn_init_setup().await;
             let m = DatasetManifest::load(&dataset)?;
             let ppisp = if ppisp_full {
                 PpispConfig::full(ppisp_controller)
@@ -704,6 +721,27 @@ async fn main() -> Result<()> {
             .await?;
             write_json(out_json.as_ref(), &stats)?;
         }
+        Command::GaussSurfPublish {
+            ply,
+            cameras,
+            video_id,
+            output,
+            reference,
+            raw,
+        } => {
+            use live_splat_core::gauss_surf_publish::{References, load_render_cameras, publish};
+            let start = std::time::Instant::now();
+            let cameras = load_render_cameras(&cameras)?;
+            let msg =
+                brush_serde::import::load_splat_from_ply(tokio::fs::File::open(ply).await?, None)
+                    .await?;
+            let refs = References::load(&reference).await?;
+            let stats = publish(&output, &video_id, &msg.data, &cameras, refs, raw).await?;
+            write_json(
+                None,
+                &serde_json::json!({"total_seconds":start.elapsed().as_secs_f64(),"publication":stats}),
+            )?;
+        }
         Command::SogExport { ply, out_rrd } => {
             let msg =
                 brush_serde::import::load_splat_from_ply(tokio::fs::File::open(&ply).await?, None)
@@ -725,6 +763,29 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_gauss_surf_inputs() {
+        let cli = Cli::try_parse_from([
+            "live-splat",
+            "gauss-surf-publish",
+            "--video-id",
+            "v",
+            "--cameras",
+            "cameras_all.json",
+            "--ply",
+            "trained.ply",
+            "--output",
+            "/tmp/out",
+            "--reference",
+            "a.rrd",
+            "--reference",
+            "b.rrd",
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.command,Command::GaussSurfPublish{raw:false,reference,..} if reference.len()==2)
+        );
+    }
     use super::*;
 
     #[test]
