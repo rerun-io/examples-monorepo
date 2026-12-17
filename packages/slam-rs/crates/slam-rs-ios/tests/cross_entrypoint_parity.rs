@@ -1134,7 +1134,11 @@ mod rrd_parity {
         let jump = (first_standing.translation - last_lying.translation).norm();
         assert!(jump < 0.05, "re-anchor jump too large: {jump:.3} m");
         let up = last_standing.rotation * Vector3::z();
-        assert!(up.z > 0.995, "world +Z must stay upright after stand-up, got {up:?}");
+        let tilt_deg = up.z.clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(
+            up.z > 0.99985,
+            "world +Z must stay within 1 deg of vertical after stand-up (up={up:?}, tilt={tilt_deg:.4} deg)"
+        );
 
         // Also verify `InitGate` parity between `run_replay` and `GuardedVio::with_init_gate`.
         let gate = InitGate::new(gravity, 0.5, 0.8).with_min_calm_ns(250_000_000);
