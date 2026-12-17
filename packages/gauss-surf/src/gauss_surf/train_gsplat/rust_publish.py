@@ -15,8 +15,98 @@ from serde.json import from_json
 
 from gauss_surf.catalog import SegmentReader, register_layer
 from gauss_surf.contracts import SPLAT_DEPTH_LAYER, SPLAT_LAYER, SPLAT_TRIAGE_LAYER, CameraTag
-from gauss_surf.train_gsplat.layer_metrics import CameraSummary, MetricSummary, SplatTriageWriteStats, TriageWriteStats
-from gauss_surf.train_gsplat.publish import PublishStats
+
+
+@dataclass(frozen=True, slots=True)
+class CameraSummary:
+    """Coverage and depth-error summary for one camera."""
+
+    camera: CameraTag
+    """Wide or rectified-ultrawide camera tag."""
+    frame_count: int
+    """Number of full-grid product frames encoded."""
+    compared_frames: int
+    """Number of frames with an exact provenance-depth reference."""
+    coverage_min: float
+    """Minimum per-frame splat valid-pixel fraction."""
+    coverage_mean: float
+    """Mean per-frame splat valid-pixel fraction."""
+    coverage_max: float
+    """Maximum per-frame splat valid-pixel fraction."""
+    joint_valid_fraction: float
+    """Joint-valid splat/reference pixels divided by all compared pixels."""
+    joint_valid_pixels: int
+    """Number of jointly valid pixels contributing to MAE."""
+    total_pixels: int
+    """Total splat pixels considered for joint coverage."""
+    mae_m: float
+    """Mean absolute z-depth error over jointly valid pixels, in metres."""
+    resized_reference_frames: int
+    """Reference frames resized by nearest-neighbor sampling to splat resolution."""
+
+
+@dataclass(frozen=True, slots=True)
+class MetricSummary:
+    """Distribution of per-frame means for one error signal."""
+
+    mean: float
+    """Mean of finite per-frame means."""
+    minimum: float
+    """Minimum finite per-frame mean."""
+    maximum: float
+    """Maximum finite per-frame mean."""
+
+
+@dataclass(frozen=True, slots=True)
+class TriageWriteStats:
+    """Product and diagnostic counts plus chosen-frame error summaries."""
+
+    product_frames: int
+    """Number of full-grid splat RGB and normal frames written."""
+    diagnostic_frames: int
+    """Number of chosen-frame error-map rows written."""
+    rgb: MetricSummary
+    """Per-frame mean RGB-error distribution on chosen frames."""
+    depth: MetricSummary
+    """Per-frame mean depth-error distribution on chosen frames."""
+    normal: MetricSummary
+    """Per-frame mean normal-error distribution on chosen frames."""
+
+
+@dataclass(frozen=True, slots=True)
+class SplatTriageWriteStats:
+    """Wide-normal and ultrawide triage counts from one recording write."""
+
+    wide_normal_frames: int
+    """Number of full-grid wide splat-normal frames written."""
+    ultrawide: TriageWriteStats
+    """Ultrawide product and chosen-diagnostic statistics."""
+
+
+@dataclass(frozen=True, slots=True)
+class PublishStats:
+    """Publication render, metric, recording, and registration outcomes."""
+
+    wall_seconds: float
+    """Complete Rust publication wall time, including RRD writes."""
+    render_wall_seconds: float
+    """Accumulated GPU render and readback time."""
+    frame_count: int
+    """Number of full-grid cameras rendered."""
+    frames_per_second: float
+    """Full-grid product count divided by total publication wall time."""
+    gaussian_count: int
+    """Opacity-filtered Gaussian count written to the SOG splat layer."""
+    d2h_transfers: dict[str, int]
+    """Readback frame counts by product signal."""
+    wide_depth: CameraSummary
+    """Wide plane-depth coverage and PromptDA comparison."""
+    ultrawide_depth: CameraSummary
+    """Ultrawide plane-depth coverage and mesh-depth comparison."""
+    triage: SplatTriageWriteStats
+    """Wide-normal counts plus ultrawide fit-error summaries."""
+    rrd_paths: dict[str, str]
+    """Published layer names mapped to local RRD paths."""
 
 
 @serde(deny_unknown_fields=True)

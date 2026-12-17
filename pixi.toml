@@ -3456,20 +3456,22 @@ env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
 description = "Reseed one dataforge ARKitScenes segment (--video-id arkitscenes__<id> --dataset-root <dataforge output root>) on the development catalog"
 
 [feature.gauss-surf.tasks.gauss-surf-train-gsplat]
+depends-on = ["gauss-surf-build-publisher"]
 cmd = "python tools/apps/train_gsplat.py"
 cwd = "packages/gauss-surf"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Train the direct gsplat recipe and fused-publish all three splat layers"
+description = "Train the direct gsplat recipe and publish all three splat layers via Rust SOG v2"
 
 [tasks.gauss-surf-segment-pipeline]
 args = ["video_id", "dataset_name", "timestamp"]
 depends-on = [
+    { task = "gauss-surf-build-publisher", environment = "gauss-surf" },
     { task = "gauss-surf-frame-selection", environment = "gauss-surf", args = ["--video-id", "{{ video_id }}", "--dataset-name", "{{ dataset_name }}"] },
     { task = "gauss-surf-moge-normals", environment = "gauss-surf", args = ["--video-id", "{{ video_id }}", "--dataset-name", "{{ dataset_name }}"] },
     { task = "gauss-surf-ultrawide-signals", environment = "gauss-surf", args = ["--video-id", "{{ video_id }}", "--dataset-name", "{{ dataset_name }}"] },
     { task = "gauss-surf-train-gsplat", environment = "gauss-surf", args = ["--video-id", "{{ video_id }}", "--dataset-name", "{{ dataset_name }}", "--timestamp", "{{ timestamp }}"] },
 ]
-description = "Run signal preparation, two-call gsplat training, and fused in-process publication"
+description = "Run signal preparation, two-call gsplat training, and Rust SOG v2 publication"
 
 # ════════════════════════════════════════════════════════════════════════════
 # pose-app — unified SAM3 + 2D pose Gradio playground

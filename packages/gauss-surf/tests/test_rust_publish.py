@@ -1,18 +1,24 @@
-"""Unit tests for the Rust SOG v2 publisher adapter and loud-failure binary resolution."""
+"""Unit and Rust-vs-fixture tests for the Rust SOG v2 publisher adapter."""
 
 from __future__ import annotations
 
 import json
 import math
 import stat
+import struct
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from gauss_surf.contracts import SPLAT_DEPTH_LAYER, SPLAT_LAYER, SPLAT_TRIAGE_LAYER
-from gauss_surf.train_gsplat.publish import PublishStats
-from gauss_surf.train_gsplat.rust_publish import find_live_splat_binary, parse_rust_publish_output, publish_via_rust
+from gauss_surf.train_gsplat.rust_publish import (
+    PublishStats,
+    find_live_splat_binary,
+    parse_rust_publish_output,
+    publish_via_rust,
+)
 
 SAMPLE_PAYLOAD: dict[str, object] = {
     "total_seconds": 6.42,
@@ -58,6 +64,28 @@ SAMPLE_PAYLOAD: dict[str, object] = {
 }
 
 
+def _write_fake_publisher(tmp_path: Path, args_log: Path) -> Path:
+    fake_bin: Path = tmp_path / "fake-live-splat"
+    script: str = (
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(args_log)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+        "out_idx = sys.argv.index('--output') + 1\n"
+        "vid_idx = sys.argv.index('--video-id') + 1\n"
+        "out_root = Path(sys.argv[out_idx])\n"
+        "vid = sys.argv[vid_idx]\n"
+        "for sub in ('splat', 'splat_depth', 'splat_triage'):\n"
+        "    d = out_root / sub\n"
+        "    d.mkdir(parents=True, exist_ok=True)\n"
+        "    (d / f'{vid}.rrd').write_bytes(sub.encode())\n"
+        f"print({json.dumps(json.dumps(SAMPLE_PAYLOAD))})\n"
+    )
+    fake_bin.write_text(script, encoding="utf-8")
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+    return fake_bin
+
+
 def test_parse_rust_publish_output_valid_nan_and_strict() -> None:
     """Typed pyserde parser decodes Rust publish JSON, maps null to NaN, and rejects unknown fields."""
     rrd_paths: dict[str, str] = {
@@ -68,6 +96,8 @@ def test_parse_rust_publish_output_valid_nan_and_strict() -> None:
     stats: PublishStats = parse_rust_publish_output(json.dumps(SAMPLE_PAYLOAD), rrd_paths=rrd_paths)
     assert stats.gaussian_count == 723622
     assert stats.frame_count == 1302
+    assert stats.render_wall_seconds == pytest.approx(3.55)
+    assert stats.d2h_transfers == {"depth": 1302, "normal": 1302, "rgb": 651}
     assert stats.wide_depth.mae_m == pytest.approx(0.0610)
     assert math.isnan(stats.ultrawide_depth.mae_m)
     assert stats.triage.ultrawide.normal.mean == pytest.approx(11.65)
@@ -101,25 +131,8 @@ def test_find_live_splat_binary_fails_loudly(tmp_path: Path, monkeypatch: pytest
 
 def test_publish_via_rust_with_fake_binary(tmp_path: Path) -> None:
     """publish_via_rust invokes the binary with expected flags, moves all three RRDs, and parses JSON stats."""
-    fake_bin: Path = tmp_path / "fake-live-splat"
     args_log: Path = tmp_path / "args.json"
-    script: str = (
-        f"#!{sys.executable}\n"
-        "import json, sys\n"
-        "from pathlib import Path\n"
-        f"Path({str(args_log)!r}).write_text(json.dumps(sys.argv[1:]))\n"
-        "out_idx = sys.argv.index('--output') + 1\n"
-        "vid_idx = sys.argv.index('--video-id') + 1\n"
-        "out_root = Path(sys.argv[out_idx])\n"
-        "vid = sys.argv[vid_idx]\n"
-        "for sub in ('splat', 'splat_depth', 'splat_triage'):\n"
-        "    d = out_root / sub\n"
-        "    d.mkdir(parents=True, exist_ok=True)\n"
-        "    (d / f'{vid}.rrd').write_bytes(sub.encode())\n"
-        f"print({json.dumps(json.dumps(SAMPLE_PAYLOAD))})\n"
-    )
-    fake_bin.write_text(script, encoding="utf-8")
-    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+    fake_bin: Path = _write_fake_publisher(tmp_path, args_log)
 
     ply_path: Path = tmp_path / "splat.ply"
     ply_path.write_bytes(b"ply\n")
@@ -150,3 +163,158 @@ def test_publish_via_rust_with_fake_binary(tmp_path: Path) -> None:
     assert recorded_args[0] == "gauss-surf-publish"
     assert "--reference" in recorded_args
     assert str(ref_rrd) in recorded_args
+
+
+def test_publish_via_rust_replaces_existing_canonical_rrds_and_registers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Republishing overwrites existing canonical RRDs and registers all three layers once each."""
+    pytest.importorskip("rerun.catalog", reason="requires rerun.catalog")
+    from rerun.catalog import DatasetEntry
+
+    from gauss_surf.catalog import SegmentReader
+
+    args_log: Path = tmp_path / "args.json"
+    fake_bin: Path = _write_fake_publisher(tmp_path, args_log)
+    ply_path: Path = tmp_path / "splat.ply"
+    ply_path.write_bytes(b"ply\n")
+    bundle_dir: Path = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    (bundle_dir / "cameras_all.json").write_text("{}", encoding="utf-8")
+
+    layers_root: Path = tmp_path / "layers"
+    output_dirs: tuple[Path, Path, Path] = tuple(layers_root / name for name in ("splat", "splat_depth", "splat_triage"))
+    for output_dir in output_dirs:
+        output_dir.mkdir(parents=True)
+        (output_dir / "segment.rrd").write_bytes(b"old canonical layer")
+
+    registered_layers: list[str] = []
+    monkeypatch.setattr(
+        "gauss_surf.train_gsplat.rust_publish.register_layer",
+        lambda _dataset, _path, layer_name: registered_layers.append(layer_name),
+    )
+    dataset: Any = object.__new__(DatasetEntry)
+    reader: SegmentReader = SegmentReader(dataset=dataset, video_id="segment")
+
+    stats: PublishStats = publish_via_rust(
+        ply_path=ply_path,
+        bundle_dir=bundle_dir,
+        video_id="segment",
+        splat_output_dir=output_dirs[0],
+        depth_output_dir=output_dirs[1],
+        triage_output_dir=output_dirs[2],
+        live_splat_bin=fake_bin,
+        reader=reader,
+        register_layers=True,
+    )
+    assert stats.frame_count == 1302
+    assert registered_layers == [SPLAT_LAYER, SPLAT_DEPTH_LAYER, SPLAT_TRIAGE_LAYER]
+    assert all((output_dir / "segment.rrd").read_bytes() != b"old canonical layer" for output_dir in output_dirs)
+
+
+@pytest.mark.integration
+def test_rust_publisher_binary_matches_fixture(tmp_path: Path) -> None:
+    """Compiled Rust publisher renders a deterministic 1-splat plane fixture into all three RRD layers."""
+    try:
+        binary: Path = find_live_splat_binary(None)
+    except FileNotFoundError as exc:
+        pytest.skip(f"compiled live-splat release binary unavailable: {exc}")
+
+    # One opaque disk facing the camera at z = -2.0 m in OpenGL camera-to-world identity coordinates.
+    ply_path: Path = tmp_path / "fixture.ply"
+    header: bytes = (
+        "ply\n"
+        "format binary_little_endian 1.0\n"
+        "element vertex 1\n"
+        "property float x\nproperty float y\nproperty float z\n"
+        "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+        "property float opacity\n"
+        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        "end_header\n"
+    ).encode("ascii")
+    vertex: bytes = struct.pack(
+        "<14f",
+        0.0,
+        0.0,
+        -2.0,
+        0.0,
+        0.0,
+        0.0,
+        4.0,
+        math.log(0.4),
+        math.log(0.4),
+        math.log(0.005),
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+    )
+    ply_path.write_bytes(header + vertex)
+
+    identity_44: list[list[float]] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    bundle_dir: Path = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    (bundle_dir / "cameras_all.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "camera_model": "OPENCV",
+                "counts": {"wide": 1, "uw": 1, "total": 2},
+                "frames": [
+                    {
+                        "stem": "wide_000000",
+                        "camera": "wide",
+                        "timestamp_ns": 1_000_000,
+                        "w": 64,
+                        "h": 48,
+                        "fl_x": 60.0,
+                        "fl_y": 60.0,
+                        "cx": 32.0,
+                        "cy": 24.0,
+                        "transform_matrix": identity_44,
+                    },
+                    {
+                        "stem": "uw_000000",
+                        "camera": "uw",
+                        "timestamp_ns": 1_000_000,
+                        "w": 64,
+                        "h": 48,
+                        "fl_x": 45.0,
+                        "fl_y": 45.0,
+                        "cx": 32.0,
+                        "cy": 24.0,
+                        "transform_matrix": identity_44,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    layers_root: Path = tmp_path / "layers"
+    stats: PublishStats = publish_via_rust(
+        ply_path=ply_path,
+        bundle_dir=bundle_dir,
+        video_id="fixture_seg",
+        splat_output_dir=layers_root / "splat",
+        depth_output_dir=layers_root / "splat_depth",
+        triage_output_dir=layers_root / "splat_triage",
+        live_splat_bin=binary,
+        register_layers=False,
+    )
+    assert stats.gaussian_count == 1
+    assert stats.frame_count == 2
+    assert stats.wide_depth.frame_count == 1
+    assert stats.ultrawide_depth.frame_count == 1
+    assert stats.wide_depth.coverage_mean > 0.05
+    assert stats.ultrawide_depth.coverage_mean > 0.05
+    for sub in ("splat", "splat_depth", "splat_triage"):
+        rrd_path: Path = layers_root / sub / "fixture_seg.rrd"
+        assert rrd_path.is_file()
+        assert rrd_path.stat().st_size > 0
