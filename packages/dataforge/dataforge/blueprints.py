@@ -250,9 +250,14 @@ def now_view(
     colors: Mapping[str, tuple[int, int, int]],
     exclude: Sequence[str] = (),
     overrides: Mapping[EntityPathLike, ViewOverride] | None = None,
+    follow_eye: rrb.EyeControls3D | None = None,
 ) -> rrb.Spatial3DView:
     """The chase view a segment layout and a table card share: rooted at the world over its ground grid, the eye tracking
     ``run_source``'s trail (``chase_eye_controls``), each source's trail through the last ``window_s``, no whole path.
+
+    With ``follow_eye`` it is rooted at ``run_source``'s level follow frame instead (``schema.follow_path``, written by the
+    ``trail`` layer), so the eye turns with the device. ``tracking_entity`` moves the eye with the trail's position only,
+    which loses a handheld scan that mostly turns. No ground grid then: it would lie on the follow frame's plane.
 
     Args:
         chase: World up and distance of the chase eye.
@@ -262,14 +267,15 @@ def now_view(
         colors: Run source -> trail colour, overriding the layer's own.
         exclude: Further content rules (``- <path>/**``), before the whole-path ones.
         overrides: Further per-entity overrides; they win over the trail styles.
+        follow_eye: An eye in the follow frame (``follow_eye_controls`` with forward +x, up +z), or None for the world eye.
     """
     return rrb.Spatial3DView(
         name="Now",
-        origin="/",
-        contents=["$origin/**", *exclude, *(f"- {schema.trajectory_path(source)}/**" for source in sources)],
-        line_grid=ground_grid(chase),
+        origin="/" if follow_eye is None else schema.follow_path(run_source),
+        contents=["/**", *exclude, *(f"- {schema.trajectory_path(source)}/**" for source in sources)],
+        line_grid=ground_grid(chase) if follow_eye is None else False,
         overrides={**{schema.trail_path(source): trail_style(window_s, colors.get(source)) for source in sources}, **(overrides or {})},
-        eye_controls=chase_eye_controls(chase, run_source),
+        eye_controls=chase_eye_controls(chase, run_source) if follow_eye is None else follow_eye,
     )
 
 
@@ -287,6 +293,7 @@ def rig_blueprint(
     overview_overrides: Mapping[EntityPathLike, ViewOverride] | None = None,
     now_overrides: Mapping[EntityPathLike, ViewOverride] | None = None,
     column_shares: tuple[int, int] = RIG_COLUMN_SHARES,
+    follow_eye: rrb.EyeControls3D | None = None,
 ) -> rrb.Blueprint:
     """The default layout of a single-rig capture: an Overview over a Now view, beside the cameras, over the sensor plots.
 
@@ -312,6 +319,7 @@ def rig_blueprint(
         overview_overrides: Further per-entity overrides of the Overview; they win over the shared ones.
         now_overrides: The same for the Now view.
         column_shares: Width split between the 3D column and the camera grid (landscape frames want a wider grid).
+        follow_eye: Roots Now at ``run_source``'s level follow frame with this eye (``now_view``), for a handheld device.
 
     Returns:
         The blueprint embedded in the dataset's rrds and registered as the catalog dataset's default.
@@ -354,6 +362,7 @@ def rig_blueprint(
                         colors=colors,
                         exclude=[f"- {path}/**" for path in now_exclude],
                         overrides=now_overrides,
+                        follow_eye=follow_eye,
                     ),
                 ),
                 rrb.Grid(*camera_panes, grid_columns=CAMERA_GRID_COLUMNS, name="Synchronized cameras"),

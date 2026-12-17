@@ -198,6 +198,37 @@ def test_rig_segment_has_an_overview_over_a_5_s_chase_view() -> None:
     assert f"- {schema.trajectory_path('gt')}/**" in content_rules(now)
 
 
+def test_a_follow_eye_roots_now_at_the_level_follow_frame() -> None:
+    """A handheld scan turns more than it walks: Now rides ``schema.follow_path`` (yaw with the camera, no roll or pitch)
+    and keeps drawing the whole world; the ground grid would lie on the follow frame's plane, not the floor, so it goes."""
+    eye: rrb.EyeControls3D = blueprints.follow_eye_controls((1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+    layout: rrb.Blueprint = blueprints.rig_blueprint([blueprints.camera_view("cam0", 0, 0)], rig=0, run_source="rig_00", chase=CHASE, plots=[], follow_eye=eye)
+    views: dict[str, rrb.Spatial3DView] = {str(v.name): v for v in children(children(children(layout.root_container, rrb.Vertical)[0], rrb.Horizontal)[0], rrb.Vertical)}  # type: ignore[union-attr]
+    now: rrb.Spatial3DView = views["Now"]
+    assert now.origin == schema.follow_path("rig_00")
+    assert now.properties["EyeControls3D"] is eye
+    assert content_rules(now)[0] == "/**", "the world, not the follow frame's empty subtree"
+    assert f"- {schema.trajectory_path('rig_00')}/**" in content_rules(now)
+    assert window_s(now.visualizer_overrides[schema.trail_path("rig_00")]) == pytest.approx(5.0)
+    assert views["Overview"].origin == "/"
+
+
+def test_arkitscenes_chase_views_follow_the_ipad() -> None:
+    from dataforge.datasets import arkitscenes_blueprint
+
+    for layout in (arkitscenes_blueprint.capture_layout(portrait=None), arkitscenes_blueprint.gauss_surf_layout(portrait=True)):
+        (now,) = [v for v in iter_views(layout.root_container) if isinstance(v, rrb.Spatial3DView) and v.name == "Now"]
+        assert now.origin == schema.follow_path(arkitscenes_blueprint.RUN_SOURCE)
+        assert now.properties["EyeControls3D"] is arkitscenes_blueprint.FOLLOW_EYE
+
+
+def iter_views(node: object) -> Iterator[object]:
+    yield node
+    if isinstance(node, rrb.Container):
+        for child in node.contents:  # type: ignore[union-attr]
+            yield from iter_views(child)
+
+
 @pytest.mark.parametrize(("up", "direction"), [("+z", [0.0, -1.0, 0.6]), ("+y", [0.0, 0.6, 1.0]), ("-y", [0.0, -0.6, 1.0])])
 def test_chase_eye_sits_behind_and_above_in_the_world(up: blueprints.WorldUpAxis, direction: list[float]) -> None:
     """From behind (a horizontal world axis) and 0.6 of that above; the viewer sets the distance from the trail's size."""

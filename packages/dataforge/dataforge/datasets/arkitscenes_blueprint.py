@@ -8,6 +8,7 @@ until then (an override or a pane on a missing entity is inert).
 import rerun as rr
 import rerun.blueprint as rrb
 from arkitscenes_download import paths as contract
+from simplecv.rerun_eye_controls import follow_eye_controls
 
 from dataforge import blueprints, schema
 from dataforge.datasets.arkitscenes_layers import CONFIDENCE, DEPTH_CAM, IMU, RIG, ULTRAWIDE, WIDE
@@ -17,6 +18,10 @@ CHASE: blueprints.ChaseEye = blueprints.ChaseEye("+z", distance_m=2.5, floor_m=-
 heights) lies 0.4-1.9 m below it in the 11 validation captures, median 1.2 m: an estimate, the release ships no floor."""
 RUN_SOURCE: str = schema.rig_source(RIG)
 """The iPad's derived head trail (``trail_rigs``), which the chase eyes track."""
+FOLLOW_EYE: rrb.EyeControls3D = follow_eye_controls((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), back_m=0.5, up_m=0.3, ahead_m=1.0)
+"""The segment layouts' Now eye, in the iPad's level follow frame (x where the iPad looks, z up): a handheld scan mostly
+turns in place, and a world-angle eye stayed on one wall while the iPad panned across the room. Close behind, because the
+scan often stands by a wall: at 1.2 m the eye left the room (47115416 at 22 s) and saw the wall's splats from behind."""
 PORTRAIT_SHARES: tuple[int, int] = blueprints.RIG_COLUMN_SHARES
 """3D column to camera grid for upright (tall) frames."""
 LANDSCAPE_SHARES: tuple[int, int] = (1, 1)
@@ -80,6 +85,7 @@ def layout(
         overview_exclude=[schema.depth_path(RIG, DEPTH_CAM), CONFIDENCE, *overview_exclude],
         now_exclude=[CONFIDENCE, *now_exclude],
         column_shares=PORTRAIT_SHARES if portrait is True else LANDSCAPE_SHARES,
+        follow_eye=FOLLOW_EYE,
     )
 
 
