@@ -22,3 +22,4 @@ pub mod rerun_log;
 pub mod seeding;
 pub mod sog;
 mod splat_adam;
+pub mod gauss_surf_publish;
