@@ -998,3 +998,22 @@ def test_codex_parent_cycle_reported_as_failed(tmp_path: Path) -> None:
     assert disc.sessions == []
     assert set(disc.failed) == {first.path.resolve(), second.path.resolve()}
     assert all("parent cycle" in reason for reason in disc.failed.values())
+
+
+def test_codex_mid_scan_vanished_rollout_fails_only_that_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rollout archived between header scan and stat fails only its own tree, not the whole home."""
+    home: Path = tmp_path / ".codex"
+    kept: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-kept.jsonl")
+    kept.meta("kept")
+    vanished: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-vanished.jsonl")
+    vanished.meta("vanished")
+    real_forest = codex._rollout_forest
+
+    def unlink_mid_scan(index: dict[Path, cr.SessionMeta]) -> codex.AgentForest[Path]:
+        vanished.path.unlink()
+        return real_forest(index)
+
+    monkeypatch.setattr(codex, "_rollout_forest", unlink_mid_scan)
+    disc = codex.discover(home)
+    assert [source.session_id for source in disc.sessions] == ["kept"]
+    assert vanished.path.resolve() in disc.failed

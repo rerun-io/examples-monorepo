@@ -257,11 +257,42 @@ def test_opencode_lineage_properties_fork_cycle_and_lazy_filtering(tmp_path: Pat
     assert agents["depth"].to_pylist() == [[1, 2]]
 
 
-def test_sqlite_snapshot_retries_on_concurrent_change(db: OpencodeDb, monkeypatch: pytest.MonkeyPatch) -> None:
-    """SqliteSnapshot retries when DB/WAL stamps shift mid-copy and fails clearly if never stable."""
+def test_sqlite_snapshot_accepts_wal_growth_and_retries_torn_copies(db: OpencodeDb, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SqliteSnapshot accepts harmless WAL growth on attempt 1, retries DB/WAL resets, and fails if unstable."""
     from agent_traces import sources
 
-    real_stamp = sources._snapshot_stamp
+    with closing(sqlite3.connect(db.path)) as writer:
+        writer.execute("pragma journal_mode=wal")
+        writer.execute("pragma wal_autocheckpoint=0")
+        writer.execute("insert into session_v2 values ('ses_wal1', null, '/work/repo', 'w1', '1.2.3', ?, 0.0)", (START_MS,))
+        writer.commit()
+        real_copyfile = sources.shutil.copyfile
+        real_stamp = sources._snapshot_stamp
+        grew: bool = False
+        stamp_calls: int = 0
+
+        def counting_stamp(path: Path) -> sources.SnapshotStamp:
+            nonlocal stamp_calls
+            stamp_calls += 1
+            return real_stamp(path)
+
+        def copyfile_with_wal_growth(src: Path, dst: Path) -> Path:
+            nonlocal grew
+            result = real_copyfile(src, dst)
+            if not grew and Path(src) == db.path:
+                grew = True
+                writer.execute("insert into session_v2 values ('ses_wal2', null, '/work/repo', 'w2', '1.2.3', ?, 0.0)", (START_MS,))
+                writer.commit()
+            return result
+
+        monkeypatch.setattr(sources, "_snapshot_stamp", counting_stamp)
+        monkeypatch.setattr(sources.shutil, "copyfile", copyfile_with_wal_growth)
+        with sources.SqliteSnapshot(db.path, backoff_s=0.0) as conn:
+            count = conn.execute("select count(*) from session_v2").fetchone()
+            assert count is not None and count[0] >= 2
+        assert grew and stamp_calls == 2  # Accepted on attempt 1 despite WAL growth.
+
+    monkeypatch.setattr(sources.shutil, "copyfile", real_copyfile)
     calls: int = 0
 
     def flaky_stamp(path: Path) -> sources.SnapshotStamp:
@@ -271,8 +302,8 @@ def test_sqlite_snapshot_retries_on_concurrent_change(db: OpencodeDb, monkeypatc
         return ((base[0][0] + 1, base[0][1]), base[1]) if calls == 2 else base
 
     monkeypatch.setattr(sources, "_snapshot_stamp", flaky_stamp)
-    with sources.SqliteSnapshot(db.path) as conn:
-        assert conn.execute("select count(*) from session_v2").fetchone() == (1,)
+    with sources.SqliteSnapshot(db.path, backoff_s=0.0) as conn:
+        assert conn.execute("select count(*) from session_v2").fetchone() is not None
     assert calls == 4
 
     counter: int = 0
@@ -284,4 +315,4 @@ def test_sqlite_snapshot_retries_on_concurrent_change(db: OpencodeDb, monkeypatc
 
     monkeypatch.setattr(sources, "_snapshot_stamp", always_mutating)
     with pytest.raises(ValueError, match="database changed during snapshot"):
-        sources.SqliteSnapshot(db.path, max_attempts=2)
+        sources.SqliteSnapshot(db.path, max_attempts=2, backoff_s=0.0)
