@@ -325,7 +325,7 @@ def video_epoch_ns(video_path: Path) -> int:
     return int(comment) * 1_000
 
 
-def build_blueprint(camera_names: list[str]) -> rrb.Blueprint:
+def build_blueprint(camera_names: list[str], shape: blueprints.ScreenShape = blueprints.ScreenShape.DESKTOP) -> rrb.Blueprint:
     """Default layout: 3D rig + a grid of camera panes over gyro/accel/magnetometer plots.
 
     Mirrors basalt's ``basalt_vio_blueprint.py`` layout, on exoego:v2 paths.
@@ -333,6 +333,7 @@ def build_blueprint(camera_names: list[str]) -> rrb.Blueprint:
     Args:
         camera_names: Full canonical camera labels in ``cam_00..cam_NN`` order;
             callers pass ``list(CAMERA_DISPLAY_ORDER)`` so panes stay stable.
+        shape: The screen to arrange for (``blueprints.rig_blueprint``); recordings and the live stream carry ``DESKTOP``.
 
     Returns:
         The blueprint embedded in every RoboCap base-layer rrd.
@@ -345,6 +346,7 @@ def build_blueprint(camera_names: list[str]) -> rrb.Blueprint:
         extra_run_sources=EXTRA_RUN_SOURCES,
         chase=CHASE,
         plots=sensor_plots(),
+        shape=shape,
     )
 
 
@@ -362,38 +364,27 @@ def sensor_plots() -> list[rrb.TimeSeriesView]:
     ]
 
 
-def build_phone_blueprint(camera_names: list[str]) -> rrb.Blueprint:
-    """Phone layout (the live app on a 5.4-inch screen): the chase 3D view (frusta without their videos) over the first
-    camera, and the other cameras and the sensor plots as tabs below, one visible at a time. Same entities and view
-    builders as ``build_blueprint``.
+LIVE_APPLICATION_ID: str = "robocap"
+"""The live recorder's application id: a blueprint applies only to recordings of the same application."""
+
+
+def write_layouts(directory: Path) -> list[Path]:
+    """Write ``build_blueprint`` for every ``blueprints.ScreenShape`` as ``robocap-<shape>.rbl``, under the live recorder's
+    application id, for clients that open the one matching their screen (the iOS apps: ``scripts/ios/ScreenShape.swift``).
 
     Args:
-        camera_names: Full canonical camera labels in ``cam_00..cam_NN`` order (``list(CAMERA_DISPLAY_ORDER)``).
+        directory: Destination directory (created); existing files are overwritten.
 
     Returns:
-        The blueprint the live app activates on a phone; recordings keep ``build_blueprint``.
+        The written files, in ``ScreenShape`` order.
     """
-    sources: tuple[str, ...] = (RUN_SOURCE, *EXTRA_RUN_SOURCES)
-    panes: list[rrb.Spatial2DView] = [blueprints.camera_view(name, RIG, index) for index, name in enumerate(camera_names)]
-    return rrb.Blueprint(
-        rrb.Vertical(
-            # The frustum videos stay out of 3D: a hidden tab decodes nothing, so the phone decodes the two shown cameras,
-            # not all six (measured on WebKit: ~180 -> ~70 decodes/s).
-            blueprints.now_view(
-                CHASE,
-                RUN_SOURCE,
-                sources,
-                window_s=blueprints.NOW_TRAIL_S,
-                colors={},
-                exclude=[f"- {schema.video_path(RIG, index)}" for index in range(len(camera_names))],
-            ),
-            panes[0],
-            rrb.Tabs(*panes[1:], *sensor_plots(), active_tab=0),
-            row_shares=[3, 3, 3],
-        ),
-        blueprints.time_panel(),
-        collapse_panels=True,
-    )
+    directory.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    for shape in blueprints.ScreenShape:
+        path: Path = directory / f"robocap-{shape}.rbl"
+        build_blueprint(list(CAMERA_DISPLAY_ORDER), shape).save(LIVE_APPLICATION_ID, str(path))
+        written.append(path)
+    return written
 
 
 def build_table_blueprint(camera_names: list[str]) -> rrb.Blueprint:

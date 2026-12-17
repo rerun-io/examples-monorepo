@@ -12,6 +12,10 @@ final class AppShell: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
     private var startForm = ""
     private var localServer: LocalViewerServer?
     private var backgroundedAt: Date?
+    /// `--layout <shape>` pins one layout, as `?layout=` does in a browser; otherwise the window picks it.
+    private var pinnedShape: ScreenShape?
+    /// The page's layout. The app owns it: the page asks for it at every load and the app pushes each change.
+    private(set) var shape: ScreenShape?
 
     func boot() async {
         let args = ProcessInfo.processInfo.arguments
@@ -29,11 +33,15 @@ final class AppShell: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
         let grpc = arg("--grpc-url") ?? URL(string: capBase)?.host.map { "rerun+http://\($0):9877/proxy" } ?? ""
         // Below iOS 27 WebKit WebGPU fails view `queue.submit` validation, leaving views black.
         let backend = arg("--backend") ?? (ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27 ? "webgl" : nil)
-        let layout = arg("--layout") ?? (UIDevice.current.userInterfaceIdiom == .phone ? "phone" : "full")
+        pinnedShape = arg("--layout").flatMap(ScreenShape.init(rawValue:))
+        if let pinnedShape {
+            shape = pinnedShape
+            print("APP_LAYOUT \(pinnedShape.rawValue) pinned")
+        }
         // Past memoryLimit the viewer purges every frame; at 192 MB the iPad fell from 60 to 30 fps.
         var pairs = [
             ("grpc", grpc), ("decoder", arg("--decoder") ?? "prefer_hardware"),
-            ("mem", arg("--mem") ?? "512MB"), ("layout", layout),
+            ("mem", arg("--mem") ?? "512MB"),
         ]
         if let backend { pairs.append(("backend", backend)) }
         let makeURL = { (pairs: [(String, String)]) -> URL? in
@@ -49,6 +57,17 @@ final class AppShell: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
         viewerURL = makeURL(pairs + (args.contains("--auto-start-cap") ? [("auto_start", "1")] : []))
         print("VIEWER url=\(viewerURL?.absoluteString ?? "-")")
         fflush(stdout)
+    }
+
+    func windowChanged(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        let next = pinnedShape ?? ScreenShape.select(for: size)
+        guard next != shape else { return }
+        shape = next
+        print("APP_LAYOUT \(next.rawValue) size=\(Int(size.width))x\(Int(size.height))")
+        fflush(stdout)
+        // A page still loading has no __robocapSetShape yet; it asks for the shape once it has.
+        webView?.evaluateJavaScript("window.__robocapSetShape?.('\(next.rawValue)'); true", completionHandler: nil)
     }
 
     func handleScenePhase(_ phase: ScenePhase) {
@@ -84,6 +103,9 @@ final class AppShell: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
             print(line)
             fflush(stdout)
             return (nil, nil)
+        }
+        if let map = message.body as? [String: String], map["query"] == "shape" {
+            return (shape?.rawValue ?? "", nil)
         }
         guard let map = message.body as? [String: String],
             let path = map["path"],
@@ -140,7 +162,10 @@ struct RoboCapLiveApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ViewerWebView(shell: shell, url: shell.viewerURL)
+            GeometryReader { geo in
+                ViewerWebView(shell: shell, url: shell.viewerURL)
+                    .onChange(of: geo.size, initial: true) { _, size in shell.windowChanged(size) }
+            }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.black)
                 .ignoresSafeArea(edges: .bottom)

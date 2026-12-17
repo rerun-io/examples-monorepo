@@ -28,15 +28,16 @@ from dataforge.datasets.robocap import (  # noqa: E402
     FACTORY_TIME_SHIFT_SOURCE,
     GYRO_SCALE,
     LEGACY_TIME_SHIFT_SOURCE,
+    LIVE_APPLICATION_ID,
     TIME_SHIFT_CAMERAS,
     FactoryCalibration,
     RobocapConfig,
     RobocapDataset,
     RobocapSource,
     build_blueprint,
-    build_phone_blueprint,
     build_table_blueprint,
     read_imu_database,
+    write_layouts,
 )
 from dataforge.identity import SequenceIdentity  # noqa: E402
 from dataforge.logging_toolkit import ImuChannel  # noqa: E402
@@ -121,26 +122,21 @@ def test_the_layout_plots_gyro_accel_and_the_magnetometer() -> None:
     assert content_rules(plots["Magnetometer"]) == [schema.field_path(0, 0)]
 
 
-def test_the_phone_layout_shows_the_same_entities_with_one_camera_in_view_and_the_rest_in_tabs() -> None:
-    """A 5.4-inch screen gets the 3D chase view and one large camera; the other cameras and the plots are tabs."""
-    full: list[rrb.View] = blueprint_views(build_blueprint(list(CAMERA_DISPLAY_ORDER)))
-    phone_blueprint: rrb.Blueprint = build_phone_blueprint(list(CAMERA_DISPLAY_ORDER))
-    phone: list[rrb.View] = blueprint_views(phone_blueprint)
+def test_write_layouts_writes_every_layout_under_the_live_recorders_application_id(tmp_path: Path) -> None:
+    """A blueprint applies only to recordings of its application: the live recorder streams as ``robocap``."""
+    from rerun.chunk import RrdReader
 
-    def origins(views: list[rrb.View], kind: str) -> set[str]:
-        return {str(view.origin) for view in views if view.class_identifier == kind}
-
-    assert origins(phone, "2D") == origins(full, "2D")
-    assert origins(phone, "TimeSeries") == origins(full, "TimeSeries")
-    assert [view.name for view in phone if view.class_identifier == "3D"] == ["Now"]
-    # Only the shown panes decode video: the 3D view leaves the frustum videos out (a phone decodes 2 streams, not 6).
-    now: rrb.View = next(view for view in phone if view.class_identifier == "3D")
-    assert all(f"- {schema.video_path(0, cam)}" in content_rules(now) for cam in range(len(CAMERA_DISPLAY_ORDER)))
-    root = phone_blueprint.root_container
-    assert isinstance(root, rrb.Vertical)
-    view, camera, tabs = root.contents
-    assert isinstance(camera, rrb.Spatial2DView) and camera.origin == schema.pinhole_path(0, 0)
-    assert isinstance(tabs, rrb.Tabs) and len(list(tabs.contents)) == len(CAMERA_DISPLAY_ORDER) - 1 + 3
+    written: list[Path] = write_layouts(tmp_path / "layouts")
+    assert [path.name for path in written] == [f"robocap-{shape}.rbl" for shape in blueprints.ScreenShape]
+    for path, shape in zip(written, blueprints.ScreenShape, strict=True):
+        reader: RrdReader = RrdReader(path)
+        assert [store.application_id for store in reader.blueprints()] == [LIVE_APPLICATION_ID] and reader.recordings() == []
+        names: list[str] = []
+        for chunk in reader.stream(store=reader.blueprints()[0]).to_chunks():
+            batch = chunk.to_record_batch()
+            if "ViewBlueprint:display_name" in batch.schema.names:
+                names.append(batch.column("ViewBlueprint:display_name").to_pylist()[0][0])
+        assert sorted(names) == sorted(str(view.name) for view in blueprint_views(build_blueprint(list(CAMERA_DISPLAY_ORDER), shape)))
 
 
 @pytest.mark.parametrize("source", ["slam_rs", "slam_rs_vio"])
