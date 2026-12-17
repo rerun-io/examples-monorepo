@@ -309,3 +309,24 @@ def test_the_matte_layer_carries_the_run_record_of_the_run_that_wrote_it(tmp_pat
         batch = chunk.to_record_batch()
         cells |= {name: batch.column(name).to_pylist()[0] for name in batch.schema.names if not name.startswith("rerun.")}
     assert (cells["layer"], cells["segment"]) == ([MATTE_LAYER], ["seg"])
+
+
+def test_matte_layer_stores_each_frame_as_an_exact_greyscale_png(tmp_path: Path) -> None:
+    from rerun.chunk import RrdReader
+
+    from open4dgs.masks import decode_mask_pngs, mask_entity, write_mask_layer
+    from open4dgs.properties import MatteLayerProperties
+
+    mattes = (_soft_mattes(3, 30, 40) * 255).round().to(torch.uint8)
+    properties = MatteLayerProperties(
+        model="test", frame_start=0, num_frames=3, source_catalog="none", source_dataset="none", source_segment="seg", crop="test"
+    )
+    path = tmp_path / "seg.people_matte.rrd"
+    write_mask_layer(path, "seg", ["rig_00/cam_00"], np.arange(3, dtype=np.int64), [mattes], properties)
+    chunks = [chunk for chunk in RrdReader(path).store().stream() if str(chunk.entity_path) == mask_entity("rig_00/cam_00")]
+    blobs = [bytes(cell[0]) for c in chunks if "EncodedImage:blob" in (b := c.to_record_batch()).schema.names for cell in b.column("EncodedImage:blob").to_pylist() if cell]
+    decoded = decode_mask_pngs(blobs, threads=1)
+    assert len(decoded) == 3
+    for image, original in zip(decoded, mattes.numpy(), strict=True):
+        assert image is not None and image.dtype == np.uint8
+        np.testing.assert_array_equal(image, original)
