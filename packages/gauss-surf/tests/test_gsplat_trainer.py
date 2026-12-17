@@ -1,9 +1,7 @@
 """CPU contracts for the direct gsplat trainer."""
 
 import json
-import os
 from pathlib import Path
-from typing import cast
 
 import numpy as np
 import pytest
@@ -21,13 +19,13 @@ from gauss_surf.train_gsplat.core import (
     decode_normal_uint8,
     holdout_hash,
     median_scale_regularization,
+    metric_training_constants,
     opacity_export_mask,
     per_frame_average_psnr,
     positive_neighbor_distances,
+    read_metric_seed,
     save_checkpoint,
 )
-from gauss_surf.train_gsplat.renderer import fill_depth_holes, render_splats, render_splats_two_call
-from gauss_surf.train_gsplat.trainer import camera_sample_indices, metric_training_constants, read_metric_seed, select_training_renderer
 
 
 def _require_local_artifact(path: Path) -> Path:
@@ -37,21 +35,19 @@ def _require_local_artifact(path: Path) -> Path:
     return path
 
 
-def test_training_renderer_defaults_to_accepted_two_call_path() -> None:
-    """Fused training needs an explicit quality-round opt-in."""
+def test_training_config_defaults_to_fast_10x_and_canonical_layers() -> None:
+    """Default CLI config selects the fast_10x preset and canonical catalog layer dirs."""
     config = Config(video_id="segment")
 
     assert config.dataset_name == "dataforge-arkitscenes"
     assert config.bundle_dir is None
     assert config.timestamp == "run"
+    assert config.quality_preset == "fast_10x"
     assert (config.splat_output_dir, config.depth_output_dir, config.triage_output_dir) == (
         Path("data/splat"),
         Path("data/splat_depth"),
         Path("data/splat_triage"),
     )
-    assert config.fused_training is False
-    assert select_training_renderer(fused_training=config.fused_training) is render_splats_two_call
-    assert select_training_renderer(fused_training=True) is render_splats
 
 
 @given(scene_scale=st.sampled_from((0.25, 0.5, 1.0, 2.0, 4.0, 8.0)))
@@ -157,15 +153,6 @@ def test_metric_seed_loader_preserves_world_coordinates(tmp_path: Path) -> None:
     assert np.array_equal(colors_n3, np.asarray(((1.0, 0.0, 128.0 / 255.0), (0.0, 1.0, 64.0 / 255.0)), dtype=np.float32))
 
 
-def test_camera_sample_indices_match_accepted_seeded_shuffled_epochs() -> None:
-    """Every camera appears once per epoch in the accepted seed-42 order."""
-    sampled_indices: tuple[int, ...] = camera_sample_indices(num_train_data=5, iteration_count=12, seed=42)
-
-    assert sampled_indices == (3, 1, 2, 4, 0, 3, 2, 0, 4, 1, 3, 1)
-    assert sorted(sampled_indices[:5]) == list(range(5))
-    assert sorted(sampled_indices[5:10]) == list(range(5))
-
-
 def test_normal_dequantization_restores_central_code_to_exact_zero() -> None:
     """Code 128 denotes signed zero, not the affine inverse 1/255."""
     encoded: torch.Tensor = torch.tensor([0, 127, 128, 129, 255], dtype=torch.uint8)
@@ -237,63 +224,3 @@ def test_duplicate_seed_neighbor_distance_uses_smallest_observed_positive_value(
     repaired: np.ndarray = positive_neighbor_distances(distances)
 
     assert np.array_equal(repaired, np.asarray([[2e-7], [2e-7], [5e-7]], dtype=np.float32))
-
-
-def test_auxiliary_center_depth_fills_zero_alpha_holes_with_detached_maximum() -> None:
-    """Keep Splatfacto's ED postprocessing without using ED as surface depth."""
-    depth: torch.Tensor = torch.tensor([[[1.0], [2.0]], [[3.0], [4.0]]], requires_grad=True)
-    alpha: torch.Tensor = torch.tensor([[[1.0], [0.0]], [[0.5], [0.0]]])
-
-    filled: torch.Tensor = fill_depth_holes(depth, alpha)
-    filled.sum().backward()
-
-    assert torch.equal(filled, torch.tensor([[[1.0], [4.0]], [[3.0], [4.0]]]))
-    assert torch.equal(depth.grad, torch.tensor([[[1.0], [0.0]], [[1.0], [0.0]]]))
-
-
-@pytest.mark.skipif(
-    os.environ.get("GAUSS_SURF_RUN_FUSED_PARITY") != "1" or not torch.cuda.is_available(),
-    reason="requires CUDA and the accepted Stage-3b checkpoint",
-)
-@pytest.mark.golden
-def test_fused_raster_matches_two_call_reference_on_trained_scene() -> None:
-    """One 8-channel pass preserves RGB and raw plane channels within atomics noise."""
-    package_root: Path = Path(__file__).parents[1]
-    bundle_dir: Path = package_root / "data/training_bundle_part10/47115416"
-    checkpoint_path: Path = (
-        package_root
-        / "data/splat_runs/47115416-gaussurf/gsplat-direct/part8-stage3b/checkpoints/step-000006999.pt"
-    )
-    _require_local_artifact(checkpoint_path)
-    _require_local_artifact(bundle_dir / "transforms.json")
-    checkpoint: dict[str, object] = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    saved_splats: dict[str, torch.Tensor] = cast(dict[str, torch.Tensor], checkpoint["splats"])
-    device: torch.device = torch.device("cuda")
-    splats: dict[str, torch.Tensor] = {name: value.to(device) for name, value in saved_splats.items()}
-    cameras, _scene_scale = load_training_cameras(bundle_dir)
-    camera = cameras[len(cameras) // 2]
-    background_3: torch.Tensor = torch.tensor((0.1490, 0.1647, 0.2157), dtype=torch.float32, device=device)
-
-    with torch.inference_mode():
-        reference = render_splats_two_call(
-            splats,
-            camera,
-            downscale=4,
-            sh_degree=2,
-            background_3=background_3,
-            absgrad=False,
-        )
-        fused = render_splats(
-            splats,
-            camera,
-            downscale=4,
-            sh_degree=2,
-            background_3=background_3,
-            absgrad=False,
-        )
-
-    rgb_max_abs: float = float((fused.rgb_hw3 - reference.rgb_hw3).abs().max().item())
-    plane_max_abs: float = float((fused.plane_features_hw4 - reference.plane_features_hw4).abs().max().item())
-    print({"rgb_max_abs": rgb_max_abs, "plane_max_abs": plane_max_abs})
-    torch.testing.assert_close(fused.rgb_hw3, reference.rgb_hw3, rtol=2e-5, atol=2e-5)
-    torch.testing.assert_close(fused.plane_features_hw4, reference.plane_features_hw4, rtol=2e-5, atol=2e-5)
