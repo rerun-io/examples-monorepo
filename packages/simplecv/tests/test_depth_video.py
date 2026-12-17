@@ -211,9 +211,31 @@ def test_latest_at_fails_when_the_decoder_yields_fewer_frames_than_a_query_needs
     """One decoded picture for two samples: the second query has no frame, never uninitialised memory."""
     import simplecv.depth_video as depth_video
 
-    monkeypatch.setattr(depth_video, "iter_depth_codes", lambda samples: iter([np.ones((2, 3), np.uint16)]))
+    monkeypatch.setattr(depth_video, "iter_depth_codes", lambda samples, *, threads=1: iter([np.ones((2, 3), np.uint16)]))
     with pytest.raises(ValueError, match="decoded 1 of the 2 frames"):
         depth_codes_at([b"a", b"b"], np.array([0, 100], np.int64), np.array([0, 100], np.int64))
+
+
+def test_latest_at_forwards_threads_and_rejects_short_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Multi-threaded latest-at forwards ``threads`` to ``decode_on_cpu`` and still rejects short decodes."""
+    import simplecv.depth_video as depth_video
+
+    seen_threads: list[int] = []
+    frame = av.VideoFrame(4, 4, "gray10le")
+
+    def fake_decode(samples: object, codec: str, *, threads: int = 1) -> object:
+        assert codec == "av1"
+        seen_threads.append(threads)
+        return iter([frame])
+
+    monkeypatch.setattr(depth_video, "decode_on_cpu", fake_decode)
+    out: UInt16[ndarray, "q h w"] = depth_codes_at([b"a"], np.array([0], np.int64), np.array([0], np.int64), threads=6)
+    assert out.shape == (1, 4, 4)
+    assert seen_threads == [6]
+
+    with pytest.raises(ValueError, match="decoded 1 of the 2 frames"):
+        depth_codes_at([b"a", b"b"], np.array([0, 100], np.int64), np.array([0, 100], np.int64), threads=6)
+    assert seen_threads == [6, 6]
 
 
 def test_latest_at_refuses_samples_and_times_of_different_lengths() -> None:
