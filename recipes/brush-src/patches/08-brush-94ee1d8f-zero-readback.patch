@@ -1,0 +1,670 @@
+Subject: [PATCH] Add zero-readback GPU capacity mechanism behind explicit IntersectionBudget
+
+What: Add fused projection initialization, GPU-side count compaction, tail padding in
+map_gaussians, crates/brush-render/src/kernels/cached_tile_offsets.rs, and an explicit
+caller-owned crates/brush-render/src/capacity.rs::IntersectionBudget handle carried on
+RasterPass. No thread_local!, env vars, eprintln!, or sizing policy live in Brush;
+callers own refresh cadence, growth rules, and opt-out. Default passes keep exact counts.
+Gain: Eliminates per-step CPU/GPU readback stall during live k1-splat training.
+Validated: brush-render unit tests + k1-splat cold MIO07/TR2 @ 10x on RTX 5090 Vulkan.
+
+diff --git a/crates/brush-render/src/bwd/burn_glue.rs b/crates/brush-render/src/bwd/burn_glue.rs
+index 87d46a2..fab7a31 100644
+--- a/crates/brush-render/src/bwd/burn_glue.rs
++++ b/crates/brush-render/src/bwd/burn_glue.rs
+@@ -131,7 +131,7 @@ struct GaussianBackwardState<B: Backend> {
+     tile_offsets: IntTensor<B>,
+ 
+     render_mode: SplatRenderMode,
+-    pass: crate::gaussian_splats::RasterPass,
++    smooth_cutoff: bool,
+     background: Vec3,
+     img_size: glam::UVec2,
+ }
+@@ -174,7 +174,7 @@ impl<B: Backend + SplatBwdOps> Backward<B, NUM_BWD_ARGS> for RenderBackwards {
+             state.background,
+             state.img_size,
+             v_output,
+-            state.pass.smooth_cutoff(),
++            state.smooth_cutoff,
+             refine_weight.is_some(),
+         );
+ 
+@@ -372,6 +372,7 @@ impl<B: Backend + SplatOps + SplatBwdOps, C: CheckpointStrategy> SplatOps for Au
+         let raw_opac_inner: FloatTensor<B> = raw_opacities.primitive().clone();
+         let min_scale_inner: FloatTensor<B> = min_scale.into_primitive();
+ 
++        let smooth_cutoff = pass.smooth_cutoff();
+         let output = <B as SplatOps>::render(
+             camera,
+             img_size,
+@@ -405,7 +406,7 @@ impl<B: Backend + SplatOps + SplatBwdOps, C: CheckpointStrategy> SplatOps for Au
+                     tile_offsets: output.aux.tile_offsets.clone(),
+                     compact_gid_from_isect: output.compact_gid_from_isect.clone(),
+                     render_mode,
+-                    pass,
++                    smooth_cutoff,
+                     global_from_compact_gid: output.global_from_compact_gid.clone(),
+                     compact_from_global: output.compact_from_global.clone(),
+                     background,
+diff --git a/crates/brush-render/src/capacity.rs b/crates/brush-render/src/capacity.rs
+new file mode 100644
+index 0000000..b101ca6
+--- /dev/null
++++ b/crates/brush-render/src/capacity.rs
+@@ -0,0 +1,80 @@
++//! Explicit caller-owned handle for zero-readback intersection capacity sizing.
++//!
++//! Brush keeps only the GPU mechanism (speculative buffer sizing and peak slot
++//! chaining between readbacks). Sizing policy (growth factors, refresh cadence,
++//! floors, clipping logs, and opt-out switches) lives in the caller.
++
++use burn_cubecl::tensor::CubeTensor;
++use std::sync::{Arc, Mutex};
++
++/// Exact counts observed on a readback render.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct BudgetObservation {
++    pub num_visible: u32,
++    pub num_intersections: u32,
++    pub peak_intersections: u32,
++    pub splats: u32,
++    pub num_tiles: u32,
++}
++
++#[derive(Debug, Default)]
++struct BudgetState {
++    speculative: Option<u32>,
++    previous: Option<CubeTensor>,
++    last_observation: Option<BudgetObservation>,
++}
++
++/// Thread-safe handle passed via [`crate::gaussian_splats::RasterPass::with_budget`].
++#[derive(Clone, Debug, Default)]
++pub struct IntersectionBudget {
++    inner: Arc<Mutex<BudgetState>>,
++}
++
++impl IntersectionBudget {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    /// Use `capacity` as the speculative intersection buffer size on the next
++    /// render without reading counts back from the GPU.
++    pub fn set_speculative(&self, capacity: u32) {
++        self.inner.lock().expect("budget lock").speculative = Some(capacity.max(1));
++    }
++
++    /// Force an exact GPU readback on the next render (draining the GPU peak
++    /// accumulated since the previous readback).
++    pub fn request_exact_readback(&self) {
++        self.inner.lock().expect("budget lock").speculative = None;
++    }
++
++    /// Take the latest exact observation produced by a readback render, if any.
++    pub fn take_observation(&self) -> Option<BudgetObservation> {
++        self.inner.lock().expect("budget lock").last_observation.take()
++    }
++
++    pub(crate) fn begin_step(
++        &self,
++        device: &burn_cubecl::CubeDevice,
++    ) -> (Option<u32>, Option<CubeTensor>) {
++        let mut state = self.inner.lock().expect("budget lock");
++        let previous = state.previous.take().filter(|t| &t.device == device);
++        let speculative = if previous.is_some() {
++            state.speculative
++        } else {
++            None
++        };
++        (speculative, previous)
++    }
++
++    pub(crate) fn finish_step(
++        &self,
++        previous: Option<CubeTensor>,
++        observation: Option<BudgetObservation>,
++    ) {
++        let mut state = self.inner.lock().expect("budget lock");
++        state.previous = previous;
++        if let Some(obs) = observation {
++            state.last_observation = Some(obs);
++        }
++    }
++}
+diff --git a/crates/brush-render/src/gaussian_splats.rs b/crates/brush-render/src/gaussian_splats.rs
+index f6fc995..31c5de2 100644
+--- a/crates/brush-render/src/gaussian_splats.rs
++++ b/crates/brush-render/src/gaussian_splats.rs
+@@ -24,7 +24,7 @@ pub enum SplatRenderMode {
+ /// Forward/backward rasterizer mode. Replaces the old `bwd_info: bool` so the
+ /// test-only smooth-cutoff variant rides along on the same enum that already
+ /// switches in/out the backward bookkeeping.
+-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
++#[derive(Clone, Debug, Default)]
+ pub enum RasterPass {
+     /// Forward only — inference / eval. No backward bookkeeping, hard
+     /// `alpha >= 1/255` cutoff.
+@@ -32,8 +32,9 @@ pub enum RasterPass {
+     Forward,
+     /// Forward + backward bookkeeping (training). Hard cutoff.
+     Backward,
+-    /// Image and parameter gradients only. No visibility or refinement statistics.
+-    BackwardImage,
++    /// Image and parameter gradients only. Optional explicit capacity handle
++    /// enables zero-readback speculative intersection sizing.
++    BackwardImage(Option<crate::capacity::IntersectionBudget>),
+     /// Backward + C^1 smoothstep around the alpha=1/255 cutoff. Test-only:
+     /// makes the analytical backward agree with finite-diff at the cutoff,
+     /// at the cost of a sub-1/255 forward shift on edge pixels.
+@@ -41,8 +42,27 @@ pub enum RasterPass {
+ }
+ 
+ impl RasterPass {
++    pub fn backward_image() -> Self {
++        Self::BackwardImage(None)
++    }
++
++    /// Attach an explicit caller-owned capacity budget to an image-only pass.
++    pub fn with_budget(self, budget: crate::capacity::IntersectionBudget) -> Self {
++        match self {
++            Self::BackwardImage(_) => Self::BackwardImage(Some(budget)),
++            other => other,
++        }
++    }
++
++    pub(crate) fn budget(&self) -> Option<&crate::capacity::IntersectionBudget> {
++        match self {
++            Self::BackwardImage(budget) => budget.as_ref(),
++            _ => None,
++        }
++    }
++
+     pub const fn image_only(&self) -> bool {
+-        matches!(self, Self::BackwardImage)
++        matches!(self, Self::BackwardImage(_))
+     }
+ 
+     pub const fn bwd_info(&self) -> bool {
+diff --git a/crates/brush-render/src/kernels/cached_tile_offsets.rs b/crates/brush-render/src/kernels/cached_tile_offsets.rs
+new file mode 100644
+index 0000000..56a2577
+--- /dev/null
++++ b/crates/brush-render/src/kernels/cached_tile_offsets.rs
+@@ -0,0 +1,40 @@
++use crate::get_tile_offset::CHECKS_PER_ITER;
++use burn::cubecl;
++use burn::cubecl::prelude::*;
++
++/// Close ranges at the last real key even when the next key is padding, and
++/// accumulate the peak intersection count in `counts[1]` between readbacks.
++#[cube(launch)]
++pub fn cached_offsets(
++    counts: &mut Tensor<u32>,
++    previous: &Tensor<u32>,
++    num_tiles: u32,
++    ids: &Tensor<u32>,
++    offsets: &mut Tensor<u32>,
++) {
++    let base = ABSOLUTE_POS as u32 * CHECKS_PER_ITER;
++    let count = counts[0];
++    if base == 0u32 {
++        counts[1] = max(count, previous[1]);
++    }
++    let end = min(count, ids.len() as u32);
++    if base >= end {
++        terminate!();
++    }
++    #[unroll]
++    for j in 0..CHECKS_PER_ITER {
++        let i = base + j;
++        if i < end {
++            let tile = ids[i as usize];
++            if tile < num_tiles {
++                let start = tile as usize * 2usize;
++                if i == 0u32 || ids[(max(i, 1u32) - 1u32) as usize] != tile {
++                    offsets[start] = i;
++                }
++                if i + 1u32 == end || ids[min(i + 1u32, end - 1u32) as usize] != tile {
++                    offsets[start + 1usize] = i + 1u32;
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/brush-render/src/kernels/map_gaussians.rs b/crates/brush-render/src/kernels/map_gaussians.rs
+index cf5cb5e..f4b7455 100644
+--- a/crates/brush-render/src/kernels/map_gaussians.rs
++++ b/crates/brush-render/src/kernels/map_gaussians.rs
+@@ -17,10 +17,20 @@ pub fn map_gaussians_to_intersect_kernel(
+     compact_gid_from_isect: &mut Tensor<u32>,
+     tile_bw: u32,
+     tile_bh: u32,
+-    num_visible: u32,
++    num_visible: &Tensor<u32>,
++    num_intersections: &Tensor<u32>,
+ ) {
+     let compact_gid = ABSOLUTE_POS as u32;
+-    if compact_gid >= num_visible {
++    // Emit only the unused tail. Each dispatched lane owns a disjoint
++    // sequence of slots after the prefix reserved by projection.
++    let stride = CUBE_COUNT_X * CUBE_COUNT_Y * CUBE_COUNT_Z * CUBE_DIM_X;
++    let mut pad = num_intersections[0] + compact_gid;
++    while pad < tile_id_from_isect.len() as u32 {
++        tile_id_from_isect[pad as usize] = tile_bw * tile_bh;
++        compact_gid_from_isect[pad as usize] = 0u32;
++        pad += stride;
++    }
++    if compact_gid >= num_visible[0] {
+         terminate!();
+     }
+ 
+@@ -43,7 +53,11 @@ pub fn map_gaussians_to_intersect_kernel(
+     // tiles. But the two dispatches go through separate shader optimisation
+     // passes, so cap emission at `pf_count` and pad any leftover budget (belt
+     // and suspenders).
+-    let pf_count = splat_cum_hit_counts[compact_gid as usize] - base_isect_id;
++    let capacity = tile_id_from_isect.len() as u32;
++    if base_isect_id >= capacity {
++        terminate!();
++    }
++    let pf_count = min(splat_cum_hit_counts[compact_gid as usize], capacity) - base_isect_id;
+ 
+     // Tile id past the valid range — radix-sorts after every real tile
+     // and lives outside `tile_offsets`, so the rasterize pass never
+diff --git a/crates/brush-render/src/kernels/mod.rs b/crates/brush-render/src/kernels/mod.rs
+index efdb699..a31fed6 100644
+--- a/crates/brush-render/src/kernels/mod.rs
++++ b/crates/brush-render/src/kernels/mod.rs
+@@ -10,6 +10,7 @@
+     clippy::similar_names
+ )]
+ 
++pub mod cached_tile_offsets;
+ pub mod camera_model;
+ pub mod helpers;
+ pub mod map_gaussians;
+diff --git a/crates/brush-render/src/kernels/project_forward.rs b/crates/brush-render/src/kernels/project_forward.rs
+index 86bcb78..48bc83c 100644
+--- a/crates/brush-render/src/kernels/project_forward.rs
++++ b/crates/brush-render/src/kernels/project_forward.rs
+@@ -26,7 +26,7 @@ pub fn project_forward_kernel(
+     global_from_compact_gid: &mut Tensor<u32>,
+     compact_from_global: &mut Tensor<u32>,
+     opacities: &mut Tensor<f32>,
+-    depths: &mut Tensor<f32>,
++    depths: &mut Tensor<u32>,
+     num_visible: &mut Tensor<Atomic<u32>>,
+     intersect_counts: &mut Tensor<u32>,
+     num_intersections: &mut Tensor<Atomic<u32>>,
+@@ -48,6 +48,8 @@ pub fn project_forward_kernel(
+         compact_from_global[global_gid as usize] = 0u32;
+     }
+     opacities[global_gid as usize] = 0.0f32;
++    intersect_counts[global_gid as usize] = 0u32;
++    max_radius[global_gid as usize] = 0.0f32;
+ 
+     // means(3) + quats(4) + log_scales(3)
+     let base = (global_gid * 10u32) as usize;
+@@ -145,5 +147,34 @@ pub fn project_forward_kernel(
+ 
+     let write_id = Atomic::fetch_add(&num_visible[0], 1u32);
+     global_from_compact_gid[write_id as usize] = global_gid;
+-    depths[write_id as usize] = mean_c.z();
++    depths[write_id as usize] = u32::reinterpret(mean_c.z());
++}
++
++/// Initialize the projection counters, depth padding and raster outputs
++/// together before any workgroup can reserve a compact index.
++#[cube(launch)]
++pub fn initialize(
++    num_visible: &mut Tensor<u32>,
++    intersections: &mut Tensor<u32>,
++    depths: &mut Tensor<u32>,
++    ids: &mut Tensor<u32>,
++    offsets: &mut Tensor<u32>,
++    visible: &mut Tensor<f32>,
++) {
++    let i = ABSOLUTE_POS;
++    if i == 0usize {
++        num_visible[0] = 0u32;
++        intersections[0] = 0u32;
++        intersections[1] = 0u32;
++    }
++    if i < depths.len() {
++        depths[i] = 0xffff_ffffu32;
++        ids[i] = 0u32;
++    }
++    if i < offsets.len() {
++        offsets[i] = 0u32;
++    }
++    if i < visible.len() {
++        visible[i] = 0.0f32;
++    }
+ }
+diff --git a/crates/brush-render/src/kernels/project_visible.rs b/crates/brush-render/src/kernels/project_visible.rs
+index b4b69a9..9cb53bb 100644
+--- a/crates/brush-render/src/kernels/project_visible.rs
++++ b/crates/brush-render/src/kernels/project_visible.rs
+@@ -28,6 +28,9 @@ pub fn project_visible_kernel(
+     global_from_compact_gid: &Tensor<u32>,
+     compact_from_global: &mut Tensor<u32>,
+     projected: &mut Tensor<f32>,
++    num_visible: &Tensor<u32>,
++    intersect_counts: &Tensor<u32>,
++    compact_counts: &mut Tensor<u32>,
+     u: ProjectUniforms,
+     #[comptime] mip_splatting: bool,
+     #[comptime] has_min_scale: bool,
+@@ -36,11 +39,15 @@ pub fn project_visible_kernel(
+     #[comptime] camera_model: CameraModel,
+ ) {
+     let compact_gid = ABSOLUTE_POS as u32;
+-    if compact_gid >= u.num_visible {
++    if compact_gid >= num_visible[0] {
++        if (compact_gid as usize) < compact_counts.len() {
++            compact_counts[compact_gid as usize] = 0u32;
++        }
+         terminate!();
+     }
+ 
+     let global_gid = global_from_compact_gid[compact_gid as usize];
++    compact_counts[compact_gid as usize] = intersect_counts[global_gid as usize];
+     // Inverse map so the backward's compact gradients can be gathered per
+     // global splat. Offset by one: row 0 of those buffers is the zero row
+     // that culled splats point at.
+diff --git a/crates/brush-render/src/lib.rs b/crates/brush-render/src/lib.rs
+index 7f67901..8af5de5 100644
+--- a/crates/brush-render/src/lib.rs
++++ b/crates/brush-render/src/lib.rs
+@@ -27,6 +27,7 @@ mod tests;
+ 
+ pub mod bounding_box;
+ pub mod camera;
++pub mod capacity;
+ pub mod gaussian_splats;
+ #[doc(hidden)]
+ pub mod get_tile_offset;
+diff --git a/crates/brush-render/src/render.rs b/crates/brush-render/src/render.rs
+index 14cb4e1..bc525f1 100644
+--- a/crates/brush-render/src/render.rs
++++ b/crates/brush-render/src/render.rs
+@@ -15,11 +15,11 @@ use brush_scan::prefix_sum;
+ use brush_sort::radix_argsort;
+ use burn::backend::TensorMetadata;
+ use burn::backend::ops::TransactionPrimitive;
+-use burn::backend::ops::{FloatTensorOps, IntTensorOps, TransactionOps};
++use burn::backend::ops::{IntTensorOps, TransactionOps};
+ use burn::backend::tensor::FloatTensor;
+ use burn::cubecl::CubeDim;
+ use burn::cubecl::calculate_cube_count_elemwise;
+-use burn::tensor::{DType, FloatDType, IntDType};
++use burn::tensor::DType;
+ use burn_cubecl::CubeBackend;
+ use burn_cubecl::kernel::into_contiguous;
+ use glam::{Vec3, uvec2};
+@@ -95,6 +95,27 @@ impl SplatOps for CubeBackend {
+         let device = transforms.device.clone();
+         let client = transforms.client.clone();
+ 
++        let num_tiles = project_uniforms.tile_bounds[0] * project_uniforms.tile_bounds[1];
++        let budget = pass.budget().cloned();
++        let (speculative, previous_counts) = if total_splats > 0 {
++            budget
++                .as_ref()
++                .map_or((None, None), |handle| handle.begin_step(&device))
++        } else {
++            (None, None)
++        };
++
++        let tile_bounds: glam::UVec2 = project_uniforms.tile_bounds.into();
++        let tile_offsets = create_tensor(
++            [tile_bounds.y as usize, tile_bounds.x as usize, 2],
++            &device,
++            DType::U32,
++        );
++        let visible = create_tensor(
++            [if bwd_info { total_splats as usize } else { 1 }],
++            &device,
++            DType::F32,
++        );
+         let (
+             global_from_presort_gid,
+             compact_from_global,
+@@ -109,10 +130,10 @@ impl SplatOps for CubeBackend {
+             let _span = tracing::trace_span!("ProjectSplats").entered();
+ 
+             let total_splats = project_uniforms.total_splats as usize;
+-            let num_visible_buf = Self::int_zeros([1].into(), &device, IntDType::U32);
+-            let num_intersections_buf = Self::int_zeros([1].into(), &device, IntDType::U32);
+-            let intersect_counts = Self::int_zeros([total_splats].into(), &device, IntDType::U32);
+-            let max_radius = Self::float_zeros([total_splats].into(), &device, FloatDType::F32);
++            let num_visible_buf = create_tensor([1], &device, DType::U32);
++            let num_intersections_buf = create_tensor([2], &device, DType::U32);
++            let intersect_counts = create_tensor([total_splats], &device, DType::U32);
++            let max_radius = create_tensor([total_splats], &device, DType::F32);
+ 
+             let global_from_presort_gid = create_tensor([total_splats], &device, DType::U32);
+             // Only backward needs the inverse map. Forward kernels never access
+@@ -120,8 +141,23 @@ impl SplatOps for CubeBackend {
+             let inverse_map_len = if bwd_info { total_splats } else { 1 };
+             let compact_from_global = create_tensor([inverse_map_len], &device, DType::U32);
+             let opacities = create_tensor([total_splats], &device, DType::F32);
+-            let depths = create_tensor([total_splats], &device, DType::F32);
+-
++            let depths = create_tensor([total_splats], &device, DType::U32);
++            let dim = CubeDim::new_1d(256);
++            kernels::project_forward::initialize::launch(
++                &client,
++                calculate_cube_count_elemwise(
++                    &client,
++                    total_splats.max(num_tiles as usize * 2),
++                    dim,
++                ),
++                dim,
++                num_visible_buf.clone().into_tensor_arg(),
++                num_intersections_buf.clone().into_tensor_arg(),
++                depths.clone().into_tensor_arg(),
++                global_from_presort_gid.clone().into_tensor_arg(),
++                tile_offsets.clone().into_tensor_arg(),
++                visible.clone().into_tensor_arg(),
++            );
+             let uniforms = project_uniforms.to_launch_object();
+             let cube_dim = CubeDim::new_1d(kernels::project_forward::WG_SIZE);
+ 
+@@ -158,16 +194,17 @@ impl SplatOps for CubeBackend {
+             )
+         };
+ 
+-        // Read both atomic counts in one transaction BEFORE the sort.
+-        let (num_visible, num_intersections) = if total_splats == 0 {
+-            (0, 0)
++        // Skip the host readback when the caller supplied a speculative capacity.
++        let (num_visible, num_intersections, observation) = if total_splats == 0 {
++            (0, 0, None)
++        } else if let Some(cap) = speculative {
++            (total_splats, cap, None)
+         } else {
+-            let tp = TransactionPrimitive::<Self>::new(
+-                vec![],
+-                vec![],
+-                vec![num_visible_buf, num_intersections_buf],
+-                vec![],
+-            );
++            let mut counts = vec![num_visible_buf.clone(), num_intersections_buf.clone()];
++            if let Some(prev) = &previous_counts {
++                counts.push(prev.clone());
++            }
++            let tp = TransactionPrimitive::<Self>::new(vec![], vec![], counts, vec![]);
+             let data = <Self as TransactionOps<Self>>::tr_execute(tp)
+                 .await
+                 .expect("Failed to read counts");
+@@ -179,27 +216,37 @@ impl SplatOps for CubeBackend {
+                 .clone()
+                 .try_into_vec::<u32>()
+                 .expect("num_intersections")[0];
+-            (num_visible, num_intersections)
++            let peak_intersections = previous_counts.as_ref().map_or(0, |_| {
++                data.read_ints[2]
++                    .clone()
++                    .try_into_vec::<u32>()
++                    .expect("peak")[1]
++            });
++            let obs = budget.as_ref().map(|_| crate::capacity::BudgetObservation {
++                num_visible,
++                num_intersections,
++                peak_intersections,
++                splats: total_splats,
++                num_tiles,
++            });
++            (num_visible, num_intersections, obs)
+         };
+ 
+         project_uniforms.num_visible = num_visible;
+ 
+         let mip_splat = matches!(render_mode, SplatRenderMode::Mip);
+         let img_size: glam::UVec2 = project_uniforms.img_size.into();
+-        let tile_bounds: glam::UVec2 = project_uniforms.tile_bounds.into();
+         let num_visible_sz = (num_visible as usize).max(1);
+ 
+         let global_from_compact_gid = {
+-            let depths = Self::float_slice(depths, &[(0..num_visible_sz).into()]);
++            let depths = Self::int_slice(depths, &[(0..num_visible_sz).into()]);
+             let global_from_presort_gid =
+                 Self::int_slice(global_from_presort_gid, &[(0..num_visible_sz).into()]);
+             let (_, global_from_compact_gid) = tracing::trace_span!("DepthSort")
+                 .in_scope(|| radix_argsort(depths, global_from_presort_gid, 32));
+             global_from_compact_gid
+         };
+-        let compact_counts = Self::int_gather(0, intersect_counts, global_from_compact_gid.clone());
+-        let cum_tiles_hit =
+-            tracing::trace_span!("PrefixSumGaussHits").in_scope(|| prefix_sum(compact_counts));
++        let compact_counts = create_tensor([num_visible_sz], &device, DType::U32);
+         let projected_splats = create_tensor(
+             [num_visible_sz, kernels::helpers::PROJECTED_LANES_USIZE],
+             &device,
+@@ -219,6 +266,9 @@ impl SplatOps for CubeBackend {
+                 global_from_compact_gid.clone().into_tensor_arg(),
+                 compact_from_global.clone().into_tensor_arg(),
+                 projected_splats.clone().into_tensor_arg(),
++                num_visible_buf.clone().into_tensor_arg(),
++                intersect_counts.into_tensor_arg(),
++                compact_counts.clone().into_tensor_arg(),
+                 uniforms,
+                 mip_splat,
+                 has_min_scale,
+@@ -227,8 +277,9 @@ impl SplatOps for CubeBackend {
+                 camera.camera_model,
+             );
+         });
+-        let num_tiles = tile_bounds.x * tile_bounds.y;
+         let buffer_size = (num_intersections as usize).max(1);
++        let cum_tiles_hit =
++            tracing::trace_span!("PrefixSumGaussHits").in_scope(|| prefix_sum(compact_counts));
+         let tile_id_from_isect = create_tensor([buffer_size], &device, DType::U32);
+         let compact_gid_from_isect = create_tensor([buffer_size], &device, DType::U32);
+         tracing::trace_span!("MapGaussiansToIntersect").in_scope(|| {
+@@ -243,33 +294,54 @@ impl SplatOps for CubeBackend {
+                 compact_gid_from_isect.clone().into_tensor_arg(),
+                 project_uniforms.tile_bounds[0],
+                 project_uniforms.tile_bounds[1],
+-                num_visible,
++                num_visible_buf.into_tensor_arg(),
++                num_intersections_buf.clone().into_tensor_arg(),
+             );
+         });
+         let bits = u32::BITS - num_tiles.leading_zeros();
+         let (tile_id_from_isect, compact_gid_from_isect) = tracing::trace_span!("Tile sort")
+             .in_scope(|| radix_argsort(tile_id_from_isect, compact_gid_from_isect, bits));
+         let cube_dim = CubeDim::new_1d(256);
+-        let tile_offsets = Self::int_zeros(
+-            [tile_bounds.y as usize, tile_bounds.x as usize, 2].into(),
+-            &device,
+-            IntDType::U32,
+-        );
+         tracing::trace_span!("GetTileOffsets").in_scope(|| {
+-            get_tile_offsets::launch(
+-                &client,
+-                calculate_cube_count_elemwise(
++            if let (Some(_), Some(prev)) = (speculative, &previous_counts) {
++                kernels::cached_tile_offsets::cached_offsets::launch(
+                     &client,
+-                    num_intersections as usize,
+-                    CubeDim::new_1d(cube_dim.x * CHECKS_PER_ITER),
+-                ),
+-                cube_dim,
+-                num_intersections,
+-                num_tiles,
+-                tile_id_from_isect.into_tensor_arg(),
+-                tile_offsets.clone().into_tensor_arg(),
+-            );
++                    calculate_cube_count_elemwise(
++                        &client,
++                        buffer_size,
++                        CubeDim::new_1d(cube_dim.x * CHECKS_PER_ITER),
++                    ),
++                    cube_dim,
++                    num_intersections_buf.clone().into_tensor_arg(),
++                    prev.clone().into_tensor_arg(),
++                    num_tiles,
++                    tile_id_from_isect.into_tensor_arg(),
++                    tile_offsets.clone().into_tensor_arg(),
++                );
++            } else {
++                get_tile_offsets::launch(
++                    &client,
++                    calculate_cube_count_elemwise(
++                        &client,
++                        num_intersections as usize,
++                        CubeDim::new_1d(cube_dim.x * CHECKS_PER_ITER),
++                    ),
++                    cube_dim,
++                    num_intersections,
++                    num_tiles,
++                    tile_id_from_isect.into_tensor_arg(),
++                    tile_offsets.clone().into_tensor_arg(),
++                );
++            }
+         });
++        if let Some(handle) = budget {
++            let next_prev = if total_splats > 0 {
++                Some(num_intersections_buf)
++            } else {
++                None
++            };
++            handle.finish_step(next_prev, observation);
++        }
+         let out_dim = if bwd_info { 4 } else { 1 };
+         let out_img = create_tensor(
+             [img_size.y as usize, img_size.x as usize, out_dim],
+@@ -281,15 +353,6 @@ impl SplatOps for CubeBackend {
+         } else {
+             (out_img.clone(), create_tensor([1], &device, DType::F32))
+         };
+-        let total_splats = project_uniforms.total_splats as usize;
+-        let visible = if bwd_info {
+-            Self::float_zeros([total_splats].into(), &device, FloatDType::F32)
+-        } else {
+-            // Zero-init the dummy — `create_tensor` doesn't initialise, and
+-            // validate() may read this tensor to check its invariants.
+-            // Using `float_zeros` makes that read a well-defined no-op.
+-            Self::float_zeros([1].into(), &device, FloatDType::F32)
+-        };
+         tracing::trace_span!("Rasterize").in_scope(|| {
+             let uniforms = RasterizeUniformsLaunch::new(
+                 project_uniforms.tile_bounds[0],
+diff --git a/crates/brush-render/src/tests/tile_intersect.rs b/crates/brush-render/src/tests/tile_intersect.rs
+index 9eeca44..88e2ab4 100644
+--- a/crates/brush-render/src/tests/tile_intersect.rs
++++ b/crates/brush-render/src/tests/tile_intersect.rs
+@@ -74,7 +74,8 @@ async fn emitted_tiles(splats: &[Splat]) -> Vec<Vec<u32>> {
+         gids.into_tensor_arg(),
+         TILE_BW,
+         TILE_BH,
+-        splats.len() as u32,
++        create_tensor_from_slice(&[splats.len() as u32], &device, DType::U32).into_tensor_arg(),
++        create_tensor_from_slice(&[num_slots as u32], &device, DType::U32).into_tensor_arg(),
+     );
+ 
+     let tile_ids = MainBackendBase::int_into_data(tile_ids)

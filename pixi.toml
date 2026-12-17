@@ -1855,6 +1855,8 @@ nasm = "*"
 # gilrs (via re_viewer) links libudev through pkg-config at build time.
 libudev = "257.*"
 libxkbcommon = "*"
+# 2.34 is the first conda-forge sysroot above 2.28 (cubecl-common links gettid, glibc >= 2.30).
+sysroot_linux-64 = ">=2.34"
 wayland = "*"
 xorg-libx11 = "*"
 xorg-libxcursor = "*"
@@ -1866,6 +1868,8 @@ xorg-libxrandr = "*"
 clang = "*"
 libudev = "257.*"
 libxkbcommon = "*"
+# 2.34 is the first conda-forge sysroot above 2.28 (cubecl-common links gettid, glibc >= 2.30).
+sysroot_linux-aarch64 = ">=2.34"
 wayland = "*"
 xorg-libx11 = "*"
 xorg-libxcursor = "*"
@@ -1924,7 +1928,7 @@ cwd = "packages/gsplat-rust-renderer"
 description = "Build the gsplat CLI and the trainer"
 
 [feature.gsplat-rust-renderer.tasks.gsplat-brush-cli-build]
-cmd = "cargo install --git https://github.com/ArthurBrussee/brush --rev 1388f74c6fe0236f68ee4915564bf00e9d2e3747 brush-cli --locked --root .brush"
+cmd = "cargo install --git https://github.com/ArthurBrussee/brush --rev 94ee1d8fdf540fcb2eae984ac993d9699cf6594b brush-cli --locked --root .brush"
 cwd = "packages/gsplat-rust-renderer"
 env = { CARGO_TARGET_DIR = "target/brush-cli" }
 description = "Build the pinned, unpatched Brush CLI for training comparisons"

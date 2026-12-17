@@ -5,6 +5,7 @@ pub mod engines;
 pub mod hexel_ply;
 pub mod lod;
 mod metrics;
+pub mod readback;
 mod renderer;
 pub mod settings;
 pub mod statistics;

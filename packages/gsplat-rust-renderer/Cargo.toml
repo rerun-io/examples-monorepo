@@ -17,8 +17,9 @@ pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-wgpu = "=30.0.0"
-burn = { git = "https://github.com/tracel-ai/burn", branch = "main", version = "=0.22.0-pre.3", default-features = false, features = ["std", "wgpu"] }
+wgpu = "30"
+# Must match brush-src/Cargo.toml's `branch = "main"` source; exact rev bb4d9ddd is pinned in Cargo.lock.
+burn = { git = "https://github.com/tracel-ai/burn", branch = "main", default-features = false, features = ["std", "wgpu"] }
 tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "fs", "sync"] }
 brush-render = { path = "target/brush-src/crates/brush-render" }
 brush-serde = { path = "target/brush-src/crates/brush-serde" }
@@ -202,6 +203,37 @@ significant_drop_tightening = "allow" # An update of parking_lot made this trigg
 [profile.release]
 lto = "thin"
 codegen-units = 16
+
+[patch.crates-io]
+wgpu                 = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a5303486913156e094ccf68491fe745af" }
+wgpu-core            = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a5303486913156e094ccf68491fe745af" }
+wgpu-hal             = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a5303486913156e094ccf68491fe745af" }
+wgpu-types           = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a5303486913156e094ccf68491fe745af" }
+naga                 = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a5303486913156e094ccf68491fe745af" }
+
+[patch."https://github.com/tracel-ai/cubecl"]
+cubecl                 = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-common          = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-core            = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-cpp             = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-cpu             = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-cuda            = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-environment     = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-hip             = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-ir              = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-llvm            = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-macros          = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-macros-internal = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-metal           = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-monitoring      = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-opt             = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-runtime         = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-server          = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-spirv           = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-std             = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-tile            = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-wgpu            = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
+cubecl-zspace          = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd" }
 
 # Brush sources and observer patch: recipes/brush-src/recipe.yaml.
 # Bump the recipe rev, rebase its patch, re-lock/install Pixi, then resolve Cargo offline.

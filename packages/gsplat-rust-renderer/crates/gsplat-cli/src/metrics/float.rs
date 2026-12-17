@@ -57,9 +57,8 @@ impl Evaluator {
                     &self.device,
                 )
             };
-            psnr[i] = brush_loss::psnr(tensor(ra), tensor(rb))
-                .into_scalar_async::<f32>()
-                .await?;
+            psnr[i] =
+                crate::readback::read_scalar(brush_loss::psnr(tensor(ra), tensor(rb))).await?;
         }
         let [psnr, alpha_psnr, white_psnr] = psnr;
         Ok(RenderMetrics {

@@ -94,14 +94,13 @@ impl Brush {
         self.device.sync().map_err(|e| anyhow::anyhow!("{e}"))
     }
     pub async fn read_rgba_f32(&self) -> Result<Vec<f32>> {
-        let values = self
-            .output
-            .as_ref()
-            .context("render before readback")?
-            .clone()
-            .into_data_async()
-            .await?
-            .try_into_vec::<f32>()?;
+        let values = crate::readback::read_f32(
+            self.output
+                .as_ref()
+                .context("render before readback")?
+                .clone(),
+        )
+        .await?;
         Ok(if self.packed {
             values
                 .into_iter()

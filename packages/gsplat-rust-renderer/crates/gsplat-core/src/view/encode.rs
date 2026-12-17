@@ -67,7 +67,7 @@ impl Uniforms {
     fn new(camera: &Camera, options: &RenderOptions, scene: &Scene, tiles: glam::UVec2) -> Self {
         let focal = camera.focal();
         let center = camera.center_uv * camera.size.as_vec2();
-        let (clamps, radial_limit) = camera.clamp_limits();
+        let limits = camera.clamp_limits();
         let coefficients = camera.model.coefficients();
         Self {
             view_from_obj: (camera.view_from_world() * glam::Mat4::from(options.world_from_local))
@@ -79,7 +79,7 @@ impl Uniforms {
                 .extend(0.0)
                 .to_array(),
             pinhole_params: [focal.x, focal.y, center.x, center.y],
-            jacobian_clamp_limits: clamps.to_array(),
+            jacobian_clamp_limits: limits.clamps.to_array(),
             image: ImageInfo {
                 width: camera.size.x,
                 height: camera.size.y,
@@ -125,8 +125,8 @@ impl Uniforms {
                 kind: camera.model.kind(),
                 padding: 0,
                 padding2: [0; 2],
-                half_max_render_fov: camera.half_max_render_fov(),
-                radial_limit,
+                half_max_render_fov: limits.half_max_render_fov,
+                radial_limit: limits.radial_limit,
                 padding3: [0.0; 2],
             },
             camera_rotation: camera.rotation.to_array(),
