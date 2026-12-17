@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "slam-rs C ABI for iOS: replays a local clip directory and reports live progress."
+description = "slam-rs C ABI for iOS: local replay, direct rerun+http catalog streaming, live sensors, and native Rerun viewer."
 
 [lib]
 crate-type = ["staticlib", "rlib"]
@@ -15,9 +15,21 @@ workspace = true
 [features]
 gpu-wgpu = ["slam-rs/gpu-wgpu"]
 backend = ["slam-rs/backend"]
+catalog = ["slam-rs/catalog", "dep:kornia-image", "dep:kornia-staging-io", "dep:re_rav1d"]
+viewer = ["dep:rerun", "dep:libc", "dep:nalgebra", "dep:kornia-staging-imgproc"]
 
 [dependencies]
 slam-rs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
+libc = { workspace = true, optional = true }
+nalgebra = { workspace = true, optional = true }
+rerun = { workspace = true, optional = true, features = ["sdk", "server"] }
+kornia-image = { workspace = true, optional = true }
+kornia-staging-imgproc = { workspace = true, optional = true }
+kornia-staging-io = { workspace = true, optional = true }
+re_rav1d = { version = "0.1.3", default-features = false, features = ["bitdepth_8"], optional = true }
+
+[target.'cfg(target_vendor = "apple")'.build-dependencies]
+cc.workspace = true

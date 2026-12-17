@@ -3,14 +3,21 @@ import Foundation
 /// Launch arguments (`devicectl device process launch ... com.emve.SlamNative -- <args>`).
 struct Launch {
     var clip = "arkitscenes"
-    var backend = "cpu"
-    var threads = 1
+    var catalogUrl: String? = nil
+    var dataset: String? = nil
+    var segment: String? = nil
+    var cameras: [String]? = nil
+    var downscale = 1
+    var imuNoise: [Double]? = nil
+    var imuTimeShiftNs: Int64? = nil
+    var backend = "gpu"
+    var threads = 2
     var paceFps: Double? = nil
     var maxFrames: Int? = nil
     var config = "mono_phone_config.json"
     var autoquit = false
 
-    /// Values follow their flag: `-clip x -backend gpu -pace 60|max -max_frames n -threads n -config f -autoquit 1`.
+    /// Values follow their flag: `-clip x | -catalog host:port -dataset d -segment s [-cameras c0,c1] [-downscale n] [-imu_noise a,b,c,d] [-imu_time_shift_ns n] -backend gpu|cpu -pace 60|max -max_frames n -threads n -config f -autoquit 1`.
     static func parse(_ args: [String]) throws -> Launch {
         var launch = Launch()
         var i = 0
@@ -22,6 +29,27 @@ struct Launch {
         while i < args.count {
             switch args[i] {
             case "-clip": launch.clip = try value()
+            case "-catalog":
+                let v = try value()
+                launch.catalogUrl = v.contains("://") ? v : "rerun+http://\(v)"
+            case "-dataset": launch.dataset = try value()
+            case "-segment": launch.segment = try value()
+            case "-cameras":
+                let list = try value().split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                launch.cameras = list.isEmpty ? nil : list
+            case "-downscale":
+                let v = try value()
+                guard let n = Int(v), n > 0 else { throw LaunchError.bad("-downscale", v) }
+                launch.downscale = n
+            case "-imu_noise":
+                let v = try value()
+                let vals = v.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+                guard vals.count == 4 else { throw LaunchError.bad("-imu_noise", v) }
+                launch.imuNoise = vals
+            case "-imu_time_shift_ns":
+                let v = try value()
+                guard let n = Int64(v) else { throw LaunchError.bad("-imu_time_shift_ns", v) }
+                launch.imuTimeShiftNs = n
             case "-backend":
                 let v = try value()
                 guard ["cpu", "gpu", "auto"].contains(v) else { throw LaunchError.bad("-backend", v) }
@@ -42,7 +70,7 @@ struct Launch {
                 launch.maxFrames = n
             case "-config": launch.config = try value()
             case "-autoquit": launch.autoquit = try value() == "1"
-            default: break  // iOS adds its own arguments (-NSDocumentRevisionsDebugMode ...).
+            default: break
             }
             i += 1
         }

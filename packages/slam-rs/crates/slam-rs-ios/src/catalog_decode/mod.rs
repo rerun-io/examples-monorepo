@@ -1,0 +1,18 @@
+//! Bitstream framing (AV1 `av1C`, H.264/H.265 Annex B <-> AVCC/HVCC) and bounded-memory streaming decode
+//! of catalog video packets.
+
+pub mod av1_config;
+mod rav1d;
+pub mod stream;
+#[cfg(target_vendor = "apple")]
+mod vt;
+
+pub use av1_config::{Av1Config, parse_av1_config};
+pub use stream::{ChannelReader, DecoderPref, spawn_streaming_decoder};
+
+use slam_rs::catalog::reader::Packet;
+
+/// Uniform single-packet decoder implemented by Apple VideoToolbox and pure-Rust `re_rav1d`.
+pub(crate) trait CameraDecoder: Send {
+    fn decode_one(&mut self, packet: &Packet, dst: Option<&mut [u8]>) -> Result<(), String>;
+}

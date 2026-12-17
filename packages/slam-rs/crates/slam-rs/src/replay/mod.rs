@@ -486,10 +486,16 @@ pub struct ReplayOptions {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct ReplayStep {
+/// Progress snapshot emitted after each frameset in [`run_replay`].
+pub struct ReplayStep<'a> {
+    pub frame: usize,
+    pub t_ns: i64,
     pub frames: usize,
     pub tracked: usize,
     pub track_ms: f64,
+    pub frameset: &'a [u8],
+    pub pose: Option<(i64, [f64; 7])>,
+    pub vio: &'a Vio<f32>,
 }
 
 /// Completed replay state, published trajectory, and per-frame timing breakdown.
@@ -587,7 +593,7 @@ pub fn run_replay(
     config: VioConfig,
     options: ReplayOptions,
     stop: Option<&AtomicBool>,
-    mut on_step: impl FnMut(ReplayStep),
+    mut on_step: impl FnMut(ReplayStep<'_>),
 ) -> Result<ReplayRun, String> {
     let ReplayInput {
         clip,
@@ -775,10 +781,23 @@ pub fn run_replay(
         {
             pose_latency_ms.push(done.duration_since(pose_arrival).as_secs_f64() * 1e3);
         }
+        let step_pose = (result.status == crate::VioStatus::Tracking)
+            .then(|| {
+                result
+                    .pose
+                    .as_ref()
+                    .map(|p| (result.t_ns, p.world_from_rig))
+            })
+            .flatten();
         on_step(ReplayStep {
+            frame,
+            t_ns,
             frames: frame + 1,
             tracked: publisher.tracked(),
             track_ms: elapsed_ms,
+            frameset: &cur_bytes,
+            pose: step_pose,
+            vio: &vio,
         });
         frame += 1;
     }

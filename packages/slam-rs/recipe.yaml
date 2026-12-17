@@ -1,7 +1,7 @@
 context:
   # The core output's files in slam_rs/: the abi3 extension and the modules that run on numpy + rerun-sdk. The catalog
   # output gets every other file, so a new module lands in exactly one output.
-  core_files: __init__.py rig.py columns.py frontend_log.py config.py machine.py _core.so _core.pyi py.typed
+  core_files: __init__.py blueprint.py rig.py columns.py frontend_log.py config.py machine.py _core.so _core.pyi py.typed
 
 recipe:
   name: slam-rs
@@ -62,7 +62,7 @@ outputs:
         - orjson >=3.11,<4
     tests:
       - python:
-          imports: [slam_rs, slam_rs.rig, slam_rs.frontend_log, slam_rs.config]
+          imports: [slam_rs, slam_rs.blueprint, slam_rs.rig, slam_rs.frontend_log, slam_rs.config]
           pip_check: false
 
   - package:

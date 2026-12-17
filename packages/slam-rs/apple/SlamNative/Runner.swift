@@ -20,25 +20,39 @@ final class Runner: ObservableObject {
 
     func start(_ launch: Launch) {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let clipDir = docs.appendingPathComponent("clips/\(launch.clip)")
         let stamp = Int(Date().timeIntervalSince1970)
-        let runDir = docs.appendingPathComponent("runs/\(launch.clip)-\(launch.backend)-\(stamp)")
+        let label = launch.segment ?? launch.clip
+        let runDir = docs.appendingPathComponent("runs/\(label)-\(launch.backend)-\(stamp)")
         try? FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
         let bundled = Bundle.main.url(forResource: (launch.config as NSString).deletingPathExtension, withExtension: "json")
         let docsConfig = docs.appendingPathComponent(launch.config)
         let config = FileManager.default.fileExists(atPath: docsConfig.path) ? docsConfig : bundled
         var request: [String: Any] = [
-            "clip_dir": clipDir.path,
             "config": config?.path ?? docsConfig.path,
             "backend": launch.backend,
             "threads": launch.threads,
             "out_csv": runDir.appendingPathComponent("poses.csv").path,
         ]
+        if let url = launch.catalogUrl, let ds = launch.dataset, let seg = launch.segment {
+            var cat: [String: Any] = [
+                "url": url,
+                "dataset": ds,
+                "segment": seg,
+                "downscale": launch.downscale,
+            ]
+            if let cams = launch.cameras { cat["cameras"] = cams }
+            if let noise = launch.imuNoise { cat["imu_noise"] = noise }
+            if let shift = launch.imuTimeShiftNs { cat["imu_time_shift_ns"] = shift }
+            request["catalog"] = cat
+        } else {
+            let clipDir = docs.appendingPathComponent("clips/\(launch.clip)")
+            request["clip_dir"] = clipDir.path
+        }
         if let p = launch.paceFps { request["pace_fps"] = p }
         if let n = launch.maxFrames { request["max_frames"] = n }
         guard let data = try? JSONSerialization.data(withJSONObject: request), let json = String(data: data, encoding: .utf8) else { return }
         let thermalStart = Device.thermal()
-        log("SLAMIOS start clip=\(launch.clip) backend=\(launch.backend) pace=\(launch.paceFps.map { String($0) } ?? "max") metal_device=\"\(Device.gpuName())\" thermal=\(thermalStart)")
+        log("SLAMIOS start target=\(label) backend=\(launch.backend) threads=\(launch.threads) pace=\(launch.paceFps.map { String($0) } ?? "max") metal_device=\"\(Device.gpuName())\" thermal=\(thermalStart)")
         running = true
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }
@@ -77,9 +91,10 @@ final class Runner: ObservableObject {
         let track = s["track_ms"] as? [String: Any] ?? [:]
         let front = s["frontend_ms"] as? [String: Any] ?? [:]
         return "SLAMIOS summary lane=\(s["lane"] ?? "?") adapter=\"\(s["adapter"] ?? "?")\" tracked=\(s["tracked"] ?? "?")/\(s["framesets"] ?? "?") "
-            + "wall_s=\(num(s["wall_s"])) fps=\(num(s["fps"])) first_track_s=\(num(s["first_track_s"])) "
-            + "track_ms p50=\(num(track["p50"])) p95=\(num(track["p95"])) frontend_ms mean=\(num(front["mean"])) p95=\(num(front["p95"])) "
-            + "setup_s=\(num(s["setup_s"])) io_wait_s=\(num(s["io_read_s"])) resets=\((s["resets"] as? [Any])?.count ?? 0)"
+            + "wall_s=\(num(s["wall_s"])) finish_map_s=\(num(s["finish_map_s"])) e2e_fps=\(num(s["e2e_fps"])) fps=\(num(s["fps"])) "
+            + "first_track_s=\(num(s["first_track_s"])) track_ms p50=\(num(track["p50"])) p95=\(num(track["p95"])) "
+            + "frontend_ms mean=\(num(front["mean"])) p95=\(num(front["p95"])) "
+            + "fetch_s=\(num(s["catalog_fetch_s"])) io_wait_s=\(num(s["io_read_s"])) resets=\((s["resets"] as? [Any])?.count ?? 0)"
     }
 
     private func poll() {

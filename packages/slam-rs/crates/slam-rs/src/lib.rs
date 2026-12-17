@@ -47,6 +47,7 @@ pub mod pyramid;
 pub mod replay;
 pub mod sched;
 pub mod types;
+pub mod viz_colors;
 
 /// Version of the core, as declared in `crates/slam-rs/Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
