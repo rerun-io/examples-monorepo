@@ -680,7 +680,11 @@ async fn main() -> Result<()> {
                 let dataset = dataset.context("provide either --dataset <DIR> or --rrd <FILE>")?;
                 DatasetManifest::load(&dataset)?.train_source(&dataset, false)?
             };
-            let frames: Vec<_> = source.frames.collect::<Result<_>>()?;
+            // Keep only index and camera per frame; the decoded RGB is dropped as frames are read.
+            let frames: Vec<live_splat_core::render_layer::LayerFrame> = source
+                .frames
+                .map(|f| f.map(|f| (&f).into()))
+                .collect::<Result<_>>()?;
             let stats = live_splat_core::render_layer::render_layer(
                 &frames,
                 &device,

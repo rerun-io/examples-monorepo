@@ -6,6 +6,7 @@
 //! `DepthVideoStream` under the camera's pinhole, with the run's recording id, so the layer stacks onto the run's
 //! `.rrd`. It runs after training and never touches the training loop.
 
+use crate::rerun_log::{FRAME_TIMELINE, MAP_ENTITY, RIG_CAM_ENTITY, VIDEO_TIMELINE};
 use crate::{camera::FrameCamera, frame::PosedFrame};
 use anyhow::{Context, Result, bail, ensure};
 use brush_render::{
@@ -14,7 +15,6 @@ use brush_render::{
     render_splats,
     shaders::SH_C0,
 };
-use burn::tensor::s;
 use exoego_reader::Segment;
 use glam::{Quat, Vec3, uvec2};
 use rerun::{
@@ -26,9 +26,8 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-pub const MAP_ENTITY: &str = "/world/runs/live_splat/splats";
-pub const CAM_ENTITY: &str = "/world/rig_00/cam_00";
-const TIMELINE: &str = "video_time";
+/// Largest 10-bit depth code; depth beyond `MAX_CODE / meter` is written as invalid (0), not clamped.
+const MAX_CODE: f32 = 1023.0;
 const SOG_FIELDS: [&str; 8] = [
     "meta",
     "means_l",
@@ -58,7 +57,7 @@ pub struct RenderLayerOptions {
     pub depth_range_m: f32,
     /// ffmpeg binary with libsvtav1.
     pub ffmpeg: String,
-    /// SVT-AV1 CRF (lower = better).
+    /// SVT-AV1 CRF of the RGB stream (lower = better). Depth is always encoded lossless.
     pub crf: u32,
     /// Keyframe interval in frames.
     pub keyint: u32,
@@ -72,11 +71,38 @@ pub struct RenderLayerStats {
     pub frames: usize,
     pub snapshots: usize,
     pub skipped_before_first_snapshot: usize,
+    /// Input frames the run logged no pose for (not trained on, or other input flags); not rendered.
+    pub skipped_without_pose: usize,
     pub width: u32,
     pub height: u32,
     pub rgb_bytes: usize,
     pub depth_bytes: usize,
     pub render_s: f64,
+}
+
+/// What the layer needs of an input frame: its index (the run's `frame_index`) and camera model. Built from a
+/// [`PosedFrame`] as frames are read, so the decoded RGB is not kept.
+#[derive(Debug, Clone)]
+pub struct LayerFrame {
+    pub seq_index: usize,
+    pub camera: FrameCamera,
+}
+
+impl From<&PosedFrame> for LayerFrame {
+    fn from(f: &PosedFrame) -> Self {
+        Self {
+            seq_index: f.seq_index,
+            camera: f.camera,
+        }
+    }
+}
+
+/// The camera pose the run logged for one frame, and the `video_time` it logged it at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoggedPose {
+    pub video_time_ns: i64,
+    pub position: Vec3,
+    pub rotation: Quat,
 }
 
 type Planes = BTreeMap<&'static str, Vec<u8>>;
@@ -87,11 +113,11 @@ fn comp(field: &str) -> ComponentIdentifier {
 
 /// `video_time -> SOG planes` of every snapshot in the run's `.rrd` (`meta` stored as UTF-8 bytes).
 async fn load_snapshots(seg: &mut Segment) -> Result<BTreeMap<i64, Planes>> {
-    let tl = TimelineName::from(TIMELINE);
+    let tl = TimelineName::from(VIDEO_TIMELINE);
     let mut out: BTreeMap<i64, Planes> = BTreeMap::new();
     for field in SOG_FIELDS {
         let c = comp(field);
-        let ids = seg.temporal_ids_in(&[(MAP_ENTITY, c)], TIMELINE, (i64::MIN, i64::MAX));
+        let ids = seg.temporal_ids_in(&[(MAP_ENTITY, c)], VIDEO_TIMELINE, (i64::MIN, i64::MAX));
         seg.fetch(&ids, |chunk| {
             let times: Vec<i64> = chunk
                 .iter_component_indices(tl, c)
@@ -122,32 +148,49 @@ async fn load_snapshots(seg: &mut Segment) -> Result<BTreeMap<i64, Planes>> {
     Ok(out)
 }
 
-/// `video_time -> (position, rotation)` of the camera as the run logged it (after any pose revision).
-async fn load_poses(seg: &mut Segment) -> Result<BTreeMap<i64, (Vec3, Quat)>> {
-    let tl = TimelineName::from(TIMELINE);
+/// `frame_index -> pose` of the camera as the run logged it at capture (`rerun_log::log_frame_stream` writes the
+/// pose on both `frame_index` and `video_time`). Joining on `frame_index` does not depend on how the run turned
+/// timestamps into `video_time` (frame 0 and timestamp-less datasets get the run's wall clock there).
+pub async fn load_poses(seg: &mut Segment) -> Result<BTreeMap<i64, LoggedPose>> {
+    let (frame_tl, video_tl) = (
+        TimelineName::from(FRAME_TIMELINE),
+        TimelineName::from(VIDEO_TIMELINE),
+    );
     let (tc, qc) = (
         ComponentIdentifier::from_static_str("Transform3D:translation"),
         ComponentIdentifier::from_static_str("Transform3D:quaternion"),
     );
-    let mut t_map = BTreeMap::new();
-    let mut q_map = BTreeMap::new();
-    for (c, is_t) in [(tc, true), (qc, false)] {
-        let ids = seg.temporal_ids_in(&[(CAM_ENTITY, c)], TIMELINE, (i64::MIN, i64::MAX));
+    let mut t_map: BTreeMap<i64, (i64, Vec3)> = BTreeMap::new();
+    let mut q_map: BTreeMap<i64, Quat> = BTreeMap::new();
+    for c in [tc, qc] {
+        let ids = seg.temporal_ids_in(&[(RIG_CAM_ENTITY, c)], FRAME_TIMELINE, (i64::MIN, i64::MAX));
         seg.fetch(&ids, |chunk| {
-            let times: Vec<i64> = chunk
-                .iter_component_indices(tl, c)
+            let frames: Vec<i64> = chunk
+                .iter_component_indices(frame_tl, c)
                 .map(|(t, _)| t.as_i64())
                 .collect();
-            if is_t {
-                for (t, v) in times.iter().zip(chunk.iter_slices::<[f32; 3]>(c)) {
+            let times: Vec<i64> = chunk
+                .iter_component_indices(video_tl, c)
+                .map(|(t, _)| t.as_i64())
+                .collect();
+            ensure!(
+                frames.len() == times.len(),
+                "{RIG_CAM_ENTITY}: pose rows without both {FRAME_TIMELINE} and {VIDEO_TIMELINE}"
+            );
+            if c == tc {
+                for ((f, t), v) in frames
+                    .iter()
+                    .zip(&times)
+                    .zip(chunk.iter_slices::<[f32; 3]>(c))
+                {
                     if let Some(p) = v.first() {
-                        t_map.insert(*t, Vec3::from_array(*p));
+                        t_map.insert(*f, (*t, Vec3::from_array(*p)));
                     }
                 }
             } else {
-                for (t, v) in times.iter().zip(chunk.iter_slices::<[f32; 4]>(c)) {
+                for (f, v) in frames.iter().zip(chunk.iter_slices::<[f32; 4]>(c)) {
                     if let Some(q) = v.first() {
-                        q_map.insert(*t, Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize());
+                        q_map.insert(*f, Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize());
                     }
                 }
             }
@@ -157,7 +200,18 @@ async fn load_poses(seg: &mut Segment) -> Result<BTreeMap<i64, (Vec3, Quat)>> {
     }
     Ok(t_map
         .into_iter()
-        .filter_map(|(t, p)| q_map.get(&t).map(|q| (t, (p, *q))))
+        .filter_map(|(f, (t, p))| {
+            q_map.get(&f).map(|q| {
+                (
+                    f,
+                    LoggedPose {
+                        video_time_ns: t,
+                        position: p,
+                        rotation: *q,
+                    },
+                )
+            })
+        })
         .collect())
 }
 
@@ -243,6 +297,15 @@ async fn depth_splats(splats: &Splats, cam_pos: Vec3, cam_fwd: Vec3) -> Result<S
     ))
 }
 
+/// How a stream is encoded.
+#[derive(Debug, Clone, Copy)]
+enum Av1Recipe {
+    /// 8-bit RGB → BT.709 limited-range 4:2:0, tagged, so decoders do not guess the colour matrix.
+    Rgb { crf: u32 },
+    /// 10-bit depth codes in Y (U = V = 512), full range and lossless, so codes (and invalid 0) survive exactly.
+    Depth,
+}
+
 /// ffmpeg reading raw frames on stdin and writing an AV1 low-overhead OBU stream on stdout.
 struct Av1Encoder {
     child: std::process::Child,
@@ -251,34 +314,54 @@ struct Av1Encoder {
 }
 
 impl Av1Encoder {
-    fn new(ffmpeg: &str, pix_fmt: &str, w: u32, h: u32, crf: u32, keyint: u32) -> Result<Self> {
-        let mut child = Command::new(ffmpeg)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                pix_fmt,
-                "-s",
-                &format!("{w}x{h}"),
-                "-r",
-                "30",
-                "-i",
-                "-",
-            ])
-            .args([
-                "-c:v",
-                "libsvtav1",
-                "-preset",
+    fn new(ffmpeg: &str, recipe: Av1Recipe, w: u32, h: u32, keyint: u32) -> Result<Self> {
+        let size = format!("{w}x{h}");
+        let keyint = keyint.to_string();
+        // pred-struct=1 (low delay) gives one temporal unit per input frame. SVT-AV1 4.2 lossless mode is not
+        // lossless on detailed inter frames at preset 6 and above (the encoder test checks this), so depth uses 4.
+        let (preset, input, output): (&str, Vec<String>, Vec<String>) = match recipe {
+            Av1Recipe::Rgb { crf } => (
                 "8",
-                "-crf",
-                &crf.to_string(),
-                "-g",
-                &keyint.to_string(),
-            ])
-            .args(["-svtav1-params", "pred-struct=1", "-f", "obu", "-"])
+                vec!["-pix_fmt".into(), "rgb24".into()],
+                [
+                    "-vf",
+                    "scale=out_color_matrix=bt709:out_range=tv",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-colorspace",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-color_range",
+                    "tv",
+                    "-crf",
+                    &crf.to_string(),
+                    "-svtav1-params",
+                    "pred-struct=1",
+                ]
+                .map(String::from)
+                .to_vec(),
+            ),
+            // `-color_range pc` on the input only tags the samples; as an output option it would rescale them.
+            Av1Recipe::Depth => (
+                "4",
+                ["-pix_fmt", "yuv420p10le", "-color_range", "pc"]
+                    .map(String::from)
+                    .to_vec(),
+                ["-svtav1-params", "lossless=1:pred-struct=1"]
+                    .map(String::from)
+                    .to_vec(),
+            ),
+        };
+        let mut child = Command::new(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo"])
+            .args(&input)
+            .args(["-s", &size, "-r", "30", "-i", "-"])
+            .args(["-c:v", "libsvtav1", "-preset", preset, "-g", &keyint])
+            .args(&output)
+            .args(["-f", "obu", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -349,7 +432,7 @@ pub fn split_temporal_units(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
             && !has_seq
             && let Some(sh) = seq
         {
-            // Insert after the temporal delimiter (2 bytes: header + zero size).
+            // Insert after the temporal delimiter (2 bytes: header + zero size; checked when it was read).
             let mut u = cur[..2].to_vec();
             u.extend_from_slice(sh);
             u.extend_from_slice(&cur[2..]);
@@ -359,6 +442,10 @@ pub fn split_temporal_units(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
         }
         cur.clear();
     };
+    ensure!(
+        bytes.is_empty() || (bytes[0] >> 3) & 0x0f == 2,
+        "AV1 stream does not start with a temporal delimiter"
+    );
     while pos < bytes.len() {
         let header = bytes[pos];
         let obu_type = (header >> 3) & 0x0f;
@@ -372,6 +459,10 @@ pub fn split_temporal_units(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
         let payload = &bytes[pos + hdr_len + n..end];
         match obu_type {
             2 => {
+                ensure!(
+                    end - pos == 2,
+                    "AV1 temporal delimiter with an extension or payload"
+                );
                 flush(&mut cur, has_seq, is_key, &seq_header, &mut units);
                 has_seq = false;
                 is_key = false;
@@ -449,10 +540,46 @@ fn even(v: u32) -> u32 {
     v & !1
 }
 
-/// Render the run's map at every frame and write the layer. `frames` are the run's training frames, in capture order
-/// (the ones it logged poses for); their timestamps map to `video_time` as `t - frames[0].timestamp_ns`.
+/// RGBA float render (row stride `stride` pixels) → `w x h` rgb24 bytes.
+pub fn pack_rgb24(px: &[f32], stride: u32, w: u32, h: u32) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * stride + x) * 4) as usize;
+            for c in 0..3 {
+                rgb.push((px[i + c].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            }
+        }
+    }
+    rgb
+}
+
+/// Depth render (RGBA: depth colour `c` in [0, 1] through the DC term, alpha `a`) → yuv420p10le with the 10-bit depth
+/// code in Y and neutral chroma (U = V = 512). Pixels with little alpha, no depth, or depth beyond `MAX_CODE / meter`
+/// get code 0 (invalid).
+pub fn pack_depth_yuv420p10(d: &[f32], stride: u32, w: u32, h: u32, meter: f32) -> Vec<u8> {
+    let mut yuv = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * stride + x) * 4) as usize;
+            let (c, a) = (d[i], d[i + 3]);
+            let code = if a > 0.05 && c > 0.0 {
+                let scaled = (c / a * DEPTH_COLOR_MAX_M * meter).round();
+                if scaled <= MAX_CODE { scaled as u16 } else { 0 }
+            } else {
+                0
+            };
+            yuv.extend_from_slice(&code.to_le_bytes());
+        }
+    }
+    yuv.extend(std::iter::repeat_n([0x00u8, 0x02u8], (w * h / 2) as usize).flatten());
+    yuv
+}
+
+/// Render the run's map at every frame and write the layer. `frames` are the run's training frames, in capture order;
+/// each is rendered at the pose and `video_time` the run logged for its `frame_index`.
 pub async fn render_layer(
-    frames: &[PosedFrame],
+    frames: &[LayerFrame],
     device: &burn::tensor::Device,
     opts: &RenderLayerOptions,
 ) -> Result<RenderLayerStats> {
@@ -466,10 +593,21 @@ pub async fn render_layer(
         opts.splat_rrd.display()
     );
     let poses = load_poses(&mut seg).await?;
-    let first_ts = frames[0].timestamp_ns;
     let cam0: &FrameCamera = &frames[0].camera;
     let (w, h) = (even(cam0.width), even(cam0.height));
     ensure!(w >= 16 && h >= 16, "frame too small to encode");
+    if let Some(f) = frames
+        .iter()
+        .find(|f| f.camera.width != cam0.width || f.camera.height != cam0.height)
+    {
+        bail!(
+            "frame size changes inside the run ({}x{} vs {}x{})",
+            f.camera.width,
+            f.camera.height,
+            cam0.width,
+            cam0.height
+        );
+    }
 
     let recording_id = match &opts.recording_id {
         Some(id) => id.clone(),
@@ -482,52 +620,51 @@ pub async fn render_layer(
         opts.rgb_entity.as_str(),
         &rerun::VideoStream::new(rerun::components::VideoCodec::AV1),
     )?;
-    let max_code = 1023.0f32;
     if let Some(de) = &opts.depth_entity {
         log_depth_static(
             &rec,
             de,
             opts.depth_meter,
-            f64::from(opts.depth_range_m * opts.depth_meter).min(1023.0),
+            f64::from((opts.depth_range_m * opts.depth_meter).min(MAX_CODE)),
         )?;
     }
 
-    let mut rgb_enc = Av1Encoder::new(&opts.ffmpeg, "rgb24", w, h, opts.crf, opts.keyint)?;
+    let mut rgb_enc = Av1Encoder::new(
+        &opts.ffmpeg,
+        Av1Recipe::Rgb { crf: opts.crf },
+        w,
+        h,
+        opts.keyint,
+    )?;
     let mut depth_enc = opts
         .depth_entity
         .as_ref()
-        .map(|_| Av1Encoder::new(&opts.ffmpeg, "yuv420p10le", w, h, opts.crf, opts.keyint))
+        .map(|_| Av1Encoder::new(&opts.ffmpeg, Av1Recipe::Depth, w, h, opts.keyint))
         .transpose()?;
-    let mut times = Vec::new();
+    // (frame_index, video_time) of every rendered frame.
+    let mut rows: Vec<(i64, i64)> = Vec::new();
     let mut current: Option<(i64, Splats)> = None;
-    let mut skipped = 0;
-    let mut used = std::collections::BTreeSet::new();
+    let (mut skipped, mut skipped_without_pose, mut decoded) = (0, 0, 0);
     for f in frames {
-        let t = f.timestamp_ns - first_ts;
+        let frame_index = f.seq_index as i64;
+        let Some(&LoggedPose {
+            video_time_ns: t,
+            position: pos,
+            rotation: rot,
+        }) = poses.get(&frame_index)
+        else {
+            skipped_without_pose += 1;
+            continue;
+        };
         let Some((&snap_t, planes)) = snapshots.range(..=t).next_back() else {
             skipped += 1;
             continue;
         };
         if current.as_ref().is_none_or(|(ct, _)| *ct != snap_t) {
             current = Some((snap_t, decode_snapshot(planes, device)?));
-            used.insert(snap_t);
+            decoded += 1;
         }
         let splats = &current.as_ref().unwrap().1;
-        // The pose the run logged for this frame (within 1 ms), else the input pose.
-        let (pos, rot) = poses
-            .range(t - 1_000_000..=t + 1_000_000)
-            .next()
-            .map(|(_, p)| *p)
-            .unwrap_or((f.position, f.rotation));
-        if f.camera.width != cam0.width || f.camera.height != cam0.height {
-            bail!(
-                "frame size changes inside the run ({}x{} vs {}x{})",
-                f.camera.width,
-                f.camera.height,
-                cam0.width,
-                cam0.height
-            );
-        }
         let camera = f.camera.to_brush_camera(pos, rot)?;
         let size = uvec2(f.camera.width, f.camera.height);
         let (img, _) = render_splats(
@@ -540,55 +677,27 @@ pub async fn render_layer(
         )
         .await;
         let px = img.into_data_async().await?.try_into_vec::<f32>()?;
-        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                let i = ((y * size.x + x) * 4) as usize;
-                for c in 0..3 {
-                    rgb.push((px[i + c].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-                }
-            }
-        }
-        rgb_enc.push(&rgb)?;
+        rgb_enc.push(&pack_rgb24(&px, size.x, w, h))?;
         if let Some(enc) = depth_enc.as_mut() {
             let ds = depth_splats(splats, pos, rot * Vec3::Z).await?;
             let (dimg, _) =
                 render_splats(ds, &camera, size, Vec3::ZERO, None, TextureMode::Float).await;
-            let d = dimg
-                .slice(s![.., .., 0..4])
-                .into_data_async()
-                .await?
-                .try_into_vec::<f32>()?;
-            // yuv420p10le: Y = depth code (10 bit), U = V = 512 (neutral).
-            let mut yuv = Vec::with_capacity((w * h * 3) as usize);
-            for y in 0..h {
-                for x in 0..w {
-                    let i = ((y * size.x + x) * 4) as usize;
-                    let (c, a) = (d[i], d[i + 3]);
-                    let code = if a > 0.05 && c > 0.0 {
-                        let z = c / a * DEPTH_COLOR_MAX_M;
-                        (z * opts.depth_meter).round().clamp(0.0, max_code) as u16
-                    } else {
-                        0
-                    };
-                    yuv.extend_from_slice(&code.to_le_bytes());
-                }
-            }
-            yuv.extend(std::iter::repeat_n([0x00u8, 0x02u8], (w * h / 2) as usize).flatten());
-            enc.push(&yuv)?;
+            let d = dimg.into_data_async().await?.try_into_vec::<f32>()?;
+            enc.push(&pack_depth_yuv420p10(&d, size.x, w, h, opts.depth_meter))?;
         }
-        times.push(t);
+        rows.push((frame_index, t));
     }
     let rgb_units = rgb_enc.finish()?;
     ensure!(
-        rgb_units.len() == times.len(),
+        rgb_units.len() == rows.len(),
         "RGB encoder returned {} units for {} frames",
         rgb_units.len(),
-        times.len()
+        rows.len()
     );
     let rgb_bytes = rgb_units.iter().map(Vec::len).sum();
-    for (t, unit) in times.iter().zip(rgb_units) {
-        rec.set_time(TIMELINE, rerun::TimeCell::from_duration_nanos(*t));
+    for (&(frame_index, t), unit) in rows.iter().zip(rgb_units) {
+        rec.set_time(VIDEO_TIMELINE, rerun::TimeCell::from_duration_nanos(t));
+        rec.set_time_sequence(FRAME_TIMELINE, frame_index);
         rec.log(
             opts.rgb_entity.as_str(),
             &rerun::VideoStream::update_fields().with_sample(unit),
@@ -598,22 +707,24 @@ pub async fn render_layer(
     if let (Some(enc), Some(de)) = (depth_enc, &opts.depth_entity) {
         let units = enc.finish()?;
         ensure!(
-            units.len() == times.len(),
+            units.len() == rows.len(),
             "depth encoder returned {} units for {} frames",
             units.len(),
-            times.len()
+            rows.len()
         );
         depth_bytes = units.iter().map(Vec::len).sum();
-        for (t, unit) in times.iter().zip(units) {
-            rec.set_time(TIMELINE, rerun::TimeCell::from_duration_nanos(*t));
+        for (&(frame_index, t), unit) in rows.iter().zip(units) {
+            rec.set_time(VIDEO_TIMELINE, rerun::TimeCell::from_duration_nanos(t));
+            rec.set_time_sequence(FRAME_TIMELINE, frame_index);
             log_depth_sample(&rec, de, unit)?;
         }
     }
     rec.flush_blocking()?;
     Ok(RenderLayerStats {
-        frames: times.len(),
-        snapshots: used.len(),
+        frames: rows.len(),
+        snapshots: decoded,
         skipped_before_first_snapshot: skipped,
+        skipped_without_pose,
         width: w,
         height: h,
         rgb_bytes,
@@ -625,6 +736,143 @@ pub async fn render_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_codes_pack_into_y_with_neutral_chroma_and_far_or_faint_pixels_invalid() {
+        // 2x2 RGBA depth render with a row stride of 3 pixels: (colour, alpha) per pixel.
+        let px = |c: f32, a: f32| [c, c, c, a];
+        let d: Vec<f32> = [
+            px(1.0 / DEPTH_COLOR_MAX_M * 0.5, 0.5), // 1 m at alpha 0.5 -> code 100
+            px(2.0 / DEPTH_COLOR_MAX_M, 1.0),       // 2 m -> 200
+            px(0.0, 0.0),                           // padding column
+            px(0.5, 0.01),                          // too faint -> 0
+            px(20.0 / DEPTH_COLOR_MAX_M, 1.0),      // 20 m > 1023 / 100 -> invalid 0, not clamped
+            px(0.0, 0.0),
+        ]
+        .concat();
+        let yuv = pack_depth_yuv420p10(&d, 3, 2, 2, 100.0);
+        let y: Vec<u16> = yuv[..8]
+            .chunks(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(y, [100, 200, 0, 0]);
+        assert_eq!(
+            yuv.len(),
+            2 * 2 * 3,
+            "Y plus two quarter-size 10-bit chroma planes"
+        );
+        assert!(
+            yuv[8..]
+                .chunks(2)
+                .all(|b| u16::from_le_bytes([b[0], b[1]]) == 512)
+        );
+    }
+
+    #[test]
+    fn rgb_pack_drops_alpha_and_row_padding() {
+        let px: Vec<f32> = [
+            [0.0, 0.5, 1.0, 1.0],
+            [2.0, -1.0, 0.25, 1.0],
+            [9.0, 9.0, 9.0, 9.0],
+        ]
+        .concat();
+        assert_eq!(pack_rgb24(&px, 3, 2, 1), [0, 128, 255, 255, 0, 64]);
+    }
+
+    #[test]
+    fn depth_field_descriptors_match_the_depth_video_viewer_archetype() {
+        let d = depth_field(
+            "codec",
+            <rerun::components::VideoCodec as rerun::Component>::name(),
+        );
+        assert_eq!(d.component.as_str(), "DepthVideoStream:codec");
+        assert_eq!(
+            d.archetype.map(|a| a.to_string()).as_deref(),
+            Some("rerun.archetypes.DepthVideoStream")
+        );
+        assert_eq!(
+            d.component_type.map(|t| t.to_string()).as_deref(),
+            Some("rerun.components.VideoCodec")
+        );
+    }
+
+    #[tokio::test]
+    async fn poses_join_on_frame_index_whatever_video_time_the_run_used() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("render-layer-poses-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("run.rrd");
+        {
+            let rec = rerun::RecordingStreamBuilder::new("live-splat").save(&path)?;
+            // Frame 0 at the run's wall clock (not 0) and frame 1 earlier, as live.rs logs timestamp-less frames.
+            for (frame, t, x) in [
+                (0i64, 7_000_000i64, 1.0f32),
+                (1, 5_000_000, 2.0),
+                (3, 9_000_000, 3.0),
+            ] {
+                rec.set_time(VIDEO_TIMELINE, rerun::TimeCell::from_duration_nanos(t));
+                rec.set_time_sequence(FRAME_TIMELINE, frame);
+                rec.log(
+                    RIG_CAM_ENTITY,
+                    &rerun::Transform3D::from_translation_rotation(
+                        [x, 0.0, 0.0],
+                        rerun::Quaternion::IDENTITY,
+                    ),
+                )?;
+            }
+            rec.flush_blocking()?;
+        }
+        let mut seg = Segment::open_local(std::slice::from_ref(&path)).await?;
+        let poses = load_poses(&mut seg).await?;
+        assert_eq!(poses.keys().copied().collect::<Vec<_>>(), [0, 1, 3]);
+        assert_eq!(poses[&0].video_time_ns, 7_000_000);
+        assert_eq!(poses[&1].position, Vec3::new(2.0, 0.0, 0.0));
+        assert_eq!(poses[&3].rotation, Quat::IDENTITY);
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    /// The real ffmpeg recipe: one temporal unit per frame, and depth codes come back exactly (lossless, full range).
+    #[test]
+    fn depth_encoder_is_lossless_with_one_unit_per_frame() -> Result<()> {
+        let (w, h, n) = (64u32, 48u32, 5usize);
+        let frames: Vec<Vec<u8>> = (0..n)
+            .map(|k| {
+                let d: Vec<f32> = (0..w * h)
+                    .flat_map(|i| {
+                        let z = 0.2 + ((i as usize * 7 + k * 13) % 900) as f32 / 100.0; // 0.2..9.2 m
+                        [z / DEPTH_COLOR_MAX_M, 0.0, 0.0, 1.0]
+                    })
+                    .collect();
+                pack_depth_yuv420p10(&d, w, w, h, 100.0)
+            })
+            .collect();
+        let mut enc = Av1Encoder::new("ffmpeg", Av1Recipe::Depth, w, h, 3)?;
+        for f in &frames {
+            enc.push(f)?;
+        }
+        let units = enc.finish()?;
+        assert_eq!(units.len(), n);
+        let dir = std::env::temp_dir().join(format!("render-layer-enc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let obu = dir.join("depth.obu");
+        std::fs::write(&obu, units.concat())?;
+        let out = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&obu)
+            .args(["-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-"])
+            .output()?;
+        ensure!(out.status.success(), "ffmpeg decode failed");
+        let want = frames.concat();
+        let first_diff = out.stdout.iter().zip(&want).position(|(a, b)| a != b);
+        assert!(
+            out.stdout == want,
+            "depth codes changed through the encoder: {} vs {} bytes, first difference at byte {first_diff:?}",
+            out.stdout.len(),
+            want.len()
+        );
+        std::fs::remove_file(&obu)?;
+        Ok(())
+    }
 
     fn obu(kind: u8, payload: &[u8]) -> Vec<u8> {
         let mut v = vec![(kind << 3) | 0x02, payload.len() as u8];
