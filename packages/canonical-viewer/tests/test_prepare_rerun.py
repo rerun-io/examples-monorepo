@@ -9,9 +9,9 @@ from canonical_viewer.apis.prepare_rerun import (
     APPROVED_LARGE_PATCHES,
     PACKAGE_DIR,
     PATCHED_CRATES,
-    PROXY_SLOW_READER_PATCH,
     RERUN_PATCHES,
     RERUN_TAG,
+    SDK_PATCHES,
     PrepareRerunConfig,
     prepare_tree,
 )
@@ -87,7 +87,7 @@ def test_patches_over_100_added_lines_are_approved() -> None:
         )
 
 
-def test_only_proxy_patch_prepares_just_rerun_with_slow_reader_patch(tmp_path: Path, monkeypatch) -> None:
+def test_sdk_patch_set_prepares_only_rerun_with_sdk_patches(tmp_path: Path, monkeypatch) -> None:
     calls: list[tuple[Path, list[Path]]] = []
 
     def fake_prepare_tree(destination: Path, archive, *, source_id: str, patches: list[Path]) -> bool:
@@ -95,5 +95,5 @@ def test_only_proxy_patch_prepares_just_rerun_with_slow_reader_patch(tmp_path: P
         return True
 
     monkeypatch.setattr("canonical_viewer.apis.prepare_rerun.prepare_tree", fake_prepare_tree)
-    prepare_main(PrepareRerunConfig(target_dir=tmp_path, only_proxy_patch=True))
-    assert calls == [(tmp_path / "patch" / f"rerun-{RERUN_TAG}", [PACKAGE_DIR / PROXY_SLOW_READER_PATCH])]
+    prepare_main(PrepareRerunConfig(target_dir=tmp_path, patch_set="sdk"))
+    assert calls == [(tmp_path / "patch" / f"rerun-{RERUN_TAG}", [PACKAGE_DIR / p for p in SDK_PATCHES])]

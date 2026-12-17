@@ -2205,6 +2205,12 @@ cmd = "python tools/prepare_rerun.py"
 cwd = "packages/canonical-viewer"
 description = "Check out the Rerun tag into target/patch/ and apply patches/ (skipped when unchanged)"
 
+[feature.canonical-viewer.tasks.canonical-viewer-prepare-sdk]
+args = ["target_dir"]
+cmd = "python tools/prepare_rerun.py --patch-set sdk --target-dir {{ target_dir }}"
+cwd = "packages/canonical-viewer"
+description = "Check out the Rerun tag into target_dir/patch/ with SDK patches only"
+
 # The prepare step is in the command, not in depends-on: other environments call this task (gsplat's tests), and pixi
 # resolves a called task's depends-on in the caller's environment.
 [feature.canonical-viewer.tasks.canonical-viewer-build]
