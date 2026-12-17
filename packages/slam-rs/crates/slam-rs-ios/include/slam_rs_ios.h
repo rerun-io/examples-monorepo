@@ -44,7 +44,7 @@ bool slam_live_push_frame_nv12(
     const double *k,
     const float *arkit_world_from_camera
 );
-void slam_live_push_video(int64_t t_ns, const uint8_t *sample, size_t len);
+void slam_live_push_video(int64_t t_ns, const uint8_t *sample, size_t len, bool is_keyframe);
 char *slam_live_status(void);
 char *slam_live_stop(void);
 

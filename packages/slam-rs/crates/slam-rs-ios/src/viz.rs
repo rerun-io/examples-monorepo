@@ -23,14 +23,11 @@ const MAP_EVERY: usize = 10;
 const MAX_MAP_LANDMARKS: usize = 8_000;
 
 pub mod paths {
-    pub use crate::layers::{CAMERA, PINHOLE, RIG, TIMELINE, TRACKS, VIDEO};
-    pub const WORLD: &str = "/world";
-    pub const IMAGE: &str = "/world/rig_00/cam_00/pinhole/image";
-    pub const GYRO: &str = "/world/rig_00/imu_00/gyro";
-    pub const ACCEL: &str = "/world/rig_00/imu_00/accel";
-    pub const SLAM_TRAJECTORY: &str = "/world/runs/slam_rs/trajectory";
-    pub const SLAM_TRAIL: &str = "/world/runs/slam_rs/trail";
-    pub const LANDMARKS: &str = "/world/runs/slam_rs/landmarks";
+    pub use crate::layers::{
+        ACCEL, CAMERA, GYRO, PINHOLE, RIG, SLAM_LANDMARKS as LANDMARKS, SLAM_TRAIL,
+        SLAM_TRAJECTORY, TIMELINE, TRACKS, VIDEO, WORLD,
+    };
+    pub use slam_rs::exoego::IMAGE_0 as IMAGE;
     pub const READOUT: &str = "/stats/readout";
     pub const SUMMARY: &str = "/stats/summary";
     pub const TRACK_MS: &str = "/stats/track_ms";
@@ -162,6 +159,7 @@ impl Viz {
             Some(proxy_url),
             external_url,
             rrd,
+            true,
         )?;
         Ok(Self {
             rec,

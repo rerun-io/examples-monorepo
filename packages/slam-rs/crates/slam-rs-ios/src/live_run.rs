@@ -247,8 +247,8 @@ impl LiveRun {
         self.drain_combiner(&mut combiner);
     }
 
-    pub fn push_video(&self, t_ns: i64, sample: &[u8]) {
-        self.layers.video_sample(t_ns, sample);
+    pub fn push_video(&self, t_ns: i64, sample: &[u8], is_keyframe: bool) {
+        self.layers.video_sample(t_ns, sample, is_keyframe);
     }
 
     pub fn push_frame(

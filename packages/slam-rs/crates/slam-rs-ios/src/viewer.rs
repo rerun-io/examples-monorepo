@@ -513,12 +513,21 @@ fn live() -> Option<Arc<LiveRun>> {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn slam_live_push_video(t_ns: i64, sample: *const u8, len: usize) {
+pub unsafe extern "C" fn slam_live_push_video(
+    t_ns: i64,
+    sample: *const u8,
+    len: usize,
+    is_keyframe: bool,
+) {
     if sample.is_null() {
         return;
     }
     if let Some(run) = live() {
-        run.push_video(t_ns, unsafe { std::slice::from_raw_parts(sample, len) });
+        run.push_video(
+            t_ns,
+            unsafe { std::slice::from_raw_parts(sample, len) },
+            is_keyframe,
+        );
     }
 }
 

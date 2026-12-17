@@ -1,8 +1,10 @@
-//! Canonical `exoego:v2` entity paths, timelines, and SLAM colour palette shared across
-//! `slam-rs-ios`, `robocap-live`, and `robocap-recorder`.
+//! Canonical `exoego:v2` entity paths and timelines shared across `slam-rs-ios`, `robocap-live`,
+//! and `robocap-recorder`. Visual colours live in [`crate::viz_colors`].
 //!
 //! Mirrors `dataforge.schema` and `slam_rs.blueprint` so Rust producers stay in lockstep with
-//! Python blueprints without per-crate string or RGB duplication.
+//! Python blueprints without per-crate string duplication.
+
+pub use crate::viz_colors::{ARKIT_TRAIL_RGB, DIM_TRAJECTORY_RGB, SLAM_TRAIL_RGB};
 
 /// Primary elapsed-seconds timeline across all `exoego:v2` recordings (`dataforge.schema.TIMELINE`).
 pub const TIMELINE: &str = "video_time";
@@ -46,18 +48,8 @@ pub const SLAM_LANDMARKS: &str = "/world/runs/slam_rs/landmarks";
 /// Device-pose comparison trail (e.g. ARKit).
 pub const RIG_TRAIL: &str = "/world/runs/rig_00/trail";
 
-/// Cyan-blue used for `slam-rs` trajectory and trail in `SlamViewer`.
-pub const SLAM_COLOR: [u8; 3] = [80, 200, 255];
 /// Amber-gold used for RoboCap live trajectory/trail (`robocap-live`, `robocap-recorder`).
 pub const ROBOCAP_TRAJECTORY_COLOR: [u8; 3] = [255, 180, 40];
-/// Orange used for side-by-side ARKit rig trail.
-pub const ARKIT_COLOR: [u8; 3] = [255, 150, 40];
-/// Yellow used for 2D tracked keypoints on camera panes.
-pub const TRACKS_COLOR: [u8; 3] = [255, 210, 40];
-/// Orange used for 3D landmarks when ARKit is off.
-pub const LANDMARKS_COLOR: [u8; 3] = [255, 130, 50];
-/// Yellow used for 3D landmarks when ARKit's orange trail is shown.
-pub const LANDMARKS_WITH_ARKIT_COLOR: [u8; 3] = [255, 210, 70];
 
 /// `/world/rig_00/cam_NN`.
 pub fn cam_path(camera: usize) -> String {

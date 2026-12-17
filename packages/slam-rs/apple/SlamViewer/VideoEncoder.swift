@@ -68,13 +68,13 @@ final class VideoEncoder {
         let pts = CMTime(value: CMTimeValue((t * 1e9).rounded()), timescale: 1_000_000_000)
         let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: pts, duration: .invalid,
                                                      frameProperties: nil, infoFlagsOut: nil) { [weak self] status, _, sample in
-            guard status == noErr, let sample, let annexB = VideoEncoder.annexB(sample) else {
+            guard status == noErr, let sample, let packet = VideoEncoder.annexB(sample) else {
                 self?.queue.async { self?.failures += 1 }
                 return
             }
             let tNs = Int64((CMSampleBufferGetPresentationTimeStamp(sample).seconds * 1e9).rounded())
-            annexB.withUnsafeBytes { raw in
-                slam_live_push_video(tNs, raw.bindMemory(to: UInt8.self).baseAddress, annexB.count)
+            packet.data.withUnsafeBytes { raw in
+                slam_live_push_video(tNs, raw.bindMemory(to: UInt8.self).baseAddress, packet.data.count, packet.isKeyframe)
             }
         }
         if status != noErr { queue.async { [weak self] in self?.failures += 1 } }
@@ -94,7 +94,7 @@ final class VideoEncoder {
     }
 
     /// AVCC (4-byte lengths) to Annex B (start codes), with SPS and PPS in front of a keyframe.
-    static func annexB(_ sample: CMSampleBuffer) -> Data? {
+    static func annexB(_ sample: CMSampleBuffer) -> (data: Data, isKeyframe: Bool)? {
         guard let block = CMSampleBufferGetDataBuffer(sample) else { return nil }
         var out = Data()
         let startCode: [UInt8] = [0, 0, 0, 1]
@@ -129,7 +129,7 @@ final class VideoEncoder {
             out.append(bytes + offset, count: nalLength)
             offset += nalLength
         }
-        return out
+        return (out, keyframe)
     }
 }
 
