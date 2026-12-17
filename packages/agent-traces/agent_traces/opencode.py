@@ -40,6 +40,7 @@ TOOL_KINDS: dict[str, ev.ToolKind] = {
     "websearch": "web_search",
     "codesearch": "web_search",
     "task": "subagent",
+    "subagent": "subagent",
     "todowrite": "plan",
     "todoread": "plan",
 }
@@ -203,6 +204,10 @@ class SessionRow:
     """Session creation time in Unix milliseconds."""
     time_updated: int | None = None
     """Session update time in Unix milliseconds, when present."""
+    agent: str = ""
+    """Active agent mode when recorded on session_v2."""
+    fork_session_id: str = ""
+    """Origin session identifier for forked sessions, when present."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,10 +287,13 @@ def discover(home: Path) -> Discovery:
         has_parts: bool = "session_part" in tables
         columns: set[str] = {row[1] for row in connection.execute("pragma table_info(session_v2)")}
         updated_expr: str = "time_updated" if "time_updated" in columns else "null"
+        agent_expr: str = "agent" if "agent" in columns else "''"
+        fork_expr: str = "fork_session_id" if "fork_session_id" in columns else "''"
         sessions: dict[str, SessionRow] = {
             row[0]: SessionRow(row[0], row[1] or "", row[2], row[3] or "", row[4], float(row[5] or 0.0), int(row[6] or 0),
-                               int(row[7]) if row[7] is not None else None)
-            for row in connection.execute(f"select id, parent_id, directory, title, version, cost, time_created, {updated_expr} from session_v2")}
+                               int(row[7]) if row[7] is not None else None, row[8] or "", row[9] or "")
+            for row in connection.execute(
+                f"select id, parent_id, directory, title, version, cost, time_created, {updated_expr}, {agent_expr}, {fork_expr} from session_v2")}
         latest_msg: dict[str, int] = {
             session_id: int(latest)
             for session_id, latest in connection.execute("select session_id, max(time_created) from session_message group by session_id")
@@ -340,11 +348,27 @@ def parse_tree(database: Path, rows: list[SessionRow], trees: dict[str, list[Mes
     models: set[str] = set()
     parsed: dict[str, list[ev.TimedRecord]] = {row.session_id: interpret(trees[row.session_id], skipped, models) for row in rows}
     root: SessionRow = rows[0]
+    subagents: dict[str, list[ev.TimedRecord]] = {row.session_id: parsed[row.session_id] for row in rows[1:]}
+    agent_metadata: dict[str, ev.AgentMetadata] = {}
+    for child in rows[1:]:
+        parent_id: str = child.parent_id
+        if parent_id == root.session_id or parent_id not in subagents:
+            parent_id = ""
+        agent_metadata[child.session_id] = ev.AgentMetadata(
+            agent_type=child.agent,
+            description=child.title,
+            parent_agent_id=parent_id,
+            relation="subagent",
+        )
+    properties: dict[str, ev.Scalar | None] = {
+        "title": root.title, "cwd": root.directory, "models": ",".join(sorted(models)),
+        "cli_versions": ",".join(sorted({row.version for row in rows})), "total_cost_usd": root.cost,
+    }
+    if root.fork_session_id:
+        properties["forked_from"] = root.fork_session_id
     return ev.Session(
-        root.session_id, "opencode", database, parsed[root.session_id], {row.session_id: parsed[row.session_id] for row in rows[1:]}, skipped,
-        agent="opencode",
-        properties={"title": root.title, "cwd": root.directory, "models": ",".join(sorted(models)),
-                    "cli_versions": ",".join(sorted({row.version for row in rows})), "total_cost_usd": root.cost},
+        root.session_id, "opencode", database, parsed[root.session_id], subagents, skipped,
+        agent="opencode", properties=properties, agent_metadata=agent_metadata,
     )
 
 

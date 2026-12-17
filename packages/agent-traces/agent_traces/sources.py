@@ -13,14 +13,14 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Generic, Self, TypeVar
+from typing import Any, Generic, Protocol, Self, TypeVar, runtime_checkable
 
 import orjson
 import zstandard
 from serde import SerdeError, serde
 from serde import field as serde_field
 
-from agent_traces.events import Session
+from agent_traces.events import Scalar, Session, SessionLink
 
 MISSING_INPUT: str = "missing"
 """Fingerprint marker shared by extra-input collection and incremental checks."""
@@ -336,3 +336,27 @@ def parse_fingerprinted(source: SessionSource, transcript_hash: str) -> Session:
     """Parse the inventoried bytes and add hashes of extra inputs actually consumed."""
     session: Session = source.parse()
     return replace(session, source_sha256=fingerprint_with_extras(transcript_hash, session.extra_inputs))
+
+
+@runtime_checkable
+class SessionLinkSource(Protocol):
+    """Optional resolver that attaches external cross-session lineage."""
+
+    def lookup(self, agent: str, session_id: str) -> SessionLink | None: ...
+
+
+def apply_session_link(session: Session, link: SessionLink | None) -> Session:
+    """Attach optional cross-session orchestrator properties without altering unlinked recordings."""
+    if link is None:
+        return session
+    extra: dict[str, Scalar | None] = {
+        "orchestrator": link.orchestrator,
+        "orchestrator_agent_id": link.orchestrator_agent_id,
+    }
+    if link.parent_session_id:
+        extra["parent_session_id"] = link.parent_session_id
+    if link.parent_orchestrator_agent_id:
+        extra["parent_orchestrator_agent_id"] = link.parent_orchestrator_agent_id
+    if link.parent_orchestrator_host:
+        extra["parent_orchestrator_host"] = link.parent_orchestrator_host
+    return replace(session, properties={**session.properties, **extra})

@@ -269,14 +269,36 @@ def parse_session_inventory(source_path: Path, paths: dict[str, list[Path]], too
         if agent_id:
             rows.sort(key=lambda row: cast(int, row.timestamp_ns))
         transcripts[agent_id] = interpret_records(rows)
+    spawn_call_owners: dict[str, str] = {
+        row.payload.call_id: owner
+        for owner, records_batch in transcripts.items()
+        for row in records_batch
+        if isinstance(row.payload, ev.ToolCall) and row.payload.call_id
+    }
+    spawn_from_result: dict[str, tuple[str, str]] = {
+        row.payload.agent_id: (owner, row.payload.call_id)
+        for owner, records_batch in transcripts.items()
+        for row in records_batch
+        if isinstance(row.payload, ev.ToolResult) and row.payload.agent_id
+    }
     metadata: dict[str, ev.AgentMetadata] = {}
-    for identity, files in metadata_paths.items():
-        for path in files:
+    for identity, files in paths.items():
+        if not identity:
+            continue
+        labels: AgentLabels = AgentLabels()
+        for meta_path in metadata_paths.get(identity, ()):
             try:
-                labels: AgentLabels = from_json(AgentLabels, path.read_bytes())
+                labels = from_json(AgentLabels, meta_path.read_bytes())
             except (SerdeError, ValueError) as error:
-                raise ValueError(f"{path}: invalid agent metadata ({type(error).__name__})") from None
-            metadata[identity] = ev.AgentMetadata(labels.agentType, labels.description)
+                raise ValueError(f"{meta_path}: invalid agent metadata ({type(error).__name__})") from None
+        result_link: tuple[str, str] | None = spawn_from_result.get(identity)
+        spawn_call_id: str = labels.toolUseId or (result_link[1] if result_link is not None else "")
+        parent_agent_id: str = spawn_call_owners.get(spawn_call_id, result_link[0] if result_link is not None else "")
+        if parent_agent_id == identity:
+            parent_agent_id = ""
+        is_workflow: bool = any("workflows" in file_path.parts for file_path in files)
+        relation: ev.AgentRelation = "workflow" if is_workflow else "subagent"
+        metadata[identity] = ev.AgentMetadata(labels.agentType, labels.description, parent_agent_id, spawn_call_id, relation)
     if workflows:
         earliest: int | None = min((row.timestamp_ns for records in transcripts.values() for row in records), default=None)
         transcripts[""].extend(workflow_records(workflows, earliest))

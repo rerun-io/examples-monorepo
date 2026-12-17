@@ -550,3 +550,37 @@ def test_batch_rejects_transcript_as_home(tmp_path: Path, provider: str, capsys:
     assert result.returncode == 1
     assert f"FAILED {path}:" in result.stdout
     assert not out.exists()
+
+
+def test_pluggable_session_link_source_attaches_cross_session_properties(tmp_path: Path) -> None:
+    """An optional generic SessionLinkSource adds cross-session properties without altering unlinked runs."""
+    from agent_traces.events import SessionLink
+
+    home: Path = tmp_path / ".claude"
+    SessionBuilder(home / "projects/one/linked.jsonl").add("user", message={"content": "hello"})
+
+    class FakeLinkSource:
+        def lookup(self, agent: str, session_id: str) -> SessionLink | None:
+            if agent == "claude" and session_id == "linked":
+                return SessionLink(
+                    orchestrator="external-runner",
+                    orchestrator_agent_id="run-child",
+                    parent_session_id="parent-uuid",
+                    parent_orchestrator_agent_id="run-parent",
+                    parent_orchestrator_host="host-a",
+                )
+            return None
+
+    out_linked: Path = tmp_path / "linked"
+    assert convert_all_main(ConvertAllConfig(home=home, out=out_linked), link_source=FakeLinkSource()).converted == 1
+    props = read_entities(out_linked / "claude/linked.rrd")["/__properties/session"]
+    assert props["orchestrator"].to_pylist() == [["external-runner"]]
+    assert props["orchestrator_agent_id"].to_pylist() == [["run-child"]]
+    assert props["parent_session_id"].to_pylist() == [["parent-uuid"]]
+    assert props["parent_orchestrator_agent_id"].to_pylist() == [["run-parent"]]
+    assert props["parent_orchestrator_host"].to_pylist() == [["host-a"]]
+
+    out_plain: Path = tmp_path / "plain"
+    assert convert_all_main(ConvertAllConfig(home=home, out=out_plain)).converted == 1
+    plain_props = read_entities(out_plain / "claude/linked.rrd")["/__properties/session"]
+    assert "orchestrator" not in plain_props.column_names

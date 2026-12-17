@@ -35,8 +35,11 @@ TOOL_KINDS: dict[str, ev.ToolKind] = {
     "search_web": "web_search",
     "call_mcp_tool": "mcp",
     "invoke_subagent": "subagent",
+    "define_subagent": "subagent",
     "manage_subagents": "subagent",
     "send_message": "subagent",
+    "swarm": "subagent",
+    "run_workflow": "subagent",
     "update_steps": "plan",
     "manage_task": "plan",
     "generate_image": "image",
@@ -185,9 +188,16 @@ def conversation_source(tree: tuple[str, ...], transcripts: dict[str, Path],
     """Inventory a conversation and all its descendants."""
     conversation_id: str = tree[0]
     inputs: tuple[Path, ...] = tuple(transcripts[identity] for identity in tree)
-    summary: Summary = summaries.get(conversation_id, Summary())
-    meta_digest: str = hashlib.sha256(orjson.dumps((summary.title, summary.workspace))).hexdigest() if (summary.title or summary.workspace) else ""
-    return SessionSource(conversation_id, inputs[0], inputs, lambda: parse_conversation(tree, inputs, summary, profile),
+    tree_summaries: dict[str, Summary] = {identity: summaries.get(identity, Summary()) for identity in tree}
+    summary: Summary = tree_summaries[conversation_id]
+    meta_payload: list[tuple[str, str, str, str]] = [
+        (identity, tree_summaries[identity].title, tree_summaries[identity].workspace, tree_summaries[identity].parent)
+        for identity in tree
+    ]
+    meta_digest: str = hashlib.sha256(orjson.dumps(meta_payload)).hexdigest() if any(
+        item[1] or item[2] or item[3] for item in meta_payload
+    ) else ""
+    return SessionSource(conversation_id, inputs[0], inputs, lambda: parse_conversation(tree, inputs, tree_summaries, profile),
                          project=summary.workspace, folded=inputs[1:], metadata_digest=meta_digest)
 
 
@@ -209,14 +219,52 @@ def session_source(path: Path) -> SessionSource:
     raise ValueError(f"{path}: conversation is a subagent; convert its parent")
 
 
-def parse_conversation(tree: tuple[str, ...], inputs: tuple[Path, ...], summary: Summary, profile: str) -> ev.Session:
+def _extract_spawned_conversation_id(text: str) -> str:
+    """Extract `conversationId` from an `invoke_subagent` tool result payload when present."""
+    start: int = text.find("{")
+    end: int = text.rfind("}")
+    if start < 0 or end <= start:
+        return ""
+    try:
+        parsed: object = orjson.loads(text[start:end + 1])
+    except orjson.JSONDecodeError:
+        return ""
+    if isinstance(parsed, dict) and isinstance(parsed.get("conversationId"), str):
+        return parsed["conversationId"]
+    return ""
+
+
+def parse_conversation(tree: tuple[str, ...], inputs: tuple[Path, ...], summaries: dict[str, Summary], profile: str) -> ev.Session:
     """Parse the main conversation and each folded subagent."""
     skipped: Counter[str] = Counter()
     models: set[str] = set()
     parsed: list[list[ev.TimedRecord]] = [interpret(path, skipped, models) for path in inputs]
+    root_id: str = tree[0]
+    summary: Summary = summaries.get(root_id, Summary())
+    subagents: dict[str, list[ev.TimedRecord]] = dict(zip(tree[1:], parsed[1:], strict=True))
+    spawn_calls: dict[str, str] = {}
+    for records_batch in parsed:
+        for record in records_batch:
+            if isinstance(record.payload, ev.ToolResult) and record.payload.name == "invoke_subagent" and record.payload.call_id:
+                child_id: str = _extract_spawned_conversation_id(record.payload.text)
+                if child_id in subagents:
+                    spawn_calls.setdefault(child_id, record.payload.call_id)
+    agent_metadata: dict[str, ev.AgentMetadata] = {}
+    for child_id in tree[1:]:
+        child_summary: Summary = summaries.get(child_id, Summary())
+        parent_id: str = child_summary.parent
+        if parent_id == root_id or parent_id not in subagents:
+            parent_id = ""
+        agent_metadata[child_id] = ev.AgentMetadata(
+            description=child_summary.title,
+            parent_agent_id=parent_id,
+            spawn_call_id=spawn_calls.get(child_id, ""),
+            relation="subagent",
+        )
     return ev.Session(
-        tree[0], profile, inputs[0], parsed[0], dict(zip(tree[1:], parsed[1:], strict=True)), skipped, agent="antigravity",
+        root_id, profile, inputs[0], parsed[0], subagents, skipped, agent="antigravity",
         properties={"title": summary.title, "cwd": summary.workspace, "models": ",".join(sorted(models))},
+        agent_metadata=agent_metadata,
     )
 
 
@@ -244,6 +292,7 @@ def interpret(path: Path, skipped: Counter[str], models: set[str]) -> list[ev.Ti
             skipped["media_reference"] += len(step.media)
         extras: dict[str, ev.Scalar] = {"step_index": step.step_index, "status": step.status}
         turn_id: str = ""
+        message_id: str = ""
         payloads: list[ev.Payload] = []
         match step.type:
             case "USER_INPUT":
@@ -251,6 +300,7 @@ def interpret(path: Path, skipped: Counter[str], models: set[str]) -> list[ev.Ti
                 payloads = [ev.TurnBoundary("start"), ev.Prompt(step.content)]
             case "PLANNER_RESPONSE":
                 pending.clear()  # An interrupted response leaves its calls unanswered.
+                message_id = f"step-{step.step_index}"
                 payloads = [ev.Thinking(step.thinking)] if step.thinking else []
                 payloads += [ev.AssistantText(step.content)] if step.content else []
                 for position, call in enumerate(step.tool_calls):
@@ -276,6 +326,6 @@ def interpret(path: Path, skipped: Counter[str], models: set[str]) -> list[ev.Ti
                 payloads = [ev.Lifecycle("api_errors", step.error or step.content, "ERROR")]
             case _:
                 skipped[f"unknown_step:{step.type}"] += 1
-        records += [ev.TimedRecord(payload, stamp, step.step_index, extras, turn_id=turn_id, message_id=f"step-{step.step_index}", model=model)
+        records += [ev.TimedRecord(payload, stamp, step.step_index, extras, turn_id=turn_id, message_id=message_id, model=model)
                     for payload in payloads]
     return records

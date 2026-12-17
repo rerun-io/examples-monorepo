@@ -281,3 +281,5 @@ class AgentLabels:
     """Provider agent type."""
     description: str = ""
     """Task description."""
+    toolUseId: str = ""
+    """Spawning tool call identifier when recorded by the harness."""
