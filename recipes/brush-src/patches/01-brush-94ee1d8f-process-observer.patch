@@ -1,5 +1,11 @@
+Subject: [PATCH] Expose training step and refinement observer fields in brush-process
+
+What: Make train-step/refinement timing and statistics visible to gsplat-train
+through ProcessMessage::TrainStep without altering training math or rendering.
+Validated: gsplat-rust-renderer (134 Rust tests, 33 goldens) on RTX 5090 Vulkan and Mac mini osx-arm64.
+
 diff --git a/crates/brush-process/src/message.rs b/crates/brush-process/src/message.rs
-index 91d9d1ba..2c4db26f 100644
+index 91d9d1b..2c4db26 100644
 --- a/crates/brush-process/src/message.rs
 +++ b/crates/brush-process/src/message.rs
 @@ -19,6 +19,8 @@ pub enum TrainMessage {
@@ -21,10 +27,10 @@ index 91d9d1ba..2c4db26f 100644
      /// Eval was run successfully with these results.
      #[allow(unused)]
 diff --git a/crates/brush-process/src/train_stream.rs b/crates/brush-process/src/train_stream.rs
-index abf9c0a4..0dbd69c4 100644
+index 4ee41ec..7f0df32 100644
 --- a/crates/brush-process/src/train_stream.rs
 +++ b/crates/brush-process/src/train_stream.rs
-@@ -469,6 +469,8 @@ pub(crate) async fn train_stream(
+@@ -475,6 +475,8 @@ pub(crate) async fn train_stream(
                  .emit(ProcessMessage::TrainMessage(TrainMessage::RefineStep {
                      cur_splat_count: refine.total_splats,
                      iter,
@@ -33,7 +39,7 @@ index abf9c0a4..0dbd69c4 100644
                  }))
                  .await;
          }
-@@ -496,6 +498,8 @@ pub(crate) async fn train_stream(
+@@ -502,6 +504,8 @@ pub(crate) async fn train_stream(
                  .emit(ProcessMessage::TrainMessage(TrainMessage::TrainStep {
                      iter,
                      total_elapsed: train_duration,

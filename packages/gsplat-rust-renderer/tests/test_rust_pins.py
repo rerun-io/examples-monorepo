@@ -43,8 +43,10 @@ def test_rust_gpu_dependency_pins() -> None:
     root: Path = Path(__file__).resolve().parents[1]
     lock: CargoLock = from_toml(CargoLock, (root / "Cargo.lock").read_text())
     pins: dict[str, str] = {
-        "burn": "faec398324e203fdf7998318e4889b987fc802fc",
-        "cubecl": "467522442c7b68f02c7ff0c84b2e249e36d8da91",
+        "burn": "bb4d9ddd57e5c4905061d8fe3c25d84e9811613b",
+        "cubecl": "303a491e6901907e5310fb84fb67b42d287630fd",
+        "wgpu": "de4d137a5303486913156e094ccf68491fe745af",
+        "naga": "de4d137a5303486913156e094ccf68491fe745af",
     }
     seen: set[str] = set()
     for package in lock.package:
@@ -59,7 +61,7 @@ def test_rust_gpu_dependency_pins() -> None:
                 assert package.source is not None and package.source.startswith("git+")
                 assert package.source.endswith(f"#{pins[family]}"), (package.name, package.source)
     assert {"brush-render", "burn", "cubecl", "wgpu", "naga"} <= seen
-    assert next(p.version for p in lock.package if p.name == "wgpu") == "30.0.0"
+    assert next(p.version for p in lock.package if p.name == "wgpu") == "30.0.1"
 
 
 @pytest.mark.integration
@@ -79,6 +81,11 @@ def test_brush_manifests_use_one_installed_tree() -> None:
     for package in brush:
         assert package.source is None
         assert package.manifest_path is not None and package.manifest_path.resolve().is_relative_to(tree.resolve())
+    ours_patch = tomllib.loads((root / "Cargo.toml").read_text()).get("patch", {})
+    brush_patch = tomllib.loads((tree / "Cargo.toml").read_text()).get("patch", {})
+    ours_crates = {src: set(crates) for src, crates in ours_patch.items()}
+    brush_crates = {src: set(crates) for src, crates in brush_patch.items()}
+    assert ours_crates == brush_crates, f"[patch] crate sets drifted: {ours_crates} != {brush_crates}"
 
 
 def test_brush_dependencies_use_recipe_tree() -> None:
