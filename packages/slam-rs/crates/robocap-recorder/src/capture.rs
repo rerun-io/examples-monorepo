@@ -346,7 +346,7 @@ impl DirectWriter {
         if let Some(pose) = report.pose {
             ensure!(pose.iter().all(|v| v.is_finite()), "nonfinite SLAM pose");
             self.recording.log(
-                "/world/rig_00",
+                slam_rs::exoego::RIG,
                 &rerun::Transform3D::from_translation_rotation(
                     [pose[0] as f32, pose[1] as f32, pose[2] as f32],
                     rerun::Quaternion::from_xyzw([
@@ -361,17 +361,19 @@ impl DirectWriter {
             if let Some(previous) = self.last_pose {
                 // Persist each edge once. The blueprint accumulates the overview
                 // and limits the follow trail to its cursor-relative window.
+                let [r, g, b] = slam_rs::exoego::ROBOCAP_TRAJECTORY_COLOR;
                 let edge = rerun::LineStrips3D::new([vec![previous, position]])
-                    .with_colors([rerun::Color::from_rgb(255, 180, 40)])
+                    .with_colors([rerun::Color::from_rgb(r, g, b)])
                     .with_radii([0.004]);
                 self.recording
-                    .log("/world/runs/slam_rs/trajectory", &edge)?;
-                self.recording.log("/world/runs/slam_rs/trail", &edge)?;
+                    .log(slam_rs::exoego::SLAM_TRAJECTORY, &edge)?;
+                self.recording.log(slam_rs::exoego::SLAM_TRAIL, &edge)?;
             }
             self.last_pose = Some(position);
         } else {
             self.last_pose = None;
-            self.recording.log("/world/rig_00", &rerun::Clear::flat())?;
+            self.recording
+                .log(slam_rs::exoego::RIG, &rerun::Clear::flat())?;
         }
         Ok(())
     }
