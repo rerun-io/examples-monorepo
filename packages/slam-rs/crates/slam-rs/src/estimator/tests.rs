@@ -249,3 +249,70 @@ fn an_unconnected_keypoint_missing_from_its_own_frameset_is_refused() {
         0
     );
 }
+
+#[test]
+fn calm_init_sets_roll_pitch_and_accel_bias_priors_and_averages_pre_init_accel() {
+    // Disabling the init gate leaves roll/pitch unconstrained and uses the single boundary sample.
+    let mut cfg_off = VioConfig::from_json_str(CONFIG).unwrap();
+    cfg_off.vio_init_max_gyro_rad_s = 0.0;
+    cfg_off.vio_init_max_accel_err_ms2 = 0.0;
+    let est_off: SqrtKeypointVio<f32> = SqrtKeypointVio::new(
+        Calibration::<f64>::from_json_str(CALIB).unwrap().cast(),
+        cfg_off,
+    )
+    .unwrap();
+    assert_eq!(est_off.marg_data.h[(ROT_X_IDX, ROT_X_IDX)], 0.0);
+    assert_eq!(est_off.marg_data.h[(ROT_Y_IDX, ROT_Y_IDX)], 0.0);
+
+    // Default VioConfig enables calm-init priors derived from IMU calibration noise.
+    let mut est: SqrtKeypointVio<f32> = estimator();
+    assert!(est.marg_data.h[(ROT_X_IDX, ROT_X_IDX)] > 50.0);
+    assert!(est.marg_data.h[(ROT_Y_IDX, ROT_Y_IDX)] > 50.0);
+    for i in 0..3 {
+        assert!(est.marg_data.h[(BA_IDX + i, BA_IDX + i)] > 20.0);
+    }
+
+    // Feed 100 calm samples at +Z gravity (0..198ms) plus one 15-deg vibration spike right at t=200ms.
+    let frame_t = 200_000_000_i64;
+    for k in 0..100 {
+        est.push_imu(sample(k * 2_000_000));
+    }
+    est.push_imu(CombinedImuSample {
+        timestamp_ns: frame_t,
+        gyro: [0.0; 3].into(),
+        accel: [2.6, 0.0, 9.46].into(), // ~15 deg jitter on the exact boundary sample
+    });
+    est.push_imu(sample(frame_t + 2_000_000));
+
+    // Project valid 3D points in front of the calibrated stereo pair so triangulation succeeds.
+    let mut frame = FlowObservations::new(frame_t, est.ba.calib.camera_count());
+    let mut kpt = 0u64;
+    for ix in -2..=2 {
+        for iy in -2..=2 {
+            let p_imu = est.ba.calib.t_i_c[0] * Vector3::new(ix as f32 * 0.4, iy as f32 * 0.4, 3.0);
+            let mut projs = Vec::new();
+            for cam in 0..2 {
+                let p_cam = est.ba.calib.t_i_c[cam].inverse() * p_imu;
+                let mut uv = Vector2::zeros();
+                if est.ba.cameras()[cam].project_point(&p_cam.to_homogeneous(), &mut uv, None) {
+                    projs.push((cam, uv));
+                }
+            }
+            if projs.len() == 2 {
+                for (cam, uv) in projs {
+                    frame.cameras[cam].insert(KeypointId(kpt), uv);
+                }
+                kpt += 1;
+            }
+        }
+    }
+    assert!(kpt >= 10, "fixture stereo pair must see >=10 test points (got {kpt})");
+    let _outcome = est.process_frame(Arc::new(frame), None).unwrap();
+    assert!(est.is_initialized());
+    let world_up = est.t_w_i_init.rotation * Vector3::z();
+    let tilt_deg = f64::from(world_up.angle(&Vector3::z())).to_degrees();
+    assert!(
+        tilt_deg < 0.25,
+        "calm_init must average pre-init accel rather than trusting a 15-deg boundary spike (got {tilt_deg:.2} deg)"
+    );
+}

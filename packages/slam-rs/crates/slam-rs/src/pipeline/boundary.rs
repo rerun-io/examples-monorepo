@@ -139,6 +139,8 @@ pub enum Divergence {
     GyroBias(f64),
     #[error("jump of {0:.2} m since the previous pose")]
     Jump(f64),
+    #[error("visual tracking lost for {0:.2} s while moving")]
+    VisualLoss(f64),
 }
 
 impl VioPose {
