@@ -27,9 +27,10 @@ from agent_traces.sources import (
     Discovery,
     FirstRecord,
     SessionSource,
+    fingerprint,
     fold_agent_tree,
     iter_jsonl,
-    open_transcript,
+    read_first_line,
     transcript_size,
 )
 from agent_traces.timestamps import milliseconds_to_ns, parse_timestamp_ns
@@ -493,13 +494,7 @@ def rollout_home(path: Path) -> Path:
 
 def rollout_header(path: Path) -> cr.SessionMeta:
     """Decode a header and identify legacy layouts without reading its body."""
-    try:
-        with open_transcript(path) as stream:
-            line: bytes = stream.readline().lstrip(b"\0")
-    except Exception as error:
-        if type(error).__name__ == "ZstdError":
-            raise ValueError(f"{path}: invalid zstd stream ({error})") from None
-        raise
+    line: bytes = read_first_line(path)
     try:
         raw: object = orjson.loads(line)
         if isinstance(raw, dict) and "type" not in raw and "id" in raw and "timestamp" in raw:
@@ -626,8 +621,12 @@ def rollout_source(inputs: tuple[Path, ...], index: dict[Path, cr.SessionMeta], 
     tree_index: dict[Path, cr.SessionMeta] = {member: index[member] for member in inputs}
     tree_skipped: dict[Path, str] = {member: result.skipped[member] for member in inputs if member in result.skipped}
     tree_failed: dict[Path, str] = {member: result.failed[member] for member in inputs if member in result.failed}
-    return SessionSource(tree_index[path].thread_id, path, inputs, lambda: parse_rollout_inventory(inputs, tree_index, tree_skipped, tree_failed),
-                         project=tree_index[path].cwd, folded=folded)
+    return SessionSource(
+        tree_index[path].thread_id, path, inputs,
+        lambda: parse_rollout_inventory(inputs, tree_index, tree_skipped, tree_failed),
+        lambda: fingerprint(inputs), path.stat().st_mtime,
+        project=tree_index[path].cwd, folded_count=len(folded),
+    )
 
 
 def parse_rollout_inventory(inputs: tuple[Path, ...], index: dict[Path, cr.SessionMeta], skipped: dict[Path, str],

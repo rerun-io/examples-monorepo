@@ -10,10 +10,9 @@ import warnings
 import weakref
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Generic, Protocol, Self, TypeVar, runtime_checkable
+from typing import Any, Generic, Protocol, Self, TypeAlias, TypeVar, runtime_checkable
 
 import orjson
 import zstandard
@@ -54,8 +53,6 @@ class AgentForest(Generic[NodeId]):  # noqa: UP046 - Runtime TypeVar annotations
 def fold_agent_tree(  # noqa: UP047 - Runtime TypeVar annotations.
     nodes: Iterable[NodeId],
     parent_of: Callable[[NodeId], NodeId | None],
-    *,
-    sort_children: bool = False,
 ) -> AgentForest[NodeId]:
     """Group nodes into root-owned BFS trees while detecting unreachable parent cycles."""
     ordered: list[NodeId] = list(nodes)
@@ -74,10 +71,7 @@ def fold_agent_tree(  # noqa: UP047 - Runtime TypeVar annotations.
         tree: list[NodeId] = [root]
         seen: set[NodeId] = {root}
         for current in tree:
-            direct: list[NodeId] = children.get(current, [])
-            if sort_children:
-                direct = sorted(direct)  # type: ignore[type-var]
-            for child in direct:
+            for child in children.get(current, []):
                 if child not in seen:
                     seen.add(child)
                     tree.append(child)
@@ -99,6 +93,15 @@ def open_transcript(path: Path) -> io.BufferedReader:
         raise ValueError(f"{path}: invalid zstd stream ({error})") from None
 
 
+def read_first_line(path: Path) -> bytes:
+    """Read and strip leading NULs from a transcript's first line, wrapping zstd errors."""
+    try:
+        with open_transcript(path) as stream:
+            return stream.readline().lstrip(b"\0")
+    except zstandard.ZstdError as error:
+        raise ValueError(f"{path}: invalid zstd stream ({error})") from None
+
+
 def transcript_size(path: Path) -> int:
     """Decompressed byte count of a transcript, using stat for plain files."""
     if path.suffix != ".zst":
@@ -113,20 +116,47 @@ def transcript_size(path: Path) -> int:
     return size
 
 
+SnapshotStamp: TypeAlias = tuple[tuple[int, int], tuple[int, int, bytes] | None]
+
+
+def _snapshot_stamp(path: Path) -> SnapshotStamp:
+    """Read DB stat and WAL header (checkpoint sequence and salts) to detect torn copies."""
+    db_stat: os.stat_result = path.stat()
+    wal: Path = path.with_name(path.name + "-wal")
+    try:
+        wal_stat: os.stat_result = wal.stat()
+        with wal.open("rb") as stream:
+            wal_header: bytes = stream.read(32)
+    except FileNotFoundError:
+        return ((db_stat.st_size, db_stat.st_mtime_ns), None)
+    return ((db_stat.st_size, db_stat.st_mtime_ns), (wal_stat.st_size, wal_stat.st_mtime_ns, wal_header))
+
+
 class SqliteSnapshot:
-    """Read-only private copy of a SQLite database and its WAL/SHM files."""
+    """Lock-free private copy of a SQLite database and its WAL/SHM files with torn-copy retry."""
 
     __slots__ = ("connection", "_finalizer", "__weakref__")
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, max_attempts: int = 5) -> None:
         tmpdir: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory(prefix="agent-traces-")
         try:
             copy: Path = Path(tmpdir.name) / path.name
-            shutil.copyfile(path, copy)
-            for suffix in ("-wal", "-shm"):
-                source: Path = path.with_name(path.name + suffix)
-                if source.is_file():
-                    shutil.copyfile(source, copy.with_name(copy.name + suffix))
+            for _ in range(max_attempts):
+                for suffix in ("", "-wal", "-shm"):
+                    copy.with_name(copy.name + suffix).unlink(missing_ok=True)
+                before: SnapshotStamp = _snapshot_stamp(path)
+                shutil.copyfile(path, copy)
+                try:
+                    for suffix in ("-wal", "-shm"):
+                        source: Path = path.with_name(path.name + suffix)
+                        if source.is_file():
+                            shutil.copyfile(source, copy.with_name(copy.name + suffix))
+                except FileNotFoundError:
+                    continue  # WAL/SHM vanished during a checkpoint; retry with fresh stamps.
+                if _snapshot_stamp(path) == before:
+                    break
+            else:
+                raise ValueError(f"{path}: database changed during snapshot after {max_attempts} attempts")
             try:
                 connection: sqlite3.Connection = sqlite3.connect(copy)
                 connection.execute("PRAGMA query_only = ON")
@@ -153,13 +183,6 @@ class SqliteSnapshot:
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
-
-
-@contextmanager
-def sqlite_snapshot(path: Path) -> Iterator[sqlite3.Connection]:
-    """Query a private copy of a database and its WAL files, so a live writer never sees our locks."""
-    with SqliteSnapshot(path) as connection:
-        yield connection
 
 
 def recover_suffix(line: bytes, index: int, decode: Callable[[dict[str, object], int], DecodedRecord], validate: Callable[[DecodedRecord], object] | None) -> DecodedRecord | None:  # noqa: UP047 - Runtime TypeVar annotations.
@@ -246,28 +269,19 @@ class SessionSource:
     """Resolved files, in fingerprint order, with the main transcript first."""
     parse: Callable[[], Session]
     """Parse the inventoried files without discovering them again."""
+    fingerprint: Callable[[], str]
+    """Lazy content digest covering every input and metadata field consumed by parse()."""
+    updated_at: float
+    """Session modification timestamp (Unix seconds) for `--since` filtering."""
     project: str = ""
     """Provider working directory or encoded project directory for filtering."""
-    folded: tuple[Path, ...] = ()
-    """Children counted as folded only after their owner produces a recording."""
-    digest: str = ""
-    """Content hash for sources that share one database file; empty means hash the input files."""
-    metadata_digest: str = ""
-    """Optional hash of non-file metadata (e.g. summary DB fields) combined with the input fingerprint."""
-    n_folded: int | None = None
-    """Logical count of folded children for DB-backed providers; defaults to `len(folded)`."""
-    updated_at: float | None = None
-    """Optional session modification timestamp (Unix seconds) for `--since`; defaults to `main` mtime."""
+    folded_count: int = 0
+    """Number of folded child sessions owned by this recording."""
 
     def __post_init__(self) -> None:
         """Require a safe single-component session identifier so output paths cannot escape."""
         if not self.session_id or self.session_id in {".", ".."} or "/" in self.session_id or "\\" in self.session_id or "\0" in self.session_id:
             raise ValueError(f"invalid session_id: {self.session_id!r}")
-
-    @property
-    def folded_count(self) -> int:
-        """Number of folded child sessions owned by this recording."""
-        return self.n_folded if self.n_folded is not None else len(self.folded)
 
 
 @dataclass(slots=True)
@@ -306,14 +320,6 @@ def fingerprint(inputs: tuple[Path, ...]) -> str:
         with source.open("rb") as stream:
             hashlib.file_digest(stream, lambda: digest)
     return digest.hexdigest()
-
-
-def source_fingerprint(source: SessionSource) -> str:
-    """Hash one session's own content, combining file inputs and optional metadata digests."""
-    base: str = source.digest or fingerprint(source.inputs)
-    if not source.metadata_digest:
-        return base
-    return hashlib.sha256(base.encode() + b"\0" + source.metadata_digest.encode()).hexdigest()
 
 
 def input_digest(path: Path) -> str:

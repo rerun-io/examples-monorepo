@@ -6,7 +6,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 from uuid import uuid4
 
-from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer, RegistrationOperation
+from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer, RegisteredBlueprint, RegistrationOperation
 
 from agent_traces.blueprint import catalog_blueprint
 from agent_traces.catalog_layout import save_table_blueprint
@@ -167,7 +167,7 @@ def main(config: Config) -> Summary:
         recording_path: Path = (profile / f"agent-traces-{stamp}.rbl").resolve()
         table_path: Path = (profile / f"agent-traces-table-{stamp}.rbl").resolve()
         unpublished: list[Path] = []
-        renamed: list[tuple[object, str]] = []
+        renamed: list[tuple[RegisteredBlueprint, str]] = []
         try:
             with atomic_write(recording_path) as temporary:
                 catalog_blueprint().save("agent_traces", temporary)
@@ -187,7 +187,7 @@ def main(config: Config) -> Summary:
             for path in unpublished:
                 path.unlink(missing_ok=True)
             for holder, original_name in reversed(renamed):
-                holder.rename(original_name)  # type: ignore[attr-defined]
+                holder.rename(original_name)
             raise
         if previous is not None and retiring:
             previous.unregister(segments_to_drop=retiring, layers_to_drop=[]).wait()

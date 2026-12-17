@@ -30,7 +30,7 @@ from agent_traces.claude_records import (
     Usage,
 )
 from agent_traces.claude_workflows import workflow_records
-from agent_traces.sources import Discovery, FirstRecord, SessionSource, iter_jsonl
+from agent_traces.sources import Discovery, FirstRecord, SessionSource, fingerprint, iter_jsonl
 from agent_traces.timestamps import parse_timestamp_ns
 
 name: str = "claude"
@@ -170,7 +170,11 @@ def session_source(path: Path) -> SessionSource:
     workflows: tuple[Path, ...] = tuple(sorted(
         path.resolve() for pattern in ("workflows/wf_*.json", "workflows/scripts/*.js") for path in directory.glob(pattern) if path.is_file()))
     inputs: tuple[Path, ...] = (*(path for files in transcripts.values() for path in files), *outputs, *workflows, *(path for files in metadata_paths.values() for path in files))
-    return SessionSource(main.stem, main, inputs, lambda: parse_session_inventory(main, transcripts, tool_results_dir, frozenset(outputs), workflows, metadata_paths), project=main.parent.name)
+    return SessionSource(
+        main.stem, main, inputs,
+        lambda: parse_session_inventory(main, transcripts, tool_results_dir, frozenset(outputs), workflows, metadata_paths),
+        lambda: fingerprint(inputs), main.stat().st_mtime, project=main.parent.name,
+    )
 
 
 def is_home(home: Path) -> bool:

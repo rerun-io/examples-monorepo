@@ -131,7 +131,7 @@ def test_mcp_and_subagents(tmp_path: Path) -> None:
     assert sorted(source.session_id for source in discovery.sessions) == ["conv-main", "conv-orphan"]
     assert discovery.skipped == {home / "brain/conv-empty": "no_transcript"}
     main = next(source for source in discovery.sessions if source.session_id == "conv-main")
-    assert main.project == "/work/repo" and len(main.inputs) == 2 and len(main.folded) == 1
+    assert main.project == "/work/repo" and len(main.inputs) == 2 and main.folded_count == 1
     session: events.Session = main.parse()
     calls: list[events.ToolCall] = [record.payload for record in session.main if isinstance(record.payload, events.ToolCall)]
     assert [(call.name, call.kind) for call in calls] == [("mcp/rerun/viewer_get_state", "mcp"), ("invoke_subagent", "subagent")]

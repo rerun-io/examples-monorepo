@@ -298,19 +298,31 @@ def discover(home: Path) -> Discovery:
             session_id: int(latest)
             for session_id, latest in connection.execute("select session_id, max(time_created) from session_message group by session_id")
             if latest is not None}
-        forest: AgentForest[str] = fold_agent_tree(sessions, lambda sid: sessions[sid].parent_id or None, sort_children=True)
+        forest: AgentForest[str] = fold_agent_tree(sorted(sessions), lambda sid: sessions[sid].parent_id or None)
         if forest.cycles:
             result.failed[database] = f"parent cycle in session_v2 ({', '.join(forest.cycles)})"
+        db_mtime: float = database.stat().st_mtime
         for root_id, tree in forest.trees.items():
             root: SessionRow = sessions[root_id]
             tree_rows: list[SessionRow] = [sessions[sid] for sid in tree]
-            tree_messages: dict[str, list[MessageRow]] = _load_tree_messages(connection, tree, has_parts)
-            digest: str = _tree_digest(tree_rows, tree_messages)
-            del tree_messages  # Release message bodies immediately; parse() reloads only selected trees.
             latest_ms: int = max(
                 max((row.time_updated if row.time_updated is not None else row.time_created) for row in tree_rows),
                 max((latest_msg.get(sid, 0) for sid in tree), default=0),
             )
+            updated_at: float = latest_ms / 1000.0 if latest_ms > 0 else db_mtime
+
+            def _make_fingerprint(
+                snap: SqliteSnapshot = snapshot,
+                selected_rows: list[SessionRow] = tree_rows,
+                selected_ids: tuple[str, ...] = tree,
+                parts_present: bool = has_parts,
+            ) -> str:
+                try:
+                    loaded: dict[str, list[MessageRow]] = _load_tree_messages(snap.connection, selected_ids, parts_present)
+                except sqlite3.Error as error:
+                    raise ValueError(f"{database}: cannot read session {selected_ids[0]} ({error})") from None
+                return _tree_digest(selected_rows, loaded)
+
             def _make_parser(
                 snap: SqliteSnapshot = snapshot,
                 selected_rows: list[SessionRow] = tree_rows,
@@ -324,9 +336,8 @@ def discover(home: Path) -> Discovery:
                 return parse_tree(database, selected_rows, loaded)
 
             result.sessions.append(SessionSource(
-                root.session_id, database, (database,), _make_parser,
-                project=root.directory, digest=digest, n_folded=len(tree) - 1,
-                updated_at=latest_ms / 1000.0 if latest_ms > 0 else None,
+                root.session_id, database, (database,), _make_parser, _make_fingerprint,
+                updated_at, project=root.directory, folded_count=len(tree) - 1,
             ))
     except sqlite3.Error as error:
         snapshot.close()
