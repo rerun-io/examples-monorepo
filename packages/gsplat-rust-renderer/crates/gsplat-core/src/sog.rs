@@ -294,7 +294,7 @@ pub fn logit(alpha: f64) -> f32 {
     ((a / (1.0 - a)).ln() as f32).clamp(-100.0, 100.0)
 }
 
-#[cfg(any(test, feature = "testing"))]
+#[cfg(any(test, feature = "cpu-decode"))]
 fn texel(plane: &[u8], i: usize) -> [u8; 4] {
     [
         plane[4 * i],
@@ -338,7 +338,7 @@ pub fn check_planes(q: &Quantization, planes: &Planes<'_>) -> Result<usize, Erro
 
 /// L2 on the CPU: texel planes -> [`crate::Splats`], for SOG (decoded WebP) and ASOG (packed zlib integers, [`Version::V2`]).
 /// The oracle of `sog_dequant.wgsl` in the tests.
-#[cfg(any(test, feature = "testing"))]
+#[cfg(any(test, feature = "cpu-decode"))]
 pub fn dequantize(q: &Quantization, planes: &Planes<'_>) -> Result<crate::Splats, Error> {
     let n = q.count;
     let palette_count = check_planes(q, planes)?;
@@ -512,7 +512,7 @@ pub fn decode_planes(meta: &Meta, webp: &SogWebp<'_>) -> Result<DecodedSog, Erro
 }
 
 /// meta.json + stored WebP planes -> [`crate::Splats`] (CPU L1 + L2; the oracle tests' entry point).
-#[cfg(any(test, feature = "testing"))]
+#[cfg(any(test, feature = "cpu-decode"))]
 pub fn decode(meta_json: &str, webp: &SogWebp<'_>) -> Result<crate::Splats, Error> {
     let meta = Meta::parse(meta_json)?;
     let decoded = decode_planes(&meta, webp)?;

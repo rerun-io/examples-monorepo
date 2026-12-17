@@ -2032,6 +2032,8 @@ numpy = "*"
 jaxtyping = "*"
 tyro = "*"
 rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }
+# render-layer encodes AV1 with libsvtav1 (and its encoder test decodes it back).
+ffmpeg = "*"
 
 [feature.live-splat.target.linux-64.dependencies]
 clang = "*"

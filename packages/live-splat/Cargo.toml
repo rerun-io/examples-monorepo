@@ -35,7 +35,7 @@ lpips = { path = "target/brush-src/crates/lpips" }
 kornia-staging-3d = { path = "../kornia-staging/crates/kornia-staging-3d", features = ["serde"] }
 kornia-staging-algebra = { path = "../kornia-staging/crates/kornia-staging-algebra" }
 exoego-reader = { path = "../exoego-reader" }
-gsplat-core = { path = "../gsplat-rust-renderer/crates/gsplat-core", features = ["serde"] }
+gsplat-core = { path = "../gsplat-rust-renderer/crates/gsplat-core", features = ["serde", "cpu-decode"] }
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"

@@ -16,6 +16,10 @@ pub const DEPTH_PINHOLE_ENTITY: &str = "/world/rig_00/cam_02/pinhole";
 pub const MAP_ENTITY: &str = "/world/runs/live_splat/splats";
 pub const TRAJECTORY_ENTITY: &str = "/world/runs/live_splat/trajectory";
 pub const STATS_PREFIX: &str = "/world/runs/live_splat/stats";
+/// Run timeline: nanoseconds since the first frame (wall clock for frames without a later timestamp).
+pub const VIDEO_TIMELINE: &str = "video_time";
+/// Run timeline: the input frame's sequence index (`PosedFrame::seq_index`).
+pub const FRAME_TIMELINE: &str = "frame_index";
 
 pub fn open_rrd(path: &Path) -> Result<RecordingStream> {
     Ok(rerun::RecordingStreamBuilder::new("live-splat").save(path)?)
@@ -66,10 +70,10 @@ pub fn log_frame_stream(
     log_depth: bool,
 ) -> Result<()> {
     rec.set_time(
-        "video_time",
+        VIDEO_TIMELINE,
         rerun::TimeCell::from_duration_nanos(elapsed_ns),
     );
-    rec.set_time_sequence("frame_index", f.seq_index as i64);
+    rec.set_time_sequence(FRAME_TIMELINE, f.seq_index as i64);
     let (fx, fy, cx, cy) = f.camera.intrinsics_xy();
     let cur_pos = f.position.to_array();
     rec.log(
