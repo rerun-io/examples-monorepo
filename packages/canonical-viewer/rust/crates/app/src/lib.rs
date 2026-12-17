@@ -106,6 +106,60 @@ pub fn with_device_needs(
     descriptor
 }
 
+/// Returns `true` when `target` names a `.rbl` blueprint file or URL (ignoring query/fragment).
+pub fn is_blueprint_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    let without_fragment = trimmed.split(['#', '?']).next().unwrap_or(trimmed);
+    std::path::Path::new(without_fragment)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rbl"))
+}
+
+/// Emit the viewer commands to open `target`, loading `.rbl` blueprints silently (`show_loader: false`).
+///
+/// Opening a `.rbl` with `show_loader: true` switches the viewer route to `Route::Loading(File(.rbl))`;
+/// when no recording exists yet, finishing the blueprint-only file then trips Rerun's
+/// `"Data source finished without loading a recording"` error screen. With `show_loader: false`,
+/// Rerun registers the blueprint as the app's default (when no recording exists yet) or activates it
+/// immediately on an open recording without changing the route or showing an error.
+pub fn open_target_commands(
+    egui_ctx: &re_viewer::external::egui::Context,
+    command_sender: &re_viewer::CommandSender,
+    target: &str,
+) -> Result<(), String> {
+    use re_viewer::external::{
+        re_log_channel::RecordingOpenBehavior,
+        re_viewer_context::viewer_url::{OpenUrlOptions, ViewerUrl},
+    };
+    let url: ViewerUrl = target
+        .parse()
+        .map_err(|err| format!("Failed to parse viewer target {target:?}: {err}"))?;
+    url.open(
+        egui_ctx,
+        &OpenUrlOptions {
+            recording_open_behavior: RecordingOpenBehavior::OpenAndSelect,
+            show_loader: !is_blueprint_target(target),
+        },
+        command_sender,
+    );
+    Ok(())
+}
+
+/// Open a URL or local file path on a running [`re_viewer::App`].
+pub fn open_target(
+    app: &re_viewer::App,
+    egui_ctx: &re_viewer::external::egui::Context,
+    target: &str,
+) {
+    if is_blueprint_target(target) {
+        if let Err(err) = open_target_commands(egui_ctx, &app.command_sender, target) {
+            re_log::error!("{err}");
+        }
+    } else {
+        app.open_url_or_file(target);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +310,53 @@ mod tests {
         );
         assert_eq!(merged.required_features, wgpu::Features::SUBGROUP);
         assert_eq!(merged.required_limits, rerun_descriptor().required_limits);
+    }
+
+    #[test]
+    fn blueprint_open_does_not_set_loading_route() {
+        use re_viewer::SystemCommand;
+        use re_viewer::external::egui;
+        use re_viewer::external::re_viewer_context::Route;
+
+        let ctx = egui::Context::default();
+        let (tx, rx) = re_viewer::command_channel();
+
+        open_target_commands(&ctx, &tx, "/tmp/slam_viewer_portrait.rbl")
+            .expect("open local .rbl blueprint");
+        let mut rbl_cmds = Vec::new();
+        while let Some((_, cmd)) = rx.recv_system() {
+            rbl_cmds.push(cmd);
+        }
+        assert!(
+            !rbl_cmds
+                .iter()
+                .any(|c| matches!(c, SystemCommand::SetRoute(Route::Loading(_)))),
+            "opening a .rbl must never switch the route to Route::Loading (triggers 'Data source finished without loading a recording')"
+        );
+        assert!(
+            rbl_cmds
+                .iter()
+                .any(|c| matches!(c, SystemCommand::LoadDataSource(_))),
+            "opening a .rbl must still load the blueprint as default / active for its app id"
+        );
+
+        assert!(is_blueprint_target(
+            "https://example.com/layout.rbl?v=1#frag"
+        ));
+        assert!(!is_blueprint_target("/tmp/recording.rrd"));
+        assert!(!is_blueprint_target("rerun+http://127.0.0.1:9877/proxy"));
+
+        open_target_commands(&ctx, &tx, "rerun+http://127.0.0.1:9877/proxy")
+            .expect("open proxy URL");
+        let mut proxy_cmds = Vec::new();
+        while let Some((_, cmd)) = rx.recv_system() {
+            proxy_cmds.push(cmd);
+        }
+        assert!(
+            proxy_cmds
+                .iter()
+                .any(|c| matches!(c, SystemCommand::SetRoute(Route::Loading(_)))),
+            "opening a gRPC proxy URL keeps show_loader: true"
+        );
     }
 }

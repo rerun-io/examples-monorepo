@@ -67,10 +67,22 @@ final class RunModel: ObservableObject {
         case custom = "Custom"
     }
 
+    private static let catalogHostKey = "slam_catalog_host"
+    private static let externalViewerHostKey = "slam_external_viewer_host"
+
     @Published var source: Source = .live
     @Published var withARKit = false
     @Published var preset: CatalogPreset = .euroc
-    @Published var catalogHost = ProcessInfo.processInfo.environment["SLAM_CATALOG_HOST"] ?? ""
+    @Published var catalogHost = ProcessInfo.processInfo.environment["SLAM_CATALOG_HOST"]
+        ?? UserDefaults.standard.string(forKey: RunModel.catalogHostKey)
+        ?? "" {
+        didSet {
+            let trimmed = catalogHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                UserDefaults.standard.set(trimmed, forKey: Self.catalogHostKey)
+            }
+        }
+    }
     @Published var dataset = "dataforge-euroc-small"
     @Published var segment = "euroc__MH_01_easy"
     @Published var cameras = ""
@@ -82,7 +94,14 @@ final class RunModel: ObservableObject {
     @Published var threads = Int(slam_ios_default_threads())
     @Published var paceFps: Double? = 60.0
     @Published var maxFrames: Int? = nil
-    @Published var externalViewerHost = ""
+    @Published var externalViewerHost = UserDefaults.standard.string(forKey: RunModel.externalViewerHostKey) ?? "" {
+        didSet {
+            UserDefaults.standard.set(
+                externalViewerHost.trimmingCharacters(in: .whitespacesAndNewlines),
+                forKey: Self.externalViewerHostKey
+            )
+        }
+    }
     @Published var showSettings = false
 
     @Published var running = false
@@ -150,7 +169,8 @@ final class RunModel: ObservableObject {
     private func startCatalog() {
         let url = SlamConfig.normalizeRerunUrl(catalogHost)
         guard !url.isEmpty else {
-            line = "error: set catalog host in Settings or -catalog"
+            line = "set catalog host in Settings"
+            showSettings = true
             return
         }
         let cat = SlamCatalogConfig(
@@ -504,11 +524,14 @@ struct ControlBar: View {
 }
 
 final class PassthroughWindow: UIWindow {
-    weak var interactiveView: UIView?
-
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        guard let target = interactiveView, target.bounds.contains(target.convert(point, from: self)) else { return nil }
-        return super.hitTest(point, with: event)
+        guard let hit = super.hitTest(point, with: event) else { return nil }
+        let hasPresented = rootViewController?.presentedViewController != nil
+        let hitIsBackground = (hit === self || hit === rootViewController?.view)
+        return PassthroughHitPolicy.shouldPassThrough(
+            hasPresentedController: hasPresented,
+            hitIsWindowOrRoot: hitIsBackground
+        ) ? nil : hit
     }
 }
 
@@ -582,7 +605,6 @@ final class SlamOverlay: NSObject {
             hosting.view.heightAnchor.constraint(equalToConstant: 46),
         ])
         window.rootViewController = root
-        window.interactiveView = hosting.view
         window.isHidden = false
         self.window = window
         rerun_ios_set_extra_insets(Self.barInset, 0)
