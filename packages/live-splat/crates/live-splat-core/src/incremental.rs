@@ -40,8 +40,8 @@ pub struct IncrementalTrainer {
     lr: Tensor<2>,
     pub(crate) map: Option<Map>,
     pub(crate) views: Vec<View>,
-    masks: [Option<StbnMask>; 2],
-    pub(crate) lens_mask: Option<Vec<u8>>,
+    masks: std::collections::HashMap<UVec2, StbnMask>,
+    pub(crate) lens_mask: Option<image::GrayImage>,
     ray_cache: SeedRayCache,
     pub(crate) occupancy: Option<(usize, Occupancy)>,
     pub(crate) ppisp: Option<PpispModel>,
@@ -64,6 +64,11 @@ impl IncrementalTrainer {
                 && config.target_psnr.iter().all(|x| x.is_finite())
                 && matches!(config.pixel_density, 0.25 | 0.5 | 1.)
                 && config.ssim_every > 0
+                && config.downscale_every != Some(0)
+                && config.surface_loss_every > 0
+                && config
+                    .surface_loss
+                    .is_none_or(|s| s.ramp_steps > 0 && s.max_ratio > 0.)
                 && (0.0..=1.0).contains(&config.ssim_weight)
                 && config.batch_size > 0
                 && config.morton_every_batches > 0
@@ -91,7 +96,7 @@ impl IncrementalTrainer {
             live_replays: 0,
             last_seed_step: 0,
             pacer: None,
-            masks: [None, None],
+            masks: Default::default(),
             lens_mask: None,
             ray_cache: SeedRayCache::default(),
             occupancy: None,
@@ -123,31 +128,25 @@ impl IncrementalTrainer {
             0.5 => Density::Half,
             _ => Density::Full,
         };
-        self.masks[0] = Some(StbnMask::new_with_lens_mask(
-            size,
-            density,
-            self.lens_mask.as_deref(),
+        self.masks.entry(size).or_insert_with(|| {
+            let mask = crate::incremental_types::lens_for_size(self.lens_mask.as_ref(), size);
+            StbnMask::new_with_lens_mask(size, density, mask.as_deref(), &self.device)
+        });
+    }
+
+    fn upload_view(&mut self, frame: &PosedFrame, packed: Option<TensorData>) -> Result<()> {
+        ensure!(frame.split == FrameSplit::Train, "holdout in training pool");
+        let mask =
+            crate::incremental_types::lens_for_size(self.lens_mask.as_ref(), frame.camera.size());
+        self.views.push(View::new(
+            frame,
+            packed,
+            &self.config,
+            mask.as_deref(),
+            &mut self.ray_cache,
             &self.device,
-        ));
-        if self.config.use_pyramid {
-            let half_mask = self.lens_mask.as_ref().map(|lm| {
-                let img = image::GrayImage::from_raw(size.x, size.y, lm.clone())
-                    .expect("valid lens mask");
-                image::imageops::resize(
-                    &img,
-                    size.x / 2,
-                    size.y / 2,
-                    image::imageops::FilterType::Nearest,
-                )
-                .into_raw()
-            });
-            self.masks[1] = Some(StbnMask::new_with_lens_mask(
-                size / 2,
-                density,
-                half_mask.as_deref(),
-                &self.device,
-            ));
-        }
+        )?);
+        Ok(())
     }
 
     async fn burst(
@@ -221,25 +220,26 @@ impl IncrementalTrainer {
         half: bool,
         stream: Option<&mut crate::live::Stream>,
     ) -> Result<Duration> {
-        if self.masks[half as usize].is_none() {
-            self.init_masks(self.views[index].size);
-        }
+        let factor = if self.config.downscale_every.is_some() {
+            self.config.downscale_factor(self.steps)
+        } else if half {
+            2
+        } else {
+            1
+        };
+        let size = self.views[index].size / factor;
+        self.init_masks(size);
         let progress = self.progress();
         let mut timer = StageTimer::start(self.config.profile_stages, &self.device)?;
         let start = Instant::now();
         let map = self.map.as_mut().context("missing training map")?;
         let view = &self.views[index];
-        let (size, gt) = if half {
-            (
-                view.size / 2,
-                view.half.as_ref().context("missing pyramid level")?,
-            )
-        } else {
-            (view.size, &view.gt)
+        let gt = match factor {
+            4 => view.quarter.as_ref().context("missing quarter level")?,
+            2 => view.half.as_ref().context("missing half level")?,
+            _ => &view.gt,
         };
-        let mask = self.masks[half as usize]
-            .as_ref()
-            .context("missing pixel sampler")?;
+        let mask = &self.masks[&size];
         let mut diff = map.splats.clone().train();
         let mut render_splat = diff.clone();
         if let Some(refiner) = &self.pose_refiner {
@@ -275,6 +275,11 @@ impl IncrementalTrainer {
         if let Some(handle) = &budget {
             pass = pass.with_budget(handle.clone());
         }
+        let surface_pass = self
+            .config
+            .surface_loss
+            .filter(|_| self.steps.is_multiple_of(self.config.surface_loss_every))
+            .map(|cfg| (cfg, render_splat.clone()));
         let out = brush_render::bwd::render_splats_with_pass(
             render_splat,
             &view.camera,
@@ -294,6 +299,7 @@ impl IncrementalTrainer {
         let mut gain = None;
         let mut update_spatial = false;
         let pred = if let Some(model) = &mut self.ppisp {
+            model.set_training_center(view.camera.center(size));
             let every = model.config().spatial_update_every.max(1);
             let start_step = if self.config.schedule.fast_converge {
                 16
@@ -342,8 +348,37 @@ impl IncrementalTrainer {
         if let Some(refiner) = &self.pose_refiner {
             loss = loss + refiner.prior_loss(self.views.len(), 1e-3);
         }
+        if let Some((cfg, splats)) = surface_pass {
+            use crate::surface::{compute_surface_losses, normal_from_depth, render_surface};
+            let surface = render_surface(&splats, &view.camera, size).await;
+            let active = self.steps >= cfg.start_step;
+            let (depth, prior) = view.surface.at_size(size, active && cfg.prior_weight > 0.);
+            let k = view.camera.build_pinhole_params(size);
+            let depth_normal = (active
+                && (cfg.consistency_weight > 0. || cfg.final_consistency_weight > 0.))
+                .then(|| {
+                    normal_from_depth(
+                        surface.depth_hw1.clone(),
+                        k.fx,
+                        k.fy,
+                        k.cx,
+                        k.cy,
+                        surface.valid_hw1.clone(),
+                    )
+                });
+            loss = loss
+                + compute_surface_losses(
+                    &surface,
+                    depth,
+                    prior,
+                    depth_normal,
+                    diff.log_scales(),
+                    self.steps,
+                    &cfg,
+                );
+        }
         // Detached-alpha inverse-depth L1 loss at native depth resolution when coarser than RGB.
-        if !half
+        if factor == 1
             && self.config.depth_loss_weight > 0.0
             && self.config.depth_loss_every > 0
             && self.steps.is_multiple_of(self.config.depth_loss_every)
@@ -482,7 +517,7 @@ impl IncrementalTrainer {
                 w,
                 h
             );
-            self.lens_mask = Some(mask_img.into_raw());
+            self.lens_mask = Some(mask_img);
         }
         self.init_masks(uvec2(w, h));
         let (dcam, extr) = depth_camera.unwrap_or((base_cam, Mat4::IDENTITY));
@@ -567,7 +602,6 @@ impl IncrementalTrainer {
         let use_pyramid = self.config.use_pyramid;
         let use_morton = self.config.use_morton;
         let morton_every_batches = self.config.morton_every_batches;
-        let want_depth_loss = self.config.depth_loss_weight > 0.0;
         let anchors_per_batch = self.config.anchors_per_batch;
         let prep_steps = self.config.prep_steps;
         let max_steps = self.config.max_steps;
@@ -595,16 +629,7 @@ impl IncrementalTrainer {
         };
         let base = self.views.len();
         for frame in pool {
-            ensure!(frame.split == FrameSplit::Train, "holdout in training pool");
-            self.views.push(View::new(
-                frame,
-                packed.next(),
-                use_pyramid,
-                self.lens_mask.as_deref(),
-                want_depth_loss,
-                &mut self.ray_cache,
-                &self.device,
-            )?);
+            self.upload_view(frame, packed.next())?;
         }
         timing.uploaded = run.elapsed();
         let positions: Vec<_> = pool.iter().map(|f| f.position).collect();
@@ -618,8 +643,10 @@ impl IncrementalTrainer {
             return Ok(timing);
         }
         timing.prepared = run.elapsed();
-        for view in &mut self.views[base..] {
-            view.half = None;
+        if self.config.downscale_every.is_none() {
+            for view in &mut self.views[base..] {
+                view.half = None;
+            }
         }
         let count = self.map.as_ref().map_or(0, |map| map.ids.len());
         let live = run.stream.is_some();
@@ -686,6 +713,10 @@ impl IncrementalTrainer {
                     None
                 };
                 let frame = &pool[i - base];
+                let mask = crate::incremental_types::lens_for_size(
+                    self.lens_mask.as_ref(),
+                    frame.camera.size(),
+                );
                 let added = if let Some(obs) = &frame.depth {
                     let rays = self.ray_cache.get_or_build(
                         frame.camera,
@@ -698,13 +729,13 @@ impl IncrementalTrainer {
                         frame,
                         obs,
                         rgba.as_deref().map(|pixels| (pixels, size.x, size.y)),
-                        self.lens_mask.as_deref(),
+                        mask.as_deref(),
                         grid,
                         limit,
                         &mut self.rng,
                     )
                 } else if self.map.is_none() || frame.sparse_points.is_some() {
-                    seed_depth_free(frame, self.lens_mask.as_deref(), grid, limit, &mut self.rng)
+                    seed_depth_free(frame, mask.as_deref(), grid, limit, &mut self.rng)
                 } else {
                     Vec::new()
                 };
@@ -746,6 +777,86 @@ impl IncrementalTrainer {
         self.burst(run, &active, post_prune_steps, false, false)
             .await?;
         Ok(timing)
+    }
+
+    /// Fixed topology, one random permutation per epoch. With no mesh, seed from metric depth.
+    pub async fn train_offline(
+        mut self,
+        frames: &[PosedFrame],
+        mesh: Option<crate::map::MeshSeed>,
+        steps: usize,
+    ) -> Result<TrainingResult> {
+        ensure!(steps > 0, "offline training needs at least one step");
+        let first = frames.first().context("no training frames")?;
+        self.config.max_steps = Some(steps);
+        self.config.eval_every_steps = 0;
+        self.init(first.camera, None, frames.len())?;
+        let mut run = Run {
+            holdout: &[],
+            start: Instant::now(),
+            eval: Duration::ZERO,
+            progress: Progress::default(),
+            stream: None,
+        };
+        for frame in frames {
+            self.upload_view(frame, None)?;
+        }
+        let budget = self.config.max_gaussians;
+        if let Some(mesh) = mesh {
+            let mesh = mesh.decimate(None, budget)?;
+            self.map = Some(Map::from_mesh_seeds(
+                mesh.positions,
+                mesh.colors,
+                mesh.scales,
+                self.config.sh_degree,
+                &self.device,
+            )?);
+        } else {
+            let mut grid = Occupancy::new(self.config.voxel_size);
+            let mut seeds = Vec::new();
+            for frame in frames {
+                if seeds.len() == budget {
+                    break;
+                }
+                let Some(obs) = &frame.depth else {
+                    continue;
+                };
+                let rays = self.ray_cache.get_or_build(
+                    frame.camera,
+                    obs.camera,
+                    obs.rgb_t_depth,
+                    self.config.seed_stride,
+                );
+                let mask = crate::incremental_types::lens_for_size(
+                    self.lens_mask.as_ref(),
+                    frame.camera.size(),
+                );
+                let limit = (budget - seeds.len()).min(self.config.max_seed_per_anchor);
+                seeds.extend(seed_from_depth(
+                    rays,
+                    frame,
+                    obs,
+                    None,
+                    mask.as_deref(),
+                    &mut grid,
+                    limit,
+                    &mut self.rng,
+                ));
+            }
+            Map::append(&mut self.map, seeds, self.config.sh_degree, &self.device);
+        }
+        let map = self.map.as_mut().context("no mesh or valid depth seeds")?;
+        self.peak = map.ids.len();
+        if self.config.use_morton {
+            map.prune(budget, true, false).await?;
+        }
+        let mut order: Vec<_> = (0..frames.len()).collect();
+        while self.steps < steps {
+            order.shuffle(&mut self.rng);
+            self.burst(&mut run, &order, order.len(), false, false)
+                .await?;
+        }
+        self.finish(run)
     }
 
     pub async fn train(
@@ -803,6 +914,11 @@ impl IncrementalTrainer {
             let remaining = limit - self.steps;
             self.refine(&mut run, remaining).await?;
         }
+        self.finish(run)
+    }
+
+    fn finish(self, run: Run<'_>) -> Result<TrainingResult> {
+        let cfg = self.config;
         self.device.sync()?;
         let map = self.map.context("no frames seeded a map")?;
         let wall_seconds = run.elapsed().as_secs_f64();

@@ -68,9 +68,8 @@ pub async fn bench_step_with_ppisp(
         trainer.views.push(View::new(
             &frame,
             None,
-            false,
+            &cfg,
             None,
-            false,
             &mut ray_cache,
             &trainer.device,
         )?);

@@ -201,7 +201,7 @@ pub(crate) fn produce(
     count: usize,
     start: Instant,
     loop_frame: Option<usize>,
-    mask: Option<Vec<u8>>,
+    mask: Option<image::GrayImage>,
     mut depth_provider: Option<Box<dyn DepthProvider>>,
     flags: Arc<CaptureFlags>,
 ) {
@@ -232,8 +232,7 @@ pub(crate) fn produce(
             &frame.rgb,
             frame.width(),
             frame.height(),
-            mask.as_deref()
-                .filter(|m| m.len() == (frame.width() * frame.height()) as usize),
+            crate::incremental_types::lens_for_size(mask.as_ref(), frame.camera.size()).as_deref(),
         );
         let mut pool = wait_for_capture(&shared, start, offset);
         // Fence the first post-loop arrival until all earlier batches are

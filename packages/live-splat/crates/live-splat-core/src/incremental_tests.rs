@@ -60,3 +60,170 @@ fn targets_record_only_the_first_crossing() {
     assert_eq!(progress.time_to_target_psnr[0].step, Some(10));
     assert_eq!(progress.time_to_target_psnr[1].step, Some(20));
 }
+#[tokio::test]
+async fn offline_multicam_improves_tilted_plane() -> Result<()> {
+    use crate::{
+        frame::{DepthObservation, NormalObservation},
+        map::MeshSeed,
+        ppisp::PpispConfig,
+        surface::{SurfaceLossConfig, render_surface},
+    };
+    use burn::backend::wgpu::WgpuDevice;
+    use glam::Quat;
+    let dev = Device::from(WgpuDevice::default());
+    let normal = Vec3::new(0.2, 0., 1.).normalize();
+    let mut frames = Vec::new();
+    for (w, h, tx) in [(32, 24, 0.), (48, 32, 0.04)] {
+        let camera = FrameCamera::pinhole(w, h, w as f64, w as f64, w as f64 / 2., h as f64 / 2.)?;
+        let depth_m = (0..w * h)
+            .map(|i| {
+                let x = ((i % w) as f32 + 0.5) / w as f32 - 0.5;
+                (2. - 0.2 * tx) / (1. + 0.2 * x)
+            })
+            .collect();
+        frames.push(PosedFrame {
+            frame_id: frames.len() as u32,
+            seq_index: frames.len(),
+            timestamp_ns: 0,
+            split: FrameSplit::Train,
+            rgb: vec![50; (w * h * 3) as usize],
+            camera,
+            position: Vec3::X * tx,
+            rotation: Quat::IDENTITY,
+            depth: Some(DepthObservation {
+                depth_m,
+                camera,
+                rgb_t_depth: Mat4::IDENTITY,
+                confidence: None,
+                min_confidence: 0,
+                min_depth_m: 0.,
+                max_depth_m: 5.,
+            }),
+            normal: Some(NormalObservation {
+                width: w / 2,
+                height: h / 2,
+                normal_f32: vec![normal.to_array(); (w * h / 4) as usize],
+            }),
+            sparse_points: None,
+            pose_source: "synthetic".into(),
+        });
+    }
+    let mesh = MeshSeed {
+        positions: vec![Vec3::Z * 2.05],
+        colors: vec![[180; 3]],
+        scales: Some(vec![Vec3::new(1., 1., 0.05)]),
+    };
+    let errors = async |splats: &Splats| -> Result<(f32, f32)> {
+        let mut dz = 0.;
+        let mut dn = 0.;
+        for f in &frames {
+            let camera = f.camera.to_brush_camera(f.position, f.rotation)?;
+            let surface = render_surface(&splats.clone().train(), &camera, f.camera.size()).await;
+            let depths = surface
+                .depth_hw1
+                .into_data_async()
+                .await?
+                .try_into_vec::<f32>()?;
+            let normals = surface
+                .direct_normal_hw3
+                .into_data_async()
+                .await?
+                .try_into_vec::<f32>()?;
+            for ((z, t), n) in depths
+                .iter()
+                .zip(&f.depth.as_ref().unwrap().depth_m)
+                .zip(normals.as_chunks::<3>().0)
+            {
+                dz += (z - t).abs();
+                dn += 1. - Vec3::from_slice(n).dot(normal);
+            }
+        }
+        let count = frames.iter().map(|f| f.width() * f.height()).sum::<u32>() as f32;
+        Ok((dz / count, dn / count))
+    };
+    let initial = Map::from_mesh_seeds(
+        mesh.positions.clone(),
+        mesh.colors.clone(),
+        mesh.scales.clone(),
+        0,
+        &dev,
+    )?;
+    let before = errors(initial.splats()).await?;
+    let cfg = IncrementalConfig {
+        sh_degree: 0,
+        ssim_weight: 0.,
+        surface_loss_every: 2,
+        downscale_every: Some(12),
+        surface_loss: Some(SurfaceLossConfig {
+            start_step: 0,
+            ramp_steps: 1,
+            ..Default::default()
+        }),
+        ppisp: PpispConfig {
+            exposure: true,
+            vignette: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let result = IncrementalTrainer::new(cfg, dev)?
+        .train_offline(&frames, Some(mesh), 96)
+        .await?;
+    assert_eq!(result.stats.train_steps, 96);
+    assert!(result.ppisp.is_some());
+    let after = errors(&result.splats).await?;
+    eprintln!("plane (depth MAE, normal cosine error) {before:?} -> {after:?}");
+    assert!(after.0 < before.0 * 0.6 && after.1 < before.1 * 0.6);
+    Ok(())
+}
+
+#[test]
+fn progressive_resolution_overrides_legacy_prep() {
+    let mut cfg = IncrementalConfig::default();
+    assert_eq!(cfg.downscale_factor(0), 1);
+    cfg.downscale_every = Some(3000);
+    assert_eq!(
+        [0, 2999, 3000, 5999, 6000].map(|i| cfg.downscale_factor(i)),
+        [4, 4, 2, 2, 1]
+    );
+}
+
+#[tokio::test]
+async fn offline_depth_seed_needs_no_surface_observations() -> Result<()> {
+    use crate::frame::DepthObservation;
+    use burn::backend::wgpu::WgpuDevice;
+    let camera = FrameCamera::pinhole(16, 16, 16., 16., 8., 8.)?;
+    let frame = PosedFrame {
+        frame_id: 1,
+        seq_index: 0,
+        timestamp_ns: 0,
+        split: FrameSplit::Train,
+        rgb: vec![128; 16 * 16 * 3],
+        camera,
+        position: Vec3::ZERO,
+        rotation: glam::Quat::IDENTITY,
+        depth: Some(DepthObservation {
+            depth_m: vec![2.; 16 * 16],
+            camera,
+            rgb_t_depth: Mat4::IDENTITY,
+            confidence: None,
+            min_confidence: 0,
+            min_depth_m: 0.,
+            max_depth_m: 5.,
+        }),
+        normal: None,
+        sparse_points: None,
+        pose_source: "synthetic".into(),
+    };
+    let config = IncrementalConfig {
+        max_gaussians: 32,
+        ssim_weight: 0.,
+        ..Default::default()
+    };
+    let output = IncrementalTrainer::new(config, WgpuDevice::default().into())?
+        .train_offline(&[frame], None, 2)
+        .await?;
+    assert_eq!(output.stats.final_gaussians, 32);
+    assert_eq!(output.stats.train_steps, 2);
+    Ok(())
+}

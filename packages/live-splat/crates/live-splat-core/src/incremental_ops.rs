@@ -41,7 +41,7 @@ impl IncrementalTrainer {
             ),
             &self.device,
         );
-        let half = self.config.use_pyramid.then(|| {
+        let half = (self.config.use_pyramid || self.config.downscale_every.is_some()).then(|| {
             Tensor::from_data(
                 pack_pixels(
                     &vec![128u8; ((w / 2) * (h / 2) * 3) as usize],
@@ -62,6 +62,11 @@ impl IncrementalTrainer {
             size,
             gt,
             half,
+            quarter: self
+                .config
+                .downscale_every
+                .map(|_| Tensor::zeros([(h / 4) as usize, (w / 4) as usize], &self.device)),
+            surface: Default::default(),
             depth_target: None,
         });
         let make_seed = |i: usize| {
