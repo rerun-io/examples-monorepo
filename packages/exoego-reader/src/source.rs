@@ -20,9 +20,9 @@ use re_redap_client::{ConnectionClient, ConnectionRegistry, FetchedPayloads, Red
 use tokio_stream::StreamExt as _;
 
 /// `(first time, last time, rows, chunk)` of one temporal chunk.
-pub(super) type IndexedChunk = (i64, i64, u64, ChunkId);
+pub type IndexedChunk = (i64, i64, u64, ChunkId);
 
-pub(super) enum Client {
+pub enum Client {
     Registry(ConnectionClient),
     // 0.46's registry channel always loads the system's TLS roots, even for plain HTTP, and iOS exposes none.
     Plain(RedapClient<tonic::transport::Channel>),
@@ -37,17 +37,16 @@ macro_rules! on_client {
     };
 }
 
-pub(super) struct LocalRrd {
+pub struct LocalRrd {
     manifest: Box<RrdManifest>,
     sources: Vec<Box<dyn ChunkProvider>>,
 }
 
 impl LocalRrd {
-    pub(super) async fn open(paths: &[PathBuf]) -> Result<Self> {
+    pub async fn open(paths: &[PathBuf]) -> Result<Self> {
         let mut sources: Vec<Box<dyn ChunkProvider>> = Vec::with_capacity(paths.len());
         for path in paths {
-            let file =
-                File::open(path).with_context(|| format!("open RRD {}", path.display()))?;
+            let file = File::open(path).with_context(|| format!("open RRD {}", path.display()))?;
             if let Some(footer) = re_log_encoding::read_rrd_footer(&file)
                 .await
                 .with_context(|| format!("read RRD footer {}", path.display()))?
@@ -64,12 +63,9 @@ impl LocalRrd {
                     "{}: RRD footer contains multiple recording stores",
                     path.display()
                 );
-                let provider = RrdChunkProvider::from_reader(
-                    file,
-                    path.display().to_string(),
-                    Arc::new(raw),
-                )
-                .with_context(|| format!("index RRD {}", path.display()))?;
+                let provider =
+                    RrdChunkProvider::from_reader(file, path.display().to_string(), Arc::new(raw))
+                        .with_context(|| format!("index RRD {}", path.display()))?;
                 sources.push(Box::new(provider));
             } else {
                 // Legacy footer-less RRD: decode via re_log_encoding and build an in-memory manifest.
@@ -108,7 +104,7 @@ impl LocalRrd {
     }
 }
 
-pub(super) enum Segment {
+pub enum Segment {
     Remote {
         client: Client,
         manifest: Box<RrdManifest>,
@@ -117,7 +113,11 @@ pub(super) enum Segment {
 }
 
 impl Segment {
-    pub(super) async fn open_remote(url: &str, dataset: &str, segment: &str) -> Result<Self> {
+    pub async fn open_local(paths: &[PathBuf]) -> Result<Self> {
+        Ok(Self::Local(LocalRrd::open(paths).await?))
+    }
+
+    pub async fn open_remote(url: &str, dataset: &str, segment: &str) -> Result<Self> {
         let origin = re_uri::Origin::from_str(url)
             .with_context(|| format!("{url}: expected rerun+http(s)://host:port"))?;
         let mut client = if origin.scheme == re_uri::Scheme::RerunHttp {
@@ -155,9 +155,7 @@ impl Segment {
             };
             c.get_rrd_manifest(entry.id, segment.into())
                 .await
-                .with_context(|| {
-                    format!("{dataset}/{segment}: segment index")
-                })?
+                .with_context(|| format!("{dataset}/{segment}: segment index"))?
         });
         Ok(Self::Remote {
             client,
@@ -165,14 +163,14 @@ impl Segment {
         })
     }
 
-    pub(super) fn manifest(&self) -> &RrdManifest {
+    pub fn manifest(&self) -> &RrdManifest {
         match self {
             Self::Remote { manifest, .. } => manifest,
             Self::Local(local) => &local.manifest,
         }
     }
 
-    pub(super) fn columns(&self) -> Vec<(String, String)> {
+    pub fn columns(&self) -> Vec<(String, String)> {
         let m = self.manifest();
         let mut columns: Vec<(String, String)> = m
             .static_map()
@@ -188,7 +186,7 @@ impl Segment {
         columns
     }
 
-    pub(super) fn static_chunks(&self, entities: &[String]) -> Vec<ChunkId> {
+    pub fn static_chunks(&self, entities: &[String]) -> Vec<ChunkId> {
         let map = self.manifest().static_map();
         let mut ids: Vec<ChunkId> = entities
             .iter()
@@ -200,7 +198,7 @@ impl Segment {
         ids
     }
 
-    pub(super) fn temporal_chunks(
+    pub fn temporal_chunks(
         &self,
         entity: &str,
         timeline: &str,
@@ -218,13 +216,20 @@ impl Segment {
         };
         let mut chunks: Vec<IndexedChunk> = entries
             .iter()
-            .map(|(id, e)| (e.time_range.min.as_i64(), e.time_range.max.as_i64(), e.num_rows, *id))
+            .map(|(id, e)| {
+                (
+                    e.time_range.min.as_i64(),
+                    e.time_range.max.as_i64(),
+                    e.num_rows,
+                    *id,
+                )
+            })
             .collect();
         chunks.sort();
         chunks
     }
 
-    pub(super) fn temporal_ids_in(
+    pub fn temporal_ids_in(
         &self,
         queries: &[(&str, ComponentIdentifier)],
         timeline: &str,
@@ -241,7 +246,7 @@ impl Segment {
         ids
     }
 
-    pub(super) fn entities_under(
+    pub fn entities_under(
         &self,
         prefix: &str,
         timeline: Option<&str>,
@@ -257,7 +262,11 @@ impl Segment {
                 .static_map()
                 .iter()
                 .filter_map(|(e, cs)| {
-                    components.iter().any(|c| cs.contains_key(c)).then(|| under(e)).flatten()
+                    components
+                        .iter()
+                        .any(|c| cs.contains_key(c))
+                        .then(|| under(e))
+                        .flatten()
                 })
                 .collect(),
             Some(tl) => self
@@ -278,7 +287,7 @@ impl Segment {
         out
     }
 
-    pub(super) async fn fetch(
+    pub async fn fetch(
         &mut self,
         ids: &[ChunkId],
         mut consume: impl FnMut(Chunk) -> Result<()>,
@@ -299,9 +308,8 @@ impl Segment {
                     .collect::<Result<_>>()?;
                 let batch: RecordBatch =
                     take_record_batch(manifest.chunk_fetcher_rb(), &UInt32Array::from(rows))?;
-                let response = on_client!(client, |c| {
-                    c.fetch_segment_chunks_by_id(&batch).await?
-                });
+                let response =
+                    on_client!(client, |c| { c.fetch_segment_chunks_by_id(&batch).await? });
                 let mut chunks = re_redap_client::fetch_chunks_response_to_chunks(
                     response,
                     FetchedPayloads::Shared,
@@ -337,7 +345,7 @@ impl Segment {
     }
 }
 
-pub(super) fn chunk_span(chunks: &[IndexedChunk]) -> Option<(i64, u64)> {
+pub fn chunk_span(chunks: &[IndexedChunk]) -> Option<(i64, u64)> {
     let rows: u64 = chunks.iter().map(|c| c.2).sum();
     Some((
         chunks.iter().map(|c| c.1).max()? - chunks.iter().map(|c| c.0).min()?,

@@ -75,6 +75,80 @@ pub fn validate_y_plane(y: &[u8], size: ImageSize, stride: usize) -> Result<(), 
 pub type PlaneCallback<'a> =
     &'a mut dyn FnMut(&[u8], ImageSize, usize, ColorRange) -> Result<(), DecodeError>;
 
+/// Decoded 8-bit RGB24 frame emitted by an [`RgbPacketDecoder`].
+#[derive(Debug, Clone)]
+pub struct DecodedRgbFrame {
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Tightly packed RGB24 pixels (`height * width * 3`).
+    pub rgb: Vec<u8>,
+}
+
+/// Decoded native-bit-depth luma frame (`u16` codes in `0..(1 << bit_depth)`).
+#[derive(Debug, Clone)]
+pub struct DecodedLuma16Frame {
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Native bits per sample reported by the bitstream (`8`, `10`, or `12`).
+    pub bit_depth: u8,
+    /// Tightly packed little-endian native luma codes (`height * width`).
+    pub codes: Vec<u16>,
+}
+
+/// Streaming single-packet video decoder emitting RGB24 frames.
+pub trait RgbPacketDecoder: Send {
+    /// Feed one encoded packet and invoke `on_frame` for each emitted RGB24 picture.
+    ///
+    /// # Errors
+    /// Decoder failure or a failure returned by `on_frame`.
+    fn decode_rgb_packet(
+        &mut self,
+        packet: &[u8],
+        pts_ns: i64,
+        on_frame: &mut dyn FnMut(DecodedRgbFrame) -> Result<(), DecodeError>,
+    ) -> Result<(), DecodeError>;
+
+    /// Drain any buffered pictures at end of stream.
+    ///
+    /// # Errors
+    /// Decoder failure or a failure returned by `on_frame`.
+    fn flush_rgb(
+        &mut self,
+        _on_frame: &mut dyn FnMut(DecodedRgbFrame) -> Result<(), DecodeError>,
+    ) -> Result<(), DecodeError> {
+        Ok(())
+    }
+}
+
+/// Streaming single-packet video decoder emitting native-bit-depth `u16` luma planes (e.g. 10/12-bit depth).
+pub trait Luma16PacketDecoder: Send {
+    /// Feed one encoded packet and invoke `on_frame` for each emitted luma picture.
+    ///
+    /// # Errors
+    /// Decoder failure or a failure returned by `on_frame`.
+    fn decode_luma16_packet(
+        &mut self,
+        packet: &[u8],
+        pts_ns: i64,
+        on_frame: &mut dyn FnMut(DecodedLuma16Frame) -> Result<(), DecodeError>,
+    ) -> Result<(), DecodeError>;
+
+    /// Drain any buffered pictures at end of stream.
+    ///
+    /// # Errors
+    /// Decoder failure or a failure returned by `on_frame`.
+    fn flush_luma16(
+        &mut self,
+        _on_frame: &mut dyn FnMut(DecodedLuma16Frame) -> Result<(), DecodeError>,
+    ) -> Result<(), DecodeError> {
+        Ok(())
+    }
+}
+
 /// Streaming single-packet video decoder yielding borrowed 8-bit luma planes synchronously.
 pub trait PacketDecoder: Send {
     /// Feed one encoded packet and invoke `on_plane` for each emitted picture.
@@ -102,9 +176,67 @@ pub trait PacketDecoder: Send {
     }
 }
 
+#[cfg(any(feature = "decoder-openh264", feature = "decoder-rav1d"))]
+#[allow(clippy::too_many_arguments)]
+fn yuv_to_rgb24(
+    y_bytes: &[u8],
+    y_stride: usize,
+    u_bytes: &[u8],
+    u_stride: usize,
+    v_bytes: &[u8],
+    v_stride: usize,
+    w: usize,
+    h: usize,
+    sx: usize,
+    sy: usize,
+    full_range: bool,
+    bt709: bool,
+) -> Vec<u8> {
+    let (kr, kb) = if bt709 {
+        (0.2126f32, 0.0722f32)
+    } else {
+        (0.299f32, 0.114f32)
+    };
+    let kg = 1.0 - kr - kb;
+    let rv_c = 2.0 * (1.0 - kr);
+    let bu_c = 2.0 * (1.0 - kb);
+    let gu_c = -2.0 * kb * (1.0 - kb) / kg;
+    let gv_c = -2.0 * kr * (1.0 - kr) / kg;
+    let mut rgb = vec![0u8; w * h * 3];
+    for r in 0..h {
+        let y_row = &y_bytes[r * y_stride..];
+        let u_row = &u_bytes[(r >> sy) * u_stride..];
+        let v_row = &v_bytes[(r >> sy) * v_stride..];
+        for c in 0..w {
+            let yv = f32::from(y_row[c]);
+            let uv = f32::from(u_row[c >> sx]);
+            let vv = f32::from(v_row[c >> sx]);
+            let (yn, un, vn) = if full_range {
+                (yv / 255.0, (uv - 128.0) / 255.0, (vv - 128.0) / 255.0)
+            } else {
+                (
+                    (yv - 16.0) / 219.0,
+                    (uv - 128.0) / 224.0,
+                    (vv - 128.0) / 224.0,
+                )
+            };
+            let o = (r * w + c) * 3;
+            rgb[o] = ((yn + rv_c * vn) * 255.0).round().clamp(0.0, 255.0) as u8;
+            rgb[o + 1] = ((yn + gu_c * un + gv_c * vn) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            rgb[o + 2] = ((yn + bu_c * un) * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    rgb
+}
+
 #[cfg(feature = "decoder-openh264")]
 mod h264_backend {
-    use super::{validate_y_plane, ColorRange, DecodeError, PacketDecoder, PlaneCallback};
+    use super::{
+        validate_y_plane, yuv_to_rgb24, ColorRange, DecodeError, DecodedLuma16Frame,
+        DecodedRgbFrame, Luma16PacketDecoder, PacketDecoder, PlaneCallback, RgbPacketDecoder,
+    };
     use kornia_image::ImageSize;
     use openh264::formats::YUVSource;
 
@@ -153,6 +285,103 @@ mod h264_backend {
         let stride = picture.strides().0;
         validate_y_plane(picture.y(), size, stride)?;
         on_plane(picture.y(), size, stride, ColorRange::Unknown)
+    }
+
+    fn emit_rgb(
+        picture: &impl YUVSource,
+        on_frame: &mut dyn FnMut(DecodedRgbFrame) -> Result<(), DecodeError>,
+    ) -> Result<(), DecodeError> {
+        let (width, height) = picture.dimensions();
+        let (y_stride, u_stride, v_stride) = picture.strides();
+        let size = ImageSize { width, height };
+        validate_y_plane(picture.y(), size, y_stride)?;
+        let rgb = yuv_to_rgb24(
+            picture.y(),
+            y_stride,
+            picture.u(),
+            u_stride,
+            picture.v(),
+            v_stride,
+            width,
+            height,
+            1,
+            1,
+            false,
+            true,
+        );
+        on_frame(DecodedRgbFrame {
+            width: width as u32,
+            height: height as u32,
+            rgb,
+        })
+    }
+
+    fn emit_luma16(
+        picture: &impl YUVSource,
+        on_frame: &mut dyn FnMut(DecodedLuma16Frame) -> Result<(), DecodeError>,
+    ) -> Result<(), DecodeError> {
+        let (width, height) = picture.dimensions();
+        let size = ImageSize { width, height };
+        let stride = picture.strides().0;
+        validate_y_plane(picture.y(), size, stride)?;
+        let mut codes = Vec::with_capacity(width * height);
+        for row in picture.y().chunks(stride).take(height) {
+            codes.extend(row[..width].iter().map(|&b| u16::from(b)));
+        }
+        on_frame(DecodedLuma16Frame {
+            width: width as u32,
+            height: height as u32,
+            bit_depth: 8,
+            codes,
+        })
+    }
+
+    impl RgbPacketDecoder for OpenH264Decoder {
+        fn decode_rgb_packet(
+            &mut self,
+            packet: &[u8],
+            _pts_ns: i64,
+            on_frame: &mut dyn FnMut(DecodedRgbFrame) -> Result<(), DecodeError>,
+        ) -> Result<(), DecodeError> {
+            match self.decoder.decode(packet)? {
+                Some(picture) => emit_rgb(&picture, on_frame),
+                None => Ok(()),
+            }
+        }
+
+        fn flush_rgb(
+            &mut self,
+            on_frame: &mut dyn FnMut(DecodedRgbFrame) -> Result<(), DecodeError>,
+        ) -> Result<(), DecodeError> {
+            for picture in self.decoder.flush_remaining()? {
+                emit_rgb(&picture, on_frame)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Luma16PacketDecoder for OpenH264Decoder {
+        fn decode_luma16_packet(
+            &mut self,
+            packet: &[u8],
+            _pts_ns: i64,
+            on_frame: &mut dyn FnMut(DecodedLuma16Frame) -> Result<(), DecodeError>,
+        ) -> Result<(), DecodeError> {
+            match self.decoder.decode(packet)? {
+                Some(picture) => emit_luma16(&picture, on_frame),
+                None => Ok(()),
+            }
+        }
+
+        fn flush_luma16(
+            &mut self,
+            on_frame: &mut dyn FnMut(DecodedLuma16Frame) -> Result<(), DecodeError>,
+        ) -> Result<(), DecodeError> {
+            for picture in self.decoder.flush_remaining()? {
+                emit_luma16(&picture, on_frame)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -301,7 +530,10 @@ pub use dav1d_backend::Dav1dDecoder;
 
 #[cfg(feature = "decoder-rav1d")]
 mod rav1d_backend {
-    use super::{validate_y_plane, ColorRange, DecodeError, PacketDecoder, PlaneCallback};
+    use super::{
+        validate_y_plane, yuv_to_rgb24, ColorRange, DecodeError, DecodedLuma16Frame,
+        DecodedRgbFrame, Luma16PacketDecoder, PacketDecoder, PlaneCallback, RgbPacketDecoder,
+    };
     use kornia_image::ImageSize;
 
     /// Pure-Rust `re_rav1d` AV1 software decoder (no external shared library needed).
@@ -314,7 +546,9 @@ mod rav1d_backend {
         /// Returns [`DecodeError::Other`] if `re_rav1d` initialization fails.
         pub fn open() -> Result<Self, DecodeError> {
             let mut settings = re_rav1d::Settings::new();
-            settings.set_n_threads(2);
+            let threads =
+                std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4)) as u32;
+            settings.set_n_threads(threads);
             settings.set_max_frame_delay(1);
             let decoder = re_rav1d::Decoder::with_settings(&settings)
                 .map_err(|e| DecodeError::Other(format!("re_rav1d open: {e:?}")))?;
@@ -380,6 +614,185 @@ mod rav1d_backend {
                 }
             }
             Ok(())
+        }
+    }
+
+    impl Rav1dDecoder {
+        fn send_and_get(
+            &mut self,
+            packet: &[u8],
+            pts_ns: i64,
+            mut on_pic: impl FnMut(re_rav1d::Picture) -> Result<(), DecodeError>,
+        ) -> Result<(), DecodeError> {
+            let mut pending = Some(packet.to_vec());
+            let mut got_picture = false;
+            while !got_picture {
+                if let Some(data) = pending.take() {
+                    match self.decoder.send_data(data, None, Some(pts_ns), None) {
+                        Ok(()) | Err(re_rav1d::Error::Again) => {}
+                        Err(e) => {
+                            return Err(DecodeError::Other(format!("re_rav1d send_data: {e:?}")))
+                        }
+                    }
+                } else {
+                    match self.decoder.send_pending_data() {
+                        Ok(()) | Err(re_rav1d::Error::Again) => {}
+                        Err(e) => {
+                            return Err(DecodeError::Other(format!(
+                                "re_rav1d send_pending_data: {e:?}"
+                            )))
+                        }
+                    }
+                }
+                match self.decoder.get_picture() {
+                    Ok(pic) => {
+                        on_pic(pic)?;
+                        got_picture = true;
+                    }
+                    Err(re_rav1d::Error::Again) => {
+                        if pending.is_none() {
+                            return Err(DecodeError::Other(
+                                "re_rav1d returned Again after full packet".into(),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        return Err(DecodeError::Other(format!("re_rav1d get_picture: {e:?}")))
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn rav1d_bit_depth(pic: &re_rav1d::Picture) -> u8 {
+        pic.bits_per_component()
+            .map_or_else(|| pic.bit_depth(), |b| b.0) as u8
+    }
+
+    fn rav1d_picture_to_rgb(pic: &re_rav1d::Picture) -> Result<DecodedRgbFrame, DecodeError> {
+        let bits = rav1d_bit_depth(pic);
+        if bits != 8 {
+            return Err(DecodeError::Other(format!(
+                "AV1 RGB decode expects 8-bit samples, got {bits}-bit"
+            )));
+        }
+        let w = pic.width() as usize;
+        let h = pic.height() as usize;
+        let y_plane = pic.plane(re_rav1d::PlanarImageComponent::Y);
+        let y_stride = pic.stride(re_rav1d::PlanarImageComponent::Y) as usize;
+        let full_range = matches!(pic.color_range(), re_rav1d::pixel::YUVRange::Full);
+        let mut rgb = vec![0u8; w * h * 3];
+        if matches!(pic.pixel_layout(), re_rav1d::PixelLayout::I400) {
+            for r in 0..h {
+                let row = &y_plane.as_ref()[r * y_stride..r * y_stride + w];
+                for (c, &sample) in row.iter().enumerate() {
+                    let v = if full_range {
+                        sample
+                    } else {
+                        ((f32::from(sample) - 16.0) * (255.0 / 219.0)).clamp(0.0, 255.0) as u8
+                    };
+                    let o = (r * w + c) * 3;
+                    rgb[o] = v;
+                    rgb[o + 1] = v;
+                    rgb[o + 2] = v;
+                }
+            }
+            return Ok(DecodedRgbFrame {
+                width: w as u32,
+                height: h as u32,
+                rgb,
+            });
+        }
+        let u_plane = pic.plane(re_rav1d::PlanarImageComponent::U);
+        let v_plane = pic.plane(re_rav1d::PlanarImageComponent::V);
+        let u_stride = pic.stride(re_rav1d::PlanarImageComponent::U) as usize;
+        let v_stride = pic.stride(re_rav1d::PlanarImageComponent::V) as usize;
+        let (sx, sy) = match pic.pixel_layout() {
+            re_rav1d::PixelLayout::I420 => (1usize, 1usize),
+            re_rav1d::PixelLayout::I422 => (1usize, 0usize),
+            re_rav1d::PixelLayout::I444 => (0usize, 0usize),
+            re_rav1d::PixelLayout::I400 => unreachable!(),
+        };
+        let bt709 = matches!(
+            pic.matrix_coefficients(),
+            re_rav1d::pixel::MatrixCoefficients::BT709
+        );
+        let rgb = yuv_to_rgb24(
+            y_plane.as_ref(),
+            y_stride,
+            u_plane.as_ref(),
+            u_stride,
+            v_plane.as_ref(),
+            v_stride,
+            w,
+            h,
+            sx,
+            sy,
+            full_range,
+            bt709,
+        );
+        Ok(DecodedRgbFrame {
+            width: w as u32,
+            height: h as u32,
+            rgb,
+        })
+    }
+
+    fn rav1d_picture_to_luma16(pic: &re_rav1d::Picture) -> Result<DecodedLuma16Frame, DecodeError> {
+        let bits = rav1d_bit_depth(pic);
+        if !(8..=16).contains(&bits) {
+            return Err(DecodeError::Other(format!(
+                "unsupported AV1 luma bit depth {bits}"
+            )));
+        }
+        let w = pic.width() as usize;
+        let h = pic.height() as usize;
+        let stride = pic.stride(re_rav1d::PlanarImageComponent::Y) as usize;
+        let plane = pic.plane(re_rav1d::PlanarImageComponent::Y);
+        let bytes = plane.as_ref();
+        let mut codes = Vec::with_capacity(w * h);
+        if bits == 8 {
+            for row in bytes.chunks(stride).take(h) {
+                codes.extend(row[..w].iter().map(|&b| u16::from(b)));
+            }
+        } else {
+            let row_bytes = w * 2;
+            for row in bytes.chunks(stride).take(h) {
+                for &px in row[..row_bytes].as_chunks::<2>().0 {
+                    codes.push(u16::from_le_bytes(px));
+                }
+            }
+        }
+        Ok(DecodedLuma16Frame {
+            width: pic.width(),
+            height: pic.height(),
+            bit_depth: bits,
+            codes,
+        })
+    }
+
+    impl RgbPacketDecoder for Rav1dDecoder {
+        fn decode_rgb_packet(
+            &mut self,
+            packet: &[u8],
+            pts_ns: i64,
+            on_frame: &mut dyn FnMut(DecodedRgbFrame) -> Result<(), DecodeError>,
+        ) -> Result<(), DecodeError> {
+            self.send_and_get(packet, pts_ns, |pic| on_frame(rav1d_picture_to_rgb(&pic)?))
+        }
+    }
+
+    impl Luma16PacketDecoder for Rav1dDecoder {
+        fn decode_luma16_packet(
+            &mut self,
+            packet: &[u8],
+            pts_ns: i64,
+            on_frame: &mut dyn FnMut(DecodedLuma16Frame) -> Result<(), DecodeError>,
+        ) -> Result<(), DecodeError> {
+            self.send_and_get(packet, pts_ns, |pic| {
+                on_frame(rav1d_picture_to_luma16(&pic)?)
+            })
         }
     }
 }
