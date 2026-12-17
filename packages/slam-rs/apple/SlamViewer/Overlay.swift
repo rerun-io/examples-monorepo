@@ -62,8 +62,7 @@ final class RunModel: ObservableObject {
     @Published var line = "Live: rear wide + 100 Hz IMU. Catalog: direct rerun+http stream."
     @Published var orientation: String?
 
-    var layoutForRun: ((Bool, Bool) -> Void)?
-    var layoutForMode: ((Bool) -> Void)?
+    var layoutForRun: ((Bool) -> Void)?
     var runEnded: (() -> Void)?
     private var quarterTurns: UInt8 = 0
     private var autoStart = false
@@ -127,7 +126,6 @@ final class RunModel: ObservableObject {
             line = "error: set catalog host in Settings or -catalog"
             return
         }
-        layoutForMode?(false)
         var cat: [String: Any] = [
             "url": url,
             "dataset": dataset,
@@ -196,7 +194,7 @@ final class RunModel: ObservableObject {
             line = "error: \(error)"
             return
         }
-        layoutForRun?(quarterTurns % 2 == 1, withARKit)
+        layoutForRun?(quarterTurns % 2 == 1)
         if !withARKit && SavedIntrinsics.value == nil {
             line = "reading camera intrinsics from ARKit..."
             let probe = IntrinsicsProbe()
@@ -332,8 +330,7 @@ final class RunModel: ObservableObject {
         return text
     }
 
-    /// Parse launch arguments before the initial blueprint is chosen so the viewer opens
-    /// the right mode-specific layout on the first frame.
+    /// Parse launch arguments before the initial blueprint is loaded and autostart is scheduled.
     /// Bare `host:port` values are accepted for `-catalog` and `-external_viewer` so `rerun_ios_main`
     /// does not treat them as viewer URLs.
     func configure(_ args: [String]) {
@@ -478,12 +475,6 @@ struct ControlBar: View {
         .padding(.horizontal, 10)
         .frame(height: 46)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
-        .onChange(of: model.source) { _, _ in
-            if !model.running { model.layoutForMode?(model.source == .live && model.withARKit) }
-        }
-        .onChange(of: model.withARKit) { _, _ in
-            if !model.running { model.layoutForMode?(model.source == .live && model.withARKit) }
-        }
     }
 }
 
@@ -498,17 +489,14 @@ final class PassthroughWindow: UIWindow {
 
 final class OverlayRoot: UIViewController {
     private var tall: Bool?
-    private var withARKit: Bool?
     private var pendingSize: CGSize?
     var isRunning: () -> Bool = { false }
 
-    func applyLayout(tall newTall: Bool, withARKit newARKit: Bool) {
-        guard newTall != tall || newARKit != withARKit else { return }
+    func applyLayout(tall newTall: Bool) {
+        guard newTall != tall else { return }
         tall = newTall
-        withARKit = newARKit
-        let mode = newARKit ? "arkit" : "slam"
         let orient = newTall ? "portrait" : "landscape"
-        let name = "slam_viewer_\(mode)_\(orient).rbl"
+        let name = "slam_viewer_\(orient).rbl"
         rerun_ios_open_url("bundle:\(name)")
         let port = slam_ios_viewer_port()
         if port != 0 {
@@ -517,13 +505,8 @@ final class OverlayRoot: UIViewController {
         log("SLAMIOS layout \(name)")
     }
 
-    func applyLayout(withARKit newARKit: Bool) {
-        let currentTall = tall ?? (view.bounds.height > view.bounds.width)
-        applyLayout(tall: currentTall, withARKit: newARKit)
-    }
-
     func applyLayout(for size: CGSize) {
-        applyLayout(tall: size.height > size.width, withARKit: withARKit ?? false)
+        applyLayout(tall: size.height > size.width)
     }
 
     func runEnded() {
@@ -581,11 +564,9 @@ final class SlamOverlay: NSObject {
         self.window = window
         rerun_ios_set_extra_insets(Self.barInset, 0)
         root.isRunning = { [weak model] in model?.running ?? false }
-        model.layoutForRun = { [weak root] tall, arkit in root?.applyLayout(tall: tall, withARKit: arkit) }
-        model.layoutForMode = { [weak root] arkit in root?.applyLayout(withARKit: arkit) }
+        model.layoutForRun = { [weak root] tall in root?.applyLayout(tall: tall) }
         model.runEnded = { [weak root] in root?.runEnded() }
-        root.applyLayout(tall: scene.coordinateSpace.bounds.size.height > scene.coordinateSpace.bounds.size.width,
-                         withARKit: model.source == .live && model.withARKit)
+        root.applyLayout(tall: scene.coordinateSpace.bounds.size.height > scene.coordinateSpace.bounds.size.width)
         model.scheduleAutostart()
     }
 }

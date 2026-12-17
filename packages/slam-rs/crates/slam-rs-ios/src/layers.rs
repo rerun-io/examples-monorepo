@@ -200,6 +200,8 @@ impl Layers {
         let b = &self.base;
         b.log_static("/", &rerun::ViewCoordinates::RIGHT_HAND_Z_UP())
             .map_err(fail)?;
+        b.log_static("/world", &rerun::ViewCoordinates::RIGHT_HAND_Z_UP())
+            .map_err(fail)?;
         b.log_static(
             RIG,
             &rerun::AnyValues::default()
