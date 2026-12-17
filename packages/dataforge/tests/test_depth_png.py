@@ -77,3 +77,15 @@ def test_decode_into_fills_a_caller_buffer_from_bytes_or_an_array() -> None:
         depth_png.decode_into(blob, np.zeros((1440, 1920), dtype=np.uint8))
     with pytest.raises(TypeError):
         depth_png.decode_into(blob, np.zeros((1440, 1920), dtype=np.float32))
+
+
+def test_decode_labels_reads_8_bit_pngs_from_bytes_or_an_array_and_refuses_16_bit() -> None:
+    """Indexed and sub-byte PNGs are covered by the crate's fixture tests; here the Python boundary."""
+    labels: ndarray = np.array([[0, 3, 255], [7, 0, 1]], dtype=np.uint8)
+    png: bytes = depth_png.encode(labels)
+    for source in (png, np.frombuffer(png, dtype=np.uint8)):
+        decoded: ndarray = depth_png.decode_labels(source)
+        assert decoded.dtype == np.uint8
+        np.testing.assert_array_equal(decoded, labels)
+    with pytest.raises(ValueError, match="label PNG"):
+        depth_png.decode_labels(depth_png.encode(labels.astype(np.uint16)))

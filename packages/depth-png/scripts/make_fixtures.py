@@ -1,4 +1,4 @@
-"""Write the PNG fixtures of crates/depth-png/tests: depth images encoded by OpenCV and Pillow.
+"""Write the PNG fixtures of crates/depth-png/tests: depth images and class-ID masks encoded by OpenCV and Pillow.
 
 The pixels come from the formula in tests/third_party_pngs.rs (`sample`), so the Rust test checks the decoded values
 against a source that is independent of either encoder. Noisy values keep the 16-bit images from compressing below
@@ -45,5 +45,18 @@ for name, payload in fixtures.items():
 Image.fromarray(u16).save(OUT / "pillow_u16_level6.png", compress_level=6)
 Image.fromarray(u8).save(OUT / "pillow_u8_level6.png", compress_level=6)
 Image.fromarray(np.stack([u8, u8, u8], axis=-1)).save(OUT / "pillow_rgb8.png")
+# Class-ID masks as the earlier simplecv segmentation encoder wrote them (dataforge confidence, hocap and form-hoi masks):
+# indexed, an identity grey palette, the fewest bits that hold the largest ID.
+for bits in (1, 2, 4, 8):
+    labels = image(bits).astype(np.uint8)
+    indexed = Image.fromarray(labels)
+    indexed.putpalette(bytes(i for i in range(1 << bits) for _ in range(3)))
+    indexed.save(OUT / f"pillow_indexed{bits}.png", bits=bits)
+# A palette that is not grey: readers return the index, never the colour.
+labels = image(2).astype(np.uint8)
+indexed = Image.fromarray(labels)
+indexed.putpalette(bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]))
+indexed.save(OUT / "pillow_indexed2_colour_palette.png", bits=2)
+Image.fromarray(image(1).astype(bool)).save(OUT / "pillow_grey1.png")
 for path in sorted(OUT.iterdir()):
     print(path.name, path.stat().st_size)

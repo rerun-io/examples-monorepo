@@ -49,6 +49,18 @@ def decode_into(
     """
     ...
 
+def decode_labels(png: bytes | UInt8[np.ndarray, "n"]) -> UInt8[np.ndarray, "h w"]:
+    """A label PNG (class IDs, masks) as a new ``(h, w)`` uint8 array: greyscale or indexed at 1, 2, 4 or 8 bits.
+
+    A greyscale sample keeps its stored value (2-bit samples stay 0-3); an indexed pixel gives its palette index,
+    whatever colours the palette holds. Encode labels with ``encode`` (an 8-bit greyscale PNG).
+
+    Raises:
+        TypeError: ``png`` is neither bytes nor a 1D uint8 array.
+        ValueError: The bytes are not a valid PNG, or the PNG has colour, alpha or 16 bits.
+    """
+    ...
+
 def header(png: bytes | UInt8[np.ndarray, "n"]) -> tuple[int, int, int]:
     """``(height, width, bit_depth)`` of an 8- or 16-bit greyscale PNG, from its header alone (to size a ``decode_into`` buffer).
 

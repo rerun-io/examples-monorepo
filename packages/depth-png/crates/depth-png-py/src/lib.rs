@@ -106,6 +106,19 @@ fn decode_into(
     })
 }
 
+/// Decode a label PNG (greyscale or indexed, 1-8 bits) into a `(h, w)` uint8 array of grey values or palette indices.
+#[pyfunction]
+fn decode_labels<'py>(
+    py: Python<'py>,
+    png: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyUntypedArray>> {
+    let (width, height, data) = with_png_bytes(png, |png_bytes| {
+        py.detach(|| depth_png::decode_labels(png_bytes))
+            .map_err(value_error)
+    })?;
+    to_numpy(py, data, width, height)
+}
+
 /// `(height, width, bit_depth)` of an 8- or 16-bit greyscale PNG, read from its header alone.
 #[pyfunction]
 fn header(png: &Bound<'_, PyAny>) -> PyResult<(u32, u32, u8)> {
@@ -203,5 +216,6 @@ fn depth_png_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(encode, module)?)?;
     module.add_function(wrap_pyfunction!(decode, module)?)?;
     module.add_function(wrap_pyfunction!(decode_into, module)?)?;
+    module.add_function(wrap_pyfunction!(decode_labels, module)?)?;
     module.add_function(wrap_pyfunction!(header, module)?)
 }
