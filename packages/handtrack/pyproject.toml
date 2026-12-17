@@ -41,6 +41,10 @@ ignore = ["E501", "F722", "F821", "UP037", "UP040"]
 [tool.vulture]
 paths = ["handtrack", "tests"]
 ignore_names = [
+    # RT-DETR telemetry, manifest and per-side AP fields used through serde.
+    "retries", "duration_s", "layer_bytes", "target_bytes", "total_bytes", "eligible_count",
+    "wall_utc", "nvdec_util_mean", "gpu_mem_mib", "ap75_left", "ap75_right",
+    "__class__",  # FrozenStatisticsBatchNorm2d replaces the module type in place.
     "detnet_input",  # apis.run_pipeline.RunRecord field, serialised into identity.json
     "weights_sha256",  # DetNetExportReport field, serialised
     "fill_latest_at",  # data.label_fields.RowValues: read by the Rerun dataloader
