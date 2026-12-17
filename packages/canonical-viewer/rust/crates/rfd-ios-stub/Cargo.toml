@@ -1,0 +1,17 @@
+[package]
+name = "rfd-ios-stub"
+description = "Passthrough to crates.io `rfd` on desktop/web and no-op stub on iOS"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Accepted for compatibility with Rerun's `rfd` feature requests; forwarded on non-iOS targets.
+file-handle-inner = []
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal", "file-handle-inner"] }
+
+[lints]
+workspace = true

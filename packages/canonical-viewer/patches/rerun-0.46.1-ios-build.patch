@@ -1,0 +1,103 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index fbd0a58f39..0000000000 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -228,13 +228,10 @@ dav1d = { package = "re_rav1d", version = "0.1.3", default-features = false }
+ ecolor = "0.38.0"
+ eframe = { version = "0.38.0", default-features = false, features = [
+   "accesskit",
+-  "clipboard",
+   "experimental",
+   "inspection",
+   "links",
+   "system_fonts",
+-  "wayland",
+-  "x11",
+ ] }
+ egui = { version = "0.38.0", default-features = false, features = [
+   "callstack",
+@@ -466,7 +463,7 @@ reqwest013 = { package = "reqwest", version = "0.13.5", default-features = false
+   "rustls-no-provider",
+ ] } # `rig-reqwest` only wraps a reqwest 0.13 client. Merge with `reqwest` once that can move to 0.13 too.
+ rexif = "0.7.5"
+-rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
++rfd = { package = "rfd-ios-stub", path = "../../../rust/crates/rfd-ios-stub" }
+ rig-core = { version = "0.45.0", default-features = false }
+ rig-reqwest = { version = "0.45.0", default-features = false } # No `rustls` feature: TLS goes through `reqwest013`, which uses the provider installed by `re_tls`.
+ rmcp = { version = "3.11", features = ["macros", "schemars", "server", "transport-io"] }
+diff --git a/crates/top/re_viewer/Cargo.toml b/crates/top/re_viewer/Cargo.toml
+index c7ef7fbccf..0000000000 100644
+--- a/crates/top/re_viewer/Cargo.toml
++++ b/crates/top/re_viewer/Cargo.toml
+@@ -213,6 +213,15 @@ re_perf_telemetry = { workspace = true, optional = true }
+ tempfile.workspace = true
+ tokio.workspace = true
+ 
++[target.'cfg(not(target_os = "ios"))'.dependencies]
++eframe = { workspace = true, default-features = false, features = ["clipboard"] }
++
++[target.'cfg(target_os = "linux")'.dependencies]
++eframe = { workspace = true, default-features = false, features = [
++  "wayland",
++  "x11",
++] }
++
+ [target.'cfg(target_os = "macos")'.dependencies]
+ objc2.workspace = true
+ objc2-app-kit.workspace = true
+diff --git a/crates/ui_tools/re_renderer/src/device_caps.rs b/crates/ui_tools/re_renderer/src/device_caps.rs
+index 669b0b644c..0000000000 100644
+--- a/crates/ui_tools/re_renderer/src/device_caps.rs
++++ b/crates/ui_tools/re_renderer/src/device_caps.rs
+@@ -624,8 +624,8 @@ pub fn validate_graphics_backend_applicability(backend: wgpu::Backend) -> Result
+             // Using Angle Mac might actually run GL, but we don't enable this.
+             // TODO(gfx-rs/wgpu#5166): But if we get this wrong we might crash.
+             // TODO(gfx-rs/wgpu#5167): And we also can't query the config.
+-            if cfg!(target_os = "macos") {
+-                return Err("Cannot run with GL backend on Mac.");
++            if cfg!(target_os = "macos") || cfg!(target_os = "ios") {
++                return Err("Cannot run with GL backend on Apple platforms.");
+             }
+         }
+         wgpu::Backend::BrowserWebGpu => {
+diff --git a/crates/ui_tools/re_ui/Cargo.toml b/crates/ui_tools/re_ui/Cargo.toml
+index 7d1584ec45..0000000000 100644
+--- a/crates/ui_tools/re_ui/Cargo.toml
++++ b/crates/ui_tools/re_ui/Cargo.toml
+@@ -84,10 +84,17 @@ raw-window-handle.workspace = true
+ 
+ # Linux-specific
+ [target.'cfg(target_os = "linux")'.dependencies]
++eframe = { workspace = true, default-features = false, features = [
++  "wayland",
++  "x11",
++] }
+ thiserror.workspace = true
+ wayland-client.workspace = true
+ wayland-protocols = { workspace = true, features = ["client", "unstable"] }
+ 
++[target.'cfg(not(target_os = "ios"))'.dependencies]
++eframe = { workspace = true, default-features = false, features = ["clipboard"] }
++
+ 
+ [dev-dependencies]
+ egui_kittest.workspace = true
+diff --git a/crates/utils/re_capabilities/src/main_thread_token.rs b/crates/utils/re_capabilities/src/main_thread_token.rs
+index 58cf2fc264..0000000000 100644
+--- a/crates/utils/re_capabilities/src/main_thread_token.rs
++++ b/crates/utils/re_capabilities/src/main_thread_token.rs
+@@ -26,10 +26,12 @@ impl MainThreadToken {
+     /// Only call this from `fn main`, or you may get weird runtime errors!
+     pub fn i_promise_i_am_on_the_main_thread() -> Self {
+         // On web there is no thread name.
+-        // On native the thread-name is always "main" in Rust,
++        // On iOS apps linked as a staticlib with a C/Swift `main()`, Rust's runtime did not
++        // name the main thread `"main"`, so `std::thread::current().name()` is `None`.
++        // On desktop native the thread-name is always "main" in Rust,
+         // but there is nothing preventing a user from also naming another thread "main".
+         // In any case, since `MainThreadToken` is just best-effort, we only check this in debug builds.
+-        #[cfg(not(target_arch = "wasm32"))]
++        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
+         re_log::debug_assert_eq!(
+             std::thread::current().name(),
+             Some("main"),

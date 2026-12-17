@@ -20,19 +20,4 @@ fn main() {
             println!("cargo:rustc-link-lib=dl");
         }
     }
-
-    #[cfg(feature = "decoder-videotoolbox")]
-    if std::env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple") {
-        println!("cargo:rerun-if-changed=src/video/vt_decode.m");
-        cc::Build::new()
-            .file("src/video/vt_decode.m")
-            .flag("-fobjc-arc")
-            .flag("-ObjC")
-            .compile("kornia_staging_vt_decode");
-        println!("cargo:rustc-link-lib=framework=VideoToolbox");
-        println!("cargo:rustc-link-lib=framework=CoreMedia");
-        println!("cargo:rustc-link-lib=framework=CoreVideo");
-        println!("cargo:rustc-link-lib=framework=CoreFoundation");
-        println!("cargo:rustc-link-lib=framework=Foundation");
-    }
 }

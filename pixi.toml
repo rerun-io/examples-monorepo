@@ -2289,7 +2289,7 @@ description = "Run rerun-canonical; any `rerun` arguments follow (an .rrd path, 
 
 # Call the env's cargo-fmt/cargo-clippy directly (see gsplat-rust-check for why).
 [feature.canonical-viewer.tasks.canonical-viewer-rust-check]
-cmd = "cargo-fmt --manifest-path rust/Cargo.toml -p canonical-viewer -p canonical-viewer-extension -p viewer-probe -- --check && cargo-clippy clippy --locked --manifest-path rust/Cargo.toml --target-dir target --all-targets -- -D warnings && cargo test --locked --manifest-path rust/Cargo.toml --target-dir target"
+cmd = "cargo-fmt --manifest-path rust/Cargo.toml -p canonical-viewer -p canonical-viewer-extension -p rerun-ios -p rfd-ios-stub -p viewer-probe -- --check && cargo-clippy clippy --locked --manifest-path rust/Cargo.toml --target-dir target --all-targets -- -D warnings && cargo test --locked --manifest-path rust/Cargo.toml --target-dir target"
 depends-on = ["canonical-viewer-prepare"]
 cwd = "packages/canonical-viewer"
 description = "Check Rust formatting, run Clippy and the Rust unit tests"
@@ -2303,6 +2303,37 @@ args = ["stock_dir", "out_dir"]
 cmd = "python tools/build_web.py --stock-dir {{ stock_dir }} --out-dir {{ out_dir }}"
 cwd = "packages/canonical-viewer"
 description = "Build the canonical viewer for the web (wasm32) into a copy of a stock Rerun 0.46.1 web viewer directory"
+
+# The canonical viewer as an iOS static library (rust/crates/ios) for native apps (SlamViewer, RoboCap).
+# macOS with Xcode only; pure conda deps (no editable PyPI dep) so linux-64 whole-workspace locking stays clean.
+[feature.canonical-viewer-ios]
+platforms = ["osx-arm64"]
+
+[feature.canonical-viewer-ios.dependencies]
+python = "3.12.*"
+tyro = ">=0.9.1,<0.10"
+git = "*"
+rust = "1.98.*"
+rust-std-aarch64-apple-ios = "1.98.*"
+rust-std-aarch64-apple-ios-sim = "1.98.*"
+
+[feature.canonical-viewer-ios.tasks.canonical-viewer-ios-prepare]
+cmd = "PYTHONPATH=. python tools/prepare_rerun.py"
+cwd = "packages/canonical-viewer"
+description = "Prepare patched Rerun + crates.io trees for iOS builds"
+
+[feature.canonical-viewer-ios.tasks.canonical-viewer-ios-check]
+cmd = "IPHONEOS_DEPLOYMENT_TARGET=17.0 CC_aarch64_apple_ios_sim=$(xcrun --sdk iphonesimulator -f clang) CXX_aarch64_apple_ios_sim=$(xcrun --sdk iphonesimulator -f clang++) cargo clippy --locked --manifest-path rust/Cargo.toml --target aarch64-apple-ios-sim -p rerun-ios -- -D warnings && cargo test --manifest-path ../kornia-staging/Cargo.toml -p kornia-staging-vt"
+depends-on = ["canonical-viewer-ios-prepare"]
+cwd = "packages/canonical-viewer"
+description = "Clippy rerun-ios for aarch64-apple-ios-sim and run kornia-staging-vt tests on macOS"
+
+[feature.canonical-viewer-ios.tasks.canonical-viewer-ios-build]
+args = [{ arg = "target", default = "device" }]
+cmd = "tools/build_ios.sh {{ target }}"
+depends-on = ["canonical-viewer-ios-prepare"]
+cwd = "packages/canonical-viewer"
+description = "Build librerun_ios.a for `device` (aarch64-apple-ios) or `sim` (aarch64-apple-ios-sim)"
 
 # The catalog server A/B (canonical_viewer.apis.server_ab, tests/test_server_parity.py), in canonical-viewer-dev only:
 # rerun-sdk's `catalog` extra spelled out (pandas; datafusion from PyPI, see [feature.common.pypi-dependencies]) and
@@ -5177,6 +5208,10 @@ canonical-viewer-web = { features = [
     "rust-wasm32",
     "ffmpeg",
 ], solve-group = "canonical-viewer", no-default-feature = true }
+canonical-viewer-ios = { features = [
+    "canonical-viewer-ios",
+    "ffmpeg",
+], solve-group = "canonical-viewer-ios", no-default-feature = true }
 exoego-schema = { features = [
     "exoego-schema",
     "ffmpeg",

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/kornia-staging-sensors", "crates/kornia-staging-io", "crates/kornia-staging-sensor-iio", "crates/kornia-staging-3d", "crates/kornia-staging-imgproc", "crates/kornia-staging-algebra", "crates/kornia-staging-slam", "crates/kornia-staging-gpu", "crates/kornia-staging-bow"]
-default-members = ["crates/kornia-staging-sensors", "crates/kornia-staging-3d", "crates/kornia-staging-imgproc", "crates/kornia-staging-algebra", "crates/kornia-staging-slam", "crates/kornia-staging-bow"]
+members = ["crates/kornia-staging-sensors", "crates/kornia-staging-io", "crates/kornia-staging-vt", "crates/kornia-staging-sensor-iio", "crates/kornia-staging-3d", "crates/kornia-staging-imgproc", "crates/kornia-staging-algebra", "crates/kornia-staging-slam", "crates/kornia-staging-gpu", "crates/kornia-staging-bow"]
+default-members = ["crates/kornia-staging-sensors", "crates/kornia-staging-vt", "crates/kornia-staging-3d", "crates/kornia-staging-imgproc", "crates/kornia-staging-algebra", "crates/kornia-staging-slam", "crates/kornia-staging-bow"]
 
 exclude = ["golden", "target/patch/cubecl-wgpu-0.11.0-pre.3", "target/patch/cubecl-common-0.11.0-pre.3", "target/patch/cubecl-spirv-0.11.0-pre.3", "target/patch/kornia-rs-4414701"]
 
@@ -22,6 +22,7 @@ kornia-staging-3d = { path = "crates/kornia-staging-3d", default-features = fals
 openh264 = { version = "=0.9.8", default-features = false, features = ["source"] }
 kornia-staging-imgproc = { path = "crates/kornia-staging-imgproc" }
 kornia-staging-io = { path = "crates/kornia-staging-io" }
+kornia-staging-vt = { path = "crates/kornia-staging-vt" }
 cc = "1"
 libc = "0.2"
 tempfile = "3"

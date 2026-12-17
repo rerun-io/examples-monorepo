@@ -1,0 +1,108 @@
+diff --git a/crates/top/re_viewer/src/app/mod.rs b/crates/top/re_viewer/src/app/mod.rs
+index 22ceb0f..474ff9d 100644
+--- a/crates/top/re_viewer/src/app/mod.rs
++++ b/crates/top/re_viewer/src/app/mod.rs
+@@ -308,6 +308,10 @@ pub struct AppCore {
+     /// Read via [`Self::custom_window_decorations`].
+     window_decorations_request: WindowDecorationsRequest,
+ 
++    /// Extra safe-area insets `(top, bottom)` in points reserved for host-native overlays
++    /// (e.g. an iOS SwiftUI control bar rendered above the viewer).
++    pub(crate) extra_safe_area_insets: (f32, f32),
++
+     /// Commands to run at the end of the frame.
+     pub command_sender: CommandSender,
+     command_receiver: CommandReceiver,
+@@ -731,6 +735,7 @@ impl App {
+             frame_time_history: egui::util::History::new(1..100, 0.5),
+ 
+             window_decorations_request: WindowDecorationsRequest::NotSent,
++            extra_safe_area_insets: (0.0, 0.0),
+ 
+             command_sender,
+             command_receiver,
+@@ -924,6 +929,16 @@ impl AppCore {
+         &self.startup.app_env
+     }
+ 
++    /// Reserves extra `(top, bottom)` insets in points inside the main panel frame,
++    /// added to OS safe-area insets so host-native overlays never overlap viewer chrome.
++    pub fn set_extra_safe_area_insets(&mut self, top: f32, bottom: f32) {
++        let clamped = (top.max(0.0), bottom.max(0.0));
++        if self.extra_safe_area_insets != clamped {
++            self.extra_safe_area_insets = clamped;
++            self.egui_ctx.request_repaint();
++        }
++    }
++
+     /// Whether we are responsible for painting a window frame.
+     ///
+     /// Not enabled on Windows ever since there the OS puts some margin & frame around the window content either way.
+diff --git a/crates/top/re_viewer/src/app/ui.rs b/crates/top/re_viewer/src/app/ui.rs
+index 54c5bc7..d48bd8a 100644
+--- a/crates/top/re_viewer/src/app/ui.rs
++++ b/crates/top/re_viewer/src/app/ui.rs
+@@ -45,6 +45,29 @@ impl AppCore {
+             main_panel_frame.inner_margin = 1.0.into();
+         }
+ 
++        let (extra_top, extra_bottom) = self.extra_safe_area_insets;
++        if extra_top > 0.0 || extra_bottom > 0.0 {
++            let safe_area = ui.input(|i| i.safe_area_insets());
++            let to_margin = |v: f32| v.round().clamp(0.0, f32::from(i8::MAX)) as i8;
++            main_panel_frame.inner_margin.left = main_panel_frame
++                .inner_margin
++                .left
++                .saturating_add(to_margin(safe_area.0.left));
++            main_panel_frame.inner_margin.right = main_panel_frame
++                .inner_margin
++                .right
++                .saturating_add(to_margin(safe_area.0.right));
++            main_panel_frame.inner_margin.top = main_panel_frame
++                .inner_margin
++                .top
++                .saturating_add(to_margin(safe_area.0.top + extra_top));
++            main_panel_frame.inner_margin.bottom = main_panel_frame
++                .inner_margin
++                .bottom
++                .saturating_add(to_margin(safe_area.0.bottom + extra_bottom));
++            main_panel_frame.fill = ui.visuals().panel_fill;
++        }
++
+         let central_panel_rect = egui::CentralPanel::default()
+             .frame(main_panel_frame)
+             .show(ui, |ui| {
+diff --git a/crates/top/re_viewer/src/ui/mobile_warning_ui.rs b/crates/top/re_viewer/src/ui/mobile_warning_ui.rs
+index ea25a47..1a68598 100644
+--- a/crates/top/re_viewer/src/ui/mobile_warning_ui.rs
++++ b/crates/top/re_viewer/src/ui/mobile_warning_ui.rs
+@@ -4,7 +4,10 @@ pub fn mobile_warning_ui(ui: &mut egui::Ui, custom_window_decorations: bool) {
+     // We have not yet optimized the UI experience for mobile. Show a warning banner
+     // with a link to the tracking issue.
+ 
+-    if ui.os() == egui::os::OperatingSystem::IOS || ui.os() == egui::os::OperatingSystem::Android {
++    if cfg!(not(target_os = "ios"))
++        && (ui.os() == egui::os::OperatingSystem::IOS
++            || ui.os() == egui::os::OperatingSystem::Android)
++    {
+         let window_frame = if custom_window_decorations {
+             WindowFrameConfig::custom(ui.ctx())
+         } else {
+diff --git a/crates/top/re_viewer/src/ui/top_panel.rs b/crates/top/re_viewer/src/ui/top_panel.rs
+index b7c4dc4..e2721cc 100644
+--- a/crates/top/re_viewer/src/ui/top_panel.rs
++++ b/crates/top/re_viewer/src/ui/top_panel.rs
+@@ -161,9 +161,11 @@ fn top_bar_ui(
+         app.rerun_menu_button_ui(store_hub, store_context, ui);
+     }
+ 
+-    let show_top_bar_diagnostics = app.app_options().show_metrics;
++    let is_narrow_host_bar =
++        app.extra_safe_area_insets != (0.0, 0.0) && top_bar_rect.width() < 600.0;
++    let show_top_bar_diagnostics = app.app_options().show_metrics && !is_narrow_host_bar;
+ 
+-    if !app.is_screenshotting() && !app.app_env().is_test() {
++    if !app.is_screenshotting() && !app.app_env().is_test() && !is_narrow_host_bar {
+         // Latency is only meaningful for data that could have been logged just now:
+         let latency_snapshot = store_context
+             .filter(|store_context| {

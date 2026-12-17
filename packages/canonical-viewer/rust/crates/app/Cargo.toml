@@ -19,17 +19,17 @@ gsplat-viewer.workspace = true
 re_log.workspace = true
 re_viewer.workspace = true
 
-# The `rerun-canonical` binary (main.rs) and its runtime. The library (EXTENSIONS + hooks) also builds for wasm32, where
-# crates/web links it into the web viewer.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The `rerun-canonical` binary (main.rs) and its runtime. The library (EXTENSIONS + hooks) also builds for wasm32 (where
+# crates/web links it) and iOS (where crates/ios links it into librerun_ios.a).
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
 mimalloc.workspace = true
 re_build_info.workspace = true
 re_error.workspace = true
 re_log = { workspace = true, features = ["setup"] }
 re_memory.workspace = true
 # The stock `rerun` binary's features (rerun-cli `base`) with the OSS server (`rerun-canonical server`, which carries the
-# server patches), without analytics, lance and perf_telemetry. `nasm` turns on dav1d's assembly for AV1 on x86-64;
-# other targets ignore it.
+# server patches), without analytics, lance and perf_telemetry. See README "Rerun patches" (`re_rav1d` row) for what
+# `nasm` enables on x86-64 and aarch64.
 rerun = { workspace = true, features = [
   "audio",
   "glam",

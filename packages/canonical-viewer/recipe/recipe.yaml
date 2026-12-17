@@ -28,6 +28,10 @@ source:
     target_directory: depth-video-viewer
     filter:
       exclude: ["**/target/**", "data/**", ".pixi/**", "**/__pycache__/**", ".pytest_cache/**", ".ruff_cache/**"]
+  - path: ../../kornia-staging/crates/kornia-staging-vt
+    target_directory: kornia-staging/crates/kornia-staging-vt
+    filter:
+      exclude: ["**/target/**"]
 
 build:
   # Raise for every change to the extensions or patches at the same Rerun tag.
