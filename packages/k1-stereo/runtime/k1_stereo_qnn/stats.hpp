@@ -43,6 +43,8 @@ struct Stats {
     std::vector<uint64_t> hist;
     uint64_t valid = 0;
     size_t received = 0, selected = 0, packets = 0, teePackets = 0, teeClients = 0;
+    bool depthStream = false;  // K1DEP001 --depth-connect was active
+    uint64_t depthSent = 0, depthDropped = 0;
     bool estimated = false;
     double wall = 0;
     std::function<void(const float *, size_t, int64_t)> onDepth;
@@ -92,7 +94,7 @@ struct Stats {
                            (depthTime - frame.camera) / 1e6, frame.stage1 / 1e6, frame.bridge / 1e6,
                            frame.stage2 / 1e6});
     }
-    std::string summary(const std::string &extraJson = "") {
+    std::string summary() {
         const size_t n = samples.size();
         require(n > 0 && wall > 0, "no stereo frames processed");
         auto pct = [&](double Sample::*member, double q) {
@@ -162,7 +164,11 @@ struct Stats {
               << R"(,"camera_to_depth_p95_ms":)" << pct(&Sample::camera, .95)
               << R"(,"camera_clock_estimated":)" << (estimated ? "true" : "false");
         }
-        s << extraJson << "}\n";
+        if (depthStream) {
+            s << R"(,"depth_meter":)" << opt.depthMeter << R"(,"depth_frames_sent":)" << depthSent
+              << R"(,"depth_frames_dropped":)" << depthDropped;
+        }
+        s << "}\n";
         return s.str();
     }
 };

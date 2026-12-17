@@ -11,8 +11,9 @@ HOST_LIBS ?= $(CONDA_PREFIX)/lib
 QNN_LIBS = $(SDK)/lib/x86_64-linux-clang:$(HOST_LIBS)$(if $(LD_LIBRARY_PATH),:$(LD_LIBRARY_PATH))
 PYTHON ?= python
 RRD_STREAM = $(PYTHON) ../../tools/rrd_replay.py
-# Shared K1 recording on the NAS that the unit tests read.
+# Shared K1 recordings on the NAS: the X5 capture the unit tests read, the walk .rrd the integration targets replay.
 X5_CAPTURE ?= /mnt/nas/ssd-8tb/datasets/k1-slam-clips/live_k1_20pairs.bin
+WALK_RRD ?= /mnt/nas/ssd-8tb/scratch/slam-rs-anneal-2x/k1-walk-repro/walk.rrd
 CROSS ?= aarch64-conda-linux-gnu-g++
 FLAGS = -std=c++17 -ffp-contract=off -O3 -Wall -Wextra -pthread -isystem $(SDK)/include -Wl,--build-id=sha1
 ARM_FLAGS = -march=armv8.2-a+fp16+dotprod -fopenmp
@@ -34,7 +35,7 @@ test_coarse.so: test_graph.cpp model.hpp
 test_engine: test_engine.cpp $(wildcard *.hpp) test_graph.so
 	$(CXX) -fopenmp $(FLAGS) $< -o $@ -ldl
 integration: test_engine test-pipeline test-live
-	$(RRD_STREAM) --rrd /mnt/nas/ssd-8tb/scratch/slam-rs-anneal-2x/k1-walk-repro/walk.rrd --max-pairs 11 | \
+	$(RRD_STREAM) --rrd $(WALK_RRD) --max-pairs 11 | \
 	  LD_LIBRARY_PATH=$(QNN_LIBS) OMP_NUM_THREADS=2 ./test_engine
 # Live loopback: fake X5 + tee client + K1DEP001 receiver around the host runner.
 .PHONY: test-live
@@ -61,9 +62,9 @@ test-pipeline: runner-host test_graph.so
 	set -- replay --x5 - \
 	  --backend cpu --model-lib ./test_graph.so --max-frames 13 --warmup 3 \
 	  --dump-frames 0,1,2,3,4,5,6,7,8,9,10,11,12; \
-	$(RRD_STREAM) --rrd /mnt/nas/ssd-8tb/scratch/slam-rs-anneal-2x/k1-walk-repro/walk.rrd --max-pairs 13 | \
+	$(RRD_STREAM) --rrd $(WALK_RRD) --max-pairs 13 | \
 	  ./runner-host "$$@" --dump-dir "$$dir/serial" > "$$dir/serial.json"; \
-	$(RRD_STREAM) --rrd /mnt/nas/ssd-8tb/scratch/slam-rs-anneal-2x/k1-walk-repro/walk.rrd --max-pairs 13 | \
+	$(RRD_STREAM) --rrd $(WALK_RRD) --max-pairs 13 | \
 	  ./runner-host "$$@" --pipeline --dump-dir "$$dir/pipeline" > "$$dir/pipeline.json"; \
 	grep -q '"pipeline":true' "$$dir/pipeline.json"; \
 	grep -q '"pipeline":false' "$$dir/serial.json"; \

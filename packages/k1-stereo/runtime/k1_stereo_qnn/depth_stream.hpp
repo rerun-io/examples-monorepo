@@ -27,7 +27,7 @@ inline uint16_t code(float z, float meter) {
     return uint16_t(c < 1 ? 1 : c > kMaxCode ? kMaxCode : c);
 }
 inline void quantize(const float *z, size_t n, float meter, uint16_t *out) {
-#pragma omp parallel for schedule(static)
+    // Serial: this runs on the live main thread while the pipeline worker's OpenMP team owns the pinned CPUs.
     for (size_t i = 0; i < n; i++) {
         out[i] = code(z[i], meter);
     }

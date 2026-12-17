@@ -6,7 +6,6 @@
 #include <csignal>
 #include <limits>
 #include <optional>
-#include <sstream>
 #include <thread>
 
 // Set by SIGINT/SIGTERM during live capture. The reader stops, the pipeline
@@ -247,13 +246,10 @@ inline std::string live(const Options &o, Engine &first, Engine &e) {
     if (receiveError) {
         std::rethrow_exception(receiveError);
     }
-    std::string extra;
     if (depthOut) {
-        std::ostringstream d;
-        d.precision(10);
-        d << R"(,"depth_meter":)" << o.depthMeter << R"(,"depth_frames_sent":)" << depthOut->sent
-          << R"(,"depth_frames_dropped":)" << depthOut->dropped;
-        extra = d.str();
+        s.depthStream = true;
+        s.depthSent = depthOut->sent;
+        s.depthDropped = depthOut->dropped;
     }
-    return s.summary(extra);
+    return s.summary();
 }
