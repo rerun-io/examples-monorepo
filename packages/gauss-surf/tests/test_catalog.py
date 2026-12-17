@@ -185,3 +185,11 @@ def test_segment_reader_materializes_only_the_requested_segment() -> None:
 
     assert reader.row()["rerun_segment_id"] == "segment-b"
     assert dataset.table.materialized_rows == 1
+
+
+def test_decode_batches_of_no_timestamps_opens_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    opened: list[_Decoder] = _opened(monkeypatch)
+    reader: SegmentReader = SegmentReader(_Dataset([_row()]), "segment-a")
+
+    assert list(reader.decode_batches("video/wide", np.empty(0, dtype="timedelta64[ns]"), device=torch.device("cpu"), batch_size=8)) == []
+    assert opened == []

@@ -16,7 +16,8 @@ from datafusion import DataFrame, col
 from jaxtyping import Float32, Int64, UInt8
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry, DatasetSelection, OnDuplicateSegmentLayer, RegistrationOperation
-from simplecv.catalog_video_reader import ChunkedVideoDecoder, open_decoders
+from simplecv.catalog_video_decode import PrefetchedChunks
+from simplecv.catalog_video_reader import CatalogVideoReader, ChunkedVideoDecoder, StreamIndex, open_decoders, read_video_index
 from torch import Tensor
 
 # Beartype runs only under pytest (pytest-beartype imports it); its violations must escape broad handlers then.
@@ -78,6 +79,8 @@ class SegmentReader:
     """Exact catalog segment identifier."""
     _cached_row: dict[str, Any] | None = field(default=None, init=False, repr=False)
     """Lazily cached segment-table row."""
+    _videos: dict[str, CatalogVideoReader] = field(default_factory=dict, init=False, repr=False)
+    """Bounded compressed packet caches shared by scoring and sparse inference."""
 
     @classmethod
     def open(
@@ -222,6 +225,31 @@ class SegmentReader:
         if table.num_rows == 0:
             raise SystemExit(f"segment {self.video_id} has no pose track")
         return table
+
+    def video(self, entity_path: str) -> CatalogVideoReader:
+        """Index a camera once and reuse its packet cache across passes."""
+        if entity_path not in self._videos:
+            streams: tuple[StreamIndex, ...] = read_video_index(self.dataset, self.video_id, [entity_path], TIMELINE)
+            self._videos[entity_path] = CatalogVideoReader(
+                self.dataset, self.video_id, streams, TIMELINE, timeline_type=pa.from_numpy_dtype(streams[0].times.dtype)
+            )
+        return self._videos[entity_path]
+
+    def decode_batches(
+        self, entity_path: str, timestamps: TimedeltaNs, *, device: torch.device, batch_size: int
+    ) -> Iterator[UInt8[Tensor, "b h w 3"]]:
+        """Prefetch exact uint8 RGB batches while the consumer processes the preceding batch."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        if len(timestamps) == 0:
+            return
+        video: CatalogVideoReader = self.video(entity_path)
+        indices: Int64[ndarray, "n"] = match_exact_timestamps(video.streams[0].times, timestamps)
+        if len(np.unique(indices)) != len(indices):
+            raise RuntimeError(f"requested {entity_path} timestamps do not map one-to-one onto video packets")
+        chunks: list[list[int]] = [indices[start : start + batch_size].tolist() for start in range(0, len(indices), batch_size)]
+        for (frames,) in PrefetchedChunks(video, chunks, str(device)):
+            yield frames
 
     def decode_frames(
         self,

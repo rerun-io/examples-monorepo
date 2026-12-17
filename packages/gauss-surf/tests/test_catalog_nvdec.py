@@ -78,3 +78,17 @@ def test_frame_selection_scores_every_packet_from_cuda_frames(dataset: DatasetEn
     assert devices == ["cuda"] * 3
     np.testing.assert_array_equal(measured.timestamps, TIMES)
     assert measured.sharpness.shape == (FRAMES,) and np.isfinite(measured.sharpness).all()
+
+
+def test_prefetched_batches_preserve_exact_order_and_short_tail(dataset: DatasetEntry, samples: list[tuple[bytes, bool]]) -> None:
+    from jaxtyping import UInt8
+
+    from gauss_surf.catalog import SegmentReader
+
+    reader: SegmentReader = SegmentReader(dataset, "segment")
+    wanted: list[int] = [0, 3, 11, 32, 39]
+    batches: list[UInt8[Tensor, "b h w 3"]] = list(reader.decode_batches(VIDEO_WIDE, TIMES[wanted], device=torch.device("cuda"), batch_size=2))
+    assert [len(batch) for batch in batches] == [2, 2, 1]
+    assert torch.equal(torch.cat(batches).movedim(-1, 1), _whole_stream(samples)[wanted])
+    with pytest.raises(RuntimeError, match="one-to-one"):
+        list(reader.decode_batches(VIDEO_WIDE, TIMES[[1, 1]], device=torch.device("cuda"), batch_size=2))
