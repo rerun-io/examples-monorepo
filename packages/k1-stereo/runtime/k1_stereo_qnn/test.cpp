@@ -9,7 +9,8 @@
 static void pack(void *d, Layout l, Codec c, const Resize &r, const uint8_t *src, bool color, Norm n) {
     Packer(l, c, r, n).pack(d, src, color);
 }
-int main() {
+int main(int argc, char **argv) {
+    assert(argc == 3 && "usage: test_k1_stereo_qnn K1_CLIP X5_CAPTURE");
     {
         Profile profile;
         for (int i = 0; i < 40; ++i)
@@ -48,12 +49,12 @@ int main() {
     for (std::string name : {"burst", "high", "balanced", "power_saver", "invalid"}) {
         std::string args[] = {"runner",    "replay", "--clip",       "test",  "--backend",      "htp",
                               "--context", "ctx",    "--target-fps", "59.94", "--perf-profile", name};
-        char *argv[12];
+        char *cargv[12];
         for (int i = 0; i < 12; ++i)
-            argv[i] = args[i].data();
-        assert(Options(8, argv).perf == "burst");
+            cargv[i] = args[i].data();
+        assert(Options(8, cargv).perf == "burst");
         try {
-            Options opt(12, argv);
+            Options opt(12, cargv);
             assert(name != "invalid" && opt.targetFps == 59.94);
             auto d = powerConfig(opt.perf, 17).dcvsV3Config;
             assert(d.contextId == 17 && d.setDcvsEnable && d.setBusParams && d.setCoreParams);
@@ -72,7 +73,7 @@ int main() {
         }
     }
     puts("PASS power profile parsing, DCVS modes and voltage corners, fractional FPS");
-    Clip clip("/mnt/nas/ssd-8tb/datasets/k1-slam-clips/daytime_k1.clip");
+    Clip clip(argv[1]);
     auto check = [](Calib c) {
         assert(c.w == 544 && c.h == 448 && std::abs(c.fx - 207.543) < .0001 &&
                std::abs(c.baseline - .069824) < .000001);
@@ -85,7 +86,8 @@ int main() {
         last = p.timestamp;
     }
     puts("PASS K1CLIP01 first 5 pairs, 544x448 fx=207.543 B=0.069824");
-    std::ifstream capture("/home/pablo/work/k1-stereo/captures/live_k1_20pairs.bin", std::ios::binary);
+    std::ifstream capture(argv[2], std::ios::binary);
+    assert(capture && "cannot open X5_CAPTURE");
     auto read = [&](uint8_t *b, int n) { assert(capture.read((char *)b, n)); };
     uint8_t head[8];
     read(head, 8);

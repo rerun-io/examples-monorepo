@@ -1,23 +1,31 @@
 # K1 QNN stereo runner
 
-Build with `make test verify` from this directory. Use a target-compatible
-aarch64-linux-gnu-g++ toolchain and static libraries. The verify target
-rejects GLIBC requirements above 2.34. Override
-`SDK` and `CROSS` for other installations. The cross build links GCC, OpenMP
-and C++ runtimes statically. It loads QNN 2.28 libraries at run time. Put the
-target SDK libraries on the dynamic loader path and configure the DSP search
-path for the v73 skel before running on hardware.
+Build and test through the pixi tasks from the repository root. The Qualcomm
+QNN SDK (2.28) is licensed and external, so first point `QNN_SDK_ROOT` at its
+root (the directory with `include/` and `lib/x86_64-linux-clang/`):
 
-`make test` runs the scalar tests and two QNN CPU graphs with a generated
-clip. It needs jq and the x86 SDK libraries. HOST_LIBS can specify a
-space-separated list of directories containing libc++ and libc++abi.
-The fixture uses --refine-model-lib to load a generated refinement graph.
+```sh
+export QNN_SDK_ROOT=/path/to/qnn-sdk
+pixi run -e k1-stereo-dev k1-stereo-runtime-test         # host unit + QNN CPU chain tests
+pixi run -e k1-stereo-dev k1-stereo-runtime-integration  # QNN CPU engine + serial/pipeline replay
+pixi run -e k1-stereo-cross k1-stereo-runtime-build      # aarch64 K1 runner + ELF checks
+```
 
-`make runner-host integration` builds a host runner and checks all pixels on
-nine clip frames with a real QNN CPU subtraction graph. It also compares all
-13 dumped maps and headers from serial and pipelined replay. The test graph only
-checks data flow. The x86 SDK needs libc++, libc++abi and libunwind on
-`LD_LIBRARY_PATH`. The unit suite uses the supplied NAS clip and X5 capture.
+The cross build uses the conda `gxx_linux-aarch64` toolchain, links GCC, OpenMP
+and C++ runtimes statically, and the verify step rejects GLIBC requirements
+above 2.34. The runner loads the QNN 2.28 libraries at run time: put the target
+SDK libraries on the dynamic loader path and configure the DSP search path for
+the v73 skel before running on hardware.
+
+`k1-stereo-runtime-test` runs the scalar tests and two QNN CPU graphs with a
+generated clip; the fixture uses `--refine-model-lib` to load a generated
+refinement graph. The unit suite also reads two shared K1 recordings on the
+NAS (`K1_CLIP`, `X5_CAPTURE` in the Makefile; override them for other copies).
+The x86 SDK libraries need libc++ and libc++abi, which the k1-stereo feature
+installs. `k1-stereo-runtime-integration` builds a host runner, checks all
+pixels on nine clip frames with a real QNN CPU subtraction graph and compares
+all 13 dumped maps and headers from serial and pipelined replay. The test graph
+only checks data flow.
 
 Run the same scalar comparisons against the ARM NEON paths on the server with
 `make test-arm` followed by

@@ -1,5 +1,6 @@
 """Generate QNN HTP v73 backend, extension, and head16 quantization configs."""
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,8 +29,16 @@ class MakeQnnConfigsConfig:
     """HTP graph compiler optimization level (1-3)."""
     hvx_threads: int = 4
     """HTP HVX thread count."""
-    htp_ext_lib: Path = Path("/home/pablo/work/k1-stereo/qirp-sdk/lib/x86_64-linux-clang/libQnnHtpNetRunExtensions.so")
-    """Path to libQnnHtpNetRunExtensions.so written into htp_ext.json."""
+    qnn_sdk_root: Path | None = None
+    """Qualcomm QNN SDK root; defaults to the QNN_SDK_ROOT environment variable."""
+
+    @property
+    def htp_ext_lib(self) -> Path:
+        """Path to libQnnHtpNetRunExtensions.so written into htp_ext.json."""
+        root: str | Path | None = self.qnn_sdk_root or os.environ.get("QNN_SDK_ROOT")
+        if not root:
+            raise ValueError("Pass --qnn-sdk-root or set QNN_SDK_ROOT to the Qualcomm QNN SDK root")
+        return Path(root) / "lib" / "x86_64-linux-clang" / "libQnnHtpNetRunExtensions.so"
 
     def __post_init__(self) -> None:
         if not self.graph_name.strip():

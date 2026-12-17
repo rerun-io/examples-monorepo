@@ -4,11 +4,8 @@ version = "0.1.0"
 description = "Booster K1 stereo calibration, HTP export operators and depth evaluation"
 authors = [{name = "Pablo Vela", email = "pablovela5620@gmail.com"}]
 requires-python = ">=3.12"
-dependencies = ["simplecv", "tyro", "pyserde", "orjson", "tomli-w", "pillow"]
-
-# Workspace siblings named above resolve to their in-repo path (never to a PyPI namesake).
-[tool.uv.sources]
-simplecv = { path = "../simplecv", editable = true }
+# torch comes from the environment (the cuda feature); declared so the package states what it imports.
+dependencies = ["jaxtyping", "numpy", "orjson", "pillow", "pyserde", "torch", "tyro"]
 
 [build-system]
 requires = ["hatchling"]

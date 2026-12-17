@@ -1,6 +1,7 @@
 #include "engine.hpp"
 #include <cassert>
-int main() {
+int main(int argc, char **argv) {
+    assert(argc == 2 && "usage: test_engine K1_CLIP");
     {
         uint32_t rgb[] = {1, 2, 2, 3}, prompt[] = {1, 192, 256, 1}, output[] = {1, 2, 2, 1};
         Qnn_Tensor_t tensors[] = {QNN_TENSOR_INIT, QNN_TENSOR_INIT, QNN_TENSOR_INIT};
@@ -39,7 +40,7 @@ int main() {
             assert(std::abs(logits.depth[i] - expected[i]) < 1e-6f);
         puts("PASS sigmoid LUT for negative, zero and positive quantized prompt logits");
     }
-    Clip clip("/mnt/nas/ssd-8tb/datasets/k1-slam-clips/daytime_k1.clip");
+    Clip clip(argv[1]);
     Pair p(clip.c.pixels());
     Engine e;
     e.load("cpu", "", "./test_graph.so");

@@ -109,6 +109,31 @@ def _u16_encoding(low: float, high: float) -> list[dict[str, object]]:
     return [{"bitwidth": 16, "dtype": "int", "is_symmetric": "False", "min": low, "max": high, "scale": scale, "offset": offset}]
 
 
+LAS2S_HEAD16_TENSORS: dict[str, str] = {
+    "/Softmax_output_0": "prob",
+    "/Softmax_1_output_0": "prob",
+    "disp_values": "bins",
+    "/Mul_output_0": "bins",
+    "/ReduceSum_output_0": "disp4",
+    "/Mul_1_output_0": "disp",
+    "/up_gather/Conv_output_0": "disp",
+    "/Resize_output_0": "disp",
+    "/Mul_2_output_0": "disp",
+    "disparity": "disp",
+}
+"""LAS2-S regression-head tensors pinned to 16 bits, mapped to their value range (see the builder below).
+
+The names are the ones ``torch.onnx.export`` gives the LAS2-S 544x448 head graph; the model ships outside
+this repo, so they cannot be read from it here. QNN ignores an override whose tensor is missing, so after
+any change to the exported head graph, list its tensor names and update this table.
+"""
+LAS2S_HEAD16_LOGIT_TENSORS: tuple[str, ...] = (
+    "/cost_agg/Relu_1_output_0",
+    "/refine_3/block/block.0/ConvTranspose_output_0",
+)
+"""Pre-softmax cost and upsample-mask logits that ``include_logits`` keeps in 16-bit dynamic range."""
+
+
 def build_head16_noclip_overrides(
     max_disp_px: float = 128.0,
     num_disp_bins: int = 48,
@@ -131,19 +156,9 @@ def build_head16_noclip_overrides(
     disp4_u16: list[dict[str, object]] = _u16_encoding(0.0, max_disp_px / 4.0)
     bins_u16: list[dict[str, object]] = _u16_encoding(0.0, float(num_disp_bins - 1))
     prob_u16: list[dict[str, object]] = _u16_encoding(0.0, 1.0)
-    activations: dict[str, list[dict[str, object]]] = {
-        "/Softmax_output_0": prob_u16,
-        "/Softmax_1_output_0": prob_u16,
-        "disp_values": bins_u16,
-        "/Mul_output_0": bins_u16,
-        "/ReduceSum_output_0": disp4_u16,
-        "/Mul_1_output_0": disp_u16,
-        "/up_gather/Conv_output_0": disp_u16,
-        "/Resize_output_0": disp_u16,
-        "/Mul_2_output_0": disp_u16,
-        "disparity": disp_u16,
-    }
+    ranges: dict[str, list[dict[str, object]]] = {"prob": prob_u16, "bins": bins_u16, "disp4": disp4_u16, "disp": disp_u16}
+    activations: dict[str, list[dict[str, object]]] = {name: ranges[kind] for name, kind in LAS2S_HEAD16_TENSORS.items()}
     if include_logits:
-        activations["/cost_agg/Relu_1_output_0"] = [{"bitwidth": 16, "dtype": "int"}]
-        activations["/refine_3/block/block.0/ConvTranspose_output_0"] = [{"bitwidth": 16, "dtype": "int"}]
+        for name in LAS2S_HEAD16_LOGIT_TENSORS:
+            activations[name] = [{"bitwidth": 16, "dtype": "int"}]
     return {"activation_encodings": activations, "param_encodings": {}}

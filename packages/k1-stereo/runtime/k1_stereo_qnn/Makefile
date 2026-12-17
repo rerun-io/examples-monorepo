@@ -1,10 +1,18 @@
-SDK ?= $(HOME)/work/k1-stereo/qirp-sdk
-# The x86 QNN SDK needs libc++ and libc++abi. Allow a cached host runtime on minimal build hosts.
-HOST_LIBS ?= $(foreach name,libcxx libcxxabi,$(dir $(lastword $(wildcard $(HOME)/.cache/rattler/cache/pkgs/$(name)-*/lib/*.so.1))))
-empty :=
-space := $(empty) $(empty)
-QNN_LIBS = $(SDK)/lib/x86_64-linux-clang$(if $(LD_LIBRARY_PATH),:$(LD_LIBRARY_PATH))$(if $(strip $(HOST_LIBS)),:$(subst $(space),:,$(strip $(HOST_LIBS))))
-CROSS ?= aarch64-linux-gnu-g++
+# Run through the pixi tasks (k1-stereo-runtime-*, see pixi.toml): they provide the compilers, libc++, make and jq.
+# The Qualcomm QNN SDK is licensed and external: point QNN_SDK_ROOT at its root (include/, lib/x86_64-linux-clang/).
+SDK ?= $(QNN_SDK_ROOT)
+ifeq ($(strip $(SDK)),)
+ifneq ($(MAKECMDGOALS),clean)
+$(error Set QNN_SDK_ROOT to the Qualcomm QNN SDK root)
+endif
+endif
+# The x86 QNN SDK libraries need libc++ and libc++abi; the k1-stereo pixi feature installs them.
+HOST_LIBS ?= $(CONDA_PREFIX)/lib
+QNN_LIBS = $(SDK)/lib/x86_64-linux-clang:$(HOST_LIBS)$(if $(LD_LIBRARY_PATH),:$(LD_LIBRARY_PATH))
+# Shared K1 recordings on the NAS that the data-backed tests read.
+K1_CLIP ?= /mnt/nas/ssd-8tb/datasets/k1-slam-clips/daytime_k1.clip
+X5_CAPTURE ?= /mnt/nas/ssd-8tb/datasets/k1-slam-clips/live_k1_20pairs.bin
+CROSS ?= aarch64-conda-linux-gnu-g++
 FLAGS = -std=c++17 -ffp-contract=off -O3 -Wall -Wextra -pthread -isystem $(SDK)/include -Wl,--build-id=sha1
 ARM_FLAGS = -march=armv8.2-a+fp16+dotprod -fopenmp
 # Restore GCC’s link command to omit the host prefix injected by conda specs.
@@ -15,7 +23,7 @@ k1_stereo_qnn: main.cpp Makefile $(wildcard *.hpp)
 test_k1_stereo_qnn: test.cpp $(wildcard *.hpp)
 	$(CXX) -fopenmp $(FLAGS) $< -o $@
 test: test_k1_stereo_qnn test-chain
-	OMP_NUM_THREADS=2 ./test_k1_stereo_qnn
+	OMP_NUM_THREADS=2 ./test_k1_stereo_qnn $(K1_CLIP) $(X5_CAPTURE)
 runner-host: main.cpp $(wildcard *.hpp)
 	$(CXX) -fopenmp $(FLAGS) $< -o $@ -ldl
 test_graph.so test_prompt.so: %.so: %.cpp model.hpp
@@ -25,7 +33,7 @@ test_coarse.so: test_graph.cpp model.hpp
 test_engine: test_engine.cpp $(wildcard *.hpp) test_graph.so
 	$(CXX) -fopenmp $(FLAGS) $< -o $@ -ldl
 integration: test_engine test-pipeline
-	LD_LIBRARY_PATH=$(QNN_LIBS) OMP_NUM_THREADS=2 ./test_engine
+	LD_LIBRARY_PATH=$(QNN_LIBS) OMP_NUM_THREADS=2 ./test_engine $(K1_CLIP)
 
 .PHONY: clean
 clean:
@@ -44,7 +52,7 @@ verify: k1_stereo_qnn
 test-pipeline: runner-host test_graph.so
 	@set -eu; dir=$$(mktemp -d); \
 	export LD_LIBRARY_PATH=$(QNN_LIBS); \
-	set -- replay --clip /mnt/nas/ssd-8tb/datasets/k1-slam-clips/daytime_k1.clip \
+	set -- replay --clip $(K1_CLIP) \
 	  --backend cpu --model-lib ./test_graph.so --max-frames 13 --warmup 3 \
 	  --dump-frames 0,1,2,3,4,5,6,7,8,9,10,11,12; \
 	./runner-host "$$@" --dump-dir "$$dir/serial" > "$$dir/serial.json"; \

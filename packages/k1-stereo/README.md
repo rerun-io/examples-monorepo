@@ -32,7 +32,8 @@ format has no separate version field.
    Generate all three JSON configs in one step with:
 
    ```sh
-   python tools/make_qnn_configs.py --out-dir /tmp/k1-qnn-cfg --graph-name las2s_head16
+   python tools/make_qnn_configs.py --out-dir /tmp/k1-qnn-cfg --graph-name las2s_head16 \
+     --qnn-sdk-root "$QNN_SDK_ROOT"
    ```
 
 4. Pass `HtpTargetConfig().to_htp_backend_dict(graph_name)` (or the generated
@@ -42,7 +43,8 @@ format has no separate version field.
    (1.46M) built on `QARepBlock` + 2D cost volume. The cross-compiled C++17
    on-device runner lives in `runtime/k1_stereo_qnn/` (supports `--pipeline`,
    `--tee-listen`, `--input-norm imagenet` 256×3 LUT, `--perf-profile`, `--target-fps`,
-   `--output-mode logits_sigmoid`, and `--refine-context`). The model weights and
+   `--output-mode logits_sigmoid`, and `--refine-context`); build and test it with
+   the `k1-stereo-runtime-*` pixi tasks (see its README). The model weights and
    Qualcomm QNN SDK remain external to this package.
 
 ## Evaluate a saved dump

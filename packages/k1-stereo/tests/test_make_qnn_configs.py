@@ -14,8 +14,10 @@ def test_write_qnn_configs_produces_valid_htp_bundle(tmp_path: Path) -> None:
         graph_name="las2s_test",
         max_disp_px=128.0,
         include_logits=True,
+        qnn_sdk_root=tmp_path / "sdk",
     )
     bundle: QnnConfigBundle = write_qnn_configs(cfg)
+    assert cfg.htp_ext_lib == tmp_path / "sdk/lib/x86_64-linux-clang/libQnnHtpNetRunExtensions.so"
 
     assert bundle.overrides_path.exists()
     assert bundle.backend_path.exists()
