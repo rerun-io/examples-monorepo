@@ -8,7 +8,6 @@
 struct Sample { alpha: f32, color: vec3f, depth: f32, normal: vec3f, }
 @group(0) @binding(1) var<storage, read> global_from_isect: array<u32>;
 @group(0) @binding(2) var<storage, read> offsets: array<u32>;
-@group(0) @binding(3) var<storage, read> projected: array<Primitive>;
 @group(0) @binding(7) var<storage, read> counts: array<u32>;
 var<workgroup> batch: array<Primitive, BATCH>;
 var<workgroup> skip: u32;
@@ -75,7 +74,7 @@ fn raster(tile: vec2u, lid: u32, surface: bool) -> Raster {
         }
         let remaining = min(BATCH, hi - start);
         if lid < remaining {
-            let p = projected[global_from_isect[start + lid]];
+            let p = load_primitive(global_from_isect[start + lid]);
             batch[lid] = p;
             stage(lid, p, tile);
         }

@@ -4,7 +4,9 @@ use crate::gpu::{self, bind};
 use crate::kernels::{Kernels, TILE_WIDTH, WG};
 use crate::primitives::dispatch::dispatch_direct;
 use crate::scene::Inputs;
-use crate::{Camera, CameraModel, Error, RenderMode, RenderOptions, Scene, Target};
+use crate::{
+    Camera, CameraModel, Error, RenderMode, RenderOptions, Scene, Target, output::Destination,
+};
 use bytemuck::{Pod, Zeroable};
 
 #[repr(C)]
@@ -160,14 +162,32 @@ impl ViewState {
         kernels: &Kernels,
         camera: &Camera,
         options: &RenderOptions,
-        target: Target,
+        target: Destination,
     ) -> Result<(), Error> {
-        let raster_kind = target.layout(camera.size)?;
         if self.scene.hexels() && camera.model != CameraModel::Pinhole {
             return Err(Error::Input("hexel scenes render with a pinhole camera"));
         }
         let stages = kernels.stages(&self.scene);
-        let raster = stages.raster(raster_kind)?;
+        let (raster, binding, resource) = match &target {
+            Destination::Standard(t) => {
+                let kind = t.layout(camera.size)?;
+                (stages.raster(kind)?, kind.binding(), t.resource())
+            }
+            Destination::Planes(b) => {
+                if camera.model != CameraModel::Pinhole
+                    || self.scene.hexels()
+                    || self.scene.motion().is_some()
+                {
+                    return Err(Error::Input("planes require static pinhole splats"));
+                }
+                if !b.usage().contains(wgpu::BufferUsages::STORAGE)
+                    || b.size() / 8 < u64::from(camera.size.x) * u64::from(camera.size.y)
+                {
+                    return Err(Error::Input("planes require 8 storage bytes per pixel"));
+                }
+                (kernels.planes(&self.device), 5, b.as_entire_binding())
+            }
+        };
         let tiles = self.prepare(queue, kernels, camera.size)?;
         let scratch = &self.scratch;
         let index = self
@@ -198,25 +218,28 @@ impl ViewState {
                 (2, scratch.offsets.as_entire_binding()),
                 (3, scratch.projected.as_entire_binding()),
                 (7, scratch.counts.as_entire_binding()),
-                (raster_kind.binding(), target.resource()),
+                (binding, resource),
             ];
             match &target {
-                Target::TextureDepth { depth, id, .. } => {
+                Destination::Standard(Target::TextureDepth { depth, id, .. }) => {
                     bindings.extend([
                         (8, wgpu::BindingResource::TextureView(depth)),
                         (12, wgpu::BindingResource::TextureView(id)),
                     ]);
                 }
-                Target::Surface { depth, normal, .. } => {
+                Destination::Standard(Target::Surface { depth, normal, .. }) => {
                     bindings.extend([
                         (9, depth.as_entire_binding()),
                         (10, normal.as_entire_binding()),
                     ]);
                 }
+                Destination::Planes(_) => {
+                    bindings.push((11, scene.transforms().unwrap().as_entire_binding()))
+                }
                 _ => {}
             }
             let group = bind(&self.device, &raster.layout, &bindings);
-            (target, group)
+            (target.clone(), group)
         });
         let timestamps = |start, end| {
             self.timing
