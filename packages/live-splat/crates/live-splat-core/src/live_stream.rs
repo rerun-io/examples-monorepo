@@ -203,27 +203,17 @@ pub(crate) fn produce(
     loop_frame: Option<usize>,
     mask: Option<Vec<u8>>,
     mut depth_provider: Option<Box<dyn DepthProvider>>,
-    need_every_frame_depth: bool,
     flags: Arc<CaptureFlags>,
 ) {
-    let mut last_depth_offset: Option<Duration> = None;
-    const SEED_ONLY_DEPTH_MIN_INTERVAL: Duration = Duration::from_millis(65);
     for (i, (offset, frame)) in frames.enumerate() {
         let frame = frame.and_then(|mut frame| {
             if let Some(provider) = &mut depth_provider {
-                let run_depth = need_every_frame_depth
-                    || last_depth_offset.is_none_or(|prev| {
-                        offset.saturating_sub(prev) >= SEED_ONLY_DEPTH_MIN_INTERVAL
-                    });
-                if run_depth {
-                    frame.depth = provider.depth_for(&RgbFrameRef {
-                        frame_id: frame.frame_id,
-                        timestamp_ns: frame.timestamp_ns,
-                        rgb: &frame.rgb,
-                        camera: &frame.camera,
-                    })?;
-                    last_depth_offset = Some(offset);
-                }
+                frame.depth = provider.depth_for(&RgbFrameRef {
+                    frame_id: frame.frame_id,
+                    timestamp_ns: frame.timestamp_ns,
+                    rgb: &frame.rgb,
+                    camera: &frame.camera,
+                })?;
             }
             Ok(frame)
         });
