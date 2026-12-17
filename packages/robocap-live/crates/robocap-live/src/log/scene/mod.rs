@@ -387,9 +387,6 @@ pub fn log_static_scene(rec: &RecordingStream, rig: &Rig, h264: bool, space: Pan
             rec.log_static(video_path(camera), &rerun::VideoStream::new(rerun::components::VideoCodec::H264))?;
         }
     }
-    for path in [format!("{RUN_PATH}/trajectory"), format!("{RUN_PATH}/trail")] {
-        rec.log_static(path, &rerun::LineStrips3D::update_fields().with_colors([rgb(TRAJECTORY_COLOR)]).with_radii([0.004]))?;
-    }
     rec.log_static(FPS_PATH, &rerun::SeriesLines::new().with_names(["fps"]))?;
     rec.log_static(COUNTERS_PATH, &rerun::SeriesLines::new().with_names(COUNTER_NAMES))?;
     Ok(())
