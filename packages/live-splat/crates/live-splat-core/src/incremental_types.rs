@@ -132,7 +132,6 @@ impl IncrementalConfig {
         cfg.post_prune_steps = 0;
         cfg.anchors_per_batch = 1;
         cfg.morton_every_batches = if fast_converge { 16 } else { 4 };
-        cfg.ssim_every = if fast_converge { 4 } else { 1 };
         cfg
     }
 }
