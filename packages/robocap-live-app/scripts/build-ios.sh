@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sync ios/ and shared scripts/ios/ to the Mac mini, stage the canonical Rerun web viewer + phone blueprint,
-# build via xcodegen + shared scripts/ios/signing.sh (login keychain or Paseo GUI session), and optionally install.
+# generate the phone layout .rbl (dataforge env), build via xcodegen + shared scripts/ios/signing.sh (login keychain or Paseo GUI session), and optionally install.
 # Usage: scripts/build-ios.sh [--sim] [--install] [--debug|--release]
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -10,7 +10,6 @@ MAC_DIR=${MAC_DIR:-/Volumes/cvbuild/robocap-ipad}
 IPAD_UDID=${IPAD_UDID:-${IOS_DEVICE_UDID:-}}
 # Mirror the repo layout under MAC_DIR: ios/project.yml includes ../../../scripts/ios/ats.json.
 IOS_DIR="$MAC_DIR/packages/robocap-live-app/ios"
-PHONE_RBL=${PHONE_RBL:-$here/ios/Resources/viewer/robocap-phone.rbl}
 VIEWER_NPM=${VIEWER_NPM:-$here/../canonical-viewer/target/web/npm}
 CONFIG=Release INSTALL=0 SIM=0
 for arg in "$@"; do
@@ -33,12 +32,21 @@ if [[ ! -f "$VIEWER_NPM/re_viewer_bg.wasm" || ! -f "$VIEWER_NPM/index.js" ]]; th
     exit 1
 fi
 
+# The phone layout comes from dataforge's build_phone_blueprint on every build (viewer.html opens it when layout=phone).
+phone_rbl="$here/ios/build/robocap-phone.rbl"
+rm -f "$phone_rbl"
+pixi run --manifest-path "$repo/pixi.toml" -e dataforge --frozen robocap-phone-blueprint "$phone_rbl"
+if [[ ! -s "$phone_rbl" ]]; then
+    echo "error: robocap-phone-blueprint wrote no $phone_rbl" >&2
+    exit 1
+fi
+
 ssh "$MAC_HOST" "mkdir -p '$IOS_DIR/Resources/viewer/npm' '$IOS_DIR/build' '$MAC_DIR/scripts/ios'"
 rsync -a "$repo/scripts/ios/" "${MAC_HOST}:${MAC_DIR}/scripts/ios/"
 rsync -av --delete --exclude 'build/' --exclude '*.xcodeproj/' --exclude 'Info.plist' \
     --exclude 'Signing.local.xcconfig' --exclude 'Resources/viewer/npm/' --exclude 'Resources/viewer/robocap-phone.rbl' \
     "$here/ios/" "${MAC_HOST}:${IOS_DIR}/"
-[[ -f "$PHONE_RBL" ]] && rsync -a "$PHONE_RBL" "${MAC_HOST}:${IOS_DIR}/Resources/viewer/robocap-phone.rbl" || true
+rsync -a "$phone_rbl" "${MAC_HOST}:${IOS_DIR}/Resources/viewer/robocap-phone.rbl"
 rsync -a --delete "$VIEWER_NPM/" "${MAC_HOST}:${IOS_DIR}/Resources/viewer/npm/"
 
 ssh "$MAC_HOST" "bash -lc '
