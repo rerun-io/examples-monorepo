@@ -4,7 +4,10 @@ mod grid;
 mod ingest;
 pub use gpu::{PackedPixels, PlaneRenderer};
 pub use grid::*;
-pub use ingest::{MeshSeed, TrainingData, load_bundle, load_posed_frames};
+pub use ingest::{
+    MeshSeed, TrainingData, load_bundle, load_bundle_for_training, load_posed_frames,
+    scene_scale_from_cameras,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 pub mod metrics;

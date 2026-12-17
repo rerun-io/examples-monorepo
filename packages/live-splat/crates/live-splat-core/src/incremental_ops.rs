@@ -52,8 +52,8 @@ impl IncrementalTrainer {
                 &self.device,
             )
         };
-        let progressive = self.config.schedule.progressive_resolution
-            || self.config.downscale_every.is_some();
+        let progressive =
+            self.config.schedule.progressive_resolution || self.config.downscale_every.is_some();
         let half = ((self.config.use_pyramid || progressive) && w.min(h) >= 2).then(|| level(2));
         let quarter = (progressive && w.min(h) >= 4).then(|| level(4));
         let camera = base_cam.to_brush_camera(Vec3::ZERO, Quat::IDENTITY)?;

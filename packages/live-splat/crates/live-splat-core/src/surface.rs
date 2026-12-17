@@ -144,6 +144,34 @@ pub fn normal_from_depth(
     normalized(dx.cross(dy, 2), 1e-6).mask_fill(valid_hw1.bool_not(), 0.)
 }
 
+/// Fast interior central-difference depth normals (avoids 2x border padding and 10 Sobel narrows).
+pub fn normal_from_depth_fast(
+    depth_hw1: Tensor<3>,
+    fx: f32,
+    fy: f32,
+    cx: f32,
+    cy: f32,
+    valid_hw1: Tensor<3, Bool>,
+) -> Tensor<3> {
+    let [h, w, _] = depth_hw1.dims();
+    if h < 3 || w < 3 {
+        return normal_from_depth(depth_hw1, fx, fy, cx, cy, valid_hw1);
+    }
+    let points = rays([h, w, 1], fx, fy, cx, cy, &depth_hw1.device()) * depth_hw1;
+    let dx = points.clone().slice(s![1..h - 1, 2..w, ..])
+        - points.clone().slice(s![1..h - 1, 0..w - 2, ..]);
+    let dy =
+        points.clone().slice(s![2..h, 1..w - 1, ..]) - points.slice(s![0..h - 2, 1..w - 1, ..]);
+    let inner_valid = valid_hw1.slice(s![1..h - 1, 1..w - 1, ..]);
+    let inner = normalized(dx.cross(dy, 2), 1e-6).mask_fill(inner_valid.bool_not(), 0.);
+    // Zero 1-px border so dimensions match [h, w, 3]; normal loss masks invalid/zero normals.
+    let dev = &inner.device();
+    let pad_lr = Tensor::zeros([h - 2, 1, 3], dev);
+    let mid = Tensor::cat(vec![pad_lr.clone(), inner, pad_lr], 1);
+    let pad_tb = Tensor::zeros([1, w, 3], dev);
+    Tensor::cat(vec![pad_tb.clone(), mid, pad_tb], 0)
+}
+
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct SurfaceLossConfig {
     pub depth_weight: f32,
@@ -277,7 +305,11 @@ pub fn compute_surface_losses(
     if let Some(n) = depth_normal {
         let weight = cfg.consistency_weight
             + (cfg.final_consistency_weight - cfg.consistency_weight)
-                * linear_ramp_weight(step, cfg.consistency_boost_start, cfg.consistency_boost_ramp);
+                * linear_ramp_weight(
+                    step,
+                    cfg.consistency_boost_start,
+                    cfg.consistency_boost_ramp,
+                );
         loss = loss
             + masked_mean(
                 cosine(direct.clone(), n).neg() + 1.,
@@ -312,12 +344,12 @@ async fn render_surface_inner(
     size: UVec2,
     mut budgets: Option<&mut RenderBudgetCache>,
 ) -> SurfaceRender {
-    let (normal, offset) = gaussian_plane_features(
-        splats.means(),
-        splats.log_scales(),
-        splats.rotations(),
+    let features = crate::surface_kernel::fused_gaussian_plane_features(
+        splats.transforms.val(),
         camera.local_to_world().into(),
     );
+    let normal = features.clone().slice(s![.., 0..3]);
+    let offset = features.slice(s![.., 3..4]);
     let tw = brush_render::shaders::helpers::TILE_WIDTH;
     let num_tiles = size.x.div_ceil(tw) * size.y.div_ceil(tw);
     let num_splats = splats.num_splats();
@@ -349,10 +381,8 @@ async fn render_surface_inner(
     let dc = (offset / 128. - 0.5) / SH_C0;
     let offset_sum = {
         let mut planes = splats.clone();
-        planes.sh_coeffs = Param::initialized(
-            ParamId::new(),
-            dc.repeat_dim(1, 3).unsqueeze_dim::<3>(1),
-        );
+        planes.sh_coeffs =
+            Param::initialized(ParamId::new(), dc.repeat_dim(1, 3).unsqueeze_dim::<3>(1));
         let budget = budgets
             .as_deref_mut()
             .and_then(|cache| cache.prepare(num_tiles, num_splats));
@@ -381,7 +411,10 @@ mod tests {
 
     #[test]
     fn capped_size_preserves_aspect_and_skips_smaller_views() {
-        assert_eq!(capped_size(UVec2::new(1920, 1440), None), UVec2::new(1920, 1440));
+        assert_eq!(
+            capped_size(UVec2::new(1920, 1440), None),
+            UVec2::new(1920, 1440)
+        );
         assert_eq!(
             capped_size(UVec2::new(1920, 1440), Some(480)),
             UVec2::new(480, 360)

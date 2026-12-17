@@ -260,6 +260,118 @@ impl TrainArgs {
     }
 }
 
+#[derive(Args)]
+struct GaussSurfTrainArgs {
+    #[arg(long)]
+    video_id: String,
+    #[arg(long)]
+    bundle: PathBuf,
+    #[arg(long)]
+    layer: Vec<PathBuf>,
+    #[arg(long)]
+    output: Option<PathBuf>,
+    #[arg(long)]
+    out_ply: Option<PathBuf>,
+    #[arg(long)]
+    out_json: Option<PathBuf>,
+    #[arg(long, default_value_t = 3000)]
+    steps: usize,
+    #[arg(long, default_value_t = 250_000)]
+    max_gaussians: usize,
+    #[arg(long)]
+    mesh_voxel_size: Option<f32>,
+    #[arg(long, default_value_t = 3)]
+    sh_degree: u32,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long, default_value_t = 1.0)]
+    pixel_density: f32,
+    #[arg(long, default_value_t = 0.2)]
+    ssim_weight: f32,
+    #[arg(long, default_value_t = 1)]
+    ssim_every: usize,
+    #[arg(long, default_value_t = 4)]
+    surface_every: usize,
+    #[arg(long, default_value_t = 480)]
+    surface_max_dim: u32,
+    #[arg(long, default_value_t = 400)]
+    surface_start_step: usize,
+    #[arg(long, default_value_t = 400)]
+    surface_ramp_steps: usize,
+    #[arg(long)]
+    surface_gate_start: Option<usize>,
+    #[arg(long, default_value_t = 3.2)]
+    base_depth_weight: f32,
+    #[arg(long, default_value_t = 1.0)]
+    prior_weight: f32,
+    #[arg(long, default_value_t = 0.5)]
+    consistency_weight: f32,
+    #[arg(long, default_value_t = 0.55)]
+    final_consistency_weight: f32,
+    #[arg(long, default_value_t = 2200)]
+    consistency_boost_start: usize,
+    #[arg(long, default_value_t = 400)]
+    consistency_boost_ramp: usize,
+    #[arg(long, default_value_t = 1.0)]
+    base_flat_weight: f32,
+    #[arg(long, default_value_t = 0.1)]
+    ratio_weight: f32,
+    #[arg(long)]
+    downscale_every: Option<usize>,
+    #[arg(long, default_value_t = 2.5e-4)]
+    base_mean_lr: f32,
+    #[arg(long, default_value_t = 2.5e-6)]
+    base_mean_lr_final: f32,
+    #[arg(long, default_value_t = 0.002)]
+    rot_lr: f32,
+    #[arg(long, default_value_t = 0.006)]
+    scale_lr: f32,
+    #[arg(long, default_value_t = 0.005)]
+    sh_lr: f32,
+    #[arg(long, default_value_t = 0.05)]
+    sh_rest_scale: f32,
+    #[arg(long, default_value_t = 0.05)]
+    opacity_lr: f32,
+    #[arg(long, default_value_t = 0.4)]
+    init_opacity: f32,
+    #[arg(long, default_value_t = 0.05)]
+    flat_ratio: f32,
+    #[arg(long, default_value_t = 0.85)]
+    scale_mult: f32,
+    #[arg(long, default_value_t = 1.0)]
+    surface_weight_mult: f32,
+    #[arg(long, default_value_t = 0.12)]
+    max_cov_scale_ratio: f32,
+    #[arg(long, default_value_t = 1.0)]
+    max_cov_scale_weight: f32,
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    fast_converge: bool,
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    packed_adam: bool,
+    #[arg(long, default_value_t = 16)]
+    flush_every: u32,
+    #[arg(long)]
+    short_loss: bool,
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    progressive_resolution: bool,
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    progressive_sh: bool,
+    #[arg(long, default_value_t = 100)]
+    relocate_every: usize,
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    morton: bool,
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    random_background: bool,
+    #[arg(long)]
+    ppisp_exposure: bool,
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    eval_holdout: bool,
+    #[arg(long)]
+    raw: bool,
+    #[arg(long)]
+    profile_stages: bool,
+}
+
 #[derive(Subcommand)]
 enum Command {
     Train {
@@ -440,6 +552,7 @@ enum Command {
         #[arg(long)]
         raw: bool,
     },
+    GaussSurfTrain(Box<GaussSurfTrainArgs>),
     SogExport {
         #[arg(long)]
         ply: PathBuf,
@@ -673,6 +786,7 @@ async fn main() -> Result<()> {
             recording_id,
             out_json,
         } => {
+            let device = brush_process::burn_init_setup().await;
             let source = if !rrd_paths.is_empty() {
                 load_exoego_dataset(&ExoEgoLoadConfig {
                     rrd_paths,
@@ -741,6 +855,157 @@ async fn main() -> Result<()> {
                 None,
                 &serde_json::json!({"total_seconds":start.elapsed().as_secs_f64(),"publication":stats}),
             )?;
+        }
+        Command::GaussSurfTrain(args) => {
+            use live_splat_core::{
+                frame::FrameSplit,
+                gauss_surf_publish::{
+                    load_bundle_for_training, load_render_cameras, publish_splats,
+                },
+                map::MeshSeed,
+                surface::SurfaceLossConfig,
+            };
+            let total_start = std::time::Instant::now();
+            let ingest_start = std::time::Instant::now();
+            let surface_cap = (args.surface_max_dim > 0).then_some(args.surface_max_dim);
+            let data = load_bundle_for_training(&args.layer, &args.bundle, surface_cap).await?;
+            let ingest_seconds = ingest_start.elapsed().as_secs_f64();
+
+            let (train_frames, holdout_frames): (Vec<_>, Vec<_>) = data
+                .frames
+                .into_iter()
+                .partition(|f| f.split == FrameSplit::Train);
+            let mut mesh = MeshSeed {
+                positions: data
+                    .mesh
+                    .vertices
+                    .into_iter()
+                    .map(glam::Vec3::from_array)
+                    .collect(),
+                colors: data.mesh.colors,
+                scales: None,
+                normals: data
+                    .mesh
+                    .normals
+                    .map(|ns| ns.into_iter().map(glam::Vec3::from_array).collect()),
+                init_opacity: Some(args.init_opacity),
+                flat_ratio: Some(args.flat_ratio),
+                scale_multiplier: Some(args.scale_mult),
+            };
+            if args.mesh_voxel_size.is_some() || mesh.positions.len() > args.max_gaussians {
+                mesh = mesh.decimate(args.mesh_voxel_size, args.max_gaussians)?;
+            }
+            let scene_scale = data.scene_scale_m.max(1e-3);
+            let sw = args.surface_weight_mult;
+            let surface_cfg = SurfaceLossConfig {
+                depth_weight: args.base_depth_weight * sw / scene_scale,
+                prior_weight: args.prior_weight * sw,
+                consistency_weight: args.consistency_weight * sw,
+                final_consistency_weight: args.final_consistency_weight * sw,
+                consistency_boost_start: args.consistency_boost_start,
+                consistency_boost_ramp: args.consistency_boost_ramp,
+                flat_weight: args.base_flat_weight / scene_scale,
+                ratio_weight: args.ratio_weight,
+                start_step: args.surface_start_step,
+                ramp_steps: args.surface_ramp_steps,
+                gate_start: args.surface_gate_start,
+                max_dim: surface_cap,
+                ..Default::default()
+            };
+            let cfg = IncrementalConfig {
+                schedule: FastSchedule {
+                    fast_converge: args.fast_converge,
+                    packed_adam: args.packed_adam,
+                    flush_every: args.flush_every,
+                    short_loss: args.short_loss,
+                    progressive_resolution: args.progressive_resolution
+                        && args.downscale_every.is_none(),
+                    progressive_sh: args.progressive_sh,
+                    relocate_every: args.relocate_every,
+                },
+                lr_override: Some(live_splat_core::incremental::SplatLrConfig {
+                    mean_init: args.base_mean_lr * scene_scale,
+                    mean_final: args.base_mean_lr_final * scene_scale,
+                    rot: args.rot_lr,
+                    scale: args.scale_lr,
+                    sh: args.sh_lr,
+                    sh_rest_scale: args.sh_rest_scale,
+                    opacity: args.opacity_lr,
+                }),
+                max_cov_scale: args.max_cov_scale_ratio * scene_scale,
+                max_cov_scale_weight: args.max_cov_scale_weight,
+                max_gaussians: args.max_gaussians,
+                sh_degree: args.sh_degree,
+                seed: args.seed,
+                pixel_density: args.pixel_density,
+                ssim_weight: args.ssim_weight,
+                ssim_every: args.ssim_every,
+                use_morton: args.morton,
+                downscale_every: args.downscale_every,
+                surface_loss: Some(surface_cfg),
+                surface_loss_every: args.surface_every,
+                random_background: args.random_background,
+                ppisp: PpispConfig {
+                    exposure: args.ppisp_exposure,
+                    ..Default::default()
+                },
+                profile_stages: args.profile_stages,
+                ..Default::default()
+            };
+            let device = brush_process::burn_init_setup().await;
+            let train_start = std::time::Instant::now();
+            let result = IncrementalTrainer::new(cfg, device)?
+                .train_offline(&train_frames, Some(mesh), args.steps)
+                .await?;
+            let train_seconds = train_start.elapsed().as_secs_f64();
+
+            let eval_start = std::time::Instant::now();
+            let holdout_eval = if args.eval_holdout && !holdout_frames.is_empty() {
+                Some(
+                    evaluate_frames(&holdout_frames, &result.splats, None, None, None, false)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            let eval_seconds = eval_start.elapsed().as_secs_f64();
+
+            if let Some(ply_path) = &args.out_ply {
+                save_map(ply_path, result.splats.clone()).await?;
+            }
+
+            let publication = if let Some(out_dir) = &args.output {
+                let cameras = load_render_cameras(&args.bundle.join("cameras_all.json"))?;
+                Some(
+                    publish_splats(
+                        out_dir,
+                        &args.video_id,
+                        &result.splats,
+                        &cameras,
+                        data.refs,
+                        args.raw,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+
+            let summary = serde_json::json!({
+                "video_id": args.video_id,
+                "scene_scale_m": scene_scale,
+                "train_frames": train_frames.len(),
+                "holdout_frames": holdout_frames.len(),
+                "ingest_seconds": ingest_seconds,
+                "train_wall_seconds": train_seconds,
+                "eval_seconds": eval_seconds,
+                "total_seconds": total_start.elapsed().as_secs_f64(),
+                "training": result.stats,
+                "stage_profile": result.stage_profile,
+                "holdout_eval_rust": holdout_eval,
+                "publication": publication,
+            });
+            write_json(args.out_json.as_ref(), &summary)?;
         }
         Command::SogExport { ply, out_rrd } => {
             let msg =

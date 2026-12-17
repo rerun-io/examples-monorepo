@@ -6,12 +6,25 @@ use burn::{
 
 pub(crate) type Parameters = (Tensor<2>, Tensor<3>, Tensor<1>);
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Options {
     pub flush_every: u32,
     pub flush: bool,
     pub packed: bool,
     pub active_sh_channels: usize,
+    pub max_log_scale: f32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            flush_every: 0,
+            flush: false,
+            packed: false,
+            active_sh_channels: 0,
+            max_log_scale: f32::INFINITY,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -29,6 +42,7 @@ impl FastAdam {
         &mut self,
         scale: [f32; 10],
         sh_lr: f32,
+        sh_rest_lr: f32,
         opacity_lr: f32,
         flush: bool,
         device: &burn::tensor::Device,
@@ -39,9 +53,11 @@ impl FastAdam {
         current[..10].copy_from_slice(&scale);
         current[10] = opacity_lr;
         current[11] = sh_lr;
+        current[15] = sh_rest_lr;
         for x in &mut current[..12] {
             *x *= rate;
         }
+        current[15] *= rate;
         current[12] = bias * 1e-10;
         let mut data = Vec::with_capacity((1 + self.history.len()) * 16);
         data.extend(current);
@@ -55,6 +71,7 @@ impl FastAdam {
             for i in 0..12 {
                 gap[i] = q * (gap[i] + past[i]);
             }
+            gap[15] = q * (gap[15] + past[15]);
             weight = q * (1. + weight);
             eps = q * (past[12] + eps) / BETA2.sqrt();
             gap[12] = eps / weight;
@@ -71,12 +88,27 @@ impl FastAdam {
         Tensor::from_data(TensorData::new(data, [rows, 16]), device)
     }
 
+    #[cfg(test)]
     pub fn step(
         &mut self,
         params: Parameters,
         grads: Parameters,
         scale: [f32; 10],
         sh_lr: f32,
+        opacity_lr: f32,
+        options: Options,
+    ) -> Parameters {
+        self.step_with_sh_rest(params, grads, scale, sh_lr, sh_lr, opacity_lr, options)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_sh_rest(
+        &mut self,
+        params: Parameters,
+        grads: Parameters,
+        scale: [f32; 10],
+        sh_lr: f32,
+        sh_rest_lr: f32,
         opacity_lr: f32,
         options: Options,
     ) -> Parameters {
@@ -100,7 +132,7 @@ impl FastAdam {
         self.time += 1;
         let mut options = options;
         options.flush |= options.flush_every == 0 || self.time.is_multiple_of(options.flush_every);
-        let table = self.rate_table(scale, sh_lr, opacity_lr, options.flush, &device);
+        let table = self.rate_table(scale, sh_lr, sh_rest_lr, opacity_lr, options.flush, &device);
         let out = <Dispatch as FastOps>::fast_step(
             t.into_dispatch(),
             s.into_dispatch(),
@@ -208,6 +240,7 @@ impl FastOps for CubeBackend {
             BETA1,
             BETA2,
             u32::from(options.flush),
+            options.max_log_scale,
             options.flush_every != 0,
             width,
             channels,
@@ -290,6 +323,7 @@ mod kernels {
         b1: f32,
         b2: f32,
         flush: u32,
+        max_log_scale: f32,
         #[comptime] lazy: bool,
         #[comptime] width: usize,
         #[comptime] channels: usize,
@@ -342,6 +376,10 @@ mod kernels {
                 b2,
                 packed,
             );
+            if comptime![k >= 7usize] {
+                let idx = row * 10 + k;
+                t[idx] = f32::min(t[idx], max_log_scale);
+            }
         }
         one(
             o,
@@ -359,6 +397,7 @@ mod kernels {
         );
         #[unroll]
         for k in 0..active {
+            let col = comptime![if k < 3 { 11usize } else { 15usize }];
             one(
                 s,
                 gs,
@@ -366,7 +405,7 @@ mod kernels {
                 row * channels + k,
                 base + (11 + k) * stride,
                 rates,
-                11,
+                col,
                 gap,
                 time,
                 b1,

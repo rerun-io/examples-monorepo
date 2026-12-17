@@ -113,6 +113,7 @@ async fn offline_multicam_improves_tilted_plane() -> Result<()> {
         positions: vec![Vec3::Z * 2.05],
         colors: vec![[180; 3]],
         scales: Some(vec![Vec3::new(1., 1., 0.05)]),
+        ..Default::default()
     };
     let errors = async |splats: &Splats| -> Result<(f32, f32)> {
         let mut dz = 0.;

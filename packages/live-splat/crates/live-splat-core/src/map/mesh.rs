@@ -1,5 +1,6 @@
 use anyhow::{Result, ensure};
 use glam::Vec3;
+use rayon::prelude::*;
 
 // Store the balanced k-d tree in median order to avoid one allocation per vertex.
 fn partition(points: &mut [Vec3], axis: usize) {
@@ -44,7 +45,7 @@ pub(super) fn neighbor_scales(points: &[Vec3]) -> Result<Vec<f32>> {
     let mut tree = points.to_vec();
     partition(&mut tree, 0);
     let mut scales: Vec<_> = points
-        .iter()
+        .par_iter()
         .map(|&p| {
             let mut best = [f32::INFINITY; 4];
             nearest(&tree, p, 0, &mut best);

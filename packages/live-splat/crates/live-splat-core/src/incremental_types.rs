@@ -26,9 +26,44 @@ pub trait StepPacer: Send {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct SplatLrConfig {
+    pub mean_init: f32,
+    pub mean_final: f32,
+    pub rot: f32,
+    pub scale: f32,
+    pub sh: f32,
+    pub sh_rest_scale: f32,
+    pub opacity: f32,
+}
+
+impl SplatLrConfig {
+    pub(crate) fn at(&self, progress: f32) -> ([f32; 10], f32, f32, f32) {
+        let t = progress.clamp(0., 1.);
+        let mean = if self.mean_init > 0. && self.mean_final > 0. {
+            self.mean_init * (self.mean_final / self.mean_init).powf(t)
+        } else {
+            self.mean_init * (1. - t) + self.mean_final * t
+        };
+        let cool = 0.25 + 0.75 * 0.5 * (1. + (std::f32::consts::PI * t).cos());
+        let rot = self.rot * cool;
+        let scale = self.scale * cool;
+        let sh = self.sh * cool;
+        let sh_rest = sh * self.sh_rest_scale;
+        let opacity = self.opacity * (0.4 + 0.6 * cool);
+        (
+            [mean, mean, mean, rot, rot, rot, rot, scale, scale, scale],
+            sh,
+            sh_rest,
+            opacity,
+        )
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub struct IncrementalConfig {
     pub schedule: crate::fast_schedule::FastSchedule,
+    pub lr_override: Option<SplatLrConfig>,
     pub prune: bool,
     pub max_steps: Option<usize>,
     pub eval_every_steps: usize,
@@ -49,6 +84,7 @@ pub struct IncrementalConfig {
     pub depth_loss_every: usize,
     pub surface_loss: Option<crate::surface::SurfaceLossConfig>,
     pub surface_loss_every: usize,
+    pub random_background: bool,
     /// Steps per 4x and 2x stage. None keeps the existing live schedule.
     pub downscale_every: Option<usize>,
     pub anti_needle_weight: f32,
@@ -72,6 +108,7 @@ impl Default for IncrementalConfig {
     fn default() -> Self {
         Self {
             schedule: Default::default(),
+            lr_override: None,
             prune: true,
             max_steps: None,
             eval_every_steps: 0,
@@ -92,6 +129,7 @@ impl Default for IncrementalConfig {
             depth_loss_every: 4,
             surface_loss: None,
             surface_loss_every: 1,
+            random_background: false,
             downscale_every: None,
             anti_needle_weight: 0.0,
             max_cov_scale: 0.0,
@@ -499,38 +537,50 @@ impl SurfaceTargets {
                 obs.depth_m.len() == n && obs.confidence.as_ref().is_none_or(|c| c.len() == n),
                 "invalid depth buffer"
             );
-            let (src_size, values): (UVec2, Vec<f32>) =
-                if obs.camera == frame.camera && obs.rgb_t_depth == glam::Mat4::IDENTITY {
-                    let values = obs
-                        .depth_m
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &z)| {
-                            if z.is_finite()
-                                && z >= obs.min_depth_m
-                                && z <= obs.max_depth_m
-                                && obs
-                                    .confidence
-                                    .as_ref()
-                                    .is_none_or(|c| c[i] >= obs.min_confidence)
-                            {
-                                z
-                            } else {
-                                0.
-                            }
-                        })
-                        .collect();
-                    (frame.camera.size(), values)
-                } else {
-                    let rays = ray_cache.get_or_build(frame.camera, obs.camera, obs.rgb_t_depth, 1);
-                    let (cam, inv, _) = build_inv_depth_target(rays, frame, obs, None);
-                    (
-                        cam.size(),
-                        inv.into_iter()
-                            .map(|d| if d > 0. { 1. / d } else { 0. })
-                            .collect(),
-                    )
+            let aligned_pinhole = obs.rgb_t_depth == glam::Mat4::IDENTITY
+                && obs.camera.is_pinhole()
+                && frame.camera.is_pinhole()
+                && {
+                    let (fx0, fy0, cx0, cy0) = frame.camera.intrinsics_xy();
+                    let (fx1, fy1, cx1, cy1) = obs.camera.intrinsics_xy();
+                    let sx = obs.camera.width as f64 / frame.camera.width as f64;
+                    let sy = obs.camera.height as f64 / frame.camera.height as f64;
+                    (fx1 - fx0 * sx).abs() < 1e-2
+                        && (fy1 - fy0 * sy).abs() < 1e-2
+                        && (cx1 - cx0 * sx).abs() < 1e-2
+                        && (cy1 - cy0 * sy).abs() < 1e-2
                 };
+            let (src_size, values): (UVec2, Vec<f32>) = if aligned_pinhole {
+                let values = obs
+                    .depth_m
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &z)| {
+                        if z.is_finite()
+                            && z >= obs.min_depth_m
+                            && z <= obs.max_depth_m
+                            && obs
+                                .confidence
+                                .as_ref()
+                                .is_none_or(|c| c[i] >= obs.min_confidence)
+                        {
+                            z
+                        } else {
+                            0.
+                        }
+                    })
+                    .collect();
+                (obs.camera.size(), values)
+            } else {
+                let rays = ray_cache.get_or_build(frame.camera, obs.camera, obs.rgb_t_depth, 1);
+                let (cam, inv, _) = build_inv_depth_target(rays, frame, obs, None);
+                (
+                    cam.size(),
+                    inv.into_iter()
+                        .map(|d| if d > 0. { 1. / d } else { 0. })
+                        .collect(),
+                )
+            };
             let dst_size = crate::surface::capped_size(src_size, max_dim);
             let values = downscale_depth_valid(&values, src_size, dst_size);
             Some(TensorData::new(
@@ -651,7 +701,9 @@ impl View {
         };
         let progressive =
             config.downscale_every.is_some() || config.schedule.progressive_resolution;
-        let half = (progressive || config.use_pyramid).then(|| level(2)).flatten();
+        let half = (progressive || config.use_pyramid)
+            .then(|| level(2))
+            .flatten();
         let quarter = progressive.then(|| level(4)).flatten();
         let (surface_depth, surface_prior) = if let Some(scfg) = config.surface_loss {
             SurfaceTargets::prepare(frame, scfg.max_dim, ray_cache)?
@@ -679,11 +731,8 @@ impl View {
         let gt = Tensor::from_data(prepared.gt, device);
         let half = prepared.half.map(|d| Tensor::from_data(d, device));
         let quarter = prepared.quarter.map(|d| Tensor::from_data(d, device));
-        let surface = SurfaceTargets::from_prepared(
-            prepared.surface_depth,
-            prepared.surface_prior,
-            device,
-        );
+        let surface =
+            SurfaceTargets::from_prepared(prepared.surface_depth, prepared.surface_prior, device);
         let depth_target = if config.depth_loss_weight > 0.
             && let Some(obs) = &frame.depth
         {

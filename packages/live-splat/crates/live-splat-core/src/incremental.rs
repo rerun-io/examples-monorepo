@@ -6,8 +6,8 @@ pub(crate) use crate::incremental_types::{
     Admission, Run, StageAccum, StageTimer, View, anchors, live_replay_index, pack_pixels, targets,
 };
 pub use crate::incremental_types::{
-    Checkpoint, IncrementalConfig, PoseRevisionStats, Progress, StageProfile, StepPacer, Target,
-    TrainingResult, TrainingStats,
+    Checkpoint, IncrementalConfig, PoseRevisionStats, Progress, SplatLrConfig, StageProfile,
+    StepPacer, Target, TrainingResult, TrainingStats,
 };
 use crate::{
     camera::FrameCamera,
@@ -25,7 +25,7 @@ use burn::{
     tensor::{Device, Tensor, TensorData, s},
 };
 use glam::{Mat4, UVec2, Vec3, uvec2};
-use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
+use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::time::{Duration, Instant};
 
 pub struct IncrementalTrainer {
@@ -318,14 +318,18 @@ impl IncrementalTrainer {
             .surface_loss
             .filter(|_| self.steps.is_multiple_of(self.config.surface_loss_every))
             .map(|cfg| (cfg, render_splat.clone()));
-        let out = brush_render::bwd::render_splats_with_pass(
-            render_splat,
-            &view.camera,
-            size,
-            Vec3::ZERO,
-            pass,
-        )
-        .await;
+        let bg = if self.config.random_background {
+            Vec3::new(
+                self.rng.random::<f32>(),
+                self.rng.random::<f32>(),
+                self.rng.random::<f32>(),
+            )
+        } else {
+            Vec3::ZERO
+        };
+        let out =
+            brush_render::bwd::render_splats_with_pass(render_splat, &view.camera, size, bg, pass)
+                .await;
         if let Some(handle) = &budget {
             self.render_budgets.finish(num_tiles, handle);
         }
@@ -389,7 +393,8 @@ impl IncrementalTrainer {
         }
         if let Some((cfg, splats)) = surface_pass {
             use crate::surface::{
-                capped_size, compute_surface_losses, normal_from_depth, render_surface_with_budget,
+                capped_size, compute_surface_losses, normal_from_depth_fast,
+                render_surface_with_budget,
             };
             let surface_size = capped_size(size, cfg.max_dim);
             let surface = Box::pin(render_surface_with_budget(
@@ -407,7 +412,7 @@ impl IncrementalTrainer {
             let depth_normal = (active
                 && (cfg.consistency_weight > 0. || cfg.final_consistency_weight > 0.))
                 .then(|| {
-                    normal_from_depth(
+                    normal_from_depth_fast(
                         surface.depth_hw1.clone(),
                         k.fx,
                         k.fy,
@@ -416,6 +421,13 @@ impl IncrementalTrainer {
                         surface.valid_hw1.clone(),
                     )
                 });
+            let mut render_cfg = cfg;
+            if self.config.surface_loss_every > 1 {
+                // Apply scale-only regularizers on their own cadence below so
+                // striding tangent-plane renders does not dilute surfel flattening.
+                render_cfg.flat_weight = 0.;
+                render_cfg.ratio_weight = 0.;
+            }
             loss = loss
                 + compute_surface_losses(
                     &surface,
@@ -424,8 +436,33 @@ impl IncrementalTrainer {
                     depth_normal,
                     diff.log_scales(),
                     self.steps,
-                    &cfg,
+                    &render_cfg,
                 );
+        }
+        let use_fast_adam = schedule.packed_adam
+            || schedule.flush_every != 0
+            || schedule.progressive_sh
+            || schedule.relocate_every != 0;
+        if self.config.surface_loss_every > 1
+            && let Some(cfg) = self.config.surface_loss
+            && self.steps >= cfg.start_step
+        {
+            // Align global scale regularizers with lazy-Adam flush steps so
+            // intermediate steps do not mark all splats active.
+            let stride = if schedule.flush_every > 0 {
+                schedule.flush_every as usize
+            } else {
+                4
+            };
+            if cfg.flat_weight > 0. && (self.steps + 1).is_multiple_of(stride) {
+                loss = loss
+                    + diff.log_scales().exp().min_dim(1).mean() * (cfg.flat_weight * stride as f32);
+            }
+            if cfg.ratio_weight > 0. && (self.steps + 1).is_multiple_of(stride.max(10)) {
+                loss = loss
+                    + crate::surface::median_scale_regularization(diff.log_scales(), cfg.max_ratio)
+                        * (cfg.ratio_weight * (stride.max(10) as f32 / 10.));
+            }
         }
         // Detached-alpha inverse-depth L1 loss at native depth resolution when coarser than RGB.
         if factor == 1
@@ -479,7 +516,10 @@ impl IncrementalTrainer {
                 + (ratio - 1.).clamp_min(0.0).mean()
                     * (self.config.anti_needle_weight * NEEDLE_INTERVAL as f32);
         }
-        if self.config.max_cov_scale > 0.0 && self.config.max_cov_scale_weight > 0.0 {
+        if !use_fast_adam
+            && self.config.max_cov_scale > 0.0
+            && self.config.max_cov_scale_weight > 0.0
+        {
             let max_s = diff.log_scales().max_dim(1).exp();
             loss = loss
                 + (max_s - self.config.max_cov_scale).clamp_min(0.0).mean()
@@ -508,19 +548,24 @@ impl IncrementalTrainer {
         let relocate = schedule.relocate_every != 0
             && (self.steps + 1).is_multiple_of(schedule.relocate_every);
         let mut importance = None;
-        if schedule.packed_adam
-            || schedule.flush_every != 0
-            || schedule.progressive_sh
-            || schedule.relocate_every != 0
-        {
-            let (mean, shape, sh_lr, opacity_lr) = if self.config.schedule.fast_converge {
-                self.config.schedule.rates(progress)
+        if use_fast_adam {
+            let (scale, sh_lr, sh_rest_lr, opacity_lr) = if let Some(lr) = self.config.lr_override {
+                lr.at(progress)
             } else {
-                (0.001, 1., 0.008, 0.05)
+                let (mean, shape, sh_lr, opacity_lr) = if self.config.schedule.fast_converge {
+                    self.config.schedule.rates(progress)
+                } else {
+                    (0.001, 1., 0.008, 0.05)
+                };
+                let rot = 0.003 * shape;
+                let log = 0.015 * shape;
+                (
+                    [mean, mean, mean, rot, rot, rot, rot, log, log, log],
+                    sh_lr,
+                    sh_lr,
+                    opacity_lr,
+                )
             };
-            let rot = 0.003 * shape;
-            let log = 0.015 * shape;
-            let scale = [mean, mean, mean, rot, rot, rot, rot, log, log, log];
             let t = diff.transforms.val();
             let s = diff.sh_coeffs.val();
             let o = diff.raw_opacities.val();
@@ -532,17 +577,24 @@ impl IncrementalTrainer {
             if relocate {
                 importance = Some(gradients.0.clone());
             }
+            let max_log_scale = if self.config.max_cov_scale > 0.0 {
+                self.config.max_cov_scale.ln()
+            } else {
+                f32::INFINITY
+            };
             let options = crate::splat_adam::Options {
                 packed: self.config.schedule.packed_adam,
                 flush_every: self.config.schedule.flush_every,
                 flush: relocate || self.config.max_steps == Some(self.steps + 1),
                 active_sh_channels: active * 3,
+                max_log_scale,
             };
-            let (t, s, o) = map.fast_adam.step(
+            let (t, s, o) = map.fast_adam.step_with_sh_rest(
                 (t.inner(), s.inner(), o.inner()),
                 gradients,
                 scale,
                 sh_lr,
+                sh_rest_lr,
                 opacity_lr,
                 options,
             );
@@ -554,7 +606,10 @@ impl IncrementalTrainer {
                 .raw_opacities
                 .map(|_| Tensor::from_inner(o).require_grad());
         } else {
-            let (transform_lr, sh_lr, opacity_lr) = if self.config.schedule.fast_converge {
+            let (transform_lr, sh_lr, opacity_lr) = if let Some(lr) = self.config.lr_override {
+                let (cols, sh, _, opacity) = lr.at(progress);
+                (Tensor::<2>::from_floats([cols], &self.device), sh, opacity)
+            } else if self.config.schedule.fast_converge {
                 let (mean, rot_scale, sh, opacity) = self.config.schedule.rates(progress);
                 (
                     self.mean_columns.clone() * mean + self.fast_rot_scale.clone() * rot_scale,
@@ -902,6 +957,7 @@ impl IncrementalTrainer {
             progress: Progress::default(),
             stream: None,
         };
+        let t_offline = Instant::now();
         let threads = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
@@ -948,6 +1004,7 @@ impl IncrementalTrainer {
             }
             Result::<_>::Ok(all)
         })?;
+        let t_prep = t_offline.elapsed().as_secs_f64();
         for (frame, data) in frames.iter().zip(prepared) {
             let mask = crate::incremental_types::lens_for_size(
                 self.lens_mask.as_ref(),
@@ -962,13 +1019,12 @@ impl IncrementalTrainer {
                 &self.device,
             )?);
         }
+        let t_upload = t_offline.elapsed().as_secs_f64();
         let budget = self.config.max_gaussians;
         if let Some(mesh) = mesh {
             let mesh = mesh.decimate(None, budget)?;
-            self.map = Some(Map::from_mesh_seeds(
-                mesh.positions,
-                mesh.colors,
-                mesh.scales,
+            self.map = Some(Map::from_mesh_seed(
+                mesh,
                 self.config.sh_degree,
                 &self.device,
             )?);
@@ -1011,12 +1067,21 @@ impl IncrementalTrainer {
         if self.config.use_morton {
             map.prune(budget, true, false).await?;
         }
+        let t_mesh = t_offline.elapsed().as_secs_f64();
         let mut order: Vec<_> = (0..frames.len()).collect();
         while self.steps < steps {
             order.shuffle(&mut self.rng);
             self.burst(&mut run, &order, order.len(), false, false)
                 .await?;
         }
+        let t_loop = t_offline.elapsed().as_secs_f64();
+        eprintln!(
+            "train_offline breakdown: prep={t_prep:.2}s upload={:.2}s mesh_init={:.2}s loop={:.2}s ({:.2} ms/step)",
+            t_upload - t_prep,
+            t_mesh - t_upload,
+            t_loop - t_mesh,
+            (t_loop - t_mesh) * 1000.0 / steps as f64,
+        );
         self.finish(run)
     }
 

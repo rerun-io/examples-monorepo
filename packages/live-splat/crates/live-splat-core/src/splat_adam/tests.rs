@@ -221,6 +221,7 @@ fn benchmark_sparse_packed_adam() {
                 active_sh_channels: 12,
                 flush_every: 100,
                 flush: false,
+                ..Default::default()
             }),
         ] {
             let mut scene = Scene::new(&device, n, 4, options.is_some());

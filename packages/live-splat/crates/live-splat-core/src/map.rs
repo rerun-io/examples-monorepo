@@ -194,12 +194,20 @@ impl Map {
 
 mod mesh;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct MeshSeed {
     pub positions: Vec<Vec3>,
     pub colors: Vec<[u8; 3]>,
     /// Linear standard deviations in metres. None selects mean 3-NN distance.
     pub scales: Option<Vec<Vec3>>,
+    /// Optional per-vertex world surface normals; aligns local +Z to the surface normal.
+    pub normals: Option<Vec<Vec3>>,
+    /// Optional initial opacity in (0, 1); defaults to 0.1.
+    pub init_opacity: Option<f32>,
+    /// Optional normal-axis flattening ratio relative to tangent scale; defaults to 1.0.
+    pub flat_ratio: Option<f32>,
+    /// Optional multiplier applied to 3-NN tangent scales; defaults to 1.0.
+    pub scale_multiplier: Option<f32>,
 }
 
 impl MeshSeed {
@@ -214,6 +222,21 @@ impl MeshSeed {
                 s.len() == n && s.iter().all(|v| v.is_finite() && v.min_element() > 0.),
                 "expected a positive scale per vertex"
             );
+        }
+        if let Some(normals) = &self.normals {
+            ensure!(normals.len() == n, "expected one normal per vertex");
+        }
+        if let Some(op) = self.init_opacity {
+            ensure!(
+                op.is_finite() && op > 0. && op < 1.,
+                "init_opacity must be in (0, 1)"
+            );
+        }
+        if let Some(r) = self.flat_ratio {
+            ensure!(r.is_finite() && r > 0., "flat_ratio must be positive");
+        }
+        if let Some(m) = self.scale_multiplier {
+            ensure!(m.is_finite() && m > 0., "scale_multiplier must be positive");
         }
         Ok(())
     }
@@ -240,6 +263,10 @@ impl MeshSeed {
             positions: keep.iter().map(|&i| self.positions[i]).collect(),
             colors: keep.iter().map(|&i| self.colors[i]).collect(),
             scales: self.scales.map(|v| keep.iter().map(|&i| v[i]).collect()),
+            normals: self.normals.map(|v| keep.iter().map(|&i| v[i]).collect()),
+            init_opacity: self.init_opacity,
+            flat_ratio: self.flat_ratio,
+            scale_multiplier: self.scale_multiplier,
         })
     }
 }
@@ -252,42 +279,88 @@ impl Map {
         sh_degree: u32,
         device: &Device,
     ) -> Result<Self> {
-        let seed = MeshSeed {
-            positions,
-            colors,
-            scales,
-        };
+        Self::from_mesh_seed(
+            MeshSeed {
+                positions,
+                colors,
+                scales,
+                ..Default::default()
+            },
+            sh_degree,
+            device,
+        )
+    }
+
+    pub fn from_mesh_seed(seed: MeshSeed, sh_degree: u32, device: &Device) -> Result<Self> {
         seed.validate()?;
         ensure!(sh_degree <= 3, "SH degree must be <=3");
         let n = seed.positions.len();
         let mut rng = StdRng::seed_from_u64(42);
+        let mut rand_quat = || {
+            let u = rng.random::<f32>();
+            let (a, b) = (rng.random::<f32>() * std::f32::consts::TAU).sin_cos();
+            let (c, d) = (rng.random::<f32>() * std::f32::consts::TAU).sin_cos();
+            [
+                (1. - u).sqrt() * a,
+                (1. - u).sqrt() * b,
+                u.sqrt() * c,
+                u.sqrt() * d,
+            ]
+        };
+        let flat_ratio = seed.flat_ratio.unwrap_or(1.0);
+        let scale_mult = seed.scale_multiplier.unwrap_or(1.0);
+        let init_opacity = seed.init_opacity.unwrap_or(0.1);
         let (logs, rotations) = if let Some(scales) = seed.scales {
+            let rots = if let Some(normals) = seed.normals {
+                normals
+                    .into_iter()
+                    .flat_map(|nrm| {
+                        let len = nrm.length();
+                        if nrm.is_finite() && len > 1e-6 {
+                            let q = glam::Quat::from_rotation_arc(Vec3::Z, nrm / len);
+                            [q.w, q.x, q.y, q.z]
+                        } else {
+                            [1., 0., 0., 0.]
+                        }
+                    })
+                    .collect()
+            } else {
+                [1., 0., 0., 0.].repeat(n)
+            };
             (
                 scales
                     .into_iter()
                     .flat_map(|v| v.to_array().map(f32::ln))
                     .collect(),
-                [1., 0., 0., 0.].repeat(n),
+                rots,
             )
         } else {
-            // Random orientations break the argmin tie of isotropic seeds without a preferred world axis.
-            let logs = mesh::neighbor_scales(&seed.positions)?
+            let nn = mesh::neighbor_scales(&seed.positions)?;
+            let logs = nn
                 .into_iter()
-                .flat_map(|d| [d.ln(); 3])
-                .collect();
-            let rotations = (0..n)
-                .flat_map(|_| {
-                    let u = rng.random::<f32>();
-                    let (a, b) = (rng.random::<f32>() * std::f32::consts::TAU).sin_cos();
-                    let (c, d) = (rng.random::<f32>() * std::f32::consts::TAU).sin_cos();
-                    [
-                        (1. - u).sqrt() * a,
-                        (1. - u).sqrt() * b,
-                        u.sqrt() * c,
-                        u.sqrt() * d,
-                    ]
+                .flat_map(|d| {
+                    let s = (d * scale_mult).max(1e-5);
+                    let sz = (s * flat_ratio).max(1e-6);
+                    [s.ln(), s.ln(), sz.ln()]
                 })
                 .collect();
+            let rotations = if let Some(normals) = seed.normals {
+                normals
+                    .into_iter()
+                    .flat_map(|nrm| {
+                        let len = nrm.length();
+                        if nrm.is_finite() && len > 1e-6 {
+                            let q = glam::Quat::from_rotation_arc(Vec3::Z, nrm / len);
+                            [q.w, q.x, q.y, q.z]
+                        } else {
+                            rand_quat()
+                        }
+                    })
+                    .collect()
+            } else {
+                // Random orientations break the argmin tie of isotropic seeds without a preferred world axis.
+                (0..n).flat_map(|_| rand_quat()).collect()
+            };
             (logs, rotations)
         };
         let splats = Splats::from_raw(
@@ -301,7 +374,7 @@ impl Map {
                 .into_iter()
                 .flat_map(|rgb| rgb_to_sh(Vec3::from_array(rgb.map(f32::from)) / 255.).to_array())
                 .collect(),
-            vec![inverse_sigmoid(0.1); n],
+            vec![inverse_sigmoid(init_opacity); n],
             SplatRenderMode::Default,
             device,
         )
@@ -336,6 +409,7 @@ mod tests {
                 Vec3::splat(3.),
                 Vec3::splat(4.),
             ]),
+            ..Default::default()
         };
         let thin = mesh.decimate(Some(0.1), 3).unwrap();
         assert_eq!(thin.positions, [Vec3::ZERO, Vec3::X, Vec3::Y]);
