@@ -1,15 +1,15 @@
 //! Timed replay and its trajectory/summary outputs.
 
 use crate::ReplayOutputs;
-use slam_rs::backend::{BackendCounters, LoopCounts, MapResult};
+use slam_rs::backend::{BackendCounters, LoopCounts};
 use slam_rs::config::VioConfig;
 use slam_rs::live::Quantiles;
 use slam_rs::replay::{
-    DriftStats, PublishedPoses, ReplayInput, ReplayOptions, read_text, run_replay, trajectory_csv,
+    DriftStats, FinishedReplay, PublishedPoses, ReplayInput, ReplayOptions, read_text, run_replay,
+    trajectory_csv,
 };
 use slam_rs::{Backend, BackendRequest, select_backend};
 use std::path::Path;
-use std::time::Instant;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Pacing {
@@ -106,7 +106,7 @@ pub(super) fn replay(
     let tracked = run.published.len();
     let track_q: Option<Quantiles> = Quantiles::of(&run.track_ms);
     let denom = run.processed_frames.max(1);
-    let per_frame = |ns: u64| ns as f64 / 1e6 / denom as f64;
+    let timing = run.timing_summary(backend);
     let online = pacing.fps.filter(|&fps| fps > 0.0).map(|_| {
         serde_json::json!({
             "pace_fps": pacing.fps,
@@ -122,11 +122,7 @@ pub(super) fn replay(
         "segment_id": run.clip.segment_id,
         "lane": backend.name(),
         "gpu_adapter": (backend == Backend::Gpu).then(slam_rs::gpu_adapter_name).flatten(),
-        "gpu_path_frames": {
-            "total": if backend == Backend::Gpu { run.processed_frames } else { 0 },
-            "lookahead": run.gpu_lookahead_frames,
-            "one_wait": run.gpu_one_wait_frames,
-        },
+        "gpu_path_frames": timing.gpu_path_frames,
         "threads": threads,
         "framesets": run.clip.framesets,
         "processed_frames": run.processed_frames,
@@ -141,23 +137,8 @@ pub(super) fn replay(
         "real_time_factor": if run.wall_s > 0.0 { run.clip_duration_s / run.wall_s } else { 0.0 },
         "wall_ms_per_frameset": run.wall_s * 1e3 / denom as f64,
         "track_ms": track_q,
-        "frontend_ms_mean": {"pyramid": per_frame(run.pyramid_ns), "detect": per_frame(run.detect_ns), "track": per_frame(run.track_ns),
-                             "stereo": per_frame(run.stereo_ns), "imu": per_frame(run.imu_ns)},
-        "estimator_ms_mean": {
-            "predict": per_frame(run.estimator_timings.predict_ns),
-            "keyframe": per_frame(run.estimator_timings.keyframe_ns),
-            "optimize": per_frame(run.estimator_timings.optimize_ns),
-            "linearize": per_frame(run.estimator_timings.linearize_ns),
-            "solver": per_frame(run.estimator_timings.solver_ns),
-            "back_substitution": per_frame(run.estimator_timings.back_substitution_ns),
-            "error": per_frame(run.estimator_timings.error_ns),
-            "marginalize": per_frame(run.estimator_timings.marginalize_ns),
-            "measure": per_frame(run.estimator_timings.measure_ns),
-            "overlap_estimator": per_frame(run.overlap_estimator_ns),
-            "overlap_wait": per_frame(run.overlap_wait_ns),
-            "keyframes": run.keyframes,
-            "lm_iters": run.lm_iters,
-        },
+        "frontend_ms_mean": timing.frontend_ms_mean,
+        "estimator_ms_mean": timing.estimator_ms_mean,
         "backend": backend_json(backend_post_flush, Some(loop_counts_post.unwrap_or_default())),
         "online": online,
         "drift": run.published.iter().fold(DriftStats::default(), |mut drift, (t_ns, pose)| {
@@ -178,23 +159,8 @@ pub(super) fn replay(
         })
         .transpose()?;
     write_raw_and_summary(outputs, &run.published, &report)?;
-    let finish_started = Instant::now();
-    let map: Option<MapResult> = run.vio.finish_map(run_gba);
-    let finish_map_s: f64 = finish_started.elapsed().as_secs_f64();
-    let anchored: Option<Vec<[f64; 7]>> = map
-        .as_ref()
-        .map(|map| run.reanchor(map))
-        .transpose()
-        .map_err(|error| format!("re-anchoring: {error}"))?;
-    write_final_outputs(
-        outputs,
-        &run.published,
-        report,
-        camera,
-        map,
-        anchored,
-        finish_map_s,
-    )?;
+    let finished = run.finish(run_gba)?;
+    write_final_outputs(outputs, &run.published, report, camera, finished)?;
     let q = track_q.unwrap_or(Quantiles {
         mean: 0.0,
         p50: f64::NAN,
@@ -241,40 +207,24 @@ fn write_final_outputs(
     raw: &PublishedPoses,
     mut report: serde_json::Value,
     camera: Option<slam_rs::lie::Se3<f64>>,
-    map: Option<MapResult>,
-    anchored: Option<Vec<[f64; 7]>>,
-    finish_map_s: f64,
+    mut finished: FinishedReplay,
 ) -> Result<(), String> {
-    let gba_failure: Option<String> = map
-        .as_ref()
-        .and_then(|map| map.gba_failure.as_ref())
-        .map(|error| format!("global BA: {error}"));
-    if let Some(reason) = &gba_failure {
+    if let Some(reason) = &finished.gba_failure {
         eprintln!(
             "slam-rs: warning: the global BA failed ({reason}); --out is re-anchored on the map as loops and PGO left it"
         );
     }
-    let mut final_poses: Vec<[f64; 7]> =
-        anchored.unwrap_or_else(|| raw.iter().map(|&(_, pose)| pose).collect());
     if let Some(t_i_c) = camera {
-        for row in &mut final_poses {
+        for row in &mut finished.final_poses {
             let t_w_i = slam_rs::pose_from_xyzw(row).ok_or("invalid rig rotation")?;
             *row = slam_rs::pose_to_xyzw(&(t_w_i * t_i_c));
         }
     }
-    let final_rows = raw.iter().map(|&(t_ns, _)| t_ns).zip(final_poses);
+    let final_rows = raw.iter().map(|&(t_ns, _)| t_ns).zip(finished.final_poses);
     std::fs::write(&outputs.out, trajectory_csv(final_rows))
         .map_err(|error| format!("{}: {error}", outputs.out.display()))?;
 
-    let gba = match (map.as_ref().and_then(|map| map.gba.as_ref()), gba_failure) {
-        (_, Some(reason)) => serde_json::json!({"failed": reason}),
-        (Some(gba), None) => {
-            serde_json::json!({"keyframes": gba.counts.keyframes,
-                                                "attempts": gba.report.iterations.len(), "build_s": gba.build_s,
-                                                "solve_s": gba.solve_s, "apply_s": gba.apply_s})
-        }
-        (None, None) => serde_json::Value::Null,
-    };
+    let finish_map_s = finished.finish_map_s;
     report["finish_map_s"] = finish_map_s.into();
     if let (Some(wall_s), Some(clip_s)) = (
         report["wall_s"].as_f64(),
@@ -284,45 +234,54 @@ fn write_final_outputs(
         report["e2e_wall_s"] = e2e_s.into();
         report["e2e_real_time_factor"] = (if e2e_s > 0.0 { clip_s / e2e_s } else { 0.0 }).into();
     }
-    report["gba"] = gba;
+    report["gba"] = serde_json::to_value(&finished.gba).map_err(|error| error.to_string())?;
     write_summary(&outputs.summary, &report)
 }
 
 #[cfg(test)]
-fn write_outputs(
-    outputs: &ReplayOutputs,
-    raw: &[(i64, [f64; 7])],
-    report: serde_json::Value,
-    camera: Option<slam_rs::lie::Se3<f64>>,
-    finish_map: impl FnOnce() -> Option<MapResult>,
-) -> Result<(), String> {
-    let published = PublishedPoses::from(raw.to_vec());
-    write_raw_and_summary(outputs, &published, &report)?;
-    let finish_started = Instant::now();
-    let map = finish_map();
-    let finish_map_s = finish_started.elapsed().as_secs_f64();
-    let anchored = map
-        .as_ref()
-        .map(|map| map.reanchor(raw))
-        .transpose()
-        .map_err(|error| format!("re-anchoring: {error}"))?;
-    write_final_outputs(
-        outputs,
-        &published,
-        report,
-        camera,
-        map,
-        anchored,
-        finish_map_s,
-    )
-}
-
-#[cfg(test)]
 mod tests {
-    use super::{ReplayOutputs, trajectory_csv, write_outputs};
+    use super::{
+        FinishedReplay, PublishedPoses, ReplayOutputs, trajectory_csv, write_final_outputs,
+        write_raw_and_summary,
+    };
     use slam_rs::backend::{GbaDriverError, MapResult};
     use slam_rs::lie::Se3;
+    use slam_rs::replay::GbaSummary;
     use std::path::{Path, PathBuf};
+    use std::time::Instant;
+
+    fn write_outputs(
+        outputs: &ReplayOutputs,
+        raw: &[(i64, [f64; 7])],
+        report: serde_json::Value,
+        camera: Option<slam_rs::lie::Se3<f64>>,
+        finish_map: impl FnOnce() -> Option<MapResult>,
+    ) -> Result<(), String> {
+        let published = PublishedPoses::from(raw.to_vec());
+        write_raw_and_summary(outputs, &published, &report)?;
+        let finish_started = Instant::now();
+        let map = finish_map();
+        let finish_map_s = finish_started.elapsed().as_secs_f64();
+        let (gba, gba_failure) = GbaSummary::from_map(map.as_ref());
+        let final_poses = match &map {
+            Some(map) => map
+                .reanchor(raw)
+                .map_err(|error| format!("re-anchoring: {error}"))?,
+            None => raw.iter().map(|&(_, pose)| pose).collect(),
+        };
+        write_final_outputs(
+            outputs,
+            &published,
+            report,
+            camera,
+            FinishedReplay {
+                finish_map_s,
+                gba,
+                gba_failure,
+                final_poses,
+            },
+        )
+    }
 
     const RAW: [(i64, [f64; 7]); 2] = [
         (10, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]),

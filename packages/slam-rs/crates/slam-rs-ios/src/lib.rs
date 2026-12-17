@@ -111,28 +111,71 @@ pub fn adapter_name(backend: Backend) -> &'static str {
     }
 }
 
-pub fn summary_line(report: &serde_json::Value) -> String {
-    let f = |v: &serde_json::Value| v.as_f64().unwrap_or(f64::NAN);
+/// One mono-recovery reset event in the iOS JSON report.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ResetEvent {
+    pub t_ns: i64,
+    pub reason: String,
+}
+
+/// Typed iOS replay summary returned as JSON and formatted into the single-line log summary.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IosReplayReport {
+    pub segment_id: String,
+    pub lane: &'static str,
+    pub adapter: &'static str,
+    pub threads: usize,
+    pub framesets: usize,
+    pub processed_frames: usize,
+    pub tracked: usize,
+    pub clip_duration_s: f64,
+    pub io_read_s: f64,
+    pub setup_s: f64,
+    pub first_frame_t_ns: Option<i64>,
+    pub first_tracking_t_ns: Option<i64>,
+    pub first_track_s: Option<f64>,
+    pub resets: Vec<ResetEvent>,
+    pub wall_s: f64,
+    pub total_wall_s: f64,
+    pub fps: f64,
+    pub real_time_factor: f64,
+    pub wall_ms_per_frameset: f64,
+    pub track_ms: Option<Quantiles>,
+    pub frontend_ms: Option<Quantiles>,
+    #[serde(flatten)]
+    pub timing: slam_rs::replay::ReplayTimingSummary,
+    pub pace_fps: Option<f64>,
+    pub finish_map_s: f64,
+    pub e2e_wall_s: f64,
+    pub e2e_fps: f64,
+    pub e2e_real_time_factor: f64,
+    pub gba: Option<slam_rs::replay::GbaSummary>,
+}
+
+pub fn summary_line(report: &IosReplayReport) -> String {
     format!(
-        "SLAMIOS lane={} adapter={:?} tracked={}/{} wall_s={:.2} fps={:.1} first_track_s={:.2} track_ms p50={:.2} p95={:.2} frontend_ms mean={:.2} p95={:.2}",
-        report["lane"].as_str().unwrap_or("?"),
-        report["adapter"].as_str().unwrap_or("?"),
-        report["tracked"],
-        report["framesets"],
-        f(&report["wall_s"]),
-        f(&report["fps"]),
-        f(&report["first_track_s"]),
-        f(&report["track_ms"]["p50"]),
-        f(&report["track_ms"]["p95"]),
-        f(&report["frontend_ms"]["mean"]),
-        f(&report["frontend_ms"]["p95"]),
+        "SLAMIOS lane={} adapter={:?} tracked={}/{} wall_s={:.2} finish_map_s={:.2} e2e_fps={:.1} fps={:.1} first_track_s={:.2} track_ms p50={:.2} p95={:.2} frontend_ms mean={:.2} p95={:.2} est_ms={:.2}",
+        report.lane,
+        report.adapter,
+        report.tracked,
+        report.framesets,
+        report.wall_s,
+        report.finish_map_s,
+        report.e2e_fps,
+        report.fps,
+        report.first_track_s.unwrap_or(f64::NAN),
+        report.track_ms.map_or(f64::NAN, |q| q.p50),
+        report.track_ms.map_or(f64::NAN, |q| q.p95),
+        report.frontend_ms.map_or(f64::NAN, |q| q.mean),
+        report.frontend_ms.map_or(f64::NAN, |q| q.p95),
+        report.timing.estimator_ms_mean.measure,
     )
 }
 
 pub fn run_request(
     request: &ReplayRequest,
     progress: &Progress,
-) -> Result<serde_json::Value, String> {
+) -> Result<IosReplayReport, String> {
     let frames_path = request.clip_dir.join("frames.u8");
     let input = load_clip(
         &request.clip_dir,
@@ -146,7 +189,7 @@ pub fn run_request(
     let backend: Backend = select_backend(backend_request)
         .map_err(|error| format!("--backend {}: {error}", request.backend))?;
     progress.clear();
-    let run = run_replay(
+    let mut run = run_replay(
         input,
         config,
         ReplayOptions {
@@ -164,48 +207,70 @@ pub fn run_request(
                 .store((step.track_ms * 1e3) as u64, Ordering::Relaxed);
         },
     )?;
-    if let Some(path) = &request.out_csv {
-        std::fs::write(path, trajectory_csv(run.published.iter().copied()))
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-    }
     let denom = run.processed_frames.max(1) as f64;
-    let per_frame = |ns: u64| ns as f64 / 1e6 / denom;
     let first_track_s = run
         .published
         .first()
         .zip(run.clip.frame_t_ns.first())
         .map(|((t, _), t0)| (t - t0) as f64 / 1e9);
-    let resets: Vec<_> = run
+    let resets: Vec<ResetEvent> = run
         .resets
         .iter()
-        .map(|(t, reason)| serde_json::json!({"t_ns": t, "reason": reason.to_string()}))
+        .map(|(t_ns, reason)| ResetEvent {
+            t_ns: *t_ns,
+            reason: reason.to_string(),
+        })
         .collect();
-    Ok(serde_json::json!({
-        "segment_id": run.clip.segment_id,
-        "lane": backend.name(),
-        "adapter": adapter_name(backend),
-        "threads": request.threads,
-        "framesets": run.clip.framesets,
-        "processed_frames": run.processed_frames,
-        "tracked": run.published.len(),
-        "clip_duration_s": run.clip_duration_s,
-        "io_read_s": run.io_read_s,
-        "setup_s": run.setup_s,
-        "first_frame_t_ns": run.clip.frame_t_ns.first(),
-        "first_tracking_t_ns": run.published.first().map(|p| p.0),
-        "first_track_s": first_track_s,
-        "resets": resets,
-        "wall_s": run.wall_s,
-        "total_wall_s": run.total_wall_s,
-        "fps": run.processed_frames as f64 / run.wall_s.max(1e-9),
-        "real_time_factor": if run.wall_s > 0.0 { run.clip_duration_s / run.wall_s } else { 0.0 },
-        "wall_ms_per_frameset": run.wall_s * 1e3 / denom,
-        "track_ms": Quantiles::of(&run.track_ms),
-        "frontend_ms": Quantiles::of(&run.frontend_ms),
-        "frontend_ms_mean": {"pyramid": per_frame(run.pyramid_ns), "detect": per_frame(run.detect_ns),
-                             "track": per_frame(run.track_ns), "imu": per_frame(run.imu_ns)},
-        "pace_fps": request.pace_fps,
-    }))
+    let timing = run.timing_summary(backend);
+    let finished = run.finish(true)?;
+    if let Some(path) = &request.out_csv {
+        let final_rows = run
+            .published
+            .iter()
+            .map(|&(t_ns, _)| t_ns)
+            .zip(finished.final_poses);
+        std::fs::write(path, trajectory_csv(final_rows))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    let e2e_wall_s = run.wall_s + finished.finish_map_s;
+    Ok(IosReplayReport {
+        segment_id: run.clip.segment_id,
+        lane: backend.name(),
+        adapter: adapter_name(backend),
+        threads: request.threads,
+        framesets: run.clip.framesets,
+        processed_frames: run.processed_frames,
+        tracked: run.published.len(),
+        clip_duration_s: run.clip_duration_s,
+        io_read_s: run.io_read_s,
+        setup_s: run.setup_s,
+        first_frame_t_ns: run.clip.frame_t_ns.first().copied(),
+        first_tracking_t_ns: run.published.first().map(|p| p.0),
+        first_track_s,
+        resets,
+        wall_s: run.wall_s,
+        total_wall_s: run.total_wall_s,
+        fps: run.processed_frames as f64 / run.wall_s.max(1e-9),
+        real_time_factor: if run.wall_s > 0.0 {
+            run.clip_duration_s / run.wall_s
+        } else {
+            0.0
+        },
+        wall_ms_per_frameset: run.wall_s * 1e3 / denom,
+        track_ms: Quantiles::of(&run.track_ms),
+        frontend_ms: Quantiles::of(&run.frontend_ms),
+        timing,
+        pace_fps: request.pace_fps,
+        finish_map_s: finished.finish_map_s,
+        e2e_wall_s,
+        e2e_fps: run.processed_frames as f64 / e2e_wall_s.max(1e-9),
+        e2e_real_time_factor: if e2e_wall_s > 0.0 {
+            run.clip_duration_s / e2e_wall_s
+        } else {
+            0.0
+        },
+        gba: finished.gba,
+    })
 }
 
 /// Run one replay; returns `{"ok": <summary>}` or `{"error": "<reason>"}` as JSON. Free with [`slam_ios_free`].

@@ -1,6 +1,7 @@
 //! Shared input, clip I/O, replay loop, and timing conventions for native replay tools.
 
 mod reanchor;
+mod summary;
 
 use reanchor::PosePublisher;
 pub use reanchor::PublishedPoses;
@@ -8,6 +9,9 @@ pub use reanchor::PublishedPoses;
 use reanchor::ReplayAnchor;
 #[cfg(feature = "backend")]
 pub use reanchor::ReplayAnchorError;
+pub use summary::{
+    EstimatorMsMean, FinishedReplay, FrontendMsMean, GbaSummary, GpuPathFrames, ReplayTimingSummary,
+};
 
 use crate::calib::Calibration;
 use crate::catalog::ImuRow;

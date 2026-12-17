@@ -321,23 +321,9 @@ pub fn solve(
     rig: &GbaRig,
     config: &VioConfig,
 ) -> Result<(GbaProblem<f64>, GbaReport), GbaDriverError> {
-    // On big.LITTLE ARM SoCs (e.g. RK3588 with 4 big A76 cores), promote the default 2-thread
-    // GBA pool to all big cores without touching LITTLE cores; on homogeneous hosts promote up
-    // to 8 threads. Explicit user values other than 2 are respected as-is.
+    // Promote the default 2-thread GBA pool to platform topology; explicit user values stay as-is.
     let gba_threads = if config.gba_threads.get() == 2 {
-        match crate::sched::big_core_count() {
-            Some(big) => big.max(2),
-            None => std::thread::available_parallelism().map_or(2, |n| {
-                #[cfg(target_os = "linux")]
-                {
-                    n.get().clamp(2, 12)
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    n.get().clamp(2, 8)
-                }
-            }),
-        }
+        crate::sched::default_gba_threads()
     } else {
         config.gba_threads.get()
     };
