@@ -34,16 +34,16 @@ final class Runner: ObservableObject {
         ]
         if let t = launch.threads { request["threads"] = t }
         if let url = launch.catalogUrl, let ds = launch.dataset, let seg = launch.segment {
-            var cat: [String: Any] = [
-                "url": url,
-                "dataset": ds,
-                "segment": seg,
-                "downscale": launch.downscale,
-            ]
-            if let cams = launch.cameras { cat["cameras"] = cams }
-            if let noise = launch.imuNoise { cat["imu_noise"] = noise }
-            if let shift = launch.imuTimeShiftNs { cat["imu_time_shift_ns"] = shift }
-            request["catalog"] = cat
+            let cat = SlamCatalogConfig(
+                url: url,
+                dataset: ds,
+                segment: seg,
+                downscale: launch.downscale,
+                cameras: launch.cameras,
+                imuNoise: launch.imuNoise,
+                imuTimeShiftNs: launch.imuTimeShiftNs
+            )
+            request["catalog"] = cat.toJSON()
         } else {
             let clipDir = docs.appendingPathComponent("clips/\(launch.clip)")
             request["clip_dir"] = clipDir.path

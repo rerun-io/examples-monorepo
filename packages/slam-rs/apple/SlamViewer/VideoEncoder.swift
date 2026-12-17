@@ -6,6 +6,7 @@ import VideoToolbox
 /// OpenH264 decodes it), no B-frames (Rerun's VideoStream needs decode order = presentation order), a keyframe every
 /// second, parameter sets in front of each keyframe (Annex B).
 final class VideoEncoder {
+    private let stateLock = NSLock()
     private var session: VTCompressionSession?
     private let queue = DispatchQueue(label: "slam-encoder")
     private(set) var failures = 0
@@ -51,6 +52,8 @@ final class VideoEncoder {
 
     /// Encode one frame stamped with its capture time (system uptime, seconds); the sample goes to the run.
     func encode(_ sensor: CVPixelBuffer, t: TimeInterval) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
         guard let session else { return }
         var buffer = sensor
         if let rotation, let pool {
@@ -78,12 +81,16 @@ final class VideoEncoder {
     }
 
     func finish() {
+        stateLock.lock()
+        let session = self.session
+        let rotation = self.rotation
+        self.session = nil
+        self.rotation = nil
+        stateLock.unlock()
         guard let session else { return }
         VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
         VTCompressionSessionInvalidate(session)
-        self.session = nil
         if let rotation { VTPixelRotationSessionInvalidate(rotation) }
-        rotation = nil
     }
 
     /// AVCC (4-byte lengths) to Annex B (start codes), with SPS and PPS in front of a keyframe.
@@ -126,7 +133,17 @@ final class VideoEncoder {
     }
 }
 
-/// The encoder of the run in progress; the camera sources hand it every frame.
+/// Lock-guarded handle to the active run's encoder so capture queues cannot race `@MainActor` stop/start.
 enum LiveVideo {
-    nonisolated(unsafe) static var encoder: VideoEncoder?
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var storage: VideoEncoder?
+
+    static var encoder: VideoEncoder? {
+        get { lock.withLock { storage } }
+        set { lock.withLock { storage = newValue } }
+    }
+
+    static func encode(_ buffer: CVPixelBuffer, t: TimeInterval) {
+        lock.withLock { storage }?.encode(buffer, t: t)
+    }
 }

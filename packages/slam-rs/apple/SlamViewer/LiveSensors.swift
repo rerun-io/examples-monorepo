@@ -5,6 +5,12 @@ import Foundation
 
 private func ns(_ seconds: TimeInterval) -> Int64 { Int64((seconds * 1e9).rounded()) }
 
+private extension matrix_float3x3 {
+    var pinholeIntrinsics: [Double] {
+        [Double(columns.0.x), Double(columns.1.y), Double(columns.2.x), Double(columns.2.y)]
+    }
+}
+
 /// CoreMotion's raw gyro and accelerometer at 100 Hz, on the same clock as camera and ARKit frames (system uptime).
 final class MotionSource {
     private let manager = CMMotionManager()
@@ -61,7 +67,7 @@ final class MotionSource {
 /// Push one bi-planar YUV pixel buffer's luma and interleaved CbCr planes; the frame stays in its sensor orientation
 /// (the calibration's camera-IMU mount assumes that), while CbCr lets `slam_rs::viz_colors` sample true RGB colours.
 private func pushLuma(_ buffer: CVPixelBuffer, t: TimeInterval, k: [Double], arkit: [Float]?) {
-    LiveVideo.encoder?.encode(buffer, t: t)
+    LiveVideo.encode(buffer, t: t)
     CVPixelBufferLockBaseAddress(buffer, .readOnly)
     defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
     guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return }
@@ -116,7 +122,7 @@ final class IntrinsicsProbe: NSObject, ARSessionDelegate {
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let c = frame.camera
         guard c.imageResolution == CGSize(width: 1920, height: 1440) else { return finish(nil) }
-        finish([Double(c.intrinsics.columns.0.x), Double(c.intrinsics.columns.1.y), Double(c.intrinsics.columns.2.x), Double(c.intrinsics.columns.2.y)])
+        finish(c.intrinsics.pinholeIntrinsics)
     }
 
     private func finish(_ k: [Double]?) {
@@ -223,7 +229,7 @@ final class CameraSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         if let data = CMGetAttachment(sampleBuffer, key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, attachmentModeOut: nil) as? Data,
            data.count >= MemoryLayout<matrix_float3x3>.size {
             let m = data.withUnsafeBytes { $0.loadUnaligned(as: matrix_float3x3.self) }
-            k = [Double(m.columns.0.x), Double(m.columns.1.y), Double(m.columns.2.x), Double(m.columns.2.y)]
+            k = m.pinholeIntrinsics
             source = "attachment"
         }
         if !reported {
@@ -273,7 +279,7 @@ final class ARSource: NSObject, ARSessionDelegate {
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let c = frame.camera
-        let k = [Double(c.intrinsics.columns.0.x), Double(c.intrinsics.columns.1.y), Double(c.intrinsics.columns.2.x), Double(c.intrinsics.columns.2.y)]
+        let k = c.intrinsics.pinholeIntrinsics
         if !savedOnce, c.imageResolution == CGSize(width: 1920, height: 1440) {
             savedOnce = true
             SavedIntrinsics.value = k

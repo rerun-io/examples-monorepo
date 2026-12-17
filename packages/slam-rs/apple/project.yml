@@ -20,6 +20,7 @@ targets:
       Debug: Signing.xcconfig
       Release: Signing.xcconfig
     sources:
+      - path: Shared
       - path: SlamNative
       - path: Resources
         optional: true
@@ -74,20 +75,40 @@ targets:
       Debug: Signing.xcconfig
       Release: Signing.xcconfig
     sources:
+      - path: Shared
       - path: SlamViewer
-        excludes: ["Info.plist"]
       - path: Resources
         optional: true
         buildPhase: resources
+    info:
+      path: build/SlamViewer-Info.plist
+      properties:
+        CFBundleDisplayName: SLAM Viewer
+        NSCameraUsageDescription: Live mode runs slam-rs on the camera (and ARKit for the side-by-side comparison).
+        NSMotionUsageDescription: Live mode runs slam-rs on the gyroscope and accelerometer.
+        NSLocalNetworkUsageDescription: Reads exoego:v2 segments over rerun+http and streams to an optional external Rerun viewer.
+        NSAppTransportSecurity: { NSAllowsArbitraryLoads: true, NSAllowsLocalNetworking: true }
+        UIFileSharingEnabled: true
+        CADisableMinimumFrameDurationOnPhone: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default Configuration
+                UISceneDelegateClassName: RerunSceneDelegate
+        UILaunchScreen: {}
+        UIStatusBarHidden: true
+        UIRequiresFullScreen: true
+        UIViewControllerBasedStatusBarAppearance: false
+        UIRequiredDeviceCapabilities: [arm64, metal]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
     settings:
       base:
         PRODUCT_NAME: SlamViewer
         PRODUCT_BUNDLE_IDENTIFIER: com.emve.SlamViewer
         SWIFT_OBJC_BRIDGING_HEADER: ../crates/slam-rs-ios/include/slam_rs_ios.h
-        SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
-        GENERATE_INFOPLIST_FILE: NO
-        INFOPLIST_FILE: SlamViewer/Info.plist
         LIBRARY_SEARCH_PATHS:
           - "$(inherited)"
         OTHER_LDFLAGS:
