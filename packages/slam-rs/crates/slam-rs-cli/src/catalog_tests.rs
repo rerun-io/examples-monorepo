@@ -3,7 +3,9 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use super::{Clip, PixelSource, catalog, read_imu};
+use slam_rs::replay::PixelSource;
+
+use super::{Clip, catalog, read_imu};
 
 #[test]
 #[ignore = "requires SLAM_RS_CATALOG_URL, SLAM_RS_CATALOG_DATASET, SLAM_RS_TEST_FIXTURE, SLAM_RS_TEST_OUTPUT, and dav1d for G2"]
@@ -21,17 +23,16 @@ fn catalog_inputs_match_python_fixture() -> anyhow::Result<()> {
         url,
         dataset,
         segment: reference.segment_id.clone(),
-        cameras: robocap.then(|| {
-            ["left_front", "right_front", "left", "right"]
-                .map(String::from)
-                .to_vec()
-        }),
-        downscale: if robocap { 3 } else { 1 },
-        rig: None,
-        imu: None,
-        imu_noise: None,
-        imu_time_shift_ns: None,
-        limit: Some(reference.framesets),
+        options: catalog::ReadOptions {
+            cameras: robocap.then(|| {
+                ["left_front", "right_front", "left", "right"]
+                    .map(String::from)
+                    .to_vec()
+            }),
+            downscale: if robocap { 3 } else { 1 },
+            limit: Some(reference.framesets),
+            ..catalog::ReadOptions::default()
+        },
     })?;
     assert_eq!(input.clip.frame_t_ns, reference.frame_t_ns);
     assert_eq!(input.clip.resolution_wh, reference.resolution_wh);
@@ -142,13 +143,7 @@ fn a_malformed_catalog_url_is_refused_before_connecting() {
         url: "not-a-url".into(),
         dataset: "dataforge-euroc-small".into(),
         segment: "euroc__MH_01_easy".into(),
-        cameras: None,
-        downscale: 1,
-        rig: None,
-        imu: None,
-        imu_noise: None,
-        imu_time_shift_ns: None,
-        limit: None,
+        options: catalog::ReadOptions::default(),
     }) else {
         panic!("a malformed catalog URL was accepted");
     };
@@ -168,13 +163,7 @@ fn a_synthetic_segment_is_read_with_rules_from_its_own_data() -> anyhow::Result<
         url: std::env::var("SLAM_RS_SYNTHETIC_CATALOG_URL")?,
         dataset: "synthetic".into(),
         segment: "synthetic__two_cameras".into(),
-        cameras: None,
-        downscale: 1,
-        rig: None,
-        imu: None,
-        imu_noise: None,
-        imu_time_shift_ns: None,
-        limit: None,
+        options: catalog::ReadOptions::default(),
     };
     let input = catalog::load(&request)?;
     assert_eq!(input.clip.num_cameras, 2);
@@ -210,10 +199,10 @@ fn a_synthetic_segment_is_read_with_rules_from_its_own_data() -> anyhow::Result<
 
     // A camera subset in another order, by name and by id, and a refusal that names the cameras the rig has.
     let mut subset = request.clone();
-    subset.cameras = Some(vec!["right".into()]);
+    subset.options.cameras = Some(vec!["right".into()]);
     let input = catalog::load(&subset)?;
     assert_eq!(input.clip.num_cameras, 1);
-    subset.cameras = Some(vec!["middle".into()]);
+    subset.options.cameras = Some(vec!["middle".into()]);
     let error = catalog::load(&subset).map(|_| ()).unwrap_err().to_string();
     assert!(
         error.contains("cam_00 (left)") && error.contains("cam_01 (right)"),

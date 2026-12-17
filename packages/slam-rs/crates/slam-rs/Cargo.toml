@@ -26,7 +26,7 @@ gpu-wgpu = ["gpu-core", "kornia-staging-gpu/wgpu"]
 backend = ["dep:kornia-staging-bow", "dep:kornia-bow", "kornia-staging-3d/ransac"]
 # `catalog::reader`: read any exoego:v2 segment from a Rerun catalog (the 0.46 client), for the CLI, the iPad and the
 # K1. Off by default: it is the only part of the core that does I/O.
-catalog = ["dep:anyhow", "dep:arrow", "dep:re_protos", "dep:re_chunk", "dep:re_chunk_index", "dep:re_redap_client", "dep:re_uri", "dep:tonic", "dep:tokio", "dep:tokio-stream"]
+catalog = ["dep:anyhow", "dep:arrow", "dep:re_protos", "dep:re_chunk", "dep:re_chunk_index", "dep:re_chunk_store", "dep:re_entity_db", "dep:re_log_encoding", "dep:re_log_msg", "dep:re_log_types", "dep:re_redap_client", "dep:re_sdk_types", "dep:re_tf", "dep:re_uri", "dep:tonic", "dep:tokio", "dep:tokio-stream"]
 # Shared catalog video decoding (streaming + in-memory) over `kornia-staging-io`.
 catalog-decode = ["catalog", "dep:kornia-staging-io"]
 catalog-decode-openh264 = ["catalog-decode", "kornia-staging-io/decoder-openh264"]
@@ -62,9 +62,16 @@ anyhow = { workspace = true, optional = true }
 arrow = { version = "=58.4.1", default-features = false, optional = true }
 re_protos = { workspace = true, optional = true }
 re_chunk = { workspace = true, optional = true }
+re_chunk_store = { version = "0.46", default-features = false, optional = true }
+re_entity_db = { version = "0.46", default-features = false, optional = true }
+re_log_encoding = { workspace = true, features = ["encoder"], optional = true }
+re_log_msg = { version = "0.46", optional = true }
+re_log_types = { workspace = true, optional = true }
 # GetRrdManifest, then FetchChunks by chunk id: the 0.46 viewer's segment path.
 re_chunk_index = { version = "0.46", optional = true }
 re_redap_client = { version = "0.46", optional = true }
+re_sdk_types = { version = "0.46", default-features = false, features = ["glam"], optional = true }
+re_tf = { version = "0.46", default-features = false, optional = true }
 re_uri = { version = "0.46", optional = true }
 # A plain channel for rerun+http origins (see catalog/reader.rs).
 tonic = { version = "=0.14.6", default-features = false, features = ["transport"], optional = true }
