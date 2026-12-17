@@ -4,7 +4,20 @@ import numpy as np
 import pytest
 from jaxtyping import UInt16
 
-from depth_video_viewer.encode import MAX_CODE, MAX_GOP, LogCodes, decode_av1, encode_av1, join_ivf, split_ivf, to_codes, to_log_codes
+from depth_video_viewer.encode import (
+    MAX_CODE,
+    MAX_GOP,
+    LeRobotCodes,
+    LinearCodes,
+    LogCodes,
+    decode_av1,
+    encode_av1,
+    gray16le_to_codes,
+    join_ivf,
+    split_ivf,
+    to_codes,
+    to_log_codes,
+)
 
 
 def ramp(n: int, h: int, w: int) -> UInt16[np.ndarray, "n h w"]:
@@ -118,3 +131,21 @@ def test_invalid_ivf_header(version: int, size: int) -> None:
     ivf: bytes = join_ivf([b"a"], 8, 8)
     with pytest.raises(ValueError, match="IVF"):
         split_ivf(ivf[:4] + version.to_bytes(2, "little") + size.to_bytes(2, "little") + ivf[8:])
+
+
+def test_linear_and_lerobot_codes_to_metres_and_gray16le_shift() -> None:
+    """Linear, LeRobot, and MSB-aligned gray16le code decoders match their definitions."""
+    linear = LinearCodes(meter=125.0)
+    raw16: UInt16[np.ndarray, "2 2"] = np.array([[0, 125 << 6], [250 << 6, 1023 << 6]], dtype=np.uint16)
+    codes: UInt16[np.ndarray, "2 2"] = gray16le_to_codes(raw16, bits=10)
+    assert codes.tolist() == [[0, 125], [250, 1023]]
+    np.testing.assert_allclose(linear.to_metres(codes), [[0.0, 1.0], [2.0, 1023.0 / 125.0]])
+
+    lerobot = LeRobotCodes(depth_min=0.2, depth_max=6.0, shift=0.1, use_log=True)
+    lr_codes: UInt16[np.ndarray, "2"] = np.array([0, 4095], dtype=np.uint16)
+    np.testing.assert_allclose(lerobot.to_metres(lr_codes), [0.2, 6.0], rtol=1e-6)
+
+    with pytest.raises(ValueError, match="bits"):
+        gray16le_to_codes(raw16, bits=0)
+    with pytest.raises(ValueError, match="12 bits"):
+        lerobot.to_metres(np.array([4096], dtype=np.uint16))

@@ -1989,6 +1989,22 @@ cwd = "packages/gsplat-rust-renderer"
 description = "Log a Brush PLY and a hexel PLY side by side on one orbit camera with the per-scene metrics table"
 
 # ═══════════════════════════════════════════════════════════════════════════
+# exoego-schema (stdlib-only exoego:v2 entity paths and timelines)
+# ═══════════════════════════════════════════════════════════════════════════
+[feature.exoego-schema]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+
+[feature.exoego-schema.dependencies]
+python = "3.12.*"
+
+[feature.exoego-schema.pypi-dependencies]
+exoego-schema = { path = "packages/exoego-schema", editable = true }
+
+[feature.exoego-schema.activation.env]
+PACKAGE_DIR = "packages/exoego-schema"
+PYREFLY_TARGET = "exoego_schema tests"
+
+# ═══════════════════════════════════════════════════════════════════════════
 # depth-video-viewer — out-of-tree Rerun viewer that draws DepthVideoStream (AV1 10-bit depth)
 # ═══════════════════════════════════════════════════════════════════════════
 # Same pattern as the gsplat-rust-renderer viewer, but built against the canonical viewer's patched Rerun 0.46.1 checkout.
@@ -4984,6 +5000,15 @@ canonical-viewer-web = { features = [
     "rust-wasm32",
     "ffmpeg",
 ], solve-group = "canonical-viewer", no-default-feature = true }
+exoego-schema = { features = [
+    "exoego-schema",
+    "ffmpeg",
+], solve-group = "exoego-schema", no-default-feature = true }
+exoego-schema-dev = { features = [
+    "exoego-schema",
+    "dev",
+    "ffmpeg",
+], solve-group = "exoego-schema", no-default-feature = true }
 depth-video-viewer = { features = [
     "depth-video-viewer",
     "ffmpeg",
