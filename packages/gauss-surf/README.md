@@ -41,6 +41,24 @@ Each pipeline stage is also its own task (`gauss-surf-frame-selection`,
 `gauss-surf-moge-normals`, `gauss-surf-ultrawide-signals`,
 `gauss-surf-train-gsplat`) — `pixi task list -e gauss-surf` lists everything.
 
+## Prepare a segment locally
+
+After step 2, run all three preparation stages with one catalog reader and
+one dynamic MoGe TensorRT engine. This command reads from the catalog and
+writes four local RRDs. It does not register them. Use a fresh output directory
+to avoid replacing files that a catalog already serves.
+
+```bash
+flock -x /tmp/gpu-5090.lock pixi run -e gauss-surf --frozen python packages/gauss-surf/tools/apps/prep_segment.py \
+  --video-id arkitscenes__48018538 --catalog-url rerun+http://127.0.0.1:51236 \
+  --dataset-name dataforge-arkitscenes --output-dir /tmp/gauss-prep
+```
+
+`gauss_surf.apis.prep_segment.main(config)` returns a mapping from layer
+names to paths. Both normal passes use the packet times selected in this run.
+The reader reuses compressed packets and keeps decoded streams of up to
+1 GiB per camera on device. Larger streams decode again in batches.
+
 ## Corpus run: frame selection + chosen-frame PromptDA
 
 The first two stages run over many segments in one process each, writing one

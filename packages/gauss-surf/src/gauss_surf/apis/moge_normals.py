@@ -17,7 +17,6 @@ from einops import rearrange
 from jaxtyping import Float32, UInt8
 from monopriors.models.moge_v2 import DEFAULT_IMAGE_HW, MoGeV2NormalOutput, MoGeV2TrtPredictor
 from numpy import ndarray
-from rerun.catalog import DatasetEntry
 from simplecv.camera_parameters import Intrinsics, rescale_intri
 from simplecv.catalog_layers import atomic_recording
 from torch import Tensor
@@ -68,11 +67,12 @@ class ChosenFrameInputs:
     """Wide intrinsics rescaled per axis from native size to 1008×756."""
 
 
-def _load_chosen_frame_inputs(reader: SegmentReader) -> ChosenFrameInputs:
+def _load_chosen_frame_inputs(reader: SegmentReader, timestamps: TimedeltaNs | None = None) -> ChosenFrameInputs:
     """Read chosen times and latest-at temporal wide intrinsics from the catalog."""
     table: pa.Table = reader.chosen_table(
         WIDE_CHOSEN_SHARPNESS_COLUMN,
         (WIDE_INTRINSICS_COLUMN, WIDE_RESOLUTION_COLUMN),
+        timestamps=timestamps,
     )
 
     timestamps_n: TimedeltaNs = table_timestamps(table)
@@ -130,10 +130,11 @@ def _infer_and_write_normals(
     inputs: ChosenFrameInputs,
     predictor: MoGeV2TrtPredictor,
     recording: rr.RecordingStream,
+    device: torch.device,
 ) -> int:
     """Decode exact chosen frames, infer batches, and stream PNG columns."""
     batches: Iterator[UInt8[Tensor, "b h w 3"]] = reader.decode_batches(
-        VIDEO_WIDE, inputs.timestamps, device=torch.device("cuda"), batch_size=MOGE_INFERENCE_BATCH_SIZE
+        VIDEO_WIDE, inputs.timestamps, device=device, batch_size=MOGE_INFERENCE_BATCH_SIZE
     )
 
     def send(timestamps: TimedeltaNs, encoded: Iterator[bytes]) -> int:
@@ -144,6 +145,7 @@ def _infer_and_write_normals(
             columns=rr.EncodedImage.columns(blob=blobs, media_type=["image/png"] * len(blobs)),
             recording=recording,
         )
+        print(f"inferred {inferred_frames + len(blobs)}/{len(inputs.timestamps)} frames")
         return len(blobs)
 
     inferred_frames: int = 0
@@ -175,30 +177,39 @@ def _infer_and_write_normals(
     return inferred_frames
 
 
+def write_layer(
+    reader: SegmentReader, predictor: MoGeV2TrtPredictor | None, rrd_path: Path, *, device: torch.device, timestamps: TimedeltaNs | None = None
+) -> int:
+    """Infer wide normals from a fresh or registered selection and write the same layer in either case."""
+    if timestamps is None:
+        reader.require_layers((FRAME_SELECTION_LAYER,))
+    reader.require_zero_orientation("MoGe normal inference")
+    inputs: ChosenFrameInputs = _load_chosen_frame_inputs(reader, timestamps)
+    if predictor is None:
+        predictor = MoGeV2TrtPredictor(
+            heads="normal",
+            network_hw_options=(DEFAULT_IMAGE_HW,),
+            batch_size=MOGE_INFERENCE_BATCH_SIZE,
+        )
+    rrd_path.parent.mkdir(parents=True, exist_ok=True)
+    with atomic_recording(rrd_path, application_id=APPLICATION_ID, recording_id=reader.video_id, send_properties=False) as recording:
+        _send_pinhole_columns(recording, inputs)
+        inferred_frames: int = _infer_and_write_normals(reader, inputs, predictor, recording, device)
+        if inferred_frames != len(inputs.timestamps):
+            raise RuntimeError(f"inferred {inferred_frames} normal maps for {len(inputs.timestamps)} chosen timestamps")
+    return inferred_frames
+
+
 def main(config: Config) -> None:
     """Infer chosen wide frames, publish the MoGe normals RRD, and register it."""
     started_at: float = time.perf_counter()
     if not torch.cuda.is_available():
         raise SystemExit("MoGe normal inference requires CUDA for NVDEC and TensorRT")
     reader: SegmentReader = SegmentReader.open(config.catalog_url, config.dataset_name, config.video_id)
-    reader.require_layers((FRAME_SELECTION_LAYER,))
-    reader.require_zero_orientation("MoGe normal inference")
-    dataset: DatasetEntry = reader.dataset
-    inputs: ChosenFrameInputs = _load_chosen_frame_inputs(reader)
-    predictor: MoGeV2TrtPredictor = MoGeV2TrtPredictor(
-        heads="normal",
-        network_hw_options=(DEFAULT_IMAGE_HW,),
-        batch_size=MOGE_INFERENCE_BATCH_SIZE,
-    )
 
-    config.output_dir.mkdir(parents=True, exist_ok=True)
     rrd_path: Path = config.output_dir / f"{config.video_id}.rrd"
-    with atomic_recording(rrd_path, application_id=APPLICATION_ID, recording_id=config.video_id, send_properties=False) as recording:
-        _send_pinhole_columns(recording, inputs)
-        inferred_frames: int = _infer_and_write_normals(reader, inputs, predictor, recording)
-    if inferred_frames != len(inputs.timestamps):
-        raise RuntimeError(f"inferred {inferred_frames} normal maps for {len(inputs.timestamps)} chosen timestamps")
-    register_layer(dataset, rrd_path, MOGE_NORMALS_LAYER)
+    inferred_frames: int = write_layer(reader, None, rrd_path, device=torch.device("cuda"))
+    register_layer(reader.dataset, rrd_path, MOGE_NORMALS_LAYER)
     wall_seconds: float = time.perf_counter() - started_at
     throughput: float = inferred_frames / wall_seconds
     print(f"rrd: {rrd_path}")

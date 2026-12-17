@@ -73,7 +73,7 @@ def test_frame_selection_scores_every_packet_from_cuda_frames(dataset: DatasetEn
         return score(frames_bhw3)
 
     monkeypatch.setattr(frame_selection, "sharpness_scores", recording_scores)
-    measured = frame_selection._score_camera(dataset, "segment", VIDEO_WIDE, torch.device("cuda"), batch_size=16)
+    measured = frame_selection._score_camera(frame_selection.SegmentReader(dataset, "segment"), VIDEO_WIDE, torch.device("cuda"), batch_size=16)
 
     assert devices == ["cuda"] * 3
     np.testing.assert_array_equal(measured.timestamps, TIMES)

@@ -28,7 +28,7 @@ from arkitscenes_download.paths import (
 from jaxtyping import Float32, UInt8, UInt16, UInt32
 from monopriors.models.moge_v2 import MoGeV2NormalOutput, MoGeV2TrtPredictor
 from numpy import ndarray
-from rerun.catalog import DatasetEntry, DatasetSelection
+from rerun.catalog import DatasetSelection
 from simplecv.catalog_layers import atomic_recording
 from torch import Tensor
 
@@ -67,7 +67,7 @@ from gauss_surf.uw_geometry import (
     build_brown_conrady_undistortion,
     depth_meters_to_uint16_mm,
     load_camera_pose_track,
-    raycast_z_depth,
+    raycast_batch_z_depth,
     resolve_camera_poses,
     world_from_pose,
 )
@@ -165,7 +165,7 @@ def brown_conrady_coefficients(static_row: dict[str, Any], *, video_id: str) -> 
     return coefficients_n
 
 
-def _load_inputs(reader: SegmentReader) -> UltrawideInputs:
+def _load_inputs(reader: SegmentReader, timestamps: TimedeltaNs | None = None) -> UltrawideInputs:
     """Read chosen times, calibration, causal poses, and the static PromptDA mesh."""
     segment_view: DatasetSelection = reader.segment_view()
     available_columns: set[str] = set(segment_view.arrow_schema().names)
@@ -179,7 +179,6 @@ def _load_inputs(reader: SegmentReader) -> UltrawideInputs:
             f"then reseed it with gauss-surf-register-segment"
         )
     required_columns: tuple[str, ...] = (
-        ULTRAWIDE_CHOSEN_SHARPNESS_COLUMN,
         UW_K_COLUMN,
         UW_RESOLUTION_COLUMN,
         DISTORTION_MODEL_COLUMN,
@@ -193,11 +192,13 @@ def _load_inputs(reader: SegmentReader) -> UltrawideInputs:
         MESH_VERTICES_COLUMN,
         MESH_TRIANGLES_COLUMN,
     )
+    if timestamps is None:
+        required_columns = (ULTRAWIDE_CHOSEN_SHARPNESS_COLUMN, *required_columns)
     missing_columns: list[str] = [name for name in required_columns if name not in available_columns]
     if missing_columns:
         raise SystemExit(f"segment {reader.video_id} is missing required ultrawide columns: {missing_columns}")
 
-    chosen_table: pa.Table = reader.chosen_table(ULTRAWIDE_CHOSEN_SHARPNESS_COLUMN, (UW_K_COLUMN, UW_RESOLUTION_COLUMN))
+    chosen_table: pa.Table = reader.chosen_table(ULTRAWIDE_CHOSEN_SHARPNESS_COLUMN, (UW_K_COLUMN, UW_RESOLUTION_COLUMN), timestamps=timestamps)
     timestamps_n: TimedeltaNs = table_timestamps(chosen_table)
 
     K_values: list[Any] = chosen_table.column(UW_K_COLUMN).to_pylist()
@@ -268,6 +269,8 @@ def _load_inputs(reader: SegmentReader) -> UltrawideInputs:
     if mesh_table.num_rows != 1:
         raise SystemExit(f"segment {reader.video_id} has no static PromptDA mesh row")
     # Keep the fixed-size triples in Arrow buffers instead of allocating millions of Python lists.
+    if not mesh_table[MESH_VERTICES_COLUMN][0].is_valid or not mesh_table[MESH_TRIANGLES_COLUMN][0].is_valid:
+        raise SystemExit(f"segment {reader.video_id} PromptDA mesh has invalid vertex or triangle shapes")
     vertices: pa.Array = mesh_table[MESH_VERTICES_COLUMN][0].values
     triangles: pa.Array = mesh_table[MESH_TRIANGLES_COLUMN][0].values
     for array in (vertices, triangles):
@@ -331,9 +334,9 @@ def _process_and_write(
     scene: o3d.t.geometry.RaycastingScene,
     depth_recording: rr.RecordingStream,
     normals_recording: rr.RecordingStream,
+    device: torch.device,
 ) -> SignalStats:
     """Decode and rectify once, then fan each batch into both output layers."""
-    device: torch.device = torch.device("cuda")
     batches: Iterator[UInt8[Tensor, "b h w 3"]] = reader.decode_batches(
         VIDEO_ULTRAWIDE, inputs.timestamps, device=device, batch_size=MOGE_INFERENCE_BATCH_SIZE
     )
@@ -342,8 +345,8 @@ def _process_and_write(
 
     def cast_depth(poses: Float32[ndarray, "b 4 4"], pool: ThreadPoolExecutor) -> list[tuple[float, bytes]]:
         # Keep one owner of the scene. Open3D parallelizes traversal internally.
-        depths: Iterator[Float32[ndarray, "480 640"]] = (
-            raycast_z_depth(scene, inputs.undistortion.K_rect_33, pose, image_wh=(640, 480)) for pose in poses
+        depths: Float32[ndarray, "b 480 640"] = raycast_batch_z_depth(
+            scene, inputs.undistortion.K_rect_33, poses, image_wh=(640, 480), rescale_to_camera_z=True
         )
         return list(pool.map(_encode_depth, depths))
 
@@ -377,6 +380,8 @@ def _process_and_write(
             recording=normals_recording,
         )
 
+        print(f"processed {len(coverage_fractions)}/{len(inputs.timestamps)} ultrawide frames")
+
     pending: _SignalBatch | None = None
     with torch.inference_mode(), ThreadPoolExecutor(max_workers=8) as encoders, ThreadPoolExecutor(max_workers=1) as raycaster:
         for start, frames in zip(range(0, len(inputs.timestamps), MOGE_INFERENCE_BATCH_SIZE), batches, strict=True):
@@ -399,21 +404,25 @@ def _process_and_write(
     return SignalStats(frame_count=len(coverage_fractions), coverage_fraction_n=coverage_fraction_n)
 
 
-def main(config: Config) -> None:
-    """Generate, atomically publish, and replace both ultrawide signal layers."""
-    started_at: float = time.perf_counter()
-    if not torch.cuda.is_available():
-        raise SystemExit("ultrawide signal generation requires CUDA for NVDEC and TensorRT")
-    reader: SegmentReader = SegmentReader.open(config.catalog_url, config.dataset_name, config.video_id)
-    reader.require_layers((FRAME_SELECTION_LAYER, PROMPTDA_LAYER))
+def write_layers(
+    reader: SegmentReader,
+    predictor: MoGeV2TrtPredictor | None,
+    depth_rrd_path: Path,
+    normals_rrd_path: Path,
+    *,
+    device: torch.device,
+    timestamps: TimedeltaNs | None = None,
+) -> SignalStats:
+    """Write both ultrawide layers from a fresh or registered selection."""
+    reader.require_layers((FRAME_SELECTION_LAYER, PROMPTDA_LAYER) if timestamps is None else (PROMPTDA_LAYER,))
     reader.require_zero_orientation("ultrawide rectification")
-    dataset: DatasetEntry = reader.dataset
-    inputs: UltrawideInputs = _load_inputs(reader)
-    predictor: MoGeV2TrtPredictor = MoGeV2TrtPredictor(
-        heads="normal",
-        network_hw_options=(ULTRAWIDE_IMAGE_HW,),
-        batch_size=MOGE_INFERENCE_BATCH_SIZE,
-    )
+    inputs: UltrawideInputs = _load_inputs(reader, timestamps)
+    if predictor is None:
+        predictor = MoGeV2TrtPredictor(
+            heads="normal",
+            network_hw_options=(ULTRAWIDE_IMAGE_HW,),
+            batch_size=MOGE_INFERENCE_BATCH_SIZE,
+        )
     mesh: o3d.t.geometry.TriangleMesh = o3d.t.geometry.TriangleMesh(
         o3d.core.Tensor(inputs.mesh_vertices_n3),
         o3d.core.Tensor(inputs.mesh_triangles_m3),
@@ -421,13 +430,11 @@ def main(config: Config) -> None:
     scene: o3d.t.geometry.RaycastingScene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(mesh)
 
-    segment_output_dir: Path = config.output_dir / config.video_id
-    segment_output_dir.mkdir(parents=True, exist_ok=True)
-    depth_rrd_path: Path = segment_output_dir / f"{ULTRAWIDE_DEPTH_LAYER}.rrd"
-    normals_rrd_path: Path = segment_output_dir / f"{ULTRAWIDE_NORMALS_LAYER}.rrd"
+    depth_rrd_path.parent.mkdir(parents=True, exist_ok=True)
+    normals_rrd_path.parent.mkdir(parents=True, exist_ok=True)
     with (
-        atomic_recording(depth_rrd_path, application_id=APPLICATION_ID, recording_id=config.video_id, send_properties=False) as depth_recording,
-        atomic_recording(normals_rrd_path, application_id=APPLICATION_ID, recording_id=config.video_id, send_properties=False) as normals_recording,
+        atomic_recording(depth_rrd_path, application_id=APPLICATION_ID, recording_id=reader.video_id, send_properties=False) as depth_recording,
+        atomic_recording(normals_rrd_path, application_id=APPLICATION_ID, recording_id=reader.video_id, send_properties=False) as normals_recording,
     ):
         _send_rectified_pinhole(depth_recording, inputs)
         stats: SignalStats = _process_and_write(
@@ -437,16 +444,10 @@ def main(config: Config) -> None:
             scene,
             depth_recording,
             normals_recording,
+            device,
         )
-    if stats.frame_count != len(inputs.timestamps):
-        raise RuntimeError(f"processed {stats.frame_count} frames for {len(inputs.timestamps)} chosen timestamps")
-    register_layer(dataset, depth_rrd_path, ULTRAWIDE_DEPTH_LAYER)
-    register_layer(dataset, normals_rrd_path, ULTRAWIDE_NORMALS_LAYER)
-
-    coverage_mean: float = float(np.mean(stats.coverage_fraction_n))
-    coverage_min: float = float(np.min(stats.coverage_fraction_n))
-    coverage_max: float = float(np.max(stats.coverage_fraction_n))
-    wall_seconds: float = time.perf_counter() - started_at
+        if stats.frame_count != len(inputs.timestamps):
+            raise RuntimeError(f"processed {stats.frame_count} frames for {len(inputs.timestamps)} chosen timestamps")
     print(f"K_rect: {inputs.undistortion.K_rect_33.tolist()}")
     print(
         "causal pose staleness: "
@@ -454,6 +455,26 @@ def main(config: Config) -> None:
         f"min={float(np.min(inputs.pose_staleness_ms_n)):.3f}ms "
         f"max={float(np.max(inputs.pose_staleness_ms_n)):.3f}ms (nearest 60 Hz sample at or before each frame; no interpolation)"
     )
+    return stats
+
+
+def main(config: Config) -> None:
+    """Generate, atomically publish, and replace both ultrawide signal layers."""
+    started_at: float = time.perf_counter()
+    if not torch.cuda.is_available():
+        raise SystemExit("ultrawide signal generation requires CUDA for NVDEC and TensorRT")
+    reader: SegmentReader = SegmentReader.open(config.catalog_url, config.dataset_name, config.video_id)
+    segment_output_dir: Path = config.output_dir / config.video_id
+    depth_rrd_path: Path = segment_output_dir / f"{ULTRAWIDE_DEPTH_LAYER}.rrd"
+    normals_rrd_path: Path = segment_output_dir / f"{ULTRAWIDE_NORMALS_LAYER}.rrd"
+    stats: SignalStats = write_layers(reader, None, depth_rrd_path, normals_rrd_path, device=torch.device("cuda"))
+    register_layer(reader.dataset, depth_rrd_path, ULTRAWIDE_DEPTH_LAYER)
+    register_layer(reader.dataset, normals_rrd_path, ULTRAWIDE_NORMALS_LAYER)
+
+    coverage_mean: float = float(np.mean(stats.coverage_fraction_n))
+    coverage_min: float = float(np.min(stats.coverage_fraction_n))
+    coverage_max: float = float(np.max(stats.coverage_fraction_n))
+    wall_seconds: float = time.perf_counter() - started_at
     print(
         f"{ULTRAWIDE_DEPTH_LAYER}: {stats.frame_count} frames registered from {depth_rrd_path}; "
         f"valid-depth coverage mean={coverage_mean:.6f} min={coverage_min:.6f} max={coverage_max:.6f}"

@@ -81,6 +81,8 @@ class SegmentReader:
     """Lazily cached segment-table row."""
     _videos: dict[str, CatalogVideoReader] = field(default_factory=dict, init=False, repr=False)
     """Bounded compressed packet caches shared by scoring and sparse inference."""
+    _frames: dict[str, list[UInt8[Tensor, "h w 3"]]] = field(default_factory=dict, init=False, repr=False)
+    """Complete short streams retained on device between selection and inference."""
 
     @classmethod
     def open(
@@ -174,28 +176,35 @@ class SegmentReader:
         self.row()
         return self.dataset.filter_segments(self.video_id)
 
-    def chosen_table(self, chosen_column: str, columns: tuple[str, ...]) -> pa.Table:
+    def chosen_table(self, chosen_column: str, columns: tuple[str, ...], *, timestamps: TimedeltaNs | None = None) -> pa.Table:
         """Read chosen timestamps and requested latest-at columns in time order.
 
         Args:
             chosen_column: Sparse component whose non-null rows define selection.
             columns: Components to join at each chosen timestamp.
+            timestamps: Fresh selection from this process, before catalog registration.
 
         Returns:
             Non-empty Arrow table containing ``time`` and ``columns``.
         """
         segment_view: DatasetSelection = self.segment_view()
         available_columns: set[str] = set(segment_view.arrow_schema().names)
-        missing_columns: list[str] = [name for name in (chosen_column, *columns) if name not in available_columns]
+        required: tuple[str, ...] = (chosen_column, *columns) if timestamps is None else columns
+        missing_columns: list[str] = [name for name in required if name not in available_columns]
         if missing_columns:
             raise SystemExit(f"segment {self.video_id} is missing required chosen-frame columns: {missing_columns}")
-        table: pa.Table = (
-            segment_view.reader(index=TIMELINE, fill_latest_at=True)
-            .filter(col(f'"{chosen_column}"').is_not_null())
-            .select(TIMELINE, *columns)
-            .sort(TIMELINE)
-            .to_arrow_table()
-        )
+        entities: list[str] = sorted({name.partition(":")[0] for name in required})
+        selection: DatasetSelection = segment_view.filter_contents(entities)
+        query: DataFrame
+        if timestamps is None:
+            query = selection.reader(index=TIMELINE, fill_latest_at=True).filter(col(f'"{chosen_column}"').is_not_null())
+        else:
+            query = selection.reader(
+                index=TIMELINE, fill_latest_at=True, using_index_values={self.video_id: pa.array(timestamps.view(np.int64))}
+            )
+        table: pa.Table = query.select(TIMELINE, *columns).sort(TIMELINE).to_arrow_table()
+        if timestamps is not None and not np.array_equal(table_timestamps(table), timestamps):
+            raise RuntimeError(f"segment {self.video_id} calibration rows do not match the chosen packet timestamps")
         if table.num_rows == 0:
             raise SystemExit(f"segment {self.video_id} selection {chosen_column!r} contains no rows")
         return table
@@ -236,7 +245,7 @@ class SegmentReader:
         return self._videos[entity_path]
 
     def decode_batches(
-        self, entity_path: str, timestamps: TimedeltaNs, *, device: torch.device, batch_size: int
+        self, entity_path: str, timestamps: TimedeltaNs, *, device: torch.device, batch_size: int, cache_dense: bool = False
     ) -> Iterator[UInt8[Tensor, "b h w 3"]]:
         """Prefetch exact uint8 RGB batches while the consumer processes the preceding batch."""
         if batch_size < 1:
@@ -248,8 +257,21 @@ class SegmentReader:
         if len(np.unique(indices)) != len(indices):
             raise RuntimeError(f"requested {entity_path} timestamps do not map one-to-one onto video packets")
         chunks: list[list[int]] = [indices[start : start + batch_size].tolist() for start in range(0, len(indices), batch_size)]
+        cached: list[UInt8[Tensor, "h w 3"]] | None = self._frames.get(entity_path)
+        if cached is not None:
+            for chunk in chunks:
+                yield torch.stack([cached[index] for index in chunk]).to(device=device)
+            return
+
+        # The full ultrawide stream usually fits in 1 GiB. Longer streams reuse only compressed packets.
+        retain: bool = cache_dense and np.array_equal(timestamps, video.streams[0].times)
+        dense: list[UInt8[Tensor, "h w 3"]] = []
         for (frames,) in PrefetchedChunks(video, chunks, str(device)):
+            if retain and frames[0].nbytes * len(indices) <= 1 << 30:
+                dense.extend(frames.unbind())
             yield frames
+        if len(dense) == len(indices):
+            self._frames[entity_path] = dense
 
     def decode_frames(
         self,
