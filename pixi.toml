@@ -990,6 +990,58 @@ onnx = "*"
 PACKAGE_DIR = "packages/trtkit"
 
 # ═══════════════════════════════════════════════════════════════════════════
+# k1-stereo — Booster K1 stereo depth (QCS8550 Hexagon HTP v73 + calibration/eval)
+# ═══════════════════════════════════════════════════════════════════════════
+[feature.k1-stereo]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.k1-stereo.dependencies]
+python = "3.12.*"
+tyro = ">=0.9.1,<0.10"
+# Runtime host tests (runtime/k1_stereo_qnn): make and jq drive them; the host C++ compiler comes from cuda.
+make = "*"
+jq = "*"
+
+# The x86 QNN SDK libraries the host runtime tests load need libc++ and libc++abi.
+[feature.k1-stereo.target.linux-64.dependencies]
+libcxx = "*"
+libcxxabi = "*"
+
+[feature.k1-stereo.pypi-dependencies]
+k1-stereo = { path = "packages/k1-stereo", editable = true }
+
+[feature.k1-stereo.activation.env]
+PACKAGE_DIR = "packages/k1-stereo"
+PYREFLY_TARGET = "k1_stereo tools tests"
+
+# The Qualcomm QNN SDK is licensed and external: these tasks need QNN_SDK_ROOT set to its root.
+[feature.k1-stereo.tasks.k1-stereo-runtime-test]
+cmd = "make test"
+cwd = "packages/k1-stereo/runtime/k1_stereo_qnn"
+description = "Build and run the K1 runtime host unit and QNN CPU chain tests (needs QNN_SDK_ROOT and the NAS K1 clips)"
+
+[feature.k1-stereo.tasks.k1-stereo-runtime-integration]
+cmd = "make integration"
+cwd = "packages/k1-stereo/runtime/k1_stereo_qnn"
+description = "Run the K1 runtime QNN CPU engine and serial/pipeline replay tests (needs QNN_SDK_ROOT and the NAS K1 clips)"
+
+# Cross toolchain for the on-robot runner in its own environment: the conda cross compiler's activation
+# sets CXX for aarch64, which would break host builds in k1-stereo-dev.
+[feature.k1-stereo-cross]
+platforms = ["linux-64"]
+
+[feature.k1-stereo-cross.dependencies]
+gxx_linux-aarch64 = "*"
+make = "*"
+binutils = "*"
+file = "*"
+
+[feature.k1-stereo-cross.tasks.k1-stereo-runtime-build]
+cmd = "make k1_stereo_qnn verify"
+cwd = "packages/k1-stereo/runtime/k1_stereo_qnn"
+description = "Cross-compile the aarch64 K1 runner and check its ELF (GLIBC <= 2.34, build id, no RPATH); needs QNN_SDK_ROOT"
+
+# ═══════════════════════════════════════════════════════════════════════════
 # posekit
 # ═══════════════════════════════════════════════════════════════════════════
 [feature.posekit]
@@ -5378,3 +5430,17 @@ mvs-dev = { features = [
     "torchcodec",
     "ffmpeg",
 ], solve-group = "mvs", no-default-feature = true }
+k1-stereo = { features = [
+    "common",
+    "cuda",
+    "k1-stereo",
+    "ffmpeg",
+], solve-group = "k1-stereo", no-default-feature = true }
+k1-stereo-dev = { features = [
+    "common",
+    "cuda",
+    "k1-stereo",
+    "dev",
+    "ffmpeg",
+], solve-group = "k1-stereo", no-default-feature = true }
+k1-stereo-cross = { features = ["k1-stereo-cross", "ffmpeg"], no-default-feature = true }

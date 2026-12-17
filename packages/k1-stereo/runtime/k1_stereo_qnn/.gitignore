@@ -1,0 +1,11 @@
+/k1_stereo_qnn
+/runner-host
+/runner.o
+/runner.specs
+/test_k1_stereo_qnn
+/test_engine
+/test_graph.so
+/test-arm
+/test_chain
+/test_prompt.so
+/test_coarse.so

@@ -1,0 +1,242 @@
+#include "profile.hpp"
+#include "prompt.hpp"
+#include "options.hpp"
+#include "pixels.hpp"
+
+#include <cassert>
+#include <cstdio>
+
+static void pack(void *d, Layout l, Codec c, const Resize &r, const uint8_t *src, bool color, Norm n) {
+    Packer(l, c, r, n).pack(d, src, color);
+}
+int main(int argc, char **argv) {
+    assert(argc == 3 && "usage: test_k1_stereo_qnn K1_CLIP X5_CAPTURE");
+    {
+        Profile profile;
+        for (int i = 0; i < 40; ++i)
+            profile.ops.push_back({"node\"\\\n", double(i), 1});
+        std::string json = profile.json();
+        assert(std::count(json.begin(), json.end(), '{') == 31);
+        assert(json.find(R"("identifier":"node\"\\\u000a")") != std::string::npos);
+        size_t pos = 0;
+        for (int i = 39; i >= 10; --i) {
+            pos = json.find("\"value_us\":" + std::to_string(i) + ",", pos);
+            assert(pos != std::string::npos);
+        }
+        puts("PASS profile JSON escaping and top 30 in descending order");
+    }
+    {
+        std::vector<float> values(256 * 192, 0);
+        for (int i = 0; i <= 100; ++i)
+            values[i] = 1.f + i * .05f;
+        values[101] = NAN;
+        values[102] = .15f;
+        values[103] = 10.f;
+        Codec q{QNN_DATATYPE_UFIXED_POINT_8, 1.f / 255};
+        Bytes packed(values.size());
+        Prompt prompt(256, 192);
+        auto range = prompt.pack(values, q, packed);
+        assert(std::abs(range.low - 1.1f) < 1e-5 && std::abs(range.high - 5.9f) < 1e-5);
+        assert(!packed[0] && packed[100] == 255 && !packed[101] && !packed[103]);
+        for (int i = 2; i <= 98; ++i)
+            assert(std::abs(range.metric(q.decode(packed[i])) - values[i]) < .01f);
+        values.assign(values.size(), 3);
+        assert(prompt.pack(values, q, packed).metric(.5f) == 3);
+        values.assign(values.size(), 0);
+        assert(prompt.pack(values, q, packed).metric(.5f) == 0);
+        puts("PASS prompt p2/p98, quantized metric round trip, constant and invalid frames");
+    }
+    for (std::string name : {"burst", "high", "balanced", "power_saver", "invalid"}) {
+        std::string args[] = {"runner",    "replay", "--clip",       "test",  "--backend",      "htp",
+                              "--context", "ctx",    "--target-fps", "59.94", "--perf-profile", name};
+        char *cargv[12];
+        for (int i = 0; i < 12; ++i)
+            cargv[i] = args[i].data();
+        assert(Options(8, cargv).perf == "burst");
+        try {
+            Options opt(12, cargv);
+            assert(name != "invalid" && opt.targetFps == 59.94);
+            auto d = powerConfig(opt.perf, 17).dcvsV3Config;
+            assert(d.contextId == 17 && d.setDcvsEnable && d.setBusParams && d.setCoreParams);
+            assert(d.dcvsEnable == (name == "balanced" || name == "power_saver"));
+            auto corner = name == "burst"      ? DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER
+                          : name == "high"     ? DCVS_VOLTAGE_VCORNER_TURBO
+                          : name == "balanced" ? DCVS_VOLTAGE_VCORNER_NOM
+                                               : DCVS_VOLTAGE_VCORNER_SVS;
+            assert(d.coreVoltageCornerTarget == corner && d.busVoltageCornerMax == corner);
+            assert(d.powerMode == (name == "balanced" ? QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN
+                                   : name == "power_saver"
+                                       ? QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE
+                                       : QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE));
+        } catch (const std::runtime_error &) {
+            assert(name == "invalid");
+        }
+    }
+    puts("PASS power profile parsing, DCVS modes and voltage corners, fractional FPS");
+    Clip clip(argv[1]);
+    auto check = [](Calib c) {
+        assert(c.w == 544 && c.h == 448 && std::abs(c.fx - 207.543) < .0001 &&
+               std::abs(c.baseline - .069824) < .000001);
+    };
+    check(clip.c);
+    Pair p(clip.c.pixels());
+    uint64_t last = 0;
+    for (int i = 0; i < 5; i++) {
+        assert(clip.next(p) && p.timestamp > last && p.eye[0] != p.eye[1]);
+        last = p.timestamp;
+    }
+    puts("PASS K1CLIP01 first 5 pairs, 544x448 fx=207.543 B=0.069824");
+    std::ifstream capture(argv[2], std::ios::binary);
+    assert(capture && "cannot open X5_CAPTURE");
+    auto read = [&](uint8_t *b, int n) { assert(capture.read((char *)b, n)); };
+    uint8_t head[8];
+    read(head, 8);
+    Bytes payload(calib_size(head));
+    read(payload.data(), payload.size());
+    auto c = parse_calib(payload);
+    check(c);
+    StereoPairer queue(c);
+    Pair pair(queue.size);
+    int pairs = 0;
+    last = 0;
+    for (int i = 0; i < 40; i++) {
+        uint8_t b[25];
+        read(b, 25);
+        FrameHeader h(b, c);
+        if (!i) {
+            assert(h.channel == 0 && h.id == 0xc2216 && h.timestamp == 0x18f14e200170cb93ULL);
+        }
+        read(queue.packet.data(), h.length);
+        if (queue.push(h, pair)) {
+            assert(pair.timestamp > last && pair.eye[0] != pair.eye[1]);
+            last = pair.timestamp;
+            pairs++;
+        }
+    }
+    assert(pairs == 6 && capture.peek() == EOF);
+    puts("PASS CalibPayload, 40 X5 packets, 6 stereo pairs within 2 ms");
+    auto red = rgb(Bytes{81, 81, 81, 81, 90, 240}.data(), 2, 2, 0, 0);
+    assert(red[0] >= 254 && red[1] == 0 && red[2] == 0);
+    Bytes y{0, 40, 80, 120};
+    Resize resize({2, 2, 1, 1}, 3, 3);
+    assert(resize.sample(y.data(), 1, 1, false)[0] == 60);
+    assert(resize.sample(y.data(), 0, 0, false)[0] == 0);
+    assert(resize.sample(y.data(), 2, 2, false)[0] == 120);
+    puts("PASS NV12 RGB and bilinear resize");
+    for (auto type : {QNN_DATATYPE_UFIXED_POINT_8, QNN_DATATYPE_UFIXED_POINT_16, QNN_DATATYPE_SFIXED_POINT_8,
+                      QNN_DATATYPE_SFIXED_POINT_16, QNN_DATATYPE_FLOAT_16, QNN_DATATYPE_FLOAT_32}) {
+        Codec codec{type, .25f, -3};
+        assert(codec.decode(codec.encode(4.25f)) == 4.25f);
+    }
+    Codec u8{QNN_DATATYPE_UFIXED_POINT_8, .25f, -3};
+    assert(u8.encode(4.25f) == 20 && u8.encode(1000) == 255 && u8.encode(-4) == 0);
+    Codec f16{QNN_DATATYPE_FLOAT_16};
+    assert(f16.encode(1) == 0x3c00);
+    for (bool planar : {true, false}) {
+        uint32_t dims[] = {1, planar ? 3u : 2u, 2, planar ? 2u : 3u};
+        Layout layout(dims, 4);
+        float data[12] = {};
+        pack(data, layout, {QNN_DATATYPE_FLOAT_32}, Resize({2, 2, 1, 1}, 2, 2), y.data(), false, Norm::Unit);
+        assert(data[planar ? 5 : 4] == 40.f / 255 && data[planar ? 11 : 9] == 120.f / 255);
+    }
+    Calib camera{544, 448, 200, .07};
+    assert(metric(2, camera, 272, false) == 3.5f && metric(.5, camera, 544, false) == 0 &&
+           metric(2, camera, 272, true) == 2);
+    puts("PASS u8/u16/i8/i16/f16/f32, NCHW/NHWC, scaled disparity and depth");
+    uint32_t dims[] = {1, 2, 2, 3};
+    uint8_t raw[12] = {};
+    pack(raw, Layout(dims, 4), {QNN_DATATYPE_UFIXED_POINT_8}, Resize({2, 2, 1, 1}, 2, 2), y.data(), false,
+         Norm::Raw);
+    for (int i = 0; i < 12; i++) {
+        assert(raw[i] == y[i / 3]);
+    }
+    float normalized[12] = {};
+    pack(normalized, Layout(dims, 4), {QNN_DATATYPE_FLOAT_32}, Resize({2, 2, 1, 1}, 2, 2), y.data(), false,
+         Norm::ImageNet);
+    assert(std::abs(normalized[0] + 2.117904f) < 1e-5 && std::abs(normalized[2] + 1.8044444f) < 1e-5);
+    Bytes nv12{81, 81, 81, 81, 90, 240};
+    pack(raw, Layout(dims, 4), {QNN_DATATYPE_UFIXED_POINT_8}, Resize({2, 2, 1, 1}, 2, 2), nv12.data(), true,
+         Norm::Raw);
+    for (int i = 0; i < 12; i += 3) {
+        assert(raw[i] >= 254 && raw[i + 1] == 0 && raw[i + 2] == 0);
+    }
+    puts("PASS raw255 luma replication and ImageNet channels");
+    // The original scalar interpolation retains fractional pixels until encoding.
+    Bytes scene(c.pixels() * 3 / 2);
+    uint32_t state = 7;
+    for (auto &b : scene) {
+        state = 1664525 * state + 1013904223;
+        b = state >> 24;
+    }
+    for (int w : {544, 384}) {
+        int h = w == 544 ? 448 : 320;
+        uint32_t shape[] = {1, unsigned(h), unsigned(w), 3};
+        Resize r(c, w, h);
+        for (bool color : {false, true}) {
+            for (Codec codec :
+                 {Codec{QNN_DATATYPE_UFIXED_POINT_8}, Codec{QNN_DATATYPE_UFIXED_POINT_16, 0.00389105f},
+                  Codec{QNN_DATATYPE_FLOAT_16}, Codec{QNN_DATATYPE_FLOAT_32}}) {
+                Bytes out(w * h * 3 * codec.bytes());
+                Packer packer(Layout(shape, 4), codec, r, Norm::Raw);
+                packer.pack(out.data(), scene.data(), color);
+                for (int j = 0; j < h; j++) {
+                    for (int i = 0; i < w; i++) {
+                        auto ref = r.sample(scene.data(), i, j, color);
+                        for (int k = 0; k < 3; k++) {
+                            uint32_t actual = 0;
+                            memcpy(&actual, out.data() + ((j * w + i) * 3 + k) * codec.bytes(),
+                                   codec.bytes());
+                            auto target = codec.encode(ref[k]);
+                            if (codec.type == QNN_DATATYPE_FLOAT_16 || codec.type == QNN_DATATYPE_FLOAT_32) {
+                                assert(actual == target);
+                            } else {
+                                assert(std::abs(int64_t(actual) - target) <= 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    puts("PASS scalar comparison, luma/NV12 x 544x448/384x320 x u8/u16/f16/f32");
+    auto checkBytes = [&](int w, int h, Codec codec, bool color, Norm norm = Norm::Raw) {
+        uint32_t shape[] = {1, unsigned(h), unsigned(w), 3};
+        Resize r(c, w, h);
+        Packer packer(Layout(shape, 4), codec, r, norm);
+        Bytes out(3 * w * h);
+        packer.pack(out.data(), scene.data(), color);
+        int worst = 0;
+        for (int j = 0; j < h; j++) {
+            for (int i = 0; i < w; i++) {
+                auto ref = r.sample(scene.data(), i, j, color);
+                for (int k = 0; k < 3; k++) {
+                    int actual = out[3 * (j * w + i) + k];
+                    int expected = codec.encode(packer.normalize(ref[k], k));
+                    if (codec.type == QNN_DATATYPE_SFIXED_POINT_8) {
+                        actual = int8_t(actual);
+                        expected = int8_t(expected);
+                    }
+                    worst = std::max(worst, std::abs(actual - expected));
+                }
+            }
+        }
+        return worst;
+    };
+    assert(checkBytes(544, 448, {QNN_DATATYPE_UFIXED_POINT_8, .998047f}, true) == 0);
+    assert(checkBytes(544, 448, {QNN_DATATYPE_UFIXED_POINT_8, .99f, -2}, true) == 0);
+    assert(checkBytes(544, 448, {QNN_DATATYPE_SFIXED_POINT_8, .03f, 4}, true, Norm::ImageNet) == 0);
+    for (auto norm : {Norm::ImageNet, Norm::Unit}) {
+        assert(checkBytes(544, 448, {QNN_DATATYPE_UFIXED_POINT_8, .0185f, -113}, false, norm) == 0);
+        assert(checkBytes(544, 448, {QNN_DATATYPE_SFIXED_POINT_8, .0185f, 15}, false, norm) == 0);
+        assert(checkBytes(544, 448, {QNN_DATATYPE_UFIXED_POINT_8, 1.f / 255}, false, norm) == 0);
+    }
+    puts("PASS exact native 544x448 luma RGB parity, ImageNet/unit01 x U8/S8");
+    for (bool color : {false, true}) {
+        assert(checkBytes(448, 352, {QNN_DATATYPE_UFIXED_POINT_8, .998055f}, color) <= 1);
+        assert(checkBytes(448, 352, {QNN_DATATYPE_SFIXED_POINT_8, .998055f, 128}, color) <= 1);
+        assert(checkBytes(448, 352, {QNN_DATATYPE_UFIXED_POINT_8}, color) == 0);
+        assert(checkBytes(451, 353, {QNN_DATATYPE_SFIXED_POINT_8, .03f, 4}, color, Norm::ImageNet) <= 1);
+        assert(checkBytes(451, 353, {QNN_DATATYPE_UFIXED_POINT_8, .004f, -5}, color, Norm::Unit) <= 1);
+    }
+    puts("PASS byte scalar parity, NV12 544x448 scale 0.998047 and resized luma/NV12 448x352 scale 0.998055");
+}

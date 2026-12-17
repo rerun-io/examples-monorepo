@@ -1,0 +1,165 @@
+# K1 QNN stereo runner
+
+Build and test through the pixi tasks from the repository root. The Qualcomm
+QNN SDK (2.28) is licensed and external, so first point `QNN_SDK_ROOT` at its
+root (the directory with `include/` and `lib/x86_64-linux-clang/`):
+
+```sh
+export QNN_SDK_ROOT=/path/to/qnn-sdk
+pixi run -e k1-stereo-dev k1-stereo-runtime-test         # host unit + QNN CPU chain tests
+pixi run -e k1-stereo-dev k1-stereo-runtime-integration  # QNN CPU engine + serial/pipeline replay
+pixi run -e k1-stereo-cross k1-stereo-runtime-build      # aarch64 K1 runner + ELF checks
+```
+
+The cross build uses the conda `gxx_linux-aarch64` toolchain, links GCC, OpenMP
+and C++ runtimes statically, and the verify step rejects GLIBC requirements
+above 2.34. The runner loads the QNN 2.28 libraries at run time: put the target
+SDK libraries on the dynamic loader path and configure the DSP search path for
+the v73 skel before running on hardware.
+
+`k1-stereo-runtime-test` runs the scalar tests and two QNN CPU graphs with a
+generated clip; the fixture uses `--refine-model-lib` to load a generated
+refinement graph. The unit suite also reads two shared K1 recordings on the
+NAS (`K1_CLIP`, `X5_CAPTURE` in the Makefile; override them for other copies).
+The x86 SDK libraries need libc++ and libc++abi, which the k1-stereo feature
+installs. `k1-stereo-runtime-integration` builds a host runner, checks all
+pixels on nine clip frames with a real QNN CPU subtraction graph and compares
+all 13 dumped maps and headers from serial and pipelined replay. The test graph
+only checks data flow.
+
+Run the same scalar comparisons against the ARM NEON paths on the server with
+`make test-arm` followed by
+`OMP_NUM_THREADS=2 qemu-aarch64 ./test-arm`.
+Emulation checks values only. Measure latency on hardware.
+
+## Examples
+
+```sh
+./k1_stereo_qnn replay --backend htp --context stereo.htp_ctx.bin \
+  --clip daytime_k1.clip --warmup 10 --max-frames 668 --threads 2 --pipeline \
+  --input-norm raw255 --output-mode disparity --cpus 0,1,2 \
+  --dump-dir maps --dump-frames 0,50,100,150,200,250,300,400,500,600 --json-out stats.json
+
+./k1_stereo_qnn live --backend gpu --model-lib ./libstereo.so \
+  --x5 192.168.127.10:7654 --duration 15 --pipeline --tee-listen 127.0.0.1:7655
+```
+
+Select htp, gpu or cpu and exactly one serialized context or generated model
+library. Use a single graph with two dense inputs and one single-channel output.
+Batch size is one. For ambiguous names, input zero is left. Check the tensor
+order and encodings on stderr. Fixed-point I/O needs per-tensor scale and offset.
+
+Inputs default to raw255. Other choices are unit01 and imagenet. Replay
+replicates luma. Live RGB uses BT.601 limited range unless --luma-only is set.
+Disparity is in output pixels. Values at or below 0.5 produce invalid depth
+(zero). Use --output-mode depth for metre outputs. Dumps are row-major
+little-endian float32 metres in depth_f0000.f32 and subsequent files. The
+header.json file lists actual indices and the focal length in output pixels.
+Affinity defaults to 0,1,2. Cores 4 and 5 require --allow-reserved-cpus.
+The thread count controls OpenMP preprocessing and depth conversion.
+
+The packer checks all byte encodings at startup. It copies unscaled RGB rows
+directly if every input byte maps to itself. Other full-size inputs use
+lookup tables. Resizing keeps fractional samples until the final encode
+for every tensor type, including signed and unsigned bytes.
+The ARM path uses NEON for BT.601 conversion, interpolation and RGB stores.
+
+## HTP power and profiling
+
+Both contexts share the backend, device and power vote. SDK 2.28 exposes
+the following DCVS V3 settings. Firmware controls the actual clocks.
+
+| --perf-profile | DCVS | Mode | Bus and core |
+| --- | --- | --- | --- |
+| burst (default) | off | PERFORMANCE_MODE | fixed MAX |
+| high | off | PERFORMANCE_MODE | fixed TURBO |
+| balanced | on | ADJUST_UP_DOWN | MIN to NOM |
+| power_saver | on | POWER_SAVER_MODE | MIN to SVS |
+
+Fixed profiles request 40 microseconds sleep latency. Dynamic profiles
+use the upper corner as the target. In replay, `--target-fps 60` sets a
+minimum frame period. The default of zero leaves replay unthrottled.
+Pacing waits count toward wall time and FPS. The pipeline finishes ready
+outputs during the wait and can overlap work if execution exceeds the period.
+
+Use `--profile-json ops.json` to profile the first measured frame after replay
+warmup (frame 0 after rewind, or the first processed live pair). The file
+contains the profile level and up to 30 slowest node events across both stages,
+in descending order. Each entry includes identifier, stage, numeric QNN type
+(404), unit (1) and value_us. Only microsecond node events qualify. A backend
+that only exposes BASIC or cycle counters may yield an empty ops list.
+If the backend rejects DETAILED profiling (including QNN status 6006),
+the runner releases the handle and tries BASIC. If BASIC also fails, the
+runner warns and executes without profiling. The JSON level reports the
+last level reached, including disabled. Earlier stages retain their events.
+An event query failure after a successful execution never repeats inference.
+Profile creation, retries, event collection and writing count toward measured inference
+and wall time. Omit the flag for throughput measurements.
+
+## Prompted metric depth
+
+```sh
+./k1_stereo_qnn replay --backend htp --clip daytime_k1.clip \
+  --context coarse.htp_ctx.bin --output-mode disparity \
+  --refine-context zipdepth_prompt.htp_ctx.bin --refine-input-norm raw255 \
+  --perf-profile balanced --target-fps 60 --pipeline --dump-dir maps
+```
+
+Set --output-mode depth if the coarse graph emits metres. The refiner
+takes left RGB followed by a 256×192 single-channel prompt. Set
+--refine-input-norm independently of --input-norm using the same choices
+(default raw255). Replay has only luma, replicated into RGB. For standalone
+use, pass the prompt graph as --context and supply --prompt-file with one
+row-major 256×192 little-endian float32 map in metres, reused across frames.
+
+The bridge resizes coarse depth by nearest pixel center and takes linearly
+interpolated p2 and p98 of samples strictly between 0.15 and 10 metres.
+It clips the normalized values to [0,1], maps invalid values to zero and
+encodes the prompt using the tensor scale and offset. The final map is
+output × (p98 − p2) + p2. An empty range yields zeros and a constant
+range yields that depth. Dumps and statistics use the final resolution
+(544×448 for ZipDepthPrompt). Prompted depth statistics use float bins
+because the metric range can change every frame.
+
+For ZipDepthPrompt exports that return raw logits, use
+`--output-mode logits_sigmoid` standalone or `--refine-output-mode logits_sigmoid`
+in a chain. The latter preserves the coarse depth or disparity selection.
+The runner applies sigmoid before metric scaling. It precomputes sigmoid
+in the output lookup table for 8-bit and 16-bit encodings and evaluates it
+per pixel for float32. Leave these flags off for models with an in-graph sigmoid.
+
+Both image packing steps count toward pre_p50_ms. Stage times
+(stage1_p50_ms and stage2_p50_ms) cover the two graph calls. The bridge
+time (bridge_p50_ms) includes coarse decoding through prompt encoding.
+Inference includes both stages and the bridge. Final metric conversion
+counts toward postprocessing. Total time includes the complete frame.
+
+## Timing and counts
+
+Serial execution remains the default. With `--pipeline`, one worker executes
+QNN while the main thread finishes the previous output and packs the next
+pair. Two sets of QNN buffers alternate. Wall time includes filling and
+draining the pipeline. FPS is measured frames divided by wall seconds.
+Total latency includes all queue waits after frame start, so its reciprocal
+does not measure pipelined throughput.
+
+Replay rewinds after warmup. Frame zero is always the first camera record.
+Preprocessing includes clip and IMU reads. Inference times synchronous graph
+execution. Postprocessing includes depth conversion, statistics collection
+and requested map writes. Wall time spans the loop including bookkeeping.
+JSON formatting and header writing follow the loop. The median uses valid
+pixels from all measured frames, with exact bins for 8/16-bit tensors and
+12 retained mantissa bits for float32. Maps always retain float32 precision.
+
+Live starts timing after calibration and buffer setup. A reader matches frames
+within 2 ms. Serial mode replaces stale queued pairs. Pipeline mode waits
+for a free slot and processes every matched pair. If processing falls behind,
+TCP backpressure can increase camera latency. Dropped counts cover matched pairs
+that did not run. Unpaired packets do not count. Wall time includes capture,
+tee and queue drain. Total latency starts when the second packet of the pair arrives, before
+tee forwarding. Replay total latency starts before the clip read. Camera-to-depth latency
+runs from the midpoint of the two hardware stamps through depth conversion.
+For unsynchronized clocks, camera_clock_estimated is true and the estimate
+uses a rolling minimum offset and the X5 reference's assumed 4 ms pipeline.
+The loopback tee sends calibration and complete packets from client attachment.
+A slow client can delay capture. A stalled or disconnected tee fails the run.
