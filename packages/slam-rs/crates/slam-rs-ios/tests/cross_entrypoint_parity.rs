@@ -19,6 +19,8 @@ use slam_rs::lie::{Se3, So3};
 use slam_rs::live::{GuardedVio, ImuQueue, Step};
 use slam_rs::replay::{PixelSource, ReplayInput, load_clip, trajectory_csv};
 use slam_rs::{Backend, ImageView, Vio};
+#[cfg(feature = "catalog")]
+use slam_rs::pose_from_xyzw;
 use slam_rs_ios::{Progress, ReplayRequest, run_request};
 
 /// Minimal pinhole stereo config (backend off, synchronous CPU) shared across entry points.
@@ -786,6 +788,120 @@ mod rrd_parity {
             assert_eq!(t_a, t_b);
             let err = (p_a - p_b).norm();
             assert!(err < 1e-4, "analytic live vs RRD diverged by {err} m at {t_a}");
+        }
+    }
+
+    #[test]
+    fn synthetic_lying_to_standing_cli_ios_and_live_are_bit_identical() {
+        use slam_rs::replay::lying_fixture::{
+            LyingToStandingMode, aligned_ate_4dof, lying_to_standing_fixture,
+        };
+
+        for (tag, mode) in [
+            ("lying_shock", LyingToStandingMode::TexturedFloorWithShock),
+            ("lying_smooth", LyingToStandingMode::SmoothTracked),
+        ] {
+            let dir = TempDir::new(tag);
+            let fixture = lying_to_standing_fixture(mode);
+            let meta = fixture.meta;
+            let mut cfg = fixture.config.clone();
+            cfg.backend_enabled = false;
+            let cfg_path = dir.0.join("lying_config.json");
+            std::fs::write(&cfg_path, cfg.to_json_string().unwrap()).unwrap();
+            let rrd_path = dir.0.join(format!("{tag}.rrd"));
+            fixture.to_rrd(&rrd_path).unwrap();
+
+            // Canonical VioConfig InitGate + calm-init + Recovery run identically across CLI,
+            // iOS, and live GuardedVio::for_rig by construction.
+            let (cli_n, cli_csv, cli_vio_csv) = run_cli_csv(
+                tag,
+                &dir.0,
+                &cfg_path,
+                &["--rrd".into(), rrd_path.as_os_str().to_owned()],
+            );
+            assert_eq!(cli_vio_csv, cli_csv, "{tag}: CLI raw vs final mismatch");
+            let (ios_n, ios_csv) = run_ios_csv(
+                tag,
+                &dir.0,
+                &cfg_path,
+                json!({ "rrd": { "paths": [rrd_path] } }),
+            );
+            let (live_n, live_csv) =
+                run_guarded_live_csv(rrd_input(&rrd_path, None, None), cfg.clone());
+            assert_eq!((ios_n, live_n), (cli_n, cli_n), "{tag}: pose count mismatch");
+            assert_eq!(ios_csv, cli_csv, "{tag}: iOS diverged from CLI");
+            assert_eq!(live_csv, cli_csv, "{tag}: GuardedVio live diverged from CLI");
+
+            let rows: Vec<(i64, [f64; 7])> = cli_csv
+                .lines()
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(|l| {
+                    let c: Vec<f64> = l.split(',').map(|s| s.parse().unwrap()).collect();
+                    (c[0] as i64, [c[1], c[2], c[3], c[5], c[6], c[7], c[4]])
+                })
+                .collect();
+            let lying: Vec<_> = rows
+                .iter()
+                .copied()
+                .filter(|&(t, _)| (t - meta.t0_ns) as f64 * 1e-9 < meta.stand_start_s)
+                .collect();
+            let standing: Vec<_> = rows
+                .iter()
+                .copied()
+                .filter(|&(t, _)| (t - meta.t0_ns) as f64 * 1e-9 >= meta.stand_end_s)
+                .collect();
+            assert!(lying.len() >= 15, "{tag}: expected >= 15 lying poses, got {}", lying.len());
+            assert!(
+                standing.len() >= 45,
+                "{tag}: expected >= 45 standing poses, got {}",
+                standing.len()
+            );
+
+            // Check < 1 deg gravity tilt on EVERY lying pose AND EVERY standing pose.
+            for &(t_ns, p) in &lying {
+                let se3 = pose_from_xyzw(&p).unwrap();
+                let world_g = se3.rotation * Vector3::x();
+                let tilt_deg = world_g.angle(&(-Vector3::z())).to_degrees();
+                assert!(
+                    tilt_deg < 1.0,
+                    "{tag}: lying gravity tilt {tilt_deg:.3} deg at t={:.2}s",
+                    (t_ns - meta.t0_ns) as f64 * 1e-9
+                );
+            }
+            for &(t_ns, p) in &standing {
+                let se3 = pose_from_xyzw(&p).unwrap();
+                let up = se3.rotation * Vector3::z();
+                let tilt_deg = up.z.clamp(-1.0, 1.0).acos().to_degrees();
+                assert!(
+                    up.z > 0.99985,
+                    "{tag}: standing gravity tilt {tilt_deg:.3} deg at t={:.2}s",
+                    (t_ns - meta.t0_ns) as f64 * 1e-9
+                );
+            }
+
+            // Full standing+walk 4-DoF aligned ATE against ground truth (< 0.03 m).
+            let est: Vec<Vector3<f64>> = standing
+                .iter()
+                .map(|(_, p)| pose_from_xyzw(p).unwrap().translation)
+                .collect();
+            let gt: Vec<Vector3<f64>> = standing
+                .iter()
+                .map(|&(t, _)| meta.ground_truth_pose(t).translation)
+                .collect();
+            let ate = aligned_ate_4dof(&est, &gt);
+            assert!(ate < 0.03, "{tag}: standing+walk 4-DoF ATE too high: {ate:.4} m");
+
+            // SmoothTracked tracks continuously without resetting and recovers the real 0.25 m rise.
+            if mode == LyingToStandingMode::SmoothTracked {
+                let z_lie = pose_from_xyzw(&lying.last().unwrap().1).unwrap().translation.z;
+                let z_stand = pose_from_xyzw(&standing[0].1).unwrap().translation.z;
+                let rise_est = z_stand - z_lie;
+                let rise_true = meta.z_stand - meta.z_lie;
+                assert!(
+                    (rise_est - rise_true).abs() < 0.04,
+                    "{tag}: vertical rise est={rise_est:.4} m vs true={rise_true:.4} m"
+                );
+            }
         }
     }
 
