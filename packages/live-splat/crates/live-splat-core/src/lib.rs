@@ -7,6 +7,7 @@ pub mod exoego;
 pub mod fast_schedule;
 pub mod fast_train;
 pub mod frame;
+pub mod gauss_surf_publish;
 pub mod incremental;
 mod incremental_ops;
 mod incremental_types;

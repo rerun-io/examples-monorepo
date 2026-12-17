@@ -26,7 +26,6 @@ from gauss_surf.train_gsplat.core import (
     positive_neighbor_distances,
     save_checkpoint,
 )
-from gauss_surf.train_gsplat.publish import metric_splats_from_live, quantize_depth_m_to_mm, quantize_normal_to_uint8
 from gauss_surf.train_gsplat.renderer import fill_depth_holes, render_splats, render_splats_two_call
 from gauss_surf.train_gsplat.trainer import camera_sample_indices, metric_training_constants, read_metric_seed, select_training_renderer
 
@@ -250,43 +249,6 @@ def test_auxiliary_center_depth_fills_zero_alpha_holes_with_detached_maximum() -
 
     assert torch.equal(filled, torch.tensor([[[1.0], [4.0]], [[3.0], [4.0]]]))
     assert torch.equal(depth.grad, torch.tensor([[[1.0], [0.0]], [[1.0], [0.0]]]))
-
-
-def test_publish_quantization_matches_depth_and_normal_storage_contracts() -> None:
-    """GPU-side product quantization preserves sentinels, rounding, and saturation."""
-    depth_m_hw: torch.Tensor = torch.tensor(
-        [[float("nan"), -1.0, 0.0, 1.2344, 1.2346, 70.0]], dtype=torch.float32
-    )
-    normals_hw3: torch.Tensor = torch.tensor(
-        [[[-1.0, -1.0 / 255.0, 0.0], [3.0 / 255.0, 1.0, 0.0]]], dtype=torch.float32
-    )
-
-    depth_mm_hw: torch.Tensor = quantize_depth_m_to_mm(depth_m_hw)
-    normal_rgb_hw3: torch.Tensor = quantize_normal_to_uint8(normals_hw3)
-
-    assert depth_mm_hw.dtype == torch.uint16
-    assert torch.equal(depth_mm_hw, torch.tensor([[0, 0, 0, 1234, 1235, 65535]], dtype=torch.uint16))
-    assert normal_rgb_hw3.dtype == torch.uint8
-    assert torch.equal(normal_rgb_hw3, torch.tensor([[[0, 127, 128], [129, 255, 128]]], dtype=torch.uint8))
-
-
-def test_live_metric_splats_need_no_parent_coordinate_transform() -> None:
-    """In-process splat publication preserves metric centers and natural values."""
-    splats: dict[str, torch.Tensor] = {
-        "means": torch.tensor([[1.0, 2.0, 3.0]]),
-        "scales": torch.log(torch.tensor([[1.0, 2.0, 3.0]])),
-        "quats": torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
-        "opacities": torch.tensor([[0.0]]),
-        "sh0": torch.zeros((1, 1, 3)),
-        "shN": torch.zeros((1, 15, 3)),
-    }
-
-    published = metric_splats_from_live(splats)
-
-    assert np.array_equal(published.centers_n3, np.asarray([[1.0, 2.0, 3.0]], dtype=np.float32))
-    assert np.array_equal(published.scales_n3, np.asarray([[1.0, 2.0, 3.0]], dtype=np.float32))
-    assert np.array_equal(published.quaternions_xyzw_n4, np.asarray([[0.0, 0.0, 0.0, 1.0]], dtype=np.float32))
-    assert np.array_equal(published.colors_rgba_n4, np.asarray([[128, 128, 128, 128]], dtype=np.uint8))
 
 
 @pytest.mark.skipif(

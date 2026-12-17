@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bytemuck.workspace = true
 brush-dataset.workspace = true
 brush-loss.workspace = true
 brush-process.workspace = true
@@ -25,6 +26,8 @@ kornia-staging-3d.workspace = true
 kornia-staging-algebra.workspace = true
 lpips.workspace = true
 rand.workspace = true
+rayon.workspace = true
+tempfile.workspace = true
 rerun = { workspace = true, features = ["sdk", "glam", "image"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -34,4 +37,3 @@ wgpu.workspace = true
 
 [dev-dependencies]
 brush-sort.workspace = true
-bytemuck.workspace = true

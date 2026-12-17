@@ -105,10 +105,10 @@ get no PromptDA layer.
 - **Two-call gsplat training**: 7k iterations with depth, normal-prior,
   normal-consistency, and flatness losses on top of the standard photometric
   term; densification runs on gsplat's `DefaultStrategy` with absgrad.
-- **Fused publication**: after training, one inference-only render pass emits an
-  eight-channel signal image per camera (RGB, depth, normals, alpha) and writes
-  three catalog layers — `splat`, `splat_depth`, `splat_triage` — registered
-  in-process, no intermediate exports.
+- **Rust SOG v2 publication**: after training, the Rust `live-splat gauss-surf-publish`
+  binary renders tangent-plane depth, normals, and ultrawide RGB on GPU, compresses
+  opacity-filtered splats into SOG v2 (`SogSplats3D`), and writes all three catalog
+  layers (`splat`, `splat_depth`, `splat_triage`).
 - **Holdout evaluation**: PSNR/SSIM plus depth-MAE triage against ARKit and
   PromptDA depth on frames the trainer never saw.
 

@@ -29,7 +29,7 @@ from gauss_surf.contracts import (
     WIDE_CHOSEN_SHARPNESS_COLUMN,
     CameraTag,
 )
-from gauss_surf.render_io import RenderCamera, blob_bytes, decode_rgb_image
+from gauss_surf.render_io import blob_bytes, decode_rgb_image
 from gauss_surf.train_gsplat.core import decode_normal_uint8, holdout_hash
 
 WIDE_NORMAL_COLUMN: str = f"/{NORMALS_MOGE}:EncodedImage:blob"
@@ -159,24 +159,6 @@ def _metric_camera(
         K_33=torch.from_numpy(K_33),
         cache_index=cache_index,
         holdout=bool(raw_frame["holdout"]),
-    )
-
-
-def raster_camera_from_render_camera(camera: RenderCamera) -> RasterCamera:
-    """Adapt one metric full-grid camera to the minimal renderer contract."""
-    world_from_camera_44: np.ndarray = np.eye(4, dtype=np.float32)
-    world_from_camera_44[:3] = camera.world_from_camera_34
-    world_from_opencv_44: np.ndarray = world_from_camera_44.copy()
-    world_from_opencv_44[:, 1:3] *= -1.0
-    K_33: np.ndarray = np.asarray(
-        [[camera.fx, 0.0, camera.cx], [0.0, camera.fy, camera.cy], [0.0, 0.0, 1.0]],
-        dtype=np.float32,
-    )
-    return RasterCamera(
-        width=camera.width,
-        height=camera.height,
-        viewmat_44=torch.from_numpy(np.linalg.inv(world_from_opencv_44).astype(np.float32)),
-        K_33=torch.from_numpy(K_33),
     )
 
 
