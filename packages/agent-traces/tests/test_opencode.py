@@ -192,3 +192,96 @@ def test_opencode_metadata_digest_folded_count_and_since_filter(db: OpencodeDb, 
         conn.execute("update session_message set time_created = time_created + 5000 where id = 'ses_main-m1'")
     summary_rebuilt = convert_all_main(ConvertAllConfig(home=db.path.parent, out=out_since, since="2026-01-01"))
     assert summary_rebuilt.converted == 1
+
+
+def test_opencode_lineage_properties_fork_cycle_and_lazy_filtering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """opencode wires nested parent/agent/fork lineage, reports cycles, and skips queries for filtered trees."""
+    db_path: Path = tmp_path / "opencode/opencode.db"
+    db_path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.executescript("""
+            create table session_v2 (
+                id text primary key, parent_id text, directory text not null, title text, version text not null,
+                time_created integer not null, time_updated integer, cost real default 0 not null,
+                agent text default '', fork_session_id text default ''
+            );
+            create table session_message (
+                id text primary key, session_id text not null, type text not null, seq integer not null,
+                time_created integer not null, data text not null
+            );
+            create table session_part (
+                message_id text not null, session_id text not null, ordinal integer not null, type text not null,
+                time_created integer not null, data text not null
+            );
+        """)
+        conn.executemany(
+            "insert into session_v2 values (?, ?, '/work/repo', ?, '1.2.3', ?, ?, 0.25, ?, ?)",
+            [
+                ("ses_main", None, "Main", START_MS, START_MS + 1000, "build", "ses_origin"),
+                ("ses_child", "ses_main", "Scout", START_MS + 100, START_MS + 2000, "explore", ""),
+                ("ses_grand", "ses_child", "Worker", START_MS + 200, START_MS + 3000, "helper", ""),
+                ("ses_other", None, "Ignored", START_MS, START_MS + 1000, "build", ""),
+                ("cyc_a", "cyc_b", "Cycle A", START_MS, START_MS + 1000, "", ""),
+                ("cyc_b", "cyc_a", "Cycle B", START_MS, START_MS + 1000, "", ""),
+            ],
+        )
+        conn.executemany(
+            "insert into session_message values (?, ?, 'user', 0, ?, ?)",
+            [
+                ("m1", "ses_main", START_MS, orjson.dumps({"text": "root"}).decode()),
+                ("m2", "ses_child", START_MS + 1000, orjson.dumps({"text": "child"}).decode()),
+                ("m3", "ses_grand", START_MS + 2000, orjson.dumps({"text": "grand"}).decode()),
+                ("m4", "ses_other", START_MS, orjson.dumps({"text": "other"}).decode()),
+            ],
+        )
+    loaded_trees: list[tuple[str, ...]] = []
+    real_load = opencode._load_tree_messages
+
+    def spy_load(connection: sqlite3.Connection, tree: tuple[str, ...], has_parts: bool) -> dict[str, list[opencode.MessageRow]]:
+        loaded_trees.append(tree)
+        return real_load(connection, tree, has_parts)
+
+    monkeypatch.setattr(opencode, "_load_tree_messages", spy_load)
+    out: Path = tmp_path / "out"
+    summary = convert_all_main(ConvertAllConfig(home=db_path.parent, out=out, session_id="ses_main"))
+    assert summary.converted == 1 and summary.failed == 1
+    assert all("ses_other" not in tree for tree in loaded_trees)
+    entities = read_entities(out / "opencode/ses_main.rrd")
+    assert entities["/__properties/session"]["forked_from"].to_pylist() == [["ses_origin"]]
+    agents = entities["/__properties/agents"]
+    assert agents["agent_id"].to_pylist() == [["ses_child", "ses_grand"]]
+    assert agents["parent_agent_id"].to_pylist() == [["", "ses_child"]]
+    assert agents["agent_type"].to_pylist() == [["explore", "helper"]]
+    assert agents["description"].to_pylist() == [["Scout", "Worker"]]
+    assert agents["relation"].to_pylist() == [["subagent", "subagent"]]
+    assert agents["depth"].to_pylist() == [[1, 2]]
+
+
+def test_sqlite_snapshot_retries_on_concurrent_change(db: OpencodeDb, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SqliteSnapshot retries when DB/WAL stamps shift mid-copy and fails clearly if never stable."""
+    from agent_traces import sources
+
+    real_stamp = sources._snapshot_stamp
+    calls: int = 0
+
+    def flaky_stamp(path: Path) -> sources.SnapshotStamp:
+        nonlocal calls
+        calls += 1
+        base = real_stamp(path)
+        return ((base[0][0] + 1, base[0][1]), base[1]) if calls == 2 else base
+
+    monkeypatch.setattr(sources, "_snapshot_stamp", flaky_stamp)
+    with sources.SqliteSnapshot(db.path) as conn:
+        assert conn.execute("select count(*) from session_v2").fetchone() == (1,)
+    assert calls == 4
+
+    counter: int = 0
+
+    def always_mutating(path: Path) -> sources.SnapshotStamp:
+        nonlocal counter
+        counter += 1
+        return ((counter, counter), None)
+
+    monkeypatch.setattr(sources, "_snapshot_stamp", always_mutating)
+    with pytest.raises(ValueError, match="database changed during snapshot"):
+        sources.SqliteSnapshot(db.path, max_attempts=2)

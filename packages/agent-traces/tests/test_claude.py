@@ -733,3 +733,32 @@ def test_workflow_only_main_uses_whole_session_time(session_builder: SessionBuil
     expected = 1789761601000000000 if timed_child else 1789761602000000000
     assert entities["/lifecycle/workflow_scripts"]["wall"].cast(pa.int64()).to_pylist() == [expected]
     assert entities["/__properties"]["RecordingInfo:start_time"].combine_chunks().values.cast(pa.int64()).to_pylist() == [expected]
+
+
+def test_claude_lineage_properties_tool_use_id_and_relative_workflow_relation(tmp_path: Path) -> None:
+    """Claude populates spawn_call_id from .meta.json:toolUseId and checks workflow paths relative to subagents/."""
+    # Place the Claude home under a parent directory named "workflows" to verify absolute paths do not trigger relation="workflow".
+    session_path: Path = tmp_path / "workflows/.claude/projects/repo/main.jsonl"
+    builder: SessionBuilder = SessionBuilder(session_path)
+    builder.add("user", message={"content": "first"})
+    builder.add("assistant", message={"id": "a1", "content": [
+        {"type": "tool_use", "id": "toolu_child", "name": "Agent", "input": {}},
+        {"type": "tool_use", "id": "toolu_wf", "name": "Workflow", "input": {}},
+    ]})
+    builder.add("user", message={"content": "second"})
+    subagents: Path = session_path.with_suffix("") / "subagents"
+    normal: Path = subagents / "agent-normal.jsonl"
+    builder.add("user", path=normal, timestamp="2026-09-18T20:01:00Z", message={"content": "normal work"})
+    normal.with_suffix(".meta.json").write_text('{"agentType":"explore","description":"Normal","toolUseId":"toolu_child"}')
+    wf_child: Path = subagents / "workflows/wf1/agent-flow.jsonl"
+    builder.add("user", path=wf_child, timestamp="2026-09-18T20:01:05Z", message={"content": "flow step"})
+    wf_child.with_suffix(".meta.json").write_text('{"agentType":"step","description":"Flow","toolUseId":"toolu_wf"}')
+    entities = read_entities(write_session_rrd(parse_session(session_path), tmp_path / "claude-lineage.rrd").path)
+    agents = entities["/__properties/agents"]
+    assert agents["agent_id"].to_pylist() == [["normal", "flow"]]
+    assert agents["parent_agent_id"].to_pylist() == [["", ""]]
+    assert agents["spawn_call_id"].to_pylist() == [["toolu_child", "toolu_wf"]]
+    assert agents["agent_type"].to_pylist() == [["explore", "step"]]
+    assert agents["description"].to_pylist() == [["Normal", "Flow"]]
+    assert agents["relation"].to_pylist() == [["subagent", "workflow"]]
+    assert agents["depth"].to_pylist() == [[1, 1]]
