@@ -13,6 +13,7 @@ pub mod equirect;
 pub mod eucm;
 pub mod kb4;
 pub mod mei;
+pub mod pinhole;
 use kornia_staging_3d::camera::{BrownConrady, CameraModelKind, InvalidCalibration, MeiDistortion};
 
 /// Number of device parameters: OpenCV Brown8's twelve values plus valid radius.
@@ -83,6 +84,8 @@ pub const MODEL_EUCM: u32 = 3;
 pub const MODEL_EQUIRECT: u32 = 4;
 /// Model tag of [`DeviceCamera::Mei`].
 pub const MODEL_MEI: u32 = 5;
+/// Model tag of [`DeviceCamera::Pinhole`].
+pub const MODEL_PINHOLE: u32 = 6;
 
 /// Packed parameter count of the model tagged `model` (`MODEL_*`).
 ///
@@ -96,6 +99,7 @@ pub const fn parameter_count(model: u32) -> usize {
         MODEL_EUCM => eucm::PARAMETERS,
         MODEL_EQUIRECT => equirect::PARAMETERS,
         MODEL_MEI => mei::PARAMETERS,
+        MODEL_PINHOLE => pinhole::PARAMETERS,
         _ => panic!("unknown device camera model tag"),
     }
 }
@@ -115,10 +119,12 @@ pub enum DeviceCamera {
     Equirect([f32; equirect::PARAMETERS]),
     /// [`mei`]: `fx fy cx cy xi cos_half_field d0..d12`, V3 packed into the V6 terms.
     Mei([f32; mei::PARAMETERS]),
+    /// [`pinhole`]: `fx fy cx cy`.
+    Pinhole([f32; pinhole::PARAMETERS]),
 }
 impl DeviceCamera {
     /// Pack a validated CPU camera, or `None` when it needs the general CPU path
-    /// (pinhole, Fisheye624, Brown with prism or tilt terms: no device kernel for those).
+    /// (Fisheye624, Brown with prism or tilt terms: no device kernel for those).
     pub fn from_model(model: &CameraModelKind<f32>) -> Option<Self> {
         Some(match model {
             CameraModelKind::BrownConrady(model) => {
@@ -160,7 +166,8 @@ impl DeviceCamera {
                 }
                 Self::Mei(packed)
             }
-            CameraModelKind::Pinhole(_) | CameraModelKind::Fisheye624(_) => return None,
+            CameraModelKind::Pinhole(model) => Self::Pinhole(model.params()),
+            CameraModelKind::Fisheye624(_) => return None,
         })
     }
     /// Model tag for comptime or in-kernel dispatch (`MODEL_*`).
@@ -172,6 +179,7 @@ impl DeviceCamera {
             Self::Eucm(_) => MODEL_EUCM,
             Self::Equirect(_) => MODEL_EQUIRECT,
             Self::Mei(_) => MODEL_MEI,
+            Self::Pinhole(_) => MODEL_PINHOLE,
         }
     }
     /// Packed parameters, in the layout the model module reads at its offset.
@@ -182,6 +190,7 @@ impl DeviceCamera {
             Self::DoubleSphere(packed) | Self::Eucm(packed) => packed,
             Self::Equirect(packed) => packed,
             Self::Mei(packed) => packed,
+            Self::Pinhole(packed) => packed,
         }
     }
 }
@@ -201,7 +210,8 @@ mod conversion_tests {
                 MODEL_DOUBLE_SPHERE,
                 MODEL_EUCM,
                 MODEL_EQUIRECT,
-                MODEL_MEI
+                MODEL_MEI,
+                MODEL_PINHOLE,
             ]
             .map(parameter_count),
             [
@@ -210,10 +220,11 @@ mod conversion_tests {
                 double_sphere::PARAMETERS,
                 eucm::PARAMETERS,
                 equirect::PARAMETERS,
-                mei::PARAMETERS
+                mei::PARAMETERS,
+                pinhole::PARAMETERS,
             ]
         );
-        assert!(std::panic::catch_unwind(|| parameter_count(MODEL_MEI + 1)).is_err());
+        assert!(std::panic::catch_unwind(|| parameter_count(MODEL_PINHOLE + 1)).is_err());
     }
     #[test]
     fn mei_packs_v3_into_the_v6_terms_and_the_cpu_field_bound() {

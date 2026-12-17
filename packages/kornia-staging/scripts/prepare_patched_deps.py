@@ -93,6 +93,16 @@ PATCHED_CRATES: tuple[PatchedCrate, ...] = (
             'patches/cubecl-wgpu-0.11.0-pre.3-targeted-poll.patch',
             # iOS/iPadOS: the Metal (MSL) backend and default graphics API on every Apple OS, not only macOS.
             'patches/cubecl-wgpu-0.11.0-pre.3-ios-metal.patch',
+            # Persist compiled MSL source across restarts so CubeCL IR->MSL is skipped and Apple's Metal cache hits.
+            'patches/cubecl-wgpu-0.11.0-pre.3-msl-cache.patch',
+            # Fold reading-stream compute dispatches and readback copies into one queue.submit().
+            'patches/cubecl-wgpu-0.11.0-pre.3-read-single-submit.patch',
+            # Coalesce multi-resource readbacks into one shared mapped staging buffer with aligned slices.
+            'patches/cubecl-wgpu-0.11.0-pre.3-coalesced-readback.patch',
+            # Encode uploads onto the active command encoder via wgpu::util::StagingBelt instead of queue.write_buffer.
+            'patches/cubecl-wgpu-0.11.0-pre.3-staging-belt-uploads.patch',
+            # Cache wgpu::BindGroups per stream, invalidated by buffer deallocation epoch.
+            'patches/cubecl-wgpu-0.11.0-pre.3-bind-group-cache.patch',
         ),
     ),
 )
