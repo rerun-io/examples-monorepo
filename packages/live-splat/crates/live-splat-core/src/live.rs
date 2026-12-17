@@ -441,7 +441,7 @@ pub async fn live(
         {
             let mut last_elapsed_ns = run.elapsed().as_nanos() as i64;
             for f in &frames {
-                let elapsed_ns = if f.timestamp_ns > first_ts_ns {
+                let elapsed_ns = if use_timestamps {
                     f.timestamp_ns - first_ts_ns
                 } else {
                     run.elapsed().as_nanos() as i64

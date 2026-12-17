@@ -74,7 +74,8 @@ pub fn log_frame_stream(
         rerun::TimeCell::from_duration_nanos(elapsed_ns),
     );
     rec.set_time_sequence(FRAME_TIMELINE, f.seq_index as i64);
-    let (fx, fy, cx, cy) = f.camera.intrinsics_xy();
+    let log_cam = f.log_camera();
+    let (fx, fy, cx, cy) = log_cam.intrinsics_xy();
     let cur_pos = f.position.to_array();
     rec.log(
         RIG_CAM_ENTITY,
@@ -87,7 +88,7 @@ pub fn log_frame_stream(
         PINHOLE_ENTITY,
         &Pinhole::from_focal_length_and_resolution(
             [fx as f32, fy as f32],
-            [f.width() as f32, f.height() as f32],
+            [log_cam.width as f32, log_cam.height as f32],
         )
         .with_principal_point([cx as f32, cy as f32])
         .with_image_plane_distance(0.35),
@@ -100,7 +101,9 @@ pub fn log_frame_stream(
     }
     if log_depth && let Some(obs) = &f.depth {
         let (dfx, dfy, dcx, dcy) = obs.camera.intrinsics_xy();
-        let same_cam = obs.rgb_t_depth.abs_diff_eq(Mat4::IDENTITY, 1e-6);
+        let same_cam = obs.rgb_t_depth.abs_diff_eq(Mat4::IDENTITY, 1e-6)
+            && obs.camera.width == log_cam.width
+            && obs.camera.height == log_cam.height;
         let depth_pinhole = if same_cam {
             PINHOLE_ENTITY
         } else {
@@ -315,4 +318,104 @@ pub fn log_splats_sog_at(rec: &RecordingStream, scene: &Scene<'_>, is_static: bo
     }
     rec.log_serialized_batches(MAP_ENTITY, is_static, batches)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        camera::FrameCamera,
+        frame::{DepthObservation, FrameSplit},
+    };
+    use exoego_reader::Segment;
+    use glam::{Quat, Vec3};
+    use rerun::{ComponentIdentifier, TimelineName};
+
+    #[tokio::test]
+    async fn log_frame_stream_uses_source_pinhole_and_separates_mismatched_depth() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("live-splat-pinhole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("downscaled.rrd");
+        let source_cam = FrameCamera::pinhole(1440, 1920, 1600.0, 1600.0, 720.0, 960.0)?;
+        let train_cam = FrameCamera::pinhole(720, 960, 800.0, 800.0, 360.0, 480.0)?;
+        let depth_cam = FrameCamera::pinhole(192, 256, 214.0, 214.0, 96.0, 128.0)?;
+        let frame = PosedFrame {
+            frame_id: 0,
+            seq_index: 0,
+            timestamp_ns: 0,
+            split: FrameSplit::Train,
+            rgb: vec![0u8; 720 * 960 * 3],
+            camera: train_cam,
+            source_camera: Some(source_cam),
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            depth: Some(DepthObservation {
+                depth_m: vec![1.0; 192 * 256],
+                camera: depth_cam,
+                rgb_t_depth: Mat4::IDENTITY,
+                confidence: None,
+                min_confidence: 0,
+                min_depth_m: 0.1,
+                max_depth_m: 10.0,
+            }),
+            sparse_points: None,
+            pose_source: "test".into(),
+        };
+        {
+            let rec = open_rrd(&path)?;
+            log_frame_stream(&rec, &frame, 0, None, true)?;
+            rec.flush_blocking()?;
+        }
+
+        let mut seg = Segment::open_local(std::slice::from_ref(&path)).await?;
+        let res_comp = ComponentIdentifier::from_static_str("Pinhole:resolution");
+        let k_comp = ComponentIdentifier::from_static_str("Pinhole:image_from_camera");
+        let tl = TimelineName::from(VIDEO_TIMELINE);
+        let mut rgb_res = None;
+        let mut rgb_k = None;
+        let ids = seg.temporal_ids_in(
+            &[(PINHOLE_ENTITY, res_comp), (PINHOLE_ENTITY, k_comp)],
+            VIDEO_TIMELINE,
+            (i64::MIN, i64::MAX),
+        );
+        seg.fetch(&ids, |chunk| {
+            for (_, v) in chunk
+                .iter_component_indices(tl, res_comp)
+                .zip(chunk.iter_slices::<[f32; 2]>(res_comp))
+            {
+                if let Some(&r) = v.first() {
+                    rgb_res = Some(r);
+                }
+            }
+            for (_, v) in chunk
+                .iter_component_indices(tl, k_comp)
+                .zip(chunk.iter_slices::<[f32; 9]>(k_comp))
+            {
+                if let Some(&k) = v.first() {
+                    rgb_k = Some(k);
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        assert_eq!(rgb_res, Some([1440.0, 1920.0]));
+        let k = rgb_k.expect("expected Pinhole:image_from_camera");
+        assert!((k[0] - 1600.0).abs() < 1e-4 && (k[6] - 720.0).abs() < 1e-4);
+
+        // Coincident-extrinsic depth with different resolution must use DEPTH_PINHOLE_ENTITY, not PINHOLE_ENTITY.
+        let cols = seg.columns();
+        assert!(
+            cols.iter()
+                .any(|(e, c)| e == &format!("{DEPTH_PINHOLE_ENTITY}/depth") && c == "DepthImage:buffer"),
+            "mismatched-resolution depth should log under {DEPTH_PINHOLE_ENTITY}/depth"
+        );
+        assert!(
+            !cols
+                .iter()
+                .any(|(e, _)| e == &format!("{PINHOLE_ENTITY}/depth")),
+            "mismatched-resolution depth must not share {PINHOLE_ENTITY}"
+        );
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
 }
