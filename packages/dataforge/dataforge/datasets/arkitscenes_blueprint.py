@@ -12,9 +12,14 @@ from arkitscenes_download import paths as contract
 from dataforge import blueprints, schema
 from dataforge.datasets.arkitscenes_layers import CONFIDENCE, DEPTH_CAM, IMU, RIG, ULTRAWIDE, WIDE
 
-CHASE: blueprints.ChaseEye = blueprints.ChaseEye("+z", distance_m=2.5, floor_m=-1.2)
+FLOOR_M: float = -1.2
 """ARKit worlds are z-up, with the origin where the session started. The floor (the 1st percentile of the ARKit mesh's
 heights) lies 0.4-1.9 m below it in the 11 validation captures, median 1.2 m: an estimate, the release ships no floor."""
+CHASE: blueprints.FollowChase = blueprints.FollowChase("+z", back_m=0.5, up_m=0.3, ahead_m=1.0, floor_m=FLOOR_M)
+"""The segment layouts' Now chase, riding the iPad's level follow frame (the ``trail`` layer writes it): a handheld scan
+mostly turns in place, and a world-angle eye stayed on one wall while the iPad panned across the room. Close behind,
+because the scan often stands by a wall: at 1.2 m the eye left the room (47115416 at 22 s) and saw the wall's splats
+from behind."""
 RUN_SOURCE: str = schema.rig_source(RIG)
 """The iPad's derived head trail (``trail_rigs``), which the chase eyes track."""
 PORTRAIT_SHARES: tuple[int, int] = blueprints.RIG_COLUMN_SHARES
@@ -31,9 +36,10 @@ PROMPTDA_MESH: str = f"/{contract.PROMPTDA_MESH}"
 """The mesh fused from PromptDA's depth."""
 SPLATS: str = f"{schema.WORLD}/pred/gauss_surf"
 """gauss-surf's Gaussian splats (``/world/pred/gauss_surf/splats``)."""
-CARD_CHASE: blueprints.ChaseEye = blueprints.ChaseEye("+z", distance_m=1.5, floor_m=CHASE.floor_m)
-"""The card's eye, closer than the segment layouts' CHASE: from 2.5 m it mostly stood outside the room, and the mesh's walls
-hid the camera."""
+CARD_CHASE: blueprints.ChaseEye = blueprints.ChaseEye("+z", distance_m=1.5, floor_m=FLOOR_M)
+"""The card's eye: from 2.5 m it mostly stood outside the room, and the mesh's walls hid the camera. It keeps the world
+angle, not ``CHASE``'s follow frame: ``dataforge-preview`` copies the card's 3D content into the preview layer, which has
+no follow frame (a follow-up)."""
 CARD_FRUSTUM_M: float = 0.6
 """Image-plane distance of the wide camera's frustum in the card's 3D view, where the preview draws its video: Rerun's
 default 0.1 m is a few pixels in a card pane."""

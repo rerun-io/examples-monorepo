@@ -39,6 +39,6 @@ def main(config: Config) -> None:
             print(f"skip {base.stem}: derived already (--force derives a new version)")
             continue
         files: list[Path] = [found[base.stem] for found in layers.values() if base.stem in found]  # the versions dataforge-register takes
-        written: list[RigTrail] = derive_trail(files, base.stem, target, dataset.trail_rigs)
+        written: list[RigTrail] = derive_trail(files, base.stem, target, dataset.trail_rigs, follow=dataset.trail_follow)
         rigs: str = ", ".join(f"{schema.rig_source(w.rig)} {w.num_poses} poses {w.span_m:.2f} m" for w in written)
         print(f"{base.stem}: {rigs or 'no moving rig, no file'}")

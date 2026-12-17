@@ -198,6 +198,54 @@ def test_rig_segment_has_an_overview_over_a_5_s_chase_view() -> None:
     assert f"- {schema.trajectory_path('gt')}/**" in content_rules(now)
 
 
+def test_a_follow_chase_roots_now_at_the_level_follow_frame() -> None:
+    """A handheld scan turns more than it walks: Now rides ``schema.follow_path`` (yaw with the camera, no roll or pitch)
+    and keeps drawing the whole world; the ground grid would lie on the follow frame's plane, not the floor, so it goes."""
+    follow: blueprints.FollowChase = blueprints.FollowChase("+z", back_m=0.5, up_m=0.3, ahead_m=1.0)
+    layout: rrb.Blueprint = blueprints.rig_blueprint([blueprints.camera_view("cam0", 0, 0)], rig=0, run_source="rig_00", chase=follow, plots=[])
+    views: dict[str, rrb.Spatial3DView] = {str(v.name): v for v in children(children(children(layout.root_container, rrb.Vertical)[0], rrb.Horizontal)[0], rrb.Vertical)}  # type: ignore[union-attr]
+    now: rrb.Spatial3DView = views["Now"]
+    assert now.origin == schema.follow_path("rig_00")
+    assert content_rules(now)[0] == "/**", "the world, not the follow frame's empty subtree"
+    assert f"- {schema.trajectory_path('rig_00')}/**" in content_rules(now)
+    assert window_s(now.visualizer_overrides[schema.trail_path("rig_00")]) == pytest.approx(5.0)
+    assert views["Overview"].origin == "/" and "LineGrid3D" in views["Overview"].properties, "the Overview keeps the world grid"
+
+
+def test_a_follow_chase_eye_sits_behind_above_and_aims_along_the_follow_frames_heading() -> None:
+    """The follow frame's x is the heading and z the world's up (``simplecv.rerun_follow_frame``): the eye sits at -x, +z
+    and aims at +x, so the view looks where the camera looks."""
+    eye: rrb.EyeControls3D = blueprints.FollowChase("+z", back_m=0.5, up_m=0.3, ahead_m=1.0).eye
+    assert eye_vector(eye.position) == pytest.approx([-0.5, 0.0, 0.3])
+    assert eye_vector(eye.look_target) == pytest.approx([1.0, 0.0, 0.0])
+    assert eye_vector(eye.eye_up) == pytest.approx([0.0, 0.0, 1.0])
+
+
+def test_insta360_follow_views_keep_their_eye_through_the_shared_follow_chase() -> None:
+    from dataforge.datasets import insta360_blueprint
+
+    eye: rrb.EyeControls3D = insta360_blueprint.FOLLOW.eye
+    assert eye_vector(eye.position) == pytest.approx([-2.5, -1.1, 1.1])
+    assert eye_vector(eye.look_target) == pytest.approx([1.0, 0.0, -0.4])
+    view: rrb.Spatial3DView = insta360_blueprint.follow("f", ["/world/**"], {}, schema.SLAM_RS_SOURCE)
+    assert view.origin == schema.follow_path(schema.SLAM_RS_SOURCE)
+
+
+def test_arkitscenes_chase_views_follow_the_ipad() -> None:
+    from dataforge.datasets import arkitscenes_blueprint
+
+    for layout in (arkitscenes_blueprint.capture_layout(portrait=None), arkitscenes_blueprint.gauss_surf_layout(portrait=True)):
+        (now,) = [v for v in iter_views(layout.root_container) if isinstance(v, rrb.Spatial3DView) and v.name == "Now"]
+        assert now.origin == schema.follow_path(arkitscenes_blueprint.RUN_SOURCE)
+
+
+def iter_views(node: object) -> Iterator[object]:
+    yield node
+    if isinstance(node, rrb.Container):
+        for child in node.contents:  # type: ignore[union-attr]
+            yield from iter_views(child)
+
+
 @pytest.mark.parametrize(("up", "direction"), [("+z", [0.0, -1.0, 0.6]), ("+y", [0.0, 0.6, 1.0]), ("-y", [0.0, -0.6, 1.0])])
 def test_chase_eye_sits_behind_and_above_in_the_world(up: blueprints.WorldUpAxis, direction: list[float]) -> None:
     """From behind (a horizontal world axis) and 0.6 of that above; the viewer sets the distance from the trail's size."""

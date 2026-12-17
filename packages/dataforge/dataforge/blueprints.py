@@ -24,9 +24,10 @@ from rerun.blueprint.api import VisualizerLike
 from rerun.encodings import EntityPathLike
 from simplecv.rerun_eye_controls import eye_controls_from_pose as eye_controls_from_pose
 from simplecv.rerun_eye_controls import follow_eye_controls
+from simplecv.rerun_follow_frame import FOLLOW_FORWARD, FOLLOW_UP
 
 from dataforge import schema
-from dataforge.world_up import WorldUpAxis
+from dataforge.world_up import WorldUpAxis, unit_vector
 from dataforge.writing import blueprint_views, view_rules
 
 TRAIL_WINDOW_S: float = 10.0
@@ -74,8 +75,67 @@ class ChaseEye:
     @property
     def up(self) -> tuple[float, float, float]:
         """``world_up`` as a unit vector."""
-        sign: float = -1.0 if self.world_up.startswith("-") else 1.0
-        return (sign * float(self.world_up[-1] == "x"), sign * float(self.world_up[-1] == "y"), sign * float(self.world_up[-1] == "z"))
+        return unit_vector(self.world_up)
+
+
+@dataclass(frozen=True, slots=True)
+class FollowChase:
+    """A chase view that rides a run's level follow frame (``schema.follow_path``, written by the ``trail`` layer or
+    slam-rs): it turns with the device's heading and keeps the horizon level.
+
+    For a device that turns more than it walks (a handheld scan): ``ChaseEye``'s ``tracking_entity`` moves the eye with
+    the trail's position only, so it stays aimed at one wall while the device pans. The eye is fixed in the follow frame
+    (x = heading, z = up, ``simplecv.rerun_follow_frame``), which is why this type builds it instead of taking one."""
+
+    world_up: WorldUpAxis
+    """The world's up axis, for the ground grid of the views that stay rooted at the world (the Overview)."""
+    back_m: float
+    """Distance behind the device, along its heading."""
+    up_m: float
+    """Height above the device."""
+    ahead_m: float
+    """Distance in front of the device that the eye aims at."""
+    floor_m: float = 0.0
+    """Height of the floor along ``world_up``, for the world-rooted views' ground grid."""
+    aim_down_m: float = 0.0
+    """How far below the device the aim point sits."""
+    side_m: float = 0.0
+    """Offset to the device's right, for a three-quarter view."""
+
+    @property
+    def up(self) -> tuple[float, float, float]:
+        """``world_up`` as a unit vector."""
+        return unit_vector(self.world_up)
+
+    @property
+    def eye(self) -> rrb.EyeControls3D:
+        """The orbital eye, in the follow frame."""
+        return follow_eye_controls(
+            FOLLOW_FORWARD, FOLLOW_UP, back_m=self.back_m, up_m=self.up_m, ahead_m=self.ahead_m, aim_down_m=self.aim_down_m, side_m=self.side_m
+        )
+
+
+Chase: TypeAlias = ChaseEye | FollowChase
+"""How a chase view looks at the device: from a fixed world angle, or riding its level follow frame."""
+
+
+@dataclass(frozen=True, slots=True)
+class ChaseFields:
+    """The parts of a chase view that depend on the kind of chase."""
+
+    origin: str
+    """The view's origin: the world, or the run's follow frame."""
+    line_grid: rrb.archetypes.LineGrid3D | bool
+    """The ground grid; none in a follow view, where it would lie on the follow frame's plane, not the floor."""
+    eye: rrb.EyeControls3D
+    """The eye, in the origin's frame."""
+
+
+def chase_fields(chase: Chase, run_source: str) -> ChaseFields:
+    """Origin, grid and eye of a chase view of ``run_source``: the one place that decides what each kind of chase means."""
+    if isinstance(chase, FollowChase):
+        return ChaseFields(schema.follow_path(run_source), False, chase.eye)
+    return ChaseFields("/", ground_grid(chase), chase_eye_controls(chase, run_source))
 
 
 BACK_AXIS: dict[str, tuple[float, float, float]] = {"x": (0.0, -1.0, 0.0), "y": (0.0, 0.0, 1.0), "z": (0.0, -1.0, 0.0)}
@@ -100,7 +160,7 @@ def chase_eye_controls(chase: ChaseEye, source: str) -> rrb.EyeControls3D:
     )
 
 
-def ground_grid(chase: ChaseEye) -> rrb.archetypes.LineGrid3D:
+def ground_grid(chase: Chase) -> rrb.archetypes.LineGrid3D:
     """The ground grid of a world-rooted view: on the plane normal to the world's up axis, at the floor height (a y-up
     world such as MSD, 7-Scenes or KITTI draws it on z-x, not on the default x-y wall)."""
     return rrb.archetypes.LineGrid3D(visible=True, plane=rr.encodings.Plane3D(chase.up, chase.floor_m))
@@ -242,7 +302,7 @@ def exoego_table_blueprint(scene: rrb.Spatial3DView, pane: rrb.Spatial2DView, ti
 
 
 def now_view(
-    chase: ChaseEye,
+    chase: Chase,
     run_source: str,
     sources: Sequence[str],
     *,
@@ -254,8 +314,10 @@ def now_view(
     """The chase view a segment layout and a table card share: rooted at the world over its ground grid, the eye tracking
     ``run_source``'s trail (``chase_eye_controls``), each source's trail through the last ``window_s``, no whole path.
 
+    A ``FollowChase`` roots it at ``run_source``'s level follow frame instead (``chase_fields``).
+
     Args:
-        chase: World up and distance of the chase eye.
+        chase: The chase eye: a world angle (``ChaseEye``) or the follow frame (``FollowChase``).
         run_source: Source whose trail the eye tracks.
         sources: Every run source; each gets its trail style and loses its whole path.
         window_s: Seconds of trail before the cursor.
@@ -263,13 +325,14 @@ def now_view(
         exclude: Further content rules (``- <path>/**``), before the whole-path ones.
         overrides: Further per-entity overrides; they win over the trail styles.
     """
+    fields: ChaseFields = chase_fields(chase, run_source)
     return rrb.Spatial3DView(
         name="Now",
-        origin="/",
-        contents=["$origin/**", *exclude, *(f"- {schema.trajectory_path(source)}/**" for source in sources)],
-        line_grid=ground_grid(chase),
+        origin=fields.origin,
+        contents=["/**", *exclude, *(f"- {schema.trajectory_path(source)}/**" for source in sources)],
+        line_grid=fields.line_grid,
         overrides={**{schema.trail_path(source): trail_style(window_s, colors.get(source)) for source in sources}, **(overrides or {})},
-        eye_controls=chase_eye_controls(chase, run_source),
+        eye_controls=fields.eye,
     )
 
 
@@ -278,7 +341,7 @@ def rig_blueprint(
     *,
     rig: int,
     run_source: str,
-    chase: ChaseEye,
+    chase: Chase,
     plots: Sequence[rrb.TimeSeriesView],
     extra_run_sources: Sequence[str] = (),
     overview_exclude: Sequence[str] = (),
@@ -300,7 +363,7 @@ def rig_blueprint(
         rig: Rig index the Overview marks with its dot.
         run_source: Processing source whose trajectory and trail the views name (``"gt"``, ``"slam_rs"``, …); Now
             tracks its trail.
-        chase: World up and distance of Now's chase eye.
+        chase: Now's chase (``ChaseEye`` or ``FollowChase``); its world up also lays the Overview's ground grid.
         plots: Sensor plot panes for the bottom row.
         extra_run_sources: Further run sources whose trajectory and trail get the same overrides, for a dataset that
             carries more than one pose layer.
