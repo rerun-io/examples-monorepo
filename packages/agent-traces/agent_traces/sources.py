@@ -7,16 +7,18 @@ import shutil
 import sqlite3
 import tempfile
 import warnings
+import weakref
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, Generic, Self, TypeVar
 
 import orjson
 import zstandard
-from serde import SerdeError
+from serde import SerdeError, serde
+from serde import field as serde_field
 
 from agent_traces.events import Session
 
@@ -25,6 +27,64 @@ MISSING_INPUT: str = "missing"
 
 
 DecodedRecord = TypeVar("DecodedRecord")
+NodeId = TypeVar("NodeId")
+_UNSET: Any = object()
+
+
+def passthrough_field(*, default: Any = _UNSET, default_factory: Any = _UNSET) -> Any:
+    """Keep a third-party pyserde field uninterpreted at the decoding boundary."""
+    kwargs: dict[str, Any] = {"serializer": lambda value: value, "deserializer": lambda value: value}
+    if default is not _UNSET:
+        kwargs["default"] = default
+    if default_factory is not _UNSET:
+        kwargs["default_factory"] = default_factory
+    return serde_field(**kwargs)
+
+
+@dataclass(frozen=True, slots=True)
+class AgentForest(Generic[NodeId]):  # noqa: UP046 - Runtime TypeVar annotations for beartype.
+    """Cycle-safe parent-to-child forest traversal shared by multi-agent providers."""
+
+    trees: dict[NodeId, tuple[NodeId, ...]]
+    """Root-keyed BFS descendant tuples (root first)."""
+    cycles: tuple[NodeId, ...]
+    """Nodes unreachable from any root because their parent links form a cycle."""
+
+
+def fold_agent_tree(  # noqa: UP047 - Runtime TypeVar annotations.
+    nodes: Iterable[NodeId],
+    parent_of: Callable[[NodeId], NodeId | None],
+    *,
+    sort_children: bool = False,
+) -> AgentForest[NodeId]:
+    """Group nodes into root-owned BFS trees while detecting unreachable parent cycles."""
+    ordered: list[NodeId] = list(nodes)
+    known: set[NodeId] = set(ordered)
+    children: dict[NodeId, list[NodeId]] = {}
+    roots: list[NodeId] = []
+    for node in ordered:
+        parent: NodeId | None = parent_of(node)
+        if parent is not None and parent in known:
+            children.setdefault(parent, []).append(node)
+        else:
+            roots.append(node)
+    trees: dict[NodeId, tuple[NodeId, ...]] = {}
+    covered: set[NodeId] = set()
+    for root in roots:
+        tree: list[NodeId] = [root]
+        seen: set[NodeId] = {root}
+        for current in tree:
+            direct: list[NodeId] = children.get(current, [])
+            if sort_children:
+                direct = sorted(direct)  # type: ignore[type-var]
+            for child in direct:
+                if child not in seen:
+                    seen.add(child)
+                    tree.append(child)
+        trees[root] = tuple(tree)
+        covered.update(seen)
+    cycles: tuple[NodeId, ...] = tuple(node for node in ordered if node not in covered)
+    return AgentForest(trees, cycles)
 
 
 def open_transcript(path: Path) -> io.BufferedReader:
@@ -53,25 +113,53 @@ def transcript_size(path: Path) -> int:
     return size
 
 
+class SqliteSnapshot:
+    """Read-only private copy of a SQLite database and its WAL/SHM files."""
+
+    __slots__ = ("connection", "_finalizer", "__weakref__")
+
+    def __init__(self, path: Path) -> None:
+        tmpdir: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory(prefix="agent-traces-")
+        try:
+            copy: Path = Path(tmpdir.name) / path.name
+            shutil.copyfile(path, copy)
+            for suffix in ("-wal", "-shm"):
+                source: Path = path.with_name(path.name + suffix)
+                if source.is_file():
+                    shutil.copyfile(source, copy.with_name(copy.name + suffix))
+            try:
+                connection: sqlite3.Connection = sqlite3.connect(copy)
+                connection.execute("PRAGMA query_only = ON")
+            except sqlite3.Error as error:
+                raise ValueError(f"{path}: cannot open SQLite snapshot ({error})") from None
+        except Exception:
+            tmpdir.cleanup()
+            raise
+
+        def cleanup(conn: sqlite3.Connection = connection, folder: tempfile.TemporaryDirectory[str] = tmpdir) -> None:
+            conn.close()
+            folder.cleanup()
+
+        self.connection: sqlite3.Connection = connection
+        self._finalizer: weakref.finalize = weakref.finalize(self, cleanup)
+
+    def close(self) -> None:
+        """Close the SQLite connection and delete the temporary snapshot directory."""
+        if self._finalizer.alive:
+            self._finalizer()
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self.connection
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
 @contextmanager
 def sqlite_snapshot(path: Path) -> Iterator[sqlite3.Connection]:
     """Query a private copy of a database and its WAL files, so a live writer never sees our locks."""
-    with tempfile.TemporaryDirectory(prefix="agent-traces-") as directory:
-        copy: Path = Path(directory) / path.name
-        shutil.copyfile(path, copy)
-        for suffix in ("-wal", "-shm"):
-            source: Path = path.with_name(path.name + suffix)
-            if source.is_file():
-                shutil.copyfile(source, copy.with_name(copy.name + suffix))
-        try:
-            connection: sqlite3.Connection = sqlite3.connect(copy)
-            connection.execute("PRAGMA query_only = ON")
-        except sqlite3.Error as error:
-            raise ValueError(f"{path}: cannot open SQLite snapshot ({error})") from None
-        try:
-            yield connection
-        finally:
-            connection.close()
+    with SqliteSnapshot(path) as connection:
+        yield connection
 
 
 def recover_suffix(line: bytes, index: int, decode: Callable[[dict[str, object], int], DecodedRecord], validate: Callable[[DecodedRecord], object] | None) -> DecodedRecord | None:  # noqa: UP047 - Runtime TypeVar annotations.
@@ -133,6 +221,19 @@ PARENT_FAILED: str = "parent-failed"
 """A child whose owner could not be converted."""
 
 
+@serde
+@dataclass(frozen=True, slots=True)
+class FirstRecord:
+    """Minimal JSONL discriminator for single-file provider detection."""
+
+    type: str = ""
+    """First record tag."""
+    id: str = ""
+    """Legacy Codex identity."""
+    timestamp: str | None = None
+    """Legacy Codex timestamp."""
+
+
 @dataclass(frozen=True, slots=True)
 class SessionSource:
     """One recording's identity, dependencies, and provider parser."""
@@ -151,14 +252,25 @@ class SessionSource:
     """Children counted as folded only after their owner produces a recording."""
     digest: str = ""
     """Content hash for sources that share one database file; empty means hash the input files."""
+    metadata_digest: str = ""
+    """Optional hash of non-file metadata (e.g. summary DB fields) combined with the input fingerprint."""
+    n_folded: int | None = None
+    """Logical count of folded children for DB-backed providers; defaults to `len(folded)`."""
+    updated_at: float | None = None
+    """Optional session modification timestamp (Unix seconds) for `--since`; defaults to `main` mtime."""
 
     def __post_init__(self) -> None:
         """Require a safe single-component session identifier so output paths cannot escape."""
         if not self.session_id or self.session_id in {".", ".."} or "/" in self.session_id or "\\" in self.session_id or "\0" in self.session_id:
             raise ValueError(f"invalid session_id: {self.session_id!r}")
 
+    @property
+    def folded_count(self) -> int:
+        """Number of folded child sessions owned by this recording."""
+        return self.n_folded if self.n_folded is not None else len(self.folded)
 
-@dataclass(frozen=True, slots=True)
+
+@dataclass(slots=True)
 class Discovery:
     """Sessions and path-addressed exclusions from one home."""
 
@@ -168,6 +280,19 @@ class Discovery:
     """Excluded paths and their policy reasons."""
     failed: dict[Path, str] = field(default_factory=dict)
     """Paths whose inventory could not be read."""
+    _on_close: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    """Optional cleanup callback (e.g. closing a shared DB snapshot)."""
+
+    def close(self) -> None:
+        """Release any resources owned by this discovery snapshot."""
+        if self._on_close is not None:
+            self._on_close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
 
 def fingerprint(inputs: tuple[Path, ...]) -> str:
@@ -184,8 +309,11 @@ def fingerprint(inputs: tuple[Path, ...]) -> str:
 
 
 def source_fingerprint(source: SessionSource) -> str:
-    """Hash one session's own content, even when its inputs are shared with other sessions."""
-    return source.digest or fingerprint(source.inputs)
+    """Hash one session's own content, combining file inputs and optional metadata digests."""
+    base: str = source.digest or fingerprint(source.inputs)
+    if not source.metadata_digest:
+        return base
+    return hashlib.sha256(base.encode() + b"\0" + source.metadata_digest.encode()).hexdigest()
 
 
 def input_digest(path: Path) -> str:

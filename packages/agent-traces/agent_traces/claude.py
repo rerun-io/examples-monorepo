@@ -30,8 +30,11 @@ from agent_traces.claude_records import (
     Usage,
 )
 from agent_traces.claude_workflows import workflow_records
-from agent_traces.sources import Discovery, SessionSource, iter_jsonl
+from agent_traces.sources import Discovery, FirstRecord, SessionSource, iter_jsonl
 from agent_traces.timestamps import parse_timestamp_ns
+
+name: str = "claude"
+"""Canonical provider identifier."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +178,11 @@ def is_home(home: Path) -> bool:
     return (home / "projects").is_dir()
 
 
+def matches_file(path: Path, first_record: FirstRecord | None) -> bool:
+    """Fallback JSONL transcript handler once specific providers decline."""
+    return first_record is not None
+
+
 def discover(home: Path) -> Discovery:
     """Discover main transcripts, reporting inventory failures by path."""
     if not is_home(home):
@@ -291,7 +299,7 @@ TOOL_KINDS: dict[str, ev.ToolKind] = {
 
 def tool_kind(name: str) -> ev.ToolKind:
     """Map Claude native names to the shared tool vocabulary."""
-    return "mcp" if name.startswith("mcp__") else TOOL_KINDS.get(name, "other")
+    return ev.classify_tool(name, TOOL_KINDS, mcp_prefixes=("mcp__",))
 
 
 RecordPayloads: TypeAlias = list[tuple[ev.Payload, dict[str, ev.Scalar]]]
