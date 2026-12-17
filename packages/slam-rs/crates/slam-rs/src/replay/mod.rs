@@ -1,5 +1,14 @@
 //! Shared input, clip I/O, replay loop, and timing conventions for native replay tools.
 
+mod reanchor;
+
+use reanchor::PosePublisher;
+pub use reanchor::PublishedPoses;
+#[cfg(feature = "backend")]
+use reanchor::ReplayAnchor;
+#[cfg(feature = "backend")]
+pub use reanchor::ReplayAnchorError;
+
 use crate::calib::Calibration;
 use crate::catalog::ImuRow;
 use crate::config::VioConfig;
@@ -473,7 +482,7 @@ pub struct ReplayStep {
     pub track_ms: f64,
 }
 
-/// Completed replay state, raw trajectory, and per-frame timing breakdown.
+/// Completed replay state, published trajectory, and per-frame timing breakdown.
 pub struct ReplayRun {
     pub vio: Vio<f32>,
     pub clip: Clip,
@@ -485,7 +494,9 @@ pub struct ReplayRun {
     pub processed_frames: usize,
     pub dropped_frames: usize,
     pub late_frames: usize,
-    pub raw: Vec<(i64, [f64; 7])>,
+    pub published: PublishedPoses,
+    #[cfg(feature = "backend")]
+    anchor: ReplayAnchor,
     pub resets: Vec<(i64, Divergence)>,
     pub track_ms: Vec<f64>,
     pub frontend_ms: Vec<f64>,
@@ -504,6 +515,22 @@ pub struct ReplayRun {
     pub gpu_lookahead_frames: usize,
     pub gpu_one_wait_frames: usize,
     pub gpu_presubmitted_frames: usize,
+}
+
+impl ReplayRun {
+    /// Re-anchor [`Self::published`] onto `map` (after [`Vio::finish_map`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReplayAnchorError`] when `published` does not match the replay epoch or
+    /// [`crate::backend::MapResult::reanchor`] fails.
+    #[cfg(feature = "backend")]
+    pub fn reanchor(
+        &self,
+        map: &crate::backend::MapResult,
+    ) -> Result<Vec<[f64; 7]>, ReplayAnchorError> {
+        self.anchor.reanchor(&self.published, map)
+    }
 }
 
 enum ReplayPixels {
@@ -559,8 +586,14 @@ pub fn run_replay(
         pixels,
     } = input;
     let mut pixels = ReplayPixels::from_source(pixels);
-    let mut recovery = (clip.num_cameras == 1).then(|| MonoRecovery::for_config(&config));
+    let recovery = (clip.num_cameras == 1).then(|| MonoRecovery::for_config(&config));
     let framesets = clip.framesets;
+    let mut publisher = PosePublisher::new(
+        recovery,
+        #[cfg(feature = "backend")]
+        config.backend_enabled,
+        framesets,
+    );
     let frameset_bytes = clip.frameset_bytes();
     let frontend_options = FrontendOptions {
         threads: options.threads,
@@ -576,7 +609,6 @@ pub fn run_replay(
     }
     let setup_s = setup_started.elapsed().as_secs_f64();
 
-    let mut raw: Vec<(i64, [f64; 7])> = Vec::with_capacity(framesets);
     let mut track_ms: Vec<f64> = Vec::with_capacity(framesets);
     let mut frontend_ms: Vec<f64> = Vec::with_capacity(framesets);
     let (mut call_latency_ms, mut pose_latency_ms) = (Vec::new(), Vec::new());
@@ -632,16 +664,14 @@ pub fn run_replay(
             &mut cursor,
             // A mono recovery reset would lose the next interval. Only the
             // synchronous multi-camera path can consume speculative stereo.
-            if gpu_hint && recovery.is_none() && !vio.frontend().config().port_frontend_lag {
+            if gpu_hint && !publisher.has_recovery() && !vio.frontend().config().port_frontend_lag {
                 clip.frame_t_ns[frame + 1]
             } else {
                 t_ns
             },
             |row| row.t_ns,
             |row| {
-                if let Some(guard) = &mut recovery {
-                    guard.push_imu(row.t_ns, row.gyro, row.accel);
-                }
+                publisher.push_imu(row.t_ns, row.gyro, row.accel);
                 vio.push_imu(row.t_ns, row.gyro, row.accel)
                     .map_err(|error| format!("imu: {error}"))
             },
@@ -673,11 +703,7 @@ pub fn run_replay(
                 lookahead,
             )
             .map_err(|error| format!("frameset {frame}: {error}"))?;
-        if recovery
-            .as_mut()
-            .and_then(|g| g.inspect(&mut result))
-            .is_some()
-        {
+        if publisher.publish(&mut result, true).is_some() {
             vio.reset().map_err(|e| e.to_string())?;
         }
         let done = Instant::now();
@@ -718,35 +744,33 @@ pub fn run_replay(
             estimator_timings += &def.timings;
             lm_iters += def.lm.len();
         }
-        if let Some(estimate) = &result.pose {
-            raw.push((result.t_ns, estimate.world_from_rig));
-            if let Some(pose_arrival) = arrival_by_t_ns.remove(&result.t_ns) {
-                pose_latency_ms.push(done.duration_since(pose_arrival).as_secs_f64() * 1e3);
-            }
+        if result.pose.is_some()
+            && let Some(pose_arrival) = arrival_by_t_ns.remove(&result.t_ns)
+        {
+            pose_latency_ms.push(done.duration_since(pose_arrival).as_secs_f64() * 1e3);
         }
         on_step(ReplayStep {
             frames: frame + 1,
-            tracked: raw.len(),
+            tracked: publisher.tracked(),
             track_ms: elapsed_ms,
         });
         frame += 1;
     }
     if let Some(mut result) = vio.flush().map_err(|error| format!("flush: {error}"))?
-        && recovery
-            .as_mut()
-            .and_then(|g| g.inspect(&mut result))
-            .is_none()
-        && let Some(estimate) = &result.pose
+        && publisher.publish(&mut result, false).is_none()
+        && result.pose.is_some()
+        && let Some(pose_arrival) = arrival_by_t_ns.remove(&result.t_ns)
     {
-        raw.push((result.t_ns, estimate.world_from_rig));
-        if let Some(pose_arrival) = arrival_by_t_ns.remove(&result.t_ns) {
-            pose_latency_ms.push(pose_arrival.elapsed().as_secs_f64() * 1e3);
-        }
+        pose_latency_ms.push(pose_arrival.elapsed().as_secs_f64() * 1e3);
     }
     let total_wall_s = started.elapsed().as_secs_f64();
     let io_read_s = pixels.read_s();
     let wall_s = (total_wall_s - io_read_s).max(0.0);
     let clip_duration_s = clip.duration_s();
+    #[cfg(feature = "backend")]
+    let (published, anchor, resets) = publisher.into_parts();
+    #[cfg(not(feature = "backend"))]
+    let (published, resets) = publisher.into_parts();
     Ok(ReplayRun {
         vio,
         clip,
@@ -758,8 +782,10 @@ pub fn run_replay(
         processed_frames,
         dropped_frames,
         late_frames,
-        raw,
-        resets: recovery.map_or_else(Vec::new, |g| g.resets),
+        published,
+        #[cfg(feature = "backend")]
+        anchor,
+        resets,
         track_ms,
         frontend_ms,
         call_latency_ms,

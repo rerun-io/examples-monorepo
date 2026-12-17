@@ -5,7 +5,7 @@ use slam_rs::backend::{BackendCounters, LoopCounts, MapResult};
 use slam_rs::config::VioConfig;
 use slam_rs::live::Quantiles;
 use slam_rs::replay::{
-    DriftStats, ReplayInput, ReplayOptions, read_text, run_replay, trajectory_csv,
+    DriftStats, PublishedPoses, ReplayInput, ReplayOptions, read_text, run_replay, trajectory_csv,
 };
 use slam_rs::{Backend, BackendRequest, select_backend};
 use std::path::Path;
@@ -103,7 +103,7 @@ pub(super) fn replay(
         .iter()
         .map(|(t, reason)| serde_json::json!({"t_ns": t, "reason": reason.to_string()}))
         .collect();
-    let tracked = run.raw.len();
+    let tracked = run.published.len();
     let track_q: Option<Quantiles> = Quantiles::of(&run.track_ms);
     let denom = run.processed_frames.max(1);
     let per_frame = |ns: u64| ns as f64 / 1e6 / denom as f64;
@@ -160,7 +160,7 @@ pub(super) fn replay(
         },
         "backend": backend_json(backend_post_flush, Some(loop_counts_post.unwrap_or_default())),
         "online": online,
-        "drift": run.raw.iter().fold(DriftStats::default(), |mut drift, (t_ns, pose)| {
+        "drift": run.published.iter().fold(DriftStats::default(), |mut drift, (t_ns, pose)| {
             drift.push(*t_ns, pose);
             drift
         }).summary(),
@@ -177,9 +177,24 @@ pub(super) fn replay(
                 .ok_or_else(|| format!("--out-camera {index} is outside the calibrated rig"))
         })
         .transpose()?;
-    write_outputs(outputs, &run.raw, report, camera, || {
-        run.vio.finish_map(run_gba)
-    })?;
+    write_raw_and_summary(outputs, &run.published, &report)?;
+    let finish_started = Instant::now();
+    let map: Option<MapResult> = run.vio.finish_map(run_gba);
+    let finish_map_s: f64 = finish_started.elapsed().as_secs_f64();
+    let anchored: Option<Vec<[f64; 7]>> = map
+        .as_ref()
+        .map(|map| run.reanchor(map))
+        .transpose()
+        .map_err(|error| format!("re-anchoring: {error}"))?;
+    write_final_outputs(
+        outputs,
+        &run.published,
+        report,
+        camera,
+        map,
+        anchored,
+        finish_map_s,
+    )?;
     let q = track_q.unwrap_or(Quantiles {
         mean: 0.0,
         p50: f64::NAN,
@@ -203,29 +218,33 @@ pub(super) fn replay(
     Ok(())
 }
 
+fn write_summary(path: &Path, report: &serde_json::Value) -> Result<(), String> {
+    let text: String = serde_json::to_string_pretty(report).map_err(|error| error.to_string())?;
+    std::fs::write(path, text).map_err(|error| format!("{}: {error}", path.display()))
+}
+
 /// Write raw VIO and summary before finishing the map so a failing GBA or re-anchor still leaves tracked outputs.
-fn write_outputs(
+fn write_raw_and_summary(
     outputs: &ReplayOutputs,
-    raw: &[(i64, [f64; 7])],
-    mut report: serde_json::Value,
-    camera: Option<slam_rs::lie::Se3<f64>>,
-    finish_map: impl FnOnce() -> Option<MapResult>,
+    raw: &PublishedPoses,
+    report: &serde_json::Value,
 ) -> Result<(), String> {
-    let write_summary = |report: &serde_json::Value| -> Result<(), String> {
-        let text: String =
-            serde_json::to_string_pretty(report).map_err(|error| error.to_string())?;
-        std::fs::write(&outputs.summary, text)
-            .map_err(|error| format!("{}: {error}", outputs.summary.display()))
-    };
     if let Some(path) = &outputs.out_vio {
         std::fs::write(path, trajectory_csv(raw.iter().copied()))
             .map_err(|error| format!("{}: {error}", path.display()))?;
     }
-    write_summary(&report)?;
+    write_summary(&outputs.summary, report)
+}
 
-    let finish_started = Instant::now();
-    let map: Option<MapResult> = finish_map();
-    let finish_map_s: f64 = finish_started.elapsed().as_secs_f64();
+fn write_final_outputs(
+    outputs: &ReplayOutputs,
+    raw: &PublishedPoses,
+    mut report: serde_json::Value,
+    camera: Option<slam_rs::lie::Se3<f64>>,
+    map: Option<MapResult>,
+    anchored: Option<Vec<[f64; 7]>>,
+    finish_map_s: f64,
+) -> Result<(), String> {
     let gba_failure: Option<String> = map
         .as_ref()
         .and_then(|map| map.gba_failure.as_ref())
@@ -235,12 +254,8 @@ fn write_outputs(
             "slam-rs: warning: the global BA failed ({reason}); --out is re-anchored on the map as loops and PGO left it"
         );
     }
-    let mut final_poses: Vec<[f64; 7]> = match &map {
-        Some(map) => map
-            .reanchor(raw)
-            .map_err(|error| format!("re-anchoring: {error}"))?,
-        None => raw.iter().map(|&(_, pose)| pose).collect(),
-    };
+    let mut final_poses: Vec<[f64; 7]> =
+        anchored.unwrap_or_else(|| raw.iter().map(|&(_, pose)| pose).collect());
     if let Some(t_i_c) = camera {
         for row in &mut final_poses {
             let t_w_i = slam_rs::pose_from_xyzw(row).ok_or("invalid rig rotation")?;
@@ -270,7 +285,36 @@ fn write_outputs(
         report["e2e_real_time_factor"] = (if e2e_s > 0.0 { clip_s / e2e_s } else { 0.0 }).into();
     }
     report["gba"] = gba;
-    write_summary(&report)
+    write_summary(&outputs.summary, &report)
+}
+
+#[cfg(test)]
+fn write_outputs(
+    outputs: &ReplayOutputs,
+    raw: &[(i64, [f64; 7])],
+    report: serde_json::Value,
+    camera: Option<slam_rs::lie::Se3<f64>>,
+    finish_map: impl FnOnce() -> Option<MapResult>,
+) -> Result<(), String> {
+    let published = PublishedPoses::from(raw.to_vec());
+    write_raw_and_summary(outputs, &published, &report)?;
+    let finish_started = Instant::now();
+    let map = finish_map();
+    let finish_map_s = finish_started.elapsed().as_secs_f64();
+    let anchored = map
+        .as_ref()
+        .map(|map| map.reanchor(raw))
+        .transpose()
+        .map_err(|error| format!("re-anchoring: {error}"))?;
+    write_final_outputs(
+        outputs,
+        &published,
+        report,
+        camera,
+        map,
+        anchored,
+        finish_map_s,
+    )
 }
 
 #[cfg(test)]
