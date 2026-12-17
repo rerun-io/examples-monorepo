@@ -325,10 +325,10 @@ def test_a_ground_truth_window_with_no_pose_in_it_is_empty() -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.usefixtures("live_catalog")
-def test_the_smoke_segment_decodes_from_the_catalog(benchmarks: Benchmarks, settings: SlamConfig) -> None:
+def test_the_smoke_segment_decodes_from_the_catalog(benchmarks: Benchmarks, settings: SlamConfig, require_catalog_segment: Callable[[str, str], None]) -> None:
     """One real segment end to end: frame count, shape, dtype and paired IMU timestamps."""
     segment: ReferenceSegment = benchmarks.by_id(SMOKE_SEGMENT)
+    require_catalog_segment(segment.dataset_name, segment.segment_id)
 
     with open_segment(
         CatalogSegment(settings.catalog_url, segment.dataset_name, segment.segment_id)
@@ -382,10 +382,10 @@ def test_the_smoke_segment_decodes_from_the_catalog(benchmarks: Benchmarks, sett
 
 
 @pytest.mark.integration
-@pytest.mark.usefixtures("live_catalog")
-def test_the_window_size_does_not_change_a_single_pixel_or_an_imu_sample(benchmarks: Benchmarks, settings: SlamConfig) -> None:
+def test_the_window_size_does_not_change_a_single_pixel_or_an_imu_sample(benchmarks: Benchmarks, settings: SlamConfig, require_catalog_segment: Callable[[str, str], None]) -> None:
     """Cutting the segment into 2 s windows must reproduce the pixels and the inertial stream exactly."""
     segment: ReferenceSegment = benchmarks.by_id(SMOKE_SEGMENT)
+    require_catalog_segment(segment.dataset_name, segment.segment_id)
     digests: dict[float, list[tuple[int, str]]] = {}
     imu_t_ns: dict[float, Int64[ndarray, " n_samples"]] = {}
     for window_s in (60.0, 2.0):
@@ -426,8 +426,7 @@ def test_the_window_size_does_not_change_a_single_pixel_or_an_imu_sample(benchma
 
 
 @pytest.mark.integration
-@pytest.mark.usefixtures("live_catalog")
-def test_a_replay_export_associates_with_the_catalog_ground_truth(benchmarks: Benchmarks, settings: SlamConfig, tmp_path: Path) -> None:
+def test_a_replay_export_associates_with_the_catalog_ground_truth(benchmarks: Benchmarks, settings: SlamConfig, require_catalog_segment: Callable[[str, str], None], tmp_path: Path) -> None:
     """The replay's own export path, end to end, lands on the sidecar's clock.
 
     Forty framesets of the smoke segment through the whole pipeline: enough for
@@ -436,6 +435,7 @@ def test_a_replay_export_associates_with_the_catalog_ground_truth(benchmarks: Be
     the regression being pinned.
     """
     segment: ReferenceSegment = benchmarks.by_id(SMOKE_SEGMENT)
+    require_catalog_segment(segment.dataset_name, segment.segment_id)
 
     with open_segment(
         CatalogSegment(settings.catalog_url, segment.dataset_name, segment.segment_id)

@@ -226,6 +226,10 @@ pub struct SqrtKeypointVio<S: Scalar> {
     /// Pre-init accelerometer averaging span in nanoseconds (`0` disables averaging and uses the
     /// single boundary sample); derived from `VioConfig` so every rig shares the same policy.
     calm_init_accel_window_ns: i64,
+    /// Calibrated accelerometer samples popped before the first state, oldest first. A refused
+    /// init attempt keeps them, so the calm average at a frameset is the same whether or not
+    /// earlier framesets were refused.
+    calm_init_accel: VecDeque<(i64, Vector3<S>)>,
 
     /// `imu_data_queue`, unbounded here: Offline mode
     /// never drops a sample and never blocks (D17, D24).
@@ -331,9 +335,12 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     /// on indices 0 to 2 and on index 5 alone, and `sqrt(init_ba_weight)` /
     /// `sqrt(init_bg_weight)` on 9 to 11 and 12 to 14 (D18). Handheld mono
     /// instead matches the gyro-first bias order of the state. Roll and
-    /// pitch (3 and 4) are left free because gravity observes them. The
-    /// **square root** is what the sqrt branch stores; the Hessian branch
-    ///  stores the weight itself and is unreachable here (D13).
+    /// pitch (3 and 4) are left free because gravity observes them, unless
+    /// the init gate is on: then the first state's gravity comes from the
+    /// averaged calm accelerometer, and roll, pitch and the accel bias get
+    /// priors from the IMU noise model. The **square root** is what the
+    /// sqrt branch stores; the Hessian branch stores the weight itself and
+    /// is unreachable here (D13).
     ///
     /// # Errors
     ///
@@ -345,6 +352,16 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     /// `NonPositiveScalar`, `NegativeScalar` and `DampingRangeReversed` name
     /// the field and the value.
     pub fn new(calibration: Calibration<S>, config: VioConfig) -> Result<Self, EstimatorError> {
+        Self::with_start(calibration, config, true)
+    }
+
+    /// [`Self::new`]; `calm_start` is false for a start whose first state is
+    /// solved elsewhere and never reads the averaged calm accelerometer.
+    fn with_start(
+        calibration: Calibration<S>,
+        config: VioConfig,
+        calm_start: bool,
+    ) -> Result<Self, EstimatorError> {
         let g: Vector3<S> = gravity::<S>(calibration.gravity_ms2);
         if config.vio_linearization_type != LinearizationType::AbsQr || !config.vio_sqrt_marg {
             return Err(EstimatorError::UnsupportedPath {
@@ -419,7 +436,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         }
         marg_data.h[(ROT_Z_IDX, ROT_Z_IDX)] = pose_weight_sqrt;
 
-        let calm_init_accel_window_ns = if config.init_gate_enabled() {
+        let calm_init_accel_window_ns = if calm_start && config.init_gate_enabled() {
             let min_calm_ns = config.init_min_calm_ns();
             if min_calm_ns > 0 {
                 min_calm_ns.min(MAX_CALM_INIT_ACCEL_WINDOW_NS)
@@ -484,6 +501,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             initial_bias_accel: Vector3::zeros(),
             initial_state: None,
             calm_init_accel_window_ns,
+            calm_init_accel: VecDeque::new(),
             imu_queue: VecDeque::new(),
             pending: None,
             newest_imu_t_ns: None,
@@ -708,26 +726,33 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             } else {
                 i64::MAX
             };
-            let mut accel_sum: Vector3<S> = Vector3::zeros();
-            let mut accel_count: usize = 0;
-            let accel: Vector3<S> = loop {
+            let boundary: Vector3<S> = loop {
                 match self.pending {
-                    Some((t_ns, _, accel)) if t_ns >= frame.t_ns => {
-                        break if accel_count > 0 {
-                            (accel_sum + accel) / S::from_literal((accel_count + 1) as f64)
-                        } else {
-                            accel
-                        };
-                    }
+                    Some((t_ns, _, accel)) if t_ns >= frame.t_ns => break accel,
                     Some((t_ns, _, accel)) => {
-                        if t_ns >= accel_win_start {
-                            accel_sum += accel;
-                            accel_count += 1;
+                        if self.calm_init_accel_window_ns > 0 {
+                            self.calm_init_accel.push_back((t_ns, accel));
                         }
                         self.pending = self.pop_calibrated();
                     }
                     None => return Err(EstimatorError::ImuQueueRanDry { t_ns: frame.t_ns }),
                 }
+            };
+            while self
+                .calm_init_accel
+                .front()
+                .is_some_and(|&(t_ns, _)| t_ns < accel_win_start)
+            {
+                self.calm_init_accel.pop_front();
+            }
+            let accel: Vector3<S> = if self.calm_init_accel.is_empty() {
+                boundary
+            } else {
+                let sum: Vector3<S> = self
+                    .calm_init_accel
+                    .iter()
+                    .fold(Vector3::zeros(), |sum, &(_, accel)| sum + accel);
+                (sum + boundary) / S::from_literal((self.calm_init_accel.len() + 1) as f64)
             };
 
             let (initial_pose, vel_w_i_init): (Se3<S>, Vector3<S>) = match self.initial_state {
@@ -789,6 +814,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             order.push(self.last_state_t_ns, POSE_VEL_BIAS_SIZE)?;
             self.marg_data.order = order;
 
+            self.calm_init_accel.clear();
             self.initialized = true;
         } else if let Some(prev) = self.prev_frame.clone() {
             let (bias_gyro, bias_accel) = match self.ba.frame_states.get(&self.last_state_t_ns) {

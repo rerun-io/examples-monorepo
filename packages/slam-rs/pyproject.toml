@@ -57,3 +57,5 @@ sort_by_size = true
 # CLI config fields and reusable metric helpers are runtime/public surfaces
 # that Vulture reports at 60%.
 min_confidence = 80
+# A fixture parameter that pytest resolves only for its skip.
+ignore_names = ["live_catalog"]

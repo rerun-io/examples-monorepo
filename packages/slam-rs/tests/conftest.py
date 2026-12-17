@@ -23,7 +23,7 @@ import importlib.machinery
 import importlib.util
 import os
 import socket
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
@@ -101,6 +101,22 @@ def live_catalog(settings: SlamConfig) -> None:
             pass
     except OSError as error:
         pytest.skip(f"catalog server {settings.catalog_url} is not reachable ({error}); start it with `pixi run -e slam-rs slam-rs-catalog-up`")
+
+
+@pytest.fixture
+def require_catalog_segment(live_catalog: None, settings: SlamConfig) -> Callable[[str, str], None]:
+    """Skip, naming the asset, when the reachable catalog lacks the dataset or the segment a test reads."""
+    from rerun.catalog import CatalogClient
+
+    client = CatalogClient(settings.catalog_url)
+
+    def require(dataset_name: str, segment_id: str) -> None:
+        if dataset_name not in {dataset.name for dataset in client.datasets()}:
+            pytest.skip(f"catalog {settings.catalog_url} has no '{dataset_name}' dataset (segment {segment_id}); register it with dataforge-register")
+        if segment_id not in client.get_dataset(dataset_name).segment_ids():
+            pytest.skip(f"catalog dataset '{dataset_name}' on {settings.catalog_url} has no segment {segment_id}")
+
+    return require
 
 
 @pytest.fixture(scope="session")

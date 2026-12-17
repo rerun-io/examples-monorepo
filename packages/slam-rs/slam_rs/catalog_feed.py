@@ -174,9 +174,6 @@ class FeedOptions:
 
 DEFAULT_OPTIONS: FeedOptions = FeedOptions()
 
-IMU_NOISE_FIELDS: tuple[str, str, str, str] = ("gyro_noise_density", "accel_noise_density", "gyro_bias_random_walk", "accel_bias_random_walk")
-"""The order of :attr:`FeedOptions.imu_noise`."""
-
 
 def _gyro_rate_hz(table: pa.Table, imu_entity: str) -> float:
     """The gyro's sample rate over a whole segment's gyro rows, for an IMU that states none: (samples - 1) / span, the
@@ -193,7 +190,14 @@ def _noise_or(calibration: ImuCalibration, noise: tuple[float, float, float, flo
     """The segment's noise model, with ``noise`` for every field it states none of."""
     if noise is None:
         return calibration
-    return replace(calibration, **{name: value for name, value in zip(IMU_NOISE_FIELDS, noise, strict=True) if getattr(calibration, name) is None})
+    gyro_noise, accel_noise, gyro_walk, accel_walk = noise
+    return replace(
+        calibration,
+        gyro_noise_density=gyro_noise if calibration.gyro_noise_density is None else calibration.gyro_noise_density,
+        accel_noise_density=accel_noise if calibration.accel_noise_density is None else calibration.accel_noise_density,
+        gyro_bias_random_walk=gyro_walk if calibration.gyro_bias_random_walk is None else calibration.gyro_bias_random_walk,
+        accel_bias_random_walk=accel_walk if calibration.accel_bias_random_walk is None else calibration.accel_bias_random_walk,
+    )
 
 
 def _static_cell(statics: pa.Table, column: str) -> pa.Scalar:
@@ -605,7 +609,7 @@ def select_cameras(statics: pa.Table, cameras: Sequence[str], camera_names: tupl
         key: str = want.replace("-", "_")
         matches: list[int] = [
             i for i, cam in enumerate(cameras)
-            if (names[i] is not None and names[i].replace("-", "_") == key) or cam.rsplit("/", 1)[-1] == want
+            if ((name := names[i]) is not None and name.replace("-", "_") == key) or cam.rsplit("/", 1)[-1] == want
         ]
         if not matches:
             known: str = ", ".join(f"{c.rsplit('/', 1)[-1]} ({n or 'unnamed'})" for c, n in zip(cameras, names, strict=True))
