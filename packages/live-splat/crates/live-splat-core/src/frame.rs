@@ -27,6 +27,14 @@ pub struct DepthObservation {
     pub max_depth_m: f32,
 }
 
+/// RGB-aligned, away-from-camera RDF normals. Zero marks missing evidence.
+#[derive(Debug, Clone)]
+pub struct NormalObservation {
+    pub width: u32,
+    pub height: u32,
+    pub normal_f32: Vec<[f32; 3]>,
+}
+
 /// Canonical posed frame consumed by `IncrementalTrainer` and `live::run_live`.
 #[derive(Debug, Clone)]
 pub struct PosedFrame {
@@ -41,6 +49,7 @@ pub struct PosedFrame {
     pub position: Vec3,
     pub rotation: Quat,
     pub depth: Option<DepthObservation>,
+    pub normal: Option<NormalObservation>,
     pub sparse_points: Option<Vec<Vec3>>,
     pub pose_source: String,
 }
@@ -476,6 +485,7 @@ pub fn load_frame(
         position,
         rotation: rotation.normalize(),
         depth,
+        normal: None,
         sparse_points: None,
         pose_source: record.pose_source.clone(),
     })

@@ -175,6 +175,7 @@ pub async fn load_exoego_dataset(cfg: &ExoEgoLoadConfig) -> Result<ExoEgoDataset
             position,
             rotation,
             depth,
+            normal: None,
             sparse_points: None,
             pose_source: "exoego_rrd".into(),
         };

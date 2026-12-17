@@ -433,6 +433,7 @@ mod tests {
             position: Vec3::ZERO,
             rotation: Quat::IDENTITY,
             depth: Some(obs.clone()),
+            normal: None,
             sparse_points: None,
             pose_source: "arkit".into(),
         };
@@ -465,6 +466,7 @@ mod tests {
             position: Vec3::ZERO,
             rotation: Quat::IDENTITY,
             depth: None,
+            normal: None,
             sparse_points: Some(vec![Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.2, -0.1, 3.0)]),
             pose_source: "slam".into(),
         };
