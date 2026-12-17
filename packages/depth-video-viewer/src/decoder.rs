@@ -119,19 +119,22 @@ pub struct Sample<K, D> {
 
 pub const MAX_GOP: usize = 1000;
 
+enum Backend {
+    Av1(dav1d::Decoder),
+    #[cfg(not(target_arch = "wasm32"))]
+    Hevc(crate::hevc::HevcDecoder),
+}
+
 pub struct StreamDecoder<K> {
-    pub codec: Codec,
-    av1: Option<dav1d::Decoder>,
+    backend: Backend,
     pub generation: u64,
     last: Option<(K, Arc<LumaFrame>)>,
     failed: Option<(K, String)>,
-    #[cfg(not(target_arch = "wasm32"))]
-    checked_sps: Vec<u8>,
 }
 
 impl<K: Copy + Eq> StreamDecoder<K> {
     pub fn new(codec: Codec) -> Result<Self, DecodeError> {
-        let av1 = match codec {
+        let backend = match codec {
             Codec::AV1 => {
                 let mut s = dav1d::Settings::new();
                 s.set_strict_std_compliance(false);
@@ -139,23 +142,36 @@ impl<K: Copy + Eq> StreamDecoder<K> {
                 s.set_apply_grain(false);
                 s.set_frame_size_limit(128 * 1024 * 1024);
                 s.set_n_threads(if cfg!(target_arch = "wasm32") { 1 } else { 4 });
-                Some(dav1d::Decoder::with_settings(&s)?)
+                Backend::Av1(dav1d::Decoder::with_settings(&s)?)
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Codec::H265 => None,
+            Codec::H265 => Backend::Hevc(crate::hevc::HevcDecoder::new()),
             #[cfg(target_arch = "wasm32")]
             Codec::H265 => return Err(DecodeError::NativeOnly),
             _ => return Err(DecodeError::Unsupported(codec)),
         };
         Ok(Self {
-            codec,
-            av1,
+            backend,
             last: None,
             failed: None,
             generation: 0,
-            #[cfg(not(target_arch = "wasm32"))]
-            checked_sps: Vec::new(),
         })
+    }
+
+    pub const fn codec(&self) -> Codec {
+        match self.backend {
+            Backend::Av1(_) => Codec::AV1,
+            #[cfg(not(target_arch = "wasm32"))]
+            Backend::Hevc(_) => Codec::H265,
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn hevc(&self) -> &crate::hevc::HevcDecoder {
+        match &self.backend {
+            Backend::Hevc(hevc) => hevc,
+            Backend::Av1(_) => panic!("expected H.265 stream"),
+        }
     }
 
     pub fn last(&self) -> Option<&LumaFrame> {
@@ -183,39 +199,37 @@ impl<K: Copy + Eq> StreamDecoder<K> {
         self.generation = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
         let last_key = self.last.take().map(|(k, _)| k);
 
+        let codec = self.codec();
         let mut start = target;
         let restart = loop {
-            if is_keyframe(self.codec, samples[start].data.as_ref()) {
+            if is_keyframe(codec, samples[start].data.as_ref()) {
                 break true;
             }
             if start == 0 || target - start + 1 >= MAX_GOP {
                 return Err(DecodeError::NoKeyframe(target - start + 1));
             }
-            if self.av1.is_some() && Some(samples[start - 1].key) == last_key {
+            if Some(samples[start - 1].key) == last_key {
                 break false;
             }
             start -= 1;
         };
 
         let prefix = &samples[start..=target];
-        let decoded = if let Some(dec) = &mut self.av1 {
-            if restart {
-                dec.flush();
-            }
-            // Preroll builds references; copy only the target's plane.
-            prefix
-                .iter()
-                .map(|s| decode_av1_sample(dec, s.data.clone()))
-                .try_fold(None, |_, pic| pic.map(Some))
-                .inspect_err(|_| dec.flush())
-                .and_then(|p| luma_frame(&p.ok_or(DecodeError::NoPicture)?))
-        } else {
-            #[cfg(target_arch = "wasm32")]
-            {
-                Err(DecodeError::NativeOnly)
+        let decoded = match &mut self.backend {
+            Backend::Av1(dec) => {
+                if restart {
+                    dec.flush();
+                }
+                // Preroll builds references; copy only the target's plane.
+                prefix
+                    .iter()
+                    .map(|s| decode_av1_sample(dec, s.data.clone()))
+                    .try_fold(None, |_, pic| pic.map(Some))
+                    .inspect_err(|_| dec.flush())
+                    .and_then(|p| luma_frame(&p.ok_or(DecodeError::NoPicture)?))
             }
             #[cfg(not(target_arch = "wasm32"))]
-            crate::hevc::decode(prefix, &mut self.checked_sps)
+            Backend::Hevc(hevc) => hevc.decode(prefix, restart),
         };
         let frame =
             Arc::new(decoded.inspect_err(|e| self.failed = Some((target_key, e.to_string())))?);
@@ -298,12 +312,17 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn encode_hevc(pix_fmt: &str, bframes: u8, frames: &[&[u8]]) -> Vec<Sample<usize, Vec<u8>>> {
+    fn encode_hevc_with(
+        pix_fmt: &str,
+        size: &str,
+        extra_params: &str,
+        frames: &[&[u8]],
+    ) -> Vec<Sample<usize, Vec<u8>>> {
         use std::io::Write as _;
         use std::process::{Command, Stdio};
         let args = format!(
-            "-v error -f rawvideo -pix_fmt {pix_fmt} -s 64x64 -i - -c:v libx265 \
-             -x265-params lossless=1:bframes={bframes}:b-adapt=0:scenecut=0:aud=1:pools=1:log-level=error -f hevc -"
+            "-v error -f rawvideo -pix_fmt {pix_fmt} -s {size} -i - -c:v libx265 \
+             -x265-params lossless=1:b-adapt=0:scenecut=0:aud=1:pools=1:log-level=error:{extra_params} -f hevc -"
         );
         let mut child = Command::new("ffmpeg")
             .args(args.split_whitespace())
@@ -337,6 +356,11 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn encode_hevc(pix_fmt: &str, bframes: u8, frames: &[&[u8]]) -> Vec<Sample<usize, Vec<u8>>> {
+        encode_hevc_with(pix_fmt, "64x64", &format!("bframes={bframes}"), frames)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn hevc_rejects_reordering_and_multi_picture_rows() {
         let raw: Vec<_> = (0_u8..8).map(|n| vec![n; 4096]).collect();
@@ -366,7 +390,7 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("one complete Y4M"), "{err}");
+        assert!(err.contains("exactly one picture"), "{err}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -456,5 +480,96 @@ mod tests {
         assert_eq!(&y4m_luma(&out).unwrap().data[..], b"1234");
         out.extend_from_slice(b"FRAME\n654321");
         assert!(y4m_luma(&out).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hevc_persistent_sequential_zero_lag_seeks_and_restarts() {
+        let raw: Vec<Vec<u8>> = (0_u8..24)
+            .map(|f| {
+                (0..4096_usize)
+                    .map(|p| ((p.wrapping_mul(17) + usize::from(f).wrapping_mul(31)) & 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
+        let samples = encode_hevc_with(
+            "gray",
+            "64x64",
+            "bframes=0:keyint=8:open-gop=0:repeat-headers=1",
+            &refs,
+        );
+
+        let mut dec = StreamDecoder::new(Codec::H265).unwrap();
+        let mut first_pid = None;
+        for (f, exp) in raw.iter().enumerate() {
+            let frame = dec.frame(&samples, f).unwrap();
+            assert_eq!((frame.width, frame.height, frame.bit_depth), (64, 64, 8));
+            assert_eq!(&frame.data[..], exp.as_slice(), "sequential frame {f}");
+            let hevc = dec.hevc();
+            assert_eq!(hevc.spawns(), 1, "respawned at frame {f}");
+            let pid = hevc.pid().unwrap();
+            assert_eq!(*first_pid.get_or_insert(pid), pid);
+        }
+
+        for t in [15, 16, 19, 23, 3, 3, 12, 0, 9, 8, 7, 23, 1] {
+            let frame = dec.frame(&samples, t).unwrap();
+            assert_eq!(&frame.data[..], raw[t].as_slice(), "seek frame {t}");
+        }
+        assert_eq!(dec.hevc().spawns(), 1);
+
+        // Open-GOP CRA restarts cleanly on keyframe boundaries and backwards scrubs.
+        let open_gop = encode_hevc_with(
+            "gray",
+            "64x64",
+            "bframes=0:keyint=5:open-gop=1:repeat-headers=1",
+            &refs[..12],
+        );
+        let mut open_dec = StreamDecoder::new(Codec::H265).unwrap();
+        for t in [0, 1, 4, 5, 6, 10, 11, 2, 7, 0] {
+            let frame = open_dec.frame(&open_gop, t).unwrap();
+            assert_eq!(&frame.data[..], raw[t].as_slice(), "open-gop frame {t}");
+        }
+        assert!(open_dec.hevc().spawns() > 1);
+
+        // SPS dimension change restarts ffmpeg for the new Y4M header and reuses it after.
+        let small_raw = [vec![42_u8; 32 * 32], vec![99_u8; 32 * 32]];
+        let small_refs: Vec<&[u8]> = small_raw.iter().map(Vec::as_slice).collect();
+        let small = encode_hevc_with(
+            "gray",
+            "32x32",
+            "bframes=0:keyint=2:open-gop=0:repeat-headers=1",
+            &small_refs,
+        );
+        for (i, exp) in small_raw.iter().enumerate() {
+            let f = dec.frame(&small, i).unwrap();
+            assert_eq!((f.width, f.height, &f.data[..]), (32, 32, exp.as_slice()));
+            assert_eq!(dec.hevc().spawns(), 2);
+        }
+
+        // Corrupt sample fails cleanly and the next valid seek recovers.
+        let corrupt = [
+            Sample {
+                key: 100,
+                data: samples[0].data.clone(),
+            },
+            Sample {
+                key: 101,
+                data: vec![0, 0, 0, 1, 0x02, 0x01, 0x80, 0xff, 0xff, 0xff],
+            },
+        ];
+        assert!(dec.frame(&corrupt, 1).is_err());
+        assert_eq!(
+            &dec.frame(&samples, 10).unwrap().data[..],
+            raw[10].as_slice()
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let pid = dec.hevc().pid().unwrap();
+            drop(dec);
+            let proc_dir = format!("/proc/{pid}");
+            assert!(!std::path::Path::new(&proc_dir).exists());
+        }
     }
 }
