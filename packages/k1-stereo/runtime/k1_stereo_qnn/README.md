@@ -17,16 +17,16 @@ above 2.34. The runner loads the QNN 2.28 libraries at run time: put the target
 SDK libraries on the dynamic loader path and configure the DSP search path for
 the v73 skel before running on hardware.
 
-`k1-stereo-runtime-test` runs the scalar tests and two QNN CPU graphs with a
-generated clip; the fixture uses `--refine-model-lib` to load a generated
-refinement graph. The unit suite also reads two shared K1 recordings on the
-NAS (`K1_CLIP`, `X5_CAPTURE` in the Makefile; override them for other copies).
-The x86 SDK libraries need libc++ and libc++abi, which the k1-stereo feature
-installs. `k1-stereo-runtime-integration` builds a host runner, checks all
-pixels on nine clip frames with a real QNN CPU subtraction graph and compares
-the 13 --depth-out maps of serial and pipelined replay, also after the
-.rrd round trip. The test graph
-only checks data flow.
+`k1-stereo-runtime-test` runs the scalar tests and two QNN CPU graphs on a
+generated `.rrd` streamed by `tools/rrd_replay.py`; the fixture uses
+`--refine-model-lib` to load a generated refinement graph. The unit suite also
+reads a shared X5 capture on the NAS (`X5_CAPTURE` in the Makefile; override it
+for another copy). The x86 SDK libraries need libc++ and libc++abi, which the
+k1-stereo feature installs. `k1-stereo-runtime-integration` builds a host
+runner, checks all pixels on nine frames of the NAS walk recording (`WALK_RRD`)
+with a real QNN CPU subtraction graph, compares the 13 `--depth-out` maps of
+serial and pipelined replay (also after the `.rrd` round trip) and runs the
+live loopback test below. The test graph only checks data flow.
 
 Run the same scalar comparisons against the ARM NEON paths on the server with
 `make test-arm` followed by
@@ -221,11 +221,12 @@ that stalls for 2 s drops the connection. Each connection gets a new header,
 and `frame_idx` starts again at 0. The summary reports `depth_frames_sent`
 and `depth_frames_dropped`.
 
-`make test-live` (part of `make integration`) runs `test_live.py` (Python
-standard library only). A fake X5 sends 24 pairs and one unpaired packet. The
+`make test-live` (part of `make integration`) runs `test_live.py` with the
+k1-stereo-dev Python, which reuses the `k1_stereo` X5 and K1DEP001 codecs. A fake X5 sends 24 pairs and one unpaired packet. The
 test checks that the tee forwards all 49 packets byte for byte. With
 `--stride 4`, exactly 6 pairs reach the QNN CPU graph. The receiver must get
 the K1DEP001 header and 6 frames with the exact pair `t_ns` and every depth
 code. The test covers serial and `--pipeline` runs, a SIGTERM stop with
 `--duration 0`, a k1-slam-rs-style tee reconnect (the first client reads only
-the calibration) and `--duration 2`.
+the calibration), `--duration 2`, and `replay --x5 tcp:IP:PORT --depth-out`
+against the same fake X5.
