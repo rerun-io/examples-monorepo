@@ -1,6 +1,7 @@
 """Antigravity CLI (agy) conversations from synthetic brain transcripts."""
 
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -43,7 +44,7 @@ class StepWriter:
 
 def write_summaries(home: Path, rows: list[tuple[str, str, str, str]]) -> None:
     """Create the summaries table with only the columns the reader uses."""
-    with sqlite3.connect(home / "conversation_summaries.db") as db:
+    with closing(sqlite3.connect(home / "conversation_summaries.db")) as db, db:
         db.execute("create table conversation_summaries (conversation_id text primary key, title text, workspace_uris text, parent_conversation_id text)")
         db.executemany("insert into conversation_summaries values (?, ?, ?, ?)", rows)
 
@@ -175,3 +176,17 @@ def test_malformed_workspace_uris_drop_only_the_workspace(tmp_path: Path) -> Non
     sources = {source.session_id: source for source in antigravity.discover(home).sessions}
     assert sources["conv-main"].project == "" and sources["conv-other"].project == "/w"
     assert sources["conv-main"].parse().properties["title"] == "Main"
+
+
+def test_shallow_transcript_and_corrupt_summaries_raise_value_error(tmp_path: Path) -> None:
+    """Shallow transcript paths and corrupt summary databases raise ValueError, not IndexError/DatabaseError."""
+    shallow: Path = tmp_path / "transcript_full.jsonl"
+    shallow.write_text('{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T09:00:00Z","content":"hi"}\n')
+    with pytest.raises(ValueError, match="not an agy"):
+        antigravity.session_source(shallow)
+    home: Path = tmp_path / "antigravity-cli"
+    basic_conversation(home)
+    assert antigravity.discover(home).sessions[0].parse().profile == "antigravity-cli"
+    (home / "conversation_summaries.db").write_bytes(b"not a sqlite file")
+    with pytest.raises(ValueError, match="conversation_summaries.db"):
+        antigravity.discover(home)

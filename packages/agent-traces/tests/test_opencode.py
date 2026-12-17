@@ -1,6 +1,7 @@
 """opencode sessions from a synthetic database with only the tables the reader uses."""
 
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -36,12 +37,12 @@ class OpencodeDb:
 
     def __post_init__(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.executescript(SCHEMA)
 
     def session(self, session_id: str, parent: str | None = None, title: str = "title") -> None:
         """Insert one session row."""
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("insert into session_v2 values (?, ?, '/work/repo', ?, '1.2.3', ?, 0.5)", (session_id, parent, title, START_MS))
 
     def message(self, session_id: str, kind: str, **data: object) -> str:
@@ -49,14 +50,14 @@ class OpencodeDb:
         seq: int = self.seq.get(session_id, 0)
         self.seq[session_id] = seq + 1
         message_id: str = f"{session_id}-m{seq}"
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("insert into session_message values (?, ?, ?, ?, ?, ?)",
                        (message_id, session_id, kind, seq, START_MS + 1000 * seq, orjson.dumps(data).decode()))
         return message_id
 
     def part(self, message_id: str, session_id: str, ordinal: int, **data: object) -> None:
         """Insert one streamed part of an assistant message."""
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("insert into session_part values (?, ?, ?, ?, ?, ?)",
                        (message_id, session_id, ordinal, data["type"], START_MS, orjson.dumps(data).decode()))
 
@@ -160,9 +161,13 @@ def test_database_without_current_tables(tmp_path: Path) -> None:
     """A database with only the legacy tables is reported, and an empty one has no sessions."""
     home: Path = tmp_path / "opencode"
     home.mkdir()
-    with sqlite3.connect(home / "opencode.db") as legacy:
+    with closing(sqlite3.connect(home / "opencode.db")) as legacy, legacy:
         legacy.execute("create table session (id text)")
     assert opencode.discover(home).skipped == {(home / "opencode.db").resolve(): "opencode_v1_schema"}
     (home / "opencode.db").unlink()
-    sqlite3.connect(home / "opencode.db").close()
+    with closing(sqlite3.connect(home / "opencode.db")):
+        pass
     assert opencode.discover(home).sessions == []
+    (home / "opencode.db").write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="opencode.db"):
+        opencode.discover(home)

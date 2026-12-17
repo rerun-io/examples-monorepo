@@ -33,3 +33,8 @@ def parse_timestamp_ns(text: str) -> int:
     delta: timedelta = stamp - datetime(1970, 1, 1)
     fraction_ns: int = int((matched.group(7) or "").ljust(9, "0"))
     return (delta.days * 86400 + delta.seconds - offset_seconds) * 1_000_000_000 + fraction_ns
+
+
+def milliseconds_to_ns(milliseconds: int) -> int:
+    """Convert Unix milliseconds to nanoseconds."""
+    return milliseconds * 1_000_000

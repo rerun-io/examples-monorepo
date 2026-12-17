@@ -136,7 +136,7 @@ def read_summaries(home: Path) -> dict[str, Summary]:
         try:
             rows: list[tuple[str, str, str, str]] = connection.execute(
                 "select conversation_id, title, workspace_uris, parent_conversation_id from conversation_summaries").fetchall()
-        except sqlite3.OperationalError as error:
+        except sqlite3.Error as error:
             raise ValueError(f"{database}: unexpected summaries schema ({error})") from None
     for conversation_id, title, uris, parent in rows:
         try:
@@ -170,46 +170,63 @@ def discover(home: Path) -> Discovery:
         parent: str = summaries.get(conversation_id, Summary()).parent
         if parent in transcripts:
             children.setdefault(parent, []).append(conversation_id)
+    profile: str = home.name.lstrip(".")
     for conversation_id in transcripts:
         if summaries.get(conversation_id, Summary()).parent not in transcripts:
-            result.sessions.append(conversation_source(conversation_id, transcripts, children, summaries))
+            result.sessions.append(conversation_source(conversation_id, transcripts, children, summaries, profile))
     return result
 
 
 def conversation_source(conversation_id: str, transcripts: dict[str, Path], children: dict[str, list[str]],
-                        summaries: dict[str, Summary]) -> SessionSource:
+                        summaries: dict[str, Summary], profile: str) -> SessionSource:
     """Inventory a conversation and all its descendants."""
     tree: list[str] = [conversation_id]
     for current in tree:
         tree.extend(child for child in children.get(current, []) if child not in tree)
     inputs: tuple[Path, ...] = tuple(transcripts[identity] for identity in tree)
     summary: Summary = summaries.get(conversation_id, Summary())
-    return SessionSource(conversation_id, inputs[0], inputs, lambda: parse_conversation(tree, inputs, summary),
+    return SessionSource(conversation_id, inputs[0], inputs, lambda: parse_conversation(tree, inputs, summary, profile),
                          project=summary.workspace, folded=inputs[1:])
 
 
 def session_source(path: Path) -> SessionSource:
     """Resolve one conversation from its transcript path, with its home's subagents."""
     transcript: Path = path.expanduser().resolve()
-    home: Path = transcript.parents[len(TRANSCRIPT.parts)].parent
-    if transcript.name != TRANSCRIPT.name or not is_home(home):
+    n_parts: int = len(TRANSCRIPT.parts)
+    if len(transcript.parents) <= n_parts + 1:
         raise ValueError(f"{path}: not an agy brain/<id>/{TRANSCRIPT} file")
-    conversation_id: str = transcript.parents[len(TRANSCRIPT.parts) - 1].name
+    brain_dir: Path = transcript.parents[n_parts]
+    home: Path = brain_dir.parent
+    conversation_id: str = transcript.parents[n_parts - 1].name
+    expected: Path = home / "brain" / conversation_id / TRANSCRIPT
+    if transcript != expected or not is_home(home):
+        raise ValueError(f"{path}: not an agy brain/<id>/{TRANSCRIPT} file")
     for source in discover(home).sessions:
-        if source.session_id == conversation_id:
+        if source.session_id == conversation_id and source.main == transcript:
             return source
     raise ValueError(f"{path}: conversation is a subagent; convert its parent")
 
 
-def parse_conversation(tree: list[str], inputs: tuple[Path, ...], summary: Summary) -> ev.Session:
+def parse_conversation(tree: list[str], inputs: tuple[Path, ...], summary: Summary, profile: str) -> ev.Session:
     """Parse the main conversation and each folded subagent."""
     skipped: Counter[str] = Counter()
     models: set[str] = set()
     parsed: list[list[ev.TimedRecord]] = [interpret(path, skipped, models) for path in inputs]
     return ev.Session(
-        tree[0], "antigravity", inputs[0], parsed[0], dict(zip(tree[1:], parsed[1:], strict=True)), skipped, agent="antigravity",
+        tree[0], profile, inputs[0], parsed[0], dict(zip(tree[1:], parsed[1:], strict=True)), skipped, agent="antigravity",
         properties={"title": summary.title, "cwd": summary.workspace, "models": ",".join(sorted(models))},
     )
+
+
+def _decode_step(raw: dict[str, object], index: int) -> tuple[Step, int]:
+    """Decode one step and validate its timestamp inside the JSONL recovery boundary."""
+    step: Step = from_dict(Step, raw)
+    return step, parse_timestamp_ns(step.created_at)
+
+
+def _step_usage(step: Step) -> ev.UsageSample:
+    """Convert step token counters into a shared usage sample."""
+    return ev.UsageSample(ev.Usage(input_tokens=step.input_tokens, output_tokens=step.output_tokens, cache_read_tokens=step.cache_read_tokens))
 
 
 def interpret(path: Path, skipped: Counter[str], models: set[str]) -> list[ev.TimedRecord]:
@@ -217,11 +234,12 @@ def interpret(path: Path, skipped: Counter[str], models: set[str]) -> list[ev.Ti
     records: list[ev.TimedRecord] = []
     pending: deque[tuple[str, str]] = deque()
     model: str = ""
-    for step in iter_jsonl(path, lambda raw, index: from_dict(Step, raw), skipped=skipped):
-        stamp: int = parse_timestamp_ns(step.created_at)
+    for step, stamp in iter_jsonl(path, _decode_step, skipped=skipped):
         model = step.model or model
         if step.model:
             models.add(step.model)
+        if step.media:
+            skipped["media_reference"] += len(step.media)
         extras: dict[str, ev.Scalar] = {"step_index": step.step_index, "status": step.status}
         turn_id: str = ""
         payloads: list[ev.Payload] = []
@@ -229,8 +247,6 @@ def interpret(path: Path, skipped: Counter[str], models: set[str]) -> list[ev.Ti
             case "USER_INPUT":
                 turn_id = f"step-{step.step_index}"
                 payloads = [ev.TurnBoundary("start"), ev.Prompt(step.content)]
-                if step.media:
-                    skipped["media_reference"] += len(step.media)
             case "PLANNER_RESPONSE":
                 pending.clear()  # An interrupted response leaves its calls unanswered.
                 payloads = [ev.Thinking(step.thinking)] if step.thinking else []
@@ -240,24 +256,20 @@ def interpret(path: Path, skipped: Counter[str], models: set[str]) -> list[ev.Ti
                     name: str = tool_name(call)
                     pending.append((call_id, name))
                     payloads.append(ev.ToolCall(name, call_id, orjson.dumps(call.args).decode(), tool_kind(name)))
-                payloads += [ev.UsageSample(ev.Usage(input_tokens=step.input_tokens, output_tokens=step.output_tokens,
-                                                     cache_read_tokens=step.cache_read_tokens))]
+                payloads += [_step_usage(step)]
                 payloads += [ev.Lifecycle("api_errors", step.error, "ERROR")] if step.error else []
             case "GENERIC":
                 if not pending:
                     skipped["unpaired_tool_result"] += 1
                     continue
                 call_id, name = pending.popleft()
-                if step.media:
-                    skipped["media_reference"] += len(step.media)
                 native: dict[str, object] = {"status": step.status, "exit_code": step.exit_code, "media": [{"mime_type": m.mime_type, "uri": m.uri} for m in step.media]}
                 payloads = [ev.ToolResult(name, call_id, step.content or step.error, orjson.dumps(native).decode(), tool_kind(name), None,
                                           is_error=step.status in FAILED_STATUSES or bool(step.error))]
             case "SYSTEM_MESSAGE":
                 payloads = [ev.Prompt(step.content, role="injected")]
             case "CHECKPOINT":
-                payloads = [ev.Prompt(step.content, role="compaction"), ev.UsageSample(ev.Usage(
-                    input_tokens=step.input_tokens, output_tokens=step.output_tokens, cache_read_tokens=step.cache_read_tokens))]
+                payloads = [ev.Prompt(step.content, role="compaction"), _step_usage(step)]
             case "ERROR_MESSAGE":
                 payloads = [ev.Lifecycle("api_errors", step.error or step.content, "ERROR")]
             case _:

@@ -108,24 +108,24 @@ def main(config: Config) -> Summary:
             if since is not None and path.stat().st_mtime < since:
                 continue
             started: float = perf_counter()
+            session: Session | None = None
             try:
                 transcript_hash: str = source_fingerprint(source)
                 entry: ManifestEntry | None = manifest.sessions.get(session_id)
-                source_hash: str = fingerprint_with_extras(
-                    transcript_hash, {image: input_digest(Path(image)) for image in entry.extra_inputs} if entry is not None else {},
-                )
                 if (
                     entry is not None
-                    and entry.source_sha256 == source_hash
                     and entry.host == host
                     and entry.revision == manifest_contract.CONVERSION_REVISION
                     and (out / entry.rrd).is_file()
+                    and entry.source_sha256 == fingerprint_with_extras(
+                        transcript_hash, {image: input_digest(Path(image)) for image in entry.extra_inputs}
+                    )
                 ):
                     reasons["unchanged"] += 1
                     reasons.update([FOLDED_SUBAGENT] * len(source.folded))
                     print(f"skipped {session_id} rows={entry.n_rows} seconds={perf_counter() - started:.3f}")
                     continue
-                session: Session = replace(parse_fingerprinted(source, transcript_hash), profile=profile)
+                session = replace(parse_fingerprinted(source, transcript_hash), profile=profile)
                 written: WrittenRecording = write_session_rrd(session, out / f"{session_id}.rrd", host=host)
                 n_rows: int = sum(written.entity_rows.values())
                 manifest.sessions[session_id] = ManifestEntry(
@@ -142,10 +142,11 @@ def main(config: Config) -> Summary:
                 reasons.update([PARENT_FAILED] * len(source.folded))
                 print(f"FAILED {path}: {error} session_id={session_id} rows=0 seconds={perf_counter() - started:.3f}")
                 continue
+            finally:
+                session = None  # Release this recording tree on both success and failure.
             converted += 1
             reasons.update([FOLDED_SUBAGENT] * len(source.folded))
             print(f"converted {session_id} rows={n_rows} seconds={perf_counter() - started:.3f}")
-            del session  # Release this recording tree before parsing the next one.
         print(f"skip_reasons={orjson.dumps(dict(sorted(reasons.items()))).decode()}")
         print(f"converted={converted} skipped={sum(reasons.values())} failed={failed} out={out}")
         return Summary(converted, sum(reasons.values()), failed)
