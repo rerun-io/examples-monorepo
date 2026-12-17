@@ -320,6 +320,8 @@ pub(crate) fn load_replay_input(
     }
 }
 
+pub(crate) type PoseRow = (i64, [f64; 7]);
+
 pub(crate) struct ReplayExecParams<'a> {
     pub config_file: &'a Path,
     pub backend: &'a str,
@@ -338,7 +340,7 @@ pub(crate) fn execute_replay(
     on_start: impl FnOnce(Backend),
     mut on_step: impl FnMut(&slam_rs::replay::ReplayStep<'_>) -> Result<(), String>,
     on_before_finish: impl FnOnce(),
-) -> Result<(IosReplayReport, Vec<(i64, [f64; 7])>), String> {
+) -> Result<(IosReplayReport, Vec<PoseRow>), String> {
     let config = VioConfig::from_json_str(&read_text(params.config_file)?)
         .map_err(|error| format!("config: {error:?}"))?;
     let backend_request: BackendRequest = params.backend.parse()?;
