@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "k1-explore-replay"
+edition = "2024"
+rust-version = "1.98"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+exoego-reader = { path = "../exoego-reader" }
+kornia-staging-3d = { path = "../kornia-staging/crates/kornia-staging-3d" }
+nav-rs = { git = "https://github.com/onirik-labs/nav-rs", rev = "ceaf43d9925d7ecaa15ee4bdf1f6e280e8b84f77", default-features = false }
+rerun = { version = "0.46.1", default-features = false, features = ["sdk"] }
+re_chunk = "0.46.1"
+re_chunk_store = "0.46.1"
+re_entity_db = "0.46.1"
+re_log_types = "0.46.1"
+re_sdk_types = { version = "0.46.1", default-features = false }
+nalgebra = "0.35"
+rand = "0.9"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[profile.dev]
+debug = 0
