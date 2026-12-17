@@ -186,13 +186,7 @@ pub(crate) async fn read_snapshot(map: &Splats) -> Result<SnapshotData> {
 }
 
 impl SnapshotData {
-    pub(crate) fn log(
-        self,
-        rec: &RecordingStream,
-        step_ms: f64,
-        steps: usize,
-        sog: bool,
-    ) -> Result<()> {
+    pub(crate) fn into_data(self) -> brush_serde::SplatData {
         let Self {
             transforms,
             sh,
@@ -207,13 +201,24 @@ impl SnapshotData {
             rotations.extend_from_slice(&t[3..7]);
             log_scales.extend_from_slice(&t[7..10]);
         }
-        let data = brush_serde::SplatData {
+        brush_serde::SplatData {
             means,
             rotations: Some(rotations),
             log_scales: Some(log_scales),
             sh_coeffs: Some(sh),
             raw_opacities: Some(raw_opacities),
-        };
+        }
+    }
+
+    pub(crate) fn log(
+        self,
+        rec: &RecordingStream,
+        step_ms: f64,
+        steps: usize,
+        sog: bool,
+    ) -> Result<()> {
+        let data = self.into_data();
+        let n = data.num_splats();
         let scene = Scene::new(&data)?;
         if sog {
             log_splats_sog_at(rec, &scene, false)?;

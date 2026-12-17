@@ -384,12 +384,12 @@ fn send_batch(
     Ok(())
 }
 
-pub fn write_grid(
+pub fn write_grid<P: Into<Pixels> + Send + 'static>(
     root: &Path,
     video_id: &str,
     cameras: &[RenderCamera],
     references: References,
-    mut render: impl FnMut(&RenderCamera) -> Result<Pixels>,
+    mut render: impl FnMut(&RenderCamera) -> Result<P>,
 ) -> Result<GridStats> {
     ensure!(
         Path::new(video_id)
@@ -429,7 +429,7 @@ pub fn write_grid(
                 let c = view.clone();
                 let refs = refs.clone();
                 rayon::spawn(move || {
-                    let _ = tx.send(encode(&c, pixels, &refs));
+                    let _ = tx.send(encode(&c, pixels.into(), &refs));
                 });
                 pending.push_back(rx);
             }
