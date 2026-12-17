@@ -6,7 +6,9 @@ runner forwards every packet and emits depth for every stride-th pair with the
 exact k1-slam-rs pair time. The QNN CPU subtraction graph (test_graph.so)
 gives left - right luma as disparity, so depth codes are recomputed exactly.
 
-Usage: python3 test_live.py RUNNER MODEL_LIB [CAPTURE]  (stdlib only; LD_LIBRARY_PATH must reach the QNN CPU backend)
+Also checks replay --x5 tcp:IP:PORT with --depth-out against the same fake X5 server.
+
+Usage: python test_live.py RUNNER MODEL_LIB [CAPTURE]  (k1-stereo-dev python; LD_LIBRARY_PATH must reach the QNN CPU backend)
 """
 
 from __future__ import annotations
@@ -19,15 +21,19 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from array import array
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
+
+from k1_stereo.calib import RectifiedStereoCalib, parse_x5_calib_payload
+from k1_stereo.depth_stream import FLOAT32_METRES, K1DepFrame, K1DepHeader, read_k1dep
+from k1_stereo.rrd_stream import pack_x5_calib, pack_x5_frame_header
+
 FRAME_PERIOD_NS: int = 16_666_667
-X5_CALIB_MAGIC: int = 0xCA11B42E
-X5_FRAME_MAGIC: int = 0xC0FFEE42
 
 
 @dataclass(slots=True)
@@ -38,20 +44,8 @@ class Capture:
     """8-byte X5 calibration header (magic, payload size)."""
     calib: bytes
     """CalibPayload bytes."""
-    width: int
-    """Image width in pixels."""
-    height: int
-    """Image height in pixels."""
-    fx: float
-    """Focal length x in pixels."""
-    fy: float
-    """Focal length y in pixels."""
-    cx: float
-    """Principal point x in pixels."""
-    cy: float
-    """Principal point y in pixels."""
-    baseline_m: float
-    """Stereo baseline in metres."""
+    rect: RectifiedStereoCalib
+    """Rectified calibration the runner reads from the CalibPayload."""
     eyes: tuple[list[bytes], list[bytes]] = field(default_factory=lambda: ([], []))
     """NV12 payloads per channel (0 = left, 1 = right)."""
 
@@ -61,9 +55,7 @@ def load_capture(path: Path) -> Capture:
     data: bytes = path.read_bytes()
     size: int = struct.unpack_from("<I", data, 4)[0]
     calib: bytes = data[8 : 8 + size]
-    width, height = struct.unpack_from("<HH", calib, 318)
-    fx, fy, cx, cy, baseline_m = struct.unpack_from("<5d", calib, 322)
-    cap: Capture = Capture(data[:8], calib, width, height, fx, fy, cx, cy, baseline_m)
+    cap: Capture = Capture(data[:8], calib, parse_x5_calib_payload(data[: 8 + size]).rectified)
     pos: int = 8 + size
     while pos < len(data):
         channel: int = data[pos + 4]
@@ -75,19 +67,10 @@ def load_capture(path: Path) -> Capture:
 
 def synthetic_capture() -> Capture:
     """Build a valid 544x448 X5 calibration payload and synthetic NV12 stereo frames."""
-    width: int = 544
-    height: int = 448
-    fx: float = 207.543
-    fy: float = 207.543
-    cx: float = 232.8936
-    cy: float = 228.9288
-    baseline_m: float = 0.0698242
-    calib_buf: bytearray = bytearray(490)
-    struct.pack_into("<HH", calib_buf, 318, width, height)
-    struct.pack_into("<5d", calib_buf, 322, fx, fy, cx, cy, baseline_m)
-    head: bytes = struct.pack("<II", X5_CALIB_MAGIC, len(calib_buf))
-    calib: bytes = bytes(calib_buf)
-    cap: Capture = Capture(head, calib, width, height, fx, fy, cx, cy, baseline_m)
+    rect: RectifiedStereoCalib = RectifiedStereoCalib(544, 448, 207.543, 207.543, 232.8936, 228.9288, 0.0698242)
+    width, height = rect.width, rect.height
+    packed: bytes = pack_x5_calib(rect)
+    cap: Capture = Capture(packed[:8], packed[8:], rect)
     pixels: int = width * height
     chroma: bytes = bytes([128]) * (pixels // 2)
     row_base: bytes = bytes((x * 7 + 20) % 220 + 20 for x in range(width))
@@ -127,7 +110,7 @@ def f32(value: float) -> float:
 
 def code_lut(cap: Capture, meter: float) -> dict[int, int]:
     """K1DEP001 code for every integer disparity left - right in [-255, 255], in float32 like the runner."""
-    focal_baseline: float = f32(cap.fx * cap.baseline_m)
+    focal_baseline: float = f32(cap.rect.fx * cap.rect.baseline_m)
     lut: dict[int, int] = {}
     for disparity in range(-255, 256):
         if disparity <= 0.5:
@@ -171,7 +154,7 @@ class Packet:
 
     def encode(self, frame_id: int, width: int, height: int) -> bytes:
         """Serialize the 25-byte X5 frame header followed by the payload."""
-        return struct.pack("<IBIQHHI", X5_FRAME_MAGIC, self.channel, frame_id, self.t_ns, width, height, len(self.payload)) + self.payload
+        return pack_x5_frame_header(self.channel, frame_id, self.t_ns, width, height, len(self.payload)) + self.payload
 
 
 @dataclass(slots=True)
@@ -232,7 +215,7 @@ class X5Server:
                     if self.stray_after is not None and k == self.stray_after + 1:
                         ordered.insert(0, Packet(0, right_ns - 8_000_000, self.cap.eyes[0][0]))
                     for packet in ordered:
-                        conn.sendall(packet.encode(frame_id, self.cap.width, self.cap.height))
+                        conn.sendall(packet.encode(frame_id, self.cap.rect.width, self.cap.rect.height))
                         self.sent.append(packet)
                         frame_id += 1
                     self.expected_times.append(pair_time(left_ns, right_ns))
@@ -294,26 +277,12 @@ class TeeClient:
 
 
 @dataclass(slots=True)
-class DepthFrame:
-    """One K1DEP001 frame."""
-
-    t_ns: int
-    """X5 pair time."""
-    index: int
-    """frame_idx."""
-    flags: int
-    """Per-frame flags."""
-    payload: bytes
-    """Raw little-endian uint16 codes."""
-
-
-@dataclass(slots=True)
 class DepthServer:
     """Stands in for the depth receiver: one connection, parsed K1DEP001 stream."""
 
-    header: bytes = b""
-    """48-byte stream header."""
-    frames: list[DepthFrame] = field(default_factory=list)
+    header: K1DepHeader | None = None
+    """Parsed stream header."""
+    frames: list[K1DepFrame] = field(default_factory=list)
     """Frames in arrival order."""
     port: int = 0
     """Listening port."""
@@ -336,14 +305,9 @@ class DepthServer:
         """Read the stream header, then frames until EOF."""
         try:
             conn, _ = self.sock.accept()
-            with conn:
-                self.header = recv_exact(conn, 48)
-                while len(head := recv_exact(conn, 20)) == 20:
-                    t_ns, index, flags, length = struct.unpack("<qIII", head)
-                    payload: bytes = recv_exact(conn, length)
-                    assert len(payload) == length, "truncated depth payload"
-                    self.frames.append(DepthFrame(t_ns, index, flags, payload))
-                assert not head, "truncated depth frame header"
+            with conn, conn.makefile("rb") as stream:
+                self.header, frames = read_k1dep(stream)
+                self.frames.extend(frames)
         except BaseException as exc:
             self.error = exc
         finally:
@@ -431,7 +395,7 @@ def run_runner(
 def check_tee(run: Run, cap: Capture, count: int | None = None) -> None:
     """The tee must carry the calibration and every X5 packet byte for byte."""
     packets: list[Packet] = run.x5.sent if count is None else run.x5.sent[:count]
-    expected: bytes = cap.head + cap.calib + b"".join(p.encode(i, cap.width, cap.height) for i, p in enumerate(packets))
+    expected: bytes = cap.head + cap.calib + b"".join(p.encode(i, cap.rect.width, cap.rect.height) for i, p in enumerate(packets))
     assert bytes(run.tee.data) == expected, f"tee bytes differ ({len(run.tee.data)} vs {len(expected)})"
 
 
@@ -440,34 +404,66 @@ def check_depth(run: Run, cap: Capture, stride: int, meter: float, every_selecte
 
     With every_selected, frame i must come from pair i * stride (no pair dropped).
     """
-    head: bytes = run.depth.header
-    assert len(head) == 48 and head[:8] == b"K1DEP001", head[:8]
-    version, width, height, fx, fy, cx, cy, baseline_m, header_meter, flags = struct.unpack_from("<3I6fI", head, 8)
-    assert (version, width, height, flags) == (1, cap.width, cap.height, 0)
-    assert (fx, fy, cx, cy, baseline_m, header_meter) == (f32(cap.fx), f32(cap.fy), f32(cap.cx), f32(cap.cy), f32(cap.baseline_m), f32(meter))
+    head: K1DepHeader | None = run.depth.header
+    r: RectifiedStereoCalib = cap.rect
+    assert head == K1DepHeader(r.width, r.height, f32(r.fx), f32(r.fy), f32(r.cx), f32(r.cy), f32(r.baseline_m), f32(meter), 0), head
     lut: dict[int, int] = code_lut(cap, meter)
-    pixels: int = cap.width * cap.height
+    pixels: int = cap.rect.width * cap.rect.height
     pair_of_time: dict[int, int] = {t: k for k, t in enumerate(run.x5.expected_times)}
     assert len(pair_of_time) == len(run.x5.expected_times)
     last: int = -1
     for i, frame in enumerate(run.depth.frames):
-        assert frame.index == i and frame.flags == 0 and len(frame.payload) == 2 * pixels
+        assert frame.index == i and frame.depth.dtype == np.dtype("<u2") and frame.depth.size == pixels
         assert frame.t_ns in pair_of_time, f"frame {i}: t_ns {frame.t_ns} is not an X5 pair time"
         k: int = pair_of_time[frame.t_ns]
         assert k % stride == 0 and k > last and (not every_selected or k == i * stride), f"frame {i} came from pair {k}"
         last = k
         left: bytes = run.x5.left_payloads[k]
         right: bytes = run.x5.right_payloads[k]
-        want: array[int] = array("H", [lut[a - b] for a, b in zip(left[:pixels], right[:pixels], strict=True)])
-        got: array[int] = array("H")
-        got.frombytes(frame.payload)
-        assert got == want, f"frame {i}: depth codes differ"
+        want: list[int] = [lut[a - b] for a, b in zip(left[:pixels], right[:pixels], strict=True)]
+        assert frame.depth.reshape(-1).tolist() == want, f"frame {i}: depth codes differ"
+
+
+def check_replay_tcp(runner: str, model_lib: str, cap: Capture) -> None:
+    """replay --x5 tcp:IP:PORT reads the X5 server until it closes; --depth-out has every pair in float32 metres."""
+    x5: X5Server = X5Server(cap, 12)
+    x5.start()
+    x5.go.set()
+    with tempfile.TemporaryDirectory() as tmp:
+        out: Path = Path(tmp) / "depth.k1dep"
+        args: list[str] = [
+            runner, "replay", "--backend", "cpu", "--model-lib", model_lib, "--x5", f"tcp:127.0.0.1:{x5.port}",
+            "--warmup", "3", "--perf-profile", "none", "--depth-out", str(out),
+        ]  # fmt: skip
+        proc: subprocess.CompletedProcess[str] = subprocess.run(args, capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0:
+            sys.exit(f"FAIL runner exit {proc.returncode}\n{' '.join(args)}\n{proc.stderr}")
+        assert x5.thread is not None
+        x5.thread.join(10)
+        if x5.error is not None:
+            raise x5.error
+        with out.open("rb") as f:
+            header, stream = read_k1dep(f)
+            frames: list[K1DepFrame] = list(stream)
+    summary: dict[str, object] = json.loads(proc.stdout)
+    assert summary["frames"] == 12 and header.flags == FLOAT32_METRES and header.meter == 1, (summary, header)
+    assert [f.index for f in frames] == list(range(12)) and [f.t_ns for f in frames] == x5.expected_times
+    pixels: int = cap.rect.width * cap.rect.height
+    focal_baseline: np.float32 = np.float32(f32(cap.rect.fx * cap.rect.baseline_m))
+    for k, frame in enumerate(frames):
+        left: np.ndarray = np.frombuffer(x5.left_payloads[k][:pixels], np.uint8).astype(np.float32)
+        right: np.ndarray = np.frombuffer(x5.right_payloads[k][:pixels], np.uint8).astype(np.float32)
+        disparity: np.ndarray = left - right
+        want: np.ndarray = np.where(disparity > 0.5, focal_baseline / np.maximum(disparity, 1), 0).astype(np.float32)
+        assert np.array_equal(frame.depth.reshape(-1), want), f"replay frame {k}: depth differs"
+    print("PASS replay --x5 tcp: 12 pairs to EOF, --depth-out 12 float32 maps with exact X5 t_ns and every pixel")
 
 
 def main() -> None:
     """Run the four live scenarios and print PASS lines."""
     runner, model_lib = sys.argv[1], sys.argv[2]
     cap: Capture = resolve_capture(sys.argv)
+    check_replay_tcp(runner, model_lib, cap)
 
     for mode in ([], ["--pipeline"]):
         name: str = "pipeline" if mode else "serial"
@@ -483,7 +479,7 @@ def main() -> None:
         check_depth(run, cap, 4, 125.0, every_selected=True)
         print(
             f"PASS live {name} --stride 4 --duration 0: tee 49/49 packets byte-identical (24 pairs + 1 unpaired), "
-            f"6/24 pairs inferred, 6 K1DEP001 frames with exact X5 t_ns and all {cap.width * cap.height} codes"
+            f"6/24 pairs inferred, 6 K1DEP001 frames with exact X5 t_ns and all {cap.rect.width * cap.rect.height} codes"
         )
 
     run = run_runner(runner, model_lib, cap, ["--stride", "4", "--duration", "0", "--pipeline", "--depth-meter", "100"], None, 2.0, None)
@@ -506,7 +502,7 @@ def main() -> None:
     run = run_runner(runner, model_lib, cap, ["--stride", "4", "--duration", "0", "--pipeline"], None, 2.0, None, calibration_probe=True)
     s = run.summary
     received = int(s["x5_packets_received"])
-    encoded: list[bytes] = [p.encode(i, cap.width, cap.height) for i, p in enumerate(run.x5.sent[:received])]
+    encoded: list[bytes] = [p.encode(i, cap.rect.width, cap.rect.height) for i, p in enumerate(run.x5.sent[:received])]
     data: bytes = bytes(run.tee.data)
     assert data.startswith(cap.head + cap.calib), "second tee client got no fresh calibration"
     stream: bytes = data[len(cap.head) + len(cap.calib) :]

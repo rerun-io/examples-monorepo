@@ -40,7 +40,7 @@ integration: test_engine test-pipeline test-live
 # Live loopback: fake X5 + tee client + K1DEP001 receiver around the host runner.
 .PHONY: test-live
 test-live: runner-host test_graph.so test_live.py
-	LD_LIBRARY_PATH=$(QNN_LIBS) OMP_NUM_THREADS=2 python3 -I test_live.py ./runner-host ./test_graph.so
+	LD_LIBRARY_PATH=$(QNN_LIBS) OMP_NUM_THREADS=2 $(PYTHON) -I test_live.py ./runner-host ./test_graph.so
 
 .PHONY: clean
 clean:
