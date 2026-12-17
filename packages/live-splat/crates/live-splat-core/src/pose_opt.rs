@@ -30,7 +30,7 @@ fn axisangle_to_quat(w: Tensor<2>) -> Tensor<2> {
 }
 
 /// Rotate `[N, 3]` vectors `v` by broadcast `[1, 4]` unit quaternion `q` (`wxyz`).
-fn rotate_vecs_by_quat(q: Tensor<2>, v: Tensor<2>) -> Tensor<2> {
+pub(crate) fn rotate_vecs_by_quat(q: Tensor<2>, v: Tensor<2>) -> Tensor<2> {
     let qw = q.clone().slice(s![.., 0..1]);
     let qx = q.clone().slice(s![.., 1..2]);
     let qy = q.clone().slice(s![.., 2..3]);
