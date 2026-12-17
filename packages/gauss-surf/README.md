@@ -99,12 +99,15 @@ get no PromptDA layer.
 
 ## What the trainer does
 
-- **Catalog-native input**: all cameras, poses, video, PromptDA depth, and MoGe
-  normals stream from the Rerun dataset through a GPU-resident quantized cache
-  (NVDEC-decoded RGB, uint16-mm depth, uint8 normals).
-- **Two-call gsplat training**: 7k iterations with depth, normal-prior,
-  normal-consistency, and flatness losses on top of the standard photometric
-  term; densification runs on gsplat's `DefaultStrategy` with absgrad.
+- **Catalog-native zero-copy input**: all cameras, poses, video, PromptDA depth,
+  and MoGe normals stream from the Rerun dataset through a pipelined GPU-resident
+  quantized cache (NVDEC-decoded RGB, uint16-mm depth, uint8 normals).
+- **Batched gsplat 1.6 + Triton PGSR + Mojo SSIM training**: single-pass 8-channel
+  rasterization with fused Triton plane-feature and PGSR depth/normal/Sobel-consistency
+  kernels, shared `hexels_mojo.fused_ssim` 11×11 SSIM, `SelectiveAdam`, and
+  budget-steered `DefaultStrategy`. Defaults to `--quality-preset fast_10x`
+  (1,120 batched steps, ~11.3 s on RTX 5090), with `balanced_20s`, `high_30s`,
+  and `ultra_60s` Stage-2 surfel-spawning presets.
 - **Rust SOG v2 publication**: after training, the Rust `live-splat gauss-surf-publish`
   binary renders tangent-plane depth, normals, and ultrawide RGB on GPU, compresses
   opacity-filtered splats into SOG v2 (`SogSplats3D`), and writes all three catalog

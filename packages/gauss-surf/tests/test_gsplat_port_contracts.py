@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
 from pathlib import Path
@@ -90,31 +89,6 @@ def _require_local_artifact(path: Path) -> Path:
     return path
 
 
-def _part10_should_refine(step: int, *, num_train_data: int) -> bool:
-    """Return the integer-only Part 10 refinement predicate."""
-    warmup_length: int = 500
-    refine_every: int = 100
-    reset_every: int = 3_000
-    refine_stop: int = 5_500
-    pause_refine_after_reset: int = num_train_data + refine_every
-    return (
-        step > warmup_length
-        and step < refine_stop
-        and step % refine_every == 0
-        and step % reset_every >= pause_refine_after_reset
-    )
-
-
-def _downscale_factor(step: int) -> int:
-    """Return the historical quarter-to-half-to-full resolution factor."""
-    return 2 ** max(2 - step // 3_000, 0)
-
-
-def _sh_degree(step: int) -> int:
-    """Return the historical progressive spherical-harmonic degree."""
-    return min(step // 1_000, 3)
-
-
 @pytest.mark.golden
 def test_part6_training_log_contains_the_exact_35_refinement_steps() -> None:
     """The checked-in real run, not a reconstructed config, owns this golden."""
@@ -152,60 +126,9 @@ def test_part10_and_part8_0b_logs_contain_the_same_27_refinement_steps() -> None
     assert parsed_by_run == {"part10": PART10_REFINE_STEPS, "part8-0b": PART10_REFINE_STEPS}
 
 
-@pytest.mark.golden
-def test_part10_pause_after_reset_is_derived_from_train_frame_count() -> None:
-    """Use all train images, correcting the old wide-only 570-image contract.
-
-    Both `part10/training.log` and `part8-0b/training.log` print the same 27
-    refinement events at 1400–2900 and 4400–5400. The prior 670-step pause
-    predicted 41 events and therefore contradicted both empirical logs.
-    """
-    transforms_path: Path = _require_local_artifact(Path(__file__).parents[1] / "data/training_bundle_part10/47115416/transforms.json")
-    transforms: dict[str, object] = json.loads(transforms_path.read_text(encoding="utf-8"))
-    frames: list[dict[str, object]] = transforms["frames"]  # type: ignore[assignment]
-    chosen_frames: int = len(frames)
-    holdout_frames: int = sum(bool(frame["holdout"]) for frame in frames)
-    num_train_data: int = chosen_frames - holdout_frames
-    refine_every: int = 100
-    pause_refine_after_reset: int = num_train_data + refine_every
-
-    assert chosen_frames == 1_302
-    assert holdout_frames == 81
-    assert num_train_data == 1_221
-    assert pause_refine_after_reset == 1_321
-    assert pause_refine_after_reset != 0
-    assert tuple(step for step in range(7_000) if _part10_should_refine(step, num_train_data=num_train_data)) == PART10_REFINE_STEPS
-
-
-def test_progressive_resolution_boundaries_are_exact() -> None:
-    """Training is quarter scale before 3000, half before 6000, then full."""
-    boundary_steps: tuple[int, ...] = (0, 2_999, 3_000, 5_999, 6_000, 6_999)
-
-    factors: tuple[int, ...] = tuple(_downscale_factor(step) for step in boundary_steps)
-
-    assert factors == (4, 4, 2, 2, 1, 1)
-
-
-def test_spherical_harmonic_degree_progression_boundaries_are_exact() -> None:
-    """SH degree rises at 1000, 2000, and 3000, then remains at degree three."""
-    boundary_steps: tuple[int, ...] = (0, 999, 1_000, 1_999, 2_000, 2_999, 3_000, 6_999)
-
-    degrees: tuple[int, ...] = tuple(_sh_degree(step) for step in boundary_steps)
-
-    assert degrees == (0, 0, 1, 1, 2, 2, 3, 3)
-
-
 def test_psnr_is_averaged_per_frame_not_computed_from_pooled_mse() -> None:
-    """Pin the accepted metric definition on synthetic images.
-
-    Full checkpoint parity against ``evaluation.json`` belongs to migration
-    stage 1. This pre-port oracle pins only the formula, including a case where
-    averaging frame PSNR and converting pooled MSE differ by much more than
-    0.1 dB.
-    """
-    prediction_nchw: torch.Tensor = torch.zeros(
-        (2, 1, 2, 2), dtype=torch.float64, device="cpu"
-    )
+    """Pin the accepted metric definition on synthetic images."""
+    prediction_nchw: torch.Tensor = torch.zeros((2, 1, 2, 2), dtype=torch.float64, device="cpu")
     target_nchw: torch.Tensor = torch.stack(
         (
             torch.full((1, 2, 2), 0.1, dtype=torch.float64, device="cpu"),
@@ -213,9 +136,7 @@ def test_psnr_is_averaged_per_frame_not_computed_from_pooled_mse() -> None:
         )
     )
 
-    per_frame_psnr: torch.Tensor = per_frame_average_psnr(
-        prediction_nchw, target_nchw
-    )
+    per_frame_psnr: torch.Tensor = per_frame_average_psnr(prediction_nchw, target_nchw)
     pooled_mse: torch.Tensor = (prediction_nchw - target_nchw).square().mean()
     pooled_psnr: torch.Tensor = -10.0 * torch.log10(pooled_mse)
 

@@ -3393,8 +3393,8 @@ einops = "*"
 # for cuda 13.0 / torch 2.12 / py312, linux-64 and linux-aarch64: no source build at install,
 # and `pixi lock` no longer needs torch present (the git pin forced no-build-isolation).
 gsplat = "==1.6.0"
-# Direct gsplat seed initialization uses sklearn's three-neighbor search.
-scikit-learn = "*"
+# Seed 3-NN scale initialization (KDTree) and ultrawide geometry helpers use SciPy.
+scipy = "*"
 # Direct holdout evaluation computes SSIM through torchmetrics.
 torchmetrics = "*"
 
@@ -3403,6 +3403,8 @@ gauss-surf = { path = "packages/gauss-surf", editable = true }
 arkitscenes-download = { path = "packages/arkitscenes-download", editable = true }
 monopriors = { path = "packages/monoprior", editable = true }
 trtkit = { path = "packages/trtkit", editable = true }
+# Shared fused 11x11 Mojo SSIM kernel (1.6-1.8x faster than Triton and 12.8x faster cold start).
+hexels-mojo = { path = "packages/hexels-mojo", editable = true }
 plyfile = ">=1.1,<2"
 
 [feature.gauss-surf.pypi-options.dependency-overrides]
@@ -3411,10 +3413,7 @@ sam3 = { path = "packages/sam3", editable = true }
 
 [feature.gauss-surf.activation.env]
 PACKAGE_DIR = "packages/gauss-surf"
-PYREFLY_TARGET = "src/gauss_surf/apis src/gauss_surf/train_gsplat src/gauss_surf/catalog.py src/gauss_surf/frame_selection.py src/gauss_surf/gaussurf_geometry.py src/gauss_surf/gaussurf_losses.py src/gauss_surf/gsplat_schedule.py src/gauss_surf/normals_encoding.py src/gauss_surf/render_io.py src/gauss_surf/uw_geometry.py src/gauss_surf/__init__.py tools"
-# The pinned gsplat fork accepts extra_signals, but another workspace gsplat
-# install wins Pyrefly's global site-package resolution and lacks those kwargs.
-PYREFLY_EXTRA_ARGS = "--baseline pyrefly-baseline.json"
+PYREFLY_TARGET = "src/gauss_surf/apis src/gauss_surf/train_gsplat src/gauss_surf/catalog.py src/gauss_surf/frame_selection.py src/gauss_surf/normals_encoding.py src/gauss_surf/render_io.py src/gauss_surf/uw_geometry.py src/gauss_surf/__init__.py tools"
 
 [feature.gauss-surf.tasks.gauss-surf-build-publisher]
 depends-on = [{ task = "live-splat-build", environment = "live-splat" }]
@@ -3456,11 +3455,11 @@ env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
 description = "Reseed one dataforge ARKitScenes segment (--video-id arkitscenes__<id> --dataset-root <dataforge output root>) on the development catalog"
 
 [feature.gauss-surf.tasks.gauss-surf-train-gsplat]
-depends-on = ["gauss-surf-build-publisher"]
+depends-on = ["gauss-surf-build-publisher", "_hexels-mojo-build"]
 cmd = "python tools/apps/train_gsplat.py"
 cwd = "packages/gauss-surf"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Train the direct gsplat recipe and publish all three splat layers via Rust SOG v2"
+description = "Train with batched Triton PGSR gsplat + Mojo fused SSIM and publish all three splat layers via Rust SOG v2"
 
 [tasks.gauss-surf-segment-pipeline]
 args = ["video_id", "dataset_name", "timestamp"]
@@ -3471,7 +3470,7 @@ depends-on = [
     { task = "gauss-surf-ultrawide-signals", environment = "gauss-surf", args = ["--video-id", "{{ video_id }}", "--dataset-name", "{{ dataset_name }}"] },
     { task = "gauss-surf-train-gsplat", environment = "gauss-surf", args = ["--video-id", "{{ video_id }}", "--dataset-name", "{{ dataset_name }}", "--timestamp", "{{ timestamp }}"] },
 ]
-description = "Run signal preparation, two-call gsplat training, and Rust SOG v2 publication"
+description = "Run signal preparation, batched Triton PGSR training, and Rust SOG v2 publication"
 
 # ════════════════════════════════════════════════════════════════════════════
 # pose-app — unified SAM3 + 2D pose Gradio playground
@@ -5444,6 +5443,8 @@ gauss-surf = { features = [
     "catalog-common",
     "rerun-prerelease",
     "cuda",
+    "lietorch-mojo",
+    "hexels-mojo-kernels",
     "gauss-surf",
     "torchcodec",
     "ffmpeg",
@@ -5452,6 +5453,9 @@ gauss-surf-dev = { features = [
     "catalog-common",
     "rerun-prerelease",
     "cuda",
+    "lietorch-mojo",
+    "hexels-mojo-kernels",
+    "hexels-mojo-kernels-tests",
     "gauss-surf",
     "dev",
     "torchcodec",

@@ -96,17 +96,27 @@ def luma_codes(frame: av.VideoFrame) -> UInt16[ndarray, "h w"]:
     return codes
 
 
-def iter_depth_codes(samples: Iterable[Buffer]) -> Iterator[UInt16[ndarray, "h w"]]:
+def iter_depth_codes(samples: Iterable[Buffer], *, threads: int = 1) -> Iterator[UInt16[ndarray, "h w"]]:
     """Decode a whole stream from its first sample (a keyframe) in order: one code image per sample.
+
+    Args:
+        samples: Encoded AV1 temporal units starting from a keyframe.
+        threads: Decoder threads forwarded to :func:`decode_on_cpu` (``1`` disables frame threading).
 
     Raises:
         ValueError: A frame is not 10-bit.
     """
-    for frame in decode_on_cpu(samples, "av1"):
+    for frame in decode_on_cpu(samples, "av1", threads=threads):
         yield luma_codes(frame)
 
 
-def depth_codes_at(samples: Sequence[Buffer], times_ns: Int64[ndarray, "n"], query_ns: Int64[ndarray, "q"]) -> UInt16[ndarray, "q h w"]:
+def depth_codes_at(
+    samples: Sequence[Buffer],
+    times_ns: Int64[ndarray, "n"],
+    query_ns: Int64[ndarray, "q"],
+    *,
+    threads: int = 1,
+) -> UInt16[ndarray, "q h w"]:
     """Latest-at codes for each query time: the stream is decoded in order once, up to the last frame a query needs, and
     only the frames a query lands on are kept. ``times_ns`` are the samples' times, non-decreasing (decode order).
 
@@ -128,7 +138,7 @@ def depth_codes_at(samples: Sequence[Buffer], times_ns: Int64[ndarray, "n"], que
     needed: int = int(frame_of_query.max()) + 1
     out: np.ndarray | None = None
     decoded: int = 0
-    for index, codes in enumerate(iter_depth_codes(samples[:needed])):
+    for index, codes in enumerate(iter_depth_codes(samples[:needed], threads=threads)):
         decoded = index + 1
         slots: list[int] | None = slots_of_frame.get(index)
         if slots is None:

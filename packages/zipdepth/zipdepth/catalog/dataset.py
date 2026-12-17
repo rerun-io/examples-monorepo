@@ -38,7 +38,7 @@ from datafusion import col
 from jaxtyping import Bool, Int64, Shaped, UInt8, UInt16
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
-from simplecv.catalog_video import packet_views
+from simplecv.catalog_video import component_bytes_views, packet_views
 from simplecv.catalog_video_reader import ChunkedVideoDecoder, open_decoders
 from simplecv.depth_video import (
     DepthVideo,
@@ -183,56 +183,6 @@ def decode_uint16_png(blob_bytes: UInt8[ndarray, "n"], *, threads: int) -> UInt1
     if depth_mm_hw.dtype != np.uint16:
         raise ValueError(f"depth PNG decodes to {depth_mm_hw.dtype}, not uint16 millimetres")
     return depth_mm_hw
-
-
-def component_bytes_views(column: pa.ChunkedArray, column_name: str) -> list[UInt8[ndarray, "n_bytes"]]:
-    """Return byte views into each Arrow chunk for one uint8 component instance per row.
-
-    Args:
-        column: Rerun ``list<list<uint8>>`` component column. Each outer row
-            must contain exactly one component instance.
-        column_name: Fully-qualified column name used in validation errors.
-
-    Returns:
-        One zero-copy uint8 view into its source chunk's values buffer per row.
-    """
-    views: list[UInt8[ndarray, "n_bytes"]] = []
-    chunk: pa.Array
-    for chunk in column.chunks:
-        if not isinstance(chunk, pa.ListArray):
-            raise ValueError(f"{column_name}: expected list rows, got {chunk.type}")
-        if chunk.offset != 0:
-            raise ValueError(f"{column_name}: outer chunk offset must be zero, got {chunk.offset}")
-        if chunk.null_count != 0:
-            raise ValueError(f"{column_name}: outer rows must not be null")
-        outer_offsets: Shaped[ndarray, "n_rows_plus_one"] = chunk.offsets.to_numpy()
-        if not bool(np.all(np.diff(outer_offsets) == 1)):
-            raise ValueError(f"{column_name}: each row must contain exactly one component instance")
-
-        inner: pa.Array = chunk.values
-        if not isinstance(inner, pa.ListArray):
-            raise ValueError(f"{column_name}: expected list component instances, got {inner.type}")
-        if inner.offset != 0:
-            raise ValueError(f"{column_name}: inner array offset must be zero, got {inner.offset}")
-        if inner.null_count != 0:
-            raise ValueError(f"{column_name}: component instances must not be null")
-        data: pa.Array = inner.values
-        if not pa.types.is_uint8(data.type):
-            raise ValueError(f"{column_name}: expected uint8 component values, got {data.type}")
-        if data.null_count != 0:
-            raise ValueError(f"{column_name}: component values must not be null")
-        data_buffer: pa.Buffer | None = data.buffers()[1]
-        if data_buffer is None:
-            raise ValueError(f"{column_name}: component values have no Arrow data buffer")
-        all_bytes_n: UInt8[ndarray, "all_bytes"] = np.frombuffer(data_buffer, dtype=np.uint8, offset=data.offset, count=len(data))
-        inner_offsets: Shaped[ndarray, "n_instances_plus_one"] = inner.offsets.to_numpy()
-        row: int
-        for row in range(len(chunk)):
-            instance: int = int(outer_offsets[row])
-            start: int = int(inner_offsets[instance]) - data.offset
-            end: int = int(inner_offsets[instance + 1]) - data.offset
-            views.append(all_bytes_n[start:end])
-    return views
 
 
 def _confidence_columns(available: set[str], segment_id: str) -> list[str]:
