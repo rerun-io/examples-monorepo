@@ -1,13 +1,21 @@
 //! Live splat storage keeping parameters, Adam moments, and anchor IDs aligned across appends, pruning, and Morton reorders.
 
-use crate::{fast_train::morton_sort_permutation, seeding::Seed};
+use crate::{
+    fast_train::morton_sort_permutation,
+    seeding::{Occupancy, Seed},
+};
 use anyhow::{Result, ensure};
-use brush_render::gaussian_splats::{SplatRenderMode, Splats};
+use brush_render::{
+    gaussian_splats::{SplatRenderMode, Splats, inverse_sigmoid},
+    sh::rgb_to_sh,
+};
 use burn::{
     module::Param,
     optim::{AdamState, AdaptiveMomentumState},
     tensor::{Device, Gradients, Int, Tensor, TensorData},
 };
+use glam::Vec3;
+use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
 
 // Parameters, optimizer rows and anchor IDs always share the same ordering.
 pub(crate) enum Rows<const D: usize> {
@@ -74,7 +82,7 @@ impl<const D: usize> Slots<D> {
     }
 }
 
-pub(crate) struct Map {
+pub struct Map {
     pub(crate) splats: Splats,
     pub(crate) ids: Vec<u32>,
     pub(crate) transforms: Slots<2>,
@@ -172,5 +180,157 @@ impl Map {
         self.opacity
             .resize(&mut self.splats.raw_opacities, Rows::Keep(keep.clone()));
         Ok(())
+    }
+}
+
+mod mesh;
+
+#[derive(Clone, Debug)]
+pub struct MeshSeed {
+    pub positions: Vec<Vec3>,
+    pub colors: Vec<[u8; 3]>,
+    /// Linear standard deviations in metres. None selects mean 3-NN distance.
+    pub scales: Option<Vec<Vec3>>,
+}
+
+impl MeshSeed {
+    fn validate(&self) -> Result<()> {
+        let n = self.positions.len();
+        ensure!(
+            n > 0 && n == self.colors.len() && self.positions.iter().all(|p| p.is_finite()),
+            "invalid mesh positions or colors"
+        );
+        if let Some(s) = &self.scales {
+            ensure!(
+                s.len() == n && s.iter().all(|v| v.is_finite() && v.min_element() > 0.),
+                "expected a positive scale per vertex"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn decimate(self, voxel_size: Option<f32>, cap: usize) -> Result<Self> {
+        self.validate()?;
+        ensure!(
+            cap > 0 && voxel_size.is_none_or(|x| x.is_finite() && x > 0.),
+            "invalid mesh decimation"
+        );
+        if voxel_size.is_none() && self.positions.len() <= cap {
+            return Ok(self);
+        }
+        let mut grid = voxel_size.map(Occupancy::new);
+        let mut keep: Vec<_> = (0..self.positions.len())
+            .filter(|&i| grid.as_mut().is_none_or(|g| g.insert(self.positions[i])))
+            .collect();
+        if keep.len() > cap {
+            // Taking an ordered prefix would discard whole regions of a scanned mesh.
+            keep.shuffle(&mut StdRng::seed_from_u64(42));
+            keep.truncate(cap);
+        }
+        Ok(Self {
+            positions: keep.iter().map(|&i| self.positions[i]).collect(),
+            colors: keep.iter().map(|&i| self.colors[i]).collect(),
+            scales: self.scales.map(|v| keep.iter().map(|&i| v[i]).collect()),
+        })
+    }
+}
+
+impl Map {
+    pub fn from_mesh_seeds(
+        positions: Vec<Vec3>,
+        colors: Vec<[u8; 3]>,
+        scales: Option<Vec<Vec3>>,
+        sh_degree: u32,
+        device: &Device,
+    ) -> Result<Self> {
+        let seed = MeshSeed {
+            positions,
+            colors,
+            scales,
+        };
+        seed.validate()?;
+        ensure!(sh_degree <= 3, "SH degree must be <=3");
+        let n = seed.positions.len();
+        let mut rng = StdRng::seed_from_u64(42);
+        let (logs, rotations) = if let Some(scales) = seed.scales {
+            (
+                scales
+                    .into_iter()
+                    .flat_map(|v| v.to_array().map(f32::ln))
+                    .collect(),
+                [1., 0., 0., 0.].repeat(n),
+            )
+        } else {
+            // Random orientations break the argmin tie of isotropic seeds without a preferred world axis.
+            let logs = mesh::neighbor_scales(&seed.positions)?
+                .into_iter()
+                .flat_map(|d| [d.ln(); 3])
+                .collect();
+            let rotations = (0..n)
+                .flat_map(|_| {
+                    let u = rng.random::<f32>();
+                    let (a, b) = (rng.random::<f32>() * std::f32::consts::TAU).sin_cos();
+                    let (c, d) = (rng.random::<f32>() * std::f32::consts::TAU).sin_cos();
+                    [
+                        (1. - u).sqrt() * a,
+                        (1. - u).sqrt() * b,
+                        u.sqrt() * c,
+                        u.sqrt() * d,
+                    ]
+                })
+                .collect();
+            (logs, rotations)
+        };
+        let splats = Splats::from_raw(
+            seed.positions
+                .into_iter()
+                .flat_map(|p| p.to_array())
+                .collect(),
+            rotations,
+            logs,
+            seed.colors
+                .into_iter()
+                .flat_map(|rgb| rgb_to_sh(Vec3::from_array(rgb.map(f32::from)) / 255.).to_array())
+                .collect(),
+            vec![inverse_sigmoid(0.1); n],
+            SplatRenderMode::Default,
+            device,
+        )
+        .with_sh_degree(sh_degree);
+        Ok(Self {
+            splats,
+            ids: vec![u32::MAX; n],
+            transforms: Slots::default(),
+            sh: Slots::default(),
+            opacity: Slots::default(),
+        })
+    }
+
+    pub fn splats(&self) -> &Splats {
+        &self.splats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinning_preserves_vertex_attributes_and_caps_seeds() {
+        let mesh = MeshSeed {
+            positions: vec![Vec3::ZERO, Vec3::splat(0.01), Vec3::X, Vec3::Y],
+            colors: vec![[1; 3], [2; 3], [3; 3], [4; 3]],
+            scales: Some(vec![
+                Vec3::ONE,
+                Vec3::splat(2.),
+                Vec3::splat(3.),
+                Vec3::splat(4.),
+            ]),
+        };
+        let thin = mesh.decimate(Some(0.1), 3).unwrap();
+        assert_eq!(thin.positions, [Vec3::ZERO, Vec3::X, Vec3::Y]);
+        assert_eq!(thin.colors, [[1; 3], [3; 3], [4; 3]]);
+        assert_eq!(thin.scales.as_ref().unwrap()[1], Vec3::splat(3.));
+        assert_eq!(thin.decimate(None, 2).unwrap().positions.len(), 2);
     }
 }

@@ -12,7 +12,7 @@ mod incremental_ops;
 mod incremental_types;
 pub mod live;
 mod live_stream;
-mod map;
+pub mod map;
 pub mod metrics;
 pub mod pose_opt;
 pub mod ppisp;
