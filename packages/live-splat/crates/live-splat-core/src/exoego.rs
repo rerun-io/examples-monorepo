@@ -2,7 +2,7 @@
 
 use crate::{
     camera::FrameCamera,
-    frame::{DepthObservation, DepthScaleKind, FrameSource, FrameSplit, PosedFrame},
+    frame::{DepthObservation, FrameSource, FrameSplit, PosedFrame},
 };
 use anyhow::{Result, ensure};
 pub use exoego_reader::ExoEgoReadOptions;
@@ -153,7 +153,6 @@ pub async fn load_exoego_dataset(cfg: &ExoEgoLoadConfig) -> Result<ExoEgoDataset
                 min_confidence: cfg.min_confidence,
                 min_depth_m: d.min_depth_m,
                 max_depth_m: d.max_depth_m,
-                scale_kind: DepthScaleKind::Metric,
             })
         } else {
             None

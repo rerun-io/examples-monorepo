@@ -1,18 +1,17 @@
 //! CLI for depth-agnostic, camera-agnostic real-time Gaussian splatting on Brush (wgpu).
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use live_splat_core::{
     exoego::{ExoEgoLoadConfig, ExoEgoReadOptions, load_exoego_dataset},
     fast_schedule::FastSchedule,
     fast_train::FastTrainPreset,
-    frame::{DatasetManifest, DepthProvider},
+    frame::DatasetManifest,
     incremental::{
         IncrementalConfig, IncrementalTrainer, bench_step_with_ppisp, load_map, save_map,
     },
     live::{LiveConfig, LoopClosureMode, SyntheticDrift, live},
     metrics::evaluate_frames,
-    moge2::SubprocessDepthProvider,
     ppisp::PpispConfig,
     rerun_log::{log_splats_sog, open_rrd},
     sog::Scene,
@@ -23,7 +22,6 @@ use std::path::PathBuf;
 #[value(rename_all = "kebab-case")]
 enum DepthProviderChoice {
     Recording,
-    Moge2,
     None,
 }
 
@@ -344,9 +342,6 @@ enum Command {
         downscale: u32,
         #[arg(long)]
         force_pinhole: bool,
-        /// Command line invoking a `MOGE0001` worker (whitespace-separated, used with `--depth-provider moge2`).
-        #[arg(long)]
-        moge2_cmd: Option<String>,
     },
     Eval {
         #[arg(long)]
@@ -484,7 +479,6 @@ async fn main() -> Result<()> {
             min_confidence,
             downscale,
             force_pinhole,
-            moge2_cmd,
         } => {
             let cfg = train.to_config(true);
             let opts = LiveConfig {
@@ -508,21 +502,6 @@ async fn main() -> Result<()> {
                 save_renders,
             };
             let load_depth = train.depth_provider == DepthProviderChoice::Recording;
-            let provider: Option<Box<dyn DepthProvider>> = match train.depth_provider {
-                DepthProviderChoice::Moge2 => {
-                    let cmd_str = moge2_cmd
-                        .as_deref()
-                        .context("--moge2-cmd is required when --depth-provider moge2")?;
-                    let parts: Vec<String> =
-                        cmd_str.split_whitespace().map(str::to_owned).collect();
-                    ensure!(!parts.is_empty(), "empty --moge2-cmd");
-                    Some(Box::new(SubprocessDepthProvider::spawn(
-                        &parts[0],
-                        &parts[1..],
-                    )?))
-                }
-                DepthProviderChoice::Recording | DepthProviderChoice::None => None,
-            };
             let (source, holdout) = if !rrd_paths.is_empty() {
                 let ds = load_exoego_dataset(&ExoEgoLoadConfig {
                     rrd_paths,
@@ -554,7 +533,7 @@ async fn main() -> Result<()> {
                     m.load_holdout(dataset)?,
                 )
             };
-            let summary = live(source, &holdout, device, cfg, opts, provider, None).await?;
+            let summary = live(source, &holdout, device, cfg, opts, None, None).await?;
             write_json(out_json.as_ref(), &summary)?;
         }
         Command::Eval {

@@ -14,7 +14,6 @@ pub mod live;
 mod live_stream;
 mod map;
 pub mod metrics;
-pub mod moge2;
 pub mod pose_opt;
 pub mod ppisp;
 pub mod render_budget;

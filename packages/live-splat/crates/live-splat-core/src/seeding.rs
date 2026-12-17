@@ -2,7 +2,7 @@
 
 use crate::{
     camera::FrameCamera,
-    frame::{DepthObservation, DepthScaleKind, PosedFrame},
+    frame::{DepthObservation, PosedFrame},
 };
 use brush_render::sh::rgb_to_sh;
 use glam::{Mat4, Quat, Vec3};
@@ -140,7 +140,6 @@ impl SeedRays {
         confidence: Option<&'a [u8]>,
         min_confidence: u8,
         mask: Option<&'a [u8]>,
-        scale: f32,
     ) -> impl Iterator<Item = (usize, Vec3, f32)> + 'a {
         let coincident = self.translation.length_squared() < 1e-12;
         self.rays.iter().filter_map(move |r| {
@@ -149,7 +148,7 @@ impl SeedRays {
             {
                 return None;
             }
-            let z = depth_m[r.depth_index] * scale;
+            let z = depth_m[r.depth_index];
             if !(z > 0. && z.is_finite()) {
                 return None;
             }
@@ -201,43 +200,6 @@ impl SeedRayCache {
     }
 }
 
-/// Robust median scale alignment of `RelativeAffine` mono depth against sparse landmarks.
-pub(crate) fn estimate_relative_scale(
-    obs: &DepthObservation,
-    depth_m: &[f32],
-    sparse_world: Option<&[Vec3]>,
-    frame: &PosedFrame,
-) -> f32 {
-    if obs.scale_kind == DepthScaleKind::Metric {
-        return 1.0;
-    }
-    let Some(points) = sparse_world.filter(|p| !p.is_empty()) else {
-        return 1.0;
-    };
-    let inv_rot = frame.rotation.inverse();
-    let depth_t_rgb = obs.rgb_t_depth.inverse();
-    let mut ratios = Vec::new();
-    for &pw in points {
-        let p_rgb = inv_rot * (pw - frame.position);
-        let p_dep = depth_t_rgb.transform_point3(p_rgb);
-        if p_dep.z <= obs.min_depth_m {
-            continue;
-        }
-        if let Some(idx) = project_to_index(&obs.camera, p_dep) {
-            let z_pred = depth_m[idx];
-            if z_pred > 1e-3 && z_pred.is_finite() {
-                ratios.push(p_dep.z / z_pred);
-            }
-        }
-    }
-    if ratios.len() < 8 {
-        return 1.0;
-    }
-    let mid = ratios.len() / 2;
-    ratios.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-    ratios[mid].clamp(0.05, 20.0)
-}
-
 pub(crate) fn seed_from_depth(
     rays: &SeedRays,
     f: &PosedFrame,
@@ -249,14 +211,12 @@ pub(crate) fn seed_from_depth(
     rng: &mut impl Rng,
 ) -> Vec<Seed> {
     let depth_m = &obs.depth_m;
-    let scale = estimate_relative_scale(obs, depth_m, f.sparse_points.as_deref(), f);
     let mut candidates = Vec::with_capacity(rays.rays.len());
     for (index, cam, z) in rays.samples(
         depth_m,
         obs.confidence.as_deref(),
         obs.min_confidence,
         lens_mask,
-        scale,
     ) {
         let color = Vec3::new(
             f.rgb[3 * index] as f32,
@@ -393,7 +353,6 @@ pub(crate) fn build_inv_depth_target(
     lens_mask: Option<&[u8]>,
 ) -> (FrameCamera, Vec<f32>, Vec<f32>) {
     let depth_m = &obs.depth_m;
-    let scale = estimate_relative_scale(obs, depth_m, f.sparse_points.as_deref(), f);
     let coarse = obs.camera.width < f.width()
         && obs.camera.height < f.height()
         && obs.rgb_t_depth.abs_diff_eq(Mat4::IDENTITY, 1e-5);
@@ -407,7 +366,7 @@ pub(crate) fn build_inv_depth_target(
                 Some(c) => f32::from(c[i]).max(1.0) / 2.0,
                 None => 1.0,
             };
-            let z = depth_m[i] * scale;
+            let z = depth_m[i];
             if z > obs.min_depth_m && z <= obs.max_depth_m && z.is_finite() {
                 inv[i] = 1.0 / z;
                 weights[i] = conf_w.min(1.0);
@@ -423,7 +382,6 @@ pub(crate) fn build_inv_depth_target(
         obs.confidence.as_deref(),
         obs.min_confidence,
         lens_mask,
-        scale,
     ) {
         if z > obs.min_depth_m && cam.z > 0.1 {
             let d = 1.0 / cam.z;
@@ -463,7 +421,6 @@ mod tests {
             min_confidence: 1,
             min_depth_m: 0.1,
             max_depth_m: 20.0,
-            scale_kind: DepthScaleKind::Metric,
         };
         let frame = PosedFrame {
             frame_id: 7,
