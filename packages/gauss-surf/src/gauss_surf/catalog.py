@@ -2,6 +2,7 @@
 
 import sys
 from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from arkitscenes_download.cells import component_instance as _single_instance  #
 from arkitscenes_download.paths import CATALOG_NAME, TIMELINE
 from arkitscenes_download.timestamps import TimedeltaNs, match_exact_timestamps, table_timestamps  # noqa: F401  # re-exported
 from datafusion import DataFrame, col
+from einops import rearrange
 from jaxtyping import Float32, Int64, UInt8
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry, DatasetSelection, OnDuplicateSegmentLayer, RegistrationOperation
@@ -244,8 +246,24 @@ class SegmentReader:
             )
         return self._videos[entity_path]
 
+    def dense_batches(
+        self, entity_path: str, *, device: torch.device, batch_size: int, cache_dense: bool
+    ) -> Iterator[UInt8[Tensor, "b h w 3"]]:
+        """Yield every packet in decoder layout and optionally retain short streams on device."""
+        dense: list[UInt8[Tensor, "h w 3"]] = []
+        with closing(ChunkedVideoDecoder(self.video(entity_path), 0, device)) as decoder:
+            for start in range(0, len(decoder), batch_size):
+                batch: UInt8[Tensor, "b 3 h w"] = decoder.get_frames_at(range(start, min(start + batch_size, len(decoder))))
+                # Making this view contiguous changes the reduction order for grayscale and variance.
+                frames: UInt8[Tensor, "b h w 3"] = rearrange(batch, "b c h w -> b h w c")
+                if cache_dense and frames[0].nbytes * len(decoder) <= 1 << 30:
+                    dense.extend(frames.unbind())
+                yield frames
+            if len(dense) == len(decoder):
+                self._frames[entity_path] = dense
+
     def decode_batches(
-        self, entity_path: str, timestamps: TimedeltaNs, *, device: torch.device, batch_size: int, cache_dense: bool = False
+        self, entity_path: str, timestamps: TimedeltaNs, *, device: torch.device, batch_size: int
     ) -> Iterator[UInt8[Tensor, "b h w 3"]]:
         """Prefetch exact uint8 RGB batches while the consumer processes the preceding batch."""
         if batch_size < 1:
@@ -263,15 +281,8 @@ class SegmentReader:
                 yield torch.stack([cached[index] for index in chunk]).to(device=device)
             return
 
-        # The full ultrawide stream usually fits in 1 GiB. Longer streams reuse only compressed packets.
-        retain: bool = cache_dense and np.array_equal(timestamps, video.streams[0].times)
-        dense: list[UInt8[Tensor, "h w 3"]] = []
         for (frames,) in PrefetchedChunks(video, chunks, str(device)):
-            if retain and frames[0].nbytes * len(indices) <= 1 << 30:
-                dense.extend(frames.unbind())
             yield frames
-        if len(dense) == len(indices):
-            self._frames[entity_path] = dense
 
     def decode_frames(
         self,

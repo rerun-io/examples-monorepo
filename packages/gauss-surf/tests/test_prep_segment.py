@@ -19,7 +19,7 @@ from datafusion import SessionContext
 from monopriors.models.moge_v2 import MoGeV2NormalOutput, MoGeV2TrtPredictor
 from rerun.catalog import DatasetEntry, DatasetSelection
 from rerun.chunk import RrdReader
-from simplecv.catalog_video_reader import StreamIndex
+from simplecv.catalog_video_reader import ChunkedVideoDecoder, StreamIndex
 
 from gauss_surf.apis import moge_normals as wide
 from gauss_surf.apis import ultrawide_signals as uw
@@ -68,8 +68,10 @@ def test_prep_writes_all_layers_from_one_selection_without_registration(tmp_path
     index: StreamIndex = StreamIndex(entity="/video", times=times, keyframes=np.ones(1, dtype=bool), codec="h264")
     monkeypatch.setattr("gauss_surf.catalog.read_video_index", MagicMock(return_value=(index,)))
     frames: UInt8[Tensor, "1 480 640 3"] = torch.full((1, 480, 640, 3), 70, dtype=torch.uint8)
-    decode: MagicMock = MagicMock(return_value=[[frames]])
-    monkeypatch.setattr("gauss_surf.catalog.PrefetchedChunks", decode)
+    decode: MagicMock = MagicMock(return_value=frames.movedim(-1, 1).contiguous())
+    monkeypatch.setattr(ChunkedVideoDecoder, "get_frames_at", decode)
+    prefetch: MagicMock = MagicMock()
+    monkeypatch.setattr("gauss_surf.catalog.PrefetchedChunks", prefetch)
 
     def predict(rgb: UInt8[Tensor, "b h w 3"]) -> MoGeV2NormalOutput:
         normals: Float32[Tensor, "b h w 3"] = torch.zeros_like(rgb, dtype=torch.float32)
@@ -83,6 +85,7 @@ def test_prep_writes_all_layers_from_one_selection_without_registration(tmp_path
     assert set(paths) == {"frame_selection", "moge_normals", "ultrawide_depth", "ultrawide_normals"}
     dataset.register.assert_not_called()
     assert decode.call_count == 2
+    prefetch.assert_not_called()
     assert [tuple(call.args[0].shape) for call in predictor.predict_normals.call_args_list] == [(1, 756, 1008, 3), (1, 480, 640, 3)]
     images: set[str] = set()
     for path in paths.values():

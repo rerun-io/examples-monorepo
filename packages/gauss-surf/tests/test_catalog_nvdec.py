@@ -14,6 +14,7 @@ pytest.importorskip("rerun.catalog", reason="requires the rerun.catalog dependen
 pytest.importorskip("torchcodec", reason="requires the torchcodec dependency in this environment")
 
 from arkitscenes_download.paths import TIMELINE, VIDEO_WIDE  # noqa: E402
+from jaxtyping import Float32, UInt8  # noqa: E402
 from rerun.catalog import DatasetEntry  # noqa: E402
 from simplecv.testing import encode_h264  # noqa: E402
 from torch import Tensor  # noqa: E402
@@ -63,6 +64,8 @@ def test_decode_frames_yields_the_requested_frames_on_cuda(dataset: DatasetEntry
 
 
 def test_frame_selection_scores_every_packet_from_cuda_frames(dataset: DatasetEntry, monkeypatch: pytest.MonkeyPatch) -> None:
+    from simplecv.catalog_video_reader import ChunkedVideoDecoder, open_decoders
+
     import gauss_surf.apis.frame_selection as frame_selection
 
     devices: list[str] = []
@@ -79,10 +82,16 @@ def test_frame_selection_scores_every_packet_from_cuda_frames(dataset: DatasetEn
     np.testing.assert_array_equal(measured.timestamps, TIMES)
     assert measured.sharpness.shape == (FRAMES,) and np.isfinite(measured.sharpness).all()
 
+    decoder: ChunkedVideoDecoder = open_decoders(dataset, "segment", [VIDEO_WIDE], TIMELINE, torch.device("cuda"))[0]
+    expected: list[Float32[Tensor, "b"]] = []
+    for first in range(0, FRAMES, 16):
+        batch: UInt8[Tensor, "b 3 h w"] = decoder.get_frames_at(range(first, min(first + 16, FRAMES)))
+        expected.append(score(batch.movedim(1, -1)).cpu())
+    decoder.close()
+    np.testing.assert_array_equal(measured.sharpness, torch.cat(expected).numpy())
+
 
 def test_prefetched_batches_preserve_exact_order_and_short_tail(dataset: DatasetEntry, samples: list[tuple[bytes, bool]]) -> None:
-    from jaxtyping import UInt8
-
     from gauss_surf.catalog import SegmentReader
 
     reader: SegmentReader = SegmentReader(dataset, "segment")

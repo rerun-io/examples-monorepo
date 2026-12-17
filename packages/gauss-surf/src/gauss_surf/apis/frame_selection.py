@@ -1,5 +1,6 @@
 """Select sharp ARKitScenes frames and publish a catalog layer."""
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -82,7 +83,7 @@ def _score_camera(
     timestamps_n: TimedeltaNs = reader.video(entity_path).streams[0].times
     sharpness_parts: list[Float32[Tensor, "batch"]] = []
     with torch.inference_mode():
-        for frames in reader.decode_batches(entity_path, timestamps_n, device=device, batch_size=batch_size, cache_dense=cache_dense):
+        for frames in reader.dense_batches(entity_path, device=device, batch_size=batch_size, cache_dense=cache_dense):
             sharpness_parts.append(sharpness_scores(frames))
     sharpness_n: Float32[ndarray, "n_frames"] = torch.cat(sharpness_parts).cpu().numpy()
     assert len(sharpness_n) == len(timestamps_n), f"{entity_path} scored {len(sharpness_n)} of {len(timestamps_n)} packets"
@@ -139,8 +140,12 @@ class ChosenTimes:
 def select_segment(reader: SegmentReader, config: Config, rrd_path: Path, device: torch.device, *, cache_dense: bool = False) -> ChosenTimes:
     """Write the selection and retain its packet identities for in-process consumers."""
     video_id: str = reader.video_id
-    wide_measurements: CameraMeasurements = _score_camera(reader, VIDEO_WIDE, device, config.score_batch_size, cache_dense=cache_dense)
-    ultrawide_measurements: CameraMeasurements = _score_camera(reader, VIDEO_ULTRAWIDE, device, config.score_batch_size, cache_dense=cache_dense)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="score-ultrawide") as pool:
+        ultrawide: Future[CameraMeasurements] = pool.submit(
+            _score_camera, reader, VIDEO_ULTRAWIDE, device, config.score_batch_size, cache_dense=cache_dense
+        )
+        wide_measurements: CameraMeasurements = _score_camera(reader, VIDEO_WIDE, device, config.score_batch_size, cache_dense=cache_dense)
+        ultrawide_measurements: CameraMeasurements = ultrawide.result()
     wide_result: SelectionResult = select_wide_frames(
         wide_measurements.sharpness,
         wide_measurements.timestamps,
