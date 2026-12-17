@@ -30,6 +30,7 @@ printf '%s\n' \
   _slam_ios_replay _slam_ios_free _slam_ios_progress _slam_ios_stop \
   _slam_ios_start_viewer _slam_ios_viewer_catalog _slam_ios_catalog_status \
   _slam_live_start _slam_live_push_gyro _slam_live_push_accel _slam_live_push_frame \
+  _slam_live_push_frame_nv12 \
   _slam_live_status _slam_live_stop _slam_live_push_video \
   _slam_ios_log_start _slam_ios_quarter_turns _slam_ios_viewer_port > "$OUTDIR/exported.txt"
 xcrun -sdk "$SDK" ld -r -arch arm64 -platform_version "$PLATFORM" 17.0 27.2 -all_load \

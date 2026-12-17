@@ -7,10 +7,14 @@ use rerun::RecordingStream;
 use rerun::RecordingStreamBuilder;
 use slam_rs::Vio;
 use slam_rs::calib::Calibration;
+use slam_rs::viz_colors::{
+    ColorImage, DIM_TRAJECTORY_RGB, IMAGE_PLANE_DISTANCE_M, KEYPOINT_RADIUS_UI_POINTS,
+    LANDMARK_RADIUS_M, ObservationColors,
+};
 use std::path::Path;
 
-/// Every 4th frame keeps viewer memory under ~1.1 GB on 3682-frame stereo runs while staying smooth.
-const IMAGE_EVERY: usize = 4;
+/// Every 2nd frame keeps the 3D frustum image responsive while staying well within iOS viewer memory.
+const IMAGE_EVERY: usize = 2;
 /// Trajectory strip and accumulated 3D map landmarks refresh every 10 frames.
 const MAP_EVERY: usize = 10;
 /// Cap accumulated map landmarks so long runs stay bounded in memory.
@@ -88,6 +92,7 @@ pub struct Viz {
     t0_ns: Option<i64>,
     trajectory: Vec<[f32; 3]>,
     landmarks: std::collections::HashMap<u64, [f32; 3]>,
+    obs_colors: ObservationColors,
 }
 
 impl Viz {
@@ -126,6 +131,7 @@ impl Viz {
             t0_ns: None,
             trajectory: Vec::new(),
             landmarks: std::collections::HashMap::new(),
+            obs_colors: ObservationColors::default(),
         })
     }
 
@@ -147,7 +153,20 @@ impl Viz {
                     [camera.center[0], camera.center[1], 1.0],
                 ])
                 .with_resolution(camera.resolution)
-                .with_image_plane_distance(0.3),
+                .with_camera_xyz(rerun::components::ViewCoordinates::RDF)
+                .with_image_plane_distance(IMAGE_PLANE_DISTANCE_M),
+            )
+            .map_err(fail)?;
+        self.rec
+            .log_static(
+                paths::GYRO,
+                &rerun::SeriesLines::new().with_names(["gx", "gy", "gz"]),
+            )
+            .map_err(fail)?;
+        self.rec
+            .log_static(
+                paths::ACCEL,
+                &rerun::SeriesLines::new().with_names(["ax", "ay", "az"]),
             )
             .map_err(fail)
     }
@@ -199,8 +218,21 @@ impl Viz {
         self.rec
             .log(paths::TRACK_MS, &rerun::Scalars::single(event.track_ms))
             .map_err(fail)?;
+        let (w, h) = event.resolution;
+        let color_img = ColorImage::Gray8 {
+            data: event.gray,
+            stride: w,
+            width: w,
+            height: h,
+        };
+        let track_colors = event
+            .vio
+            .frontend()
+            .frame()
+            .cameras
+            .first()
+            .map(|kpts| self.obs_colors.observe_flow_camera(kpts, &color_img, [1.0, 1.0]));
         if event.index.is_multiple_of(IMAGE_EVERY) {
-            let (w, h) = event.resolution;
             self.rec
                 .log(
                     paths::IMAGE,
@@ -221,13 +253,13 @@ impl Viz {
                         })
                         .collect::<Vec<_>>()
                 });
-            if let Some(points) = tracks {
+            if let (Some(points), Some(colors)) = (tracks, track_colors) {
                 self.rec
                     .log(
                         paths::TRACKS,
                         &rerun::Points2D::new(points)
-                            .with_radii([2.5])
-                            .with_colors([rerun::Color::from_rgb(255, 210, 40)]),
+                            .with_radii([rerun::Radius::new_ui_points(KEYPOINT_RADIUS_UI_POINTS)])
+                            .with_colors(colors),
                     )
                     .map_err(fail)?;
             }
@@ -238,8 +270,7 @@ impl Viz {
                     .log_static(
                         paths::SLAM_TRAJECTORY,
                         &rerun::LineStrips3D::new([self.trajectory.clone()])
-                            .with_colors([SLAM_COLOR])
-                            .with_labels(["slam-rs"]),
+                            .with_colors([DIM_TRAJECTORY_RGB]),
                     )
                     .map_err(fail)?;
             }
@@ -251,13 +282,18 @@ impl Viz {
                         .insert(l.id.0, [l.position_w.x, l.position_w.y, l.position_w.z]);
                 }
             }
-            let landmarks: Vec<[f32; 3]> = self.landmarks.values().copied().collect();
+            let mut landmarks = Vec::with_capacity(self.landmarks.len());
+            let mut landmark_colors = Vec::with_capacity(self.landmarks.len());
+            for (&id, &pos) in &self.landmarks {
+                landmarks.push(pos);
+                landmark_colors.push(self.obs_colors.color_of(id));
+            }
             self.rec
                 .log_static(
                     paths::LANDMARKS,
                     &rerun::Points3D::new(landmarks)
-                        .with_radii([0.02])
-                        .with_colors([rerun::Color::from_rgb(255, 130, 50)]),
+                        .with_radii([LANDMARK_RADIUS_M])
+                        .with_colors(landmark_colors),
                 )
                 .map_err(fail)?;
         }
@@ -274,9 +310,7 @@ impl Viz {
             .collect();
         let _ = self.rec.log_static(
             paths::SLAM_TRAJECTORY,
-            &rerun::LineStrips3D::new([points])
-                .with_colors([SLAM_COLOR])
-                .with_labels(["slam-rs (final)"]),
+            &rerun::LineStrips3D::new([points]).with_colors([DIM_TRAJECTORY_RGB]),
         );
     }
 

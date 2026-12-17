@@ -35,6 +35,10 @@ CAMERA: str = f"{RIG}/cam_00"
 """Primary camera entity under ``RIG``."""
 PINHOLE: str = f"{CAMERA}/pinhole"
 """Primary camera pinhole entity under ``CAMERA``."""
+TRACKS: str = f"{PINHOLE}/tracks"
+"""2D tracked keypoints overlaid on the camera pane (excluded from the 3D frustum view)."""
+KEYPOINTS: str = f"{PINHOLE}/keypoints"
+"""2D keypoints path used by Python ``slam_rs.vio_log`` (excluded from the 3D frustum view)."""
 IMU: str = f"{RIG}/imu_00"
 """Primary IMU entity under ``RIG``."""
 SLAM_RUN: str = "/world/runs/slam_rs"
@@ -50,10 +54,12 @@ TRAIL_WINDOW_S: float = 1.5
 """Short sliding trail window (s) so the tracked trail's bounding box stays near the camera pinhole at walking speed."""
 TRAIL_RADIUS_UI_POINTS: float = 2.5
 """Stroke of a trail in screen space (matches ``dataforge.blueprints.TRAIL_RADIUS_UI_POINTS``)."""
+DIM_TRAJECTORY_COLOR: tuple[int, int, int] = (90, 110, 140)
+"""Cool desaturated slate for the full path behind the bright trail (matches ``dataforge.blueprints.DIM_TRAJECTORY_COLOR``)."""
 TRAJECTORY_RADIUS_UI_POINTS: float = 1.0
 """Stroke of the thin full path in screen space (matches ``dataforge.blueprints.DIM_TRAJECTORY_RADIUS_UI_POINTS``)."""
-CHASE_DISTANCE_M: float = 3.5
-"""Orbital follow distance (m) behind/above the tracked trail, keeping the camera frustum and recent trail framed."""
+CHASE_DISTANCE_M: float = 2.5
+"""Orbital follow distance (m) behind/above the tracked trail (matches ``dataforge.datasets.arkitscenes_blueprint.CHASE``)."""
 CHASE_RISE: float = 0.6
 """Eye elevation ratio (matches ``dataforge.blueprints.CHASE_RISE``): looks down at ~31 degrees."""
 FLOOR_M: float = -1.2
@@ -114,7 +120,10 @@ def trail_overrides(
             rr.LineStrips3D.from_fields(radii=rr.Radius.ui_points(TRAIL_RADIUS_UI_POINTS)),
         ]
         overrides[f"/world/runs/{run}/trajectory"] = [
-            rr.LineStrips3D.from_fields(radii=rr.Radius.ui_points(TRAJECTORY_RADIUS_UI_POINTS)),
+            rr.LineStrips3D.from_fields(
+                colors=DIM_TRAJECTORY_COLOR,
+                radii=rr.Radius.ui_points(TRAJECTORY_RADIUS_UI_POINTS),
+            ),
         ]
     return overrides
 
@@ -122,7 +131,7 @@ def trail_overrides(
 def slam_world_view(
     *,
     name: str = "World (following camera)",
-    contents: Sequence[str] = ("$origin/**", f"- {IMU}/**"),
+    contents: Sequence[str] = ("$origin/**", f"- {IMU}/**", f"- {TRACKS}/**", f"- {KEYPOINTS}/**"),
     tracking_entity: str = SLAM_TRAIL,
     distance_m: float = CHASE_DISTANCE_M,
     rise: float = CHASE_RISE,
@@ -153,10 +162,10 @@ def camera_pane(pinhole: str = PINHOLE, *, name: str = "Camera (tracked keypoint
 
 
 def imu_row(imu: str = IMU) -> rrb.Horizontal:
-    """Side-by-side gyroscope and accelerometer time-series row."""
+    """Side-by-side gyroscope and accelerometer time-series row with legends visible (matches ``dataforge.blueprints.sensor_plot``)."""
     return rrb.Horizontal(
-        rrb.TimeSeriesView(name="Gyroscope", origin=imu, contents=f"{imu}/gyro", plot_legend=rrb.PlotLegend(visible=False)),
-        rrb.TimeSeriesView(name="Accelerometer", origin=imu, contents=f"{imu}/accel", plot_legend=rrb.PlotLegend(visible=False)),
+        rrb.TimeSeriesView(name="Gyroscope", origin=imu, contents=f"{imu}/gyro", plot_legend=rrb.PlotLegend(visible=True)),
+        rrb.TimeSeriesView(name="Accelerometer", origin=imu, contents=f"{imu}/accel", plot_legend=rrb.PlotLegend(visible=True)),
     )
 
 

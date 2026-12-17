@@ -10,12 +10,15 @@ from slam_rs.blueprint import (
     CAMERA,
     CHASE_DISTANCE_M,
     CHASE_RISE,
+    DIM_TRAJECTORY_COLOR,
     IMU,
+    KEYPOINTS,
     PINHOLE,
     RIG,
     SLAM_TRAIL,
     SLAM_TRAJECTORY,
     TIMELINE,
+    TRACKS,
     TRAIL_RADIUS_UI_POINTS,
     TRAJECTORY_RADIUS_UI_POINTS,
     chase_eye_controls,
@@ -52,6 +55,7 @@ def test_blueprint_matches_dataforge_schema_and_chase_constants() -> None:
     assert dataforge_schema.trail_path(dataforge_schema.SLAM_RS_SOURCE) == SLAM_TRAIL
     assert dataforge_schema.trajectory_path(dataforge_schema.SLAM_RS_SOURCE) == SLAM_TRAJECTORY
     assert CHASE_RISE == dataforge_blueprints.CHASE_RISE
+    assert DIM_TRAJECTORY_COLOR == dataforge_blueprints.DIM_TRAJECTORY_COLOR
     assert TRAIL_RADIUS_UI_POINTS == dataforge_blueprints.TRAIL_RADIUS_UI_POINTS
     assert TRAJECTORY_RADIUS_UI_POINTS == dataforge_blueprints.DIM_TRAJECTORY_RADIUS_UI_POINTS
 
@@ -77,6 +81,9 @@ def test_slam_viewer_blueprint_tracks_slam_trail_and_keeps_arkit_inert(portrait:
     world: rrb.View = views[0]
     assert isinstance(world, rrb.Spatial3DView)
     assert _tracking_entity(world) == SLAM_TRAIL
+    assert isinstance(world.contents, list)
+    assert f"- {TRACKS}/**" in world.contents
+    assert f"- {KEYPOINTS}/**" in world.contents
     assert sorted(str(path) for path in world.visualizer_overrides) == [
         "/world/runs/rig_00/trail",
         "/world/runs/rig_00/trajectory",

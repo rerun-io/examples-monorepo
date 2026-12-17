@@ -22,6 +22,17 @@ bool slam_live_push_frame(
     const double *k,
     const float *arkit_world_from_camera
 );
+bool slam_live_push_frame_nv12(
+    int64_t t_ns,
+    const uint8_t *plane,
+    size_t width,
+    size_t height,
+    size_t stride,
+    const uint8_t *uv_plane,
+    size_t uv_stride,
+    const double *k,
+    const float *arkit_world_from_camera
+);
 void slam_live_push_video(int64_t t_ns, const uint8_t *sample, size_t len);
 char *slam_live_status(void);
 char *slam_live_stop(void);

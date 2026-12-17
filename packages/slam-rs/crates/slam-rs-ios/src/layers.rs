@@ -5,6 +5,10 @@ use crate::orientation;
 use nalgebra::{Isometry3, Matrix3, Rotation3, Translation3, UnitQuaternion, Vector3};
 use rerun::external::arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
 use rerun::{RecordingStream, RecordingStreamBuilder};
+use slam_rs::viz_colors::{
+    ARKIT_TRAIL_RGB, DIM_TRAJECTORY_RGB, IMAGE_PLANE_DISTANCE_M, KEYPOINT_RADIUS_UI_POINTS,
+    LANDMARK_RADIUS_M, SLAM_TRAIL_RGB,
+};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -21,8 +25,8 @@ pub const IMU: &str = "/world/rig_00/imu_00";
 pub const RIG_TRAIL: &str = "/world/runs/rig_00/trail";
 pub const RUN: &str = "/world/runs/slam_rs";
 pub const CONVERT_VERSION: &str = "1";
-pub const SLAM_COLOR: [u8; 3] = [80, 200, 255];
-const ARKIT_COLOR: [u8; 3] = [255, 150, 40];
+pub const SLAM_COLOR: [u8; 3] = SLAM_TRAIL_RGB;
+const ARKIT_COLOR: [u8; 3] = ARKIT_TRAIL_RGB;
 
 pub(crate) fn vec3_f32(v: Vector3<f64>) -> [f32; 3] {
     [v.x as f32, v.y as f32, v.z as f32]
@@ -194,7 +198,7 @@ impl Layers {
         }
     }
 
-    pub fn statics(&self, noise: &ImuNoise, mode: &str) -> Result<(), String> {
+    pub fn statics(&self, noise: &ImuNoise, mode: &str, with_arkit: bool) -> Result<(), String> {
         let q = self.quarter_turns;
         let fail = |e: rerun::RecordingStreamError| format!("rerun log: {e}");
         let b = &self.base;
@@ -227,7 +231,9 @@ impl Layers {
         .map_err(fail)?;
         b.log_static(
             PINHOLE,
-            &rerun::Pinhole::update_fields().with_image_plane_distance(0.15),
+            &rerun::Pinhole::update_fields()
+                .with_camera_xyz(rerun::components::ViewCoordinates::RDF)
+                .with_image_plane_distance(IMAGE_PLANE_DISTANCE_M),
         )
         .map_err(fail)?;
         b.log_static(
@@ -311,6 +317,28 @@ impl Layers {
                     ),
             )
             .map_err(fail)?;
+        b.log_static(
+            format!("{IMU}/gyro"),
+            &rerun::SeriesLines::new().with_names(["gx", "gy", "gz"]),
+        )
+        .map_err(fail)?;
+        b.log_static(
+            format!("{IMU}/accel"),
+            &rerun::SeriesLines::new().with_names(["ax", "ay", "az"]),
+        )
+        .map_err(fail)?;
+        if !with_arkit {
+            // Upright initial pose (camera +Z horizontal along +Y in Z-up world) so the 3D frustum
+            // shows live video immediately before SLAM initializes; temporal `slam_pose` supersedes it.
+            let upright = UnitQuaternion::from_axis_angle(
+                &Vector3::x_axis(),
+                std::f64::consts::FRAC_PI_2,
+            );
+            self.set_time(&self.slam, self.start_ns, None);
+            self.slam
+                .log(RIG, &transform([0.0; 3], &upright))
+                .map_err(fail)?;
+        }
         Ok(())
     }
 
@@ -408,8 +436,9 @@ impl Layers {
         }
     }
 
-    /// Overlay 2D tracked keypoints in upright video coordinates on top of the live camera pane.
-    pub fn slam_tracks(&self, t_ns: i64, points: Vec<[f32; 2]>) {
+    /// Overlay 2D tracked keypoints in upright video coordinates on top of the live camera pane,
+    /// coloured from the camera image at each observation via `slam_rs::viz_colors::ObservationColors`.
+    pub fn slam_tracks(&self, t_ns: i64, points: Vec<[f32; 2]>, colors: Vec<[u8; 3]>) {
         if t_ns < self.start_ns {
             return;
         }
@@ -418,37 +447,34 @@ impl Layers {
             self.slam.log(
                 TRACKS,
                 &rerun::Points2D::new(points)
-                    .with_radii([5.0])
-                    .with_colors([rerun::Color::from_rgb(255, 210, 40)]),
+                    .with_radii([rerun::Radius::new_ui_points(KEYPOINT_RADIUS_UI_POINTS)])
+                    .with_colors(colors),
             ),
         );
     }
 
-    pub fn slam_path(&self, positions: &[Vector3<f64>], landmarks: &[[f32; 3]], with_arkit: bool) {
+    pub fn slam_path(
+        &self,
+        positions: &[Vector3<f64>],
+        landmarks: &[[f32; 3]],
+        landmark_colors: &[[u8; 3]],
+    ) {
         let points: Vec<[f32; 3]> = positions.iter().copied().map(vec3_f32).collect();
         if points.len() >= 2 {
             self.log_or_count(
                 self.slam.log_static(
                     format!("{RUN}/trajectory"),
-                    &rerun::LineStrips3D::new([points])
-                        .with_colors([SLAM_COLOR])
-                        .with_labels(["slam-rs"]),
+                    &rerun::LineStrips3D::new([points]).with_colors([DIM_TRAJECTORY_RGB]),
                 ),
             );
         }
         if !landmarks.is_empty() {
-            // Yellow when ARKit's orange rig trail is shown; orange in slam-rs-only mode.
-            let color = if with_arkit {
-                rerun::Color::from_rgb(255, 210, 70)
-            } else {
-                rerun::Color::from_rgb(255, 130, 50)
-            };
             self.log_or_count(
                 self.slam.log_static(
                     format!("{RUN}/landmarks"),
                     &rerun::Points3D::new(landmarks.to_vec())
-                        .with_radii([0.02])
-                        .with_colors([color]),
+                        .with_radii([LANDMARK_RADIUS_M])
+                        .with_colors(landmark_colors.iter().copied()),
                 ),
             );
         }

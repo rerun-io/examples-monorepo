@@ -58,8 +58,8 @@ final class MotionSource {
     }
 }
 
-/// Push one bi-planar YUV pixel buffer's luma plane; the frame stays in its sensor orientation (the calibration's
-/// camera-IMU mount assumes that).
+/// Push one bi-planar YUV pixel buffer's luma and interleaved CbCr planes; the frame stays in its sensor orientation
+/// (the calibration's camera-IMU mount assumes that), while CbCr lets `slam_rs::viz_colors` sample true RGB colours.
 private func pushLuma(_ buffer: CVPixelBuffer, t: TimeInterval, k: [Double], arkit: [Float]?) {
     LiveVideo.encoder?.encode(buffer, t: t)
     CVPixelBufferLockBaseAddress(buffer, .readOnly)
@@ -69,13 +69,22 @@ private func pushLuma(_ buffer: CVPixelBuffer, t: TimeInterval, k: [Double], ark
     let height = CVPixelBufferGetHeightOfPlane(buffer, 0)
     let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
     let plane = base.assumingMemoryBound(to: UInt8.self)
+    let uvPlane: UnsafePointer<UInt8>?
+    let uvStride: Int
+    if CVPixelBufferGetPlaneCount(buffer) >= 2, let uvBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) {
+        uvPlane = UnsafePointer(uvBase.assumingMemoryBound(to: UInt8.self))
+        uvStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
+    } else {
+        uvPlane = nil
+        uvStride = 0
+    }
     k.withUnsafeBufferPointer { kp in
         if let pose = arkit {
             pose.withUnsafeBufferPointer { pp in
-                _ = slam_live_push_frame(ns(t), plane, width, height, stride, kp.baseAddress, pp.baseAddress)
+                _ = slam_live_push_frame_nv12(ns(t), plane, width, height, stride, uvPlane, uvStride, kp.baseAddress, pp.baseAddress)
             }
         } else {
-            _ = slam_live_push_frame(ns(t), plane, width, height, stride, kp.baseAddress, nil)
+            _ = slam_live_push_frame_nv12(ns(t), plane, width, height, stride, uvPlane, uvStride, kp.baseAddress, nil)
         }
     }
 }

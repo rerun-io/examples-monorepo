@@ -536,6 +536,34 @@ pub unsafe extern "C" fn slam_live_push_frame(
     k: *const f64,
     arkit_world_from_camera: *const f32,
 ) -> bool {
+    unsafe {
+        slam_live_push_frame_nv12(
+            t_ns,
+            plane,
+            width,
+            height,
+            stride,
+            std::ptr::null(),
+            0,
+            k,
+            arkit_world_from_camera,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn slam_live_push_frame_nv12(
+    t_ns: i64,
+    plane: *const u8,
+    width: usize,
+    height: usize,
+    stride: usize,
+    uv_plane: *const u8,
+    uv_stride: usize,
+    k: *const f64,
+    arkit_world_from_camera: *const f32,
+) -> bool {
     let Some(run) = live() else {
         return false;
     };
@@ -543,6 +571,10 @@ pub unsafe extern "C" fn slam_live_push_frame(
         return false;
     }
     let plane = unsafe { std::slice::from_raw_parts(plane, stride * height) };
+    let uv = (!uv_plane.is_null() && uv_stride > 0 && height >= 2).then(|| {
+        let uv_slice = unsafe { std::slice::from_raw_parts(uv_plane, uv_stride * (height / 2)) };
+        (uv_slice, uv_stride)
+    });
     let k = unsafe { std::slice::from_raw_parts(k, 4) };
     let arkit = (!arkit_world_from_camera.is_null())
         .then(|| unsafe { std::ptr::read_unaligned(arkit_world_from_camera.cast::<[f32; 16]>()) });
@@ -552,7 +584,7 @@ pub unsafe extern "C" fn slam_live_push_frame(
         cx: k[2],
         cy: k[3],
     };
-    match run.push_frame(t_ns, plane, (width, height, stride), k, arkit) {
+    match run.push_frame_nv12(t_ns, plane, (width, height, stride), uv, k, arkit) {
         Ok(accepted) => accepted,
         Err(error) => {
             log::warn!("slam-rs live: {error}");

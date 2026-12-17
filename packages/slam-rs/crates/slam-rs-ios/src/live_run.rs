@@ -11,6 +11,7 @@ use slam_rs::catalog::ImuRow;
 use slam_rs::config::VioConfig;
 use slam_rs::frontend::flow::FrontendOptions;
 use slam_rs::live::{ImuQueue, SampleWindow};
+use slam_rs::viz_colors::{ColorImage, ObservationColors, downscale_nv12_to_rgb};
 use slam_rs::{BackendRequest, ImageView, MonoRecovery, Vio, VioStatus, select_backend};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,10 +69,37 @@ struct Frame {
     sensor_res: [usize; 2],
     downscale: usize,
     gray: Vec<u8>,
+    rgb: Option<(Vec<u8>, usize, usize)>,
     width: usize,
     height: usize,
     k: Intrinsics,
     arkit: Option<Vector3<f64>>,
+}
+
+impl Frame {
+    fn color_image(&self) -> (ColorImage<'_>, [f32; 2]) {
+        if let Some((data, w, h)) = &self.rgb {
+            (
+                ColorImage::Rgb8 {
+                    data,
+                    stride: *w * 3,
+                    width: *w,
+                    height: *h,
+                },
+                [*w as f32 / self.width as f32, *h as f32 / self.height as f32],
+            )
+        } else {
+            (
+                ColorImage::Gray8 {
+                    data: &self.gray,
+                    stride: self.width,
+                    width: self.width,
+                    height: self.height,
+                },
+                [1.0, 1.0],
+            )
+        }
+    }
 }
 
 struct Pose {
@@ -148,7 +176,7 @@ impl LiveRun {
             request.start_ns,
             request.quarter_turns,
         )?);
-        layers.statics(&noise(), mode)?;
+        layers.statics(&noise(), mode, request.arkit)?;
         let imu = Arc::new(ImuQueue::new(IMU_QUEUE_CAPACITY));
         let shared = Arc::new(Shared {
             status: Mutex::new(LiveStatus {
@@ -212,7 +240,19 @@ impl LiveRun {
         &self,
         t_ns: i64,
         plane: &[u8],
+        dims: (usize, usize, usize),
+        k: Intrinsics,
+        arkit: Option<[f32; 16]>,
+    ) -> Result<bool, String> {
+        self.push_frame_nv12(t_ns, plane, dims, None, k, arkit)
+    }
+
+    pub fn push_frame_nv12(
+        &self,
+        t_ns: i64,
+        plane: &[u8],
         (width, height, stride): (usize, usize, usize),
+        uv: Option<(&[u8], usize)>,
         k: Intrinsics,
         arkit: Option<[f32; 16]>,
     ) -> Result<bool, String> {
@@ -238,12 +278,25 @@ impl LiveRun {
         };
         let factor = crate::live::downscale_factor(width);
         let gray = crate::live::downscale_area(plane, width, height, stride, factor)?;
+        let rgb = uv.and_then(|(uv_plane, uv_stride)| {
+            downscale_nv12_to_rgb(
+                plane,
+                stride,
+                uv_plane,
+                uv_stride,
+                width,
+                height,
+                factor * 2,
+                true,
+            )
+        });
         let frame = Frame {
             t_ns,
             enqueued_at,
             sensor_res: [width, height],
             downscale: factor,
             gray,
+            rgb,
             width: width / factor,
             height: height / factor,
             k: k.downscaled(factor),
@@ -315,6 +368,7 @@ struct Worker {
     drift: Drift,
     poses: Vec<Pose>,
     map_landmarks: std::collections::HashMap<u64, Vector3<f64>>,
+    obs_colors: ObservationColors,
     track_ms: SampleWindow,
     latency_ms: SampleWindow,
     started: Option<Instant>,
@@ -341,6 +395,7 @@ impl Worker {
             drift: Drift::default(),
             poses: Vec::new(),
             map_landmarks: std::collections::HashMap::new(),
+            obs_colors: ObservationColors::default(),
             track_ms: SampleWindow::new(600),
             latency_ms: SampleWindow::new(600),
             started: None,
@@ -427,22 +482,27 @@ impl Worker {
                 .push(frame.enqueued_at.elapsed().as_secs_f64() * 1e3);
             self.counters.processed += 1;
 
-            if self.counters.processed.is_multiple_of(TRACKS_EVERY)
-                && let Some(kpts) = vio.frontend().frame().cameras.first()
-            {
-                let scale = frame.downscale as f32;
-                let pts: Vec<[f32; 2]> = (0..kpts.ids.len())
-                    .map(|slot| {
-                        let w: [f32; 6] = kpts.transforms.coefficients(slot);
-                        let sensor_uv = [(w[4] + 0.5) * scale - 0.5, (w[5] + 0.5) * scale - 0.5];
-                        crate::orientation::upright_pixel(
-                            sensor_uv,
-                            frame.sensor_res,
-                            self.request.quarter_turns,
-                        )
-                    })
-                    .collect();
-                self.layers.slam_tracks(frame.t_ns, pts);
+            if let Some(kpts) = vio.frontend().frame().cameras.first() {
+                let (color_img, coord_scale) = frame.color_image();
+                let colors = self
+                    .obs_colors
+                    .observe_flow_camera(kpts, &color_img, coord_scale);
+                if self.counters.processed.is_multiple_of(TRACKS_EVERY) {
+                    let scale = frame.downscale as f32;
+                    let pts: Vec<[f32; 2]> = (0..kpts.ids.len())
+                        .map(|slot| {
+                            let w: [f32; 6] = kpts.transforms.coefficients(slot);
+                            let sensor_uv =
+                                [(w[4] + 0.5) * scale - 0.5, (w[5] + 0.5) * scale - 0.5];
+                            crate::orientation::upright_pixel(
+                                sensor_uv,
+                                frame.sensor_res,
+                                self.request.quarter_turns,
+                            )
+                        })
+                        .collect();
+                    self.layers.slam_tracks(frame.t_ns, pts, colors);
+                }
             }
 
             if reset {
@@ -451,6 +511,7 @@ impl Worker {
                 self.drift.clear();
                 self.poses.clear();
                 self.map_landmarks.clear();
+                self.obs_colors.clear();
             }
             if result.status == VioStatus::Tracking
                 && let Some(pose) = &result.pose
@@ -490,7 +551,7 @@ impl Worker {
         Ok(())
     }
 
-    fn landmarks(&mut self, alignment: Option<&Alignment>) -> Vec<[f32; 3]> {
+    fn landmarks(&mut self, alignment: Option<&Alignment>) -> (Vec<[f32; 3]>, Vec<[u8; 3]>) {
         if let Some((vio, _)) = &self.vio {
             for l in &vio.estimator().snapshot().landmarks {
                 if self.map_landmarks.len() < 8_000 || self.map_landmarks.contains_key(&l.id.0) {
@@ -501,13 +562,14 @@ impl Worker {
                 }
             }
         }
-        self.map_landmarks
-            .values()
-            .map(|&p| {
-                let p = alignment.map_or(p, |a| a.rotation * p + a.translation);
-                vec3_f32(p)
-            })
-            .collect()
+        let mut positions = Vec::with_capacity(self.map_landmarks.len());
+        let mut colors = Vec::with_capacity(self.map_landmarks.len());
+        for (&id, &p) in &self.map_landmarks {
+            let p = alignment.map_or(p, |a| a.rotation * p + a.translation);
+            positions.push(vec3_f32(p));
+            colors.push(self.obs_colors.color_of(id));
+        }
+        (positions, colors)
     }
 
     fn publish(&mut self, state: &str) -> Option<(DriftReport, Alignment)> {
@@ -522,8 +584,8 @@ impl Worker {
                     .vector
             })
             .collect();
-        let landmarks = self.landmarks(alignment);
-        self.layers.slam_path(&path, &landmarks, self.request.arkit);
+        let (landmarks, landmark_colors) = self.landmarks(alignment);
+        self.layers.slam_path(&path, &landmarks, &landmark_colors);
         let seconds = self.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
         let q = self.track_ms.percentiles([0.5, 0.95]);
         let lq = self.latency_ms.percentiles([0.5, 0.95]);
