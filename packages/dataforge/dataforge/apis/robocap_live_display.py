@@ -6,7 +6,8 @@ from pathlib import Path
 import numpy as np
 from simplecv.camera_parameters import Fisheye62Parameters
 
-from dataforge.datasets.robocap import IMU_DEVICE, MAG_DEVICE, MAG_NAME, RIG, RobocapConfig, RobocapDataset, build_blueprint, build_phone_blueprint
+from dataforge.apis import robocap_phone_blueprint
+from dataforge.datasets.robocap import IMU_DEVICE, MAG_DEVICE, MAG_NAME, RIG, RobocapConfig, RobocapDataset, build_blueprint
 from dataforge.logging_toolkit import ImuChannel, log_imu, log_magnetometer
 from dataforge.robocap_kalibr import CAMERA_DISPLAY_ORDER
 from dataforge.writing import atomic_recording
@@ -37,7 +38,7 @@ def main(config: Config) -> None:
         raise ValueError(f"Calibration for {config.source_device} is missing cameras: {', '.join(missing_cameras)}")
     with atomic_recording(
         config.output,
-        application_id="robocap",
+        application_id=robocap_phone_blueprint.APPLICATION_ID,
         # Contract with the Rust display loader: "{calibration_device}-display".
         recording_id=f"{config.source_device}-display",
         default_blueprint=build_blueprint(list(CAMERA_DISPLAY_ORDER)),
@@ -48,4 +49,4 @@ def main(config: Config) -> None:
         log_imu(recording, RIG, IMU_DEVICE, gyro=empty, accel=empty, name=f"dev{IMU_DEVICE}")
         log_magnetometer(recording, RIG, MAG_DEVICE, field=empty, name=MAG_NAME)
     if config.phone_blueprint is not None:
-        build_phone_blueprint(list(CAMERA_DISPLAY_ORDER)).save("robocap", str(config.phone_blueprint))
+        robocap_phone_blueprint.main(robocap_phone_blueprint.Config(output=config.phone_blueprint))
