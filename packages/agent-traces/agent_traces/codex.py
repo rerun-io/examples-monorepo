@@ -25,7 +25,6 @@ from agent_traces.sources import (
     PARENT_SKIPPED,
     AgentForest,
     Discovery,
-    FirstRecord,
     SessionSource,
     fingerprint,
     fold_agent_tree,
@@ -551,11 +550,17 @@ def is_home(home: Path) -> bool:
     return any((home / name).is_dir() for name in ("sessions", "archived_sessions"))
 
 
-def matches_file(path: Path, first_record: FirstRecord | None) -> bool:
-    """Claim Codex JSONL rollouts by their envelope or legacy header."""
-    if first_record is None:
-        return False
-    return first_record.type == "session_meta" or (not first_record.type and bool(first_record.id) and first_record.timestamp is not None)
+def matches_path(path: Path) -> bool:
+    """Codex rollouts are matched by their first JSONL record."""
+    return False
+
+
+def matches_record(raw: dict[str, object]) -> bool:
+    """Claim Codex JSONL rollouts by their session_meta envelope or legacy header."""
+    record_type: object = raw.get("type")
+    if record_type == "session_meta":
+        return True
+    return not record_type and isinstance(raw.get("id"), str) and bool(raw.get("id")) and raw.get("timestamp") is not None
 
 
 def _rollout_forest(index: dict[Path, cr.SessionMeta]) -> AgentForest[Path]:

@@ -3,10 +3,8 @@
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from serde import from_dict
-
 from agent_traces import antigravity, claude, codex, opencode
-from agent_traces.sources import Discovery, FirstRecord, SessionSource, iter_jsonl
+from agent_traces.sources import Discovery, SessionSource, iter_jsonl
 
 
 @runtime_checkable
@@ -17,7 +15,8 @@ class Provider(Protocol):
     """Canonical provider identifier."""
 
     def is_home(self, home: Path) -> bool: ...
-    def matches_file(self, path: Path, first_record: FirstRecord | None) -> bool: ...
+    def matches_path(self, path: Path) -> bool: ...
+    def matches_record(self, raw: dict[str, object]) -> bool: ...
     def discover(self, home: Path) -> Discovery: ...
     def session_source(self, path: Path) -> SessionSource: ...
 
@@ -45,24 +44,14 @@ def provider_for(path: Path) -> Provider:
     if not path.is_file():
         return provider_for_home(path)
     for provider in FILE_PROVIDERS:
-        if provider.matches_file(path, None):
+        if provider.matches_path(path):
             return provider
-
-    def decode(raw: dict[str, object], index: int) -> FirstRecord:
-        """Read the discriminator without interpreting provider fields."""
-        return from_dict(FirstRecord, raw)
-
-    for first in iter_jsonl(path, decode, skipped=None):
+    for raw in iter_jsonl(path, lambda record, _index: record, skipped=None):
         for provider in FILE_PROVIDERS:
-            if provider.matches_file(path, first):
+            if provider.matches_record(raw):
                 return provider
         raise ValueError(f"{path}: unrecognized transcript format")
     raise ValueError(f"{path}: no decodable records")
-
-
-def discover(home: Path) -> Discovery:
-    """Choose a provider by home layout and discover its sessions once."""
-    return provider_for_home(home).discover(home)
 
 
 def session_source(path: Path) -> SessionSource:

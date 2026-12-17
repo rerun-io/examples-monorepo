@@ -12,6 +12,7 @@ import orjson
 from agent_traces import manifest as manifest_contract
 from agent_traces.errors import SkipSession
 from agent_traces.events import Session
+from agent_traces.links import SessionLink, SessionLinkSource, apply_session_link, fingerprint_with_link
 from agent_traces.manifest import (
     Manifest,
     ManifestEntry,
@@ -26,8 +27,6 @@ from agent_traces.sources import (
     PARENT_FAILED,
     PARENT_SKIPPED,
     Discovery,
-    SessionLinkSource,
-    apply_session_link,
     fingerprint_with_extras,
     input_digest,
     parse_fingerprinted,
@@ -119,7 +118,8 @@ def main(config: Config, *, link_source: SessionLinkSource | None = None) -> Sum
                 try:
                     if since is not None and source.updated_at < since:
                         continue
-                    transcript_hash: str = source.fingerprint()
+                    link: SessionLink | None = link_source.lookup(provider.name, session_id) if link_source is not None else None
+                    transcript_hash: str = fingerprint_with_link(source.fingerprint(), link)
                     entry: ManifestEntry | None = manifest.sessions.get(session_id)
                     if (
                         entry is not None
@@ -135,9 +135,7 @@ def main(config: Config, *, link_source: SessionLinkSource | None = None) -> Sum
                             reasons[FOLDED_SUBAGENT] += folded_count
                         print(f"skipped {session_id} rows={entry.n_rows} seconds={perf_counter() - started:.3f}")
                         continue
-                    session = replace(parse_fingerprinted(source, transcript_hash), profile=profile)
-                    if link_source is not None:
-                        session = apply_session_link(session, link_source.lookup(session.agent, session.session_id))
+                    session = apply_session_link(replace(parse_fingerprinted(source, transcript_hash), profile=profile), link)
                     written: WrittenRecording = write_session_rrd(session, out / f"{session_id}.rrd", host=host)
                     n_rows: int = sum(written.entity_rows.values())
                     manifest.sessions[session_id] = ManifestEntry(

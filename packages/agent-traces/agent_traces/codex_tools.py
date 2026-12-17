@@ -61,7 +61,7 @@ def model_tool(item: cr.ModelTool, calls: dict[str, cr.ModelCall]) -> ev.ToolCal
     call: cr.ModelCall | None = calls.get(item.call_id) if item.call_id else None
     raw_name: str = item.name if isinstance(item, cr.ModelCall) else (call.name if call is not None else "")
     name: str = raw_name or "unknown"
-    kind: ev.ToolKind = ev.classify_tool(name, TOOL_KINDS, strip_namespace=True)
+    kind: ev.ToolKind = "mcp" if name.startswith(("mcp/", "mcp__")) else TOOL_KINDS.get(name.rsplit(".", 1)[-1], "other")
     name = ev.tool_path(name)
     match item:
         case cr.FunctionCall(arguments=arguments):
