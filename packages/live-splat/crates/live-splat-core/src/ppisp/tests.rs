@@ -248,3 +248,26 @@ fn fused_color_kernel_matches_burn_autograd_forward_and_backward() {
     assert!(max_fwd < 1e-5, "fused PPISP forward mismatch: {max_fwd}");
     assert!(max_bwd < 1e-4, "fused PPISP backward mismatch: {max_bwd}");
 }
+
+#[test]
+fn eval_render_at_uses_the_requested_principal_point() {
+    let device: Device = burn::backend::wgpu::WgpuDevice::default().into();
+    let cfg = PpispConfig {
+        rim_falloff: true,
+        ..Default::default()
+    };
+    let shifted = glam::vec2(8., 12.);
+    let mut ref_model = PpispModel::new(2, cfg, Some((24, 32)), Some((shifted.x, shifted.y)), &device);
+    ref_model.rim_knots =
+        Tensor::<1>::full([RIM_KNOTS], 0.5, &device.clone().autodiff()).require_grad();
+    let expected = ref_model.cached_gain(24, 32, &device);
+
+    // Same (h, w) cached grid at a different principal point must not be reused for `shifted`.
+    let mut model = PpispModel::new(2, cfg, Some((24, 32)), Some((20., 16.)), &device);
+    model.rim_knots =
+        Tensor::<1>::full([RIM_KNOTS], 0.5, &device.clone().autodiff()).require_grad();
+    let _ = model.cached_gain(24, 32, &device);
+    let white = Tensor::<3>::ones([24, 32, 3], &device);
+    let eval = model.eval_render_at(white, shifted);
+    assert!((eval - expected).abs().max().into_scalar::<f32>() < 1e-5);
+}
