@@ -29,7 +29,7 @@ from rerun.catalog import DatasetEntry  # noqa: E402
 from rerun.experimental.dataloader import DecodeRequest, Field, FieldBatch, NumericDecoder  # noqa: E402
 from simplecv.catalog_video_reader import ChunkedVideoDecoder  # noqa: E402
 from simplecv.depth_video import DepthVideo  # noqa: E402
-from simplecv.rerun_dataloader import SegmentNvdecDecoder  # noqa: E402
+from simplecv.rerun_dataloader import EncodedSegmentationDecoder, SegmentNvdecDecoder  # noqa: E402
 from simplecv.segmentation_media import encode_segmentation_png  # noqa: E402
 
 from zipdepth.catalog import dataloader_dataset  # noqa: E402
@@ -37,7 +37,6 @@ from zipdepth.catalog import dataset as catalog_dataset  # noqa: E402
 from zipdepth.catalog.builders import CpuSampleBuilder, CudaSampleBuilder  # noqa: E402
 from zipdepth.catalog.dataloader_dataset import (  # noqa: E402
     CudaDepthVideoDecoder,
-    EncodedSegmentationDecoder,
     RerunPromptDepthDataset,
     _ExactTimestampRerunDataset,
     _SampleMetadata,
@@ -219,29 +218,6 @@ def test_catalog_dataset_reads_wide_and_ultrawide_confidence_in_both_formats(
     for actual, expected in zip(ultrawide.confidences, masks, strict=True):
         assert actual is not None
         assert_array_equal(actual, expected.reshape(-1), strict=True)
-
-
-@pytest.mark.parametrize("arrow_kind", ["list_binary", "list_list_u8"])
-def test_encoded_segmentation_decoder_restores_exact_class_ids(arrow_kind: str) -> None:
-    """EncodedSegmentationDecoder handles both Arrow blob layouts and null rows with exact IDs."""
-    masks: list[UInt8[ndarray, "4 5"]] = _confidence_masks()
-    blobs: list[bytes] = [encode_segmentation_png(m) for m in masks]
-    column: pa.Array
-    if arrow_kind == "list_binary":
-        column = pa.array([[blobs[0]], None, [blobs[1]]], type=pa.list_(pa.binary()))
-    else:
-        column = pa.array([[list(blobs[0])], None, [list(blobs[1])]], type=pa.list_(pa.list_(pa.uint8())))
-    requests: list[DecodeRequest] = [
-        DecodeRequest(pos, "seg-0", np.timedelta64(pos, "ns"), (pos,), (pos,), True) for pos in range(3)
-    ]
-
-    decoded = EncodedSegmentationDecoder().decode(FieldBatch(column=column), requests)
-
-    assert decoded[0] is not None and decoded[0].dtype == torch.uint8
-    assert_array_equal(decoded[0].numpy(), masks[0].reshape(-1), strict=True)
-    assert decoded[1] is None
-    assert decoded[2] is not None and decoded[2].dtype == torch.uint8
-    assert_array_equal(decoded[2].numpy(), masks[1].reshape(-1), strict=True)
 
 
 @pytest.mark.parametrize("fmt", ["encoded", "legacy", "mixed_encoded", "mixed_legacy", "mixed_per_row"])

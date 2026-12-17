@@ -30,7 +30,7 @@ from rerun.experimental.dataloader import (
 )
 from simplecv.depth_video import millimetres_per_code, read_catalog_depth_meters
 from simplecv.depth_video_dataloader import DepthVideoDecoder
-from simplecv.rerun_dataloader import RECOMMENDED_FETCH_BLOCK_SIZE, SegmentNvdecDecoder
+from simplecv.rerun_dataloader import RECOMMENDED_FETCH_BLOCK_SIZE, EncodedSegmentationDecoder, SegmentNvdecDecoder
 from torch import Tensor
 
 from rerun_prompt_da.apis.arkitscenes_shared import world_t_cam_from_pose
@@ -39,7 +39,7 @@ from rerun_prompt_da.apis.arkitscenes_shared import world_t_cam_from_pose
 class PromptDARow(TypedDict):
     """One raw Rerun dataloader sample; keys match ``promptda_dataset``'s fields.
 
-    ``video`` and ``depth`` are optional: a video decoder returns None to signal missing
+    ``video``, ``depth`` and ``conf`` are optional: a decoder returns None to signal missing
     data, for grid slots before a stream's first packet (or a window that does not reach
     back to a keyframe). ``NumericDecoder`` has no None path — it returns an *empty*
     tensor when the sampling grid overshoots a segment edge, so the shapes below describe
@@ -51,7 +51,7 @@ class PromptDARow(TypedDict):
 
     video: UInt8[Tensor, "3 h w"] | None
     depth: UInt16[Tensor, "1 prompt_h prompt_w"] | None
-    conf: UInt8[Tensor, "n"]
+    conf: UInt8[Tensor, "n"] | None
     k: Float32[Tensor, "k=9"]
     pose_t: Float32[Tensor, "xyz=3"]
     pose_q: Float32[Tensor, "xyzw=4"]
@@ -101,7 +101,7 @@ def promptda_dataset(dataset: DatasetEntry, segment_id: str, target_fps: float, 
     fields: dict[str, Field] = {
         "video": Field(f"/{VIDEO_WIDE}:VideoStream:sample", decode=video_decoder),
         "depth": Field(f"/{DEPTH}:DepthVideoStream:sample", decode=DepthVideoDecoder()),
-        "conf": Field(f"/{CONFIDENCE}:SegmentationImage:buffer", decode=NumericDecoder()),
+        "conf": Field(f"/{CONFIDENCE}:EncodedSegmentationImage:blob", decode=EncodedSegmentationDecoder()),
         "k": Field(f"/{PINHOLE_WIDE}:Pinhole:image_from_camera", decode=NumericDecoder()),
         "pose_t": Field(f"/{RIG}:Transform3D:translation", decode=NumericDecoder()),
         "pose_q": Field(f"/{RIG}:Transform3D:quaternion", decode=NumericDecoder()),
@@ -177,11 +177,11 @@ class PromptDACollate:
             # locals, though not TypedDict fields). See PromptDARow for the two edges.
             video: Tensor | None = row["video"]
             depth: Tensor | None = row["depth"]
-            conf: Tensor = row["conf"]
+            conf: Tensor | None = row["conf"]
             k: Tensor = row["k"]
             pose_t: Tensor = row["pose_t"]
             pose_q: Tensor = row["pose_q"]
-            if video is None or depth is None:
+            if video is None or depth is None or conf is None:
                 continue
             if min(video.numel(), depth.numel(), conf.numel(), k.numel(), pose_t.numel(), pose_q.numel()) == 0:
                 continue

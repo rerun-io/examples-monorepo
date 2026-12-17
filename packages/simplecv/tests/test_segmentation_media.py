@@ -102,3 +102,33 @@ def test_invalid_mask_rows_leave_no_recording(tmp_path: Path, data: list[bytes],
         with pytest.raises(ValueError):
             log_encoded_segmentation_images(rec, "/mask", data, indexes=indexes)
     assert not any(str(chunk.entity_path) == "/mask" for chunk in RrdReader(path).stream())
+
+
+@pytest.mark.parametrize("arrow_kind", ["list_binary", "list_list_u8"])
+def test_encoded_segmentation_decoder_restores_exact_class_ids(arrow_kind: str) -> None:
+    """The dataloader decoder reads both Arrow blob layouts back to exact class IDs; a null row is None."""
+    pytest.importorskip("torchcodec", reason="simplecv.rerun_dataloader needs torchcodec")
+    import pyarrow as pa
+    import torch
+    from numpy.testing import assert_array_equal
+    from rerun.experimental.dataloader import DecodeRequest, FieldBatch
+
+    from simplecv.rerun_dataloader import EncodedSegmentationDecoder
+    from simplecv.segmentation_media import encode_segmentation_png
+
+    masks: list[UInt8[ndarray, "4 5"]] = [np.arange(20, dtype=np.uint8).reshape(4, 5) % 3, np.full((4, 5), 2, dtype=np.uint8)]
+    blobs: list[bytes] = [encode_segmentation_png(m) for m in masks]
+    column: pa.Array
+    if arrow_kind == "list_binary":
+        column = pa.array([[blobs[0]], None, [blobs[1]]], type=pa.list_(pa.binary()))
+    else:
+        column = pa.array([[list(blobs[0])], None, [list(blobs[1])]], type=pa.list_(pa.list_(pa.uint8())))
+    requests: list[DecodeRequest] = [DecodeRequest(pos, "seg-0", np.timedelta64(pos, "ns"), (pos,), (pos,), True) for pos in range(3)]
+
+    decoded = EncodedSegmentationDecoder().decode(FieldBatch(column=column), requests)
+
+    assert decoded[0] is not None and decoded[0].dtype == torch.uint8
+    assert_array_equal(decoded[0].numpy(), masks[0].reshape(-1), strict=True)
+    assert decoded[1] is None
+    assert decoded[2] is not None and decoded[2].dtype == torch.uint8
+    assert_array_equal(decoded[2].numpy(), masks[1].reshape(-1), strict=True)
