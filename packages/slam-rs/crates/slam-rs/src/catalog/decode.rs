@@ -465,6 +465,7 @@ mod tests {
             )
             .to_vec()
             .into(),
+            is_keyframe: Some(true),
         };
         for downscale in [1u32, 2] {
             let side = 16 / downscale as usize;
@@ -581,6 +582,7 @@ mod tests {
             let pkt = || Packet {
                 t: 0,
                 data: bytes.to_vec().into(),
+                is_keyframe: Some(true),
             };
             let mem = decode_to_memory(
                 &[vec![pkt()]],

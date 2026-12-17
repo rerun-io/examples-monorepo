@@ -19,7 +19,7 @@ use crate::calib::{
 };
 use crate::lie::Se3;
 use anyhow::{Context, Result, bail, ensure};
-use arrow::array::{Array, ArrayRef, Float64Array, ListArray, UInt8Array};
+use arrow::array::{Array, ArrayRef, BooleanArray, Float64Array, ListArray, UInt8Array};
 use exoego_reader::intrinsics::{
     StaticIntrinsics as Intrinsics, load_static_intrinsics as load_intrinsics,
 };
@@ -80,6 +80,8 @@ pub struct RrdRequest {
 pub struct Packet {
     pub t: i64,
     pub data: arrow::buffer::ScalarBuffer<u8>,
+    /// Explicit `VideoStream:is_keyframe` flag from the recording when present.
+    pub is_keyframe: Option<bool>,
 }
 
 pub struct SegmentRead {
@@ -94,6 +96,8 @@ pub struct SegmentRead {
     /// Encoded video packets per camera (empty when [`Self::raw_luma`] is `Some`).
     pub videos: Vec<Vec<Packet>>,
     pub codecs: Vec<VideoCodec>,
+    /// Native un-downscaled camera resolutions `[width, height]` matching [`Self::videos`].
+    pub source_resolution_wh: Vec<[u32; 2]>,
     /// Lossless raw 8-bit luma frames per camera (`cam_NN/pinhole/luma`), when present.
     pub raw_luma: Option<Vec<Vec<Packet>>>,
     /// Per-frameset `T_imu_cam` (`framesets x cameras`) when the rig has articulated/temporal extrinsics.
@@ -109,6 +113,7 @@ pub struct SegmentParts {
     pub raw_luma: Option<Vec<Vec<Packet>>>,
     pub framesets: Vec<Frameset>,
     pub codecs: Vec<VideoCodec>,
+    pub source_resolution_wh: Vec<[u32; 2]>,
     pub cameras: Vec<String>,
     pub rig_cameras: usize,
     pub frame_extrinsics: Option<Vec<Vec<Se3<f64>>>>,
@@ -138,6 +143,7 @@ impl SegmentRead {
             raw_luma: self.raw_luma,
             framesets: self.framesets,
             codecs: self.codecs,
+            source_resolution_wh: self.source_resolution_wh,
             cameras: self.cameras,
             rig_cameras: self.rig_cameras,
             frame_extrinsics: self.frame_extrinsics,
@@ -145,8 +151,107 @@ impl SegmentRead {
     }
 }
 
+/// Infer whether a compressed Annex B (H.264/H.265) or low-overhead OBU (AV1) sample is a keyframe
+/// when `VideoStream:is_keyframe` is absent from the source recording.
+pub fn infer_is_keyframe(codec: VideoCodec, data: &[u8]) -> bool {
+    match codec {
+        VideoCodec::H264 => iter_annex_b_nals(data).any(|nal| (nal[0] & 0x1F) == 5),
+        VideoCodec::H265 => {
+            iter_annex_b_nals(data).any(|nal| (16..=21).contains(&((nal[0] >> 1) & 0x3F)))
+        }
+        VideoCodec::Av1 => av1_has_sequence_header(data),
+    }
+}
+
+fn iter_annex_b_nals(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut nals = Vec::new();
+    let mut i = 0usize;
+    let mut start: Option<usize> = None;
+    while i + 2 < data.len() {
+        let sc_len = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else if i + 3 < data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            4
+        } else {
+            0
+        };
+        if sc_len > 0 {
+            if let Some(s) = start
+                && i > s
+            {
+                nals.push(&data[s..i]);
+            }
+            i += sc_len;
+            start = Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(s) = start
+        && data.len() > s
+    {
+        nals.push(&data[s..]);
+    }
+    nals.into_iter()
+}
+
+fn av1_has_sequence_header(data: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < data.len() {
+        let header = data[i];
+        i += 1;
+        let obu_type = (header >> 3) & 0x0F;
+        if obu_type == 1 {
+            return true;
+        }
+        let has_ext = (header & 0x04) != 0;
+        let has_size = (header & 0x02) != 0;
+        if has_ext {
+            if i >= data.len() {
+                break;
+            }
+            i += 1;
+        }
+        if !has_size {
+            break;
+        }
+        let mut size: usize = 0;
+        let mut shift = 0u32;
+        let mut valid = false;
+        while i < data.len() && shift < 56 {
+            let b = data[i];
+            i += 1;
+            size |= usize::from(b & 0x7F) << shift;
+            if (b & 0x80) == 0 {
+                valid = true;
+                break;
+            }
+            shift += 7;
+        }
+        if !valid || i + size > data.len() {
+            break;
+        }
+        i += size;
+    }
+    false
+}
+
+fn to_replay_codec(codec: VideoCodec) -> crate::replay::ReplayVideoCodec {
+    match codec {
+        VideoCodec::H264 => crate::replay::ReplayVideoCodec::H264,
+        VideoCodec::H265 => crate::replay::ReplayVideoCodec::H265,
+        VideoCodec::Av1 => crate::replay::ReplayVideoCodec::Av1,
+    }
+}
+
 impl SegmentParts {
-    /// Build a [`crate::replay::ReplayInput`] from raw luma or encoded video packets.
+    /// Build a [`crate::replay::ReplayInput`] from raw luma or encoded video packets, preserving the
+    /// original compressed `VideoStream` packets zero-copy on `video_tracks` when present.
     #[cfg(feature = "catalog-decode")]
     pub fn into_replay_input(
         self,
@@ -155,6 +260,41 @@ impl SegmentParts {
         streaming: bool,
     ) -> std::result::Result<crate::replay::ReplayInput, String> {
         let frameset_bytes = self.clip.frameset_bytes();
+        let downscale = downscale.max(1);
+        let cam_offset = self.calibration.cam_time_offset_ns;
+        let video_tracks = if self.raw_luma.is_none() && !self.videos.is_empty() {
+            self.videos
+                .iter()
+                .enumerate()
+                .map(|(cam, packets)| {
+                    let codec = self.codecs[cam];
+                    let resolution_wh = self.source_resolution_wh.get(cam).copied().unwrap_or_else(
+                        || {
+                            let (w, h) = self.clip.resolution_wh[cam];
+                            [(w as u32) * downscale, (h as u32) * downscale]
+                        },
+                    );
+                    let out_packets = packets
+                        .iter()
+                        .map(|pkt| crate::replay::ReplayVideoPacket {
+                            t_ns: pkt.t.saturating_add(cam_offset),
+                            data: bytes::Bytes::from_owner(pkt.data.clone()),
+                            is_keyframe: pkt
+                                .is_keyframe
+                                .unwrap_or_else(|| infer_is_keyframe(codec, pkt.data.as_ref())),
+                        })
+                        .collect();
+                    crate::replay::ReplayVideoTrack {
+                        codec: to_replay_codec(codec),
+                        resolution_wh,
+                        downscale,
+                        packets: out_packets,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let pixels = if let Some(luma) = self.raw_luma {
             super::raw_luma::pack_raw_luma(
                 &luma,
@@ -189,6 +329,7 @@ impl SegmentParts {
             imu: self.imu,
             pixels,
             frame_extrinsics: self.frame_extrinsics,
+            video_tracks,
         })
     }
 }
@@ -383,6 +524,10 @@ async fn read_segment(
     for (camera, track) in tracks.iter_mut().enumerate() {
         track.truncate(sets[sets.len() - 1].1[camera] + 1);
     }
+    let source_resolution_wh: Vec<[u32; 2]> = intrinsics
+        .iter()
+        .map(|i| i.resolution_wh.map(|v| v as u32))
+        .collect();
     let (videos, raw_luma) = if use_luma {
         (Vec::new(), Some(tracks))
     } else {
@@ -398,6 +543,7 @@ async fn read_segment(
         frame_t_ns,
         videos,
         codecs,
+        source_resolution_wh,
         raw_luma,
         frame_extrinsics,
     })
@@ -452,9 +598,28 @@ async fn load_packet_tracks(
                     .iter()
                     .position(|p| p == chunk.entity_path())
                     .context("unexpected camera track entity")?;
-                for (t, samples) in rows(&chunk, timeline, component)? {
+                let keyframe_col = (component == "VideoStream:sample").then(|| {
+                    chunk
+                        .components()
+                        .get(ComponentIdentifier::from("VideoStream:is_keyframe"))
+                });
+                let keyframe_col = keyframe_col.flatten();
+                for (row_idx, t, samples) in rows_indexed(&chunk, timeline, component)? {
                     let bytes = extract_bytes(&samples)?;
-                    tracks[camera].push(Packet { t, data: bytes });
+                    let is_keyframe = keyframe_col
+                        .filter(|col| col.list_array.is_valid(row_idx))
+                        .and_then(|col| {
+                            let val = col.list_array.value(row_idx);
+                            val.as_any()
+                                .downcast_ref::<BooleanArray>()
+                                .filter(|arr| !arr.is_empty() && arr.is_valid(0))
+                                .map(|arr| arr.value(0))
+                        });
+                    tracks[camera].push(Packet {
+                        t,
+                        data: bytes,
+                        is_keyframe,
+                    });
                 }
                 Ok(())
             })
@@ -583,11 +748,11 @@ async fn load_imu(
     Ok(imu)
 }
 
-fn rows<'a>(
+fn rows_indexed<'a>(
     chunk: &'a Chunk,
     timeline: &str,
     component: &'static str,
-) -> Result<impl Iterator<Item = (i64, ArrayRef)> + 'a> {
+) -> Result<impl Iterator<Item = (usize, i64, ArrayRef)> + 'a> {
     let times = chunk
         .timelines()
         .iter()
@@ -605,8 +770,16 @@ fn rows<'a>(
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| column.list_array.is_valid(*index))
-                .map(move |(index, &t)| (t, column.list_array.value(index)))
+                .map(move |(index, &t)| (index, t, column.list_array.value(index)))
         }))
+}
+
+fn rows<'a>(
+    chunk: &'a Chunk,
+    timeline: &str,
+    component: &'static str,
+) -> Result<impl Iterator<Item = (i64, ArrayRef)> + 'a> {
+    Ok(rows_indexed(chunk, timeline, component)?.map(|(_, t, arr)| (t, arr)))
 }
 
 /// Sort each camera's packets, then match framesets with the tolerance their stamps imply.
@@ -921,5 +1094,36 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(ok?.frame_t_ns.len(), 3);
         Ok(())
+    }
+
+    #[test]
+    fn infer_is_keyframe_detects_h264_h265_and_av1() {
+        // H.264: SPS (7) + IDR (5) vs non-IDR P-slice (1).
+        assert!(infer_is_keyframe(
+            VideoCodec::H264,
+            &[0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88]
+        ));
+        assert!(!infer_is_keyframe(
+            VideoCodec::H264,
+            &[0, 0, 0, 1, 0x41, 0x9A]
+        ));
+        // H.265: IDR_W_RADL (type 19 -> byte 0x26) vs TRAIL_R (type 1 -> byte 0x02).
+        assert!(infer_is_keyframe(
+            VideoCodec::H265,
+            &[0, 0, 0, 1, 0x26, 0x01, 0xAF]
+        ));
+        assert!(!infer_is_keyframe(
+            VideoCodec::H265,
+            &[0, 0, 0, 1, 0x02, 0x01, 0xD0]
+        ));
+        // AV1: TD OBU (type 2, size 0 -> 0x12, 0x00) + Sequence Header OBU (type 1 -> 0x0A, 0x01, 0x00) vs Frame OBU (type 6 -> 0x32, 0x01, 0x00).
+        assert!(infer_is_keyframe(
+            VideoCodec::Av1,
+            &[0x12, 0x00, 0x0A, 0x01, 0x00]
+        ));
+        assert!(!infer_is_keyframe(
+            VideoCodec::Av1,
+            &[0x12, 0x00, 0x32, 0x01, 0x00]
+        ));
     }
 }

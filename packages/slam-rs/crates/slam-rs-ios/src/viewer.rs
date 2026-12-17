@@ -155,11 +155,38 @@ fn run_visual_replay(
     let backend: Backend =
         select_backend(backend_req).map_err(|e| format!("--backend {backend_str}: {e}"))?;
     let adapter = crate::adapter_name(backend);
-    viz.camera(&CameraModel::from_calibration(&input.calibration)?)?;
+    let video_track = input.video_tracks.first().cloned();
+    let camera_model =
+        CameraModel::from_calibration_for_video(&input.calibration, video_track.as_ref())?;
+    let t0 = [
+        input.clip.frame_t_ns.first().copied(),
+        input.imu.first().map(|r| r.t_ns),
+        video_track
+            .as_ref()
+            .and_then(|v| v.packets.first().map(|p| p.t_ns)),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    if let Some(t0) = t0 {
+        viz.set_t0(t0);
+    }
+    if let Some(track) = &video_track {
+        eprintln!(
+            "SLAMIOS viz video_stream codec={:?} res={}x{} downscale={} packets={}",
+            track.codec,
+            track.resolution_wh[0],
+            track.resolution_wh[1],
+            track.downscale,
+            track.packets.len(),
+        );
+    }
+    viz.camera(&camera_model, video_track.as_ref().map(|v| v.codec))?;
 
     let framesets = input.clip.framesets;
     let cam0_res = input.clip.resolution_wh[0];
     let cam0_len = cam0_res.0 * cam0_res.1;
+    let track_scale = video_track.as_ref().map_or(1.0, |v| v.downscale as f32);
     let imu_for_viz: Vec<(i64, [f64; 3], [f64; 3])> = input
         .imu
         .iter()
@@ -176,6 +203,7 @@ fn run_visual_replay(
     PROGRESS.clear();
     let started = Instant::now();
     let mut imu_cursor = 0usize;
+    let mut video_cursor = 0usize;
     let mut log_error: Option<String> = None;
     let threads = threads.max(1);
 
@@ -205,6 +233,19 @@ fn run_visual_replay(
                 }
                 imu_cursor += 1;
             }
+            if let Some(track) = &video_track {
+                while video_cursor < track.packets.len()
+                    && track.packets[video_cursor].t_ns <= step.t_ns
+                {
+                    let pkt = &track.packets[video_cursor];
+                    if let Err(err) = viz.video_sample(pkt.t_ns, &pkt.data, pkt.is_keyframe) {
+                        log_error = Some(err);
+                        PROGRESS.stop.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    video_cursor += 1;
+                }
+            }
             if let Err(err) = viz.frame(&FrameEvent {
                 index: step.frame,
                 t_ns: step.t_ns,
@@ -213,6 +254,8 @@ fn run_visual_replay(
                 track_ms: step.track_ms,
                 world_from_rig: step.pose,
                 vio: step.vio,
+                has_video: video_track.is_some(),
+                track_scale,
             }) {
                 log_error = Some(err);
                 PROGRESS.stop.store(true, Ordering::Relaxed);
