@@ -3,9 +3,13 @@
 import hashlib
 import io
 import os
+import shutil
+import sqlite3
+import tempfile
 import warnings
 from collections import Counter
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TypeVar
@@ -38,6 +42,23 @@ def transcript_size(path: Path) -> int:
         while block := stream.read(1024 * 1024):
             size += len(block)
     return size
+
+
+@contextmanager
+def sqlite_snapshot(path: Path) -> Iterator[sqlite3.Connection]:
+    """Query a private copy of a database and its WAL files, so a live writer never sees our locks."""
+    with tempfile.TemporaryDirectory(prefix="agent-traces-") as directory:
+        copy: Path = Path(directory) / path.name
+        for suffix in ("", "-wal", "-shm"):
+            source: Path = path.with_name(path.name + suffix)
+            if source.is_file():
+                shutil.copyfile(source, copy.with_name(copy.name + suffix))
+        connection: sqlite3.Connection = sqlite3.connect(copy)
+        try:
+            connection.execute("PRAGMA query_only = ON")
+            yield connection
+        finally:
+            connection.close()
 
 
 def recover_suffix(line: bytes, index: int, decode: Callable[[dict[str, object], int], DecodedRecord], validate: Callable[[DecodedRecord], object] | None) -> DecodedRecord | None:  # noqa: UP047 - Runtime TypeVar annotations.
@@ -112,6 +133,8 @@ class SessionSource:
     """Provider working directory or encoded project directory for filtering."""
     folded: tuple[Path, ...] = ()
     """Children counted as folded only after their owner produces a recording."""
+    digest: str = ""
+    """Content hash for sources that share one database file; empty means hash the input files."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +161,11 @@ def fingerprint(inputs: tuple[Path, ...]) -> str:
             while block := stream.read(1024 * 1024):
                 digest.update(block)
     return digest.hexdigest()
+
+
+def source_fingerprint(source: SessionSource) -> str:
+    """Hash one session's own content, even when its inputs are shared with other sessions."""
+    return source.digest or fingerprint(source.inputs)
 
 
 def input_digest(path: Path) -> str:

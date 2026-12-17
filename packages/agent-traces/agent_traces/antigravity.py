@@ -1,0 +1,264 @@
+"""Antigravity CLI (agy) conversations into provider-neutral recording events.
+
+Each conversation keeps a step log at `brain/<id>/.system_generated/logs/transcript_full.jsonl`. The per-conversation
+`conversations/<id>.db` holds the same steps as undocumented protobuf, so only the JSONL log is read. Parent links,
+titles and workspaces come from `conversation_summaries.db`, read from a private copy.
+"""
+
+import sqlite3
+from collections import Counter, deque
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+import orjson
+from serde import field, from_dict, serde
+
+from agent_traces import events as ev
+from agent_traces.sources import Discovery, SessionSource, iter_jsonl, sqlite_snapshot
+from agent_traces.timestamps import parse_timestamp_ns
+
+TRANSCRIPT: Path = Path(".system_generated/logs/transcript_full.jsonl")
+"""Full step log inside a brain directory; `transcript.jsonl` and `chunks/` hold truncated copies."""
+NO_TRANSCRIPT: str = "no_transcript"
+"""A conversation that left no step log, only its protobuf database."""
+
+TOOL_KINDS: dict[str, ev.ToolKind] = {
+    "run_command": "shell",
+    "read_file": "file_read",
+    "edit_file": "file_edit",
+    "write_file": "file_edit",
+    "search_web": "web_search",
+    "call_mcp_tool": "mcp",
+    "invoke_subagent": "subagent",
+    "manage_subagents": "subagent",
+    "send_message": "subagent",
+    "update_steps": "plan",
+    "manage_task": "plan",
+    "generate_image": "image",
+}
+"""Native tool names mapped to the shared kind vocabulary."""
+FAILED_STATUSES: frozenset[str] = frozenset({"ERROR", "INVALID", "CANCELED"})
+
+
+@serde
+@dataclass(frozen=True, slots=True)
+class ToolCallSpec:
+    """One requested tool call; agy gives it no identifier."""
+
+    name: str
+    """Native tool name."""
+    args: dict[str, object] = field(default_factory=dict, serializer=lambda value: value, deserializer=lambda value: value)
+    """Arguments, kept uninterpreted."""
+
+
+@serde
+@dataclass(frozen=True, slots=True)
+class Media:
+    """A media reference attached to a step."""
+
+    mime_type: str = ""
+    """MIME type."""
+    uri: str = ""
+    """Location of the bytes, not inlined."""
+
+
+@serde
+@dataclass(frozen=True, slots=True)
+class Step:
+    """One transcript line; unknown fields are allowed because the format is not ours."""
+
+    step_index: int
+    """Position in the conversation."""
+    type: str
+    """Step kind, such as USER_INPUT or PLANNER_RESPONSE."""
+    created_at: str
+    """UTC timestamp with whole seconds."""
+    source: str = ""
+    """USER_EXPLICIT, MODEL or SYSTEM."""
+    status: str = ""
+    """DONE, RUNNING, ERROR, CANCELED or INVALID."""
+    content: str = ""
+    """Visible text or tool output."""
+    thinking: str = ""
+    """Model reasoning text."""
+    error: str = ""
+    """Error text."""
+    model: str = ""
+    """Model that produced a response."""
+    exit_code: int | None = None
+    """Command exit status for tool results."""
+    input_tokens: int | None = None
+    """Uncached input tokens."""
+    output_tokens: int | None = None
+    """Output tokens."""
+    cache_read_tokens: int | None = None
+    """Input tokens read from cache."""
+    tool_calls: list[ToolCallSpec] = field(default_factory=list)
+    """Requested calls, answered in order by the following GENERIC steps."""
+    media: list[Media] = field(default_factory=list)
+    """Attached media references."""
+
+
+@dataclass(frozen=True, slots=True)
+class Summary:
+    """Facts from the shared summaries table."""
+
+    title: str = ""
+    """Conversation title."""
+    workspace: str = ""
+    """First workspace folder."""
+    parent: str = ""
+    """Parent conversation for subagents."""
+
+
+def tool_name(call: ToolCallSpec) -> str:
+    """Name MCP calls by server and tool, like the other providers."""
+    server: object = call.args.get("ServerName")
+    tool: object = call.args.get("ToolName")
+    if call.name == "call_mcp_tool" and isinstance(server, str) and isinstance(tool, str):
+        return f"mcp/{server}/{tool}"
+    return call.name
+
+
+def tool_kind(name: str) -> ev.ToolKind:
+    """Map a native or MCP name to the shared vocabulary."""
+    return "mcp" if name.startswith(("mcp/", "mcp_")) else TOOL_KINDS.get(name, "other")
+
+
+def read_summaries(home: Path) -> dict[str, Summary]:
+    """Read titles, workspaces and parent links; a home without the table has none."""
+    database: Path = home / "conversation_summaries.db"
+    if not database.is_file():
+        return {}
+    summaries: dict[str, Summary] = {}
+    with sqlite_snapshot(database) as connection:
+        try:
+            rows: list[tuple[str, str, str, str]] = connection.execute(
+                "select conversation_id, title, workspace_uris, parent_conversation_id from conversation_summaries").fetchall()
+        except sqlite3.OperationalError as error:
+            raise ValueError(f"{database}: unexpected summaries schema ({error})") from None
+    for conversation_id, title, uris, parent in rows:
+        decoded: object = orjson.loads(uris) if uris else []
+        first: str = decoded[0] if isinstance(decoded, list) and decoded and isinstance(decoded[0], str) else ""
+        summaries[conversation_id] = Summary(title or "", unquote(urlparse(first).path) if first else "", parent or "")
+    return summaries
+
+
+def is_home(home: Path) -> bool:
+    """Whether this directory has the agy brain layout."""
+    return (home / "brain").is_dir()
+
+
+def discover(home: Path) -> Discovery:
+    """Find conversations with a step log and fold subagents under their parent."""
+    result: Discovery = Discovery()
+    summaries: dict[str, Summary] = read_summaries(home)
+    transcripts: dict[str, Path] = {}
+    for directory in sorted((home / "brain").iterdir()):
+        if not directory.is_dir():
+            continue
+        if (directory / TRANSCRIPT).is_file():
+            transcripts[directory.name] = (directory / TRANSCRIPT).resolve()
+        else:
+            result.skipped[directory] = NO_TRANSCRIPT
+    children: dict[str, list[str]] = {}
+    for conversation_id in transcripts:
+        parent: str = summaries.get(conversation_id, Summary()).parent
+        if parent in transcripts:
+            children.setdefault(parent, []).append(conversation_id)
+    for conversation_id in transcripts:
+        if summaries.get(conversation_id, Summary()).parent not in transcripts:
+            result.sessions.append(conversation_source(conversation_id, transcripts, children, summaries))
+    return result
+
+
+def conversation_source(conversation_id: str, transcripts: dict[str, Path], children: dict[str, list[str]],
+                        summaries: dict[str, Summary]) -> SessionSource:
+    """Inventory a conversation and all its descendants."""
+    tree: list[str] = [conversation_id]
+    for current in tree:
+        tree.extend(child for child in children.get(current, []) if child not in tree)
+    inputs: tuple[Path, ...] = tuple(transcripts[identity] for identity in tree)
+    summary: Summary = summaries.get(conversation_id, Summary())
+    return SessionSource(conversation_id, inputs[0], inputs, lambda: parse_conversation(tree, inputs, summary),
+                         project=summary.workspace, folded=inputs[1:])
+
+
+def session_source(path: Path) -> SessionSource:
+    """Resolve one conversation from its transcript path, with its home's subagents."""
+    transcript: Path = path.expanduser().resolve()
+    home: Path = transcript.parents[len(TRANSCRIPT.parts)].parent
+    if transcript.name != TRANSCRIPT.name or not is_home(home):
+        raise ValueError(f"{path}: not an agy brain/<id>/{TRANSCRIPT} file")
+    conversation_id: str = transcript.parents[len(TRANSCRIPT.parts) - 1].name
+    for source in discover(home).sessions:
+        if source.session_id == conversation_id:
+            return source
+    raise ValueError(f"{path}: conversation is a subagent; convert its parent")
+
+
+def parse_conversation(tree: list[str], inputs: tuple[Path, ...], summary: Summary) -> ev.Session:
+    """Parse the main conversation and each folded subagent."""
+    skipped: Counter[str] = Counter()
+    models: set[str] = set()
+    parsed: list[list[ev.TimedRecord]] = [interpret(path, skipped, models) for path in inputs]
+    return ev.Session(
+        tree[0], "antigravity", inputs[0], parsed[0], dict(zip(tree[1:], parsed[1:], strict=True)), skipped, agent="antigravity",
+        properties={"title": summary.title, "cwd": summary.workspace, "models": ",".join(sorted(models))},
+    )
+
+
+def interpret(path: Path, skipped: Counter[str], models: set[str]) -> list[ev.TimedRecord]:
+    """Map steps to shared events, pairing each tool call with the next result step."""
+    records: list[ev.TimedRecord] = []
+    pending: deque[tuple[str, str]] = deque()
+    model: str = ""
+    for step in iter_jsonl(path, lambda raw, index: from_dict(Step, raw), skipped=skipped):
+        stamp: int = parse_timestamp_ns(step.created_at)
+        model = step.model or model
+        if step.model:
+            models.add(step.model)
+        extras: dict[str, ev.Scalar] = {"step_index": step.step_index, "status": step.status}
+        turn_id: str = ""
+        payloads: list[ev.Payload] = []
+        match step.type:
+            case "USER_INPUT":
+                turn_id = f"step-{step.step_index}"
+                payloads = [ev.TurnBoundary("start"), ev.Prompt(step.content)]
+                if step.media:
+                    skipped["media_reference"] += len(step.media)
+            case "PLANNER_RESPONSE":
+                pending.clear()  # An interrupted response leaves its calls unanswered.
+                payloads = [ev.Thinking(step.thinking)] if step.thinking else []
+                payloads += [ev.AssistantText(step.content)] if step.content else []
+                for position, call in enumerate(step.tool_calls):
+                    call_id: str = f"{step.step_index}.{position}"
+                    name: str = tool_name(call)
+                    pending.append((call_id, name))
+                    payloads.append(ev.ToolCall(name, call_id, orjson.dumps(call.args).decode(), tool_kind(name)))
+                payloads += [ev.UsageSample(ev.Usage(input_tokens=step.input_tokens, output_tokens=step.output_tokens,
+                                                     cache_read_tokens=step.cache_read_tokens))]
+                payloads += [ev.Lifecycle("api_errors", step.error, "ERROR")] if step.error else []
+            case "GENERIC":
+                if not pending:
+                    skipped["unpaired_tool_result"] += 1
+                    continue
+                call_id, name = pending.popleft()
+                if step.media:
+                    skipped["media_reference"] += len(step.media)
+                native: dict[str, object] = {"status": step.status, "exit_code": step.exit_code, "media": [{"mime_type": m.mime_type, "uri": m.uri} for m in step.media]}
+                payloads = [ev.ToolResult(name, call_id, step.content or step.error, orjson.dumps(native).decode(), tool_kind(name), None,
+                                          is_error=step.status in FAILED_STATUSES or bool(step.error))]
+            case "SYSTEM_MESSAGE":
+                payloads = [ev.Prompt(step.content, role="injected")]
+            case "CHECKPOINT":
+                payloads = [ev.Prompt(step.content, role="compaction"), ev.UsageSample(ev.Usage(
+                    input_tokens=step.input_tokens, output_tokens=step.output_tokens, cache_read_tokens=step.cache_read_tokens))]
+            case "ERROR_MESSAGE":
+                payloads = [ev.Lifecycle("api_errors", step.error or step.content, "ERROR")]
+            case _:
+                skipped[f"unknown_step:{step.type}"] += 1
+        records += [ev.TimedRecord(payload, stamp, step.step_index, extras, turn_id=turn_id, message_id=f"step-{step.step_index}", model=model)
+                    for payload in payloads]
+    return records
