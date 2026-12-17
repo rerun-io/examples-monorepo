@@ -111,12 +111,13 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             let tcidl: TimeCamId = TimeCamId::new(frame.t_ns, cam_id);
             let host_keypoints: &BTreeMap<KeypointId, Vector2<f32>> = &frame.cameras[cam_id];
             let cam0: SlamCamera<S> = self.ba.cameras()[cam_id];
-            let t_i_c0_inv: Se3<S> = self.ba.calib.t_i_c[cam_id].inverse();
+            let t_i_c0_inv: Se3<S> = self.ba.extrinsic(tcidl)?.inverse();
             t_0_1_cache.clear();
-            for &(_, rel_body) in &flow_frames {
+            for &(other, rel_body) in &flow_frames {
                 for c1 in 0..num_cams {
+                    let t_i_c1: Se3<S> = *self.ba.extrinsic(TimeCamId::new(other.t_ns, c1))?;
                     t_0_1_cache.push(rel_body.map(|t_i0_i1| {
-                        let t_0_1: Se3<S> = t_i_c0_inv * t_i0_i1 * self.ba.calib.t_i_c[c1];
+                        let t_0_1: Se3<S> = t_i_c0_inv * t_i0_i1 * t_i_c1;
                         let t: Vector3<S> = t_0_1.translation;
                         let baseline2: S = t[0] * t[0] + t[1] * t[1] + t[2] * t[2];
                         (t_0_1, baseline2 >= min_triang_distance2)

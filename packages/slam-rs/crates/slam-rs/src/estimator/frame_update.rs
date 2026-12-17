@@ -381,18 +381,12 @@ fn linearize_state<S: Scalar>(
 
     let state_t = ba.get_pose_state_with_lin(t_ns)?;
     let cameras = ba.cameras();
-    let t_i_c = &ba.calib.t_i_c;
-    let cam_extrinsic = |cam_id: usize| -> Result<&Se3<S>, crate::linearize::LinearizeError> {
-        t_i_c
-            .get(cam_id)
-            .ok_or(crate::linearize::LinearizeError::UnknownCamera {
-                cam_id,
-                camera_count: t_i_c.len(),
-            })
-    };
     for &(tcid_h, cam_id) in pair_keys {
         let state_h = ba.get_pose_state_with_lin(tcid_h.frame_id)?;
-        let (t_i_c_h, t_i_c_t) = (cam_extrinsic(tcid_h.cam_id)?, cam_extrinsic(cam_id)?);
+        let (t_i_c_h, t_i_c_t) = (
+            ba.extrinsic(tcid_h)?,
+            ba.extrinsic(TimeCamId::new(t_ns, cam_id))?,
+        );
         let mut d_rel_d_t: Matrix6<S> = Matrix6::zeros();
         let rel: Se3<S> = if want_jac {
             linearize_relative_pose(

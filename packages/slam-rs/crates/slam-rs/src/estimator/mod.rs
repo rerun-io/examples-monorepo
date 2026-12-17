@@ -517,6 +517,41 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         &self.imu_meas
     }
 
+    /// Record per-frame camera-to-IMU extrinsics (`T_i_c`) for an articulated rig.
+    ///
+    /// Frames without an entry fall back to `calibration.t_i_c`. Marginalization prunes entries
+    /// once a frame leaves the sliding window.
+    pub fn set_frame_extrinsics(
+        &mut self,
+        t_ns: FrameId,
+        t_i_c: &[Se3<S>],
+    ) -> Result<(), EstimatorError> {
+        crate::ba_base::check_frame_extrinsics(self.ba.calib.t_i_c.len(), t_i_c)?;
+        self.ba.insert_frame_extrinsics(t_ns, t_i_c.to_vec());
+        Ok(())
+    }
+
+    pub(crate) fn set_frame_extrinsics_owned(
+        &mut self,
+        t_ns: FrameId,
+        t_i_c: Vec<Se3<S>>,
+    ) -> Result<(), EstimatorError> {
+        crate::ba_base::check_frame_extrinsics(self.ba.calib.t_i_c.len(), &t_i_c)?;
+        self.ba.insert_frame_extrinsics(t_ns, t_i_c);
+        Ok(())
+    }
+
+    /// Number of active per-frame extrinsic entries currently held in the sliding window.
+    pub fn frame_extrinsics_len(&self) -> usize {
+        self.ba.frame_extrinsics_len()
+    }
+
+    /// Effective camera-to-IMU extrinsic (`T_i_c`) for `(frame_id, cam_id)`: per-frame override
+    /// when present, otherwise static `calibration.t_i_c`.
+    pub fn frame_extrinsic(&self, tcid: TimeCamId) -> Result<&Se3<S>, crate::ba_base::BaError> {
+        self.ba.extrinsic(tcid)
+    }
+
     /// Process one frameset synchronously.
     /// Initialize from the first accelerometer sample only when the first
     /// keyframe hosts at least ten stereo landmarks; otherwise consume the
@@ -626,6 +661,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                     // takes the measured acceleration onto +Z.
                     let initial_pose = Se3::new(gravity_from_first_accel(&accel), Vector3::zeros());
                     if self.count_initial_landmarks(&frame, initial_pose)? < MIN_LANDMARK_SUPPORT {
+                        self.ba.prune_frame_extrinsics(frame.t_ns);
                         self.frame_count += 1;
                         self.prev_frame = Some(frame);
                         return Ok(FramePhase::Done(FrameOutcome::NoVisualFeatures));

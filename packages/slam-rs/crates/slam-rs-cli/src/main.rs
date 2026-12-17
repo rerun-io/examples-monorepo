@@ -10,7 +10,7 @@ use replay::replay;
 use slam_rs::replay::read_imu;
 #[cfg(feature = "catalog")]
 use slam_rs::replay::{Clip, PixelSource};
-use slam_rs::replay::{ReplayInput, load_clip, write_clip};
+use slam_rs::replay::{ReplayInput, load_clip, read_frame_extrinsics, write_clip};
 
 #[cfg(feature = "catalog")]
 mod catalog;
@@ -99,6 +99,9 @@ enum Command {
         /// Stream `--frames` through a two-frameset ring buffer instead of loading every frameset into RAM.
         #[arg(long, requires = "frames")]
         stream_frames: bool,
+        /// Optional per-frameset camera-to-IMU extrinsics CSV (`#t_ns,cam_idx,px,py,pz,qx,qy,qz,qw`).
+        #[arg(long)]
+        extrinsics: Option<PathBuf>,
         /// Pace frameset arrivals at this rate (e.g. `30` for online 30 fps); off by default.
         #[arg(long)]
         pace_fps: Option<f64>,
@@ -191,6 +194,7 @@ fn main() -> ExitCode {
             max_framesets,
             frames,
             stream_frames,
+            extrinsics,
             pace_fps,
             drop_late,
             outputs,
@@ -202,7 +206,17 @@ fn main() -> ExitCode {
                 }
                 (None, Some(url), Some(segment)) => load_catalog(url, segment, read, max_framesets),
                 _ => Err("choose either --clip or --catalog with --segment".into()),
-            };
+            }
+            .and_then(|mut input| {
+                if let Some(ext_path) = extrinsics.as_deref() {
+                    input.frame_extrinsics = Some(read_frame_extrinsics(
+                        ext_path,
+                        &input.clip.frame_t_ns,
+                        input.clip.num_cameras,
+                    )?);
+                }
+                Ok(input)
+            });
             let pacing = replay::Pacing {
                 fps: pace_fps,
                 drop_late,

@@ -1,8 +1,10 @@
 //! Shared input, clip I/O, replay loop, and timing conventions for native replay tools.
 
+mod extrinsics;
 mod reanchor;
 mod summary;
 
+pub use extrinsics::read_frame_extrinsics;
 use reanchor::PosePublisher;
 pub use reanchor::PublishedPoses;
 #[cfg(feature = "backend")]
@@ -322,6 +324,9 @@ pub struct ReplayInput {
     pub calibration: Calibration<f64>,
     pub imu: Vec<ImuRow>,
     pub pixels: PixelSource,
+    /// Optional per-frameset camera-to-IMU extrinsics (`T_i_c`, `framesets x num_cameras`) for
+    /// articulated rigs. `None` uses the static `calibration.t_i_c`.
+    pub frame_extrinsics: Option<Vec<Vec<crate::lie::Se3<f64>>>>,
 }
 
 pub fn load_clip(
@@ -405,6 +410,7 @@ pub fn load_clip(
         calibration,
         imu,
         pixels,
+        frame_extrinsics: None,
     })
 }
 
@@ -588,10 +594,19 @@ pub fn run_replay(
         calibration,
         imu,
         pixels,
+        frame_extrinsics,
     } = input;
     let mut pixels = ReplayPixels::from_source(pixels);
     let recovery = (clip.num_cameras == 1).then(|| MonoRecovery::for_config(&config));
     let framesets = clip.framesets;
+    if let Some(ext) = &frame_extrinsics
+        && ext.len() != framesets
+    {
+        return Err(format!(
+            "frame_extrinsics has {} entries, expected {framesets}",
+            ext.len()
+        ));
+    }
     let mut publisher = PosePublisher::new(
         recovery,
         #[cfg(feature = "backend")]
@@ -699,11 +714,18 @@ pub fn run_replay(
                 next_views.as_slice(),
                 next_bytes.as_ref(),
             )
+            .with_optional_extrinsics(
+                frame_extrinsics
+                    .as_deref()
+                    .map(|all| all[frame + 1].as_slice()),
+            )
         });
+        let ext = frame_extrinsics.as_deref().map(|all| all[frame].as_slice());
         let call = Instant::now();
         let mut result: VioResult = vio
             .track_frameset(
-                crate::pipeline::Frameset::with_owner(t_ns, &views, Some(&cur_bytes)),
+                crate::pipeline::Frameset::with_owner(t_ns, &views, Some(&cur_bytes))
+                    .with_optional_extrinsics(ext),
                 lookahead,
             )
             .map_err(|error| format!("frameset {frame}: {error}"))?;

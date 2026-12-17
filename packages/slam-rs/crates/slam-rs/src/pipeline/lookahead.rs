@@ -17,21 +17,47 @@ use crate::{calib, config, duration_ns, estimator, frontend, imu, types};
 #[cfg(feature = "gpu-wgpu")]
 use nalgebra::Vector3;
 
-/// Borrowed frameset with optional shared byte storage for zero-copy upload and reuse.
+/// Borrowed multi-camera frameset with optional per-frame camera-to-IMU extrinsics.
 #[derive(Clone, Copy)]
-pub(crate) struct Frameset<'a, 'b> {
+pub struct Frameset<'a, 'b> {
     pub(crate) t_ns: i64,
     pub(crate) views: &'a [ImageView<'b>],
     pub(crate) owner: Option<&'a bytes::Bytes>,
+    /// Optional per-frame camera-to-IMU extrinsics (`T_i_c`, one per camera).
+    /// When the persistent map backend is enabled, map/GBA/loop closure still use static `calib.t_i_c`.
+    pub(crate) t_i_c: Option<&'a [crate::lie::Se3<f64>]>,
 }
 
 impl<'a, 'b> Frameset<'a, 'b> {
-    pub(crate) fn borrowed(t_ns: i64, views: &'a [ImageView<'b>]) -> Self {
+    /// Build a frameset at timestamp `t_ns` (nanoseconds) from borrowed camera image views.
+    pub fn new(t_ns: i64, views: &'a [ImageView<'b>]) -> Self {
         Self {
             t_ns,
             views,
             owner: None,
+            t_i_c: None,
         }
+    }
+
+    /// Attach per-frame camera-to-IMU extrinsics (`T_i_c`, one per camera) for articulated rigs.
+    pub fn with_extrinsics(mut self, t_i_c: &'a [crate::lie::Se3<f64>]) -> Self {
+        self.t_i_c = Some(t_i_c);
+        self
+    }
+
+    /// Timestamp of this frameset in nanoseconds.
+    pub fn t_ns(&self) -> i64 {
+        self.t_ns
+    }
+
+    /// Borrowed camera image views for this frameset.
+    pub fn views(&self) -> &'a [ImageView<'b>] {
+        self.views
+    }
+
+    /// Optional per-frame camera-to-IMU extrinsics (`T_i_c`, one per camera).
+    pub fn extrinsics(&self) -> Option<&'a [crate::lie::Se3<f64>]> {
+        self.t_i_c
     }
 
     pub(crate) fn with_owner(
@@ -39,7 +65,20 @@ impl<'a, 'b> Frameset<'a, 'b> {
         views: &'a [ImageView<'b>],
         owner: Option<&'a bytes::Bytes>,
     ) -> Self {
-        Self { t_ns, views, owner }
+        Self {
+            t_ns,
+            views,
+            owner,
+            t_i_c: None,
+        }
+    }
+
+    pub(crate) fn with_optional_extrinsics(
+        mut self,
+        t_i_c: Option<&'a [crate::lie::Se3<f64>]>,
+    ) -> Self {
+        self.t_i_c = t_i_c;
+        self
     }
 }
 
@@ -56,11 +95,17 @@ impl<S: Scalar> Vio<S> {
     /// Decide once what lookahead work may overlap the current frame.
     pub(super) fn classify_overlap<'a, 'b>(
         &self,
+        current_has_extrinsics: bool,
         lookahead: Option<Frameset<'a, 'b>>,
     ) -> Overlap<'a, 'b> {
         let Some(next) = lookahead else {
             return Overlap::None;
         };
+        // Until lookahead hints carry per-frame extrinsics, run articulated frames
+        // synchronously rather than predicting the next frame with the static rig.
+        if current_has_extrinsics || next.t_i_c.is_some() {
+            return Overlap::None;
+        }
         match self.frontend.backend() {
             #[cfg(feature = "gpu-wgpu")]
             Backend::Gpu => {

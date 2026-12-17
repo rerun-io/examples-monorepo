@@ -96,6 +96,9 @@ pub struct FrameToFrameOpticalFlow<
     config: VioConfig,
     options: FrontendOptions,
     calib: Calibration<f32>,
+    /// Previous and current per-frame `T_i_c` for temporal KLT prediction (equal to `calib.t_i_c` on rigid rigs).
+    prev_t_i_c: Vec<Se3<f32>>,
+    curr_t_i_c: Vec<Se3<f32>>,
     cameras: Vec<RigCamera<f32>>,
     /// `E`, one 4x4 essential matrix per camera.
     essential: Vec<Matrix4<f32>>,
@@ -517,6 +520,8 @@ impl<
             frame_counter: 0,
             config,
             options,
+            prev_t_i_c: calib.t_i_c.clone(),
+            curr_t_i_c: calib.t_i_c.clone(),
             calib,
             cameras,
             essential,
@@ -701,6 +706,20 @@ impl<
     /// `depth_guess`: the estimator's average scene depth.
     pub fn set_depth_guess(&mut self, depth: f32) {
         self.depth_guess = depth;
+    }
+
+    /// Update per-frame camera-to-IMU extrinsics for temporal KLT prediction on articulated rigs.
+    pub(crate) fn set_frame_extrinsics(&mut self, t_i_c: Option<&[Se3<f64>]>) {
+        std::mem::swap(&mut self.prev_t_i_c, &mut self.curr_t_i_c);
+        match t_i_c {
+            Some(ext) => {
+                debug_assert_eq!(ext.len(), self.curr_t_i_c.len());
+                for (dst, src) in self.curr_t_i_c.iter_mut().zip(ext) {
+                    *dst = src.cast();
+                }
+            }
+            None => self.curr_t_i_c.copy_from_slice(&self.calib.t_i_c),
+        }
     }
 
     /// Everything a frameset must be before [`Self::process_frame`] touches
@@ -1014,5 +1033,37 @@ mod tests {
             masks.masks.clear();
         }
         assert!(flow.stereo_eligible());
+    }
+
+    #[test]
+    fn set_frame_extrinsics_tracks_symmetric_transitions() {
+        let calibration =
+            Calibration::from_json_str(include_str!("../../tests/fixtures/msdmi_calib.json"))
+                .unwrap();
+        let mut flow = FrameToFrameOpticalFlow::<Pattern51>::new(
+            VioConfig::default(),
+            &calibration,
+            FrontendOptions::default(),
+        )
+        .unwrap();
+        let base = calibration.cast::<f32>().t_i_c;
+        let mut moved = calibration.t_i_c.clone();
+        moved[0].translation.x += 0.25;
+        let moved_f32: Vec<Se3<f32>> = moved.iter().map(Se3::cast).collect();
+
+        // First articulated frame after static frames keeps the static rig as `prev`.
+        flow.set_frame_extrinsics(Some(&moved));
+        assert_eq!(flow.prev_t_i_c, base);
+        assert_eq!(flow.curr_t_i_c, moved_f32);
+
+        // First static frame keeps the last articulated pose as `prev` for the transition step.
+        flow.set_frame_extrinsics(None);
+        assert_eq!(flow.prev_t_i_c, moved_f32);
+        assert_eq!(flow.curr_t_i_c, base);
+
+        // Second static frame restores both buffers to the static calibration.
+        flow.set_frame_extrinsics(None);
+        assert_eq!(flow.prev_t_i_c, base);
+        assert_eq!(flow.curr_t_i_c, base);
     }
 }

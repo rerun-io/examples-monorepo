@@ -288,6 +288,9 @@ pub enum VioError {
         /// Bytes actually supplied.
         len: usize,
     },
+    /// Per-frame extrinsics did not match the rig or contained non-finite values.
+    #[error(transparent)]
+    Extrinsic(#[from] crate::ba_base::ExtrinsicError),
     /// The frontend refused the configuration, the rig or a frame.
     #[error("frontend: {0}")]
     Frontend(#[from] frontend::flow::FrontendError),

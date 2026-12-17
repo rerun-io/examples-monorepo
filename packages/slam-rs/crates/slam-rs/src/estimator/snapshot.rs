@@ -125,7 +125,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             let Ok(host) = self.ba.get_pose_state_with_lin(lm.host_kf_id.frame_id) else {
                 continue;
             };
-            let Some(t_i_c) = self.ba.calib.t_i_c.get(lm.host_kf_id.cam_id) else {
+            let Ok(t_i_c) = self.ba.extrinsic(lm.host_kf_id) else {
                 continue;
             };
             let t_w_c: Se3<S> = *host.pose() * *t_i_c;

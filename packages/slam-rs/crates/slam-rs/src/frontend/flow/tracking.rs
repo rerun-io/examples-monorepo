@@ -14,9 +14,13 @@ use nalgebra::{Matrix4, Vector2, Vector3, Vector4};
 /// image, so the tracker never finds it.
 const UNTRACKABLE: [f32; 2] = [-1.0e6; 2];
 
-fn temporal_transform(prediction: &PosePrediction, t_i_c: Se3<f32>) -> Se3<f32> {
-    let previous = prediction.t_w_i_previous * t_i_c;
-    let current = prediction.t_w_i_current * t_i_c;
+fn temporal_transform(
+    prediction: &PosePrediction,
+    prev_t_i_c: Se3<f32>,
+    curr_t_i_c: Se3<f32>,
+) -> Se3<f32> {
+    let previous = prediction.t_w_i_previous * prev_t_i_c;
+    let current = prediction.t_w_i_current * curr_t_i_c;
     (previous.inverse() * current).inverse()
 }
 
@@ -29,12 +33,14 @@ impl<P: crate::frontend::patterns::ConfiguredPattern>
         // cannot bound projection error near a fisheye image boundary.
         let passes = &self.passes;
         let cameras = &self.cameras;
-        let calib = &self.calib;
+        let prev_t_i_c = &self.prev_t_i_c;
+        let curr_t_i_c = &self.curr_t_i_c;
         let rays = &self.hint_rays;
         let depth = self.depth_guess;
         self.stages.validate_prediction(depth, prediction, || {
             passes.iter().enumerate().all(|(camera, pass)| {
-                let pose_inv = temporal_transform(prediction, calib.t_i_c[camera]);
+                let pose_inv =
+                    temporal_transform(prediction, prev_t_i_c[camera], curr_t_i_c[camera]);
                 (0..pass.positions.len()).all(|i| {
                     let expected =
                         temporal_seed(&cameras[camera], rays[camera][i], depth, &pose_inv);
@@ -96,7 +102,11 @@ impl<P: crate::frontend::patterns::ConfiguredPattern>
         };
         let outcome = executor.run(|| {
             for (camera, pass) in self.passes.iter_mut().enumerate() {
-                let pose_inv = temporal_transform(prediction, self.calib.t_i_c[camera]);
+                let pose_inv = temporal_transform(
+                    prediction,
+                    self.prev_t_i_c[camera],
+                    self.curr_t_i_c[camera],
+                );
                 for (i, ray) in self.hint_rays[camera].iter().enumerate() {
                     let mut guess = pass.guesses.get(i);
                     guess.translation =
@@ -187,8 +197,11 @@ impl<
             }
         };
         if let Some(prediction) = prediction {
+            let prev_t_i_c = self.prev_t_i_c.as_slice();
+            let curr_t_i_c = self.curr_t_i_c.as_slice();
             let prepare = |(camera, pass): (usize, &mut TrackInput)| {
-                let pose_inv = temporal_transform(prediction, calib.t_i_c[camera]);
+                let pose_inv =
+                    temporal_transform(prediction, prev_t_i_c[camera], curr_t_i_c[camera]);
                 pass.ids.clear();
                 pass.positions.clear();
                 pass.guesses.clear();

@@ -33,6 +33,46 @@ use crate::types::{
     PoseStateWithLin, PoseVelBiasStateWithLin, TimeCamId,
 };
 
+/// Rejection of a per-frame camera-to-IMU extrinsic slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ExtrinsicError {
+    /// Slice length does not match the configured camera count.
+    #[error("expected {expected} camera extrinsics, got {actual}")]
+    CameraCountMismatch {
+        /// Cameras in the configured rig.
+        expected: usize,
+        /// Extrinsics supplied for the frame.
+        actual: usize,
+    },
+    /// One of the extrinsics has a non-finite translation or quaternion component.
+    #[error("camera {camera}: per-frame extrinsic has a non-finite component")]
+    NonFinite {
+        /// Index of the offending camera.
+        camera: usize,
+    },
+}
+
+/// Validate per-frame camera-to-IMU extrinsics: exact camera count and finite components.
+pub(crate) fn check_frame_extrinsics<S: Scalar>(
+    expected: usize,
+    t_i_c: &[Se3<S>],
+) -> Result<(), ExtrinsicError> {
+    if t_i_c.len() != expected {
+        return Err(ExtrinsicError::CameraCountMismatch {
+            expected,
+            actual: t_i_c.len(),
+        });
+    }
+    for (camera, pose) in t_i_c.iter().enumerate() {
+        let q = pose.rotation.quaternion_xyzw();
+        let t = pose.translation;
+        if q.iter().chain(t.as_slice()).any(|v| !v.is_finite()) {
+            return Err(ExtrinsicError::NonFinite { camera });
+        }
+    }
+    Ok(())
+}
+
 /// What the bundle-adjustment base refuses to do.
 ///
 /// Data errors must return typed errors: a panic while the estimator runs with
@@ -144,6 +184,10 @@ pub struct BundleAdjustmentBase<S: Scalar> {
     pub huber_thresh: S,
     /// The rig calibration.
     pub calib: Calibration<S>,
+    /// Optional per-frame camera-to-IMU extrinsics (`frame_id -> T_i_c` per camera) for
+    /// articulated rigs such as a pan/tilt stereo head above a body-mounted IMU. Empty on rigid
+    /// rigs, where [`Self::extrinsic`] falls through to `calib.t_i_c`.
+    frame_t_i_c: BTreeMap<FrameId, Vec<Se3<S>>>,
     /// Projection models resolved once when the window is built.
     ///
     /// Resolving [`crate::calib::BasaltCamera`] into [`SlamCamera`] rejects unsupported
@@ -166,6 +210,7 @@ impl<S: Scalar> BundleAdjustmentBase<S> {
             obs_std_dev,
             huber_thresh,
             calib,
+            frame_t_i_c: BTreeMap::new(),
             cameras,
         })
     }
@@ -188,17 +233,48 @@ impl<S: Scalar> BundleAdjustmentBase<S> {
         }
     }
 
+    /// Store validated per-frame extrinsics for `t_ns`.
+    pub(crate) fn insert_frame_extrinsics(&mut self, t_ns: FrameId, t_i_c: Vec<Se3<S>>) {
+        self.frame_t_i_c.insert(t_ns, t_i_c);
+    }
+
+    /// Drop per-frame extrinsics up through `through_t_ns` that are no longer in the sliding
+    /// window. Entries strictly after `through_t_ns` belong to queued frames (frontend lag or a
+    /// deferred keyframe solve) that have not yet entered the estimator.
+    pub(crate) fn prune_frame_extrinsics(&mut self, through_t_ns: FrameId) {
+        if !self.frame_t_i_c.is_empty() {
+            self.frame_t_i_c.retain(|&id, _| {
+                id > through_t_ns
+                    || self.frame_states.contains_key(&id)
+                    || self.frame_poses.contains_key(&id)
+            });
+        }
+    }
+
+    /// Number of per-frame extrinsic entries currently held in the sliding window.
+    pub(crate) fn frame_extrinsics_len(&self) -> usize {
+        self.frame_t_i_c.len()
+    }
+
+    /// The camera-to-IMU transform for one `(frame_id, cam_id)` image.
+    ///
+    /// Returns the per-frame override when present, falling back to [`Calibration::t_i_c`].
+    #[inline]
+    pub fn extrinsic(&self, tcid: TimeCamId) -> Result<&Se3<S>, BaError> {
+        let slice: &[Se3<S>] = self
+            .frame_t_i_c
+            .get(&tcid.frame_id)
+            .map_or(self.calib.t_i_c.as_slice(), Vec::as_slice);
+        slice.get(tcid.cam_id).ok_or(BaError::UnknownCamera {
+            cam_id: tcid.cam_id,
+            camera_count: self.cameras.len(),
+        })
+    }
+
     /// The camera-to-IMU transform and the projection model of one image.
     fn camera_of(&self, tcid: TimeCamId) -> Result<(&Se3<S>, &SlamCamera<S>), BaError> {
         let camera_count: usize = self.cameras.len();
-        let t_i_c: &Se3<S> = self
-            .calib
-            .t_i_c
-            .get(tcid.cam_id)
-            .ok_or(BaError::UnknownCamera {
-                cam_id: tcid.cam_id,
-                camera_count,
-            })?;
+        let t_i_c: &Se3<S> = self.extrinsic(tcid)?;
         let cam: &SlamCamera<S> = self
             .cameras
             .get(tcid.cam_id)

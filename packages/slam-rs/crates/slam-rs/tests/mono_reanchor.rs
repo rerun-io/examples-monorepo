@@ -101,6 +101,7 @@ fn mono_replay_reanchors_across_imu_shock_withholding() {
         calibration: calib,
         imu,
         pixels: PixelSource::Memory(pixels),
+        frame_extrinsics: None,
     };
 
     let mut run = run_replay(

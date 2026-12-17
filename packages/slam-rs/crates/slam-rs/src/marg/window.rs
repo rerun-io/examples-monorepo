@@ -485,6 +485,19 @@ pub(crate) fn marginalize_with_scratch<S: Scalar>(
     for id in &schedule.poses_to_marg {
         estimator.frame_poses.remove(id);
     }
+    let through_t_ns = estimator
+        .frame_states
+        .keys()
+        .next_back()
+        .copied()
+        .into_iter()
+        .chain(estimator.frame_poses.keys().next_back().copied())
+        .chain(schedule.states_to_marg_all.iter().copied())
+        .chain(schedule.poses_to_marg.iter().copied())
+        .max();
+    if let Some(through_t_ns) = through_t_ns {
+        estimator.prune_frame_extrinsics(through_t_ns);
+    }
 
     let lost = if inputs.options.marg_lost_landmarks {
         inputs.lost_landmarks
