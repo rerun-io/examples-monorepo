@@ -318,23 +318,27 @@ class ZipDepthStereo(nn.Module):
 
 
 class TemporalGatedFusion(nn.Module):
-    """HTP-friendly gated recurrent Conv2d temporal stabilizer on quarter-resolution decoder features."""
+    """HTP-friendly identity-initialized gated recurrent Conv2d temporal stabilizer on quarter-res features."""
 
     def __init__(self, channels: int = 64) -> None:
         super().__init__()
         self.gate: nn.Conv2d = nn.Conv2d(channels * 2, channels, kernel_size=3, padding=1)
         self.candidate: QARepBlock = QARepBlock(channels * 2, channels)
-        # Initialize gate bias positive so at init the block starts close to the per-frame prediction (z ~ 0.88).
-        assert self.gate.bias is not None
-        nn.init.constant_(self.gate.bias, 2.0)
+        self.residual_out: nn.Conv2d = nn.Conv2d(channels, channels, kernel_size=1)
+        # Initialize gate bias negative (prev_weight ~ 0.12) and residual_out to zero so single-frame
+        # accuracy starts identically equal to the trained per-frame model (zero degradation at step 0).
+        assert self.gate.bias is not None and self.residual_out.bias is not None
+        nn.init.constant_(self.gate.bias, -2.0)
+        nn.init.zeros_(self.residual_out.weight)
+        nn.init.zeros_(self.residual_out.bias)
 
     def forward(
         self, current: Float32[Tensor, "b c h4 w4"], prev_state: Float32[Tensor, "b c h4 w4"]
     ) -> Float32[Tensor, "b c h4 w4"]:
         cat: Float32[Tensor, "b c2 h4 w4"] = torch.cat((current, prev_state), dim=1)
-        update_gate: Float32[Tensor, "b c h4 w4"] = torch.sigmoid(self.gate(cat))
-        cand: Float32[Tensor, "b c h4 w4"] = self.candidate(cat)
-        return (1.0 - update_gate) * prev_state + update_gate * cand
+        prev_weight: Float32[Tensor, "b c h4 w4"] = torch.sigmoid(self.gate(cat))
+        delta: Float32[Tensor, "b c h4 w4"] = self.residual_out(self.candidate(cat))
+        return (1.0 - prev_weight) * current + prev_weight * prev_state + delta
 
 
 class ZipDepthStereoTemporal(nn.Module):

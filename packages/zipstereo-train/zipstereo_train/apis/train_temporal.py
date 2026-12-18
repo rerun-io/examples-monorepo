@@ -6,6 +6,7 @@ import copy
 import fcntl
 import json
 import math
+import multiprocessing
 import subprocess
 import time
 from collections.abc import Iterator
@@ -19,8 +20,10 @@ from jaxtyping import Float32
 from monopriors.models.stereo_depth.liteanystereo import LiteAnyStereoPredictor
 from numpy import ndarray
 from serde.json import to_json
+from simplecv.rerun_dataloader import KeyedFrame
 from torch import Tensor, nn, optim
 from torch.nn import functional as F
+from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
 from zipstereo_train.data import (
     DEFAULT_CATALOG_URL,
@@ -66,23 +69,25 @@ class TrainTemporalConfig:
     """Registered XRStereo catalog dataset name."""
     clip_len: int = 5
     """Contiguous frames per XRStereo stereo sequence."""
-    batch_size: int = 4
+    batch_size: int = 3
     """Clips per optimizer step (``batch_size * clip_len`` frames per step)."""
-    max_steps: int = 2000
+    num_workers: int = 4
+    """Parallel DataLoader workers for AV1 clip decoding."""
+    max_steps: int = 1200
     """Total temporal fine-tuning steps."""
     max_wall_seconds: float = 2400.0
     """Wall-clock cap in seconds (default 40 min)."""
     lr: float = 2e-4
     """Peak learning rate for ``TemporalGatedFusion``."""
-    head_lr_scale: float = 0.1
+    head_lr_scale: float = 0.05
     """Low LR multiplier for the base disparity decoder (encoder + aggregator stay frozen)."""
-    tgm_weight: float = 1.0
+    tgm_weight: float = 1.5
     """Weight on Video Depth Anything Temporal Gradient Matching (TGM) loss."""
-    static_clip_prob: float = 0.35
+    static_clip_prob: float = 0.4
     """Fraction of training clips turned into synthetic static clips with independent K1 sensor noise (dt_gt = 0)."""
-    validate_every: int = 250
+    validate_every: int = 150
     """Steps between real K1 accuracy + 30-frame static flicker evaluations."""
-    log_every: int = 25
+    log_every: int = 10
     """Steps between log writes."""
     seed: int = 42
     """Random seed."""
@@ -108,97 +113,113 @@ def _load_base_model(ckpt_path: Path) -> ZipDepthStereo:
     return model
 
 
-def _iter_5frame_clips(
-    catalog_url: str,
-    dataset_name: str,
-    *,
-    clip_len: int = 5,
-    static_clip_prob: float = 0.35,
-    seed: int = 42,
-) -> Iterator[tuple[Float32[Tensor, "t 3 h w"], Float32[Tensor, "t 3 h w"], Float32[Tensor, "t 1 h w"]]]:
-    """Stream contiguous 5-frame XRStereo stereo clips with shared geometry and independent per-frame K1 noise."""
-    entry, segments = list_split_segments(catalog_url, dataset_name, "train")
-    rng = np.random.default_rng(seed)
-    epoch: int = 0
-    while True:
-        perm = rng.permutation(len(segments))
-        ordered: list[str] = [segments[int(i)] for i in perm]
-        ds = build_xrstereo_rerun_dataset(
-            entry,
-            ordered,
-            video_device="cpu",
-            shuffle=False,
-            fetch_block_size=25,
-            shuffle_pool=0,
-            seed=seed + epoch,
-        )
-        buf: list[dict[str, Tensor]] = []
-        for raw_row in ds:
-            if not all(isinstance(raw_row.get(k), Tensor) for k in ("left_rgb", "right_rgb", "left_depth", "cam_k", "right_t")):
-                continue
-            typed_row: dict[str, Tensor] = {
-                k: v for k, v in raw_row.items() if isinstance(v, Tensor)
-            }
-            buf.append(typed_row)
-            if len(buf) < clip_len:
-                continue
-            clip_rows = buf[:clip_len]
-            buf = buf[clip_len:]
+class _FiveFrameClipDataset(IterableDataset[tuple[Float32[Tensor, "t 3 h w"], Float32[Tensor, "t 3 h w"], Float32[Tensor, "t 1 h w"]]]):
+    """Multi-worker IterableDataset sharding XRStereo segments across workers and yielding contiguous 5-frame clips."""
 
-            # Optionally turn into a synthetic static sequence (same frame repeated with independent K1 sensor noise)
-            # so TGM loss directly teaches TemporalGatedFusion to suppress K1 static depth flicker without hurting motion.
-            if rng.random() < static_clip_prob:
-                chosen = clip_rows[int(rng.integers(0, clip_len))]
-                clip_rows = [chosen for _ in range(clip_len)]
+    def __init__(self, catalog_url: str, dataset_name: str, *, clip_len: int = 5, static_clip_prob: float = 0.4, seed: int = 42) -> None:
+        super().__init__()
+        self.catalog_url: str = catalog_url
+        self.dataset_name: str = dataset_name
+        self.clip_len: int = clip_len
+        self.static_clip_prob: float = static_clip_prob
+        self.seed: int = seed
 
-            # Shared crop + disparity shift across all T frames of the clip.
-            h_in: int = int(clip_rows[0]["left_rgb"].shape[-2])
-            w_in: int = int(clip_rows[0]["left_rgb"].shape[-1])
-            aspect: float = K1_HEIGHT / K1_WIDTH
-            max_crop_w: int = min(w_in, int(h_in / aspect))
-            min_crop_w: int = min(max_crop_w, max(K1_WIDTH, int(0.75 * max_crop_w)))
-            crop_w: int = int(rng.integers(min_crop_w, max_crop_w + 1))
-            crop_h: int = min(h_in, max(K1_HEIGHT, int(round(crop_w * aspect))))
-            x0: int = int(rng.integers(0, w_in - crop_w + 1))
-            y0: int = int(rng.integers(0, h_in - crop_h + 1))
-            scale_x: float = K1_WIDTH / float(crop_w)
-
-            gamma: float = float(rng.uniform(0.8, 1.25))
-            gain: float = float(rng.uniform(0.9, 1.1))
-            bias: float = float(rng.uniform(-0.04, 0.04))
-
-            lefts: list[Tensor] = []
-            rights: list[Tensor] = []
-            disps: list[Tensor] = []
-            for r in clip_rows:
-                fx: float = float(r["cam_k"].reshape(-1)[0].item())
-                base_m: float = abs(float(r["right_t"].reshape(-1)[0].item()))
-                depth_f: Tensor = r["left_depth"].float()
-                disp_hw: Tensor = torch.where(
-                    depth_f > 0.0,
-                    (fx * base_m * DEFAULT_DEPTH_METER) / depth_f.clamp(min=1.0),
-                    torch.zeros_like(depth_f),
+    def __iter__(self) -> Iterator[tuple[Float32[Tensor, "t 3 h w"], Float32[Tensor, "t 3 h w"], Float32[Tensor, "t 1 h w"]]]:
+        info = get_worker_info()
+        w_id: int = info.id if info is not None else 0
+        n_w: int = info.num_workers if info is not None else 1
+        entry, all_segments = list_split_segments(self.catalog_url, self.dataset_name, "train")
+        segments: list[str] = all_segments[w_id::n_w]
+        rng = np.random.default_rng(self.seed + 1009 * w_id)
+        epoch: int = 0
+        while True:
+            perm = rng.permutation(len(segments))
+            ordered: list[str] = [segments[int(i)] for i in perm]
+            for seg_id in ordered:
+                ds = build_xrstereo_rerun_dataset(
+                    entry,
+                    [seg_id],
+                    video_device="cpu",
+                    shuffle=False,
+                    fetch_block_size=15,
+                    shuffle_pool=0,
+                    seed=self.seed + epoch + w_id,
                 )
-                l_luma = rgb_to_luma_01(r["left_rgb"][:, y0 : y0 + crop_h, x0 : x0 + crop_w])
-                r_luma = rgb_to_luma_01(r["right_rgb"][:, y0 : y0 + crop_h, x0 : x0 + crop_w])
-                d_crop = disp_hw[y0 : y0 + crop_h, x0 : x0 + crop_w].unsqueeze(0)
+                buf: list[dict[str, Tensor]] = []
+                for raw_row in ds:
+                    left_item: object = raw_row.get("left_rgb")
+                    right_item: object = raw_row.get("right_rgb")
+                    depth_item: object = raw_row.get("left_depth")
+                    k_item: object = raw_row.get("pinhole_k")
+                    t_item: object = raw_row.get("right_t")
+                    if left_item is None or right_item is None or depth_item is None or k_item is None or t_item is None:
+                        continue
+                    l_t: Tensor = left_item.image if isinstance(left_item, KeyedFrame) else left_item  # type: ignore[assignment]
+                    r_t: Tensor = right_item.image if isinstance(right_item, KeyedFrame) else right_item  # type: ignore[assignment]
+                    if not isinstance(depth_item, Tensor) or not isinstance(k_item, Tensor) or not isinstance(t_item, Tensor):
+                        continue
+                    buf.append({
+                        "left_rgb": l_t.cpu(),
+                        "right_rgb": r_t.cpu(),
+                        "left_depth": depth_item.cpu(),
+                        "pinhole_k": k_item.cpu(),
+                        "right_t": t_item.cpu(),
+                    })
+                    if len(buf) < self.clip_len:
+                        continue
+                    clip_rows = buf[: self.clip_len]
+                    buf = buf[self.clip_len :]
 
-                l_res = F.interpolate(l_luma.unsqueeze(0), size=(K1_HEIGHT, K1_WIDTH), mode="bilinear", align_corners=False).squeeze(0)
-                r_res = F.interpolate(r_luma.unsqueeze(0), size=(K1_HEIGHT, K1_WIDTH), mode="bilinear", align_corners=False).squeeze(0)
-                d_res = F.interpolate(d_crop.unsqueeze(0), size=(K1_HEIGHT, K1_WIDTH), mode="nearest").squeeze(0) * scale_x
+                    if rng.random() < self.static_clip_prob:
+                        chosen = clip_rows[int(rng.integers(0, self.clip_len))]
+                        clip_rows = [chosen for _ in range(self.clip_len)]
 
-                # Independent per-frame K1 sensor noise + tiny exposure flicker (exactly what causes flicker on K1!).
-                sigma: float = float(rng.uniform(0.005, 0.022))
-                frame_gain: float = float(rng.uniform(0.985, 1.015))
-                l_res = ((l_res.clamp(1e-4, 1.0).pow(gamma) * gain * frame_gain + bias) + torch.randn_like(l_res) * sigma).clamp(0.0, 1.0)
-                r_res = ((r_res.clamp(1e-4, 1.0).pow(gamma) * gain * frame_gain + bias) + torch.randn_like(r_res) * sigma).clamp(0.0, 1.0)
+                    h_in: int = int(clip_rows[0]["left_rgb"].shape[-2])
+                    w_in: int = int(clip_rows[0]["left_rgb"].shape[-1])
+                    aspect: float = K1_HEIGHT / K1_WIDTH
+                    max_crop_w: int = min(w_in, int(h_in / aspect))
+                    min_crop_w: int = min(max_crop_w, max(K1_WIDTH, int(0.75 * max_crop_w)))
+                    crop_w: int = int(rng.integers(min_crop_w, max_crop_w + 1))
+                    crop_h: int = min(h_in, max(K1_HEIGHT, int(round(crop_w * aspect))))
+                    x0: int = int(rng.integers(0, w_in - crop_w + 1))
+                    y0: int = int(rng.integers(0, h_in - crop_h + 1))
+                    scale_x: float = K1_WIDTH / float(crop_w)
 
-                lefts.append(luma_to_imagenet_norm(l_res))
-                rights.append(luma_to_imagenet_norm(r_res))
-                disps.append(d_res)
+                    gamma: float = float(rng.uniform(0.8, 1.25))
+                    gain: float = float(rng.uniform(0.9, 1.1))
+                    bias: float = float(rng.uniform(-0.04, 0.04))
 
-            yield torch.stack(lefts, dim=0), torch.stack(rights, dim=0), torch.stack(disps, dim=0)
-        epoch += 1
+                    lefts: list[Tensor] = []
+                    rights: list[Tensor] = []
+                    disps: list[Tensor] = []
+                    for r in clip_rows:
+                        fx: float = float(r["pinhole_k"].reshape(-1)[0].item())
+                        base_m: float = abs(float(r["right_t"].reshape(-1)[0].item()))
+                        depth_f: Tensor = r["left_depth"].float()
+                        disp_hw: Tensor = torch.where(
+                            depth_f > 0.0,
+                            (fx * base_m * DEFAULT_DEPTH_METER) / depth_f.clamp(min=1.0),
+                            torch.zeros_like(depth_f),
+                        )
+                        l_luma = rgb_to_luma_01(r["left_rgb"][:, y0 : y0 + crop_h, x0 : x0 + crop_w])
+                        r_luma = rgb_to_luma_01(r["right_rgb"][:, y0 : y0 + crop_h, x0 : x0 + crop_w])
+                        d_crop = disp_hw[y0 : y0 + crop_h, x0 : x0 + crop_w].unsqueeze(0)
+
+                        l_res = F.interpolate(l_luma.unsqueeze(0), size=(K1_HEIGHT, K1_WIDTH), mode="bilinear", align_corners=False).squeeze(0)
+                        r_res = F.interpolate(r_luma.unsqueeze(0), size=(K1_HEIGHT, K1_WIDTH), mode="bilinear", align_corners=False).squeeze(0)
+                        d_res = F.interpolate(d_crop.unsqueeze(0), size=(K1_HEIGHT, K1_WIDTH), mode="nearest").squeeze(0) * scale_x
+
+                        sigma: float = float(rng.uniform(0.005, 0.022))
+                        frame_gain: float = float(rng.uniform(0.985, 1.015))
+                        l_res = ((l_res.clamp(1e-4, 1.0).pow(gamma) * gain * frame_gain + bias) + torch.randn_like(l_res) * sigma).clamp(0.0, 1.0)
+                        r_res = ((r_res.clamp(1e-4, 1.0).pow(gamma) * gain * frame_gain + bias) + torch.randn_like(r_res) * sigma).clamp(0.0, 1.0)
+
+                        lefts.append(luma_to_imagenet_norm(l_res))
+                        rights.append(luma_to_imagenet_norm(r_res))
+                        disps.append(d_res)
+
+                    yield torch.stack(lefts, dim=0), torch.stack(rights, dim=0), torch.stack(disps, dim=0)
+            epoch += 1
 
 
 def _trigger_sync(script: Path | None, run_dir: Path, run_name: str, step: int, *, finish: bool = False) -> None:
@@ -374,12 +395,20 @@ def _run_temporal_training(cfg: TrainTemporalConfig) -> None:
 
     _validate(0)
 
-    clip_iter = _iter_5frame_clips(
+    clip_ds = _FiveFrameClipDataset(
         cfg.catalog_url,
         cfg.dataset_name,
         clip_len=cfg.clip_len,
         static_clip_prob=cfg.static_clip_prob,
         seed=cfg.seed,
+    )
+    clip_loader = DataLoader(
+        clip_ds,
+        batch_size=cfg.batch_size,
+        num_workers=cfg.num_workers,
+        multiprocessing_context=multiprocessing.get_context("spawn") if cfg.num_workers > 0 else None,
+        pin_memory=device.type == "cuda",
+        drop_last=True,
     )
 
     step: int = 0
@@ -387,22 +416,16 @@ def _run_temporal_training(cfg: TrainTemporalConfig) -> None:
     t_window = time.perf_counter()
     win_steps = 0
 
-    while step < cfg.max_steps and (time.perf_counter() - t_start) < cfg.max_wall_seconds:
+    for batch in clip_loader:
+        if step >= cfg.max_steps or (time.perf_counter() - t_start) >= cfg.max_wall_seconds:
+            break
         # Keep frozen base encoder+aggregator in eval mode (stable BN stats!) while temporal block trains.
         model.base.eval()
         model.temporal.train()
 
-        left_clips: list[Tensor] = []
-        right_clips: list[Tensor] = []
-        disp_clips: list[Tensor] = []
-        for _ in range(cfg.batch_size):
-            lc, rc, dc = next(clip_iter)
-            left_clips.append(lc)
-            right_clips.append(rc)
-            disp_clips.append(dc)
-        left_b = torch.stack(left_clips, dim=0).to(device, non_blocking=True)
-        right_b = torch.stack(right_clips, dim=0).to(device, non_blocking=True)
-        gt_b = torch.stack(disp_clips, dim=0).to(device, non_blocking=True)
+        left_b = batch[0].to(device, non_blocking=True)
+        right_b = batch[1].to(device, non_blocking=True)
+        gt_b = batch[2].to(device, non_blocking=True)
 
         progress: float = float(step) / float(max(cfg.max_steps, 1))
         lr_mult: float = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(progress, 1.0)))
