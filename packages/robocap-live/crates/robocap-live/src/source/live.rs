@@ -8,7 +8,7 @@
 //! threads (each closes its device; IIO attributes are restored in reverse order). In zero-copy mode a camera closes when its
 //! thread has ended and the last frame over its buffers has dropped (after the trigger has stopped, so no new frames arrive).
 //!
-//! IMU timestamps are shifted by [`LiveConfig::imu_time_offset_ns`] (default: the cap's calibration, [`crate::capture::Cap::imu_time_offset_ns`])
+//! IMU timestamps are shifted by [`LiveConfig::imu_time_offset_ns`] (default: from the cap's calibration, [`slam_rs::robocap::imu_time_offset_ns`])
 //! onto the camera clock, the same alignment the catalog (and so the replay dumps) use; the clock guard checks the raw kernel stamps.
 //!
 //! Event order: combined IMU samples go out as soon as they exist; a frameset goes out once every camera's frame for that
@@ -71,7 +71,7 @@ pub struct LiveConfig {
     /// Print the capture counters this often.
     pub report_every: Duration,
     /// Added to every IIO timestamp after the clock guard: puts the IMU on the camera clock the calibration expects. `None`
-    /// takes the identified cap's ([`crate::capture::Cap::imu_time_offset_ns`]), the shift DataForge applies to the IMU the catalog stores.
+    /// takes the identified cap's ([`slam_rs::robocap::imu_time_offset_ns`] of its calibration), the shift DataForge applies to the IMU the catalog stores.
     pub imu_time_offset_ns: Option<i64>,
     /// How frames leave the capture buffers. Zero-copy by default: on Cap A the mapping is cached memory, so readers lose nothing
     /// and the camera threads skip a 2 MB memcpy per frame.
@@ -171,9 +171,17 @@ impl LiveSource {
     /// or a device refuses; whatever was opened is closed and restored again.
     pub fn open(options: LiveConfig, stop: Arc<AtomicBool>) -> Result<Self, SourceError> {
         let cap = require_cap().map_err(device_error)?;
-        let imu_time_offset_ns = options
-            .imu_time_offset_ns
-            .unwrap_or_else(|| cap.imu_time_offset_ns());
+        let imu_time_offset_ns = match options.imu_time_offset_ns {
+            Some(offset) => offset,
+            None => {
+                let document = cap.slam_calibration().ok_or_else(|| {
+                    SourceError::Device(format!("no factory calibration for {}", cap.device()))
+                })?;
+                let calibration = slam_rs::calib::Calibration::<f64>::from_json_str(document)
+                    .map_err(device_error)?;
+                slam_rs::robocap::imu_time_offset_ns(&calibration)
+            }
+        };
         eprintln!("robocap-live: live IMU time offset {imu_time_offset_ns} ns");
         require_vendor_recorder_stopped().map_err(device_error)?;
         let rig = Rig::load(&options.rig_path)?;

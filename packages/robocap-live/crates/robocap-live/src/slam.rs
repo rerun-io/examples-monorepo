@@ -11,8 +11,10 @@
 //! - slam-rs's world frame: z opposite gravity (the first accel sample at or after the first frameset is rotated onto +z by
 //!   the minimal rotation, so yaw is the IMU's heading then), origin at the rig position at initialisation, metres. After a
 //!   reset (backwards time, a gap longer than [`RESET_GAP_NS`], or an estimator error) a new world starts.
-//! - Times are integer nanoseconds on one clock for frames and IMU (CLOCK_MONOTONIC live; the dump's times in replay); the
-//!   calibration's `cam_time_offset_ns` is 0.
+//! - Times are integer nanoseconds on one clock for frames and IMU (CLOCK_MONOTONIC live; the dump's times in replay). The
+//!   calibration's `cam_time_offset_ns` is the cap's factory shift (Cap A 15,246,320 ns, Cap B 1,221,003 ns). It is applied
+//!   once: live, the source adds [`slam_rs::robocap::imu_time_offset_ns`] to the IIO stamps (`source/live.rs`); a dump's IMU
+//!   already carries DataForge's shift; the estimator never reads it.
 
 mod profile;
 mod reference;
@@ -789,7 +791,7 @@ mod tests {
     #[test]
     fn each_cap_gets_its_own_factory_calibration() -> Result<(), Box<dyn std::error::Error>> {
         let calibration = |device: &str| {
-            crate::capture::Cap::from_device(device).map(crate::capture::Cap::slam_calibration)
+            crate::capture::Cap::from_device(device).and_then(crate::capture::Cap::slam_calibration)
         };
         assert_eq!(calibration("cap_a"), Some(CAP_A_CALIBRATION));
         assert_eq!(calibration("cap_b"), Some(CAP_B_CALIBRATION));

@@ -255,9 +255,11 @@ fn main() -> Result<(), Error> {
     }
     let imu = read_imu(&args.dump.join("imu.bin"))?;
     let device = Rig::load(&args.dump.join("rig.json"))?.device;
-    let cap = Cap::from_device(&device).ok_or_else(|| {
-        format!("no factory SLAM calibration for device {device:?} (the dump's rig.json)")
-    })?;
+    let calibration = Cap::from_device(&device)
+        .and_then(Cap::slam_calibration)
+        .ok_or_else(|| {
+            format!("no factory SLAM calibration for device {device:?} (the dump's rig.json)")
+        })?;
     let reference = read_reference_poses(&args.dump)
         .ok()
         .map(|poses| ReferencePoses::new(poses, 0, None));
@@ -271,7 +273,7 @@ fn main() -> Result<(), Error> {
     let mut walls = Vec::new();
     let mut poses = Vec::new();
     for _ in 0..args.repeat.max(1) {
-        let (run_poses, wall) = run(&args, cap.slam_calibration(), &frames, &imu)?;
+        let (run_poses, wall) = run(&args, calibration, &frames, &imu)?;
         walls.push(wall);
         poses = run_poses;
     }

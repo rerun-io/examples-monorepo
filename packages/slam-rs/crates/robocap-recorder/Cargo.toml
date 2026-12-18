@@ -6,7 +6,7 @@ publish.workspace = true
 
 [features]
 gstreamer-capture = ["dep:gstreamer", "dep:gstreamer-app"]
-live-slam = ["dep:slam-rs", "dep:kornia-staging-sensors"]
+live-slam = ["dep:kornia-staging-sensors"]
 
 [dependencies]
 kornia-staging-sensors = { workspace = true, optional = true }
@@ -20,7 +20,8 @@ libc = { workspace = true }
 sha2 = "0.10"
 serde = { workspace = true }
 serde_json = { workspace = true }
-slam-rs = { workspace = true, optional = true }
+# Also outside live-slam: `slam_rs::robocap` holds each cap's calibration document.
+slam-rs = { workspace = true }
 re_build_info.workspace = true
 re_log_encoding = { workspace = true, features = ["encoder", "decoder"] }
 re_log_types.workspace = true

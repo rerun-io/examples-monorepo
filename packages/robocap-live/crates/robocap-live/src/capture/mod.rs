@@ -186,11 +186,9 @@ pub enum Cap {
 impl Cap {
     /// Identify a cap from its hostname and device-tree serial.
     pub fn identify(hostname: &str, serial: &str) -> Option<Self> {
-        match (hostname, serial) {
-            ("robocap_f403b0", "f408193e6447b3b0") => Some(Self::A),
-            ("robocap_fe62fa", "fe6fede545c972fa") => Some(Self::B),
-            _ => None,
-        }
+        [Self::A, Self::B]
+            .into_iter()
+            .find(|cap| cap.hostname() == hostname && cap.serial() == serial)
     }
 
     /// The cap whose [`Cap::device`] is `device` (a rig's or a dump's `device`).
@@ -208,18 +206,24 @@ impl Cap {
         }
     }
 
-    /// The cap's factory 4-camera SLAM calibration at 640x360 (Basalt JSON).
-    pub fn slam_calibration(self) -> &'static str {
+    fn hostname(self) -> &'static str {
         match self {
-            Self::A => slam_rs::robocap::CAP_A_CALIBRATION,
-            Self::B => slam_rs::robocap::CAP_B_CALIBRATION,
+            Self::A => "robocap_f403b0",
+            Self::B => "robocap_fe62fa",
         }
     }
 
-    /// What the live source adds to the IIO timestamps: [`slam_rs::robocap::imu_time_offset_ns`] of the cap's calibration.
-    pub fn imu_time_offset_ns(self) -> i64 {
-        slam_rs::robocap::imu_time_offset_ns(self.slam_calibration())
-            .expect("the embedded calibrations parse (slam_rs::robocap tests)")
+    /// The cap's device-tree serial.
+    pub fn serial(self) -> &'static str {
+        match self {
+            Self::A => slam_rs::robocap::CAP_A_SERIAL,
+            Self::B => slam_rs::robocap::CAP_B_SERIAL,
+        }
+    }
+
+    /// The cap's factory 4-camera SLAM calibration at 640x360 (Basalt JSON), from [`slam_rs::robocap`].
+    pub fn slam_calibration(self) -> Option<&'static str> {
+        slam_rs::robocap::calibration_document(self.serial())
     }
 }
 

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use slam_rs::{
     ImageView, Vio, VioStatus,
     calib::Calibration,
-    config::VioConfig,
+    config::{BackendMode, VioConfig},
     frontend::flow::FrontendOptions,
     live::{GuardedVio, Step, Tracked},
     sched,
@@ -95,13 +95,16 @@ pub struct LiveSlam {
 
 impl LiveSlam {
     /// The fast profile on a cap's calibration `document` (the recorder passes
-    /// the device's own, which it also persists in every part).
+    /// the device's own, which it also persists in every part), with the back
+    /// end on its own thread as robocap-live's live profile runs it: inline
+    /// (Offline) it would make tracking wait for the map.
     pub fn fast_profile(document: &str, options: LiveSlamOptions) -> Result<Self> {
         let calibration = Calibration::<f64>::from_json_str(document)?;
         let config = VioConfig::with_overlay(
             include_str!("../../../configs/msdmo_config.json"),
             include_str!("../../../configs/profiles/fast.json"),
-        )?;
+        )?
+        .with_backend(Some(BackendMode::Realtime));
         Self::with_configuration(calibration, config, options)
     }
 
@@ -119,7 +122,7 @@ impl LiveSlam {
         if options.joint {
             config.port_frame_update_max_iterations = 0;
         }
-        let imu_time_offset_ns = -calibration.cam_time_offset_ns;
+        let imu_time_offset_ns = slam_rs::robocap::imu_time_offset_ns(&calibration);
         let resolution: [[u32; 2]; 4] = calibration
             .resolution
             .clone()

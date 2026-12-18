@@ -745,9 +745,10 @@ fn main() -> Result<()> {
                 path.display().to_string()
             }
             None => {
-                let cap = Cap::from_device(device)
-                    .with_context(|| format!("no factory SLAM calibration for device {device:?} (the rig's `device`); pass --slam-calibration"))?;
-                slam.calibration = cap.slam_calibration().to_string();
+                slam.calibration = Cap::from_device(device)
+                    .and_then(Cap::slam_calibration)
+                    .with_context(|| format!("no factory SLAM calibration for device {device:?} (the rig's `device`); pass --slam-calibration"))?
+                    .to_string();
                 format!("the {device} factory calibration")
             }
         };

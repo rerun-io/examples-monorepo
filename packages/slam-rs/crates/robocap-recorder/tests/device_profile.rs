@@ -5,12 +5,12 @@ fn capture_identity_requires_a_known_matching_cap_and_marks_calibration_origin()
 -> anyhow::Result<()> {
     let a = DeviceProfile::identify("robocap_f403b0", "f408193e6447b3b0")?;
     assert_eq!(a.serial(), "f408193e6447b3b0");
-    assert!(!a.calibration().placeholder);
-    assert_eq!(a.calibration().device_serial, a.serial());
+    assert!(!a.calibration()?.placeholder);
+    assert_eq!(a.calibration()?.device_serial, a.serial());
     let b = DeviceProfile::identify("robocap_fe62fa", "fe6fede545c972fa")?;
-    assert!(!b.calibration().placeholder);
-    assert_eq!(b.calibration().device_serial, b.serial());
-    assert_ne!(a.calibration().document, b.calibration().document);
+    assert!(!b.calibration()?.placeholder);
+    assert_eq!(b.calibration()?.device_serial, b.serial());
+    assert_ne!(a.calibration()?.document, b.calibration()?.document);
     assert_eq!(
         CAMERAS.map(|camera| camera.path),
         [

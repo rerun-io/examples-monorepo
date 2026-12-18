@@ -91,7 +91,7 @@ rerun = { workspace = true, optional = true, features = ["sdk"] }
 libc = { workspace = true }
 
 [dev-dependencies]
-slam-rs = { path = ".", features = ["test-fixtures"] }
+slam-rs = { path = ".", default-features = false, features = ["test-fixtures"] }
 kornia-staging-imgproc = { workspace = true, features = ["test-fixtures"] }
 approx = { workspace = true }
 proptest = { workspace = true }

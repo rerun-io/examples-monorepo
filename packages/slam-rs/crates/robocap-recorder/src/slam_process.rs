@@ -185,7 +185,7 @@ pub fn slam_worker() -> Result<()> {
     // reserved cores.
     let cpus: Vec<usize> = SLAM_CPUS.collect();
     slam_rs::sched::pin_current_thread(&cpus).context("SLAM CPU affinity failed")?;
-    let mut slam = LiveSlam::fast_profile(&device.calibration().document, LiveSlamOptions {
+    let mut slam = LiveSlam::fast_profile(&device.calibration()?.document, LiveSlamOptions {
         profile: std::env::var_os("ROBOCAP_SLAM_PROFILE").is_some(),
         joint: std::env::var_os("ROBOCAP_SLAM_JOINT").is_some(),
     })?;

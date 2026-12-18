@@ -219,13 +219,13 @@ pub fn run(directory: PathBuf, seconds: u64, stop: &'static AtomicBool) -> Resul
             .into_owned(),
         part: 1,
         start_ns: monotonic_ns()?,
-        calibration: Some(profile.calibration()),
+        calibration: Some(profile.calibration()?),
     };
     let display = std::env::var_os("ROBOCAP_DISPLAY_RRD")
         .map(|path| {
             crate::DisplayAssets::load(
                 std::path::Path::new(&path),
-                &profile.calibration().device_serial,
+                profile.serial(),
             )
         })
         .transpose()?;

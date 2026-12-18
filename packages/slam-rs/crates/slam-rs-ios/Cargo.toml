@@ -14,7 +14,6 @@ workspace = true
 
 [features]
 gpu-wgpu = ["slam-rs/gpu-wgpu"]
-backend = ["slam-rs/backend"]
 catalog = ["slam-rs/catalog-decode-apple"]
 viewer = ["dep:rerun", "slam-rs/rerun-log", "dep:libc", "dep:nalgebra", "dep:kornia-staging-imgproc", "dep:kornia-staging-sensors"]
 
