@@ -202,8 +202,8 @@ def test_summary_title_change_triggers_reconversion_and_cycles_fail(tmp_path: Pa
     assert len(disc.failed) == 2
 
 
-def test_antigravity_lineage_properties_spawn_call_and_nested_depth(tmp_path: Path) -> None:
-    """Antigravity wires invoke_subagent conversationId -> spawn_call_id and nested parent depths."""
+def test_antigravity_lineage_properties_spawn_call_and_nested_parent(tmp_path: Path) -> None:
+    """Antigravity wires invoke_subagent conversationId -> spawn_call_id and nested parents."""
     home: Path = tmp_path / "antigravity"
     main: StepWriter = StepWriter(home, "conv-main")
     main.add("USER_INPUT", source="USER_EXPLICIT", content="turn one")
@@ -229,7 +229,6 @@ def test_antigravity_lineage_properties_spawn_call_and_nested_depth(tmp_path: Pa
     assert agents["spawn_call_id"].to_pylist() == [["1.0", "11.0"]]
     assert agents["description"].to_pylist() == [["Child title", "Grand title"]]
     assert agents["relation"].to_pylist() == [["subagent", "subagent"]]
-    assert agents["depth"].to_pylist() == [[1, 2]]
     first_turn: str = entities["/turns"]["turn_id"].to_pylist()[0][0]
     assert agent_rows(entities["/conversation/user"], "conv-child")["turn_id"].to_pylist() == [[first_turn]]
     assert agent_rows(entities["/conversation/user"], "conv-grand")["turn_id"].to_pylist() == [[first_turn]]

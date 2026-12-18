@@ -605,20 +605,6 @@ def test_event_messages_are_a_deduplicated_fallback(rollout_builder: RolloutBuil
     assert entities["/conversation/assistant"]["TextLog:text"].to_pylist() == [["reply"], ["event-only reply"]]
 
 
-def test_totals_use_last_available_snapshot_or_null(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
-    """Unknown main snapshot is distinct from zero, and response totals take precedence under main_total_*."""
-    rollout_builder.meta()
-    assert parse_rollout(rollout_builder.path).properties["main_total_input_tokens"] is None
-    rollout_builder.add("event_msg", type="token_count", info={"total_token_usage": {"input_tokens": 15, "output_tokens": 4}})
-    assert parse_rollout(rollout_builder.path).properties["main_total_input_tokens"] == 15
-    rollout_builder.add("token_usage_record", response_id="response", thread_token_usage={"input_tokens": 25, "output_tokens": 7})
-    rollout_builder.add("event_msg", type="token_count", info={"total_token_usage": {"input_tokens": 99, "output_tokens": 9}})
-    session = parse_rollout(rollout_builder.path)
-    entities = read_entities(write_session_rrd(session, tmp_path / "totals.rrd").path)
-    assert entities["/__properties/session"]["main_total_input_tokens"].to_pylist() == [[25]]
-    assert entities["/__properties/session"]["main_total_output_tokens"].to_pylist() == [[7]]
-
-
 def test_codex_child_and_forked_child_token_totals(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
     """Whole-tree token totals sum main and children without double-counting replayed forked responses."""
     home: Path = rollout_builder.path.parents[3]
@@ -626,7 +612,6 @@ def test_codex_child_and_forked_child_token_totals(rollout_builder: RolloutBuild
     rollout_builder.add(
         "token_usage_record", response_id="r-main",
         usage={"input_tokens": 20, "cached_input_tokens": 5, "output_tokens": 4, "cache_write_input_tokens": 2, "reasoning_output_tokens": 1},
-        thread_token_usage={"input_tokens": 20, "cached_input_tokens": 5, "output_tokens": 4},
     )
     child: RolloutBuilder = RolloutBuilder(home / "sessions/2026/09/18/rollout-child.jsonl", index=5)
     child.meta("child", parent_thread_id="main")
@@ -653,10 +638,6 @@ def test_codex_child_and_forked_child_token_totals(rollout_builder: RolloutBuild
     assert props["total_output_tokens"].to_pylist() == [[9]]
     assert props["total_cache_creation_tokens"].to_pylist() == [[3]]
     assert props["total_thinking_tokens"].to_pylist() == [[4]]
-    # Main snapshot preserved separately under main_total_*
-    assert props["main_total_input_tokens"].to_pylist() == [[15]]
-    assert props["main_total_cache_read_tokens"].to_pylist() == [[5]]
-    assert props["main_total_output_tokens"].to_pylist() == [[4]]
 
 
 def test_codex_forked_legacy_token_count_not_double_counted(rollout_builder: RolloutBuilder, tmp_path: Path) -> None:
@@ -982,7 +963,6 @@ def test_codex_lineage_properties_and_subagent_activity_spawn_call(rollout_build
     assert agents["agent_type"].to_pylist() == [["researcher", "worker"]]
     assert agents["description"].to_pylist() == [["Scout", "Helper"]]
     assert agents["relation"].to_pylist() == [["subagent", "subagent"]]
-    assert agents["depth"].to_pylist() == [[1, 2]]
     assert agent_rows(entities["/conversation/assistant"], "child-1")["turn_id"].to_pylist() == [["t1"]]
     assert agent_rows(entities["/conversation/assistant"], "grand-1")["turn_id"].to_pylist() == [["t1"]]
 

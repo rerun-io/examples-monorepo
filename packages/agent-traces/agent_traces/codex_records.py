@@ -257,8 +257,6 @@ class TokenUsage:
 class TokenInfo:
     """Partial TokenInfo payload."""
 
-    total_token_usage: TokenUsage | None = None
-    """Cumulative thread counters."""
     last_token_usage: TokenUsage | None = None
     """Last response counters."""
 
@@ -405,8 +403,6 @@ class TokenRecord:
     """Usage deduplication identifier."""
     usage: TokenUsage = field(default_factory=TokenUsage)
     """Per-response counters."""
-    thread_token_usage: TokenUsage | None = None
-    """Final cumulative thread counters."""
 
 
 @serde

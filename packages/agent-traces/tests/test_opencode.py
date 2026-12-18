@@ -254,7 +254,6 @@ def test_opencode_lineage_properties_fork_cycle_and_lazy_filtering(tmp_path: Pat
     assert agents["agent_type"].to_pylist() == [["explore", "helper"]]
     assert agents["description"].to_pylist() == [["Scout", "Worker"]]
     assert agents["relation"].to_pylist() == [["subagent", "subagent"]]
-    assert agents["depth"].to_pylist() == [[1, 2]]
 
 
 def test_sqlite_snapshot_accepts_wal_growth_and_retries_torn_copies(db: OpencodeDb, monkeypatch: pytest.MonkeyPatch) -> None:
