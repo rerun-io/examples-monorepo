@@ -28,9 +28,6 @@ from agent_traces.sources import (
 )
 from agent_traces.timestamps import parse_timestamp_ns
 
-name: str = "antigravity"
-"""Canonical provider identifier."""
-
 TRANSCRIPT: Path = Path(".system_generated/logs/transcript_full.jsonl")
 """Full step log inside a brain directory; `transcript.jsonl` and `chunks/` hold truncated copies."""
 NO_TRANSCRIPT: str = "no_transcript"
@@ -133,7 +130,7 @@ def tool_name(call: ToolCallSpec) -> str:
     server: object = call.args.get("ServerName")
     tool: object = call.args.get("ToolName")
     if call.name == "call_mcp_tool" and isinstance(server, str) and isinstance(tool, str):
-        return ev.mcp_tool_path(server, tool)
+        return f"mcp/{server}/{tool}"
     return call.name
 
 
@@ -169,14 +166,9 @@ def is_home(home: Path) -> bool:
     return (home / "brain").is_dir()
 
 
-def matches_path(path: Path) -> bool:
+def matches_file(path: Path) -> bool:
     """Claim agy step logs by their filename."""
     return path.name == TRANSCRIPT.name
-
-
-def matches_record(raw: dict[str, object]) -> bool:
-    """Antigravity step logs are matched by filename, not JSONL header."""
-    return False
 
 
 def discover(home: Path) -> Discovery:

@@ -33,9 +33,6 @@ from agent_traces.claude_workflows import workflow_records
 from agent_traces.sources import Discovery, SessionSource, fingerprint, iter_jsonl
 from agent_traces.timestamps import parse_timestamp_ns
 
-name: str = "claude"
-"""Canonical provider identifier."""
-
 
 @dataclass(frozen=True, slots=True)
 class _SourceRecord:
@@ -182,13 +179,8 @@ def is_home(home: Path) -> bool:
     return (home / "projects").is_dir()
 
 
-def matches_path(path: Path) -> bool:
-    """Claude JSONL transcripts are matched by record content after specific formats decline."""
-    return False
-
-
-def matches_record(raw: dict[str, object]) -> bool:
-    """Fallback JSONL transcript handler once specific providers decline."""
+def matches_file(path: Path) -> bool:
+    """Claim any JSONL transcript the specific formats declined."""
     return True
 
 

@@ -19,8 +19,6 @@ from agent_traces import events as ev
 from agent_traces.sources import AgentForest, Discovery, SessionSource, SqliteSnapshot, fold_agent_tree, passthrough_field
 from agent_traces.timestamps import milliseconds_to_ns
 
-name: str = "opencode"
-"""Canonical provider identifier."""
 DATABASE: str = "opencode.db"
 V1_SCHEMA: str = "opencode_v1_schema"
 """A database from before the session_v2 tables."""
@@ -238,14 +236,9 @@ def is_home(home: Path) -> bool:
     return (home / DATABASE).is_file()
 
 
-def matches_path(path: Path) -> bool:
+def matches_file(path: Path) -> bool:
     """Claim opencode SQLite databases by file suffix."""
     return path.suffix == ".db"
-
-
-def matches_record(raw: dict[str, object]) -> bool:
-    """opencode stores sessions in SQLite, not JSONL files."""
-    return False
 
 
 def _load_tree_messages(connection: sqlite3.Connection, tree: tuple[str, ...], has_parts: bool) -> dict[str, list[MessageRow]]:
@@ -279,15 +272,15 @@ def _tree_digest(rows: list[SessionRow], trees: dict[str, list[MessageRow]]) -> 
 def discover(home: Path) -> Discovery:
     """Index sessions from one private snapshot and load message bodies lazily per tree."""
     database: Path = (home / DATABASE).resolve()
+    # The sources' closures own the snapshot; its finalizer deletes the copy once the last one is released.
     snapshot: SqliteSnapshot = SqliteSnapshot(database)
-    result: Discovery = Discovery(_on_close=snapshot.close)
+    connection: sqlite3.Connection = snapshot.connection
+    result: Discovery = Discovery()
     try:
-        connection: sqlite3.Connection = snapshot.connection
         tables: set[str] = {table_name for (table_name,) in connection.execute("select name from sqlite_master where type = 'table'")}
         if "session_v2" not in tables:
             if "session" in tables:
                 result.skipped[database] = V1_SCHEMA
-            snapshot.close()
             return result
         has_parts: bool = "session_part" in tables
         columns: set[str] = {row[1] for row in connection.execute("pragma table_info(session_v2)")}
@@ -303,53 +296,31 @@ def discover(home: Path) -> Discovery:
             session_id: int(latest)
             for session_id, latest in connection.execute("select session_id, max(time_created) from session_message group by session_id")
             if latest is not None}
-        forest: AgentForest[str] = fold_agent_tree(sorted(sessions), lambda sid: sessions[sid].parent_id or None)
-        if forest.cycles:
-            result.failed[database] = f"parent cycle in session_v2 ({', '.join(forest.cycles)})"
-        db_mtime: float = database.stat().st_mtime
-        for root_id, tree in forest.trees.items():
-            root: SessionRow = sessions[root_id]
-            tree_rows: list[SessionRow] = [sessions[sid] for sid in tree]
-            latest_ms: int = max(
-                max((row.time_updated if row.time_updated is not None else row.time_created) for row in tree_rows),
-                max((latest_msg.get(sid, 0) for sid in tree), default=0),
-            )
-            updated_at: float = latest_ms / 1000.0 if latest_ms > 0 else db_mtime
-
-            def _make_fingerprint(
-                snap: SqliteSnapshot = snapshot,
-                selected_rows: list[SessionRow] = tree_rows,
-                selected_ids: tuple[str, ...] = tree,
-                parts_present: bool = has_parts,
-            ) -> str:
-                try:
-                    loaded: dict[str, list[MessageRow]] = _load_tree_messages(snap.connection, selected_ids, parts_present)
-                except sqlite3.Error as error:
-                    raise ValueError(f"{database}: cannot read session {selected_ids[0]} ({error})") from None
-                return _tree_digest(selected_rows, loaded)
-
-            def _make_parser(
-                snap: SqliteSnapshot = snapshot,
-                selected_rows: list[SessionRow] = tree_rows,
-                selected_ids: tuple[str, ...] = tree,
-                parts_present: bool = has_parts,
-            ) -> ev.Session:
-                try:
-                    loaded: dict[str, list[MessageRow]] = _load_tree_messages(snap.connection, selected_ids, parts_present)
-                except sqlite3.Error as error:
-                    raise ValueError(f"{database}: cannot read session {selected_ids[0]} ({error})") from None
-                return parse_tree(database, selected_rows, loaded)
-
-            result.sessions.append(SessionSource(
-                root.session_id, database, (database,), _make_parser, _make_fingerprint,
-                updated_at, project=root.directory, folded_count=len(tree) - 1,
-            ))
     except sqlite3.Error as error:
-        snapshot.close()
         raise ValueError(f"{database}: unexpected opencode schema ({error})") from None
-    except Exception:
-        snapshot.close()
-        raise
+
+    def load(tree: tuple[str, ...]) -> dict[str, list[MessageRow]]:
+        try:
+            return _load_tree_messages(snapshot.connection, tree, has_parts)
+        except sqlite3.Error as error:
+            raise ValueError(f"{database}: cannot read session {tree[0]} ({error})") from None
+
+    forest: AgentForest[str] = fold_agent_tree(sorted(sessions), lambda sid: sessions[sid].parent_id or None)
+    if forest.cycles:
+        result.failed[database] = f"parent cycle in session_v2 ({', '.join(forest.cycles)})"
+    db_mtime: float = database.stat().st_mtime
+    for root_id, tree in forest.trees.items():
+        tree_rows: list[SessionRow] = [sessions[sid] for sid in tree]
+        latest_ms: int = max(
+            max((row.time_updated if row.time_updated is not None else row.time_created) for row in tree_rows),
+            max((latest_msg.get(sid, 0) for sid in tree), default=0),
+        )
+        result.sessions.append(SessionSource(
+            root_id, database, (database,),
+            lambda tree=tree, rows=tree_rows: parse_tree(database, rows, load(tree)),
+            lambda tree=tree, rows=tree_rows: _tree_digest(rows, load(tree)),
+            latest_ms / 1000.0 if latest_ms > 0 else db_mtime, project=sessions[root_id].directory, folded_count=len(tree) - 1,
+        ))
     return result
 
 
