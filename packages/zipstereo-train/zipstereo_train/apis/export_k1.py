@@ -44,6 +44,8 @@ def main(cfg: ExportK1Config) -> ExportReport:
         variant=str(payload.get("variant", "base")),
         global_mode=str(payload.get("global_mode", "balanced")),
         max_disp=int(payload.get("max_disp", 128)),
+        use_stereo_proj=bool(payload.get("use_stereo_proj", any(k.startswith("stereo_proj") for k in state))),
+        use_disp_refine=bool(payload.get("use_disp_refine", any(k.startswith("disp_refine") for k in state))),
     )
     model.load_state_dict(state, strict=True)
     model.eval()
@@ -69,9 +71,11 @@ def main(cfg: ExportK1Config) -> ExportReport:
             qnn_sdk_root=cfg.qnn_sdk_root,
             converter_python=cfg.converter_python,
         )
+        day_ar: str = f"{sim_report.daytime_vs_ffs.abs_rel:.4f}" if sim_report.daytime_vs_ffs.abs_rel is not None else "None"
+        s75_ar: str = f"{sim_report.stand75_vs_ffs.abs_rel:.4f}" if sim_report.stand75_vs_ffs.abs_rel is not None else "None"
         print(
             f"QNN HTP v73 compile OK: {ctx_out} ({ctx_out.stat().st_size / 1e6:.2f} MB, spill={spill_bytes}), "
-            f"htpsim daytime_absrel={sim_report.daytime_vs_ffs.abs_rel:.4f} stand75_absrel={sim_report.stand75_vs_ffs.abs_rel:.4f}",
+            f"htpsim daytime_absrel={day_ar} stand75_absrel={s75_ar}",
             flush=True,
         )
 

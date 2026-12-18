@@ -61,6 +61,8 @@ def _run_eval(cfg: EvalConfig) -> K1EvalSuiteReport:
             variant=str(payload.get("variant", "base")),
             global_mode=str(payload.get("global_mode", "balanced")),
             max_disp=int(payload.get("max_disp", 128)),
+            use_stereo_proj=bool(payload.get("use_stereo_proj", any(k.startswith("stereo_proj") for k in state))),
+            use_disp_refine=bool(payload.get("use_disp_refine", any(k.startswith("disp_refine") for k in state))),
         )
         model.load_state_dict(state, strict=True)
         model = model.to(device).eval()

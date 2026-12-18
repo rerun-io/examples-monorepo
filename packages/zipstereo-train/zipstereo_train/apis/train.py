@@ -219,12 +219,14 @@ def _compute_las2_k1_baselines(
     return report, depth_maps, las2
 
 
-def _trigger_mlflow_sync(script: Path | None, run_dir: Path, run_name: str, step: int | None = None) -> None:
+def _trigger_mlflow_sync(script: Path | None, run_dir: Path, run_name: str, step: int | None = None, *, finish: bool = False) -> None:
     if script is None or not script.exists():
         return
     cmd: list[str] = ["python3", str(script), str(run_dir), run_name]
     if step is not None:
         cmd.append(str(step))
+    if finish:
+        cmd.append("--finish")
     subprocess.run(cmd, check=False)
 
 
@@ -458,6 +460,8 @@ def _run_training(cfg: TrainConfig) -> None:
             "max_disp": cfg.max_disp,
             "variant": model.variant,
             "global_mode": model.global_mode,
+            "use_stereo_proj": model.use_stereo_proj,
+            "use_disp_refine": model.use_disp_refine,
         }
         torch.save(ckpt_payload, cfg.run_dir / "last.pt")
         if xr_val.epe_px < best_xr_epe:
@@ -580,6 +584,7 @@ def _run_training(cfg: TrainConfig) -> None:
 
     if step % cfg.validate_every != 0:
         _run_validation(step)
+    _trigger_mlflow_sync(cfg.mlflow_sync_script, cfg.run_dir, cfg.run_name, step=step, finish=True)
 
 
 def main(cfg: TrainConfig) -> None:

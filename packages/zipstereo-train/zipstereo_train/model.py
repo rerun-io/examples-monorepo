@@ -67,17 +67,57 @@ def _count_tensors(state: dict[str, Tensor], names: tuple[str, ...]) -> int:
     return sum(int(state[name].numel()) for name in names)
 
 
+class _FusableConv1x1BN(nn.Module):
+    """Signed linear 1x1 Conv+BN stereo feature projection that folds into a single Conv2d on export."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.conv: nn.Conv2d = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
+        self.bn: nn.BatchNorm2d = nn.BatchNorm2d(channels)
+        self.fused: nn.Conv2d | None = None
+
+    def fuse(self) -> None:
+        if self.fused is not None:
+            return
+        w: Tensor = self.conv.weight.detach()
+        assert self.bn.running_mean is not None and self.bn.running_var is not None
+        scale: Tensor = self.bn.weight.detach() / torch.sqrt(self.bn.running_var.detach() + self.bn.eps)
+        w_fused: Tensor = w * scale.view(-1, 1, 1, 1)
+        b_fused: Tensor = self.bn.bias.detach() - self.bn.running_mean.detach() * scale
+        fused: nn.Conv2d = nn.Conv2d(self.conv.in_channels, self.conv.out_channels, kernel_size=1, bias=True).to(w.device, w.dtype)
+        fused.weight.data.copy_(w_fused)
+        assert fused.bias is not None
+        fused.bias.data.copy_(b_fused)
+        self.fused = fused
+        del self.conv
+        del self.bn
+
+    def forward(self, x: Float32[Tensor, "b c h w"]) -> Float32[Tensor, "b c h w"]:
+        if self.fused is not None:
+            return self.fused(x)
+        return self.bn(self.conv(x))
+
+
 class ZipDepthStereo(nn.Module):
     """Per-frame NPU-friendly stereo matcher with a shared pre-trained ZipDepth-base encoder.
 
     Inputs are ImageNet-normalized ``left_norm, right_norm`` of shape ``(B, 3, H, W)`` with ``H`` and ``W``
-    divisible by 32 (544x448 on K1). Output is full-resolution pixel disparity in ``[0, max_disp)`` via
-    ``Mul + ReduceSum`` soft-argmin and 3x3 convex context upsampling (zero InstanceNorm, zero Unfold, zero 3D conv).
+    divisible by 32 (544x448 on K1). Output is full-resolution pixel disparity in ``[0, max_disp]`` via
+    ``Mul + ReduceSum`` soft-argmin, 3x3 convex context upsampling, and optional H/2 residual refinement
+    (zero InstanceNorm, zero Unfold, zero 3D conv).
     """
 
     max_disp: int = 128
 
-    def __init__(self, *, variant: str = "base", global_mode: str = "balanced", max_disp: int = 128) -> None:
+    def __init__(
+        self,
+        *,
+        variant: str = "base",
+        global_mode: str = "balanced",
+        max_disp: int = 128,
+        use_stereo_proj: bool = True,
+        use_disp_refine: bool = True,
+    ) -> None:
         super().__init__()
         if max_disp <= 0 or max_disp % 16 != 0:
             raise ValueError(f"max_disp must be a positive multiple of 16, got {max_disp}")
@@ -86,6 +126,8 @@ class ZipDepthStereo(nn.Module):
         self.variant: str = variant
         self.global_mode: str = global_mode
         self.max_disp: int = max_disp
+        self.use_stereo_proj: bool = use_stereo_proj
+        self.use_disp_refine: bool = use_disp_refine
         cfg: ModelConfig = MODEL_CONFIGS[variant]
         c1, c2, c3, c4 = cfg["dims"]
         c_half: int = c1 // 2
@@ -103,6 +145,11 @@ class ZipDepthStereo(nn.Module):
         d4_bins: int = max_disp // 4
         d8_bins: int = max_disp // 8
         d16_bins: int = max_disp // 16
+
+        # Signed 1x1 Conv+BN projections turning non-negative ReLU encoder features into discriminative stereo descriptors.
+        self.stereo_proj4: _FusableConv1x1BN | None = _FusableConv1x1BN(c1) if use_stereo_proj else None
+        self.stereo_proj8: _FusableConv1x1BN | None = _FusableConv1x1BN(c2) if use_stereo_proj else None
+        self.stereo_proj16: _FusableConv1x1BN | None = _FusableConv1x1BN(c3) if use_stereo_proj else None
 
         # Multi-scale 4D correlation volumes (pure HTP-friendly ops from k1_stereo.htp_ops).
         self.corr4: CorrelationVolume4D = CorrelationVolume4D(c1, d4_bins)
@@ -127,10 +174,18 @@ class ZipDepthStereo(nn.Module):
         self.disp_bins: Float32[Tensor, "1 d4 1 1"]
         self.register_buffer("disp_bins", (torch.arange(d4_bins, dtype=torch.float32) * 4.0).view(1, d4_bins, 1, 1))
 
-        # High-res 3x3 convex context upsampling (zero Unfold).
+        # High-res 3x3 convex context upsampling (zero Unfold) + optional H/2 sub-4px residual refinement.
         self.up_half: QARepBlock = QARepBlock(64 + c_half, 32)
         self.up_mask: nn.Sequential = nn.Sequential(QARepBlock(32, 24), nn.Conv2d(24, 9, 1))
         self.context: ContextUpsample3x3Conv = ContextUpsample3x3Conv()
+        self.disp_refine: nn.Sequential | None = (
+            nn.Sequential(QARepBlock(32, 16), nn.Conv2d(16, 1, 1), nn.Hardtanh(-4.0, 4.0)) if use_disp_refine else None
+        )
+        if self.disp_refine is not None:
+            conv_ref: nn.Conv2d = self.disp_refine[1]  # type: ignore[assignment]
+            nn.init.zeros_(conv_ref.weight)
+            assert conv_ref.bias is not None
+            nn.init.zeros_(conv_ref.bias)
 
     def load_pretrained_encoder(self, checkpoint: Path | None = None, *, npu: bool = True) -> EncoderLoadReport:
         """Strictly load pre-trained ZipDepth encoder weights and return a full verification report."""
@@ -166,10 +221,10 @@ class ZipDepthStereo(nn.Module):
         )
 
     def fuse_for_inference(self) -> Self:
-        """Permanently collapse all QARepBlock branches into single Conv2d + ReLU layers."""
+        """Permanently collapse all QARepBlock and 1x1 Conv+BN branches into single Conv2d layers."""
         self.eval()
         for module in list(self.modules()):
-            if isinstance(module, QARepBlock):
+            if isinstance(module, (QARepBlock, _FusableConv1x1BN)):
                 module.fuse()
         return self
 
@@ -205,9 +260,12 @@ class ZipDepthStereo(nn.Module):
             raise ValueError(f"Expected matching stereo tensors with H, W divisible by 32, got {left_norm.shape} vs {right_norm.shape}")
 
         l_half, l1, l2, l3, l4, r1, r2, r3 = self.encode_stereo(left_norm, right_norm)
-        c4_vol: Float32[Tensor, "b d4 h4 w4"] = self.corr4(l1, r1)
-        c8_vol: Float32[Tensor, "b d8 h8 w8"] = self.corr8(l2, r2)
-        c16_vol: Float32[Tensor, "b d16 h16 w16"] = self.corr16(l3, r3)
+        p_l1, p_r1 = (self.stereo_proj4(l1), self.stereo_proj4(r1)) if self.stereo_proj4 is not None else (l1, r1)
+        p_l2, p_r2 = (self.stereo_proj8(l2), self.stereo_proj8(r2)) if self.stereo_proj8 is not None else (l2, r2)
+        p_l3, p_r3 = (self.stereo_proj16(l3), self.stereo_proj16(r3)) if self.stereo_proj16 is not None else (l3, r3)
+        c4_vol: Float32[Tensor, "b d4 h4 w4"] = self.corr4(p_l1, p_r1)
+        c8_vol: Float32[Tensor, "b d8 h8 w8"] = self.corr8(p_l2, p_r2)
+        c16_vol: Float32[Tensor, "b d16 h16 w16"] = self.corr16(p_l3, p_r3)
 
         f4: Float32[Tensor, "b 64 h4 w4"] = self.agg4_in(torch.cat((c4_vol, l1), dim=1))
         f8: Float32[Tensor, "b 96 h8 w8"] = self.agg8_mid(torch.cat((self.agg8_down(f4), c8_vol, l2), dim=1))
@@ -238,7 +296,12 @@ class ZipDepthStereo(nn.Module):
             F.interpolate(self.up_mask(u2), scale_factor=2.0, mode="bilinear", align_corners=False), dim=1
         )
         patches: Float32[Tensor, "b 9 h w"] = F.interpolate(self.context(disp4), scale_factor=4.0, mode="nearest")
-        disp_full: Float32[Tensor, "b 1 h w"] = (patches * weights).sum(dim=1, keepdim=True)
+        disp_coarse: Float32[Tensor, "b 1 h w"] = (patches * weights).sum(dim=1, keepdim=True)
+        if self.disp_refine is not None:
+            delta_full: Float32[Tensor, "b 1 h w"] = F.interpolate(self.disp_refine(u2), scale_factor=2.0, mode="bilinear", align_corners=False)
+            disp_full: Float32[Tensor, "b 1 h w"] = torch.clamp(disp_coarse + delta_full, 0.0, float(self.max_disp))
+        else:
+            disp_full = disp_coarse
         return disp_full, disp4
 
     def forward_with_aux(

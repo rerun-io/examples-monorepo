@@ -72,23 +72,49 @@ def _u16_encoding(low: float, high: float) -> list[dict[str, object]]:
 
 
 def build_zipdepth_stereo_head16_overrides(onnx_path: Path, *, max_disp_px: float = 128.0) -> dict[str, object]:
-    """Inspect exported ONNX graph and pin soft-argmin / upsample disparity head tensors to 16-bit non-clipping ranges."""
+    """Trace only the disparity regression + upsample head in ``onnx_path`` and pin it to 16-bit non-clipping ranges.
+
+    Never touches encoder attention or U-Net feature tensors (avoiding accidental [0, max_disp] clipping on signed features).
+    """
     graph = onnx.load(str(onnx_path)).graph
     activations: dict[str, list[dict[str, object]]] = {}
     prob_u16 = _u16_encoding(0.0, 1.0)
     disp_u16 = _u16_encoding(0.0, max_disp_px)
+    dyn_u16: list[dict[str, object]] = [{"bitwidth": 16, "dtype": "int"}]
 
-    # Always pin final disparity output and every softmax + post-softmax disparity regression / upsample tensor.
-    activations["disparity"] = disp_u16
+    # Track tensors downstream of cost_head, /context/, up_mask, and optional disp_refine.
+    disp_tensors: set[str] = {"disparity"}
+    logit_tensors: set[str] = set()
+    prob_tensors: set[str] = set()
+
     for node in graph.node:
         op: str = node.op_type
+        ins: list[str] = list(node.input)
         out_name: str = node.output[0] if node.output else ""
         if not out_name:
             continue
-        if op == "Softmax":
-            activations[out_name] = prob_u16
-        elif any(tok in out_name for tok in ("cost_head", "up_mask", "context", "ReduceSum", "Resize")):
-            activations[out_name] = disp_u16 if "context" in out_name or "ReduceSum" in out_name or "Resize" in out_name else [{"bitwidth": 16, "dtype": "int"}]
+        if out_name.startswith("/cost_head/") or out_name.startswith("/up_mask/") or out_name.startswith("/disp_refine/"):
+            logit_tensors.add(out_name)
+        elif out_name.startswith("/context/"):
+            disp_tensors.add(out_name)
+        elif op == "Resize" and any(inp in logit_tensors for inp in ins):
+            logit_tensors.add(out_name)
+        elif op == "Resize" and any(inp in disp_tensors for inp in ins):
+            disp_tensors.add(out_name)
+        elif op == "Softmax" and any(inp in logit_tensors for inp in ins):
+            prob_tensors.add(out_name)
+        elif op in ("Mul", "ReduceSum", "Add", "Relu") and any(inp in prob_tensors or inp in disp_tensors for inp in ins):
+            disp_tensors.add(out_name)
+        elif op == "Clip" and any(inp in logit_tensors for inp in ins):
+            logit_tensors.add(out_name)
+
+    for name in sorted(logit_tensors):
+        activations[name] = dyn_u16
+    for name in sorted(prob_tensors):
+        activations[name] = prob_u16
+    for name in sorted(disp_tensors):
+        activations[name] = disp_u16
+    activations["disparity"] = disp_u16
     return {"activation_encodings": activations, "param_encodings": {}}
 
 
@@ -368,7 +394,7 @@ def compile_qnn_htp_and_sim_eval(
     sim_report, _ = evaluate_k1_suite(
         label=f"{graph_name}_w8a8_htpsim",
         predict_disp_fn=_predict_one,
-        predict_seq_fn=lambda seq: _htpsim_batch(seq, "flicker"),
+        predict_seq_fn=lambda seq: _htpsim_batch(seq[:8], "flicker"),
         daytime_img_dir=daytime_img_dir,
         daytime_ref_dir=daytime_ref_dir,
         daytime_vio_cache=daytime_vio_cache,

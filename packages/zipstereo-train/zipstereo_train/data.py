@@ -125,15 +125,31 @@ def _augment_k1_luma(
     right_aug: Tensor = (right_1hw.clamp(1e-4, 1.0).pow(gamma) * gain + bias).clamp(0.0, 1.0)
 
     # Asymmetric L/R exposure mismatch (common on dual monochrome auto-exposure)
-    asym_gain: float = float(rng.uniform(0.94, 1.06))
-    asym_bias: float = float(rng.uniform(-0.025, 0.025))
+    asym_gain: float = float(rng.uniform(0.88, 1.12))
+    asym_bias: float = float(rng.uniform(-0.04, 0.04))
     right_aug = (right_aug * asym_gain + asym_bias).clamp(0.0, 1.0)
 
     # Mild Gaussian sensor noise
     if rng.random() < 0.6:
-        sigma: float = float(rng.uniform(0.002, 0.018))
+        sigma: float = float(rng.uniform(0.002, 0.02))
         left_aug = (left_aug + torch.randn_like(left_aug) * sigma).clamp(0.0, 1.0)
         right_aug = (right_aug + torch.randn_like(right_aug) * sigma).clamp(0.0, 1.0)
+
+    # Occasional mild lens softness (matches K1 OV9281 MTF vs sharp synthetic renders)
+    if rng.random() < 0.25:
+        left_aug = F.avg_pool2d(left_aug.unsqueeze(0), kernel_size=3, stride=1, padding=1).squeeze(0)
+        right_aug = F.avg_pool2d(right_aug.unsqueeze(0), kernel_size=3, stride=1, padding=1).squeeze(0)
+
+    # Random right-view rectangular occlusion (forces monocular prior + aggregator to handle glare/occlusions)
+    if rng.random() < 0.45:
+        h_r, w_r = right_aug.shape[-2], right_aug.shape[-1]
+        fill_val: float = float(right_aug.mean().item())
+        for _ in range(int(rng.integers(1, 3))):
+            bh: int = int(rng.integers(32, 96))
+            bw: int = int(rng.integers(32, 112))
+            by: int = int(rng.integers(0, max(h_r - bh, 1)))
+            bx: int = int(rng.integers(0, max(w_r - bw, 1)))
+            right_aug[:, by : by + bh, bx : bx + bw] = fill_val
 
     # Mild vertical rectification residual on right view (+-0.5 px subpixel shift via grid_sample)
     if rng.random() < 0.25:
@@ -171,15 +187,26 @@ def prepare_k1_stereo_sample(
     valid: Tensor = depth_f > 0.0
     disp_hw: Tensor = torch.where(valid, (focal_px * baseline_m * depth_meter) / depth_f.clamp(min=1.0), torch.zeros_like(depth_f))
 
-    # Choose crop matching K1 aspect ratio (448 / 544), spanning K1-like wide FOV down to zoomed crops.
+    # Choose crop matching K1 aspect ratio (448 / 544), biased toward wide FOV to cover small K1 disparities.
     aspect: float = out_height / out_width
     max_crop_w: int = min(w_in, int(h_in / aspect))
+    shift_r_px: int = 0
     if augment:
-        min_crop_w: int = min(max_crop_w, max(out_width, int(0.55 * max_crop_w)))
+        min_crop_w: int = min(max_crop_w, max(out_width, int(0.75 * max_crop_w)))
         crop_w: int = int(rng.integers(min_crop_w, max_crop_w + 1))
         crop_h: int = min(h_in, max(out_height, int(round(crop_w * aspect))))
         x0: int = int(rng.integers(0, w_in - crop_w + 1))
         y0: int = int(rng.integers(0, h_in - crop_h + 1))
+        # Exact horizontal disparity-shift augmentation (50%): shifting the right crop left by s px
+        # yields physically exact d' = d - s, densely populating [0.5, 10 px] far-field K1 disparities.
+        if x0 >= 4 and rng.random() < 0.5:
+            disp_probe: Tensor = disp_hw[y0 : y0 + crop_h : 8, x0 : x0 + crop_w : 8]
+            valid_probe: Tensor = disp_probe[disp_probe > 1.0]
+            if valid_probe.numel() > 16:
+                p20: float = float(torch.quantile(valid_probe, 0.20).item())
+                max_shift: int = min(x0, int(0.85 * p20), 48)
+                if max_shift >= 3:
+                    shift_r_px = int(rng.integers(2, max_shift + 1))
     else:
         crop_w = max_crop_w
         crop_h = min(h_in, int(round(crop_w * aspect)))
@@ -189,8 +216,14 @@ def prepare_k1_stereo_sample(
     scale_x: float = out_width / float(crop_w)
 
     left_luma: Float32[Tensor, "1 ch cw"] = rgb_to_luma_01(left_rgb_3hw[:, y0 : y0 + crop_h, x0 : x0 + crop_w])
-    right_luma: Float32[Tensor, "1 ch cw"] = rgb_to_luma_01(right_rgb_3hw[:, y0 : y0 + crop_h, x0 : x0 + crop_w])
-    disp_crop: Float32[Tensor, "1 ch cw"] = disp_hw[y0 : y0 + crop_h, x0 : x0 + crop_w].unsqueeze(0)
+    right_luma: Float32[Tensor, "1 ch cw"] = rgb_to_luma_01(
+        right_rgb_3hw[:, y0 : y0 + crop_h, x0 - shift_r_px : x0 - shift_r_px + crop_w]
+    )
+    disp_crop_raw: Float32[Tensor, "ch cw"] = disp_hw[y0 : y0 + crop_h, x0 : x0 + crop_w]
+    if shift_r_px > 0:
+        shifted_d: Tensor = disp_crop_raw - float(shift_r_px)
+        disp_crop_raw = torch.where((disp_crop_raw > 0.0) & (shifted_d > 0.25), shifted_d, torch.zeros_like(disp_crop_raw))
+    disp_crop: Float32[Tensor, "1 ch cw"] = disp_crop_raw.unsqueeze(0)
 
     # Bilinear resize for luma; nearest-neighbor for disparity to preserve crisp depth discontinuities.
     left_res: Float32[Tensor, "1 h w"] = F.interpolate(
