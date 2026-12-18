@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Generic, Self, TypeAlias, TypeVar
+from typing import Any, Generic, TypeAlias, TypeVar
 
 import orjson
 import zstandard
@@ -28,17 +28,11 @@ MISSING_INPUT: str = "missing"
 
 DecodedRecord = TypeVar("DecodedRecord")
 NodeId = TypeVar("NodeId")
-_UNSET: Any = object()
 
 
-def passthrough_field(*, default: Any = _UNSET, default_factory: Any = _UNSET) -> Any:
+def passthrough_field(**default: Any) -> Any:
     """Keep a third-party pyserde field uninterpreted at the decoding boundary."""
-    kwargs: dict[str, Any] = {"serializer": lambda value: value, "deserializer": lambda value: value}
-    if default is not _UNSET:
-        kwargs["default"] = default
-    if default_factory is not _UNSET:
-        kwargs["default_factory"] = default_factory
-    return serde_field(**kwargs)
+    return serde_field(serializer=lambda value: value, deserializer=lambda value: value, **default)
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,15 +85,6 @@ def open_transcript(path: Path) -> io.BufferedReader:
         return io.BufferedReader(zstandard.ZstdDecompressor().stream_reader(stream, read_across_frames=True))
     except zstandard.ZstdError as error:
         stream.close()
-        raise ValueError(f"{path}: invalid zstd stream ({error})") from None
-
-
-def read_first_line(path: Path) -> bytes:
-    """Read and strip leading NULs from a transcript's first line, wrapping zstd errors."""
-    try:
-        with open_transcript(path) as stream:
-            return stream.readline().lstrip(b"\0")
-    except zstandard.ZstdError as error:
         raise ValueError(f"{path}: invalid zstd stream ({error})") from None
 
 
@@ -286,7 +271,7 @@ class SessionSource:
             raise ValueError(f"invalid session_id: {self.session_id!r}")
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class Discovery:
     """Sessions and path-addressed exclusions from one home."""
 
@@ -296,19 +281,6 @@ class Discovery:
     """Excluded paths and their policy reasons."""
     failed: dict[Path, str] = field(default_factory=dict)
     """Paths whose inventory could not be read."""
-    _on_close: Callable[[], None] | None = field(default=None, repr=False, compare=False)
-    """Optional cleanup callback (e.g. closing a shared DB snapshot)."""
-
-    def close(self) -> None:
-        """Release any resources owned by this discovery snapshot."""
-        if self._on_close is not None:
-            self._on_close()
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
 
 
 def fingerprint(inputs: tuple[Path, ...]) -> str:

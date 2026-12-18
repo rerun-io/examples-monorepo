@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Literal
 
 import orjson
+import zstandard
 from serde import SerdeError, from_dict
 
 from agent_traces import codex_records as cr
@@ -29,13 +30,10 @@ from agent_traces.sources import (
     fingerprint,
     fold_agent_tree,
     iter_jsonl,
-    read_first_line,
+    open_transcript,
     transcript_size,
 )
 from agent_traces.timestamps import milliseconds_to_ns, parse_timestamp_ns
-
-name: str = "codex"
-"""Canonical provider identifier."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,18 +344,13 @@ def inline_image(part: cr.Content) -> ev.Image | None:
     return ev.Image(blob, header[5:-7])
 
 
-def emit(facts: RolloutFacts, *, seen_responses: set[str] | None = None,
-         seen_legacy: set[tuple[str, ev.Usage]] | None = None) -> Emission:
+def emit(facts: RolloutFacts, *, seen_responses: set[str], seen_legacy: set[tuple[str, ev.Usage]]) -> Emission:
     """Emit once from complete facts, with usage and reasoning decisions settled."""
     skipped: Counter[str] = facts.skipped.copy()
     events: list[ev.TimedRecord] = []
-    if seen_responses is None:
-        seen_responses = set()
     seen_instructions: set[str] = set()
     seen_executions: set[str] = set()
     seen_tools: set[tuple[str, str]] = set()
-    if seen_legacy is None:
-        seen_legacy = set()
     reasoning: dict[str, Iterator[str]] = {owner: iter(texts) for owner, texts in facts.reasoning_texts.items()}
     native_reasoning: Counter[str] = Counter(entry.turn_id for entry in facts.records
         if isinstance(entry.source.payload, cr.ItemCompleted)
@@ -486,7 +479,11 @@ def rollout_home(path: Path) -> Path:
 
 def rollout_header(path: Path) -> cr.SessionMeta:
     """Decode a header and identify legacy layouts without reading its body."""
-    line: bytes = read_first_line(path)
+    try:
+        with open_transcript(path) as stream:
+            line: bytes = stream.readline().lstrip(b"\0")
+    except zstandard.ZstdError as error:
+        raise ValueError(f"{path}: invalid zstd stream ({error})") from None
     try:
         raw: object = orjson.loads(line)
         if isinstance(raw, dict) and "type" not in raw and "id" in raw and "timestamp" in raw:
@@ -543,23 +540,19 @@ def is_home(home: Path) -> bool:
     return any((home / name).is_dir() for name in ("sessions", "archived_sessions"))
 
 
-def matches_path(path: Path) -> bool:
-    """Codex rollouts are matched by their first JSONL record."""
-    return False
+def matches_file(path: Path) -> bool:
+    """Claim JSONL rollouts by their session_meta envelope or legacy header."""
+    for raw in iter_jsonl(path, lambda record, _index: record, skipped=None):
+        record_type: object = raw.get("type")
+        return record_type == "session_meta" or (not record_type and isinstance(raw.get("id"), str) and bool(raw.get("id"))
+                                                  and raw.get("timestamp") is not None)
+    raise ValueError(f"{path}: no decodable records")
 
 
-def matches_record(raw: dict[str, object]) -> bool:
-    """Claim Codex JSONL rollouts by their session_meta envelope or legacy header."""
-    record_type: object = raw.get("type")
-    if record_type == "session_meta":
-        return True
-    return not record_type and isinstance(raw.get("id"), str) and bool(raw.get("id")) and raw.get("timestamp") is not None
-
-
-def _rollout_forest(index: dict[Path, cr.SessionMeta]) -> AgentForest[Path]:
-    """Group indexed rollouts into root-owned trees using shared cycle-safe BFS."""
+def _rollout_forest(index: dict[Path, cr.SessionMeta], root: Path | None = None) -> AgentForest[Path]:
+    """Group indexed rollouts into root-owned trees; `root` owns its subtree even when it has a parent."""
     by_thread: dict[str, Path] = {meta.thread_id: path for path, meta in index.items()}
-    return fold_agent_tree(index, lambda path: by_thread.get(index[path].parent_thread_id or ""))
+    return fold_agent_tree(index, lambda path: None if path == root else by_thread.get(index[path].parent_thread_id or ""))
 
 
 def discover(home: Path) -> Discovery:
@@ -595,25 +588,7 @@ def session_source(path: Path) -> SessionSource:
     if main not in index:
         index[main] = rollout_header(main)
         check_version(index[main])
-    forest: AgentForest[Path] = _rollout_forest(index)
-    inputs: tuple[Path, ...] = forest.trees.get(main) or _descendants_from(main, index)
-    return rollout_source(inputs, index, result)
-
-
-def _descendants_from(root: Path, index: dict[Path, cr.SessionMeta]) -> tuple[Path, ...]:
-    """Walk descendants when single-file convert targets a non-root child rollout directly."""
-    children: dict[str, list[Path]] = {}
-    for candidate, meta in index.items():
-        if meta.parent_thread_id:
-            children.setdefault(meta.parent_thread_id, []).append(candidate)
-    tree: list[Path] = [root]
-    seen: set[Path] = {root}
-    for current in tree:
-        for child in children.get(index[current].thread_id, []):
-            if child not in seen:
-                seen.add(child)
-                tree.append(child)
-    return tuple(tree)
+    return rollout_source(_rollout_forest(index, main).trees[main], index, result)
 
 
 def rollout_source(inputs: tuple[Path, ...], index: dict[Path, cr.SessionMeta], result: Discovery,

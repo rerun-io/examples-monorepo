@@ -4,19 +4,15 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from agent_traces import antigravity, claude, codex, opencode
-from agent_traces.sources import Discovery, SessionSource, iter_jsonl
+from agent_traces.sources import Discovery, SessionSource
 
 
 @runtime_checkable
 class Provider(Protocol):
     """Provider operations shared by single-file and batch conversion."""
 
-    name: str
-    """Canonical provider identifier."""
-
     def is_home(self, home: Path) -> bool: ...
-    def matches_path(self, path: Path) -> bool: ...
-    def matches_record(self, raw: dict[str, object]) -> bool: ...
+    def matches_file(self, path: Path) -> bool: ...
     def discover(self, home: Path) -> Discovery: ...
     def session_source(self, path: Path) -> SessionSource: ...
 
@@ -25,7 +21,7 @@ PROVIDERS: tuple[Provider, ...] = (claude, codex, antigravity, opencode)
 """Registered providers in home-detection order."""
 
 FILE_PROVIDERS: tuple[Provider, ...] = (opencode, antigravity, codex, claude)
-"""Single-file detection order (specific formats before JSONL fallback)."""
+"""Single-file detection order; Claude is the JSONL fallback."""
 
 
 def provider_for_home(home: Path) -> Provider:
@@ -34,8 +30,7 @@ def provider_for_home(home: Path) -> Provider:
     for provider in PROVIDERS:
         if provider.is_home(resolved):
             return provider
-    names: str = ", ".join(provider.name for provider in PROVIDERS)
-    raise ValueError(f"{resolved}: no supported home layout found ({names})")
+    raise ValueError(f"{resolved}: no Claude, Codex, Antigravity or opencode home layout found")
 
 
 def provider_for(path: Path) -> Provider:
@@ -43,15 +38,7 @@ def provider_for(path: Path) -> Provider:
     path = path.expanduser()
     if not path.is_file():
         return provider_for_home(path)
-    for provider in FILE_PROVIDERS:
-        if provider.matches_path(path):
-            return provider
-    for raw in iter_jsonl(path, lambda record, _index: record, skipped=None):
-        for provider in FILE_PROVIDERS:
-            if provider.matches_record(raw):
-                return provider
-        raise ValueError(f"{path}: unrecognized transcript format")
-    raise ValueError(f"{path}: no decodable records")
+    return next(provider for provider in FILE_PROVIDERS if provider.matches_file(path))
 
 
 def session_source(path: Path) -> SessionSource:
