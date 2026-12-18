@@ -1,8 +1,8 @@
 # slam-rs
 
-<!-- MP4 slam-rs-hero-mgo07.mp4: drag-drop into GitHub, then put its user-attachments URL here in place of the <img>. -->
+<!-- MP4 slam-rs-video-16x9.mp4: drag-drop into GitHub, then put its user-attachments URL here in place of the <img>. -->
 <p align="center">
-  <img src="docs/media/slam-rs-hero.webp" alt="slam-rs on the four-camera MSD MGO07 clip in the Rerun viewer: the estimated trajectory against ground truth, the landmark map, the rig, and the tracked keypoints on the four camera frames" width="900" />
+  <img src="docs/media/slam-rs-hero.webp" alt="slam-rs on the MSD MGO07 clip in mono, stereo and 4-camera mode, side by side in the Rerun viewer: the trajectory growing against ground truth, the landmark map, and the tracked keypoints on each camera, with each mode's measured speed and ATE on the CPU and GPU lanes" width="900" />
 </p>
 
 Visual-inertial SLAM in Rust. One core tracks 1, 2 or 4+ cameras with an IMU, on the
