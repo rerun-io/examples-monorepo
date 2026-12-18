@@ -19,12 +19,10 @@ PROPERTY_TYPES: dict[str, pa.DataType] = {
     **dict.fromkeys((
         "session_id", "profile", "agent", "source_path", "source_sha256", "host", "cwd", "git_branch",
         "title", "cli_versions", "models", "provider", "originator", "thread_source", "forked_from", "parent_thread",
-        "parent_session_id", "orchestrator", "orchestrator_agent_id", "parent_orchestrator_agent_id", "parent_orchestrator_host",
     ), pa.string()),
     **dict.fromkeys((
         "n_turns", "n_subagents", "n_tool_calls", "n_images", "n_inlined_outputs",
         "total_input_tokens", "total_output_tokens", "total_cache_read_tokens", "total_cache_creation_tokens", "total_thinking_tokens",
-        "main_total_input_tokens", "main_total_output_tokens", "main_total_cache_read_tokens",
     ), pa.int64()),
     "total_cost_usd": pa.float64(),
 }
@@ -96,9 +94,6 @@ def write_session_rrd(session: Session, out: Path, *, host: str | None = None) -
                     relation=pa.array([row.metadata.relation for row in rows.agents], type=pa.string()),
                     agent_type=pa.array([row.metadata.agent_type for row in rows.agents], type=pa.string()),
                     description=pa.array([row.metadata.description for row in rows.agents], type=pa.string()),
-                    depth=pa.array([row.depth for row in rows.agents], type=pa.int64()),
-                    start_ns=pa.array([row.start_ns for row in rows.agents], type=pa.int64()),
-                    end_ns=pa.array([row.end_ns for row in rows.agents], type=pa.int64()),
                 ))
             if rows.skipped:
                 recording.send_property("skipped", rr.AnyValues(drop_untyped_nones=True, **rows.skipped))

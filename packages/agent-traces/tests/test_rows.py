@@ -365,8 +365,8 @@ def test_child_rows_inherit_spawn_turn_or_first_event_turn(tmp_path: Path, spawn
     assert rows.properties["total_output_tokens"] == 3
 
 
-def test_agent_lineage_depth_spans_and_grandchild_turn_inheritance(tmp_path: Path) -> None:
-    """Nested subagents record parent lineage, depth, active time spans, and inherit root turn."""
+def test_agent_lineage_and_grandchild_turn_inheritance(tmp_path: Path) -> None:
+    """Nested subagents record parent lineage and inherit root turn."""
     from agent_traces.events import AgentMetadata
 
     main: list[TimedRecord] = [
@@ -393,9 +393,6 @@ def test_agent_lineage_depth_spans_and_grandchild_turn_inheritance(tmp_path: Pat
     assert agents["parent_agent_id"].to_pylist() == [["", "child"]]
     assert agents["spawn_call_id"].to_pylist() == [["c1", "c2"]]
     assert agents["relation"].to_pylist() == [["subagent", "workflow"]]
-    assert agents["depth"].to_pylist() == [[1, 2]]
-    assert agents["start_ns"].to_pylist() == [[15, 60]]
-    assert agents["end_ns"].to_pylist() == [[30, 70]]
     assert agent_rows(entities["/conversation/user"], "grand")["turn_id"].to_pylist() == [["one"]]
     props = entities["/__properties/session"]
     assert props["total_input_tokens"].to_pylist() == [[5]]
@@ -437,7 +434,7 @@ def test_colliding_call_ids_across_agents_do_not_misattribute_turns(tmp_path: Pa
 
 
 def test_agent_parent_cycle_resolves_safely(tmp_path: Path) -> None:
-    """Cyclic parent_agent_id metadata never loops and falls back to depth 1 and first-event turn."""
+    """Cyclic parent_agent_id metadata never loops and falls back to the first-event turn."""
     from agent_traces.events import AgentMetadata
 
     main: list[TimedRecord] = [
@@ -456,7 +453,7 @@ def test_agent_parent_cycle_resolves_safely(tmp_path: Path) -> None:
         },
     )
     rows = collect_rows(session)
-    assert [(agent.agent_id, agent.depth) for agent in rows.agents] == [("a", 1), ("b", 1)]
+    assert [agent.agent_id for agent in rows.agents] == ["a", "b"]
     turns_by_agent: dict[str, object] = {
         str(row.values["agent_id"]): row.values["turn_id"]
         for row in rows.texts["conversation/user"] if row.values["agent_id"]

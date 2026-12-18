@@ -8,8 +8,7 @@ import orjson
 
 from agent_traces.errors import SkipSession
 from agent_traces.events import Session
-from agent_traces.links import SessionLink, SessionLinkSource, apply_session_link, fingerprint_with_link
-from agent_traces.providers import Provider, provider_for
+from agent_traces.providers import session_source
 from agent_traces.rerun_log import WrittenRecording, write_session_rrd
 from agent_traces.sources import SessionSource, parse_fingerprinted
 
@@ -41,21 +40,17 @@ class Summary:
         return int(self.failed > 0)
 
 
-def main(config: Config, *, link_source: SessionLinkSource | None = None) -> Summary:
+def main(config: Config) -> Summary:
     """Write a recording and print its entity and row counts.
 
     Single-file Codex conversion reads every rollout header in the home to find children.
 
     Args:
         config: Input path, output path, and optional profile override.
-        link_source: Optional pluggable resolver for cross-session orchestrator links.
     """
     try:
-        provider: Provider = provider_for(config.session)
-        source: SessionSource = provider.session_source(config.session)
-        link: SessionLink | None = link_source.lookup(provider.name, source.session_id) if link_source is not None else None
-        transcript_hash: str = fingerprint_with_link(source.fingerprint(), link)
-        session: Session = apply_session_link(parse_fingerprinted(source, transcript_hash), link)
+        source: SessionSource = session_source(config.session)
+        session: Session = parse_fingerprinted(source, source.fingerprint())
     except SkipSession as error:
         print(f"skipped reason={error}")
         return Summary()

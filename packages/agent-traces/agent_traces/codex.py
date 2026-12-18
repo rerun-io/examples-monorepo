@@ -149,8 +149,6 @@ class RolloutFacts:
     """Model calls indexed only by explicit call identity."""
     extra_inputs: dict[str, str] = field(default_factory=dict)
     """Hashes captured from the first read of each local image."""
-    total: cr.TokenUsage | None = None
-    """Last thread usage total."""
     has_usage_records: bool = False
     """Whether authoritative response usage supersedes legacy counts."""
     local_images: dict[int, list[ev.Image]] = field(default_factory=dict)
@@ -168,7 +166,6 @@ def collect(path: Path, meta: cr.SessionMeta, image_cache: dict[str, ev.Image | 
     facts: RolloutFacts = RolloutFacts(meta)
     cached_images: dict[str, ev.Image | None] = image_cache if image_cache is not None else {}
     records: Iterator[EnvelopeRecord] = iter_jsonl(path, decode_envelope, skipped=facts.skipped, validate_recovered=decode_record)
-    legacy_total: cr.TokenUsage | None = None
     turn_id: str = ""
     model: str = ""
     effort: str = ""
@@ -211,8 +208,6 @@ def collect(path: Path, meta: cr.SessionMeta, image_cache: dict[str, ev.Image | 
                 facts.turn_models[turn_id] = model
                 if model:
                     facts.models.add(model)
-            case cr.TokenCount(info=info) if info is not None:
-                legacy_total = info.total_token_usage or legacy_total
             case cr.ThreadSettingsApplied(thread_settings=settings) if settings is not None:
                 effort = settings.reasoning_effort or effort
             case cr.Reasoning():
@@ -224,13 +219,11 @@ def collect(path: Path, meta: cr.SessionMeta, image_cache: dict[str, ev.Image | 
                 facts.has_compacted = True
             case cr.TokenRecord():
                 facts.has_usage_records = True
-                facts.total = payload.thread_token_usage or facts.total
             case cr.ItemCompleted(item=cr.OtherTool(type="SubAgentActivity", agent_thread_id=child_thread)) if child_thread:
                 spawn_call: str = source.native_execution.call_id if source.native_execution is not None else ""
                 if spawn_call:
                     facts.spawned_children.setdefault(child_thread, spawn_call)
         facts.records.append(ContextualRecord(source, owner, model, effort))
-    facts.total = facts.total or legacy_total
     return facts
 
 
@@ -642,7 +635,6 @@ def parse_rollout_inventory(inputs: tuple[Path, ...], index: dict[Path, cr.Sessi
                             failed: dict[Path, str]) -> ev.Session:
     """Collect, emit and release each rollout before building the merged session."""
     meta: cr.SessionMeta = index[inputs[0]]
-    total: cr.TokenUsage | None = None
     main: list[ev.TimedRecord] = []
     children: dict[str, list[ev.TimedRecord]] = {}
     child_metas: dict[str, cr.SessionMeta] = {}
@@ -670,7 +662,6 @@ def parse_rollout_inventory(inputs: tuple[Path, ...], index: dict[Path, cr.Sessi
             spawn_calls.setdefault(child_thread, call_id)
         if path == inputs[0]:
             main = emitted.events
-            total = facts.total
         else:
             children[facts.meta.thread_id] = emitted.events
             child_metas[facts.meta.thread_id] = facts.meta
@@ -698,9 +689,6 @@ def parse_rollout_inventory(inputs: tuple[Path, ...], index: dict[Path, cr.Sessi
         properties={
             "cwd": meta.cwd, "git_branch": meta.git.branch if meta.git else "", "provider": meta.model_provider or "", "originator": meta.originator,
             "thread_source": meta.thread_source, "forked_from": meta.forked_from_id or "", "parent_thread": meta.parent_thread_id or "",
-            "main_total_input_tokens": usage_counters(total).input_tokens if total else None,
-            "main_total_cache_read_tokens": total.cached_input_tokens if total else None,
-            "main_total_output_tokens": total.output_tokens if total else None,
             "total_cost_usd": None,
             "models": ",".join(sorted(models)), "cli_versions": ",".join(sorted(versions)),
         },

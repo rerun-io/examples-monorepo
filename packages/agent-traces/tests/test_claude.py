@@ -761,4 +761,3 @@ def test_claude_lineage_properties_tool_use_id_and_relative_workflow_relation(tm
     assert agents["agent_type"].to_pylist() == [["explore", "step"]]
     assert agents["description"].to_pylist() == [["Normal", "Flow"]]
     assert agents["relation"].to_pylist() == [["subagent", "workflow"]]
-    assert agents["depth"].to_pylist() == [[1, 1]]
