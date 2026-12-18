@@ -1048,6 +1048,44 @@ cwd = "packages/k1-stereo/runtime/k1_stereo_qnn"
 description = "Cross-compile the aarch64 K1 runner and check its ELF (GLIBC <= 2.34, build id, no RPATH); needs QNN_SDK_ROOT"
 
 # ═══════════════════════════════════════════════════════════════════════════
+# zipstereo-train
+# ═══════════════════════════════════════════════════════════════════════════
+[feature.zipstereo-train]
+platforms = ["linux-64"]
+
+[feature.zipstereo-train.dependencies]
+python = "3.12.*"
+tyro = ">=0.9.1,<0.10"
+onnx = "*"
+nvidia-ml-py = "*"
+depth-png = { path = "packages/depth-png" }
+
+[feature.zipstereo-train.pypi-dependencies]
+zipstereo-train = { path = "packages/zipstereo-train", editable = true }
+k1-stereo = { path = "packages/k1-stereo", editable = true }
+monopriors = { path = "packages/monoprior", editable = true }
+sam3 = { path = "packages/sam3", editable = true }
+
+[feature.zipstereo-train.activation.env]
+PACKAGE_DIR = "packages/zipstereo-train"
+PYREFLY_TARGET = "zipstereo_train tools tests"
+
+[feature.zipstereo-train.tasks.zipstereo-train]
+cmd = "python tools/train.py"
+cwd = "packages/zipstereo-train"
+description = "Train pre-trained ZipDepth-backbone stereo model from dataforge-xrstereo catalog"
+
+[feature.zipstereo-train.tasks.zipstereo-eval]
+cmd = "python tools/eval.py"
+cwd = "packages/zipstereo-train"
+description = "Evaluate LAS2-S baseline or ZipDepthStereo checkpoint on real K1 recordings"
+
+[feature.zipstereo-train.tasks.zipstereo-export-k1]
+cmd = "python tools/export_k1.py"
+cwd = "packages/zipstereo-train"
+description = "Export ZipDepthStereo checkpoint to fused 544x448 ONNX opset 17 + W8A8 QNN HTP v73 context binary"
+
+# ═══════════════════════════════════════════════════════════════════════════
 # posekit
 # ═══════════════════════════════════════════════════════════════════════════
 [feature.posekit]
@@ -5536,3 +5574,20 @@ k1-stereo-dev = { features = [
     "ffmpeg",
 ], solve-group = "k1-stereo", no-default-feature = true }
 k1-stereo-cross = { features = ["k1-stereo-cross", "ffmpeg"], no-default-feature = true }
+zipstereo-train = { features = [
+    "catalog-common",
+    "rerun-prerelease",
+    "cuda",
+    "zipstereo-train",
+    "torchcodec",
+    "ffmpeg",
+], solve-group = "zipstereo-train", no-default-feature = true }
+zipstereo-train-dev = { features = [
+    "catalog-common",
+    "rerun-prerelease",
+    "cuda",
+    "zipstereo-train",
+    "dev",
+    "torchcodec",
+    "ffmpeg",
+], solve-group = "zipstereo-train", no-default-feature = true }
