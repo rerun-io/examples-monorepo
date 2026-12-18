@@ -13,14 +13,27 @@ from pathlib import Path
 from typing import Literal
 
 import orjson
+import zstandard
 from serde import SerdeError, from_dict
 
 from agent_traces import codex_records as cr
 from agent_traces import events as ev
-from agent_traces.codex_tools import execution, model_tool
+from agent_traces.codex_tools import NativeExecution, execution, model_tool
 from agent_traces.errors import SkipSession
-from agent_traces.sources import MISSING_INPUT, PARENT_FAILED, PARENT_SKIPPED, Discovery, SessionSource, iter_jsonl, open_transcript, transcript_size
-from agent_traces.timestamps import parse_timestamp_ns
+from agent_traces.sources import (
+    MISSING_INPUT,
+    PARENT_FAILED,
+    PARENT_SKIPPED,
+    AgentForest,
+    Discovery,
+    SessionSource,
+    fingerprint,
+    fold_agent_tree,
+    iter_jsonl,
+    open_transcript,
+    transcript_size,
+)
+from agent_traces.timestamps import milliseconds_to_ns, parse_timestamp_ns
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,14 +48,8 @@ class SourceRecord:
     """Envelope Unix nanoseconds."""
     file_index: int
     """Zero-based source line."""
-    item_json: str = ""
-    """Native result metadata without duplicated text output."""
-    item_input: str = ""
-    """Only native input fields, never command output."""
-    entity_name: str = ""
-    """Native execution entity category."""
-    call_id: str = ""
-    """Explicit native relationship to a model call."""
+    native_execution: NativeExecution | None = None
+    """Native execution metadata when this record completes a native tool item."""
     output_images: list[ev.Image] = field(default_factory=list)
     """Tool output images decoded alongside their redacted JSON text."""
 
@@ -83,21 +90,20 @@ def decode_record(source: EnvelopeRecord) -> SourceRecord:
     except (SerdeError, ValueError) as error:
         raise ValueError(f"line={source.file_index + 1} invalid rollout structure ({type(error).__name__})") from None
     native: object = envelope.payload.get("item") if envelope.type == "event_msg" else None
-    item_json: str = ""
-    item_input: str = ""
-    entity_name: str = ""
-    call_id: str = ""
+    native_execution: NativeExecution | None = None
     if isinstance(native, dict):
         spec: cr.ItemTag | None = cr.ITEM_TYPES.get(str(native.get("type", "")))
         if spec is not None and spec.entity_name:
-            entity_name = spec.entity_name
             identity: object = native.get("call_id", "")
             if not isinstance(identity, str):
                 raise ValueError(f"line={source.file_index + 1} native call_id must be a string")
-            call_id = identity
-            item_input = orjson.dumps({key: value for key, value in native.items() if key in spec.input_fields}).decode()
-            item_json = orjson.dumps({key: value for key, value in native.items() if key not in spec.output_fields}).decode()
-    return SourceRecord(payload, str(envelope.payload.get("type", "")) if isinstance(payload, cr.ToolCallOutput) else envelope.type, timestamp, source.file_index, item_json, item_input, entity_name, call_id, output_images)
+            native_execution = NativeExecution(
+                spec.entity_name,
+                orjson.dumps({key: value for key, value in native.items() if key in spec.input_fields}).decode(),
+                orjson.dumps({key: value for key, value in native.items() if key not in spec.output_fields}).decode(),
+                identity,
+            )
+    return SourceRecord(payload, str(envelope.payload.get("type", "")) if isinstance(payload, cr.ToolCallOutput) else envelope.type, timestamp, source.file_index, native_execution, output_images)
 
 
 def check_version(meta: cr.SessionMeta) -> None:
@@ -127,8 +133,6 @@ class ContextualRecord:
 class RolloutFacts:
     """Collected rollout facts; emission never repairs event-list indices."""
 
-    path: Path
-    """Canonical source path."""
     meta: cr.SessionMeta
     """First-line metadata."""
     records: list[ContextualRecord] = field(default_factory=list)
@@ -143,23 +147,23 @@ class RolloutFacts:
     """Model calls indexed only by explicit call identity."""
     extra_inputs: dict[str, str] = field(default_factory=dict)
     """Hashes captured from the first read of each local image."""
-    total: cr.TokenUsage | None = None
-    """Last thread usage total."""
     has_usage_records: bool = False
     """Whether authoritative response usage supersedes legacy counts."""
     local_images: dict[int, list[ev.Image]] = field(default_factory=dict)
     """Image bytes consumed during collection by source line."""
     has_compacted: bool = False
     """Whether a summary supersedes native compaction markers."""
+    spawned_children: dict[str, str] = field(default_factory=dict)
+    """Map of spawned child thread_id to spawning call_id from SubAgentActivity items."""
     skipped: Counter[str] = field(default_factory=Counter)
     """Unmodeled payloads only."""
 
 
-def collect(path: Path, meta: cr.SessionMeta) -> RolloutFacts:
+def collect(path: Path, meta: cr.SessionMeta, image_cache: dict[str, ev.Image | None] | None = None) -> RolloutFacts:
     """Collect body facts using the already decoded and accepted header."""
-    facts: RolloutFacts = RolloutFacts(path.resolve(), meta)
+    facts: RolloutFacts = RolloutFacts(meta)
+    cached_images: dict[str, ev.Image | None] = image_cache if image_cache is not None else {}
     records: Iterator[EnvelopeRecord] = iter_jsonl(path, decode_envelope, skipped=facts.skipped, validate_recovered=decode_record)
-    legacy_total: cr.TokenUsage | None = None
     turn_id: str = ""
     model: str = ""
     effort: str = ""
@@ -175,14 +179,26 @@ def collect(path: Path, meta: cr.SessionMeta) -> RolloutFacts:
                 image: Path = Path(local)
                 if not image.is_absolute():
                     image = Path(facts.meta.cwd) / image
+                key_image: str = str(image)
+                if key_image in cached_images:
+                    cached: ev.Image | None = cached_images[key_image]
+                    if cached is not None:
+                        facts.extra_inputs.setdefault(key_image, hashlib.sha256(cached.blob).hexdigest())
+                        facts.local_images.setdefault(source.file_index, []).append(cached)
+                    else:
+                        facts.extra_inputs.setdefault(key_image, MISSING_INPUT)
+                    continue
                 try:
                     blob: bytes = image.read_bytes()
                 except FileNotFoundError:
-                    facts.extra_inputs.setdefault(str(image), MISSING_INPUT)
+                    cached_images[key_image] = None
+                    facts.extra_inputs.setdefault(key_image, MISSING_INPUT)
                     continue
+                loaded: ev.Image = ev.Image(blob, mimetypes.guess_type(image.name)[0] or "application/octet-stream")
+                cached_images[key_image] = loaded
                 # Match sources.input_digest without reading the image bytes twice.
-                facts.extra_inputs.setdefault(str(image), hashlib.sha256(blob).hexdigest())
-                facts.local_images.setdefault(source.file_index, []).append(ev.Image(blob, mimetypes.guess_type(image.name)[0] or "application/octet-stream"))
+                facts.extra_inputs.setdefault(key_image, hashlib.sha256(blob).hexdigest())
+                facts.local_images.setdefault(source.file_index, []).append(loaded)
         match payload:
             case cr.Context():
                 model = payload.model or model
@@ -190,21 +206,22 @@ def collect(path: Path, meta: cr.SessionMeta) -> RolloutFacts:
                 facts.turn_models[turn_id] = model
                 if model:
                     facts.models.add(model)
-            case cr.TokenCount(info=info) if info is not None:
-                legacy_total = info.total_token_usage or legacy_total
             case cr.ThreadSettingsApplied(thread_settings=settings) if settings is not None:
                 effort = settings.reasoning_effort or effort
             case cr.Reasoning():
                 facts.reasoning_texts.setdefault(owner, []).append(reasoning_text(payload))
             case cr.FunctionCall() | cr.CustomToolCall():
-                facts.raw_calls.setdefault(payload.call_id, payload)
+                if payload.call_id:
+                    facts.raw_calls.setdefault(payload.call_id, payload)
             case cr.Compacted():
                 facts.has_compacted = True
             case cr.TokenRecord():
                 facts.has_usage_records = True
-                facts.total = payload.thread_token_usage or facts.total
+            case cr.ItemCompleted(item=cr.OtherTool(type="SubAgentActivity", agent_thread_id=child_thread)) if child_thread:
+                spawn_call: str = source.native_execution.call_id if source.native_execution is not None else ""
+                if spawn_call:
+                    facts.spawned_children.setdefault(child_thread, spawn_call)
         facts.records.append(ContextualRecord(source, owner, model, effort))
-    facts.total = facts.total or legacy_total
     return facts
 
 
@@ -327,15 +344,13 @@ def inline_image(part: cr.Content) -> ev.Image | None:
     return ev.Image(blob, header[5:-7])
 
 
-def emit(facts: RolloutFacts) -> Emission:
+def emit(facts: RolloutFacts, *, seen_responses: set[str], seen_legacy: set[tuple[str, ev.Usage]]) -> Emission:
     """Emit once from complete facts, with usage and reasoning decisions settled."""
     skipped: Counter[str] = facts.skipped.copy()
     events: list[ev.TimedRecord] = []
-    seen_responses: set[str] = set()
     seen_instructions: set[str] = set()
     seen_executions: set[str] = set()
     seen_tools: set[tuple[str, str]] = set()
-    seen_legacy: set[tuple[str, ev.Usage]] = set()
     reasoning: dict[str, Iterator[str]] = {owner: iter(texts) for owner, texts in facts.reasoning_texts.items()}
     native_reasoning: Counter[str] = Counter(entry.turn_id for entry in facts.records
         if isinstance(entry.source.payload, cr.ItemCompleted)
@@ -393,8 +408,9 @@ def emit(facts: RolloutFacts) -> Emission:
             case cr.UnknownResponse():
                 skipped[f"response_item/{payload.type}"] += 1
             case cr.TokenRecord():
-                if payload.response_id not in seen_responses:
-                    seen_responses.add(payload.response_id)
+                if not payload.response_id or payload.response_id not in seen_responses:
+                    if payload.response_id:
+                        seen_responses.add(payload.response_id)
                     events.append(timed(ev.UsageSample(usage_counters(payload.usage)), turn_id=payload.turn_id or turn_id,
                                         model=facts.turn_models.get(payload.turn_id or turn_id, model)))
             case cr.TokenCount(info=info):
@@ -410,9 +426,9 @@ def emit(facts: RolloutFacts) -> Emission:
             case cr.TaskComplete():
                 event = ev.TurnBoundary("complete", float(payload.duration_ms) if payload.duration_ms is not None else None)
             case cr.ItemCompleted(item=cr.CommandExecution() | cr.FileChange() | cr.McpToolCall() | cr.OtherTool() as item):
-                if not item.id or item.id not in seen_executions:
+                if source.native_execution is not None and (not item.id or item.id not in seen_executions):
                     seen_executions.add(item.id)
-                    event = execution(item, source.item_json, source.item_input, source.entity_name, source.call_id)
+                    event = execution(item, source.native_execution)
             case cr.ItemCompleted(item=cr.ContextCompaction()):
                 if not facts.has_compacted:
                     event = ev.Prompt("Context compacted", "compaction")
@@ -428,7 +444,7 @@ def emit(facts: RolloutFacts) -> Emission:
                 skipped[source.tag] += 1
         if event is not None:
             if isinstance(payload, cr.ItemCompleted) and payload.completed_at_ms is not None:
-                timestamp = payload.completed_at_ms * 1_000_000
+                timestamp = milliseconds_to_ns(payload.completed_at_ms)
             events.append(timed(event, timestamp_ns=timestamp, prompt_id=turn_id if isinstance(event, ev.TurnBoundary) and event.phase == "start" else ""))
         if isinstance(payload, cr.ResponseItem) and not isinstance(payload, cr.Reasoning):
             for part in payload.content or []:
@@ -463,8 +479,11 @@ def rollout_home(path: Path) -> Path:
 
 def rollout_header(path: Path) -> cr.SessionMeta:
     """Decode a header and identify legacy layouts without reading its body."""
-    with open_transcript(path) as stream:
-        line: bytes = stream.readline().lstrip(b"\0")
+    try:
+        with open_transcript(path) as stream:
+            line: bytes = stream.readline().lstrip(b"\0")
+    except zstandard.ZstdError as error:
+        raise ValueError(f"{path}: invalid zstd stream ({error})") from None
     try:
         raw: object = orjson.loads(line)
         if isinstance(raw, dict) and "type" not in raw and "id" in raw and "timestamp" in raw:
@@ -500,21 +519,20 @@ def discover_rollouts(home: Path, result: Discovery) -> dict[Path, cr.SessionMet
         copies.setdefault(meta.thread_id, []).append(path)
     for paths in copies.values():
         if len(paths) > 1:  # Moved to the archive, or compressed beside an older plain copy: keep the longest.
-            kept: Path = max(paths, key=lambda path: (transcript_size(path), path.stat().st_mtime, str(path)))
+            sizes: dict[Path, tuple[int, float, str]] = {}
             for path in paths:
-                if path != kept:
+                try:
+                    sizes[path] = (transcript_size(path), path.stat().st_mtime, str(path))
+                except (ValueError, OSError) as error:
                     del index[path]
-                    result.skipped[path] = DUPLICATE_THREAD
+                    result.failed[path] = str(error)
+            if len(sizes) > 1:
+                kept: Path = max(sizes, key=sizes.__getitem__)
+                for path in sizes:
+                    if path != kept:
+                        del index[path]
+                        result.skipped[path] = DUPLICATE_THREAD
     return index
-
-
-def child_index(index: dict[Path, cr.SessionMeta]) -> dict[str, list[Path]]:
-    """Index direct descendants once per home inventory."""
-    children: dict[str, list[Path]] = {}
-    for path, meta in index.items():
-        if meta.parent_thread_id:
-            children.setdefault(meta.parent_thread_id, []).append(path)
-    return children
 
 
 def is_home(home: Path) -> bool:
@@ -522,35 +540,40 @@ def is_home(home: Path) -> bool:
     return any((home / name).is_dir() for name in ("sessions", "archived_sessions"))
 
 
+def matches_file(path: Path) -> bool:
+    """Claim JSONL rollouts by their session_meta envelope or legacy header."""
+    for raw in iter_jsonl(path, lambda record, _index: record, skipped=None):
+        record_type: object = raw.get("type")
+        return record_type == "session_meta" or (not record_type and isinstance(raw.get("id"), str) and bool(raw.get("id"))
+                                                  and raw.get("timestamp") is not None)
+    raise ValueError(f"{path}: no decodable records")
+
+
+def _rollout_forest(index: dict[Path, cr.SessionMeta], root: Path | None = None) -> AgentForest[Path]:
+    """Group indexed rollouts into root-owned trees; `root` owns its subtree even when it has a parent."""
+    by_thread: dict[str, Path] = {meta.thread_id: path for path, meta in index.items()}
+    return fold_agent_tree(index, lambda path: None if path == root else by_thread.get(index[path].parent_thread_id or ""))
+
+
 def discover(home: Path) -> Discovery:
     """Inventory recording owners without decoding or retaining rollout bodies."""
     result: Discovery = Discovery()
     index: dict[Path, cr.SessionMeta] = discover_rollouts(home, result)
-    children: dict[str, list[Path]] = child_index(index)
-    thread_ids: set[str] = {meta.thread_id for meta in index.values()}
-    for path, meta in index.items():
-        if meta.parent_thread_id in thread_ids:
-            continue
-        descendants: list[Path] = rollout_tree(path, index, children)[1:]
-        folded: tuple[Path, ...] = tuple(child for child in descendants if child not in result.skipped and child not in result.failed)
+    forest: AgentForest[Path] = _rollout_forest(index)
+    for cycle_path in forest.cycles:
+        result.failed[cycle_path] = "parent cycle in rollout metadata"
+    for path, inputs in forest.trees.items():
+        folded: tuple[Path, ...] = tuple(child for child in inputs[1:] if child not in result.skipped and child not in result.failed)
         if path not in result.skipped and path not in result.failed:
-            result.sessions.append(rollout_source(path, index, children, result, folded))
+            try:
+                result.sessions.append(rollout_source(inputs, index, result, folded))
+            except OSError as error:
+                result.failed[path] = str(error)
+                result.skipped.update(dict.fromkeys(folded, PARENT_FAILED))
         else:
             reason: str = PARENT_FAILED if path in result.failed else PARENT_SKIPPED
             result.skipped.update(dict.fromkeys(folded, reason))
     return result
-
-
-def rollout_tree(path: Path, index: dict[Path, cr.SessionMeta], children: dict[str, list[Path]]) -> list[Path]:
-    """Walk indexed children with constant-time checks for already visited paths."""
-    paths: list[Path] = [path]
-    seen: set[Path] = {path}
-    for current in paths:
-        for child in children.get(index[current].thread_id, []):
-            if child not in seen:
-                seen.add(child)
-                paths.append(child)
-    return paths
 
 
 def session_source(path: Path) -> SessionSource:
@@ -565,29 +588,37 @@ def session_source(path: Path) -> SessionSource:
     if main not in index:
         index[main] = rollout_header(main)
         check_version(index[main])
-    return rollout_source(main, index, child_index(index), result)
+    return rollout_source(_rollout_forest(index, main).trees[main], index, result)
 
 
-def rollout_source(path: Path, index: dict[Path, cr.SessionMeta], children: dict[str, list[Path]], result: Discovery,
+def rollout_source(inputs: tuple[Path, ...], index: dict[Path, cr.SessionMeta], result: Discovery,
                    folded: tuple[Path, ...] = ()) -> SessionSource:
     """Capture transcript paths and header policy results for one recording."""
-    inputs: tuple[Path, ...] = tuple(rollout_tree(path, index, children))
-    skipped: dict[Path, str] = result.skipped
-    failed: dict[Path, str] = result.failed
-    return SessionSource(index[path].thread_id, path, inputs, lambda: parse_rollout_inventory(inputs, index, skipped, failed),
-                         project=index[path].cwd, folded=folded)
+    path: Path = inputs[0]
+    tree_index: dict[Path, cr.SessionMeta] = {member: index[member] for member in inputs}
+    tree_skipped: dict[Path, str] = {member: result.skipped[member] for member in inputs if member in result.skipped}
+    tree_failed: dict[Path, str] = {member: result.failed[member] for member in inputs if member in result.failed}
+    return SessionSource(
+        tree_index[path].thread_id, path, inputs,
+        lambda: parse_rollout_inventory(inputs, tree_index, tree_skipped, tree_failed),
+        lambda: fingerprint(inputs), path.stat().st_mtime,
+        project=tree_index[path].cwd, folded_count=len(folded),
+    )
 
 
 def parse_rollout_inventory(inputs: tuple[Path, ...], index: dict[Path, cr.SessionMeta], skipped: dict[Path, str],
                             failed: dict[Path, str]) -> ev.Session:
     """Collect, emit and release each rollout before building the merged session."""
     meta: cr.SessionMeta = index[inputs[0]]
-    total: cr.TokenUsage | None = None
     main: list[ev.TimedRecord] = []
     children: dict[str, list[ev.TimedRecord]] = {}
-    metadata: dict[str, ev.AgentMetadata] = {}
+    child_metas: dict[str, cr.SessionMeta] = {}
+    spawn_calls: dict[str, str] = {}
     omitted: Counter[str] = Counter()
     extra_inputs: dict[str, str] = {}
+    image_cache: dict[str, ev.Image | None] = {}
+    seen_responses: set[str] = set()
+    legacy_by_thread: dict[str, set[tuple[str, ev.Usage]]] = {}
     models: set[str] = set()
     versions: set[str] = set()
     for path in inputs:
@@ -597,28 +628,43 @@ def parse_rollout_inventory(inputs: tuple[Path, ...], index: dict[Path, cr.Sessi
                 continue
             if path in failed:
                 raise ValueError(failed[path])
-        facts: RolloutFacts = collect(path, index[path])
-        emitted: Emission = emit(facts)
+        facts: RolloutFacts = collect(path, index[path], image_cache)
+        fork_origin: str = facts.meta.forked_from_id or ""
+        thread_legacy: set[tuple[str, ev.Usage]] = set(legacy_by_thread.get(fork_origin, ()))
+        emitted: Emission = emit(facts, seen_responses=seen_responses, seen_legacy=thread_legacy)
+        legacy_by_thread[facts.meta.thread_id] = thread_legacy
+        for child_thread, call_id in facts.spawned_children.items():
+            spawn_calls.setdefault(child_thread, call_id)
         if path == inputs[0]:
             main = emitted.events
-            total = facts.total
         else:
             children[facts.meta.thread_id] = emitted.events
-            metadata[facts.meta.thread_id] = ev.AgentMetadata(facts.meta.agent_role, facts.meta.agent_nickname)
+            child_metas[facts.meta.thread_id] = facts.meta
         for image, digest in facts.extra_inputs.items():
             extra_inputs.setdefault(image, digest)
         models.update(facts.models)
         versions.add(facts.meta.cli_version)
         omitted.update(emitted.skipped)
         del facts
+    metadata: dict[str, ev.AgentMetadata] = {}
+    for thread_id, child_meta in child_metas.items():
+        parent_id: str = child_meta.parent_thread_id or ""
+        if parent_id == meta.thread_id or parent_id not in children:
+            parent_id = ""
+        metadata[thread_id] = ev.AgentMetadata(
+            child_meta.agent_role,
+            child_meta.agent_nickname,
+            parent_agent_id=parent_id,
+            spawn_call_id=spawn_calls.get(thread_id, ""),
+            relation="subagent",
+        )
     return ev.Session(
         meta.thread_id, rollout_home(inputs[0]).name.lstrip("."), inputs[0].resolve(), main, children, omitted,
         agent="codex", extra_inputs=extra_inputs, agent_metadata=metadata,
         properties={
             "cwd": meta.cwd, "git_branch": meta.git.branch if meta.git else "", "provider": meta.model_provider or "", "originator": meta.originator,
             "thread_source": meta.thread_source, "forked_from": meta.forked_from_id or "", "parent_thread": meta.parent_thread_id or "",
-            "total_input_tokens": usage_counters(total).input_tokens if total else None,
-            "total_cache_read_tokens": total.cached_input_tokens if total else None, "total_output_tokens": total.output_tokens if total else None, "total_cost_usd": None,
+            "total_cost_usd": None,
             "models": ",".join(sorted(models)), "cli_versions": ",".join(sorted(versions)),
         },
     )

@@ -1,6 +1,7 @@
 """Antigravity CLI (agy) conversations from synthetic brain transcripts."""
 
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -42,9 +43,10 @@ class StepWriter:
 
 
 def write_summaries(home: Path, rows: list[tuple[str, str, str, str]]) -> None:
-    """Create the summaries table with only the columns the reader uses."""
-    with sqlite3.connect(home / "conversation_summaries.db") as db:
-        db.execute("create table conversation_summaries (conversation_id text primary key, title text, workspace_uris text, parent_conversation_id text)")
+    """Create or replace the summaries table with only the columns the reader uses."""
+    with closing(sqlite3.connect(home / "conversation_summaries.db")) as db, db:
+        db.execute("create table if not exists conversation_summaries (conversation_id text primary key, title text, workspace_uris text, parent_conversation_id text)")
+        db.execute("delete from conversation_summaries")
         db.executemany("insert into conversation_summaries values (?, ?, ?, ?)", rows)
 
 
@@ -107,6 +109,8 @@ def test_other_step_types_and_unpaired_results(tmp_path: Path) -> None:
     assert events.UsageSample(events.Usage(input_tokens=5, output_tokens=2, cache_read_tokens=0)) in payloads
     assert events.Lifecycle("api_errors", "quota", "ERROR") in payloads
     assert session.skipped == {"unpaired_tool_result": 1, "unknown_step:FUTURE_KIND": 1}
+    tables = read_entities(write_session_rrd(session, tmp_path / "other.rrd").path)
+    assert tables["/turns"]["n_assistant_messages"].to_pylist() == [[0]]
 
 
 def test_mcp_and_subagents(tmp_path: Path) -> None:
@@ -127,7 +131,7 @@ def test_mcp_and_subagents(tmp_path: Path) -> None:
     assert sorted(source.session_id for source in discovery.sessions) == ["conv-main", "conv-orphan"]
     assert discovery.skipped == {home / "brain/conv-empty": "no_transcript"}
     main = next(source for source in discovery.sessions if source.session_id == "conv-main")
-    assert main.project == "/work/repo" and len(main.inputs) == 2 and len(main.folded) == 1
+    assert main.project == "/work/repo" and len(main.inputs) == 2 and main.folded_count == 1
     session: events.Session = main.parse()
     calls: list[events.ToolCall] = [record.payload for record in session.main if isinstance(record.payload, events.ToolCall)]
     assert [(call.name, call.kind) for call in calls] == [("mcp/rerun/viewer_get_state", "mcp"), ("invoke_subagent", "subagent")]
@@ -164,3 +168,67 @@ def test_damaged_line_is_counted(tmp_path: Path) -> None:
     with pytest.warns(UserWarning, match="damaged-line"):
         session: events.Session = antigravity.discover(home).sessions[0].parse()
     assert session.skipped == {"damaged-line": 1}
+
+
+def test_shallow_transcript_and_corrupt_summaries_raise_value_error(tmp_path: Path) -> None:
+    """Shallow transcript paths and corrupt summary databases raise ValueError, not IndexError/DatabaseError."""
+    shallow: Path = tmp_path / "transcript_full.jsonl"
+    shallow.write_text('{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T09:00:00Z","content":"hi"}\n')
+    with pytest.raises(ValueError, match="not an agy"):
+        antigravity.session_source(shallow)
+    home: Path = tmp_path / "antigravity-cli"
+    basic_conversation(home)
+    assert antigravity.discover(home).sessions[0].parse().profile == "antigravity-cli"
+    (home / "conversation_summaries.db").write_bytes(b"not a sqlite file")
+    with pytest.raises(ValueError, match="conversation_summaries.db"):
+        antigravity.discover(home)
+
+
+def test_summary_title_change_triggers_reconversion_and_cycles_fail(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Summary title edits invalidate the fingerprint; cyclic parent links are reported as failed."""
+    home: Path = tmp_path / "antigravity"
+    basic_conversation(home)
+    write_summaries(home, [("conv-main", "Before", orjson.dumps(["file:///work/repo"]).decode(), "")])
+    config: ConvertAllConfig = ConvertAllConfig(home=home, out=tmp_path / "out")
+    assert convert_all_main(config).converted == 1
+    capsys.readouterr()
+    write_summaries(home, [("conv-main", "After", orjson.dumps(["file:///work/repo"]).decode(), "")])
+    assert convert_all_main(config).converted == 1
+    assert read_entities(tmp_path / "out/antigravity/conv-main.rrd")["/__properties/session"]["title"].to_pylist() == [["After"]]
+    StepWriter(home, "cyc-a").add("USER_INPUT", source="USER_EXPLICIT", content="a")
+    StepWriter(home, "cyc-b").add("USER_INPUT", source="USER_EXPLICIT", content="b")
+    write_summaries(home, [("cyc-a", "", "", "cyc-b"), ("cyc-b", "", "", "cyc-a")])
+    disc = antigravity.discover(home)
+    assert len(disc.failed) == 2
+
+
+def test_antigravity_lineage_properties_spawn_call_and_nested_parent(tmp_path: Path) -> None:
+    """Antigravity wires invoke_subagent conversationId -> spawn_call_id and nested parents."""
+    home: Path = tmp_path / "antigravity"
+    main: StepWriter = StepWriter(home, "conv-main")
+    main.add("USER_INPUT", source="USER_EXPLICIT", content="turn one")
+    main.add("PLANNER_RESPONSE", model="gemini-test", tool_calls=[{"name": "invoke_subagent", "args": {"Role": "Scout"}}])
+    main.add("GENERIC", content='Launched: {"conversationId": "conv-child"}', exit_code=0)
+    main.add("USER_INPUT", source="USER_EXPLICIT", content="turn two")
+    child: StepWriter = StepWriter(home, "conv-child", index=10)
+    child.add("USER_INPUT", source="USER_EXPLICIT", content="child task")
+    child.add("PLANNER_RESPONSE", model="gemini-test", tool_calls=[{"name": "invoke_subagent", "args": {"Role": "Helper"}}])
+    child.add("GENERIC", content='{"conversationId": "conv-grand"}', exit_code=0)
+    grand: StepWriter = StepWriter(home, "conv-grand", index=20)
+    grand.add("USER_INPUT", source="USER_EXPLICIT", content="grand task")
+    write_summaries(home, [
+        ("conv-main", "Main", orjson.dumps(["file:///work/repo"]).decode(), ""),
+        ("conv-child", "Child title", "", "conv-main"),
+        ("conv-grand", "Grand title", "", "conv-child"),
+    ])
+    session: events.Session = antigravity.discover(home).sessions[0].parse()
+    entities = read_entities(write_session_rrd(session, tmp_path / "agy-lineage.rrd").path)
+    agents = entities["/__properties/agents"]
+    assert agents["agent_id"].to_pylist() == [["conv-child", "conv-grand"]]
+    assert agents["parent_agent_id"].to_pylist() == [["", "conv-child"]]
+    assert agents["spawn_call_id"].to_pylist() == [["1.0", "11.0"]]
+    assert agents["description"].to_pylist() == [["Child title", "Grand title"]]
+    assert agents["relation"].to_pylist() == [["subagent", "subagent"]]
+    first_turn: str = entities["/turns"]["turn_id"].to_pylist()[0][0]
+    assert agent_rows(entities["/conversation/user"], "conv-child")["turn_id"].to_pylist() == [[first_turn]]
+    assert agent_rows(entities["/conversation/user"], "conv-grand")["turn_id"].to_pylist() == [[first_turn]]

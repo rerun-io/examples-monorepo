@@ -30,7 +30,7 @@ from agent_traces.claude_records import (
     Usage,
 )
 from agent_traces.claude_workflows import workflow_records
-from agent_traces.sources import Discovery, SessionSource, iter_jsonl
+from agent_traces.sources import Discovery, SessionSource, fingerprint, iter_jsonl
 from agent_traces.timestamps import parse_timestamp_ns
 
 
@@ -107,7 +107,14 @@ def output_candidate(reference: str, tool_results_dir: Path, outputs: frozenset[
     return candidate if candidate.is_relative_to(tool_results_dir) else None
 
 
-def inline_offloaded_output(block: ToolResultBlock, persisted_path: str | None, tool_results_dir: Path, outputs: frozenset[Path], counts: Counter[str]) -> ToolResultBlock:
+def inline_offloaded_output(
+    block: ToolResultBlock,
+    persisted_path: str | None,
+    tool_results_dir: Path,
+    outputs: frozenset[Path],
+    counts: Counter[str],
+    cache: dict[Path, str],
+) -> ToolResultBlock:
     """Expand a local tool response only within its session's output directory."""
     reference: str | None = persisted_path
     if not reference:
@@ -120,7 +127,10 @@ def inline_offloaded_output(block: ToolResultBlock, persisted_path: str | None, 
         if persisted_path or candidate is not None:
             counts["offloaded-output-missing"] += 1
         return block
-    full_text: str = candidate.read_bytes().decode("utf-8", "replace")
+    full_text: str | None = cache.get(candidate)
+    if full_text is None:
+        full_text = candidate.read_bytes().decode("utf-8", "replace")
+        cache[candidate] = full_text
     replacement: str | list[ResultContent] = (
         [ResultContent(type="text", text=full_text), *(part for part in block.content if part.type != "text")]
         if isinstance(block.content, list)
@@ -157,12 +167,21 @@ def session_source(path: Path) -> SessionSource:
     workflows: tuple[Path, ...] = tuple(sorted(
         path.resolve() for pattern in ("workflows/wf_*.json", "workflows/scripts/*.js") for path in directory.glob(pattern) if path.is_file()))
     inputs: tuple[Path, ...] = (*(path for files in transcripts.values() for path in files), *outputs, *workflows, *(path for files in metadata_paths.values() for path in files))
-    return SessionSource(main.stem, main, inputs, lambda: parse_session_inventory(main, transcripts, tool_results_dir, frozenset(outputs), workflows, metadata_paths), project=main.parent.name)
+    return SessionSource(
+        main.stem, main, inputs,
+        lambda: parse_session_inventory(main, transcripts, tool_results_dir, frozenset(outputs), workflows, metadata_paths),
+        lambda: fingerprint(inputs), main.stat().st_mtime, project=main.parent.name,
+    )
 
 
 def is_home(home: Path) -> bool:
     """Whether this directory has the provider's transcript layout."""
     return (home / "projects").is_dir()
+
+
+def matches_file(path: Path) -> bool:
+    """Claim any JSONL transcript the specific formats declined."""
+    return True
 
 
 def discover(home: Path) -> Discovery:
@@ -192,7 +211,9 @@ def unique_records(paths: list[Path], skipped: Counter[str]) -> Iterator[_Source
                 yield source
 
 
-def prepare_record(source: _SourceRecord, tool_results_dir: Path, outputs: frozenset[Path], counts: Counter[str]) -> tuple[_SourceRecord, int] | None:
+def prepare_record(
+    source: _SourceRecord, tool_results_dir: Path, outputs: frozenset[Path], counts: Counter[str], output_cache: dict[Path, str]
+) -> tuple[_SourceRecord, int] | None:
     """Select timed payloads and expand inventoried tool results."""
     record: Record = source.record
     kind: str = record.attachment.type if record.type == "attachment" and record.attachment is not None else record.type
@@ -207,7 +228,7 @@ def prepare_record(source: _SourceRecord, tool_results_dir: Path, outputs: froze
         persisted: str | None = record.toolUseResult.persistedOutputPath if record.toolUseResult else None
         for index, block in enumerate(record.message.content):
             if isinstance(block, ToolResultBlock):
-                expanded: ToolResultBlock = inline_offloaded_output(block, persisted, tool_results_dir, outputs, counts)
+                expanded: ToolResultBlock = inline_offloaded_output(block, persisted, tool_results_dir, outputs, counts, output_cache)
                 if expanded is not block:
                     if blocks is None:
                         blocks = list(record.message.content)
@@ -225,6 +246,7 @@ def parse_session_inventory(source_path: Path, paths: dict[str, list[Path]], too
     cli_versions: set[str] = set()
     models: set[str] = set()
     transcripts: dict[str, list[ev.TimedRecord]] = {}
+    output_cache: dict[Path, str] = {}
     n_inlined: int = 0
     for agent_id, files in paths.items():
         rows: list[_SourceRecord] = []
@@ -241,41 +263,70 @@ def parse_session_inventory(source_path: Path, paths: dict[str, list[Path]], too
                     properties["title"] = record.customTitle or record.aiTitle or record.content or ""
                 if record.type == "cost-state":
                     properties["total_cost_usd"] = float(record.totalCostUSD) if record.totalCostUSD is not None else None
-            prepared: tuple[_SourceRecord, int] | None = prepare_record(source, tool_results_dir, outputs, skipped)
+            prepared: tuple[_SourceRecord, int] | None = prepare_record(source, tool_results_dir, outputs, skipped, output_cache)
             if prepared is not None:
                 rows.append(prepared[0])
                 n_inlined += prepared[1]
         if agent_id:
             rows.sort(key=lambda row: cast(int, row.timestamp_ns))
         transcripts[agent_id] = interpret_records(rows)
+    spawn_call_owners: dict[str, str] = {
+        row.payload.call_id: owner
+        for owner, records_batch in transcripts.items()
+        for row in records_batch
+        if isinstance(row.payload, ev.ToolCall) and row.payload.call_id
+    }
+    spawn_from_result: dict[str, tuple[str, str]] = {
+        row.payload.agent_id: (owner, row.payload.call_id)
+        for owner, records_batch in transcripts.items()
+        for row in records_batch
+        if isinstance(row.payload, ev.ToolResult) and row.payload.agent_id
+    }
+    subagents_dir: Path = (source_path.with_suffix("") / "subagents").resolve()
     metadata: dict[str, ev.AgentMetadata] = {}
-    for identity, files in metadata_paths.items():
-        for path in files:
+    for identity, files in paths.items():
+        if not identity:
+            continue
+        labels: AgentLabels = AgentLabels()
+        for meta_path in metadata_paths.get(identity, ()):
             try:
-                labels: AgentLabels = from_json(AgentLabels, path.read_bytes())
+                labels = from_json(AgentLabels, meta_path.read_bytes())
             except (SerdeError, ValueError) as error:
-                raise ValueError(f"{path}: invalid agent metadata ({type(error).__name__})") from None
-            metadata[identity] = ev.AgentMetadata(labels.agentType, labels.description)
-    transcripts[""].extend(workflow_records(workflows, min((row.timestamp_ns for records in transcripts.values() for row in records), default=None)))
+                raise ValueError(f"{meta_path}: invalid agent metadata ({type(error).__name__})") from None
+        result_link: tuple[str, str] | None = spawn_from_result.get(identity)
+        spawn_call_id: str = labels.toolUseId or (result_link[1] if result_link is not None else "")
+        parent_agent_id: str = spawn_call_owners.get(spawn_call_id, result_link[0] if result_link is not None else "")
+        if parent_agent_id == identity:
+            parent_agent_id = ""
+        is_workflow: bool = any(
+            file_path.is_relative_to(subagents_dir) and "workflows" in file_path.relative_to(subagents_dir).parts
+            for file_path in files
+        )
+        relation: ev.AgentRelation = "workflow" if is_workflow else "subagent"
+        metadata[identity] = ev.AgentMetadata(labels.agentType, labels.description, parent_agent_id, spawn_call_id, relation)
+    if workflows:
+        earliest: int | None = min((row.timestamp_ns for records in transcripts.values() for row in records), default=None)
+        transcripts[""].extend(workflow_records(workflows, earliest))
     properties.update(n_inlined_outputs=n_inlined, cli_versions=",".join(sorted(cli_versions)), models=",".join(sorted(models)))
     return ev.Session(source_path.stem, source_path.parents[2].name.lstrip("."), source_path, transcripts.pop(""), transcripts, skipped, properties=properties, agent_metadata=metadata)
 
 
+TOOL_KINDS: dict[str, ev.ToolKind] = {
+    "Bash": "shell",
+    "Read": "file_read",
+    "Edit": "file_edit",
+    "Write": "file_edit",
+    "WebFetch": "web_search",
+    "WebSearch": "web_search",
+    "Agent": "subagent",
+    "Workflow": "subagent",
+}
+"""Native Claude tool names mapped to the shared kind vocabulary."""
+
+
 def tool_kind(name: str) -> ev.ToolKind:
     """Map Claude native names to the shared tool vocabulary."""
-    if name.startswith("mcp__"):
-        return "mcp"
-    kinds: dict[str, ev.ToolKind] = {
-        "Bash": "shell",
-        "Read": "file_read",
-        "Edit": "file_edit",
-        "Write": "file_edit",
-        "WebFetch": "web_search",
-        "WebSearch": "web_search",
-        "Agent": "subagent",
-        "Workflow": "subagent",
-    }
-    return kinds.get(name, "other")
+    return "mcp" if name.startswith("mcp__") else TOOL_KINDS.get(name, "other")
 
 
 RecordPayloads: TypeAlias = list[tuple[ev.Payload, dict[str, ev.Scalar]]]
@@ -317,6 +368,23 @@ def pr_link_payloads(source: _SourceRecord) -> RecordPayloads:
     return [(ev.Lifecycle("pr_links", record.prUrl), {"pr_number": record.prNumber, "pr_repository": record.prRepository})]
 
 
+def _redact_tool_image_metadata(metadata: object, images: list[ev.Image]) -> object:
+    """Replace embedded base64 bytes in tool metadata only when they match an emitted image."""
+    if not images or not isinstance(metadata, dict) or metadata.get("type") != "image":
+        return metadata
+    file: object = metadata.get("file")
+    if not isinstance(file, dict) or not isinstance(file.get("base64"), str):
+        return metadata
+    encoded: str = file["base64"]
+    try:
+        decoded: bytes = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return metadata
+    if decoded not in {image.blob for image in images}:
+        return metadata
+    return {**metadata, "file": {**file, "base64": ev.redacted_image(len(decoded))}}
+
+
 def message_payloads(source: _SourceRecord, timestamp_ns: int, calls: dict[str, tuple[int, str]]) -> RecordPayloads:
     """Turn message blocks into payloads without mutating parser state."""
     record: Record = source.record
@@ -329,19 +397,12 @@ def message_payloads(source: _SourceRecord, timestamp_ns: int, calls: dict[str, 
             case ToolUseBlock():
                 payloads.append((ev.ToolCall(ev.tool_path(block.name), block.id, orjson.dumps(block.input).decode(), tool_kind(block.name), block.name), {}))
             case ToolResultBlock():
-                call: tuple[int, str] | None = calls.get(block.tool_use_id)
+                call: tuple[int, str] | None = calls.get(block.tool_use_id) if block.tool_use_id else None
                 name: str = call[1] if call else "unknown"
                 elapsed: float | None = (timestamp_ns - call[0]) / 1_000_000 if call else None
                 images = [ev.Image(base64.b64decode(image.data), image.media_type, block.tool_use_id, "tool_result")
                           for image in result_images(block) if image.type == "base64"]
-                metadata: object = source.tool_metadata
-                if images and isinstance(metadata, dict) and metadata.get("type") == "image":
-                    file: object = metadata.get("file")
-                    if isinstance(file, dict) and isinstance(file.get("base64"), str):
-                        encoded: str = file["base64"]
-                        if len(encoded) % 4 == 0 and re.fullmatch(r"[A-Za-z0-9+/]*={0,2}", encoded):
-                            n_bytes: int = len(encoded) * 3 // 4 - encoded[-2:].count("=")
-                            metadata = {**metadata, "file": {**file, "base64": ev.redacted_image(n_bytes)}}
+                metadata: object = _redact_tool_image_metadata(source.tool_metadata, images)
                 metadata_json: str = orjson.dumps(metadata).decode() if metadata is not None else ""
                 payloads.append((ev.ToolResult(ev.tool_path(name), block.tool_use_id, result_text(block), metadata_json,
                                               tool_kind(name), elapsed, block.is_error,
@@ -403,7 +464,7 @@ def interpret_records(records: list[_SourceRecord]) -> list[ev.TimedRecord]:
             if source.record.type == "assistant" and source.record.message.id:
                 last_message[source.record.message.id] = source
             for block in source.record.message.content:
-                if isinstance(block, ToolUseBlock):
+                if isinstance(block, ToolUseBlock) and block.id:
                     calls[block.id] = (stamp, block.name)
     for record_index, source in enumerate(records):
         stamp = cast(int, source.timestamp_ns)

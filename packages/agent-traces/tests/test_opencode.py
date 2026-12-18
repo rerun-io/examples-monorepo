@@ -1,6 +1,7 @@
 """opencode sessions from a synthetic database with only the tables the reader uses."""
 
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -36,12 +37,12 @@ class OpencodeDb:
 
     def __post_init__(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.executescript(SCHEMA)
 
     def session(self, session_id: str, parent: str | None = None, title: str = "title") -> None:
         """Insert one session row."""
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("insert into session_v2 values (?, ?, '/work/repo', ?, '1.2.3', ?, 0.5)", (session_id, parent, title, START_MS))
 
     def message(self, session_id: str, kind: str, **data: object) -> str:
@@ -49,14 +50,14 @@ class OpencodeDb:
         seq: int = self.seq.get(session_id, 0)
         self.seq[session_id] = seq + 1
         message_id: str = f"{session_id}-m{seq}"
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("insert into session_message values (?, ?, ?, ?, ?, ?)",
                        (message_id, session_id, kind, seq, START_MS + 1000 * seq, orjson.dumps(data).decode()))
         return message_id
 
     def part(self, message_id: str, session_id: str, ordinal: int, **data: object) -> None:
         """Insert one streamed part of an assistant message."""
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("insert into session_part values (?, ?, ?, ?, ?, ?)",
                        (message_id, session_id, ordinal, data["type"], START_MS, orjson.dumps(data).decode()))
 
@@ -130,6 +131,7 @@ def test_streamed_parts_other_messages_and_children(db: OpencodeDb, tmp_path: Pa
     assert events.Lifecycle("agent_switched", "build -> plan") in payloads
     assert session.skipped == {"unknown_message:future-kind": 1}
     assert list(session.subagents) == ["ses_child"]
+    assert session.properties["total_cost_usd"] == 1.0
     tables = read_entities(write_session_rrd(session, tmp_path / "out.rrd").path)
     assert agent_rows(tables["/conversation/user"], "ses_child")["TextLog:text"].to_pylist() == [["[a0] sub task"]]
 
@@ -160,9 +162,156 @@ def test_database_without_current_tables(tmp_path: Path) -> None:
     """A database with only the legacy tables is reported, and an empty one has no sessions."""
     home: Path = tmp_path / "opencode"
     home.mkdir()
-    with sqlite3.connect(home / "opencode.db") as legacy:
+    with closing(sqlite3.connect(home / "opencode.db")) as legacy, legacy:
         legacy.execute("create table session (id text)")
     assert opencode.discover(home).skipped == {(home / "opencode.db").resolve(): "opencode_v1_schema"}
     (home / "opencode.db").unlink()
-    sqlite3.connect(home / "opencode.db").close()
+    with closing(sqlite3.connect(home / "opencode.db")):
+        pass
     assert opencode.discover(home).sessions == []
+    (home / "opencode.db").write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="opencode.db"):
+        opencode.discover(home)
+
+
+def test_opencode_metadata_digest_folded_count_and_since_filter(db: OpencodeDb, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Message metadata edits invalidate digests, folded children are counted, and --since filters per session."""
+    db.session("ses_child", parent="ses_main")
+    db.message("ses_child", "user", text="sub")
+    db.session("ses_old")
+    with closing(sqlite3.connect(db.path)) as conn, conn:
+        conn.execute("update session_v2 set time_created = ? where id = 'ses_old'", (1_000_000_000_000,))
+        conn.execute("insert into session_message values ('old-m0', 'ses_old', 'user', 0, ?, ?)",
+                     (1_000_000_000_000, orjson.dumps({"text": "ancient"}).decode()))
+    out_since: Path = tmp_path / "since"
+    summary_since = convert_all_main(ConvertAllConfig(home=db.path.parent, out=out_since, since="2026-01-01"))
+    assert summary_since.converted == 1
+    assert "folded-subagent" in capsys.readouterr().out
+    assert (out_since / "opencode/ses_main.rrd").is_file() and not (out_since / "opencode/ses_old.rrd").is_file()
+    with closing(sqlite3.connect(db.path)) as conn, conn:
+        conn.execute("update session_message set time_created = time_created + 5000 where id = 'ses_main-m1'")
+    summary_rebuilt = convert_all_main(ConvertAllConfig(home=db.path.parent, out=out_since, since="2026-01-01"))
+    assert summary_rebuilt.converted == 1
+
+
+def test_opencode_lineage_properties_fork_cycle_and_lazy_filtering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """opencode wires nested parent/agent/fork lineage, reports cycles, and skips queries for filtered trees."""
+    db_path: Path = tmp_path / "opencode/opencode.db"
+    db_path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.executescript("""
+            create table session_v2 (
+                id text primary key, parent_id text, directory text not null, title text, version text not null,
+                time_created integer not null, time_updated integer, cost real default 0 not null,
+                agent text default '', fork_session_id text default ''
+            );
+            create table session_message (
+                id text primary key, session_id text not null, type text not null, seq integer not null,
+                time_created integer not null, data text not null
+            );
+            create table session_part (
+                message_id text not null, session_id text not null, ordinal integer not null, type text not null,
+                time_created integer not null, data text not null
+            );
+        """)
+        conn.executemany(
+            "insert into session_v2 values (?, ?, '/work/repo', ?, '1.2.3', ?, ?, 0.25, ?, ?)",
+            [
+                ("ses_main", None, "Main", START_MS, START_MS + 1000, "build", "ses_origin"),
+                ("ses_child", "ses_main", "Scout", START_MS + 100, START_MS + 2000, "explore", ""),
+                ("ses_grand", "ses_child", "Worker", START_MS + 200, START_MS + 3000, "helper", ""),
+                ("ses_other", None, "Ignored", START_MS, START_MS + 1000, "build", ""),
+                ("cyc_a", "cyc_b", "Cycle A", START_MS, START_MS + 1000, "", ""),
+                ("cyc_b", "cyc_a", "Cycle B", START_MS, START_MS + 1000, "", ""),
+            ],
+        )
+        conn.executemany(
+            "insert into session_message values (?, ?, 'user', 0, ?, ?)",
+            [
+                ("m1", "ses_main", START_MS, orjson.dumps({"text": "root"}).decode()),
+                ("m2", "ses_child", START_MS + 1000, orjson.dumps({"text": "child"}).decode()),
+                ("m3", "ses_grand", START_MS + 2000, orjson.dumps({"text": "grand"}).decode()),
+                ("m4", "ses_other", START_MS, orjson.dumps({"text": "other"}).decode()),
+            ],
+        )
+    loaded_trees: list[tuple[str, ...]] = []
+    real_load = opencode._load_tree_messages
+
+    def spy_load(connection: sqlite3.Connection, tree: tuple[str, ...], has_parts: bool) -> dict[str, list[opencode.MessageRow]]:
+        loaded_trees.append(tree)
+        return real_load(connection, tree, has_parts)
+
+    monkeypatch.setattr(opencode, "_load_tree_messages", spy_load)
+    out: Path = tmp_path / "out"
+    summary = convert_all_main(ConvertAllConfig(home=db_path.parent, out=out, session_id="ses_main"))
+    assert summary.converted == 1 and summary.failed == 1
+    assert all("ses_other" not in tree for tree in loaded_trees)
+    entities = read_entities(out / "opencode/ses_main.rrd")
+    assert entities["/__properties/session"]["forked_from"].to_pylist() == [["ses_origin"]]
+    agents = entities["/__properties/agents"]
+    assert agents["agent_id"].to_pylist() == [["ses_child", "ses_grand"]]
+    assert agents["parent_agent_id"].to_pylist() == [["", "ses_child"]]
+    assert agents["agent_type"].to_pylist() == [["explore", "helper"]]
+    assert agents["description"].to_pylist() == [["Scout", "Worker"]]
+    assert agents["relation"].to_pylist() == [["subagent", "subagent"]]
+
+
+def test_sqlite_snapshot_accepts_wal_growth_and_retries_torn_copies(db: OpencodeDb, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SqliteSnapshot accepts harmless WAL growth on attempt 1, retries DB/WAL resets, and fails if unstable."""
+    from agent_traces import sources
+
+    with closing(sqlite3.connect(db.path)) as writer:
+        writer.execute("pragma journal_mode=wal")
+        writer.execute("pragma wal_autocheckpoint=0")
+        writer.execute("insert into session_v2 values ('ses_wal1', null, '/work/repo', 'w1', '1.2.3', ?, 0.0)", (START_MS,))
+        writer.commit()
+        real_copyfile = sources.shutil.copyfile
+        real_stamp = sources._snapshot_stamp
+        grew: bool = False
+        stamp_calls: int = 0
+
+        def counting_stamp(path: Path) -> sources.SnapshotStamp:
+            nonlocal stamp_calls
+            stamp_calls += 1
+            return real_stamp(path)
+
+        def copyfile_with_wal_growth(src: Path, dst: Path) -> Path:
+            nonlocal grew
+            result = real_copyfile(src, dst)
+            if not grew and Path(src) == db.path:
+                grew = True
+                writer.execute("insert into session_v2 values ('ses_wal2', null, '/work/repo', 'w2', '1.2.3', ?, 0.0)", (START_MS,))
+                writer.commit()
+            return result
+
+        monkeypatch.setattr(sources, "_snapshot_stamp", counting_stamp)
+        monkeypatch.setattr(sources.shutil, "copyfile", copyfile_with_wal_growth)
+        with sources.SqliteSnapshot(db.path, backoff_s=0.0) as conn:
+            count = conn.execute("select count(*) from session_v2").fetchone()
+            assert count is not None and count[0] >= 2
+        assert grew and stamp_calls == 2  # Accepted on attempt 1 despite WAL growth.
+
+    monkeypatch.setattr(sources.shutil, "copyfile", real_copyfile)
+    calls: int = 0
+
+    def flaky_stamp(path: Path) -> sources.SnapshotStamp:
+        nonlocal calls
+        calls += 1
+        base = real_stamp(path)
+        return ((base[0][0] + 1, base[0][1]), base[1]) if calls == 2 else base
+
+    monkeypatch.setattr(sources, "_snapshot_stamp", flaky_stamp)
+    with sources.SqliteSnapshot(db.path, backoff_s=0.0) as conn:
+        assert conn.execute("select count(*) from session_v2").fetchone() is not None
+    assert calls == 4
+
+    counter: int = 0
+
+    def always_mutating(path: Path) -> sources.SnapshotStamp:
+        nonlocal counter
+        counter += 1
+        return ((counter, counter), None)
+
+    monkeypatch.setattr(sources, "_snapshot_stamp", always_mutating)
+    with pytest.raises(ValueError, match="database changed during snapshot"):
+        sources.SqliteSnapshot(db.path, max_attempts=2, backoff_s=0.0)

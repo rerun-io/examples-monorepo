@@ -6,6 +6,8 @@ from typing import Literal, TypeAlias
 from serde import SerdeError, from_dict, serde
 from serde import field as serde_field
 
+from agent_traces.sources import passthrough_field
+
 
 @serde
 @dataclass(frozen=True, slots=True)
@@ -64,7 +66,7 @@ class ToolUseBlock:
     """Tool call identifier."""
     name: str = ""
     """Tool name."""
-    input: dict[str, object] = serde_field(default_factory=dict, serializer=lambda value: value, deserializer=lambda value: value)
+    input: dict[str, object] = passthrough_field(default_factory=dict)
     """Tool-specific JSON arguments, preserved without interpretation."""
 
 
@@ -190,7 +192,7 @@ class Attachment:
     """Attachment subtype."""
     text: str = ""
     """Text detail when available."""
-    content: object = serde_field(default=None, serializer=lambda value: value, deserializer=lambda value: value)
+    content: object = passthrough_field(default=None)
     """Content detail: a string for hook output, a list or object for reminders and file attachments; kept uninterpreted."""
     command: str | None = None
     """Queued command text."""
@@ -279,3 +281,5 @@ class AgentLabels:
     """Provider agent type."""
     description: str = ""
     """Task description."""
+    toolUseId: str = ""
+    """Spawning tool call identifier when recorded by the harness."""
