@@ -21,8 +21,10 @@ gpu-core = ["dep:kornia-staging-gpu", "dep:cubecl"]
 # `slam-rs-wgpu-test` checks the kernels on the device.
 # Compiler selection and storage alignment belong to kornia-staging-gpu.
 gpu-wgpu = ["gpu-core", "kornia-staging-gpu/wgpu"]
+default = ["backend"]
 # The back end beside the window (the persistent keyframe map, DESIGN a1; loop
-# closing, b2), off by default so wasm, iOS and embedded builds stay as they are.
+# closing, b2). On by default, so every consumer maps; one that cannot opts out
+# with `default-features = false` and `VioConfig::with_backend(None)`.
 backend = ["dep:kornia-staging-bow", "dep:kornia-bow", "kornia-staging-3d/ransac"]
 # `catalog::reader`: read any exoego:v2 segment from a Rerun catalog (the 0.46 client), for the CLI, the iPad and the
 # K1. Off by default: it is the only part of the core that does I/O.
@@ -89,7 +91,7 @@ rerun = { workspace = true, optional = true, features = ["sdk"] }
 libc = { workspace = true }
 
 [dev-dependencies]
-slam-rs = { path = ".", features = ["test-fixtures"] }
+slam-rs = { path = ".", default-features = false, features = ["test-fixtures"] }
 kornia-staging-imgproc = { workspace = true, features = ["test-fixtures"] }
 approx = { workspace = true }
 proptest = { workspace = true }

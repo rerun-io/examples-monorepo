@@ -189,14 +189,19 @@ impl<S: Scalar> Vio<S> {
     /// # Errors
     ///
     /// As [`Vio::new`], plus [`VioError::GpuUnavailable`] when `Gpu` is asked
-    /// for and this build has no `gpu` feature, and [`VioError::Frontend`] when
-    /// the device cannot size the frontend's buffers.
+    /// for and this build has no `gpu` feature, [`VioError::BackendUnavailable`]
+    /// when the config turns the back end on and this build has no `backend`
+    /// feature, and [`VioError::Frontend`] when the device cannot size the
+    /// frontend's buffers.
     pub fn with_backend(
         config: config::VioConfig,
         mut calibration: calib::Calibration<f64>,
         options: frontend::flow::FrontendOptions,
         backend: Backend,
     ) -> Result<Self, VioError> {
+        if config.backend_enabled && !cfg!(feature = "backend") {
+            return Err(VioError::BackendUnavailable);
+        }
         if let [camera] = calibration.t_i_c.as_mut_slice()
             && camera.translation == nalgebra::Vector3::zeros()
             && let Some(offset) = config.vio_mono_camera_offset_m

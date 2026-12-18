@@ -22,7 +22,7 @@ gpu-wgpu = ["slam-rs/gpu-wgpu"]
 
 [dependencies]
 # The back end (persistent map) is host-only and always on for the CLI.
-slam-rs = { workspace = true, features = ["backend"] }
+slam-rs = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

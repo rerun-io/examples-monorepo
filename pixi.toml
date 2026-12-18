@@ -2977,6 +2977,14 @@ cmd = "cargo test --locked --offline --workspace -- --nocapture"
 cwd = "packages/slam-rs"
 description = "Run the Rust test suite (unit tests + proptest)"
 
+# The back end is a default feature; this lane builds without it and proves Vio refuses a config that asks for it.
+# Only the config and refusal tests run here: every other estimator test starts a back-end-on Vio, which this build refuses by design.
+[feature.slam-rs.tasks.slam-rs-nobackend-test]
+depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
+cmd = "cargo-clippy clippy --locked --offline -p slam-rs --no-default-features --all-targets -- -D warnings && cargo test --locked --offline -p slam-rs --no-default-features --lib -- config:: pipeline::tests::a_back_end_the_build_lacks_is_refused"
+cwd = "packages/slam-rs"
+description = "Clippy and the refusal test for slam-rs built without the back end"
+
 [feature.slam-rs.tasks.slam-rs-recorder-test]
 depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
 cmd = "cargo test --locked --offline -p robocap-recorder --features live-slam -- --nocapture"
@@ -2998,7 +3006,7 @@ cwd = "packages/slam-rs"
 description = "Run native catalog tests and explicitly select fixture parity when its assets are configured"
 
 [feature.slam-rs.tasks.gate]
-depends-on = ["lint", "typecheck", "deadcode", "tests", "tests-integration", "slam-rs-rust-test", "slam-rs-recorder-test", "slam-rs-clippy", "slam-rs-wgpu-clippy", "slam-rs-wgpu-test"]
+depends-on = ["lint", "typecheck", "deadcode", "tests", "tests-integration", "slam-rs-rust-test", "slam-rs-recorder-test", "slam-rs-nobackend-test", "slam-rs-clippy", "slam-rs-wgpu-clippy", "slam-rs-wgpu-test"]
 description = "Run Python, core native, wgpu GPU and recorder live-slam author checks; catalog has its own lane"
 
 [feature.slam-rs.tasks.slam-rs-fmt]

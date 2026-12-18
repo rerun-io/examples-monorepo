@@ -15,7 +15,7 @@ else
   SIM=0; UDID=${1:?device udid}; TARGET=aarch64-apple-ios; SDK=iphoneos; PLATFORM=ios
   DEST="generic/platform=iOS"; PRODUCTS=Release-iphoneos
 fi
-FEAT=${FEAT:-gpu-wgpu,backend,catalog,viewer}
+FEAT=${FEAT:-gpu-wgpu,catalog,viewer}
 "$APPLE/scripts/build-rust.sh" "$FEAT" "$TARGET"
 OUTDIR="$APPLE/build/viewer-$TARGET"; mkdir -p "$OUTDIR"
 LIB="${CARGO_TARGET_DIR:-$ROOT/target}/$TARGET/release/libslam_rs_ios.a"

@@ -6,14 +6,14 @@ set -euo pipefail
 if [[ "${1:-}" == sim ]]; then
   SIM=1
   UDID=${2:?simulator udid}
-  FEAT=${3:-gpu-wgpu,backend,catalog}
+  FEAT=${3:-gpu-wgpu,catalog}
   TARGET=aarch64-apple-ios-sim
   DEST="generic/platform=iOS Simulator"
   PRODUCTS=Release-iphonesimulator
 else
   SIM=0
   UDID=${1:?device udid}
-  FEAT=${2:-gpu-wgpu,backend,catalog}
+  FEAT=${2:-gpu-wgpu,catalog}
   TARGET=aarch64-apple-ios
   DEST="generic/platform=iOS"
   PRODUCTS=Release-iphoneos

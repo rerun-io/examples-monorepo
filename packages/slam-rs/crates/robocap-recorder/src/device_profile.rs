@@ -1,7 +1,8 @@
 use std::ops::Range;
 
 use crate::{CalibrationSource, MotionKind};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use slam_rs::robocap::{CAP_A_SERIAL, CAP_B_SERIAL};
 
 /// Capture layouts verified against each cap's vendor camera settings.
 #[derive(Clone, Copy)]
@@ -13,8 +14,8 @@ pub enum DeviceProfile {
 impl DeviceProfile {
     pub fn identify(hostname: &str, serial: &str) -> Result<Self> {
         match (hostname, serial) {
-            ("robocap_f403b0", "f408193e6447b3b0") => Ok(Self::CapA),
-            ("robocap_fe62fa", "fe6fede545c972fa") => Ok(Self::CapB),
+            ("robocap_f403b0", CAP_A_SERIAL) => Ok(Self::CapA),
+            ("robocap_fe62fa", CAP_B_SERIAL) => Ok(Self::CapB),
             _ => bail!("capture requires a verified hostname and device serial"),
         }
     }
@@ -29,17 +30,20 @@ impl DeviceProfile {
 
     pub fn serial(self) -> &'static str {
         match self {
-            Self::CapA => "f408193e6447b3b0",
-            Self::CapB => "fe6fede545c972fa",
+            Self::CapA => CAP_A_SERIAL,
+            Self::CapB => CAP_B_SERIAL,
         }
     }
 
-    pub fn calibration(self) -> CalibrationSource {
-        CalibrationSource {
-            device_serial: Self::CapA.serial().into(),
-            placeholder: matches!(self, Self::CapB),
-            document: include_str!("../../../configs/robocap_calib_downscale3.json").into(),
-        }
+    /// The cap's own factory calibration ([`slam_rs::robocap::calibration_document`]).
+    pub fn calibration(self) -> Result<CalibrationSource> {
+        let document = slam_rs::robocap::calibration_document(self.serial())
+            .with_context(|| format!("no factory calibration for cap {}", self.serial()))?;
+        Ok(CalibrationSource {
+            device_serial: self.serial().into(),
+            placeholder: false,
+            document: document.into(),
+        })
     }
 }
 

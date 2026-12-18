@@ -33,14 +33,12 @@ class DatasetProperties:
 @serde(type_check=coerce, deny_unknown_fields=True)
 @dataclass(slots=True, frozen=True)
 class RobocapConfig:
-    """RoboCap device, estimator files and the replay's camera choice; the segment states the rig itself."""
+    """RoboCap device, VIO configuration and the replay's camera choice; the segment states the rig and its calibration."""
 
     device_id: str
     """The device whose sessions the catalog holds: segment ids are ``robocap__<device_id>__<session_id>``."""
     vio_config: str
     """VIO configuration selected for replay, relative to the package root."""
-    calibration: str
-    """Rig calibration selected for replay, at :attr:`downscale`, relative to the package root."""
     cameras: tuple[str, ...]
     """The cameras replay feeds, by ``name`` static, in feed order: the four coverage cameras of the six."""
     downscale: int

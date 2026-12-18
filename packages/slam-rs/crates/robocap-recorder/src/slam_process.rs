@@ -180,12 +180,12 @@ impl Drop for SlamProcess {
 
 pub fn slam_worker() -> Result<()> {
     // Refuse to run anywhere but a verified cap, like the capture parent does.
-    DeviceProfile::from_this_device()?;
+    let device = DeviceProfile::from_this_device()?;
     // Only this child and its subsequently created frontend threads use the
     // reserved cores.
     let cpus: Vec<usize> = SLAM_CPUS.collect();
     slam_rs::sched::pin_current_thread(&cpus).context("SLAM CPU affinity failed")?;
-    let mut slam = LiveSlam::cap_a_fast_profile(LiveSlamOptions {
+    let mut slam = LiveSlam::fast_profile(&device.calibration()?.document, LiveSlamOptions {
         profile: std::env::var_os("ROBOCAP_SLAM_PROFILE").is_some(),
         joint: std::env::var_os("ROBOCAP_SLAM_JOINT").is_some(),
     })?;

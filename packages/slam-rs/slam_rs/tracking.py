@@ -15,11 +15,9 @@ from typing import Literal, Protocol, runtime_checkable
 import numpy as np
 from jaxtyping import Float64
 from numpy import ndarray
-from scipy.spatial.transform import Rotation
 
 from slam_rs import BackendRequest, _core
-from slam_rs.catalog_calibration import ImuCalib
-from slam_rs.catalog_feed import DEFAULT_WINDOW_S, CameraCalib, CatalogSegment, FeedOptions, Frameset, SegmentFeed, open_segment
+from slam_rs.catalog_feed import DEFAULT_WINDOW_S, CatalogSegment, FeedOptions, Frameset, SegmentFeed, open_segment
 from slam_rs.config import SlamConfig, config_text_sha256
 from slam_rs.gba_log import gba_keyframes
 from slam_rs.reference import ReferenceSegment, RobocapSession, resolved_flow_config
@@ -428,67 +426,16 @@ def run_segment(
         )
 
 
-def robocap_estimator_files(
-    settings: SlamConfig, profile: Literal["reference", "fast"] = "reference"
-) -> tuple[_core.Calibration, _core.VioConfig, str]:
-    """Read the RoboCap calibration and profiled configuration named by the settings.
+def robocap_vio_config(settings: SlamConfig, profile: Literal["reference", "fast"] = "reference") -> tuple[_core.VioConfig, str]:
+    """Read the RoboCap VIO configuration named by the settings, under ``profile``.
+
+    The calibration is not a file: each session's catalog statics give it (:meth:`_core.Calibration.from_catalog`).
 
     Returns:
-        Calibration, parsed VIO configuration, and the exact configuration text
-        used to identify the run.
+        The parsed VIO configuration and the exact text used to identify the run.
     """
-    calibration: _core.Calibration = _core.Calibration.from_json((settings.package_root / settings.robocap.calibration).read_text())
     config_text: str = settings.robocap_config_text(profile)
-    return calibration, _core.VioConfig.from_json(config_text), config_text
-
-
-def check_calibration_matches_recording(basalt: _core.Calibration, cameras: tuple[CameraCalib, ...], imu: ImuCalib, downscale: int) -> None:
-    """Require the file calibration and catalog statics to describe the same rig.
-
-    Intrinsics, distortion, extrinsics, and IMU parameters are compared at the
-    selected image scale. The file must carry no additional camera time offset:
-    catalog samples are already aligned, and the feed only shifts their common
-    time origin.
-
-    Raises:
-        ValueError: If any rig parameter differs beyond its storage precision.
-    """
-    if basalt.camera_count != len(cameras):
-        raise ValueError(f"basalt's calibration has {basalt.camera_count} cameras, the feed selected {len(cameras)}")
-    expected: tuple[tuple[int, int], ...] = tuple((camera.width, camera.height) for camera in cameras)
-    if tuple(basalt.resolution) != expected:
-        raise ValueError(f"basalt's calibration is {list(basalt.resolution)}, the feed decodes {list(expected)} at downscale {downscale}")
-    for camera, model, values, extrinsic in zip(cameras, basalt.camera_models, basalt.intrinsics, basalt.imu_T_cam, strict=True):
-        if model != camera.model:
-            raise ValueError(f"cam {camera.index}: basalt's model is {model!r}, the recording gives {camera.model!r}")
-        for name, theirs, mine in zip(("fx", "fy", "cx", "cy"), values[:4], (camera.fx, camera.fy, camera.cx, camera.cy), strict=True):
-            # Catalog statics use float32; a hundredth of a pixel means another rig.
-            if abs(theirs - mine) > 1e-2:
-                raise ValueError(f"cam {camera.index}: basalt's {name} is {theirs}, the recording gives {mine} at downscale {downscale}")
-        # Distortion is resolution-invariant; compare at float32 storage precision.
-        for number, (theirs, mine) in enumerate(zip(values[4:], camera.distortion.tolist(), strict=True), start=1):
-            if abs(theirs - mine) > 1e-6:
-                raise ValueError(f"cam {camera.index}: basalt's k{number} is {theirs}, the recording gives {mine}")
-        offset_m: float = float(np.abs(extrinsic[:3, 3] - camera.imu_T_cam[:3, 3]).max())
-        if offset_m > 1e-4:
-            raise ValueError(f"cam {camera.index}: basalt places it {1e3 * offset_m:.3f} mm from where the recording does")
-        written_rotation: Rotation = Rotation.from_matrix(extrinsic[:3, :3])
-        turn_deg: float = float(np.degrees((written_rotation * Rotation.from_matrix(camera.imu_T_cam[:3, :3]).inv()).magnitude()))
-        if turn_deg > 1e-2:
-            raise ValueError(f"cam {camera.index}: basalt turns it {turn_deg:.4f} deg from where the recording does")
-    for name, theirs, mine in (
-        ("imu_update_rate", [basalt.imu_update_rate], imu.frequency_hz),
-        ("gyro_noise_std", basalt.gyro_noise_std, imu.gyro_noise_std),
-        ("accel_noise_std", basalt.accel_noise_std, imu.accel_noise_std),
-        ("gyro_bias_std", basalt.gyro_bias_std, imu.gyro_bias_std),
-        ("accel_bias_std", basalt.accel_bias_std, imu.accel_bias_std),
-    ):
-        if any(abs(value - mine) > 1e-12 for value in theirs):
-            raise ValueError(f"basalt's {name} is {theirs}, the catalog gives {mine}")
-    if basalt.cam_time_offset_ns != 0:
-        raise ValueError(
-            f"basalt's calibration carries cam_time_offset_ns {basalt.cam_time_offset_ns}; the feed applies that offset, so the file must not"
-        )
+    return _core.VioConfig.from_json(config_text), config_text
 
 
 def run_robocap(
@@ -507,9 +454,8 @@ def run_robocap(
     reference, so every machine must see the same pixels; NVDEC rounds them
     differently.
     """
-    calibration: _core.Calibration
     flow: _core.VioConfig
-    calibration, flow, config_text = robocap_estimator_files(settings, profile=profile)
+    flow, config_text = robocap_vio_config(settings, profile=profile)
     feed: SegmentFeed
     with open_segment(
         CatalogSegment(catalog or settings.catalog_url, "robocap", session.segment_id),
@@ -517,8 +463,8 @@ def run_robocap(
         window_s=window_s,
         decode_device="cpu",
     ) as feed:
-        check_calibration_matches_recording(calibration, feed.cameras, feed.imu, settings.robocap.downscale)
+        calibration: _core.Calibration = _core.Calibration.from_catalog(feed.cameras, feed.imu)
         stop_ns: int | None = None if seconds <= 0.0 else int(feed.frame_t_ns[0]) + int(seconds * 1e9)
-        # A fleet row scores the raw VIO only, and RoboCap runs on Mali, where no back end runs until a probe-backed run
-        # exists (DESIGN Q7): the back end stays off here, as robocap-live builds without it.
+        # A fleet row scores the raw VIO only, so its number compares across machines and with the regression
+        # reference: the back end stays off here even though the cap's own build runs it.
         return drive(feed, Lockstep(vio=raw_vio(calibration, flow, backend)), stop_ns, config_sha256=config_text_sha256(config_text), calibration=calibration, run_gba=False)

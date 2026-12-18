@@ -287,10 +287,10 @@ struct Cli {
     /// frameset, so a 10 ms wait gave the frameset's own pose on 34 of 3150 hands steps (Cap B) and added 10 ms of latency to all.
     #[arg(long, default_value_t = 0.0)]
     hands_wait_ms: f64,
-    /// Live: added to IIO timestamps to put IMU0 on the camera clock (default: DataForge's RoboCap alignment, -14.9 ms, which the
-    /// catalog and the replay dumps already carry).
-    #[arg(long, default_value_t = robocap_live::capture::DATAFORGE_IMU_TIME_OFFSET_NS, allow_hyphen_values = true)]
-    imu_time_offset_ns: i64,
+    /// Live: added to IIO timestamps to put IMU0 on the camera clock (default: the cap's calibration, the shift DataForge gives the
+    /// IMU the catalog and the replay dumps carry).
+    #[arg(long, allow_hyphen_values = true)]
+    imu_time_offset_ns: Option<i64>,
     /// Live: the cap's rig.json (its `device` must be this cap's).
     #[arg(long, default_value = robocap_live::capture::DEFAULT_RIG_PATH)]
     rig: PathBuf,
@@ -745,9 +745,10 @@ fn main() -> Result<()> {
                 path.display().to_string()
             }
             None => {
-                let cap = Cap::from_device(device)
-                    .with_context(|| format!("no factory SLAM calibration for device {device:?} (the rig's `device`); pass --slam-calibration"))?;
-                slam.calibration = cap.slam_calibration().to_string();
+                slam.calibration = Cap::from_device(device)
+                    .and_then(Cap::slam_calibration)
+                    .with_context(|| format!("no factory SLAM calibration for device {device:?} (the rig's `device`); pass --slam-calibration"))?
+                    .to_string();
                 format!("the {device} factory calibration")
             }
         };
@@ -850,10 +851,6 @@ fn live_source(
         },
         ..LiveConfig::default()
     };
-    eprintln!(
-        "robocap-live: live IMU time offset {} ns",
-        options.imu_time_offset_ns
-    );
     Ok(Box::new(LiveSource::open(options, stop)?))
 }
 

@@ -35,9 +35,7 @@ fn stationary_bias_probe() -> Result<()> {
 }
 
 fn stationary_probe(gyro: [f64; 3], accel: [f64; 3], correct_bias: bool) -> Result<f64> {
-    let mut calibration = Calibration::<f64>::from_json_str(include_str!(
-        "../../../configs/robocap_calib_downscale3.json"
-    ))?;
+    let mut calibration = Calibration::<f64>::from_json_str(slam_rs::robocap::CAP_A_CALIBRATION)?;
     for camera in 0..4 {
         calibration.t_i_c[camera] =
             Se3::new(So3::identity(), [camera as f64 * 0.08, 0.0, 0.0].into());
@@ -127,7 +125,7 @@ fn stationary_probe(gyro: [f64; 3], accel: [f64; 3], correct_bias: bool) -> Resu
 
 #[test]
 fn stationary_dark_input_reports_missing_visual_support_without_fabricating_a_pose() -> Result<()> {
-    let mut slam = LiveSlam::cap_a_fast_profile(LiveSlamOptions::default())?;
+    let mut slam = LiveSlam::fast_profile(slam_rs::robocap::CAP_A_CALIBRATION, LiveSlamOptions::default())?;
     let mut reports = Vec::new();
     for tick in 0..=240_i64 {
         let t = 1_000_000_000 + tick * 5_000_000;
@@ -197,7 +195,7 @@ fn plain_statuses_keep_the_existing_json_strings() -> Result<()> {
 
 #[test]
 fn imu_drains_strictly_in_order_when_frames_arrive_before_bracketing_imu() -> Result<()> {
-    let mut slam = LiveSlam::cap_a_fast_profile(LiveSlamOptions::default())?;
+    let mut slam = LiveSlam::fast_profile(slam_rs::robocap::CAP_A_CALIBRATION, LiveSlamOptions::default())?;
     let mut reports = Vec::new();
     let frame_times = [1_035_000_000_i64, 1_105_000_000, 1_175_000_000];
     // Push the first synchronized frameset BEFORE any IMU has arrived: LiveSlam must hold it

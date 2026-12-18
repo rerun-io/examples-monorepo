@@ -26,8 +26,8 @@ scripts/build-viewer.sh <device udid>
 scripts/build-viewer.sh sim <booted simulator udid>
 
 # SlamNative (headless benchmark runner)
-scripts/build-install.sh <device udid> gpu-wgpu,backend,catalog
-scripts/build-install.sh sim <booted simulator udid> gpu-wgpu,backend,catalog
+scripts/build-install.sh <device udid> gpu-wgpu,catalog
+scripts/build-install.sh sim <booted simulator udid> gpu-wgpu,catalog
 ```
 
 ## Quick how-to on the iPad

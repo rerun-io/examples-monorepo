@@ -21,9 +21,7 @@ const AMPLITUDE_M: [f64; 2] = [0.6, 0.25];
 const PERIOD_S: [f64; 2] = [4.0, 3.0];
 
 pub fn calibration() -> Calibration<f64> {
-    let mut calibration: Calibration<f64> = Calibration::from_json_str(include_str!(
-        "../../../../configs/robocap_calib_downscale3.json"
-    ))
+    let mut calibration: Calibration<f64> = Calibration::from_json_str(slam_rs::robocap::CAP_A_CALIBRATION)
     .unwrap();
     for camera in 0..4 {
         calibration.t_i_c[camera] =

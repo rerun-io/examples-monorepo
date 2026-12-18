@@ -232,6 +232,14 @@ pub enum VioError {
     /// backend that is not compiled in is a refusal, not a missing argument.
     #[error("this build has no GPU backend; rebuild with the `gpu-wgpu` cargo feature")]
     GpuUnavailable,
+    /// The configuration turns the back end on (`backend.enabled`) in a build
+    /// without the `backend` feature. Like [`Self::GpuUnavailable`] it exists
+    /// in every build: a config that asks for a back end the build cannot run
+    /// is refused, so a device never believes a map is being built.
+    #[error(
+        "backend.enabled is true but this build has no back end; turn it off (VioConfig::with_backend(None)) or rebuild with the `backend` cargo feature"
+    )]
+    BackendUnavailable,
     /// The back end refused the calibration's rig (ragged camera lists).
     #[error("the back end's rig: {0}")]
     BackendRig(String),

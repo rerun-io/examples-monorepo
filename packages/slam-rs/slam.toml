@@ -45,7 +45,6 @@ capture_start_time_ns = 0
 [robocap]
 device_id = "f408193e6447b3b0"
 vio_config = "configs/msdmo_config.json"
-calibration = "configs/robocap_calib_downscale3.json"
 cameras = ["left_front", "right_front", "left", "right"]
 downscale = 3
 
