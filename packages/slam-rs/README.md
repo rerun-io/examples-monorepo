@@ -1,9 +1,6 @@
 # slam-rs
 
-<!-- MP4 slam-rs-video-v7-16x9.mp4: drag-drop into GitHub, then put its user-attachments URL here in place of the <img>. -->
-<p align="center">
-  <img src="docs/media/slam-rs-hero.webp" alt="slam-rs in the Rerun viewer on the MSD MGO07 clip in mono, stereo and 4-camera mode: each rig moves through its own landmark map with its camera frustums and a short trail, beside each mode's measured speed and ATE on the GPU and CPU lanes" width="900" />
-</p>
+https://github.com/user-attachments/assets/6e53e6d9-7b0c-443f-9b35-cfb12e77ca14
 
 Visual-inertial SLAM in Rust. One core tracks 1, 2 or 4+ cameras with an IMU, on the
 CPU or on the GPU, on a desktop, a Mac, an iPhone, an iPad or a robot. It reads Rerun recordings
@@ -49,14 +46,14 @@ pixi run -e slam-rs slam-rs-replay --backend cpu --segment msd-index__MIO_others
 ```
 
 **Run on a local `.rrd`.** No catalog is necessary. The base recording must state its
-IMU model and time shift; for the MSD downloads they are in the `sensor_metadata` layer,
-so merge the two first. `--segment` gives the dataset prefix, which selects the VIO config.
+IMU model and time shift; for the MSD downloads they are in the `sensor_metadata` layer. A dataforge
+`base/<id>.rrd` finds its `sensor_metadata/<id>.rrd` next to it; pass other layers with `--layer-rrd`.
+`--segment` gives the dataset prefix, which selects the VIO config.
 
 ```bash
-pixi run -e slam-rs rerun rrd merge data/msd-rrd/base/msd-g2__MGO_others__MGO09_short_1_updown.rrd \
-  data/msd-rrd/sensor_metadata/msd-g2__MGO_others__MGO09_short_1_updown.rrd -o data/mgo09.rrd
 pixi run -e slam-rs slam-rs-replay --segment msd-g2__MGO_others__MGO09_short_1_updown \
-  --rrd data/mgo09.rrd --gt-rrd data/msd-rrd/gt/msd-g2__MGO_others__MGO09_short_1_updown.rrd
+  --rrd data/msd-rrd/base/msd-g2__MGO_others__MGO09_short_1_updown.rrd \
+  --gt-rrd data/msd-rrd/gt/msd-g2__MGO_others__MGO09_short_1_updown.rrd
 ```
 
 Without a display, add `--rr-config.headless --rr-config.save out.rrd`.
@@ -113,10 +110,7 @@ catalog readers and tools: [docs/guide.md](docs/guide.md#package-outputs).
 
 ## Results
 
-<!-- MP4 slam-rs-speedup-euroc-mh01.mp4: drag-drop into GitHub, then put its user-attachments URL here in place of the <img>. -->
-<p align="center">
-  <img src="docs/media/speedup-poster.webp" alt="Two Rerun views of EuRoC MH_01 side by side: the GPU lane before the December 2026 speed work at 97 fps and after it at 1,114 fps, the same trajectory, ATE 1.43 and 1.45 cm" width="900" />
-</p>
+https://github.com/user-attachments/assets/bdbc9751-6fc7-469c-b3fa-29c5c818126e
 
 EuRoC MH_01, stereo + IMU, 3,682 framesets. Speed is end to end (frames divided by wall
 time, with the final loop closing and global BA). ATE is the RMSE after SE(3) alignment.
