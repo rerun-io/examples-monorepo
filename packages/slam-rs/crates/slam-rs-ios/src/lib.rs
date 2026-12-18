@@ -14,6 +14,7 @@ pub mod live_run;
 pub mod logtee;
 #[cfg(feature = "viewer")]
 pub mod orientation;
+pub mod runs;
 #[cfg(feature = "viewer")]
 pub mod viewer;
 #[cfg(feature = "viewer")]

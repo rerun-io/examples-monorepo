@@ -424,6 +424,8 @@ final class RunModel: ObservableObject {
 struct SettingsSheet: View {
     @ObservedObject var model: RunModel
     @Environment(\.dismiss) private var dismiss
+    @State private var confirmClear = false
+    @State private var clearResult: String?
 
     var body: some View {
         NavigationStack {
@@ -454,6 +456,28 @@ struct SettingsSheet: View {
                         Text("CPU").tag("cpu")
                     }
                     Stepper("Threads: \(model.threads)", value: $model.threads, in: 1...6)
+                }
+                Section {
+                    Button("Clear runs", role: .destructive) { confirmClear = true }
+                        .confirmationDialog("Delete all saved runs?", isPresented: $confirmClear, titleVisibility: .visible) {
+                            Button("Delete runs", role: .destructive) {
+                                let result = takeJSON(slam_ios_clear_runs())
+                                if let deleted = result["ok"] as? Int {
+                                    clearResult = "Deleted \(deleted) run(s)"
+                                } else {
+                                    clearResult = result["error"] as? String ?? "Clear failed"
+                                }
+                            }
+                        } message: {
+                            Text("Deletes every folder in Documents/runs except a run in progress.")
+                        }
+                    if let clearResult {
+                        Text(clearResult).foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Storage")
+                } footer: {
+                    Text("Each run keeps its recording in Documents/runs; the newest 10 stay when a run starts.")
                 }
             }
             .navigationTitle("SLAM Settings")
