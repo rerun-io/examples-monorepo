@@ -375,8 +375,9 @@ pub struct VioConfig {
     /// On by default (loops, PGO and the global BA give the final trajectory);
     /// a run that scores only the raw VIO, or a device that cannot spare the
     /// work, turns it off. `backend.mode` says where it runs; Realtime never
-    /// makes tracking wait. Builds without the feature (robocap-live, wasm,
-    /// iOS, embedded) ignore it.
+    /// makes tracking wait. A build that drops the feature
+    /// (`default-features = false`) refuses a config that leaves it on
+    /// ([`crate::VioError::BackendUnavailable`]).
     #[serde(rename = "backend.enabled")]
     pub backend_enabled: bool,
     /// Where the back end runs: inline (`offline`) or on its own thread

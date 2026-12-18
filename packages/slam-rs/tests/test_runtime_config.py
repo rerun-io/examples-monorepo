@@ -7,7 +7,7 @@ import pytest
 
 from slam_rs import _core
 from slam_rs.config import SLAM_CONFIG_PATH, SlamConfig, load_slam_config
-from slam_rs.tracking import robocap_estimator_files
+from slam_rs.tracking import robocap_vio_config
 
 
 @pytest.mark.parametrize("benchmark_text", [None, "not valid TOML = ["])
@@ -20,12 +20,9 @@ def test_runtime_configuration_needs_no_benchmarks(tmp_path: Path, benchmark_tex
     settings: SlamConfig = load_slam_config(path)
     assert settings.robocap.cameras == ("left_front", "right_front", "left", "right")
     assert settings.package_root == tmp_path
-    calibration: _core.Calibration
     flow: _core.VioConfig
     text: str
-    calibration, flow, text = robocap_estimator_files(settings, "fast")
-    assert calibration.camera_count == 4
-    assert list(calibration.resolution) == [(640, 360)] * 4
+    flow, text = robocap_vio_config(settings, "fast")
     assert text == settings.vio_config_text("dataforge-msd-odyssey", "fast")
     assert flow.optical_flow_image_safe_radius == 388.0
 

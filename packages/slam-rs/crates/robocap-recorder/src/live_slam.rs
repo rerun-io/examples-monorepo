@@ -89,15 +89,15 @@ pub struct LiveSlam {
     last_frame: Option<i64>,
     updates: u64,
     profile: bool,
+    /// Added to every IMU timestamp to put it on the camera clock.
+    imu_time_offset_ns: i64,
 }
 
 impl LiveSlam {
-    /// Cap A calibration is deliberately provisional on Cap B. The recorder
-    /// persists the original document and both serials in every part.
-    pub fn cap_a_fast_profile(options: LiveSlamOptions) -> Result<Self> {
-        let calibration = Calibration::<f64>::from_json_str(include_str!(
-            "../../../configs/robocap_calib_downscale3.json"
-        ))?;
+    /// The fast profile on a cap's calibration `document` (the recorder passes
+    /// the device's own, which it also persists in every part).
+    pub fn fast_profile(document: &str, options: LiveSlamOptions) -> Result<Self> {
+        let calibration = Calibration::<f64>::from_json_str(document)?;
         let config = VioConfig::with_overlay(
             include_str!("../../../configs/msdmo_config.json"),
             include_str!("../../../configs/profiles/fast.json"),
@@ -107,6 +107,8 @@ impl LiveSlam {
 
     /// The same live adapter can be checked against an independently calibrated
     /// four-camera rig. Device capture still supplies Cap B's fixed geometry.
+    /// IMU timestamps move by the calibration's own shift
+    /// ([`slam_rs::robocap::imu_time_offset_ns`]).
     pub fn with_configuration(
         calibration: Calibration<f64>,
         mut config: VioConfig,
@@ -117,6 +119,7 @@ impl LiveSlam {
         if options.joint {
             config.port_frame_update_max_iterations = 0;
         }
+        let imu_time_offset_ns = -calibration.cam_time_offset_ns;
         let resolution: [[u32; 2]; 4] = calibration
             .resolution
             .clone()
@@ -143,6 +146,7 @@ impl LiveSlam {
             last_frame: None,
             updates: 0,
             profile: options.profile,
+            imu_time_offset_ns,
         })
     }
 
@@ -180,6 +184,7 @@ impl LiveSlam {
                 timestamp_ns,
                 xyz,
             } => {
+                let timestamp_ns = timestamp_ns + self.imu_time_offset_ns;
                 // Failure is contained in the SLAM child. Raw recording continues.
                 match channel {
                     ImuChannel::Gyro => self.imu.push_gyro(timestamp_ns, xyz.into()),

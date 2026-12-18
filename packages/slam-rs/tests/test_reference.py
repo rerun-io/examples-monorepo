@@ -11,6 +11,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from slam_rs import _core, reference
+from slam_rs.apis.robocap_calibration import ROBOCAP_CALIBRATION_DIR
 from slam_rs.config import SLAM_CONFIG_PATH, SlamConfig, load_slam_config
 from slam_rs.reference import (
     BENCHMARKS_PATH,
@@ -74,12 +75,12 @@ def test_robocap_carries_s15_and_no_ground_truth(benchmarks: Benchmarks) -> None
 
 
 def test_robocap_names_the_configuration_the_cpp_ran(benchmarks: Benchmarks, settings: SlamConfig) -> None:
-    """The four cameras, the downscale, the two rig rules and the two configured JSON files, all present."""
+    """The four cameras, the downscale, the rig rules, the configured VIO file and the device's own calibration."""
     assert settings.robocap.cameras == ("left_front", "right_front", "left", "right")
     assert settings.robocap.downscale == 3
     assert benchmarks.robocap.decode_path == "cpu_gray8_swscale_area_downscale3"
     assert "config.vio_marg_lost_landmarks" in (settings.package_root / settings.robocap.vio_config).read_text()
-    assert '"camera_type": "kb4"' in (settings.package_root / settings.robocap.calibration).read_text()
+    assert '"camera_type": "kb4"' in (settings.package_root / ROBOCAP_CALIBRATION_DIR / f"{settings.robocap.device_id}.json").read_text()
 
 
 def test_an_unknown_selector_is_a_typed_error(benchmarks: Benchmarks, settings: SlamConfig) -> None:

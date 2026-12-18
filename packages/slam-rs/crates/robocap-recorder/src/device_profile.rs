@@ -34,11 +34,16 @@ impl DeviceProfile {
         }
     }
 
+    /// The cap's own factory calibration, the document `slam_rs::robocap` embeds for live SLAM.
     pub fn calibration(self) -> CalibrationSource {
         CalibrationSource {
-            device_serial: Self::CapA.serial().into(),
-            placeholder: matches!(self, Self::CapB),
-            document: include_str!("../../../configs/robocap_calib_downscale3.json").into(),
+            device_serial: self.serial().into(),
+            placeholder: false,
+            document: match self {
+                Self::CapA => include_str!("../../../configs/robocap/f408193e6447b3b0.json"),
+                Self::CapB => include_str!("../../../configs/robocap/fe6fede545c972fa.json"),
+            }
+            .into(),
         }
     }
 }

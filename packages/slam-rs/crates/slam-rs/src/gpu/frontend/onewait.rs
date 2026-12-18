@@ -397,9 +397,7 @@ mod tests {
     #[test]
     fn one_wait_takes_any_single_model_device_rig() {
         let msd = rig(include_str!("../../../tests/fixtures/msdmg_calib.json"));
-        let robocap = rig(include_str!(
-            "../../../../../configs/robocap_calib_downscale3.json"
-        ));
+        let robocap = rig(crate::robocap::CAP_A_CALIBRATION);
         assert_eq!(rig_device_model(&msd), Some(MODEL_BROWN8));
         assert_eq!(rig_device_model(&robocap), Some(MODEL_KB4));
         // Mixed models compile to different kernels: the rig stays on the host path.

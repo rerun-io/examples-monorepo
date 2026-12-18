@@ -31,13 +31,7 @@ use slam_rs::{Backend, Frameset, ImageView, Vio, VioStatus};
 use crate::frame::{SLAM_CAMERAS, SMALL_SIZE, isometry_from_array};
 use kornia_staging_sensors::imu::CombinedImuSample;
 
-/// Cap A's 4-camera calibration at 640x360 (Basalt JSON, KB4, `T_imu_cam`), as PR #270 embeds it.
-pub const CAP_A_CALIBRATION: &str =
-    include_str!("../../../../slam-rs/configs/robocap_calib_downscale3.json");
-/// Cap B's, made the same way from its factory Kalibr set (`fe6fede545c972fa`): `T_imu_cam = inv(T_cam_imu)`, `f / 3`,
-/// `c' = (c + 0.5) / 3 - 0.5`, the `imu_mid_0` noise model. The same conversion rebuilds [`CAP_A_CALIBRATION`] exactly.
-pub const CAP_B_CALIBRATION: &str =
-    include_str!("../../../../slam-rs/configs/robocap_cap_b_calib_downscale3.json");
+pub use slam_rs::robocap::{CAP_A_CALIBRATION, CAP_B_CALIBRATION};
 /// The VIO configuration PR #270's live adapter starts from.
 pub const MSDMO_CONFIG: &str = include_str!("../../../../slam-rs/configs/msdmo_config.json");
 

@@ -106,6 +106,29 @@ fn realtime_frame_dropping_is_refused() {
     );
 }
 
+/// The map runs by default; a build without the `backend` feature refuses a
+/// config that leaves it on, and starts once the config turns it off.
+#[test]
+fn a_back_end_the_build_lacks_is_refused() {
+    let calibration: calib::Calibration<f64> =
+        calib::Calibration::from_json_str(MSDMI_CALIB).unwrap();
+    let start = |config: config::VioConfig| {
+        Vio::<f32>::new(
+            config,
+            calibration.clone(),
+            frontend::flow::FrontendOptions::default(),
+        )
+        .err()
+    };
+    let config: config::VioConfig = config::VioConfig::from_json_str(MSDMI_CONFIG).unwrap();
+    assert!(config::VioConfig::default().backend_enabled);
+    let mut enabled = config.clone();
+    enabled.backend_enabled = true;
+    let refusal = (!cfg!(feature = "backend")).then_some(VioError::BackendUnavailable);
+    assert_eq!(start(enabled), refusal);
+    assert_eq!(start(config.with_backend(None)), None);
+}
+
 #[test]
 fn version_is_the_crate_version() {
     assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
@@ -396,9 +419,7 @@ fn kb4_rig_one_wait_framesets(any_model: bool) -> usize {
         ..config::VioConfig::from_json_str(include_str!("../../../../configs/msdmo_config.json"))
             .unwrap()
     };
-    let calibration = calib::Calibration::from_json_str(include_str!(
-        "../../../../configs/robocap_calib_downscale3.json"
-    ))
+    let calibration = calib::Calibration::from_json_str(crate::robocap::CAP_A_CALIBRATION)
     .unwrap();
     let mut vio = Vio::<f32>::with_backend(
         config,

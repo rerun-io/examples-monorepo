@@ -20,7 +20,7 @@ from slam_rs.catalog_feed import (
 from slam_rs.catalog_layer import LayerDetail, LayerRun, track_layer
 from slam_rs.config import SlamConfig, load_slam_config
 from slam_rs.reference import Benchmarks, RobocapSession, load_benchmarks
-from slam_rs.tracking import SegmentRun, check_calibration_matches_recording, robocap_estimator_files
+from slam_rs.tracking import SegmentRun, robocap_vio_config
 from slam_rs.trajectory import AteResult, Trajectory, ate, coverage, empty_trajectory, read_trajectory
 from slam_rs.vio_log import vio_blueprint
 
@@ -63,14 +63,12 @@ def main(config: Config) -> None:
     session: RobocapSession = benchmarks.robocap.session(config.session)
     if not benchmarks.robocap.is_listed(config.session):
         print(f"{config.session} is not in benchmarks.toml: replaying it from the catalog with no regression reference")
-    calibration: _core.Calibration
     flow_config: _core.VioConfig
     config_text: str
-    calibration, flow_config, config_text = robocap_estimator_files(settings, profile=config.profile)
+    flow_config, config_text = robocap_vio_config(settings, profile=config.profile)
     reference_path: Path | None = config.reference_csv or (settings.package_root / session.reference_csv if session.reference_csv else None)
     reference: Trajectory = read_trajectory(reference_path) if reference_path else empty_trajectory()
     print("ground truth absent, not scored; regression reference is reported, not gated")
-    print(f"basalt calibration {settings.robocap.calibration} at downscale {settings.robocap.downscale}: {list(calibration.resolution)}")
     print(f"basalt config {settings.robocap.vio_config}: safe radius {flow_config.optical_flow_image_safe_radius} px")
 
     with open_segment(
@@ -79,7 +77,8 @@ def main(config: Config) -> None:
         window_s=config.window_s,
         decode_device=select_decode_device(config.decode_device),
     ) as feed:
-        check_calibration_matches_recording(calibration, feed.cameras, feed.imu, settings.robocap.downscale)
+        calibration: _core.Calibration = _core.Calibration.from_catalog(feed.cameras, feed.imu)
+        print(f"calibration from the session's catalog statics at downscale {settings.robocap.downscale}: {list(calibration.resolution)}")
         first_ns: int = int(feed.frame_t_ns[0])
         last_ns: int = int(feed.frame_t_ns[-1]) if config.seconds <= 0.0 else first_ns + int(config.seconds * 1e9)
         replayed_ns: int = min(int(feed.frame_t_ns[-1]), last_ns) - first_ns

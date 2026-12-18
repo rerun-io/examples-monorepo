@@ -46,6 +46,7 @@ pub mod live;
 pub mod marg;
 pub mod pyramid;
 pub mod replay;
+pub mod robocap;
 pub mod sched;
 pub mod types;
 pub mod viz_colors;

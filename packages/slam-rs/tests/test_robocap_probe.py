@@ -7,19 +7,17 @@ frameset matching, IMU pairing and camera selection.
 
 import json
 from collections.abc import Callable
-from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
 from jaxtyping import Float64
 from numpy import ndarray
-from scipy.spatial.transform import Rotation
 
 from slam_rs import _core
-from slam_rs.catalog_calibration import ImuCalib
+from slam_rs.apis.robocap_calibration import ROBOCAP_CALIBRATION_DIR
 from slam_rs.catalog_feed import (
     CHILD_FROM_PARENT,
-    CameraCalib,
     CameraStatics,
     CatalogSegment,
     FeedOptions,
@@ -29,16 +27,7 @@ from slam_rs.catalog_feed import (
 )
 from slam_rs.config import SlamConfig
 from slam_rs.reference import Benchmarks, RobocapSession
-from slam_rs.tracking import check_calibration_matches_recording
 
-# The four fed cameras' native intrinsics exactly as the recording carries them,
-# in settings camera order. Statics carry float32 precision.
-ROBOCAP_INTRINSICS: tuple[tuple[float, float, float, float], ...] = (
-    (636.4360961914062, 634.7124633789062, 956.2034301757812, 525.4381103515625),
-    (630.6917724609375, 628.777587890625, 946.6721801757812, 539.53125),
-    (625.53564453125, 626.1504516601562, 999.440185546875, 539.0486450195312),
-    (612.0897827148438, 608.9950561523438, 967.4310913085938, 551.28759765625),
-)
 ROBOCAP_KB4: tuple[tuple[float, float, float, float], ...] = (
     (0.06166616827249527, -0.0210909266024828, 0.0371633879840374, -0.013518619351089),
     (0.07725944370031357, -0.06258341670036316, 0.08006518334150314, -0.02879575826227665),
@@ -85,9 +74,6 @@ def robocap_statics(
     cx: float = 956.2034301757812,
     cy: float = 525.4381103515625,
     camera: int = 0,
-    distortion: tuple[float, float, float, float] | None = None,
-    turn_deg: float = 0.0,
-    shift_m: float = 0.0,
 ) -> CameraStatics:
     """One RoboCap camera's statics as the recording carries them: native 1920x1080, KB4.
 
@@ -97,22 +83,16 @@ def robocap_statics(
         cx: Principal point x, native pixels.
         cy: Principal point y, native pixels.
         camera: Which fed camera's frozen distortion and extrinsics to carry.
-        distortion: KB4 coefficients to store instead of that camera's own.
-        turn_deg: Rotate the camera this far about x, for the refusal cases.
-        shift_m: Move the camera this far along x, for the refusal cases.
 
     Returns:
         The statics as :func:`slam_rs.catalog_feed.read_camera_statics` reads them:
         column-major matrices and the ``ChildFromParent`` relation, so the stored
         transform is ``cam_T_imu`` and the feed inverts it.
     """
-    drifted: Float64[ndarray, "4 4"] = imu_T_cam(camera)
-    drifted[:3, :3] = Rotation.from_euler("x", turn_deg, degrees=True).as_matrix() @ drifted[:3, :3]
-    drifted[0, 3] += shift_m
-    cam_T_imu: Float64[ndarray, "4 4"] = np.linalg.inv(drifted)
+    cam_T_imu: Float64[ndarray, "4 4"] = np.linalg.inv(imu_T_cam(camera))
     return CameraStatics(
         distortion_model="kannala_brandt",
-        distortion_coefficients=np.array([*(distortion if distortion is not None else ROBOCAP_KB4[camera]), 0.0, 0.0, 0.0, 0.0]),
+        distortion_coefficients=np.array([*ROBOCAP_KB4[camera], 0.0, 0.0, 0.0, 0.0]),
         image_from_camera=np.array([fx, 0.0, 0.0, 0.0, fy, 0.0, cx, cy, 1.0]),
         resolution_wh=np.array([1920.0, 1080.0]),
         transform_mat3x3=cam_T_imu[:3, :3].reshape(-1, order="F"),
@@ -128,10 +108,11 @@ def robocap_statics(
 
 @pytest.mark.golden
 def test_downscaling_the_recording_reproduces_basalts_own_calibration(settings: SlamConfig) -> None:
-    """Recording statics at downscale three must match the 640x360 calibration JSON.
-    Both describe the same Kalibr rig through different conversion paths.
+    """Recording statics at downscale three must match the cap's checked-in 640x360 calibration.
+    The test statics are Cap A's Kalibr rig, taken apart and scaled by the feed's own path.
     """
-    basalt: _core.Calibration = _core.Calibration.from_json((settings.package_root / settings.robocap.calibration).read_text())
+    document: Path = settings.package_root / ROBOCAP_CALIBRATION_DIR / f"{settings.robocap.device_id}.json"
+    basalt: _core.Calibration = _core.Calibration.from_json(document.read_text())
     assert list(basalt.resolution) == [(640, 360)] * 4
 
     calib = camera_calib(0, robocap_statics(), 3)
@@ -164,69 +145,6 @@ def test_a_downscale_that_leaves_no_frame_is_refused() -> None:
     """
     with pytest.raises(ValueError, match=r"downscale 2000 leaves nothing of the 1920x1080 frame"):
         camera_calib(0, robocap_statics(), 2000)
-
-
-def robocap_rig(downscale: int = 3) -> tuple[CameraCalib, ...]:
-    """The four fed cameras as the recording gives them, scaled by ``downscale``."""
-    return tuple(camera_calib(number, robocap_statics(*values, camera=number), downscale) for number, values in enumerate(ROBOCAP_INTRINSICS))
-
-
-def test_the_probe_refuses_a_calibration_that_is_not_the_recordings_rig(settings: SlamConfig, robocap_imu: ImuCalib) -> None:
-    """A calibration for another resolution, another lens or another rig geometry stops the run."""
-    basalt: _core.Calibration = _core.Calibration.from_json((settings.package_root / settings.robocap.calibration).read_text())
-    at_three: tuple[CameraCalib, ...] = robocap_rig()
-    check_calibration_matches_recording(basalt, at_three, robocap_imu, 3)
-
-    with pytest.raises(ValueError, match=r"basalt's calibration is \[\(640, 360\).*the feed decodes \[\(960, 540\)"):
-        check_calibration_matches_recording(basalt, robocap_rig(downscale=2), robocap_imu, 2)
-
-    with pytest.raises(ValueError, match="the feed selected 3"):
-        check_calibration_matches_recording(basalt, at_three[:3], robocap_imu, 3)
-
-    moved = ROBOCAP_INTRINSICS[0][:2] + (1200.0, ROBOCAP_INTRINSICS[0][3])
-    shifted = (camera_calib(0, robocap_statics(*moved), 3), *at_three[1:])
-    with pytest.raises(ValueError, match="cam 0: basalt's cx is 318.40.*the recording gives 399.66"):
-        check_calibration_matches_recording(basalt, shifted, robocap_imu, 3)
-
-
-def test_the_probe_refuses_a_lens_or_a_rig_geometry_that_drifted(settings: SlamConfig, robocap_imu: ImuCalib) -> None:
-    """The distortion and the extrinsics are compared too: a drifted route is a refusal, not a bias.
-
-    A conversion that moved a coefficient or a camera would otherwise show up
-    only as a few centimetres of trajectory error nobody could attribute to it.
-    """
-    basalt: _core.Calibration = _core.Calibration.from_json((settings.package_root / settings.robocap.calibration).read_text())
-    at_three: tuple[CameraCalib, ...] = robocap_rig()
-
-    bent = ROBOCAP_KB4[0][:1] + (ROBOCAP_KB4[0][1] + 1e-4,) + ROBOCAP_KB4[0][2:]
-    with pytest.raises(ValueError, match="cam 0: basalt's k2 is"):
-        lens = (camera_calib(0, robocap_statics(*ROBOCAP_INTRINSICS[0], distortion=bent), 3), *at_three[1:])
-        check_calibration_matches_recording(basalt, lens, robocap_imu, 3)
-
-    with pytest.raises(ValueError, match="cam 0: basalt places it 1.000 mm from where the recording does"):
-        shifted = (camera_calib(0, robocap_statics(*ROBOCAP_INTRINSICS[0], shift_m=1e-3), 3), *at_three[1:])
-        check_calibration_matches_recording(basalt, shifted, robocap_imu, 3)
-
-    with pytest.raises(ValueError, match="cam 0: basalt turns it 0.1000 deg from where the recording does"):
-        turned = (camera_calib(0, robocap_statics(*ROBOCAP_INTRINSICS[0], turn_deg=0.1), 3), *at_three[1:])
-        check_calibration_matches_recording(basalt, turned, robocap_imu, 3)
-
-
-def test_the_probe_refuses_a_calibration_whose_imu_is_not_the_catalogs(settings: SlamConfig, robocap_imu: ImuCalib) -> None:
-    """The estimator reads the file's noise model and the feed reads the catalog’s: they must be one model."""
-    basalt: _core.Calibration = _core.Calibration.from_json((settings.package_root / settings.robocap.calibration).read_text())
-    at_three: tuple[CameraCalib, ...] = robocap_rig()
-
-    louder: ImuCalib = replace(robocap_imu, gyro_noise_std=2.0 * robocap_imu.gyro_noise_std)
-    with pytest.raises(ValueError, match="basalt's gyro_noise_std is"):
-        check_calibration_matches_recording(basalt, at_three, louder, 3)
-
-    # The offset belongs to the feed, which adds it to the frames; a file that
-    # carried it too would move every frameset twice.
-    document: dict = json.loads((settings.package_root / settings.robocap.calibration).read_text())
-    document["value0"]["cam_time_offset_ns"] = robocap_imu.cam_time_offset_ns
-    with pytest.raises(ValueError, match="carries cam_time_offset_ns 14902432"):
-        check_calibration_matches_recording(_core.Calibration.from_json(json.dumps(document)), at_three, robocap_imu, 3)
 
 
 # --- the real rig, behind `integration` ---------------------------------------------

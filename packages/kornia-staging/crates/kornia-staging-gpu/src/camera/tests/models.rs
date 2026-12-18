@@ -308,7 +308,7 @@ fn assert_inverse(cpu: &CameraModelKind<f32>, pixels: &[[f32; 2]]) -> (f32, usiz
     (worst, valid)
 }
 
-/// RoboCap cam 0 KB4 `fx fy cx cy k1 k2 k3 k4`, copied from slam-rs `configs/robocap_calib_downscale3.json`.
+/// RoboCap cam 0 KB4 `fx fy cx cy k1 k2 k3 k4`: Cap A at 640x360 (slam-rs `configs/robocap/f408193e6447b3b0.json` to float32 rounding).
 #[allow(clippy::excessive_precision)]
 const ROBOCAP_KB4: [f64; 8] = [
     212.14536598347505,

@@ -169,9 +169,6 @@ pub const IMU0_ACCEL_IIO: u8 = 2;
 pub const GYRO_SCALE: f64 = 0.000266316;
 /// IMU0 accel scale, m/s^2 per count (sysfs `in_accel_scale`).
 pub const ACCEL_SCALE: f64 = 0.001197101;
-/// DataForge's RoboCap IMU time shift (`packages/dataforge/dataforge/datasets/robocap.py`: `times = raw - CAMERA_TO_IMU_OFFSET_NS`),
-/// the live source's default [`crate::source::live::LiveConfig::imu_time_offset_ns`].
-pub const DATAFORGE_IMU_TIME_OFFSET_NS: i64 = -14_902_432;
 /// Where `scripts/deploy.sh` installs the cap's `rig.json`.
 pub const DEFAULT_RIG_PATH: &str = "/root/robocap-live/rig.json";
 
@@ -214,9 +211,15 @@ impl Cap {
     /// The cap's factory 4-camera SLAM calibration at 640x360 (Basalt JSON).
     pub fn slam_calibration(self) -> &'static str {
         match self {
-            Self::A => crate::slam::CAP_A_CALIBRATION,
-            Self::B => crate::slam::CAP_B_CALIBRATION,
+            Self::A => slam_rs::robocap::CAP_A_CALIBRATION,
+            Self::B => slam_rs::robocap::CAP_B_CALIBRATION,
         }
+    }
+
+    /// What the live source adds to the IIO timestamps: [`slam_rs::robocap::imu_time_offset_ns`] of the cap's calibration.
+    pub fn imu_time_offset_ns(self) -> i64 {
+        slam_rs::robocap::imu_time_offset_ns(self.slam_calibration())
+            .expect("the embedded calibrations parse (slam_rs::robocap tests)")
     }
 }
 

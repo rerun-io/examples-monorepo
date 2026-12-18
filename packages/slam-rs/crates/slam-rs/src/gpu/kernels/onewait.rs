@@ -533,9 +533,7 @@ mod tests {
         use crate::calib::Calibration;
         use crate::camera::RigCamera;
         use crate::frontend::flow::project_between_cams;
-        let calib = Calibration::<f64>::from_json_str(include_str!(
-            "../../../../../configs/robocap_calib_downscale3.json"
-        ))
+        let calib = Calibration::<f64>::from_json_str(crate::robocap::CAP_A_CALIBRATION)
         .unwrap()
         .cast::<f32>();
         let cameras = RigCamera::from_calibration(&calib).unwrap();
