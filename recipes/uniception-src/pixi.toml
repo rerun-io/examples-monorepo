@@ -1,0 +1,6 @@
+[package]
+name = "uniception-src"
+version = "0.1.7"
+
+[package.build]
+backend = { name = "pixi-build-rattler-build", version = "*" }

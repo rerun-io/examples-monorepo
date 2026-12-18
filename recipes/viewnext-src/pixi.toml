@@ -1,0 +1,6 @@
+[package]
+name = "viewnext-src"
+version = "2.1.7.0305932"
+
+[package.build]
+backend = { name = "pixi-build-rattler-build", version = "*" }

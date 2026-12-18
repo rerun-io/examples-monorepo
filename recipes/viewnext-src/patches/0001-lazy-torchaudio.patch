@@ -1,0 +1,17 @@
+--- a/diffsynth/utils/data/audio.py	2026-12-04 16:47:05.120490434 -0600
++++ b/diffsynth/utils/data/audio.py	2026-12-04 16:47:05.126331509 -0600
+@@ -1,5 +1,4 @@
+ import torch
+-import torchaudio
+ 
+ 
+ def convert_to_mono(audio_tensor: torch.Tensor) -> torch.Tensor:
+@@ -24,6 +23,8 @@
+     """Resample waveform to target sample rate if needed."""
+     if source_rate == target_rate:
+         return waveform
++    import torchaudio  # lazy: conda-forge has no torchaudio for torch 2.12; image/video NVS never resamples audio
++
+     resampled = torchaudio.functional.resample(waveform, source_rate, target_rate)
+     return resampled.to(dtype=waveform.dtype)
+ 
