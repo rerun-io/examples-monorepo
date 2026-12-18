@@ -205,19 +205,30 @@ def test_the_sensor_metadata_layer_beside_a_dataforge_base_file_is_stacked(monke
     assert seen.pop() == LocalSegment(loose)
 
 
-MSD_SMALL: Path = Path("/mnt/nas/ssd-8tb/datasets/dataforge-small/msd-index")
-
-
 @pytest.mark.integration
-def test_a_local_base_reads_the_time_shift_from_its_stacked_sensor_metadata_layer() -> None:
-    """The base layer of an MSD download states no IMU time shift; the sensor_metadata layer does."""
+def test_a_local_base_reads_the_time_shift_from_its_stacked_sensor_metadata_layer(live_catalog: None, settings: SlamConfig, smoke_dataset: str) -> None:
+    """The base layer of an MSD recording states no IMU time shift; the sensor_metadata layer does.
+
+    The files are the ones the shared catalog registers for the smoke segment, opened locally.
+    """
+    from urllib.parse import unquote, urlparse
+
+    from rerun.catalog import CatalogClient
+
     from slam_rs.catalog_feed import open_segment
 
-    name: str = f"{SMOKE_SEGMENTS[1]}.rrd"
-    base: Path = MSD_SMALL / "base" / name
-    metadata: Path = MSD_SMALL / "sensor_metadata" / name
-    if not (base.is_file() and metadata.is_file()):
-        pytest.skip(f"MSD index small-tier layers absent: {base}, {metadata}")
+    client: CatalogClient = CatalogClient(settings.catalog_url)
+    # The table reads through the client's session, so the client outlives it.
+    rows: list[dict] = client.get_dataset(smoke_dataset).segment_table().select("rerun_segment_id", "rerun_layer_names", "rerun_storage_urls").to_arrow_table().to_pylist()
+    layers: dict[str, Path] = {
+        name: Path(unquote(urlparse(url).path))
+        for row in rows if row["rerun_segment_id"] == SMOKE_SEGMENTS[1]
+        for name, url in zip(row["rerun_layer_names"], row["rerun_storage_urls"], strict=True)
+    }
+    base: Path | None = layers.get("base")
+    metadata: Path | None = layers.get("sensor_metadata")
+    if base is None or metadata is None or not (base.is_file() and metadata.is_file()):
+        pytest.skip(f"{smoke_dataset} on {settings.catalog_url}: base and sensor_metadata files of {SMOKE_SEGMENTS[1]} not readable here ({layers})")
     with pytest.raises(ValueError, match="imu_00 states no applied time shift"), open_segment(LocalSegment(base), include_ground_truth=False):
         pass
     with open_segment(LocalSegment(base, layer_rrds=(metadata,)), include_ground_truth=False) as feed:

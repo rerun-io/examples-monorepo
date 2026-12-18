@@ -120,6 +120,15 @@ def require_catalog_segment(live_catalog: None, settings: SlamConfig) -> Callabl
 
 
 @pytest.fixture(scope="session")
+def smoke_dataset(benchmarks: Benchmarks) -> str:
+    """The catalog dataset of the MSD index smoke segment on the shared catalog: its benchmarks.toml dataset at dataforge's
+    small tier, the only tier :51235 registers (it keeps every segment whole)."""
+    from slam_rs.reference import SMOKE_SEGMENTS
+
+    return f"{benchmarks.by_id(SMOKE_SEGMENTS[1]).dataset_name}-small"
+
+
+@pytest.fixture(scope="session")
 def benchmarks(settings: SlamConfig) -> Benchmarks:
     """Frozen regression cases, loaded only by evaluation tests."""
     from slam_rs.reference import load_benchmarks

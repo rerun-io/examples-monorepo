@@ -55,7 +55,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         if !(sigma.is_finite() && sigma > 0.0) {
             return Err(EstimatorError::InitialVelocitySigma(sigma));
         }
-        let mut estimator: Self = Self::with_start(calibration, config, false)?;
+        let mut estimator: Self = Self::with_start(calibration, config, super::Start::Solved)?;
         let velocity_sqrt_weight: S = S::one() / initial.velocity_sigma;
         for i in 0..3 {
             estimator.marg_data.h[(6 + i, 6 + i)] = velocity_sqrt_weight;

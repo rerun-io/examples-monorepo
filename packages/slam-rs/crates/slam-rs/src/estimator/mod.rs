@@ -153,6 +153,15 @@ fn raise_prior_diag<S: Scalar>(h: &mut DMatrix<S>, idx: usize, sqrt_w: S) {
     }
 }
 
+/// How the estimator's first state comes about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// From a calm accelerometer average, with the calm-init priors (init gate on).
+    Calm,
+    /// Solved elsewhere (the inertial bootstrap); the calm average is never read.
+    Solved,
+}
+
 /// `SqrtKeypointVioEstimator<Scalar>`.
 #[derive(Debug, Clone)]
 pub struct SqrtKeypointVio<S: Scalar> {
@@ -352,15 +361,14 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     /// `NonPositiveScalar`, `NegativeScalar` and `DampingRangeReversed` name
     /// the field and the value.
     pub fn new(calibration: Calibration<S>, config: VioConfig) -> Result<Self, EstimatorError> {
-        Self::with_start(calibration, config, true)
+        Self::with_start(calibration, config, Start::Calm)
     }
 
-    /// [`Self::new`]; `calm_start` is false for a start whose first state is
-    /// solved elsewhere and never reads the averaged calm accelerometer.
+    /// [`Self::new`] for either [`Start`].
     fn with_start(
         calibration: Calibration<S>,
         config: VioConfig,
-        calm_start: bool,
+        start: Start,
     ) -> Result<Self, EstimatorError> {
         let g: Vector3<S> = gravity::<S>(calibration.gravity_ms2);
         if config.vio_linearization_type != LinearizationType::AbsQr || !config.vio_sqrt_marg {
@@ -436,7 +444,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         }
         marg_data.h[(ROT_Z_IDX, ROT_Z_IDX)] = pose_weight_sqrt;
 
-        let calm_init_accel_window_ns = if calm_start && config.init_gate_enabled() {
+        let calm_init_accel_window_ns = if start == Start::Calm && config.init_gate_enabled() {
             let min_calm_ns = config.init_min_calm_ns();
             if min_calm_ns > 0 {
                 min_calm_ns.min(MAX_CALM_INIT_ACCEL_WINDOW_NS)

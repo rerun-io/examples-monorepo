@@ -158,7 +158,9 @@ def main(config: Config) -> None:
             raise ValueError("--catalog and --rrd name two sources for one replay")
         if config.dataset is not None:
             raise ValueError("--dataset names a catalog dataset; --rrd reads a local recording")
-        layers: tuple[Path, ...] = config.layer_rrd or sibling_layers(config.rrd)
+        layers: tuple[Path, ...] = config.layer_rrd
+        if not layers and (layers := sibling_layers(config.rrd)):
+            print(f"stacking {layers[0]} on {config.rrd} (dataforge's sensor_metadata layer beside it; --layer-rrd names layers explicitly)")
         source = LocalSegment(config.rrd, config.gt_rrd, config.mask_rrd, layers)
         origin = " + ".join(str(path) for path in (config.rrd, *layers))
     else:
