@@ -16,7 +16,7 @@ and writes its result back as a Rerun layer.
 <tr><td><img src="docs/media/icons/lanes.svg" width="40" height="40" align="left" alt="">&nbsp; <b>CPU lane and GPU lane</b><br>The frontend runs as CubeCL kernels through wgpu, or on the CPU. <code>--backend auto</code> picks the GPU when the host has one.</td></tr>
 <tr><td><img src="docs/media/icons/gpu.svg" width="40" height="40" align="left" alt="">&nbsp; <b>NVIDIA RTX</b><br>Vulkan frontend; NVDEC video decode in the <code>slam-rs-cuda</code> environment.</td></tr>
 <tr><td><img src="docs/media/icons/apple.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Apple Metal</b><br>Mac, iPad and iPhone.</td></tr>
-<tr><td><img src="docs/media/icons/robot.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Mobile GPUs</b><br>Adreno (Booster K1 robot) and Mali (RoboCap, Rockchip RK3588).</td></tr>
+<tr><td><img src="docs/media/icons/robot.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Mobile GPUs</b><br>Adreno 740 (Qualcomm QCS8550, Booster K1 humanoid) and Mali-G610 (Rockchip RK3588, head-worn capture rig).</td></tr>
 <tr><td><img src="docs/media/icons/catalog.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Rerun catalog in and out</b><br>Reads any <code>exoego:v2</code> segment from a catalog or a local <code>.rrd</code>; writes a <code>slam_rs</code> layer back.</td></tr>
 <tr><td><img src="docs/media/icons/live.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Live</b><br>The Rerun viewer shows the run while it tracks: trajectory, map, keypoints, IMU.</td></tr>
 <tr><td><img src="docs/media/icons/devices.svg" width="40" height="40" align="left" alt="">&nbsp; <b>iOS app</b><br>SlamViewer: live SLAM on iPhone and iPad, camera + IMU, with the Rerun viewer in the app.</td></tr>
@@ -121,13 +121,13 @@ catalog readers and tools: [docs/guide.md](docs/guide.md#package-outputs).
 EuRoC MH_01, stereo + IMU, 3,682 framesets. Speed is end to end (frames divided by wall
 time, with the final loop closing and global BA). ATE is the RMSE after SE(3) alignment.
 
-| Device | CPU lane | GPU lane |
+| Chip (device) | CPU lane | GPU lane |
 |---|---:|---:|
-| Desktop, RTX 5090 | 683 fps · 1.59 cm | 1,114 fps · 1.45 cm |
-| Mac mini, Apple M4 | 555 fps · 1.53 cm | 636 fps · 1.65 cm |
-| iPad mini, Apple A20 Pro | 536 fps · 1.53 cm | 600 fps · 1.60 cm |
-| Booster K1, Adreno | not measured ¹ | 181 fps · 1.37 cm |
-| RoboCap, Mali | not run | 108 fps · 1.38 cm |
+| NVIDIA RTX 5090 (desktop) | 683 fps · 1.59 cm | 1,114 fps · 1.45 cm |
+| Apple M4 (Mac mini) | 555 fps · 1.53 cm | 636 fps · 1.65 cm |
+| Apple A20 Pro (iPad mini) | 536 fps · 1.53 cm | 600 fps · 1.60 cm |
+| Qualcomm QCS8550 / Adreno 740 (Booster K1 humanoid) | not measured ¹ | 181 fps · 1.37 cm |
+| Rockchip RK3588 / Mali-G610 (head-worn capture rig) | not run | 108 fps · 1.38 cm |
 
 Camera modes, MSD MGO07 (1,596 framesets), RTX 5090, end to end:
 
@@ -142,9 +142,9 @@ Measured on 2026-12-15 at `3fecc1662`, the top of the PR stack that merged as [#
 
 - Before that work (`30a69f4c3`), the desktop ran MH_01 at 73 fps · 1.81 cm (CPU lane)
   and 97 fps · 1.43 cm (GPU lane).
-- ¹ On the K1, the CPU-lane warm-up stopped at 97 °C, before the timed run.
+- ¹ On the QCS8550 (Booster K1), the CPU-lane warm-up stopped at 97 °C, before the timed run.
 - ² Mono tracks 1,471 of 1,596 framesets.
-- The iPad row adds an iOS timing patch to `3fecc1662`.
+- The A20 Pro row adds an iOS timing patch to `3fecc1662`.
 
 ## Going further
 
