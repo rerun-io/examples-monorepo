@@ -37,6 +37,14 @@ SMOKE_SEGMENT: str = SMOKE_SEGMENTS[1]
 """Default segment: the 7.6 s rotation-dominated panorama from the smoke tier."""
 
 
+def sibling_layers(base_rrd: Path) -> tuple[Path, ...]:
+    """Dataforge's ``sensor_metadata`` layer of a ``<dataset>/base/<segment>.rrd``, when it is on disk beside it."""
+    if base_rrd.parent.name != "base":
+        return ()
+    metadata: Path = base_rrd.parent.parent / "sensor_metadata" / base_rrd.name
+    return (metadata,) if metadata.is_file() else ()
+
+
 @dataclass(slots=True)
 class Config:
     """Replay a reference segment through the slam-rs core."""
@@ -50,6 +58,9 @@ class Config:
     """Local base recording; retains the selected dataset configuration and IMU model."""
     gt_rrd: Path | None = None
     """Optional local ground-truth recording; requires --rrd."""
+    layer_rrd: tuple[Path, ...] = ()
+    """More local layers of the --rrd segment, stacked on it. Empty takes dataforge's ``sensor_metadata`` layer beside a
+    ``base/<segment>.rrd`` (``<tier>/<dataset>/sensor_metadata/<segment>.rrd``) when it exists; requires --rrd."""
     mask_entity: str | None = None
     """Segmentation masks: the name of each camera's mask entity under its ``pinhole`` (e.g. ``people_mask``
     reads ``<camera>/pinhole/people_mask``). The frontend neither detects nor keeps tracks where a camera's latest mask
@@ -147,11 +158,12 @@ def main(config: Config) -> None:
             raise ValueError("--catalog and --rrd name two sources for one replay")
         if config.dataset is not None:
             raise ValueError("--dataset names a catalog dataset; --rrd reads a local recording")
-        source = LocalSegment(config.rrd, config.gt_rrd, config.mask_rrd)
-        origin = str(config.rrd)
+        layers: tuple[Path, ...] = config.layer_rrd or sibling_layers(config.rrd)
+        source = LocalSegment(config.rrd, config.gt_rrd, config.mask_rrd, layers)
+        origin = " + ".join(str(path) for path in (config.rrd, *layers))
     else:
-        if config.gt_rrd is not None or config.mask_rrd is not None:
-            raise ValueError("--gt-rrd and --mask-rrd require --rrd")
+        if config.gt_rrd is not None or config.mask_rrd is not None or config.layer_rrd:
+            raise ValueError("--gt-rrd, --mask-rrd and --layer-rrd require --rrd")
         origin = config.catalog or settings.catalog_url
         source = CatalogSegment(origin, config.dataset or dataset_name, segment_id)
     print(

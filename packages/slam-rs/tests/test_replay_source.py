@@ -183,3 +183,43 @@ def test_cameras_picks_the_fed_cameras(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(_Opened):
         main(Config(rr_config=RerunTyroConfig(headless=True), segment=UNLISTED, catalog=CATALOG, cameras=("cam_00",)))
     assert [options.camera_names for options in seen] == [("cam_00",)]  # type: ignore[attr-defined]
+
+
+def test_the_sensor_metadata_layer_beside_a_dataforge_base_file_is_stacked(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A ``base/<segment>.rrd`` takes its ``sensor_metadata`` sibling; an explicit ``--layer-rrd`` replaces the guess."""
+    seen: list[SegmentSource] = _capture_source(monkeypatch)
+    name: str = f"{SMOKE_SEGMENTS[1]}.rrd"
+    base: Path = tmp_path / "base" / name
+    metadata: Path = tmp_path / "sensor_metadata" / name
+    for path in (base, metadata):
+        path.parent.mkdir()
+        path.touch()
+    other: Path = tmp_path / "other.rrd"
+    for layers, expected in (((), (metadata,)), ((other,), (other,))):
+        with pytest.raises(_Opened):
+            main(Config(rr_config=RerunTyroConfig(headless=True), segment=SMOKE_SEGMENTS[1], rrd=base, layer_rrd=layers))
+        assert seen.pop() == LocalSegment(base, None, None, expected)
+    loose: Path = tmp_path / "loose.rrd"
+    with pytest.raises(_Opened):
+        main(Config(rr_config=RerunTyroConfig(headless=True), segment=SMOKE_SEGMENTS[1], rrd=loose))
+    assert seen.pop() == LocalSegment(loose)
+
+
+MSD_SMALL: Path = Path("/mnt/nas/ssd-8tb/datasets/dataforge-small/msd-index")
+
+
+@pytest.mark.integration
+def test_a_local_base_reads_the_time_shift_from_its_stacked_sensor_metadata_layer() -> None:
+    """The base layer of an MSD download states no IMU time shift; the sensor_metadata layer does."""
+    from slam_rs.catalog_feed import open_segment
+
+    name: str = f"{SMOKE_SEGMENTS[1]}.rrd"
+    base: Path = MSD_SMALL / "base" / name
+    metadata: Path = MSD_SMALL / "sensor_metadata" / name
+    if not (base.is_file() and metadata.is_file()):
+        pytest.skip(f"MSD index small-tier layers absent: {base}, {metadata}")
+    with pytest.raises(ValueError, match="imu_00 states no applied time shift"), open_segment(LocalSegment(base), include_ground_truth=False):
+        pass
+    with open_segment(LocalSegment(base, layer_rrds=(metadata,)), include_ground_truth=False) as feed:
+        assert len(feed.cameras) == 2
+        assert len(feed.frame_t_ns) > 0

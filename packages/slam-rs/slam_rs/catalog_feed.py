@@ -94,6 +94,9 @@ class LocalSegment:
     """Optional ground-truth layer."""
     mask_rrd: Path | None = None
     """Optional mask layer (falls back to base layer when None)."""
+    layer_rrds: tuple[Path, ...] = ()
+    """More layers of the same segment, stacked on the base (e.g. dataforge's ``sensor_metadata``, which carries the IMU's
+    applied time shift)."""
 
 
 @dataclass(slots=True, frozen=True)
@@ -746,6 +749,10 @@ def open_segment(
         with rr.server.Server(datasets=datasets) as server:
             client: CatalogClient = server.client()
             base: DatasetEntry = client.get_dataset("base")
+            if source.layer_rrds:
+                # One layer name per file: the server refuses a second file under a layer the segment already has.
+                base.register([path.resolve().as_uri() for path in source.layer_rrds],
+                              layer_name=[f"layer_{index}" for index in range(len(source.layer_rrds))]).wait()
             segment_ids: list[str] = list(base.segment_ids())
             if len(segment_ids) != 1:
                 raise ValueError(f"{source.base_rrd} holds {len(segment_ids)} segments; the feed reads one")
