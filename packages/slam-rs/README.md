@@ -6,7 +6,7 @@
 </p>
 
 Visual-inertial SLAM in Rust. One core tracks 1, 2 or 4+ cameras with an IMU, on the
-CPU or on the GPU, on a desktop, a Mac, an iPad or a robot. It reads Rerun recordings
+CPU or on the GPU, on a desktop, a Mac, an iPhone, an iPad or a robot. It reads Rerun recordings
 and writes its result back as a Rerun layer.
 
 ## Features
@@ -19,7 +19,7 @@ and writes its result back as a Rerun layer.
 <tr><td><img src="docs/media/icons/robot.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Mobile GPUs</b><br>Adreno (Booster K1 robot) and Mali (RoboCap, Rockchip RK3588).</td></tr>
 <tr><td><img src="docs/media/icons/catalog.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Rerun catalog in and out</b><br>Reads any <code>exoego:v2</code> segment from a catalog or a local <code>.rrd</code>; writes a <code>slam_rs</code> layer back.</td></tr>
 <tr><td><img src="docs/media/icons/live.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Live</b><br>The Rerun viewer shows the run while it tracks: trajectory, map, keypoints, IMU.</td></tr>
-<tr><td><img src="docs/media/icons/ipad.svg" width="40" height="40" align="left" alt="">&nbsp; <b>iOS app</b><br>SlamViewer: live SLAM on the iPad camera and IMU, with the Rerun viewer in the app.</td></tr>
+<tr><td><img src="docs/media/icons/devices.svg" width="40" height="40" align="left" alt="">&nbsp; <b>iOS app</b><br>SlamViewer: live SLAM on iPhone and iPad, camera + IMU, with the Rerun viewer in the app.</td></tr>
 <tr><td><img src="docs/media/icons/loop.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Loop closing and global BA</b><br>A map backend closes loops and runs a global bundle adjustment at the end.</td></tr>
 <tr><td><img src="docs/media/icons/python.svg" width="40" height="40" align="left" alt="">&nbsp; <b>Rust core, Python API</b><br>A PyO3 module; a pixi package that other repos can use.</td></tr>
 </table>
@@ -68,8 +68,8 @@ pixi run -e slam-rs-cuda slam-rs-catalog-layer \
   --segment msd-index__MIO_others__MIO10_short_2_panorama --output-dir data/layers
 ```
 
-**Live on an iPad.** SlamViewer runs slam-rs on the iPad camera and IMU and shows the
-result in the Rerun viewer in the same app. Build it with Xcode on a Mac:
+**Live on iPhone or iPad.** SlamViewer runs slam-rs on the camera and IMU of an iPhone
+or iPad and shows the result in the Rerun viewer in the same app. Build it with Xcode on a Mac:
 [apple/README.md](apple/README.md).
 
 <p align="center">
