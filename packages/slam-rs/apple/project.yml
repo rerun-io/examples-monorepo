@@ -92,6 +92,7 @@ targets:
         NSMotionUsageDescription: Live mode runs slam-rs on the gyroscope and accelerometer.
         NSLocalNetworkUsageDescription: Reads exoego:v2 segments over rerun+http and streams to an optional external Rerun viewer.
         UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         CADisableMinimumFrameDurationOnPhone: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false

@@ -16,6 +16,7 @@ size_t slam_ios_default_threads(void);
 uint16_t slam_ios_start_viewer(void);
 char *slam_ios_viewer_catalog(const char *request_json);
 char *slam_ios_catalog_status(void);
+char *slam_ios_clear_runs(void);
 void slam_ios_log_start(void);
 uint8_t slam_ios_quarter_turns(double x, double y, double z);
 

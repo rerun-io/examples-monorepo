@@ -21,6 +21,36 @@ static SERVER: OnceLock<GrpcServerSink> = OnceLock::new();
 static PORT: AtomicU16 = AtomicU16::new(0);
 static LIVE: RwLock<Option<Arc<LiveRun>>> = RwLock::new(None);
 static CATALOG_STATUS: Mutex<Option<CatalogRunStatus>> = Mutex::new(None);
+/// The run folders a live or catalog run is writing into, which retention never deletes.
+static ACTIVE_RUNS: Mutex<ActiveRuns> = Mutex::new(ActiveRuns {
+    live: None,
+    catalog: None,
+});
+
+struct ActiveRuns {
+    live: Option<PathBuf>,
+    catalog: Option<PathBuf>,
+}
+
+fn active_runs() -> std::sync::MutexGuard<'static, ActiveRuns> {
+    ACTIVE_RUNS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Keep `keep` run folders besides the running ones and `starting`; a failure only logs, the run goes on.
+fn retain_runs(keep: usize, starting: Option<&Path>) -> Result<usize, String> {
+    let runs = documents()?.join("runs");
+    let protected: Vec<PathBuf> = {
+        let active = active_runs();
+        [active.live.clone(), active.catalog.clone(), starting.map(Path::to_path_buf)]
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+    let deleted = crate::runs::prune_runs(&runs, keep, &protected)
+        .map_err(|e| format!("prune {}: {e}", runs.display()))?;
+    eprintln!("SLAMIOS runs pruned {}", deleted.len());
+    Ok(deleted.len())
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -358,6 +388,10 @@ pub unsafe extern "C" fn slam_ios_viewer_catalog(request_json: *const c_char) ->
     if let Err(e) = std::fs::create_dir_all(&run_dir) {
         return c_json(&serde_json::json!({"error": e.to_string()}));
     }
+    if let Err(error) = retain_runs(crate::runs::KEEP_RUNS, Some(&run_dir)) {
+        eprintln!("SLAMIOS error {error}");
+    }
+    active_runs().catalog = Some(run_dir.clone());
     if let Ok(mut guard) = CATALOG_STATUS.lock() {
         *guard = Some(CatalogRunStatus {
             state: CatalogState::Fetching,
@@ -437,8 +471,13 @@ pub unsafe extern "C" fn slam_ios_viewer_catalog(request_json: *const c_char) ->
                 });
             }
             crate::logtee::set_run_log(None);
+            let mut active = active_runs();
+            if active.catalog.as_ref() == Some(&run_dir) {
+                active.catalog = None;
+            }
         })
     {
+        active_runs().catalog = None;
         let msg = format!("spawn catalog worker: {err}");
         set_catalog_status(|s| {
             s.state = CatalogState::Error;
@@ -473,6 +512,9 @@ pub unsafe extern "C" fn slam_live_start(request_json: *const c_char) -> *mut c_
         );
         let run_dir = documents()?.join("runs").join(&sequence);
         std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
+        if let Err(error) = retain_runs(crate::runs::KEEP_RUNS, Some(&run_dir)) {
+            eprintln!("SLAMIOS error {error}");
+        }
         crate::logtee::set_run_log(Some(&run_dir.join("log.txt")));
         eprintln!(
             "SLAMIOS live start run_dir={sequence} recording_id={}",
@@ -485,7 +527,7 @@ pub unsafe extern "C" fn slam_live_start(request_json: *const c_char) -> *mut c_
                     .as_deref()
                     .unwrap_or("mono_phone_config.json"),
             )?,
-            run_dir,
+            run_dir: run_dir.clone(),
             arkit: options.arkit,
             backend: options.backend,
             threads: options.threads,
@@ -501,6 +543,7 @@ pub unsafe extern "C" fn slam_live_start(request_json: *const c_char) -> *mut c_
             device: options.device,
         };
         let run = LiveRun::start(request)?;
+        active_runs().live = Some(run_dir);
         // Swap under the write lock, then stop the previous run outside the lock so sensor callbacks never block on join/flush.
         let previous = {
             let mut live = LIVE.write().unwrap_or_else(|p| p.into_inner());
@@ -623,6 +666,7 @@ pub extern "C" fn slam_live_status() -> *mut c_char {
 pub extern "C" fn slam_live_stop() -> *mut c_char {
     let summary = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let run = LIVE.write().unwrap_or_else(|p| p.into_inner()).take();
+        active_runs().live = None;
         let summary = run.map_or(serde_json::json!({"error": "no live run"}), |run| {
             run.stop()
         });
@@ -632,6 +676,16 @@ pub extern "C" fn slam_live_stop() -> *mut c_char {
     .unwrap_or_else(|_| serde_json::json!({"error": "panic in slam_live_stop"}));
     crate::logtee::set_run_log(None);
     c_json(&summary)
+}
+
+/// Delete every run folder under `Documents/runs` except a running one ("Clear runs" in Settings).
+/// Returns `{"ok": <deleted folders>}` or `{"error": ...}`. Free with `slam_ios_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn slam_ios_clear_runs() -> *mut c_char {
+    match retain_runs(0, None) {
+        Ok(deleted) => c_json(&serde_json::json!({ "ok": deleted })),
+        Err(error) => c_json(&serde_json::json!({ "error": error })),
+    }
 }
 
 #[cfg(test)]
