@@ -94,6 +94,9 @@ class LocalSegment:
     """Optional ground-truth layer."""
     mask_rrd: Path | None = None
     """Optional mask layer (falls back to base layer when None)."""
+    layer_rrds: tuple[Path, ...] = ()
+    """More layers of the same segment, stacked on the base (e.g. dataforge's ``sensor_metadata``, which carries the IMU's
+    applied time shift)."""
 
 
 @dataclass(slots=True, frozen=True)
@@ -174,9 +177,6 @@ class FeedOptions:
 
 DEFAULT_OPTIONS: FeedOptions = FeedOptions()
 
-IMU_NOISE_FIELDS: tuple[str, str, str, str] = ("gyro_noise_density", "accel_noise_density", "gyro_bias_random_walk", "accel_bias_random_walk")
-"""The order of :attr:`FeedOptions.imu_noise`."""
-
 
 def _gyro_rate_hz(table: pa.Table, imu_entity: str) -> float:
     """The gyro's sample rate over a whole segment's gyro rows, for an IMU that states none: (samples - 1) / span, the
@@ -193,7 +193,14 @@ def _noise_or(calibration: ImuCalibration, noise: tuple[float, float, float, flo
     """The segment's noise model, with ``noise`` for every field it states none of."""
     if noise is None:
         return calibration
-    return replace(calibration, **{name: value for name, value in zip(IMU_NOISE_FIELDS, noise, strict=True) if getattr(calibration, name) is None})
+    gyro_noise, accel_noise, gyro_walk, accel_walk = noise
+    return replace(
+        calibration,
+        gyro_noise_density=gyro_noise if calibration.gyro_noise_density is None else calibration.gyro_noise_density,
+        accel_noise_density=accel_noise if calibration.accel_noise_density is None else calibration.accel_noise_density,
+        gyro_bias_random_walk=gyro_walk if calibration.gyro_bias_random_walk is None else calibration.gyro_bias_random_walk,
+        accel_bias_random_walk=accel_walk if calibration.accel_bias_random_walk is None else calibration.accel_bias_random_walk,
+    )
 
 
 def _static_cell(statics: pa.Table, column: str) -> pa.Scalar:
@@ -605,7 +612,7 @@ def select_cameras(statics: pa.Table, cameras: Sequence[str], camera_names: tupl
         key: str = want.replace("-", "_")
         matches: list[int] = [
             i for i, cam in enumerate(cameras)
-            if (names[i] is not None and names[i].replace("-", "_") == key) or cam.rsplit("/", 1)[-1] == want
+            if ((name := names[i]) is not None and name.replace("-", "_") == key) or cam.rsplit("/", 1)[-1] == want
         ]
         if not matches:
             known: str = ", ".join(f"{c.rsplit('/', 1)[-1]} ({n or 'unnamed'})" for c, n in zip(cameras, names, strict=True))
@@ -742,6 +749,10 @@ def open_segment(
         with rr.server.Server(datasets=datasets) as server:
             client: CatalogClient = server.client()
             base: DatasetEntry = client.get_dataset("base")
+            if source.layer_rrds:
+                # One layer name per file: the server refuses a second file under a layer the segment already has.
+                base.register([path.resolve().as_uri() for path in source.layer_rrds],
+                              layer_name=[f"layer_{index}" for index in range(len(source.layer_rrds))]).wait()
             segment_ids: list[str] = list(base.segment_ids())
             if len(segment_ids) != 1:
                 raise ValueError(f"{source.base_rrd} holds {len(segment_ids)} segments; the feed reads one")

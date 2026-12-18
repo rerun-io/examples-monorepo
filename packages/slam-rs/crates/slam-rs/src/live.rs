@@ -223,7 +223,10 @@ impl GuardCore {
     /// bridge a timestamp gap.
     pub(crate) fn should_defer_init<S: Scalar>(&mut self, vio: &mut Vio<S>) -> Result<bool, VioError> {
         let init_blocked = self.init_gate.blocks();
-        if !vio.estimator().is_initialized() && init_blocked {
+        // The gate protects the start that takes gravity from a calm accelerometer; the
+        // inertial bootstrap solves its first state from motion, so holding it back for calm
+        // would starve it of the excitation it needs.
+        if !vio.estimator().is_initialized() && init_blocked && vio.bootstrap_report().is_none() {
             if vio.pending_t_ns().is_some() {
                 vio.reset()?;
             }

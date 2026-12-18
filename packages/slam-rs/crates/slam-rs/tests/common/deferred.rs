@@ -67,6 +67,19 @@ pub fn acceleration(t_s: f64) -> Vector3<f64> {
     Vector3::new(axis(0), axis(1), 0.0)
 }
 
+/// What the accelerometer reads at `t_s` seconds after the first frameset: gravity alone
+/// while the rig rests before it, then the slide. The estimator averages the samples
+/// before the first frameset as a calm start, so they must not carry the slide's
+/// acceleration.
+pub fn specific_force(t_s: f64) -> Vector3<f64> {
+    let gravity = Vector3::new(0.0, 0.0, 9.81);
+    if t_s < 0.0 {
+        gravity
+    } else {
+        acceleration(t_s) + gravity
+    }
+}
+
 /// Bilinear value noise on a `CELL_M` lattice: smooth enough to track, cornered enough to detect.
 fn texture(x: f64, y: f64) -> u8 {
     let (gx, gy) = (x / CELL_M, y / CELL_M);
@@ -130,8 +143,7 @@ pub fn run(frames: &[[Vec<u8>; 4]], vio: &mut Vio<f32>) -> Run {
     for (index, images) in frames.iter().enumerate() {
         let t_ns: i64 = t0 + index as i64 * FRAME_NS;
         while imu_t <= t_ns + IMU_NS {
-            let t_s = ((imu_t - t0) as f64 / 1e9).max(0.0);
-            let accel = acceleration(t_s) + Vector3::new(0.0, 0.0, 9.81);
+            let accel = specific_force((imu_t - t0) as f64 / 1e9);
             vio.push_imu(imu_t, [0.0; 3], [accel.x, accel.y, accel.z])
                 .unwrap();
             imu_t += IMU_NS;

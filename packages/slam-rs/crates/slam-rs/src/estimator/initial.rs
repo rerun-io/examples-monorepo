@@ -39,7 +39,9 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     /// stereo start, the bias priors are centred on its biases, and the
     /// initial square-root prior gains `1 / velocity_sigma` on the velocity
     /// (indices 6 to 8), which the stereo start leaves free. The pose prior
-    /// is the stereo start's.
+    /// is the stereo start's without the calm-init priors: those come from
+    /// averaging the accelerometer while the rig is still, and this start
+    /// takes its gravity from the solved state instead.
     ///
     /// # Errors
     ///
@@ -53,7 +55,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         if !(sigma.is_finite() && sigma > 0.0) {
             return Err(EstimatorError::InitialVelocitySigma(sigma));
         }
-        let mut estimator: Self = Self::new(calibration, config)?;
+        let mut estimator: Self = Self::with_start(calibration, config, super::Start::Solved)?;
         let velocity_sqrt_weight: S = S::one() / initial.velocity_sigma;
         for i in 0..3 {
             estimator.marg_data.h[(6 + i, 6 + i)] = velocity_sqrt_weight;
@@ -112,15 +114,23 @@ mod tests {
     }
 
     /// The velocity block of the initial prior carries `1 / sigma`; the rest
-    /// is the stereo start's prior.
+    /// is the stereo start's prior without the calm-init priors, which the
+    /// solved start never takes even with the init gate on.
     #[test]
     fn velocity_prior_joins_the_stereo_prior() {
-        let stereo = SqrtKeypointVio::<f64>::new(
-            Calibration::from_json_str(MSDMI_CALIB).unwrap(),
-            VioConfig::from_json_str(MSDMI_CONFIG).unwrap(),
-        )
-        .unwrap();
+        let mut ungated = VioConfig::from_json_str(MSDMI_CONFIG).unwrap();
+        ungated.vio_init_max_gyro_rad_s = 0.0;
+        ungated.vio_init_max_accel_err_ms2 = 0.0;
+        let stereo =
+            SqrtKeypointVio::<f64>::new(Calibration::from_json_str(MSDMI_CALIB).unwrap(), ungated)
+                .unwrap();
         let solved = estimator(initial(0)).unwrap();
+        assert_eq!(solved.calm_init_accel_window_ns, 0);
+        assert!(
+            VioConfig::from_json_str(MSDMI_CONFIG)
+                .unwrap()
+                .init_gate_enabled()
+        );
         for i in 0..15 {
             for j in 0..15 {
                 let expected: f64 = if i == j && (6..9).contains(&i) {

@@ -44,6 +44,7 @@ pixi run -e slam-rs slam-rs-gate --backend cpu     # the same clips on the CPU l
 pixi run -e slam-rs slam-rs-replay --segment <id>                                 # any segment's layer in the viewer
 pixi run -e slam-rs-cuda slam-rs-catalog-layer --segment <id> --output-dir <dir>   # the same layer, registered as slam_rs
 pixi run -e slam-rs slam-rs-replay --segment <id> --rrd base.rrd --gt-rrd gt.rrd  # your own recording, no catalog
+pixi run -e slam-rs slam-rs-replay --segment <id> --rrd base.rrd --layer-rrd sensor_metadata.rrd --gt-rrd gt.rrd  # more layers of the segment; a dataforge base/<id>.rrd finds its sensor_metadata/<id>.rrd itself
 pixi run -e slam-rs slam-rs-replay --segment <id> --rrd base.rrd --mask-entity people_mask --mask-rrd masks.rrd  # no features on masked pixels
 ```
 

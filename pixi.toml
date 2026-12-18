@@ -2912,8 +2912,9 @@ PACKAGE_DIR = "packages/slam-rs"
 PYREFLY_TARGET = "slam_rs tools tests"
 # `tests/fixture_types.py` is what the suites share and is not a test module, so
 # pytest finds it through `tests/` on sys.path and pyrefly needs the same
-# directory on its search path.
-PYREFLY_EXTRA_ARGS = "--search-path tests"
+# directory on its search path. The mono gates' test imports its sibling
+# `mono_gates.py` the same way.
+PYREFLY_EXTRA_ARGS = "--search-path tests --search-path tools/mono_eval/gates"
 # cargo decides the cdylib's prefix and suffix from the target and no rustflag
 # renames it, so the one filename that differs per platform is a variable rather
 # than a second copy of the build task. Not a `lib_core.*` glob: that would also

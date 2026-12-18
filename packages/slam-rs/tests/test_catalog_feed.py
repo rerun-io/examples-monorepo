@@ -325,13 +325,12 @@ def test_a_ground_truth_window_with_no_pose_in_it_is_empty() -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.usefixtures("live_catalog")
-def test_the_smoke_segment_decodes_from_the_catalog(benchmarks: Benchmarks, settings: SlamConfig) -> None:
+def test_the_smoke_segment_decodes_from_the_catalog(benchmarks: Benchmarks, settings: SlamConfig, live_catalog: None, smoke_dataset: str) -> None:
     """One real segment end to end: frame count, shape, dtype and paired IMU timestamps."""
     segment: ReferenceSegment = benchmarks.by_id(SMOKE_SEGMENT)
 
     with open_segment(
-        CatalogSegment(settings.catalog_url, segment.dataset_name, segment.segment_id)
+        CatalogSegment(settings.catalog_url, smoke_dataset, segment.segment_id)
     ) as feed:
         assert isinstance(feed, SegmentFeed)
         assert len(feed.cameras) == 2
@@ -382,15 +381,14 @@ def test_the_smoke_segment_decodes_from_the_catalog(benchmarks: Benchmarks, sett
 
 
 @pytest.mark.integration
-@pytest.mark.usefixtures("live_catalog")
-def test_the_window_size_does_not_change_a_single_pixel_or_an_imu_sample(benchmarks: Benchmarks, settings: SlamConfig) -> None:
+def test_the_window_size_does_not_change_a_single_pixel_or_an_imu_sample(benchmarks: Benchmarks, settings: SlamConfig, live_catalog: None, smoke_dataset: str) -> None:
     """Cutting the segment into 2 s windows must reproduce the pixels and the inertial stream exactly."""
     segment: ReferenceSegment = benchmarks.by_id(SMOKE_SEGMENT)
     digests: dict[float, list[tuple[int, str]]] = {}
     imu_t_ns: dict[float, Int64[ndarray, " n_samples"]] = {}
     for window_s in (60.0, 2.0):
         with open_segment(
-            CatalogSegment(settings.catalog_url, segment.dataset_name, segment.segment_id),
+            CatalogSegment(settings.catalog_url, smoke_dataset, segment.segment_id),
             window_s=window_s,
         ) as feed:
             per_frameset: list[tuple[int, str]] = []
@@ -409,7 +407,7 @@ def test_the_window_size_does_not_change_a_single_pixel_or_an_imu_sample(benchma
     first_ns: int = digests[2.0][0][0]
     bounded_ns: int = first_ns + 2_500_000_000
     with open_segment(
-        CatalogSegment(settings.catalog_url, segment.dataset_name, segment.segment_id), window_s=2.0
+        CatalogSegment(settings.catalog_url, smoke_dataset, segment.segment_id), window_s=2.0
     ) as feed:
         bounded: list[tuple[int, str]] = [(frameset.t_ns, frameset.digest()) for frameset in feed.framesets(bounded_ns)]
     assert bounded == digests[2.0][: len(bounded)]
@@ -426,8 +424,7 @@ def test_the_window_size_does_not_change_a_single_pixel_or_an_imu_sample(benchma
 
 
 @pytest.mark.integration
-@pytest.mark.usefixtures("live_catalog")
-def test_a_replay_export_associates_with_the_catalog_ground_truth(benchmarks: Benchmarks, settings: SlamConfig, tmp_path: Path) -> None:
+def test_a_replay_export_associates_with_the_catalog_ground_truth(benchmarks: Benchmarks, settings: SlamConfig, live_catalog: None, smoke_dataset: str, tmp_path: Path) -> None:
     """The replay's own export path, end to end, lands on the sidecar's clock.
 
     Forty framesets of the smoke segment through the whole pipeline: enough for
@@ -438,7 +435,7 @@ def test_a_replay_export_associates_with_the_catalog_ground_truth(benchmarks: Be
     segment: ReferenceSegment = benchmarks.by_id(SMOKE_SEGMENT)
 
     with open_segment(
-        CatalogSegment(settings.catalog_url, segment.dataset_name, segment.segment_id)
+        CatalogSegment(settings.catalog_url, smoke_dataset, segment.segment_id)
     ) as feed, rr.RecordingStream("slam-rs-feed-test", recording_id="export") as recording:
         recording.save(tmp_path / "layer.rrd")
         truth: Trajectory = feed.ground_truth_between(int(feed.frame_t_ns[0]), int(feed.frame_t_ns[-1]))

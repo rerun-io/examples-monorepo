@@ -39,8 +39,7 @@ fn frontend_lag_and_deferred_keyframes_drain_in_order() {
     for index in 0..FRAMES {
         let t_ns = t0 + index * FRAME_NS;
         while imu_t <= t_ns + 5_000_000 {
-            let t_s = ((imu_t - t0) as f64 / 1e9).max(0.0);
-            let accel = acceleration(t_s) + nalgebra::Vector3::new(0.0, 0.0, 9.81);
+            let accel = specific_force((imu_t - t0) as f64 / 1e9);
             vio.push_imu(imu_t, [0.0; 3], accel.into()).unwrap();
             imu_t += 5_000_000;
         }

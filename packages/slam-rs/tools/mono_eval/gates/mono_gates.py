@@ -179,11 +179,8 @@ def phone(c: Config, key: str, offset: int) -> Score:
     (folder / "calib.json").write_bytes(orjson.dumps(cal))
     skip = first * int(np.prod(orig.resolution_wh[0]))
     with subprocess.Popen(["tail", "-c", f"+{skip + 1}", src / "frames.u8"], stdout=subprocess.PIPE) as tail:
-        try:
-            # ARKit records the camera centre.
-            replay(c, folder, c.config, clip, tail.stdout, camera=0)
-        finally:
-            tail.stdout.close()
+        # ARKit records the camera centre. Leaving the block closes tail's pipe before the wait.
+        replay(c, folder, c.config, clip, tail.stdout, camera=0)
     tr, pr = reference(c.traj / f"{key}.traj", clip.uptime_epoch_seconds)
     return score(name, clip, folder, np.rint(tr * 1e9).astype(np.int64), pr, 10)
 
@@ -340,7 +337,7 @@ def main(c: Config) -> None:
             groups = pool.map(lambda p: segment(c, p, c.gt / p.name), sorted(c.rrd.glob("*.rrd")))
             rows = [r for group in groups for r in group]
         (c.out / "scores.json").write_text(to_json(rows))
-        limits = dict(runs=(178, 178), diverged=(0, 0))
+        limits: dict[str, tuple[float, float]] = dict(runs=(178, 178), diverged=(0, 0))
         if c.window == 1:
             limits.update(init=(178, 178), motion=(-100, 1.1), motion90=(-100, 1.5), early=(0, 0.03), ate=(0, 0.05))
         gate(
@@ -356,13 +353,19 @@ def main(c: Config) -> None:
             m["stereo"] = metrics(segment(c, c.euroc, c.euroc_gt, True))["tracked"]
             gate(c, "G10", m, dict(tracked=(95, 100), stereo=(95, 100)), dict(frame=0))
         else:
+            if c.cpu is None:
+                raise ValueError("G9 compares every phone with a CPU run: pass --cpu")
             rows = phones(replace(c, clips=c.arkit, traj=c.arkit))
-            cpu = from_json(list[Score], (c.cpu / "scores.json").read_text())
+            cpu_ate: dict[str, float | None] = {s.name: s.ate for s in from_json(list[Score], (c.cpu / "scores.json").read_text())}
             limits = dict(motion=(-100, 1.5), tracked=(95, 100), ate=(0, 0.08), fps=(250, 1e9))
             for r in rows:
-                m[r.name] = r.ate
+                baseline_ate = cpu_ate[r.name]
+                if baseline_ate is None:
+                    raise ValueError(f"{r.name}: the CPU run in {c.cpu} has no ATE to compare with")
+                # metrics() writes -1 for a run without a score, which fails every (0, hi) limit.
+                m[r.name] = -1.0 if r.ate is None else r.ate
                 m[r.name + "_tracked"] = r.tracked
-                limits[r.name] = (0, next(s.ate for s in cpu if s.name == r.name) * 1.1)
+                limits[r.name] = (0, baseline_ate * 1.1)
                 limits[r.name + "_tracked"] = (95, 100)
             gate(c, "G9", m, limits, dict(fps=290, ate=0.060, tracked=95.5))
     else:
