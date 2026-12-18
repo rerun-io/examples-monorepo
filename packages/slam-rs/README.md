@@ -1,6 +1,6 @@
 # slam-rs
 
-<!-- MP4 slam-rs-video-v5-16x9.mp4: drag-drop into GitHub, then put its user-attachments URL here in place of the <img>. -->
+<!-- MP4 slam-rs-video-v7-16x9.mp4: drag-drop into GitHub, then put its user-attachments URL here in place of the <img>. -->
 <p align="center">
   <img src="docs/media/slam-rs-hero.webp" alt="slam-rs in the Rerun viewer on the MSD MGO07 clip in mono, stereo and 4-camera mode: each rig moves through its own landmark map with its camera frustums and a short trail, beside each mode's measured speed and ATE on the GPU and CPU lanes" width="900" />
 </p>
