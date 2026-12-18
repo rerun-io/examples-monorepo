@@ -90,8 +90,8 @@ class TrainConfig:
     """Linear warmup steps for the stereo head."""
     weight_decay: float = 1e-4
     """AdamW weight decay."""
-    ema_decay: float = 0.999
-    """Exponential moving average decay for evaluation weights."""
+    ema_decay: float = 0.995
+    """Target exponential moving average decay (warmed up via ``min(ema_decay, (1 + step) / (10 + step))``)."""
     grad_clip: float = 1.0
     """Max gradient L2 norm."""
     validate_every: int = 500
@@ -113,10 +113,11 @@ class TrainConfig:
 
 
 @torch.no_grad()
-def update_ema(ema_model: nn.Module, model: nn.Module, decay: float) -> None:
-    """Update EMA weights and copy BatchNorm buffers from ``model``."""
+def update_ema(ema_model: nn.Module, model: nn.Module, decay: float, *, step: int) -> None:
+    """Update EMA weights with warmup decay and copy BatchNorm buffers from ``model``."""
+    eff_decay: float = min(decay, float(1 + step) / float(10 + step))
     for ema_p, p in zip(ema_model.parameters(), model.parameters(), strict=True):
-        ema_p.mul_(decay).add_(p, alpha=1.0 - decay)
+        ema_p.mul_(eff_decay).add_(p, alpha=1.0 - eff_decay)
     for ema_b, b in zip(ema_model.buffers(), model.buffers(), strict=True):
         ema_b.copy_(b)
 
@@ -527,7 +528,7 @@ def _run_training(cfg: TrainConfig) -> None:
             loss_bd.total.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             optimizer.step()
-            update_ema(ema_model, model, cfg.ema_decay)
+            update_ema(ema_model, model, cfg.ema_decay, step=step)
 
             with torch.no_grad():
                 valid = torch.isfinite(gt) & (gt > 0.25) & (gt < float(cfg.max_disp))

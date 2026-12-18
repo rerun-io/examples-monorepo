@@ -65,6 +65,7 @@ def stereo_disparity_loss(
     max_disp: float = 128.0,
     aux_weight: float = 0.5,
     grad_weight: float = 0.5,
+    rel_weight: float = 2.0,
 ) -> StereoLossBreakdown:
     """Compute per-frame stereo disparity loss over valid pixels in ``(min_disp, max_disp)``."""
     valid: Bool[Tensor, "b 1 h w"] = torch.isfinite(target_disp) & (target_disp > min_disp) & (target_disp < max_disp)
@@ -73,10 +74,11 @@ def stereo_disparity_loss(
         return StereoLossBreakdown(zero, zero, zero, zero, zero)
 
     loss_full: Float32[Tensor, ""] = F.smooth_l1_loss(disp_full[valid], target_disp[valid], beta=1.0)
+    loss_rel: Float32[Tensor, ""] = ((disp_full[valid] - target_disp[valid]).abs() / (target_disp[valid] + 2.0)).mean()
     disp4_up: Float32[Tensor, "b 1 h w"] = F.interpolate(disp4, size=target_disp.shape[-2:], mode="bilinear", align_corners=False)
     loss_aux: Float32[Tensor, ""] = F.smooth_l1_loss(disp4_up[valid], target_disp[valid], beta=1.0)
     loss_grad: Float32[Tensor, ""] = spatial_gradient_loss(disp_full, target_disp, valid)
-    total: Float32[Tensor, ""] = loss_full + aux_weight * loss_aux + grad_weight * loss_grad
+    total: Float32[Tensor, ""] = loss_full + rel_weight * loss_rel + aux_weight * loss_aux + grad_weight * loss_grad
     return StereoLossBreakdown(total=total, disp_full=loss_full, disp_quarter=loss_aux, grad=loss_grad, tgm=disp_full.new_zeros(()))
 
 
