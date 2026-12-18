@@ -241,7 +241,7 @@ class Session:
     """Child events keyed by thread identifier."""
     skipped: Counter[str]
     """Omitted records by reason."""
-    agent: Literal["claude", "codex"] = "claude"
+    agent: Literal["claude", "codex", "antigravity", "opencode"] = "claude"
     """Provider."""
     source_sha256: str = ""
     """Fingerprint of transcript inputs and consumed extra inputs."""
