@@ -2,7 +2,8 @@
 # glue package, vendored MoGe and utils3d, and its assets (studio templates, caption embeddings, fonts, site/static),
 # installed as a tree at $PREFIX/share/viewnext-space. packages/viewnext-rerun's launcher runs app.py from there.
 # Sources: the Space's git tree at the commit (its Git LFS files are pointers there), then every LFS file pinned by
-# url + sha256 (an LFS oid is the sha256 of the content; regenerate with `pixi run space-lfs-sources <space clone> <commit>`).
+# url + sha256 (an LFS oid is the sha256 of the content). Regenerate them with
+#   git -C <space clone> lfs ls-files -l <commit> | python -I recipes/viewnext-space-src/gen_space_lfs_sources.py <commit>
 # vendor/diffsynth is not installed: it is byte-identical to viewnext-src's (73/73 files), which also carries the
 # torchaudio build fix; app.py puts vendor/ first on sys.path, so a copy here would shadow it.
 # No patches: the local adaptations (spaces shim, local text encoder, memory manager) live in packages/viewnext-rerun.

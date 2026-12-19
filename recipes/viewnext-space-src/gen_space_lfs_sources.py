@@ -1,20 +1,17 @@
 """Print this recipe's LFS sources: one url + sha256 entry per Git LFS file of the Space.
 
-Usage: pixi run space-lfs-sources <space clone> <commit>
-  (runs: git -C <space clone> lfs ls-files -l <commit> | python -I recipes/viewnext-space-src/gen_space_lfs_sources.py <commit>)
+Usage (any Python 3.12, standard library only):
+  git -C <space clone> lfs ls-files -l <commit> | python -I recipes/viewnext-space-src/gen_space_lfs_sources.py <commit>
 
 A Git LFS oid is the sha256 of the file's content, so each entry pins the file the Space commit points to without
 downloading it (clone with GIT_LFS_SKIP_SMUDGE=1). Paste the output under `source:` in recipe.yaml, after the git
-source.
+source. ci/tests/test_viewnext_space_lfs_sources.py checks that the committed entries match this output.
 """
 
 import sys
 from collections.abc import Iterable
 from pathlib import PurePosixPath
-from typing import Annotated
 from urllib.parse import quote
-
-import tyro
 
 SPACE_URL: str = "https://huggingface.co/spaces/Journey9ni/ViewNeXt/resolve"
 
@@ -33,14 +30,7 @@ def lfs_sources(ls_files: Iterable[str], commit: str) -> str:
     return "".join(f"{line}\n" for line in out)
 
 
-def main(commit: Annotated[str, tyro.conf.Positional]) -> None:
-    """Read `git lfs ls-files -l` from stdin and print the recipe's LFS sources.
-
-    Args:
-        commit: The Space commit the files are pinned at.
-    """
-    sys.stdout.write(lfs_sources(sys.stdin, commit))
-
-
 if __name__ == "__main__":
-    tyro.cli(main, description=__doc__)
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    sys.stdout.write(lfs_sources(sys.stdin, sys.argv[1]))

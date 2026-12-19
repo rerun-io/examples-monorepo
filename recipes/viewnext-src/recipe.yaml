@@ -1,6 +1,6 @@
 # ViewNeXt (phai-lab/ViewNext) at 0305932: the `diffsynth` fork with the MiniMax-H3 NVS pipelines and the `inference`
 # package (captions.py: Gemma 4 E4B caption + H3 Ref2VA text encoder). Installed as files, without pip: upstream's
-# pyproject only lists runtime deps, which the consuming feature supplies (pixi.toml [feature.app]).
+# pyproject only lists runtime deps, which the consuming feature supplies (pixi.toml [feature.viewnext-src]).
 # The Space's vendor/diffsynth is byte-identical to this diffsynth (73/73 files); viewnext-space-src drops its copy.
 # Patches (build fix only):
 #   0001 import torchaudio lazily in diffsynth.utils.data.audio: conda-forge has no torchaudio for torch 2.12, and the
