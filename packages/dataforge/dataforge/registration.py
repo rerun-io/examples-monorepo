@@ -3,6 +3,7 @@ Kept apart from its command line so ``dataforge-ingest`` registers without impor
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,42 @@ def published_segment_layout(dataset: DataforgeDataset, layout: rrb.Blueprint) -
     return layout
 
 
+@dataclass(frozen=True, slots=True)
+class SavedBlueprints:
+    """The two ``.rbl`` files ``save_blueprints`` wrote, by the segment table they were built for."""
+
+    columns: list[str]
+    """The segment table's columns when they were built."""
+    published: writing.PublishedColumns
+    """The columns the table blueprint names."""
+
+
+def save_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, default_path: Path, table_path: Path, *, application_id: str) -> SavedBlueprints:
+    """Write the dataset's published segment layout and table blueprint (``published_layouts``, the preview card once ``entry``
+    has a preview layer) as two ``.rbl`` files of ``application_id``, built for ``entry``'s segment table as it is now."""
+    segment_layout, table_layout = published_layouts(entry, dataset)
+    timeline: str = schema.TIMELINE
+    if isinstance(table_layout, rrb.Blueprint) and preview.has_preview(entry):  # one built segment is enough to turn the cards on
+        table_layout, timeline = preview.preview_card(table_layout), schema.PREVIEW_TIMELINE
+    with writing.atomic_write(default_path) as temp_path:
+        segment_layout.save(application_id, str(temp_path))
+    columns: list[str] = entry.segment_table().schema().names
+    if isinstance(table_layout, rrb.table.TableBlueprint):  # a dataset's own table, complete with its timeline and columns
+        with writing.atomic_write(table_path) as temp_path:
+            table_layout.save(application_id, str(temp_path))
+        return SavedBlueprints(columns, writing.published_columns(dataset.table_fields(), columns))
+    published: writing.PublishedColumns = writing.save_table_blueprint(
+        table_layout,
+        table_path,
+        timeline=timeline,
+        loop=timeline == schema.PREVIEW_TIMELINE,
+        fields=dataset.table_fields(),
+        columns=columns,
+        application_id=application_id,
+    )
+    return SavedBlueprints(columns, published)
+
+
 def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog_name: str, output_root: Path) -> list[str]:
     """Publish fresh default blueprints and the dataset's ``extra_blueprints``, and retire their previous catalog entries; returns the segment table's columns the table
     blueprint was built for (a later registration that changes them calls for a new publication)."""
@@ -82,24 +119,9 @@ def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog
         retiring = {row["rerun_segment_id"]: Path(unquote(urlparse(row["rerun_storage_urls"][0]).path)) for row in listed}
     stamp: str = datetime.now().strftime("%Y%m%d-%H%M%S-%f")  # microseconds: back-to-back runs never share a file name
     blueprint_path: Path = paths.blueprint_path(output_root, catalog_name, stamp=stamp).resolve()
-    segment_layout, table_layout = published_layouts(entry, dataset)
-    timeline: str = schema.TIMELINE
-    if isinstance(table_layout, rrb.Blueprint) and preview.has_preview(entry):  # one built segment is enough to turn the cards on
-        table_layout, timeline = preview.preview_card(table_layout), schema.PREVIEW_TIMELINE
-    with writing.atomic_write(blueprint_path) as temp_path:
-        segment_layout.save(catalog_name, str(temp_path))
-    register_named_blueprint(entry, blueprint_path.as_uri(), DEFAULT_BLUEPRINT)
     table_path: Path = paths.blueprint_path(output_root, catalog_name, segment_table=True, stamp=stamp).resolve()
-    columns: list[str] = entry.segment_table().schema().names
-    published: writing.PublishedColumns
-    if isinstance(table_layout, rrb.table.TableBlueprint):  # a dataset's own table, complete with its timeline and columns
-        with writing.atomic_write(table_path) as temp_path:
-            table_layout.save(catalog_name, str(temp_path))
-        published = writing.published_columns(dataset.table_fields(), columns)
-    else:
-        published = writing.save_table_blueprint(
-            table_layout, table_path, timeline=timeline, loop=timeline == schema.PREVIEW_TIMELINE, fields=dataset.table_fields(), columns=columns
-        )
+    saved: SavedBlueprints = save_blueprints(entry, dataset, blueprint_path, table_path, application_id=catalog_name)
+    register_named_blueprint(entry, blueprint_path.as_uri(), DEFAULT_BLUEPRINT)
     register_named_blueprint(entry, table_path.as_uri(), TABLE_BLUEPRINT, table=True)
     for suffix, layout in dataset.extra_blueprints():  # named, never the default; files start with catalog_name, so retiring deletes them
         extra_path: Path = paths.blueprint_path(output_root, f"{catalog_name}-{suffix.replace(' ', '-')}", stamp=stamp).resolve()
@@ -107,7 +129,7 @@ def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog
             published_segment_layout(dataset, layout).save(catalog_name, str(temp_path))
         register_named_blueprint(entry, extra_path.as_uri(), suffix, set_default=False)
     # The viewer refuses a table whose blueprint names a column the table lacks; check against the table as it is now.
-    unknown: list[str] = writing.unknown_table_columns(published, entry.segment_table().schema().names)
+    unknown: list[str] = writing.unknown_table_columns(saved.published, entry.segment_table().schema().names)
     if unknown:
         raise ValueError(f"the '{catalog_name}' table blueprint names columns its segment table lacks, so the viewer cannot load it: {unknown}")
     if blueprint_entries is not None and retiring:
@@ -119,4 +141,4 @@ def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog
         for path in ours:
             path.unlink(missing_ok=True)
         print(f"retired {len(retiring)} older blueprint entries of '{catalog_name}' and deleted {len(ours)} of their files")
-    return columns
+    return saved.columns

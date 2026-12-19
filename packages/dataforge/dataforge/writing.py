@@ -28,6 +28,9 @@ from simplecv.catalog_layers import atomic_write
 from dataforge import paths, schema
 from dataforge.identity import SequenceIdentity
 
+APPLICATION_ID: str = "dataforge"
+"""Rerun application id of every recording this package writes; one package, one app."""
+
 CONVERT_SCHEMA_VERSION: str = "2"
 """Schema version shared by recording properties and conversion timing records."""
 
@@ -146,7 +149,14 @@ def blueprint_views(blueprint: rrb.Blueprint) -> list[rrb.View]:
 
 
 def save_table_blueprint(
-    blueprint: rrb.Blueprint, target: Path, *, timeline: str, fields: TableFields, columns: Sequence[str], loop: bool = False
+    blueprint: rrb.Blueprint,
+    target: Path,
+    *,
+    timeline: str,
+    fields: TableFields,
+    columns: Sequence[str],
+    loop: bool = False,
+    application_id: str = APPLICATION_ID,
 ) -> PublishedColumns:
     """Write a Rerun 0.41 segment-table blueprint: the views plus the ``/table`` entities.
 
@@ -164,13 +174,14 @@ def save_table_blueprint(
         fields: Columns each layout shows by default; see ``TableFields``.
         columns: Every column of the segment table at publish time; see ``published_columns``.
         loop: Previews play from the start of ``timeline`` on their own (a short preview layer), instead of waiting paused.
+        application_id: The blueprint's application id (a published dataset's name).
 
     Returns:
         The columns the blueprint names, for a check against the table after publication (``unknown_table_columns``).
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     with atomic_write(target) as temp_path, RecordingStream._from_native(
-        bindings.new_blueprint(application_id=APPLICATION_ID, make_default=False, make_thread_default=False, default_enabled=True)
+        bindings.new_blueprint(application_id=application_id, make_default=False, make_thread_default=False, default_enabled=True)
     ) as stream:
         stream.save(str(temp_path))
         stream.set_time("blueprint", sequence=0)
@@ -204,9 +215,6 @@ def save_table_blueprint(
             ),
         )
     return published
-
-APPLICATION_ID: str = "dataforge"
-"""Rerun application id of every recording this package writes; one package, one app."""
 
 
 def should_skip(target: Path, *, force: bool) -> bool:

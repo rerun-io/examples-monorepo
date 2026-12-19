@@ -3710,6 +3710,23 @@ cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m golden \"$@\" || test $? -eq 5' _"
 depends-on = ["_somafit-build"]
 description = "Build somafit, then run dataforge's golden reference tests"
 
+# The GSI RoboCap-10k release job on Modal (dataforge.modal_jobs.gsi_release): the launcher runs in this env on the
+# dl-server, and the worker image installs the same env from this lock. modal is PyPI-only (conda-forge's `modal` is
+# another package); pip is on the image's PATH because Modal requires python and pip there.
+[feature.dataforge-modal]
+platforms = ["linux-64-cuda13", "linux-aarch64-cuda13"]
+
+[feature.dataforge-modal.dependencies]
+pip = "*"
+
+[feature.dataforge-modal.pypi-dependencies]
+modal = ">=1.1"
+
+[feature.dataforge-modal.tasks.dataforge-gsi-release]
+cmd = "python tools/apps/gsi_release.py"
+cwd = "packages/dataforge"
+description = "Write GSI RoboCap-10k's layers into the public bucket on Modal, one unit per worker call (--dry-run lists the pending units; needs the R2_PUBLIC_* keys of ~/.secrets.env)"
+
 [feature.dataforge.pypi-dependencies]
 dataforge = { path = "packages/dataforge", editable = true }
 # The arkitscenes dataset writes the layer contract in arkitscenes_download.paths; only the verbs' dataset registry imports
@@ -5428,7 +5445,20 @@ dataforge-soma-x-dev = { features = [
     "soma-runtime",
     "somafit",
     "dataforge-soma-x",
+    "dataforge-modal",
     "dev",
+    "ffmpeg",
+    "torchcodec",
+], solve-group = "dataforge-soma-x", no-default-feature = true }
+# dataforge-soma-x plus modal, in its solve group: the Modal workers run the converter at the versions a home run uses.
+dataforge-modal = { features = [
+    "common",
+    "dataforge",
+    "dataforge-cuda",
+    "soma-runtime",
+    "somafit",
+    "dataforge-soma-x",
+    "dataforge-modal",
     "ffmpeg",
     "torchcodec",
 ], solve-group = "dataforge-soma-x", no-default-feature = true }

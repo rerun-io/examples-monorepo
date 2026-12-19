@@ -134,6 +134,16 @@ def test_layer_files_takes_each_segments_current_version_in_one_listing(tmp_path
     assert [path for path in current if path.suffix == ".rrd"] == expected, "the same answer as current_version per segment"
 
 
+def test_layer_files_finds_a_dataset_whose_recording_ids_are_unscoped(tmp_path: Path) -> None:
+    """GSI's layers are named by GSI's own recording ids (``ep_<id>``), with no ``gsi-robocap__`` prefix."""
+    for relative in ("ep_a.rrd", "ep_b.rrd", "v1/ep_b.rrd", "v1/ep_c.dropped", "ep_c.rrd", "ds__x.rrd"):
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).touch()
+    assert paths.layer_files(tmp_path, "gsi-robocap") == [tmp_path / "ep_a.rrd", tmp_path / "v1/ep_b.rrd"]
+    assert paths.layer_files(tmp_path, "ds") == [tmp_path / "ds__x.rrd"]
+    assert paths.layer_files(tmp_path, "*") == [tmp_path / "ds__x.rrd", tmp_path / "ep_a.rrd", tmp_path / "v1/ep_b.rrd"]
+
+
 def test_a_dropped_layer_is_a_tombstone_registration_skips(tmp_path: Path) -> None:
     """A rebuild that no longer has a layer cannot delete the registered file: it marks the layer dropped in its version."""
     first: Path = tmp_path / "ds__a.rrd"

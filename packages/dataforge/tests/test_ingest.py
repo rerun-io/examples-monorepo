@@ -20,7 +20,7 @@ from dataforge import forkserver, paths
 from dataforge.apis import ingest_worker
 from dataforge.apis.ingest import PRELOAD, ByteBudget, Config, Pipeline, PipelineClosed, cli, publish
 from dataforge.conversion import start_worker
-from dataforge.datasets.gsi_robocap import GsiRobocapConfig
+from dataforge.datasets.gsi_robocap import GsiRobocapConfig, episode_identity
 from dataforge.datasets.gsi_robocap_source import DownloadedEpisode, ManifestRow
 from dataforge.identity import SequenceIdentity
 from dataforge.timing import ConvertRecord, IngestRecord, load_records
@@ -178,8 +178,8 @@ def test_each_episode_goes_through_alone_and_a_bad_one_fails_alone(tmp_path: Pat
         )  # fmt: skip
         failed: list[str] = pipeline.run(rows)
 
-    assert sorted(failed) == ["gsi-robocap__ep_noconvert", "gsi-robocap__ep_nodownload"]
-    recording: str = f"gsi-robocap__{EPISODE}"
+    assert sorted(failed) == ["ep_noconvert", "ep_nodownload"]
+    recording: str = EPISODE
     for layer in ("base", "pose", "projections", "actions", "hand_mesh"):
         assert (output / layer / f"{recording}.rrd").stat().st_mode & 0o777 == 0o644
     [batch] = registrar.batches
@@ -188,16 +188,16 @@ def test_each_episode_goes_through_alone_and_a_bad_one_fails_alone(tmp_path: Pat
     assert (registrar.blueprints, registrar.finished) == (1, [1]), "blueprints once, after the first batch; their check at the end"
     records: dict[str, IngestRecord] = {record.recording_id: record for record in load_records(output / "timing/ingest.jsonl", IngestRecord)}
     assert records[recording].error is None and set(records[recording].spans_s) == {"download", "convert", "publish", "fit", "register"}
-    assert (records["gsi-robocap__ep_nodownload"].failed_stage, records["gsi-robocap__ep_noconvert"].failed_stage) == ("download", "convert")
+    assert (records["ep_nodownload"].failed_stage, records["ep_noconvert"].failed_stage) == ("download", "convert")
     converts: list[ConvertRecord] = load_records(output / "timing/convert.jsonl", ConvertRecord)
-    assert sorted(record.recording_id for record in converts) == ["gsi-robocap__ep_noconvert", recording]
+    assert sorted(record.recording_id for record in converts) == ["ep_noconvert", recording]
     assert sorted(path for path in staging.rglob("*") if path.is_file()) == neighbours, "every raw episode and staged layer left RAM, nothing else"
     assert pipeline.budget.held == 0
 
 
 def test_an_episode_whose_layers_exist_is_not_downloaded_and_registers_as_it_is(tmp_path: Path) -> None:
     output: Path = tmp_path / "out"
-    identity: SequenceIdentity = SequenceIdentity("gsi-robocap", (EPISODE,))
+    identity: SequenceIdentity = episode_identity(EPISODE)
     for layer in ("base", "pose", "projections", "actions", "hand_mesh"):
         target: Path = paths.rrd_path(output, layer=layer, identity=identity)
         target.parent.mkdir(parents=True)
@@ -213,7 +213,7 @@ def test_an_episode_whose_layers_exist_is_not_downloaded_and_registers_as_it_is(
             clock=time.perf_counter,
         )  # fmt: skip
         assert pipeline.run([manifest_row(EPISODE, b"done")]) == []
-    assert registrar.batches[0]["hand_mesh"] == [output / "hand_mesh" / f"gsi-robocap__{EPISODE}.rrd"]
+    assert registrar.batches[0]["hand_mesh"] == [output / "hand_mesh" / f"{EPISODE}.rrd"]
 
 
 def test_a_rerun_fits_the_published_pose_and_converts_only_the_missing_layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -224,7 +224,7 @@ def test_a_rerun_fits_the_published_pose_and_converts_only_the_missing_layers(tm
     staging: Path = tmp_path / "staging"
     (staging / "raw").mkdir(parents=True)
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(output))
-    recording: str = f"gsi-robocap__{EPISODE}"
+    recording: str = EPISODE
     published_pose: Path = output / "pose" / f"{recording}.rrd"
     published_pose.parent.mkdir(parents=True)
     published_pose.write_bytes(b"the published pose, not what this converter would write")
@@ -256,7 +256,7 @@ def test_a_failed_first_blueprint_publication_fails_no_registered_episode(tmp_pa
     output: Path = tmp_path / "out"
     rows: list[ManifestRow] = []
     for episode in ("ep_a", "ep_b"):
-        identity: SequenceIdentity = SequenceIdentity("gsi-robocap", (episode,))
+        identity: SequenceIdentity = episode_identity(episode)
         for layer in ("base", "pose", "projections", "actions", "hand_mesh"):
             target: Path = paths.rrd_path(output, layer=layer, identity=identity)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -284,7 +284,7 @@ def test_fit_only_episodes_are_admitted_by_the_staging_budget(tmp_path: Path) ->
     output: Path = tmp_path / "out"
     rows: list[ManifestRow] = []
     for episode in ("ep_a", "ep_b", "ep_c"):
-        identity: SequenceIdentity = SequenceIdentity("gsi-robocap", (episode,))
+        identity: SequenceIdentity = episode_identity(episode)
         for layer in ("base", "pose", "projections", "actions"):
             target: Path = paths.rrd_path(output, layer=layer, identity=identity)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -310,13 +310,13 @@ def test_fit_only_episodes_are_admitted_by_the_staging_budget(tmp_path: Path) ->
         )  # fmt: skip
         assert pipeline.run(rows) == []
     assert running[1] == 1 and pipeline.budget.peak == 100, "one staged mesh at a time"
-    assert all((output / "hand_mesh" / f"gsi-robocap__{episode}.rrd").is_file() for episode in ("ep_a", "ep_b", "ep_c"))
+    assert all((output / "hand_mesh" / f"{episode}.rrd").is_file() for episode in ("ep_a", "ep_b", "ep_c"))
 
 
 def test_a_timing_record_that_cannot_be_written_fails_the_run_even_after_the_last_event(tmp_path: Path) -> None:
     """The episode's ingest.jsonl record is the last append, queued as its batch registers: its failure reaches ``run``."""
     output: Path = tmp_path / "out"
-    identity: SequenceIdentity = SequenceIdentity("gsi-robocap", (EPISODE,))
+    identity: SequenceIdentity = episode_identity(EPISODE)
     for layer in ("base", "pose", "projections", "actions", "hand_mesh"):
         target: Path = paths.rrd_path(output, layer=layer, identity=identity)
         target.parent.mkdir(parents=True)
@@ -466,12 +466,12 @@ def test_a_convert_worker_that_dies_fails_only_its_episode_and_the_next_episode_
         failed: list[str] = pipeline.run(rows)
         assert workers.restarts == 1
 
-    assert failed == [f"gsi-robocap__{CRASH}"]
+    assert failed == [CRASH]
     records: dict[str, IngestRecord] = {record.recording_id: record for record in load_records(output / "timing/ingest.jsonl", IngestRecord)}
-    crashed: IngestRecord = records[f"gsi-robocap__{CRASH}"]
+    crashed: IngestRecord = records[CRASH]
     assert crashed.failed_stage == "convert" and crashed.error is not None and crashed.error.startswith("BrokenProcessPool")
-    assert records[f"gsi-robocap__{EPISODE}"].error is None
+    assert records[EPISODE].error is None
     [batch] = registrar.batches
-    assert batch["hand_mesh"] == [output / "hand_mesh" / f"gsi-robocap__{EPISODE}.rrd"]
+    assert batch["hand_mesh"] == [output / "hand_mesh" / f"{EPISODE}.rrd"]
     assert [path for path in staging.rglob("*") if path.is_file()] == [], "the crashed episode's raw bytes left RAM too"
     assert pipeline.budget.held == 0

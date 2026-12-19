@@ -1,6 +1,7 @@
 """The ``preview`` layer: a short looping copy of a segment's table card, so catalog cards load fast (exoego:v2 §16).
 
-Everything lives under ``/preview`` on the timeline ``preview_time`` (same values as ``video_time``, only the window):
+Everything lives under ``/preview`` on the timeline ``preview_time`` (same values as the dataset's video clock, only the
+window; ``video_time``, or the clock a video pointer names, ``simplecv.catalog_video_reader.dataset_clock``):
   /preview/<path>              every entity the card's views select, the window's rows only, at its own path under
                                /preview (static rows stay static); transform frames named ``tf#/<path>`` are renamed
                                ``tf#/preview/<path>`` the same way, so the copies keep their hierarchy among themselves;
@@ -12,9 +13,10 @@ Everything lives under ``/preview`` on the timeline ``preview_time`` (same value
 
 The card is the dataset's own table card with every path moved under /preview and its 2D pane moved to the preview
 camera (``preview_card``), so the dataset supplies nothing but its card. The window is the whole segment up to
-WINDOW_S, else its middle WINDOW_S, on the segment's ``video_time`` range in the segment table. The segment is
+WINDOW_S, else its middle WINDOW_S, on the segment's range of that clock in the segment table. The segment is
 registered first: its video samples, from the keyframe before the window to its end, come from one windowed catalog
-query (``window_video``), so the read does not grow with the segment's length; the card's other entities come whole
+query (``window_video``) at the entity the camera's video pointer names, if it has one (``video_source``), so the read
+does not grow with the segment's length; the card's other entities come whole
 from the catalog's segment store. The file holds no
 RecordingInfo: a second one would collide with the base's when the catalog stacks layers.
 """
@@ -104,9 +106,9 @@ class PreviewResult:
     camera: PreviewCamera
     """The camera the video came from."""
     lo_ns: int
-    """Window start on ``video_time``, inclusive."""
+    """Window start on the dataset's video clock, inclusive."""
     hi_ns: int
-    """Window end on ``video_time``, exclusive."""
+    """Window end on the dataset's video clock, exclusive."""
     size: tuple[int, int]
     """Width and height of the preview video."""
     frames: int
@@ -472,18 +474,26 @@ def decimated_chunk(chunk: Chunk) -> Chunk:
 
 
 def copy_window(
-    chunk: Chunk, path: str, lo: int, hi: int, *, seed: int | None = None, points: ImageMap | None = None, pinhole: ImageMap | None = None
+    chunk: Chunk,
+    path: str,
+    lo: int,
+    hi: int,
+    *,
+    seed: int | None = None,
+    points: ImageMap | None = None,
+    pinhole: ImageMap | None = None,
+    clock: str = schema.TIMELINE,
 ) -> list[Chunk]:
-    """Re-path one chunk; temporal rows are cut to [lo, hi) and moved from ``video_time`` to ``preview_time``.
+    """Re-path one chunk; temporal rows are cut to [lo, hi) and moved from ``clock`` to ``preview_time``.
 
     ``seed`` is the time of the latest rows before ``lo`` (``window_seeds``); they are kept, at ``lo``, so state logged
     before the window (a pose set once) holds in the preview as it does in the source.
     """
     batch: pa.RecordBatch = chunk.to_record_batch()
     if not chunk.is_static:
-        if schema.TIMELINE not in chunk.timeline_names:
+        if clock not in chunk.timeline_names:
             return []
-        stamps: Int64[ndarray, "r"] = batch.column(schema.TIMELINE).cast(pa.int64()).to_numpy()
+        stamps: Int64[ndarray, "r"] = batch.column(clock).cast(pa.int64()).to_numpy()
         batch = batch.filter(pa.array(((stamps >= lo) | (stamps == seed)) & (stamps < hi)))
         if batch.num_rows == 0:
             return []
@@ -503,7 +513,7 @@ def copy_window(
     time_field: pa.Field = pa.field(
         schema.PREVIEW_TIMELINE, pa.duration("ns"), metadata={"rerun:kind": "index", "rerun:index_name": schema.PREVIEW_TIMELINE}
     )
-    times: pa.Array = pa.array(np.maximum(batch.column(schema.TIMELINE).cast(pa.int64()).to_numpy(), lo)).cast(pa.duration("ns"))
+    times: pa.Array = pa.array(np.maximum(batch.column(clock).cast(pa.int64()).to_numpy(), lo)).cast(pa.duration("ns"))
     out = pa.RecordBatch.from_arrays(
         [times, *(batch.column(i) for i in data)], schema=pa.schema([time_field, *(batch.schema.field(i) for i in data)], meta)
     )
@@ -516,13 +526,13 @@ def seed_key(chunk: Chunk) -> tuple[str, tuple[str, ...]]:
     return str(chunk.entity_path), tuple(sorted(f.name for f in fields if (f.metadata or {}).get(b"rerun:kind") == b"data"))
 
 
-def window_seeds(chunks: list[Chunk], lo: int) -> dict[tuple[str, tuple[str, ...]], int]:
-    """``seed_key`` -> time of its latest rows before ``lo``: the latest-at state the window starts from."""
+def window_seeds(chunks: list[Chunk], lo: int, clock: str = schema.TIMELINE) -> dict[tuple[str, tuple[str, ...]], int]:
+    """``seed_key`` -> time of its latest rows before ``lo`` on ``clock``: the latest-at state the window starts from."""
     seeds: dict[tuple[str, tuple[str, ...]], int] = {}
     for chunk in chunks:
-        if chunk.is_static or schema.TIMELINE not in chunk.timeline_names:
+        if chunk.is_static or clock not in chunk.timeline_names:
             continue
-        stamps: Int64[ndarray, "r"] = chunk.to_record_batch().column(schema.TIMELINE).cast(pa.int64()).to_numpy()
+        stamps: Int64[ndarray, "r"] = chunk.to_record_batch().column(clock).cast(pa.int64()).to_numpy()
         before: Int64[ndarray, "b"] = stamps[stamps < lo]
         if len(before):
             key: tuple[str, tuple[str, ...]] = seed_key(chunk)
@@ -530,10 +540,12 @@ def window_seeds(chunks: list[Chunk], lo: int) -> dict[tuple[str, tuple[str, ...
     return seeds
 
 
-def window_video(entry: DatasetEntry, segment: str, entity: str, codec: CatalogCodecName, lo: int, hi: int, *, lead_ns: int = LEAD_NS) -> CatalogVideo:
-    """The video's samples from the last keyframe at or before ``lo`` up to ``hi`` (exclusive), read from the catalog.
+def window_video(
+    entry: DatasetEntry, segment: str, entity: str, codec: CatalogCodecName, lo: int, hi: int, *, lead_ns: int = LEAD_NS, clock: str = schema.TIMELINE
+) -> CatalogVideo:
+    """The video's samples from the last keyframe at or before ``lo`` up to ``hi`` (exclusive) on ``clock``, read from the catalog.
 
-    The query filters the bare ``video_time`` index with literals of its own type, which the server pushes down to the
+    The query filters the bare ``clock`` index with literals of its own type, which the server pushes down to the
     chunks: it reads only the chunks that overlap ``[lo - lead_ns, hi)``, so a 4 h session costs what a 1 min one does.
     A lead without a keyframe is read again with no lower bound.
 
@@ -544,12 +556,12 @@ def window_video(entry: DatasetEntry, segment: str, entity: str, codec: CatalogC
 
     sample: str = f"{entity}:VideoStream:sample"
     keyframe: str = f"{entity}:VideoStream:is_keyframe"
-    reader = entry.filter_segments(segment).filter_contents([entity]).reader(index=schema.TIMELINE)
-    end: Expr = col(schema.TIMELINE) <= lit(pa.scalar(hi - 1, type=pa.duration("ns")))
-    for in_range in (time_window(schema.TIMELINE, pa.duration("ns"), lo - lead_ns, hi - 1), end):
-        table: pa.Table = reader.filter(in_range).select(schema.TIMELINE, sample, keyframe).to_arrow_table()
-        table = table.filter(table[sample].is_valid()).sort_by(schema.TIMELINE)
-        t_ns: Int64[ndarray, "n"] = table[schema.TIMELINE].cast(pa.int64()).to_numpy()
+    reader = entry.filter_segments(segment).filter_contents([entity]).reader(index=clock)
+    end: Expr = col(clock) <= lit(pa.scalar(hi - 1, type=pa.duration("ns")))
+    for in_range in (time_window(clock, pa.duration("ns"), lo - lead_ns, hi - 1), end):
+        table: pa.Table = reader.filter(in_range).select(clock, sample, keyframe).to_arrow_table()
+        table = table.filter(table[sample].is_valid()).sort_by(clock)
+        t_ns: Int64[ndarray, "n"] = table[clock].cast(pa.int64()).to_numpy()
         flags: list[bool] = catalog_keyframes(table[keyframe])
         before_lo: Int64[ndarray, "k"] = np.flatnonzero(np.asarray(flags) & (t_ns <= lo))
         if len(before_lo):
@@ -617,21 +629,32 @@ def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: I
 
 
 def build_preview(
-    entry: DatasetEntry, segment: str, span_ns: tuple[int, int], target: Path, card: rrb.Blueprint, camera: PreviewCamera | None = None
+    entry: DatasetEntry,
+    segment: str,
+    span_ns: tuple[int, int],
+    target: Path,
+    card: rrb.Blueprint,
+    camera: PreviewCamera | None = None,
+    *,
+    clock: str = schema.TIMELINE,
 ) -> PreviewResult:
     """Write the preview layer of one segment to the new file ``target``; it appears complete or not at all.
 
     Args:
         entry: The catalog dataset that holds the segment, every layer registered; everything is read from it.
         segment: The segment; it is also the recording id of the layer file.
-        span_ns: The segment's first and last ``video_time`` (its segment-table range); the window is its middle.
+        span_ns: The segment's first and last ``clock`` (its segment-table range); the window is its middle.
         target: New layer file; an existing one is refused.
         card: The dataset's table card (not yet moved under /preview); it decides what is copied.
         camera: The camera whose video the card plays; None chooses by ``segment_camera``.
+        clock: The dataset's video clock (``dataset_clock`` of ``video_time``): the window, the samples and the card's rows are on it.
 
     Raises:
         FileExistsError: If ``target`` exists.
+        ValueError: If the camera's video is on another clock than ``clock``.
     """
+    from simplecv.catalog_video_reader import VideoSource, video_source
+
     if target.exists() or target.is_symlink():
         raise FileExistsError(f"refusing to write {target}: it exists")
     # The segment store fetches only the chunks a filter keeps, through the server's chunk index (no file is scanned).
@@ -640,30 +663,35 @@ def build_preview(
     # Without a camera, every static (rig metadata, pinholes, each video's codec) chooses one; with one, its video's codec is enough.
     statics: list[Chunk] = store.stream().filter(content=None if camera is None else [f"+ {camera.video}"], is_static=True).to_chunks()
     camera = camera or segment_camera(statics)
+    source: VideoSource = video_source(entry.filter_segments(segment), camera.video)
+    if source.clock(schema.TIMELINE) != clock:
+        raise ValueError(f"{segment} {camera.video}: its video ({source.entity}) is on {source.clock(schema.TIMELINE)}, not {clock}")
+    if not any(str(chunk.entity_path) == source.entity for chunk in statics):  # a pointed video: its codec is a static of the stream it names
+        statics += store.stream().filter(content=[f"+ {source.entity}"], is_static=True).to_chunks()
     # The card's entities come from the store's schema (no payload is read), so only they and the camera's video are read:
     # a segment also holds layers no card draws (HO-Cap's depth video, masks and hand meshes: 3.2 GB per segment, the card 4 MB).
     # The stream has no time filter, so these entities come whole; only the video, by far the largest, is read for the window.
     entities: list[str] = [str(path) for path in store.schema().entity_paths()]
     selected: set[str] = card_entities(entity_placeholders(entities), card, camera)  # never the video: window_video reads it
-    source: list[Chunk] = store.stream().filter(content=[f"+ {path}" for path in sorted(selected)]).to_chunks()
+    card_chunks: list[Chunk] = store.stream().filter(content=[f"+ {path}" for path in sorted(selected)]).to_chunks()
     lo, hi = window(*span_ns)
     codecs: list[pa.Array] = [
         batch.column("VideoStream:codec")
-        for batch in (chunk.to_record_batch() for chunk in statics if str(chunk.entity_path) == camera.video)
+        for batch in (chunk.to_record_batch() for chunk in statics if str(chunk.entity_path) == source.entity)
         if "VideoStream:codec" in batch.schema.names
     ]
-    video: CatalogVideo = window_video(entry, segment, camera.video, catalog_codec(pa.chunked_array(codecs), camera.video), lo, hi)
+    video: CatalogVideo = window_video(entry, segment, source.entity, catalog_codec(pa.chunked_array(codecs), source.entity), lo, hi, clock=clock)
     chunks: list[Chunk] = []
     pinhole_rows: list[Chunk] = []
-    seeds: dict[tuple[str, tuple[str, ...]], int] = window_seeds(source, lo)
-    for chunk in source:
+    seeds: dict[tuple[str, tuple[str, ...]], int] = window_seeds(card_chunks, lo, clock)
+    for chunk in card_chunks:
         path: str = str(chunk.entity_path)
         if path == camera.pinhole:
             pinhole_rows.append(chunk)
         elif path.startswith(camera.pinhole + "/"):  # the pinhole's 2D children land on the preview pinhole, mapped below
             pinhole_rows.append(chunk)
             continue
-        chunks += copy_window(decimated_chunk(chunk), preview_path(path), lo, hi, seed=seeds.get(seed_key(chunk)))
+        chunks += copy_window(decimated_chunk(chunk), preview_path(path), lo, hi, seed=seeds.get(seed_key(chunk)), clock=clock)
     resolution: list[float] | None = next(
         (
             chunk.to_record_batch().column("Pinhole:resolution").flatten().flatten().to_numpy(zero_copy_only=False)[:2].tolist()
@@ -682,7 +710,7 @@ def build_preview(
         path = str(chunk.entity_path)
         destination: str = PINHOLE + path.removeprefix(camera.pinhole)
         mapped: dict[str, ImageMap] = {"pinhole": image} if path == camera.pinhole else {"points": image}
-        chunks += copy_window(chunk, destination, lo, hi, seed=seeds.get(seed_key(chunk)), **mapped)
+        chunks += copy_window(chunk, destination, lo, hi, seed=seeds.get(seed_key(chunk)), clock=clock, **mapped)
     chunks.append(
         Chunk.from_columns(
             CAMERA,
