@@ -1,18 +1,22 @@
 """Log ViewNeXt inputs, camera trajectories, rendered stills, and videos into Rerun."""
 
+import functools
+import importlib.util
 import re
 from pathlib import Path
+from types import ModuleType
 
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
 from jaxtyping import Float64, Int
 from numpy import ndarray
+from PIL import Image
 from serde.json import from_json
 from simplecv.rerun_log_utils import log_video
 
 from viewnext_rerun.records import CamerasPayload
-from viewnext_rerun.studio import Mode
+from viewnext_rerun.studio import Mode, space_dir
 
 IMAGE_PLANE_DISTANCE: float = 0.25
 """Visual frustum depth for logged pinhole cameras, metres."""
@@ -84,6 +88,25 @@ def image_media_type(blob: bytes) -> rr.components.MediaType:
     raise ValueError(f"neither PNG nor JPEG (first bytes {blob[:8]!r})")
 
 
+@functools.cache
+def _space_cameras() -> ModuleType:
+    """The Space's `viewnext/cameras.py` (numpy only), for the camera mapping the server renders with."""
+    spec = importlib.util.spec_from_file_location("viewnext_space_cameras", space_dir() / "viewnext" / "cameras.py")
+    assert spec is not None and spec.loader is not None
+    module: ModuleType = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def canvas_intrinsics(intrinsics_33: Float64[ndarray, "3 3"], width: int, height: int, canvas_wh: tuple[int, int]) -> Float64[ndarray, "3 3"]:
+    """`intrinsics_33` of a `width` x `height` path camera on the canvas the Space renders it at.
+
+    The Space cover-resizes and centre-crops the path camera to its canvas (`viewnext.cameras.cover_K`), so a 4:3
+    path at 1024x768 renders at 640x480 for 480p, and a 16:9 path at 1280x720 loses 10 px a side at 832x480.
+    """
+    return np.asarray(_space_cameras().cover_K(intrinsics_33, width, height, *canvas_wh), dtype=np.float64)
+
+
 def default_blueprint(mode: Mode) -> rrb.BlueprintLike:
     """Create the default 3D-scene + rendered-view layout for ViewNeXt runs.
 
@@ -144,16 +167,18 @@ def log_run(
             rr.log(f"{entity}/pinhole", rr.EncodedImage(contents=blob, media_type=image_media_type(blob)), static=True, recording=recording)
 
     target_c2ws: list[Float64[ndarray, "4 4"]] = [np.asarray(m, dtype=np.float64) for m in cameras.targets.path.c2w]
-    target_ks: list[Float64[ndarray, "3 3"]] = [np.asarray(k, dtype=np.float64) for k in cameras.targets.path.K]
-    width: int = cameras.targets.path.width
-    height: int = cameras.targets.path.height
+    path_ks: list[Float64[ndarray, "3 3"]] = [np.asarray(k, dtype=np.float64) for k in cameras.targets.path.K]
+    path_wh: tuple[int, int] = (cameras.targets.path.width, cameras.targets.path.height)
 
     if target_c2ws:
         positions: Float64[ndarray, "n 3"] = np.stack([pose[:3, 3] for pose in target_c2ws], axis=0)
         rr.log("world/trajectory", rr.LineStrips3D([positions], colors=[(255, 190, 90)]), static=True, recording=recording)
 
+    # The pinholes take the size of what the server rendered, not the studio's path size (`path_wh`).
     if mode == "video":
         video_path: Path = out_dir / "video.mp4"
+        video_info: rr.experimental.Mp4Info = rr.experimental.Mp4Reader(video_path).info()
+        canvas_wh: tuple[int, int] = (video_info.width, video_info.height)
         timestamps_ns: Int[ndarray, "num_frames"] = log_video(
             video_source=video_path,
             video_log_path=Path("world/target/pinhole/video"),
@@ -164,18 +189,22 @@ def log_run(
         for idx in range(frame_count):
             rr.set_time("video_time", duration=int(timestamps_ns[idx]) * 1e-9, recording=recording)
             rr.set_time("frame_index", sequence=idx, recording=recording)
-            log_camera_pose("world/target", target_c2ws[idx], target_ks[idx], width, height, static=False, recording=recording)
+            k_canvas: Float64[ndarray, "3 3"] = canvas_intrinsics(path_ks[idx], *path_wh, canvas_wh)
+            log_camera_pose("world/target", target_c2ws[idx], k_canvas, *canvas_wh, static=False, recording=recording)
         return frame_count
 
     view_paths: list[Path] = sorted(out_dir.glob("view-*.jpg"))
     count: int = min(len(view_paths), len(target_c2ws))
     for idx in range(count):
+        with Image.open(view_paths[idx]) as image:
+            view_wh: tuple[int, int] = image.size
+        k_view: Float64[ndarray, "3 3"] = canvas_intrinsics(path_ks[idx], *path_wh, view_wh)
         view: rr.EncodedImage = rr.EncodedImage(path=view_paths[idx])
         static_entity: str = f"world/targets/view_{idx:02d}"
-        log_camera_pose(static_entity, target_c2ws[idx], target_ks[idx], width, height, static=True, recording=recording)
+        log_camera_pose(static_entity, target_c2ws[idx], k_view, *view_wh, static=True, recording=recording)
         rr.log(f"{static_entity}/pinhole", view, static=True, recording=recording)
         rr.set_time("frame_index", sequence=idx, recording=recording)
-        log_camera_pose("world/target", target_c2ws[idx], target_ks[idx], width, height, static=False, recording=recording)
+        log_camera_pose("world/target", target_c2ws[idx], k_view, *view_wh, static=False, recording=recording)
         rr.log("world/target/pinhole", view, recording=recording)
     return count
 

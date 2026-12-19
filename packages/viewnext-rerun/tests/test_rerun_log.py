@@ -1,5 +1,6 @@
 """Tests for logging ViewNeXt camera trajectories, images, and videos to Rerun."""
 
+import io
 import json
 from pathlib import Path
 
@@ -8,11 +9,12 @@ import numpy as np
 import pytest
 import rerun as rr
 from PIL import Image
+from rerun.chunk import RrdReader
 
 from viewnext_rerun.rerun_log import default_blueprint, image_media_type, log_run, logged_views, make_pinhole
 
 
-def _write_cameras(out_dir: Path, count: int) -> None:
+def _write_cameras(out_dir: Path, count: int, *, path_wh: tuple[int, int] = (64, 64), path_k: list[list[float]] | None = None) -> None:
     eye: list[list[float]] = np.eye(4, dtype=float).tolist()
     k: list[list[float]] = [[320.0, 0.0, 32.0], [0.0, 320.0, 32.0], [0.0, 0.0, 1.0]]
     c2ws: list[list[list[float]]] = []
@@ -24,21 +26,20 @@ def _write_cameras(out_dir: Path, count: int) -> None:
         "convention": "OpenCV c2w",
         "fps": 24,
         "inputs": [{"image": "inputs/00.png", "name": "input0", "c2w": eye, "K": k, "width": 64, "height": 64}],
-        "targets": {"path": {"kind": "views", "width": 64, "height": 64, "c2w": c2ws, "K": [k] * count}},
+        "targets": {"path": {"kind": "views", "width": path_wh[0], "height": path_wh[1], "c2w": c2ws, "K": [path_k or k] * count}},
         "keyframes": [],
     }
     (out_dir / "cameras.json").write_text(json.dumps(payload))
     Image.new("RGB", (64, 64), (120, 80, 40)).save(out_dir / "input-00.jpg")
 
 
-def _write_mp4(path: Path, n_frames: int) -> None:
+def _write_mp4(path: Path, n_frames: int, wh: tuple[int, int] = (64, 64)) -> None:
     with av.open(str(path), mode="w") as container:
         stream = container.add_stream("libx264", rate=24)
-        stream.width = 64
-        stream.height = 64
+        stream.width, stream.height = wh
         stream.pix_fmt = "yuv420p"
         for i in range(n_frames):
-            arr = np.full((64, 64, 3), i * 20 % 255, dtype=np.uint8)
+            arr = np.full((wh[1], wh[0], 3), i * 20 % 255, dtype=np.uint8)
             for pkt in stream.encode(av.VideoFrame.from_ndarray(arr, format="rgb24")):
                 container.mux(pkt)
         for pkt in stream.encode():
@@ -88,3 +89,77 @@ def test_a_png_input_under_a_jpg_name_is_logged_as_png(tmp_path: Path) -> None:
     rec = rr.RecordingStream("viewnext-test-png", recording_id="png-1")
     rec.save(str(tmp_path / "png.rrd"))
     log_run(tmp_path, mode="image", recording=rec)
+
+
+def _target_pinholes(rrd: Path) -> dict[str, list[tuple[tuple[int, int], np.ndarray]]]:
+    """Every (resolution, K) row logged under a `/world/target*` entity of `rrd`, keyed by entity."""
+    rows: dict[str, list[tuple[tuple[int, int], np.ndarray]]] = {}
+    for chunk in RrdReader(rrd).stream():
+        if not chunk.entity_path.startswith("/world/target"):
+            continue
+        batch = chunk.to_record_batch()
+        if "Pinhole:resolution" not in batch.schema.names:
+            continue
+        for res, k in zip(batch.column("Pinhole:resolution").to_pylist(), batch.column("Pinhole:image_from_camera").to_pylist(), strict=True):
+            # Pinhole stores K column-major.
+            rows.setdefault(chunk.entity_path, []).append(((round(res[0][0]), round(res[0][1])), np.asarray(k[0], dtype=np.float64).reshape(3, 3).T))
+    return rows
+
+
+def _target_image_sizes(rrd: Path) -> dict[str, set[tuple[int, int]]]:
+    """The decoded size of every encoded image logged under a `/world/target*` entity of `rrd`."""
+    sizes: dict[str, set[tuple[int, int]]] = {}
+    for chunk in RrdReader(rrd).stream():
+        batch = chunk.to_record_batch()
+        if not chunk.entity_path.startswith("/world/target") or "EncodedImage:blob" not in batch.schema.names:
+            continue
+        for blob in batch.column("EncodedImage:blob").to_pylist():
+            sizes.setdefault(chunk.entity_path, set()).add(Image.open(io.BytesIO(bytes(blob[0]))).size)
+    return sizes
+
+
+@pytest.mark.parametrize(
+    ("path_wh", "path_k", "view_wh", "expected_k"),
+    [
+        # 4:3 at 480p: a plain 0.625 scale of the 1024x768 studio path.
+        ((1024, 768), [[942.5, 0.0, 512.0], [0.0, 942.5, 384.0], [0.0, 0.0, 1.0]], (640, 480), [[589.0625, 0.0, 320.0], [0.0, 589.0625, 240.0], [0.0, 0.0, 1.0]]),
+        # 16:9 at 480p: the 1280x720 path covers 853x480, then loses 10 px on the left (cover_K).
+        ((1280, 720), [[1000.0, 0.0, 640.0], [0.0, 1000.0, 360.0], [0.0, 0.0, 1.0]], (832, 480), [[666.40625, 0.0, 416.5], [0.0, 2000.0 / 3.0, 240.0], [0.0, 0.0, 1.0]]),
+    ],
+)
+def test_target_pinholes_take_the_rendered_view_size(
+    tmp_path: Path, path_wh: tuple[int, int], path_k: list[list[float]], view_wh: tuple[int, int], expected_k: list[list[float]]
+) -> None:
+    _write_cameras(tmp_path, 2, path_wh=path_wh, path_k=path_k)
+    for i in range(2):
+        Image.new("RGB", view_wh, (i * 50, 100, 150)).save(tmp_path / f"view-{i:02d}.jpg")
+    rec = rr.RecordingStream("viewnext-test-size", recording_id="size-1")
+    rrd_path = tmp_path / "size.rrd"
+    rec.save(str(rrd_path))
+    log_run(tmp_path, mode="image", recording=rec)
+    rec.disconnect()
+
+    pinholes = _target_pinholes(rrd_path)
+    images = _target_image_sizes(rrd_path)
+    assert set(pinholes) == {"/world/targets/view_00/pinhole", "/world/targets/view_01/pinhole", "/world/target/pinhole"}
+    for entity, rows in pinholes.items():
+        assert images[entity] == {view_wh}, entity
+        for resolution, k in rows:
+            assert resolution == view_wh, entity
+            np.testing.assert_allclose(k, expected_k, rtol=1e-6)
+
+
+def test_video_target_pinhole_takes_the_video_frame_size(tmp_path: Path) -> None:
+    _write_cameras(tmp_path, 3, path_wh=(128, 96), path_k=[[100.0, 0.0, 64.0], [0.0, 100.0, 48.0], [0.0, 0.0, 1.0]])
+    _write_mp4(tmp_path / "video.mp4", 3, wh=(64, 48))
+    rec = rr.RecordingStream("viewnext-test-vid-size", recording_id="vid-size-1")
+    rrd_path = tmp_path / "vid_size.rrd"
+    rec.save(str(rrd_path))
+    log_run(tmp_path, mode="video", recording=rec)
+    rec.disconnect()
+
+    rows = _target_pinholes(rrd_path)["/world/target/pinhole"]
+    assert len(rows) == 3
+    for resolution, k in rows:
+        assert resolution == (64, 48)
+        np.testing.assert_allclose(k, [[50.0, 0.0, 32.0], [0.0, 50.0, 24.0], [0.0, 0.0, 1.0]])
