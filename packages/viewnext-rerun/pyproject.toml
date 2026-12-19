@@ -1,0 +1,39 @@
+[project]
+name = "viewnext-rerun"
+version = "0.1.0"
+description = "Generate novel views with ViewNeXt and inspect them in Rerun"
+requires-python = ">=3.12"
+dependencies = ["simplecv"]
+
+[tool.uv.sources]
+simplecv = { path = "../simplecv", editable = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/viewnext_rerun", "src/spaces"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+beartype_packages = ["viewnext_rerun", "spaces"]
+markers = [
+    "integration: needs a GPU, downloaded asset, model, server, device or network",
+    "golden: compares results with stored reference data or viewer pixels",
+]
+addopts = "-m 'not integration and not golden'"
+filterwarnings = ["error::pytest_beartype.roar.PytestBeartypeOptionPackagesWarning"]
+
+[tool.ruff]
+line-length = 150
+
+[tool.ruff.lint]
+select = ["E", "F", "UP", "B", "SIM", "I"]
+ignore = ["E501", "F722", "F821", "UP037", "UP040"]
+
+[tool.vulture]
+paths = ["src/viewnext_rerun", "src/spaces", "tools", "tests"]
+exclude = ["*/.pixi/*", "*/__pycache__/*"]
+min_confidence = 80
+ignore_names = ["pytestmark"]

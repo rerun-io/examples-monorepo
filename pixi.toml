@@ -4835,6 +4835,53 @@ onnx = "*"
 viewnext-src-check = { cmd = "python -c \"import os, pathlib, diffsynth, inference, mapanything, uniception; share = pathlib.Path(os.environ['CONDA_PREFIX'], 'share'); assert (share / 'dinov2' / 'hubconf.py').is_file(); assert (share / 'viewnext-space' / 'app.py').is_file(); print('viewnext-src ok')\"", description = "Import the ViewNeXt upstream packages and check the DINOv2 and Space trees are installed" }
 
 # ═══════════════════════════════════════════════════════════════════════════
+# viewnext-rerun: ViewNeXt novel-view synthesis streamed into Rerun
+# ═══════════════════════════════════════════════════════════════════════════
+# The upstream sources and their imports are the `viewnext-src` feature; this feature adds the package and its own libraries.
+[feature.viewnext-rerun]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.viewnext-rerun.dependencies]
+tyro = ">=0.9.1,<0.10"
+rich = "*"
+pyserde = ">=0.31.2"
+tomli-w = ">=1.2,<2"
+orjson = ">=3.11,<4"
+# simplecv requires hf-transfer; the conda build keeps it off PyPI.
+hf-transfer = "*"
+jaxtyping = "*"
+httpx = "*"
+torchmetrics = "*"
+
+[feature.viewnext-rerun.target.linux-64.dependencies]
+sageattention = { version = "==2.2.0.d1a57a5", build = "py312_torch212_cuda130_*", channel = "https://prefix.dev/ai-demos" }
+
+[feature.viewnext-rerun.pypi-dependencies]
+simplecv = { path = "packages/simplecv", editable = true }
+viewnext-rerun = { path = "packages/viewnext-rerun", editable = true }
+
+[feature.viewnext-rerun.activation.env]
+PACKAGE_DIR = "packages/viewnext-rerun"
+VIEWNEXT_MODELS = "${VIEWNEXT_MODELS:-$PIXI_PROJECT_ROOT/packages/viewnext-rerun/data/models}"
+VIEWNEXT_DATA = "${VIEWNEXT_DATA:-$PIXI_PROJECT_ROOT/packages/viewnext-rerun/data/outputs}"
+DIFFSYNTH_SKIP_DOWNLOAD = "True"
+DIFFSYNTH_ATTENTION_IMPLEMENTATION = "torch"
+HF_HUB_DISABLE_TELEMETRY = "1"
+USE_HUB_KERNELS = "NO"
+
+[feature.viewnext-rerun.tasks]
+_viewnext-download = { cmd = "python tools/download.py", cwd = "packages/viewnext-rerun" }
+# huggingface_hub reads HF_HUB_OFFLINE when it is imported, so the variable has to be set before Python starts.
+# It is on the serve task only: the download task before it needs the network.
+viewnext-serve = { cmd = "python tools/apps/serve.py", cwd = "packages/viewnext-rerun", env = { HF_HUB_OFFLINE = "1" }, depends-on = ["_viewnext-download"] }
+viewnext-start = { cmd = "python tools/apps/launch.py start", cwd = "packages/viewnext-rerun", depends-on = ["_viewnext-download"] }
+viewnext-tailnet = { cmd = "python tools/apps/launch.py tailnet", cwd = "packages/viewnext-rerun" }
+viewnext-status = { cmd = "python tools/apps/launch.py status", cwd = "packages/viewnext-rerun" }
+viewnext-stop = { cmd = "python tools/apps/launch.py stop", cwd = "packages/viewnext-rerun" }
+viewnext-run = { cmd = "python tools/demos/run.py", cwd = "packages/viewnext-rerun" }
+viewnext-compare = { cmd = "python tools/demos/compare.py", cwd = "packages/viewnext-rerun" }
+
+# ═══════════════════════════════════════════════════════════════════════════
 # Environments
 # ═══════════════════════════════════════════════════════════════════════════
 [environments]
@@ -5346,6 +5393,8 @@ fdanyone-rerun-dev = { features = [
 ], solve-group = "fdanyone-rerun", no-default-feature = true }
 # Only the upstream sources; packages/viewnext-rerun's environments share its solve group.
 viewnext-src = { features = ["rerun-prerelease", "cuda", "viewnext-src", "torchcodec", "ffmpeg"], solve-group = "viewnext-rerun", no-default-feature = true }
+viewnext-rerun = { features = ["rerun-prerelease", "cuda", "viewnext-src", "viewnext-rerun", "torchcodec", "ffmpeg"], solve-group = "viewnext-rerun", no-default-feature = true }
+viewnext-rerun-dev = { features = ["rerun-prerelease", "cuda", "viewnext-src", "viewnext-rerun", "torchcodec", "dev", "ffmpeg"], solve-group = "viewnext-rerun", no-default-feature = true }
 # The one dataforge env (and its dev twin) is the CUDA one; there is no CPU-only dataforge env.
 dataforge = { features = [
     "common",
