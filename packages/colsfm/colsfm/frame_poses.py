@@ -8,7 +8,8 @@ other input rig frame keeps its start pose, re-anchored on its optimised neighbo
     T_f_right = T_R_opt * T_R_raw^-1 * T_f_raw
     T_f       = interpolate(T_f_left, T_f_right, alpha),  alpha = (t_f - t_L) / (t_R - t_L)
 
-with the translation interpolated linearly and the rotation by slerp. A frame before the first or after the last
+with the translation interpolated linearly and the rotation by slerp, after the raw poses are scaled to the optimised
+keyframes (a rig without a baseline maps at a free scale). A frame before the first or after the last
 keyframe takes the one correction it has; a keyframe keeps its optimised pose exactly. The raw poses are the start
 trajectory's (`world_T_vehicle` of the input collection), so the correction carries whatever the mapping changed,
 the refined extrinsics included.
@@ -32,6 +33,7 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from colsfm.frames_meta import FramesMeta, KeyframeMeta, RigFrame
 from colsfm.geometry import interpolate_poses, rigid3d_from_matrix
+from colsfm.rigid_fit import align_rigid
 
 
 def _matrix(pose: pycolmap.Rigid3d) -> Float64[ndarray, "4 4"]:
@@ -49,7 +51,9 @@ def reanchor(
 ) -> Float64[ndarray, "m 4 4"]:
     """The prior at ``query_t`` re-anchored on the optimised poses at ``anchor_t`` (module docstring, RootSLAM's rule).
 
-    Each anchor's world-frame correction ``opt * prior^-1`` is applied to the prior at the query, and the two corrected
+    The prior is first scaled to the anchors (the similarity fit's scale over the anchors, 1 with fewer than three), so a
+    map at another scale than its prior keeps the prior's steps in proportion. Each anchor's world-frame correction
+    ``opt * prior^-1`` is then applied to the prior at the query, and the two corrected
     poses of the anchors around it are blended (translation linearly, rotation by slerp) at the query's place between
     them; a query outside the anchors takes the nearest one's correction. A query at an anchor gets its pose exactly.
 
@@ -63,8 +67,15 @@ def reanchor(
     Returns:
         One pose per query.
     """
-    corrections: Float64[ndarray, "k 4 4"] = world_T_anchor @ np.linalg.inv(interpolate_poses(prior_t, world_T_prior, anchor_t))
+    prior_at_anchors: Float64[ndarray, "k 4 4"] = interpolate_poses(prior_t, world_T_prior, anchor_t)
     prior: Float64[ndarray, "m 4 4"] = interpolate_poses(prior_t, world_T_prior, query_t)
+    # A rigid correction carries the prior's steps between anchors at the prior's own scale. Bundle adjustment of a
+    # rig without a baseline (the cube faces share one centre) leaves the map's scale free, so first bring the prior
+    # to the anchors' scale; otherwise every re-anchored step is off by the scale ratio.
+    scale: float = align_rigid(prior_at_anchors[:, :3, 3], world_T_anchor[:, :3, 3], estimate_scale=True).scale if len(anchor_t) >= 3 else 1.0
+    prior_at_anchors[:, :3, 3] *= scale
+    prior[:, :3, 3] *= scale
+    corrections: Float64[ndarray, "k 4 4"] = world_T_anchor @ np.linalg.inv(prior_at_anchors)
     left: Int64[ndarray, " m"] = np.clip(np.searchsorted(anchor_t, query_t, side="right") - 1, 0, len(anchor_t) - 1)
     right: Int64[ndarray, " m"] = np.clip(left + 1, 0, len(anchor_t) - 1)
     span: Float64[ndarray, " m"] = (anchor_t[right] - anchor_t[left]).astype(np.float64)
