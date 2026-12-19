@@ -1,0 +1,177 @@
+"""Log ViewNeXt inputs, camera trajectories, rendered stills, and videos into Rerun."""
+
+from pathlib import Path
+
+import numpy as np
+import rerun as rr
+import rerun.blueprint as rrb
+from jaxtyping import Float64, Int, UInt8
+from numpy import ndarray
+from PIL import Image
+from serde.json import from_json
+from simplecv.rerun_log_utils import log_video
+
+from viewnext_rerun.records import CamerasPayload
+from viewnext_rerun.studio import Mode
+
+IMAGE_PLANE_DISTANCE: float = 0.25
+"""Visual frustum depth for logged pinhole cameras, metres."""
+
+
+def make_pinhole(
+    intrinsics_33: Float64[ndarray, "3 3"],
+    width: int,
+    height: int,
+    *,
+    image_plane_distance: float = IMAGE_PLANE_DISTANCE,
+) -> rr.Pinhole:
+    """Build a Rerun pinhole archetype from a 3x3 pixel intrinsics matrix.
+
+    Args:
+        intrinsics_33: Camera intrinsics matrix with shape ``(3, 3)``.
+        width: Image width in pixels.
+        height: Image height in pixels.
+        image_plane_distance: Frustum plane depth in metres.
+
+    Returns:
+        Configured ``rr.Pinhole`` archetype.
+    """
+    focal_xy: tuple[float, float] = (float(intrinsics_33[0, 0]), float(intrinsics_33[1, 1]))
+    principal_xy: tuple[float, float] = (float(intrinsics_33[0, 2]), float(intrinsics_33[1, 2]))
+    return rr.Pinhole(
+        focal_length=focal_xy,
+        principal_point=principal_xy,
+        width=width,
+        height=height,
+        image_plane_distance=image_plane_distance,
+        camera_xyz=rr.ViewCoordinates.RDF,
+    )
+
+
+def log_camera_pose(
+    entity_path: str,
+    world_T_cam: Float64[ndarray, "4 4"],
+    intrinsics_33: Float64[ndarray, "3 3"],
+    width: int,
+    height: int,
+    *,
+    static: bool,
+    recording: rr.RecordingStream | None = None,
+) -> None:
+    """Log camera extrinsics (world_T_cam) and pinhole intrinsics at ``entity_path``.
+
+    Args:
+        entity_path: Rerun entity path for the camera transform.
+        world_T_cam: OpenCV camera-to-world 4x4 transform matrix.
+        intrinsics_33: Pixel intrinsics 3x3 matrix.
+        width: Image width in pixels.
+        height: Image height in pixels.
+        static: Whether the transform and intrinsics are static across timelines.
+        recording: Target Rerun recording stream.
+    """
+    rotation: Float64[ndarray, "3 3"] = world_T_cam[:3, :3]
+    translation: Float64[ndarray, "3"] = world_T_cam[:3, 3]
+    rr.log(entity_path, rr.Transform3D(translation=translation, mat3x3=rotation), static=static, recording=recording)
+    rr.log(f"{entity_path}/pinhole", make_pinhole(intrinsics_33, width, height), static=static, recording=recording)
+
+
+def _read_rgb(path: Path) -> UInt8[ndarray, "h w 3"]:
+    with Image.open(path) as img:
+        return np.asarray(img.convert("RGB"), dtype=np.uint8)
+
+
+def default_blueprint(mode: Mode) -> rrb.BlueprintLike:
+    """Create the default 3D-scene + rendered-view layout for ViewNeXt runs.
+
+    Args:
+        mode: Render mode (``image`` or ``video``).
+
+    Returns:
+        Rerun blueprint pairing the 3D camera frustums with the rendered target view.
+    """
+    target_origin: str = "/world/target/pinhole/video" if mode == "video" else "/world/target/pinhole"
+    return rrb.Blueprint(
+        rrb.Horizontal(
+            rrb.Spatial3DView(origin="/world", name="3D Scene"),
+            rrb.Spatial2DView(origin=target_origin, name="Rendered View"),
+            column_shares=[1, 1],
+        ),
+        rrb.TimePanel(state="collapsed"),
+        rrb.SelectionPanel(state="collapsed"),
+    )
+
+
+def log_run(
+    out_dir: Path,
+    *,
+    mode: Mode,
+    prompt: str | None = None,
+    recording: rr.RecordingStream | None = None,
+    send_blueprint: bool = True,
+) -> int:
+    """Log inputs, camera trajectory, prompt, and rendered stills/video from ``out_dir`` to Rerun.
+
+    Args:
+        out_dir: Directory containing ``cameras.json``, ``input-*.jpg``, and ``view-*.jpg`` or ``video.mp4``.
+        mode: Render mode (``image`` or ``video``).
+        prompt: Optional scene prompt or generated caption to log under ``/prompt``.
+        recording: Target Rerun recording stream (uses active thread/global recording if ``None``).
+        send_blueprint: Whether to attach :func:`default_blueprint` to the recording.
+
+    Returns:
+        Number of rendered frames or stills logged.
+    """
+    cameras: CamerasPayload = from_json(CamerasPayload, (out_dir / "cameras.json").read_text())
+    if send_blueprint:
+        rr.send_blueprint(default_blueprint(mode), recording=recording)
+    rr.log("world", rr.ViewCoordinates.RDF, static=True, recording=recording)
+
+    if prompt:
+        rr.log("prompt", rr.TextDocument(prompt), static=True, recording=recording)
+
+    for idx, inp in enumerate(cameras.inputs):
+        world_T_cam: Float64[ndarray, "4 4"] = np.asarray(inp.c2w, dtype=np.float64)
+        k_mat: Float64[ndarray, "3 3"] = np.asarray(inp.K, dtype=np.float64)
+        entity: str = f"world/inputs/cam_{idx:02d}"
+        log_camera_pose(entity, world_T_cam, k_mat, inp.width, inp.height, static=True, recording=recording)
+        input_path: Path = out_dir / f"input-{idx:02d}.jpg"
+        if input_path.is_file():
+            rgb: UInt8[ndarray, "h w 3"] = _read_rgb(input_path)
+            rr.log(f"{entity}/pinhole", rr.Image(rgb, color_model="RGB").compress(jpeg_quality=90), static=True, recording=recording)
+
+    target_c2ws: list[Float64[ndarray, "4 4"]] = [np.asarray(m, dtype=np.float64) for m in cameras.targets.path.c2w]
+    target_ks: list[Float64[ndarray, "3 3"]] = [np.asarray(k, dtype=np.float64) for k in cameras.targets.path.K]
+    width: int = cameras.targets.path.width
+    height: int = cameras.targets.path.height
+
+    if target_c2ws:
+        positions: Float64[ndarray, "n 3"] = np.stack([pose[:3, 3] for pose in target_c2ws], axis=0)
+        rr.log("world/trajectory", rr.LineStrips3D([positions], colors=[(255, 190, 90)]), static=True, recording=recording)
+
+    if mode == "video":
+        video_path: Path = out_dir / "video.mp4"
+        timestamps_ns: Int[ndarray, "num_frames"] = log_video(
+            video_source=video_path,
+            video_log_path=Path("world/target/pinhole/video"),
+            timeline="video_time",
+            recording=recording,
+        )
+        frame_count: int = min(len(timestamps_ns), len(target_c2ws))
+        for idx in range(frame_count):
+            rr.set_time("video_time", duration=int(timestamps_ns[idx]) * 1e-9, recording=recording)
+            rr.set_time("frame_index", sequence=idx, recording=recording)
+            log_camera_pose("world/target", target_c2ws[idx], target_ks[idx], width, height, static=False, recording=recording)
+        return frame_count
+
+    view_paths: list[Path] = sorted(out_dir.glob("view-*.jpg"))
+    count: int = min(len(view_paths), len(target_c2ws))
+    for idx in range(count):
+        rgb = _read_rgb(view_paths[idx])
+        compressed: rr.EncodedImage | rr.Image = rr.Image(rgb, color_model="RGB").compress(jpeg_quality=92)
+        static_entity: str = f"world/targets/view_{idx:02d}"
+        log_camera_pose(static_entity, target_c2ws[idx], target_ks[idx], width, height, static=True, recording=recording)
+        rr.log(f"{static_entity}/pinhole", compressed, static=True, recording=recording)
+        rr.set_time("frame_index", sequence=idx, recording=recording)
+        log_camera_pose("world/target", target_c2ws[idx], target_ks[idx], width, height, static=False, recording=recording)
+        rr.log("world/target/pinhole", compressed, recording=recording)
+    return count
