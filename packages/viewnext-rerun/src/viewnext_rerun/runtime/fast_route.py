@@ -18,8 +18,7 @@ from viewnext_rerun.kernels.derived_cache import cache_key, load_quantized_dit, 
 from viewnext_rerun.kernels.fast_vae import VaeAttentionMode, decode_image_latents_batched, install_fast_vae
 from viewnext_rerun.kernels.quant_blackwell import QuantFormat, quantize_linear
 from viewnext_rerun.kernels.step_cache import install_step_cache
-from viewnext_rerun.runtime.adaln import reduce_adaln
-from viewnext_rerun.runtime.memory import GIB, HostSwap, MemoryManager, PartialHostSwap, Swappable, module_bytes, slot_tensor, tensor_slots
+from viewnext_rerun.runtime.memory import GIB, HostSwap, MemoryManager, PartialHostSwap, Swappable, slot_tensor, tensor_slots
 
 FastRouteName: TypeAlias = Literal["bf16-fast"]
 FAST_ROUTES: tuple[FastRouteName, ...] = get_args(FastRouteName)
@@ -125,8 +124,13 @@ def patch_batched_image_decode(max_batch: int = 24, *, tile_overlap: int | None 
         if len(c2w) - len(images) <= 1:
             return orig_generate(self, images, c2w, intrinsics, **kwargs)
         captured, ckw = [], {}
+        def _capture(_v: Any, lat: Any, **vk: Any) -> Any:
+            captured.append(lat)
+            ckw.update(vk)
+            return lat
+
         orig_dec, orig_img = nvs_mod.decode_image_latent, self.pipe.vae_output_to_image
-        nvs_mod.decode_image_latent, self.pipe.vae_output_to_image = (lambda _v, lat, **vk: (captured.append(lat), ckw.update(vk), lat)[-1]), (lambda px, **_kw: px)  # pyrefly: ignore[bad-assignment]
+        nvs_mod.decode_image_latent, self.pipe.vae_output_to_image = _capture, (lambda px, **_kw: px)  # pyrefly: ignore[bad-assignment]
         try:
             raw = orig_generate(self, images, c2w, intrinsics, **kwargs)
         finally:
@@ -148,25 +152,12 @@ def patch_batched_image_decode(max_batch: int = 24, *, tile_overlap: int | None 
 
 
 def place_fast(nvs: Any, cfg: FastConfig, device: torch.device, log: Callable[[str], None] = print, *, offload_budget_bytes: int | None = None) -> dict[str, Any]:
-    from viewnext_rerun.runtime.placement import OFFLOAD_BUDGET_BYTES, BlockStreamer, HostCopy, _move_non_block, plan_streaming
+    from viewnext_rerun.runtime.placement import OFFLOAD_BUDGET_BYTES, HostCopy, attach_vae_host_copy, place_dit_and_children
 
-    started, pipe, dit = time.perf_counter(), nvs.pipe, nvs.pipe.dit
-    adaln = reduce_adaln(dit)
+    started, pipe = time.perf_counter(), nvs.pipe
+    budget: int = offload_budget_bytes if offload_budget_bytes is not None else (OFFLOAD_BUDGET_BYTES + GIB)
+    adaln, plan, streamer = place_dit_and_children(nvs, device, budget)
     log(f"fast_route[{cfg.route}]: AdaLN rank {adaln.rank} (err {adaln.error:.1e}), -{adaln.freed_bytes / GIB:.1f} GiB")
-    _move_non_block(dit, device)
-    streamer: BlockStreamer | None = None
-    other = module_bytes(dit) - sum(module_bytes(b) for b in dit.blocks)
-    plan = plan_streaming(len(dit.blocks), module_bytes(dit.blocks[-1]), other, int(offload_budget_bytes if offload_budget_bytes is not None else (OFFLOAD_BUDGET_BYTES + GIB)))
-    for idx in plan.resident:
-        dit.blocks[idx].to(device)
-    if plan.streamed:
-        streamer = BlockStreamer(dit.blocks, plan.streamed, device)
-    for name, child in pipe.named_children():
-        if name not in ("dit", "video_vae"):
-            child.to(device)
-    for name, child in nvs.named_children():
-        if name != "pipe":
-            child.to(device)
     vae, vae_q_count = pipe.video_vae, 0
     # The key carries the checkpoint's path, mtime and size: a changed VAE must not load the old quantized decoder.
     vae_key = cache_key(f"vae_dec:{cfg.vae_quant}", Path(os.environ["H3_ROOT"]) / VAE_CHECKPOINT, {"vae_quant": cfg.vae_quant, "edge": 0}, None) if cfg.cache_dir else None
@@ -183,10 +174,9 @@ def place_fast(nvs: Any, cfg: FastConfig, device: torch.device, log: Callable[[s
     if cfg.vae_resident:
         pipe.load_models_to_device = lambda _names: None
     else:
-        vae_host, orig_load = HostCopy(vae, device), pipe.load_models_to_device
-        pipe.load_models_to_device = lambda names: (vae_host.onload() if "video_vae" in names else (vae_host.offload(), torch.cuda.empty_cache()), orig_load(names))[-1]
+        vae_host = attach_vae_host_copy(pipe, vae, device)
     torch.cuda.empty_cache()
-    summary = {"route": cfg.route, "adaln_rank": adaln.rank, "resident_blocks": len(plan.resident), "streamed_blocks": len(plan.streamed), "dit_weight_gib": round(plan.gpu_bytes / GIB, 2), "vae_quant": cfg.vae_quant, "vae_quant_linears": vae_q_count, "vae_resident": cfg.vae_resident, "vae_attention": cfg.vae_attention, "gpu_allocated_gib": round(torch.cuda.memory_allocated(device) / GIB, 2), "place_s": round(time.perf_counter() - started, 1)}
+    summary = {"route": cfg.route, "adaln_rank": adaln.rank, "adaln_error": adaln.error, "resident_blocks": len(plan.resident), "streamed_blocks": len(plan.streamed), "dit_weight_bytes": plan.gpu_bytes, "dit_weight_gib": round(plan.gpu_bytes / GIB, 2), "vae_quant": cfg.vae_quant, "vae_quant_linears": vae_q_count, "vae_resident": cfg.vae_resident, "vae_attention": cfg.vae_attention, "gpu_allocated_gib": round(torch.cuda.memory_allocated(device) / GIB, 2), "place_s": round(time.perf_counter() - started, 1)}
     log(f"fast_route[{cfg.route}]: {summary}")
     return {"summary": summary, "vae_host": vae_host, "streamer": streamer, "config": cfg}
 
@@ -256,4 +246,4 @@ def adapt_fast_caption(app: Any, models: Path, memory: MemoryManager, cfg: FastC
     if cfg.preload_caption:
         cap.ensure_loaded()
         enc.ensure_loaded()
-    app._embedding = LocalTextEncoder(memory=memory, caption=lambda imgs: cap(imgs), encode=lambda txt: enc(txt), cache_get=app._cache_get, cache_put=app._cache_put, fallback=(app.EMBEDDINGS["scene"], app.DEFAULT_PROMPT), caption_view=app._caption_view, encode_beside_dit=True)
+    app._embedding = LocalTextEncoder(memory=memory, caption=cap, encode=enc, cache_get=app._cache_get, cache_put=app._cache_put, fallback=(app.EMBEDDINGS["scene"], app.DEFAULT_PROMPT), caption_view=app._caption_view, encode_beside_dit=True)

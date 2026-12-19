@@ -4,23 +4,22 @@ import os
 from typing import Literal, TypeAlias, get_args
 
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 AttentionChoice: TypeAlias = Literal["sdpa", "cudnn"]
 ATTENTIONS: tuple[AttentionChoice, ...] = get_args(AttentionChoice)
 UPSTREAM_ATTENTION: str = "flash (upstream default)"
+_SDPA_BACKENDS: list[SDPBackend] = [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]
+_CUDNN_BACKENDS: list[SDPBackend] = [SDPBackend.CUDNN_ATTENTION, *_SDPA_BACKENDS]
 
 
 def sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> torch.Tensor:
-    from torch.nn.attention import SDPBackend, sdpa_kernel
-
-    with sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]):
+    with sdpa_kernel(_SDPA_BACKENDS):
         return torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=scale)
 
 
 def cudnn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> torch.Tensor:
-    from torch.nn.attention import SDPBackend, sdpa_kernel
-
-    with sdpa_kernel([SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]):
+    with sdpa_kernel(_CUDNN_BACKENDS):
         return torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=scale)
 
 

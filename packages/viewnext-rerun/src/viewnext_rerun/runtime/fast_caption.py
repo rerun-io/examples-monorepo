@@ -13,7 +13,7 @@ import torch.nn as nn
 from PIL import Image
 from safetensors import safe_open
 
-from viewnext_rerun.runtime.memory import HostSwap, empty_cache, point_slots, slot_tensor, tensor_slots
+from viewnext_rerun.runtime.memory import GIB, HostSwap, empty_cache, module_bytes, pin_slots, point_slots, tensor_slots
 
 
 def load_ref2va_text_layers_only(ref2va_root: Path, *, num_layers: int = 50) -> tuple[Any, Any]:
@@ -75,10 +75,8 @@ class FastRef2VAEncoder:
             self._layout, self._host = [], []
             for layer in layers:
                 slots = tensor_slots(layer)
-                pinned = [slot_tensor(o, n, p).detach().to("cpu").pin_memory() for o, n, p in slots]
-                point_slots(slots, pinned)
                 self._layout.append(slots)
-                self._host.append(pinned)
+                self._host.append(pin_slots(slots))
             self._encoder, self._processor = encoder, processor
             print(f"fast_caption: Ref2VA (bf16, pinned-ephemeral, 50 layers) ready in {time.perf_counter() - t0:.1f} s", flush=True)
 
@@ -182,8 +180,10 @@ class FastGemmaCaptioner:
                         setattr(inner, attr, None)
             if self.keep_resident:
                 free_bytes, _ = torch.cuda.mem_get_info(self.device)
-                need = sum(t.numel() * t.element_size() for t in [*model.parameters(), *model.buffers()])
-                model.to(self.device) if need + 3 * (2**30) <= free_bytes else setattr(self, "keep_resident", False)
+                if module_bytes(model) + 3 * GIB <= free_bytes:
+                    model.to(self.device)
+                else:
+                    self.keep_resident = False
             swap: HostSwap | None = None
             if not self.keep_resident:
                 table: tuple[nn.Module, ...] = (keep_per_layer_embeddings_on_cpu(model, self.device),) if self.cpu_per_layer_table else ()

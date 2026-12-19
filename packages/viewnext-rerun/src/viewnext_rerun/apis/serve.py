@@ -10,6 +10,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from viewnext_rerun.download import models_dir
 from viewnext_rerun.kernels.attention import install as install_attention
 from viewnext_rerun.runtime.fast_route import FAST_ROUTES, FastConfig, adapt_fast_caption, hook_vae_decode_profile, with_step_cache
 from viewnext_rerun.runtime.hub import LocalHub, pinned_torch_hub_load
@@ -137,13 +138,13 @@ def dit_route() -> Route:
 
 def adapt(app: Any, models: Path, route: Route) -> None:
     small_gpu: bool = route != "bf16-resident"
+    cfg: FastConfig | None = FastConfig.from_env(route) if route in FAST_ROUTES else None
     memory: MemoryManager = MemoryManager(gpu_available_bytes=discrete_gpu_probe())
     ref2va: Path = models / "MiniMax-H3" / "Ref2VA"
     if small_gpu:
         import torch
 
         memory.register("dit", HostSwap(app.NVS.pipe.dit))
-        encode: Callable[[str], Any] = h3_streamed_text_encoder(ref2va, memory)
         app.MULTIVIEW.model.to("cpu")
         torch.cuda.empty_cache()
         for m in ("reconstruct", "reconstruct_posed"):
@@ -152,13 +153,15 @@ def adapt(app: Any, models: Path, route: Route) -> None:
     else:
         adapter: str = Path(app.ADAPTER_FILE).stem
         memory.register("dit", ModuleSwap(app.NVS.pipe.dit, models / "cache" / f"h3-fl2va-dit-{adapter}-merged", device="cuda"))
-        encode = h3_text_encoder(ref2va, memory)
-    app._embedding = LocalTextEncoder(
-        memory=memory, caption=gemma_captioner(models / "gemma-4-E4B-it", memory), encode=encode,
-        cache_get=app._cache_get, cache_put=app._cache_put, fallback=(app.EMBEDDINGS["scene"], app.DEFAULT_PROMPT),
-        caption_view=app._caption_view, encode_beside_dit=small_gpu,
-    )
-    cfg: FastConfig | None = FastConfig.from_env(route) if route in FAST_ROUTES else None
+    if cfg is not None and cfg.fast_caption:
+        adapt_fast_caption(app, models, memory, cfg)
+    else:
+        encode: Callable[[str], Any] = h3_streamed_text_encoder(ref2va, memory) if small_gpu else h3_text_encoder(ref2va, memory)
+        app._embedding = LocalTextEncoder(
+            memory=memory, caption=gemma_captioner(models / "gemma-4-E4B-it", memory), encode=encode,
+            cache_get=app._cache_get, cache_put=app._cache_put, fallback=(app.EMBEDDINGS["scene"], app.DEFAULT_PROMPT),
+            caption_view=app._caption_view, encode_beside_dit=small_gpu,
+        )
     cached_dit: Any | None = app.NVS.pipe.dit if cfg is not None and cfg.step_cache else None
     for name, label in (("_render_gpu", "render"), ("_window_gpu", "video window")):
         fn: Callable[..., Any] = peak_logged(label, getattr(app, name))
@@ -169,15 +172,14 @@ def adapt(app: Any, models: Path, route: Route) -> None:
         hook_vae_decode_profile(app)
         if cfg.fast_postprocess:
             install_fast_postprocess(app)
-        if cfg.fast_caption:
-            adapt_fast_caption(app, models, memory, cfg)
 
 
 def main() -> None:
     import torch
     import uvicorn
 
-    models, data = Path(os.environ.get("VIEWNEXT_MODELS", "data/models")).resolve(), Path(os.environ.get("VIEWNEXT_DATA", "data/outputs")).resolve()
+    models: Path = models_dir().resolve()
+    data: Path = Path(os.environ.get("VIEWNEXT_DATA") or "data/outputs").resolve()
     port: int = int(os.environ.get("VIEWNEXT_PORT", DEFAULT_PORT))
     os.environ.setdefault("H3_ROOT", str(models / "MiniMax-H3"))
     os.environ.setdefault("DEMO_DATA", str(data))
@@ -187,7 +189,10 @@ def main() -> None:
     route: Route = dit_route()
     # The fast route is measured pixel-exact with the SDPA kernel only; the other routes keep upstream's.
     print(f"viewnext-rerun: DiT route {route}, attention {install_attention('sdpa' if route in FAST_ROUTES else None)}", flush=True)
-    load_h3_on("cuda") if route == "bf16-resident" else install_placement(route, offload_budget_bytes())
+    if route == "bf16-resident":
+        load_h3_on("cuda")
+    else:
+        install_placement(route, offload_budget_bytes())
     app: ModuleType = load_space_app(space_dir(), LocalHub(models))
     adapt(app, models, route)
     localize(app.app, device=local_device(torch.cuda.get_device_name(0), route))

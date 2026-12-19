@@ -108,7 +108,13 @@ def interpolate(keys: list[dict[str, Any]], n: int, face_forward: bool = False) 
         frames.append({"position": curve.point(t), "quaternion": q / np.linalg.norm(q), "fov": (1 - loc) * poses[seg]["fov"] + loc * poses[seg + 1]["fov"]})
     lengths = curve.lengths()
     divisions, total = len(lengths) - 1, float(lengths[-1]) or 1.0
-    key_frames = [js_round((lengths[j := min(math.floor(x := i / (count - 1) * divisions), divisions - 1)] * (1 - (x - j)) + lengths[j + 1] * (x - j)) / total * (n - 1)) for i in range(count)]
+    key_frames: list[int] = []
+    for i in range(count):
+        pos: float = i / (count - 1) * divisions
+        idx: int = min(math.floor(pos), divisions - 1)
+        frac: float = pos - idx
+        arc: float = lengths[idx] * (1.0 - frac) + lengths[idx + 1] * frac
+        key_frames.append(js_round(arc / total * (n - 1)))
     return frames, key_frames
 
 

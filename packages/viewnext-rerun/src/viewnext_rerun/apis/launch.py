@@ -168,7 +168,8 @@ class Tailnet:
         tp = self.port if self.port is not None else settings.port
         unit = tailnet_unit(settings.port, tp)
         if _is_active(unit):
-            return print(f"{unit} is already running")
+            print(f"{unit} is already running")
+            return
         if not _healthy(settings.port):
             raise RuntimeError(f"the app does not answer on 127.0.0.1:{settings.port} (start it with `pixi run -e viewnext-rerun viewnext-start --wait`)")
         ts = _tailscale()
@@ -182,7 +183,8 @@ class Tailnet:
 class Stop:
     def run(self, settings: Settings) -> None:
         if not (names := [u.name for u in _units()]):
-            return print("no viewnext units")
+            print("no viewnext units")
+            return
         subprocess.run(stop_argv(names), check=True)
         print(f"stopped {' '.join(names)}")
 

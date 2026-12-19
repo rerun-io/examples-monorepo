@@ -61,9 +61,18 @@ class MemorySampler:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            fields = {k: int(v.split()[0]) for line in Path("/proc/meminfo").read_text().splitlines() for k, v in [line.split(":", 1)]}
-            self.total_kib, avail = fields["MemTotal"], fields["MemAvailable"]
-            self.min_available_kib = avail if self.min_available_kib is None else min(self.min_available_kib, avail)
+            total: int | None = None
+            avail: int | None = None
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith("MemTotal:"):
+                    total = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1])
+                if total is not None and avail is not None:
+                    break
+            if total is not None and avail is not None:
+                self.total_kib = total
+                self.min_available_kib = avail if self.min_available_kib is None else min(self.min_available_kib, avail)
             self._stop.wait(1.0)
 
     def __enter__(self) -> "MemorySampler":
@@ -97,7 +106,12 @@ class GpuSampler:
     def __exit__(self, *_: object) -> None:
         if self._process is not None:
             self._process.terminate()
-            self.peak_mib = smi_peak_mib(self._process.communicate(timeout=10)[0])
+            try:
+                stdout = self._process.communicate(timeout=10)[0]
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                stdout = self._process.communicate()[0]
+            self.peak_mib = smi_peak_mib(stdout)
 
 
 def render(base: str, example: Example, out: Path, seed: int, prompt: str | None, timeout_s: float) -> dict[str, Any]:

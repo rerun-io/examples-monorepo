@@ -74,8 +74,13 @@ def cgroup_headroom(limit: str, stat: str) -> int | None:
 
 
 def system_available_bytes() -> int:
-    meminfo: dict[str, int] = {k: int(r.split()[0]) * 1024 for line in Path("/proc/meminfo").read_text().splitlines() for k, _, r in [line.partition(":")]}
-    free: int = meminfo["MemAvailable"]
+    free: int | None = None
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            free = int(line.split()[1]) * 1024
+            break
+    if free is None:
+        raise ValueError("no MemAvailable line in /proc/meminfo")
     if (folder := _cgroup_dir()) is not None and (hr := cgroup_headroom((folder / "memory.max").read_text().strip(), (folder / "memory.stat").read_text())) is not None:
         free = min(free, hr)
     return free
@@ -170,7 +175,7 @@ class ModuleSwap:
             stale.unlink()
         shard, size, index = {}, 0, 0
         for key, tensor in state.items():
-            nb: int = tensor.numel() * tensor.element_size()
+            nb: int = tensor.nbytes
             if shard and size + nb > self.max_shard_bytes:
                 save_file(shard, str(self.snapshot / f"part-{index:05d}.safetensors"))
                 shard, size, index = {}, 0, index + 1
@@ -302,7 +307,17 @@ def slot_tensor(o: torch.nn.Module, name: str, is_parameter: bool) -> torch.Tens
 
 
 def module_bytes(module: torch.nn.Module) -> int:
-    return sum(t.numel() * t.element_size() for t in [*module.parameters(), *module.buffers()])
+    return sum(t.nbytes for t in [*module.parameters(), *module.buffers()])
+
+
+def pin_slots(layout: list[tuple[torch.nn.Module, str, bool]]) -> list[torch.Tensor]:
+    """Move each slot's tensor to pinned host memory, repointing each slot in place."""
+    pinned: list[torch.Tensor] = []
+    for owner, name, is_p in layout:
+        t: torch.Tensor = slot_tensor(owner, name, is_p).detach().to("cpu").pin_memory()
+        point_slot(owner, name, is_p, t)
+        pinned.append(t)
+    return pinned
 
 
 def point_slots(layout: list[tuple[torch.nn.Module, str, bool]], tensors: list[torch.Tensor]) -> None:

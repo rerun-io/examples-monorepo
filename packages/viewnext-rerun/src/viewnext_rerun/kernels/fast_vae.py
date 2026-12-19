@@ -74,7 +74,7 @@ def _decode_vit_once(decoder: Any, post_quant_conv: torch.nn.Module, z: torch.Te
     B, _, T, H, W = x.shape
     with torch.autocast("cuda", enabled=False):
         hidden_states: torch.Tensor = decoder.x_embedder(_pack_tensors_3d(x, 1, 1))
-    num_patches: int = int(hidden_states.shape[1])
+    num_patches: int = hidden_states.shape[1]
     reg = [decoder.register_tokens().expand(B, -1, -1)] if decoder.register_tokens is not None else []
     hidden_states = torch.cat([hidden_states, *reg, torch.zeros_like(hidden_states[:, 0:1, :])], dim=1)
     rope_cache: dict[tuple[int, int, int, str], tuple[torch.Tensor, torch.Tensor]] = decoder.__dict__.setdefault("_fast_rope_cache", {})
@@ -95,15 +95,15 @@ def _decode_vit_once(decoder: Any, post_quant_conv: torch.nn.Module, z: torch.Te
 
 
 def decode_vit_chunked(decoder: Any, post_quant_conv: torch.nn.Module, z: torch.Tensor, *, only_frame_index: int | None = None, max_batch: int = 24) -> torch.Tensor:
-    if int(z.shape[0]) <= max_batch:
+    if z.shape[0] <= max_batch:
         return _decode_vit_once(decoder, post_quant_conv, z, only_frame_index=only_frame_index)
-    return torch.cat([_decode_vit_once(decoder, post_quant_conv, z[i : i + max_batch], only_frame_index=only_frame_index) for i in range(0, int(z.shape[0]), max_batch)], dim=0)
+    return torch.cat([_decode_vit_once(decoder, post_quant_conv, z[i : i + max_batch], only_frame_index=only_frame_index) for i in range(0, z.shape[0], max_batch)], dim=0)
 
 
 def batched_tiled_decode(vae: MiniMaxH3VideoVAE, z: torch.Tensor, *, only_frame_index: int | None = None, max_batch: int = 24) -> torch.Tensor:
-    B, r = int(z.shape[0]), vae.vae_ratio
-    yi, yl, yo = vae.split_tiles(int(z.shape[-2]) * r)
-    xi, xl, xo = vae.split_tiles(int(z.shape[-1]) * r)
+    B, r = z.shape[0], vae.vae_ratio
+    yi, yl, yo = vae.split_tiles(z.shape[-2] * r)
+    xi, xl, xo = vae.split_tiles(z.shape[-1] * r)
     im, jm = len(yi), len(xi)
     tiles = [z[..., yi[i] // r : (yi[i] + yl[i]) // r, xi[j] // r : (xi[j] + xl[j]) // r] for i in range(im) for j in range(jm)]
     dec = list(decode_vit_chunked(vae.decoder, vae.post_quant_conv, torch.cat(tiles, dim=0), only_frame_index=only_frame_index, max_batch=max_batch).split(B, dim=0))
@@ -147,7 +147,7 @@ def _batched_decode_temporal_streaming(vae: MiniMaxH3VideoVAE, z: torch.Tensor, 
     decoded_chunks: list[torch.Tensor | None] = [None] * num_chunks
     by_len: dict[int, list[int]] = {}
     for idx, slc in enumerate(slices):
-        by_len.setdefault(int(slc.shape[2]), []).append(idx)
+        by_len.setdefault(slc.shape[2], []).append(idx)
     for idxs in by_len.values():
         dec_b = batched_tiled_decode(vae, torch.cat([slices[i] for i in idxs], dim=0), only_frame_index=None, max_batch=max_batch)
         for off, idx in enumerate(idxs):
@@ -158,12 +158,12 @@ def _batched_decode_temporal_streaming(vae: MiniMaxH3VideoVAE, z: torch.Tensor, 
 
     def emit(part: torch.Tensor) -> None:
         nonlocal dec, write_pos, logical, dropped
-        if (pf := int(part.shape[2])) == 0:
+        if (pf := part.shape[2]) == 0:
             return
         logical += pf
         if dec is None:
             dec = torch.empty(*part.shape[:2], output_frames, *part.shape[3:], dtype=part.dtype, device=part.device)
-        if (cp := min(pf, max(0, int(dec.shape[2]) - write_pos))) > 0:
+        if (cp := min(pf, max(0, dec.shape[2] - write_pos))) > 0:
             dec[:, :, write_pos : write_pos + cp].copy_(part[:, :, :cp])
             write_pos += cp
         dropped += pf - cp
@@ -201,12 +201,12 @@ def install_fast_vae_attention(vae: MiniMaxH3VideoVAE, mode: VaeAttentionMode = 
             if _HAS_TRITON and qkv.is_cuda and qkv.dtype == torch.bfloat16 and qkv.is_contiguous() and rope is not None and _a.norm_q is not None and _a.norm_q.weight is None and D == 64:
                 cos, sin = rope
                 if not rope_cache or rope_cache[0][0] is not cos:
-                    half = int(cos.shape[-1]) // 2
+                    half = cos.shape[-1] // 2
                     rope_cache[:] = [(cos, cos[0, :, 0, :half].to(torch.float32).contiguous(), sin[0, :, 0, :half].to(torch.float32).contiguous())]
                 pair = rope_cache[0][1:]
                 q, k, v = torch.empty((B, S, H, D), device=qkv.device, dtype=qkv.dtype), torch.empty((B, S, H, D), device=qkv.device, dtype=qkv.dtype), torch.empty((B, S, H, D), device=qkv.device, dtype=qkv.dtype)
                 qkv_kernel: Any = _vae_qkv_norm_rope_split_kernel
-                qkv_kernel[(B * S * H,)](qkv, pair[0], pair[1], q, k, v, float(_a.norm_q.eps), S, H=H, D=D, HALF_ROT=int(pair[0].shape[-1]), num_warps=2)
+                qkv_kernel[(B * S * H,)](qkv, pair[0], pair[1], q, k, v, float(_a.norm_q.eps), S, H=H, D=D, HALF_ROT=pair[0].shape[-1], num_warps=2)
             else:
                 q, k, v = torch.chunk(qkv.view(B, S, H, 3 * D), 3, dim=-1)
                 q, k = (_a.norm_q(q) if _a.norm_q is not None else q), (_a.norm_k(k) if _a.norm_k is not None else k)

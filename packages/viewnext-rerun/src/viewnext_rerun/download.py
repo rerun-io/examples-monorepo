@@ -84,7 +84,7 @@ def fetch(repo: Repo, models: Path, download: Downloader) -> str:
     download(repo.repo_id, revision=repo.revision, local_dir=folder, allow_patterns=list(repo.patterns) or None)
     if found := problems(folder, repo.required):
         raise RuntimeError(f"incomplete after download: {repo.repo_id} -> {folder}: {'; '.join(found)}")
-    if (folder / "SHA256SUMS").is_file() and (failures := verify_sums(folder)):
+    if failures := verify_sums(folder):
         raise RuntimeError(f"sha256 check failed in {folder}: {', '.join(failures)}")
     stamp.parent.mkdir(parents=True, exist_ok=True)
     stamp.write_text(f"{repo.repo_id}@{repo.revision} {' '.join(repo.patterns)}\n")

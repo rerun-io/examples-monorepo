@@ -50,7 +50,8 @@ def aggregate(scores: list[ViewScore]) -> Summary:
 
 
 def _rgb(path: Path) -> UInt8[np.ndarray, "h w 3"]:
-    return np.asarray(Image.open(path).convert("RGB"))
+    with Image.open(path) as img:
+        return np.asarray(img.convert("RGB"))
 
 
 def contact_sheet(pairs: list[ViewPair], tile_width: int = 320, gain: int = 4) -> Image.Image:

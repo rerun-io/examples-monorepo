@@ -8,9 +8,9 @@ from typing import Any, Literal, TypeAlias, get_args
 
 import torch
 
-from viewnext_rerun.runtime.adaln import reduce_adaln
+from viewnext_rerun.runtime.adaln import AdalnReport, reduce_adaln
 from viewnext_rerun.runtime.fast_route import FAST_ROUTES, FastConfig, place_fast
-from viewnext_rerun.runtime.memory import GIB, module_bytes, point_slot, point_slots, slot_tensor, tensor_slots
+from viewnext_rerun.runtime.memory import GIB, module_bytes, pin_slots, point_slots, tensor_slots
 
 Route: TypeAlias = Literal["bf16-resident", "bf16-offload", "bf16-fast"]
 ROUTES: tuple[Route, ...] = get_args(Route)
@@ -50,20 +50,11 @@ def plan_streaming(num_blocks: int, block_bytes: int, other_bytes: int, budget_b
     return StreamPlan(tuple(range(resident)), tuple(range(resident, num_blocks)), other_bytes + (resident + slots) * block_bytes)
 
 
-def _pin(layout: list[tuple[torch.nn.Module, str, bool]]) -> list[torch.Tensor]:
-    pinned: list[torch.Tensor] = []
-    for owner, name, is_p in layout:
-        t = slot_tensor(owner, name, is_p).detach().to("cpu").pin_memory()
-        point_slot(owner, name, is_p, t)
-        pinned.append(t)
-    return pinned
-
-
 class HostCopy:
     def __init__(self, module: torch.nn.Module, device: torch.device) -> None:
         self.module, self.device, self.on_gpu = module, device, False
         self.slots = tensor_slots(module)
-        self.host = _pin(self.slots)
+        self.host = pin_slots(self.slots)
 
     def onload(self) -> None:
         if not self.on_gpu:
@@ -86,7 +77,7 @@ class BlockStreamer:
             raise ValueError(f"{len(streamed)} streamed blocks are not a multiple of {slots} slots")
         self.order, self.device, self.slots = streamed, device, slots
         self.layout = {i: tensor_slots(blocks[i]) for i in streamed}
-        self.host = {i: _pin(self.layout[i]) for i in streamed}
+        self.host = {i: pin_slots(self.layout[i]) for i in streamed}
         self.buffers = [[torch.empty_like(t, device=device) for t in self.host[streamed[0]]] for _ in range(slots)]
         self.owner: list[int | None] = [None] * slots
         self.ready, self.free = [torch.cuda.Event() for _ in range(slots)], [torch.cuda.Event() for _ in range(slots)]
@@ -149,33 +140,72 @@ def _move_non_block(dit: torch.nn.Module, device: torch.device) -> None:
             dit._buffers[name] = buf.to(device)
 
 
-def place(nvs: Any, route: Route, device: torch.device, offload_budget_bytes: int = OFFLOAD_BUDGET_BYTES, log: Callable[[str], None] = print) -> Placement:
-    started = time.time()
-    if route in FAST_ROUTES:
-        fi = place_fast(nvs, FastConfig.from_env(route), device, log=log, offload_budget_bytes=offload_budget_bytes)
-        s = fi["summary"]
-        return Placement(route=route, adaln_rank=int(s["adaln_rank"]), resident_blocks=int(s["resident_blocks"]), streamed_blocks=int(s["streamed_blocks"]), gpu_weight_bytes=int(s["dit_weight_gib"] * GIB), seconds=float(s["place_s"]), vae=fi["vae_host"], streamer=fi["streamer"])
-    pipe, dit, placement = nvs.pipe, nvs.pipe.dit, Placement(route=route)
-    adaln = reduce_adaln(dit)
-    placement.adaln_rank, placement.adaln_error = adaln.rank, adaln.error
-    log(f"placement: AdaLN rank {adaln.rank} (curve error {adaln.error:.1e}), {adaln.freed_bytes / GIB:.1f} GiB of dense AdaLN dropped")
+def place_dit_and_children(nvs: Any, device: torch.device, budget_bytes: int) -> tuple[AdalnReport, StreamPlan, BlockStreamer | None]:
+    """Reduce AdaLN, place resident DiT blocks and non-VAE children on `device`, and stream remaining blocks."""
+    pipe, dit = nvs.pipe, nvs.pipe.dit
+    adaln: AdalnReport = reduce_adaln(dit)
     _move_non_block(dit, device)
-    other = module_bytes(dit) - sum(module_bytes(b) for b in dit.blocks)
-    plan = plan_streaming(len(dit.blocks), module_bytes(dit.blocks[-1]), other, offload_budget_bytes)
+    other: int = module_bytes(dit) - sum(module_bytes(b) for b in dit.blocks)
+    plan: StreamPlan = plan_streaming(len(dit.blocks), module_bytes(dit.blocks[-1]), other, budget_bytes)
     for index in plan.resident:
         dit.blocks[index].to(device)
-    if plan.streamed:
-        placement.streamer = BlockStreamer(dit.blocks, plan.streamed, device)
-    placement.resident_blocks, placement.streamed_blocks, placement.gpu_weight_bytes = len(plan.resident), len(plan.streamed), plan.gpu_bytes
+    streamer: BlockStreamer | None = BlockStreamer(dit.blocks, plan.streamed, device) if plan.streamed else None
     for child_owner, exclude in ((pipe, ("dit", "video_vae")), (nvs, ("pipe",))):
         for name, child in child_owner.named_children():
             if name not in exclude:
                 child.to(device)
-    vae, orig_load = HostCopy(pipe.video_vae, device), pipe.load_models_to_device
-    placement.vae = vae
-    pipe.load_models_to_device = lambda names: (vae.onload() if "video_vae" in names else (vae.offload(), torch.cuda.empty_cache()), orig_load(names))[-1]
+    return adaln, plan, streamer
+
+
+def attach_vae_host_copy(pipe: Any, vae: torch.nn.Module, device: torch.device) -> HostCopy:
+    """Keep `vae` in pinned host memory and onload/offload it around `pipe.load_models_to_device`."""
+    host_copy: HostCopy = HostCopy(vae, device)
+    orig_load = pipe.load_models_to_device
+
+    def load_with_vae(names: Any) -> Any:
+        if "video_vae" in names:
+            host_copy.onload()
+        else:
+            host_copy.offload()
+            torch.cuda.empty_cache()
+        return orig_load(names)
+
+    pipe.load_models_to_device = load_with_vae
+    return host_copy
+
+
+def place(nvs: Any, route: Route, device: torch.device, offload_budget_bytes: int = OFFLOAD_BUDGET_BYTES, log: Callable[[str], None] = print) -> Placement:
+    started: float = time.time()
+    if route in FAST_ROUTES:
+        fi = place_fast(nvs, FastConfig.from_env(route), device, log=log, offload_budget_bytes=offload_budget_bytes)
+        s = fi["summary"]
+        return Placement(
+            route=route,
+            adaln_rank=int(s["adaln_rank"]),
+            adaln_error=float(s["adaln_error"]),
+            resident_blocks=int(s["resident_blocks"]),
+            streamed_blocks=int(s["streamed_blocks"]),
+            gpu_weight_bytes=int(s["dit_weight_bytes"]),
+            seconds=float(s["place_s"]),
+            vae=fi["vae_host"],
+            streamer=fi["streamer"],
+        )
+    pipe = nvs.pipe
+    adaln, plan, streamer = place_dit_and_children(nvs, device, offload_budget_bytes)
+    log(f"placement: AdaLN rank {adaln.rank} (curve error {adaln.error:.1e}), {adaln.freed_bytes / GIB:.1f} GiB of dense AdaLN dropped")
+    vae: HostCopy = attach_vae_host_copy(pipe, pipe.video_vae, device)
     torch.cuda.empty_cache()
-    placement.seconds = time.time() - started
+    placement = Placement(
+        route=route,
+        adaln_rank=adaln.rank,
+        adaln_error=adaln.error,
+        resident_blocks=len(plan.resident),
+        streamed_blocks=len(plan.streamed),
+        gpu_weight_bytes=plan.gpu_bytes,
+        seconds=time.time() - started,
+        vae=vae,
+        streamer=streamer,
+    )
     log(f"placement: {placement.summary()}, GPU allocated {torch.cuda.memory_allocated(device) / GIB:.1f} GiB")
     return placement
 
