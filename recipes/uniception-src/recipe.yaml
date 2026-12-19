@@ -1,0 +1,31 @@
+# UniCeption 0.1.7 (the PyPI sdist MapAnything pins), installed as files without pip: its wheel metadata requires
+# torchaudio, rerun-sdk, minio, torchmetrics and friends, which MapAnything inference never imports, and conda-forge has
+# no torchaudio for torch 2.12. MapAnything's encoder (DINOv2 ViT-L) imports torch, torchvision, numpy, einops,
+# jaxtyping and huggingface_hub; the consuming feature supplies them.
+package:
+  name: uniception-src
+  version: "0.1.7"
+
+source:
+  url: https://files.pythonhosted.org/packages/17/e0/7415baa9f08b32e64151293017c65e3cff13becc619c9a11190b4474425d/uniception-0.1.7.tar.gz
+  sha256: 730413ef4901b820f52651323156df6288ebe653615798bb6ff1da589b9cb0aa
+
+build:
+  number: 0
+  noarch: python
+  script:
+    - rm -rf "$SP_DIR/uniception"
+    - mkdir -p "$SP_DIR"
+    - cp -r uniception "$SP_DIR/uniception"
+
+requirements:
+  host:
+    - python 3.12.*
+  run:
+    - python >=3.11
+
+about:
+  homepage: https://github.com/castacks/UniCeption
+  license: BSD-3-Clause
+  license_file: LICENSE
+  summary: UniCeption 0.1.7 encoders and heads, import name `uniception`

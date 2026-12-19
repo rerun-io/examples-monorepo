@@ -4777,6 +4777,64 @@ cwd = "packages/open4dgs"
 description = "What Animated SOG costs a trained run (--run <run dir>, --settings): the held-out cameras rendered from the checkpoint as trained and from the decoded ASOG (and at the .asog cut 0.05), scored and compared; needs the GPU and the catalog; writes nothing but --png-dir"
 
 # ═══════════════════════════════════════════════════════════════════════════
+# viewnext-src: the ViewNeXt upstream sources (recipes/*-src) and what they import
+# ═══════════════════════════════════════════════════════════════════════════
+# The recipes declare python only; this feature supplies the libraries the upstream code imports.
+# torch, torchvision, av, pillow and pandas come from the `cuda` and `rerun-prerelease` features.
+[feature.viewnext-src]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.viewnext-src.dependencies]
+python = "3.12.*"
+viewnext-src = { path = "recipes/viewnext-src" }
+viewnext-space-src = { path = "recipes/viewnext-space-src" }
+map-anything-src = { path = "recipes/map-anything-src" }
+uniception-src = { path = "recipes/uniception-src" }
+dinov2-src = { path = "recipes/dinov2-src" }
+py-opencv = "*"
+numpy = "<2.5"
+scipy = "*"
+tqdm = "*"
+huggingface_hub = ">=2.4,<3"
+accelerate = "*"
+safetensors = ">=0.8"
+einops = ">=0.8,<1"
+ftfy = "*"
+modelscope = "*"
+imageio = ">=2.34,<3"
+imageio-ffmpeg = "*"
+timm = "*"
+fastapi = "*"
+uvicorn = "*"
+python-multipart = "*"
+pydantic = ">=2"
+hydra-core = ">=1.3,<1.4"
+omegaconf = "*"
+natsort = "*"
+orjson = ">=3.11,<4"
+pillow-heif = "*"
+plyfile = "*"
+python-box = "*"
+trimesh = "*"
+requests = "*"
+tokenizers = ">=0.23.1,<0.24"
+regex = ">=2025.10.22"
+tomlkit = ">=0.13.3"
+matplotlib-base = "*"
+
+[feature.viewnext-src.target.linux-aarch64.dependencies]
+xorg-libx11 = "*"
+xorg-xorgproto = "*"
+
+[feature.viewnext-src.pypi-dependencies]
+transformers = "==5.26.0"
+peft = "==0.22.0"
+onnx = "*"
+
+[feature.viewnext-src.tasks]
+viewnext-src-check = { cmd = "python -c \"import os, pathlib, diffsynth, inference, mapanything, uniception; share = pathlib.Path(os.environ['CONDA_PREFIX'], 'share'); assert (share / 'dinov2' / 'hubconf.py').is_file(); assert (share / 'viewnext-space' / 'app.py').is_file(); print('viewnext-src ok')\"", description = "Import the ViewNeXt upstream packages and check the DINOv2 and Space trees are installed" }
+
+# ═══════════════════════════════════════════════════════════════════════════
 # Environments
 # ═══════════════════════════════════════════════════════════════════════════
 [environments]
@@ -5286,6 +5344,8 @@ fdanyone-rerun-dev = { features = [
     "dev",
     "ffmpeg",
 ], solve-group = "fdanyone-rerun", no-default-feature = true }
+# Only the upstream sources; packages/viewnext-rerun's environments share its solve group.
+viewnext-src = { features = ["rerun-prerelease", "cuda", "viewnext-src", "torchcodec", "ffmpeg"], solve-group = "viewnext-rerun", no-default-feature = true }
 # The one dataforge env (and its dev twin) is the CUDA one; there is no CPU-only dataforge env.
 dataforge = { features = [
     "common",
