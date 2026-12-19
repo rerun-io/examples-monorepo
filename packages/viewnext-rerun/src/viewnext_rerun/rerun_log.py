@@ -1,13 +1,13 @@
 """Log ViewNeXt inputs, camera trajectories, rendered stills, and videos into Rerun."""
 
+import re
 from pathlib import Path
 
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
-from jaxtyping import Float64, Int, UInt8
+from jaxtyping import Float64, Int
 from numpy import ndarray
-from PIL import Image
 from serde.json import from_json
 from simplecv.rerun_log_utils import log_video
 
@@ -75,9 +75,13 @@ def log_camera_pose(
     rr.log(f"{entity_path}/pinhole", make_pinhole(intrinsics_33, width, height), static=static, recording=recording)
 
 
-def _read_rgb(path: Path) -> UInt8[ndarray, "h w 3"]:
-    with Image.open(path) as img:
-        return np.asarray(img.convert("RGB"), dtype=np.uint8)
+def image_media_type(blob: bytes) -> rr.components.MediaType:
+    """PNG or JPEG from the magic bytes: the inputs keep the template's bytes under a `.jpg` name."""
+    if blob.startswith(b"\x89PNG\r\n\x1a\n"):
+        return rr.MediaType.PNG
+    if blob.startswith(b"\xff\xd8\xff"):
+        return rr.MediaType.JPEG
+    raise ValueError(f"neither PNG nor JPEG (first bytes {blob[:8]!r})")
 
 
 def default_blueprint(mode: Mode) -> rrb.BlueprintLike:
@@ -136,8 +140,8 @@ def log_run(
         log_camera_pose(entity, world_T_cam, k_mat, inp.width, inp.height, static=True, recording=recording)
         input_path: Path = out_dir / f"input-{idx:02d}.jpg"
         if input_path.is_file():
-            rgb: UInt8[ndarray, "h w 3"] = _read_rgb(input_path)
-            rr.log(f"{entity}/pinhole", rr.Image(rgb, color_model="RGB").compress(jpeg_quality=90), static=True, recording=recording)
+            blob: bytes = input_path.read_bytes()
+            rr.log(f"{entity}/pinhole", rr.EncodedImage(contents=blob, media_type=image_media_type(blob)), static=True, recording=recording)
 
     target_c2ws: list[Float64[ndarray, "4 4"]] = [np.asarray(m, dtype=np.float64) for m in cameras.targets.path.c2w]
     target_ks: list[Float64[ndarray, "3 3"]] = [np.asarray(k, dtype=np.float64) for k in cameras.targets.path.K]
@@ -166,12 +170,25 @@ def log_run(
     view_paths: list[Path] = sorted(out_dir.glob("view-*.jpg"))
     count: int = min(len(view_paths), len(target_c2ws))
     for idx in range(count):
-        rgb = _read_rgb(view_paths[idx])
-        compressed: rr.EncodedImage | rr.Image = rr.Image(rgb, color_model="RGB").compress(jpeg_quality=92)
+        view: rr.EncodedImage = rr.EncodedImage(path=view_paths[idx])
         static_entity: str = f"world/targets/view_{idx:02d}"
         log_camera_pose(static_entity, target_c2ws[idx], target_ks[idx], width, height, static=True, recording=recording)
-        rr.log(f"{static_entity}/pinhole", compressed, static=True, recording=recording)
+        rr.log(f"{static_entity}/pinhole", view, static=True, recording=recording)
         rr.set_time("frame_index", sequence=idx, recording=recording)
         log_camera_pose("world/target", target_c2ws[idx], target_ks[idx], width, height, static=False, recording=recording)
-        rr.log("world/target/pinhole", compressed, recording=recording)
+        rr.log("world/target/pinhole", view, recording=recording)
     return count
+
+
+def logged_views(rrd: Path) -> list[bytes]:
+    """The encoded rendered views that `log_run` stored in `rrd`, in view order."""
+    from rerun.chunk import RrdReader
+
+    views: dict[int, bytes] = {}
+    for chunk in RrdReader(rrd).stream():
+        if (match := re.fullmatch(r"/world/targets/view_(\d+)/pinhole", chunk.entity_path)) is None:
+            continue
+        batch = chunk.to_record_batch()
+        if "EncodedImage:blob" in batch.schema.names:
+            views[int(match.group(1))] = batch.column("EncodedImage:blob").flatten().flatten().to_numpy().tobytes()
+    return [views[i] for i in sorted(views)]

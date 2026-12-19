@@ -18,7 +18,12 @@ from viewnext_rerun.runtime.memory import GIB, MemoryManager, empty_cache
 
 Embedded: TypeAlias = tuple[torch.Tensor, str]
 BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()
-MAX_CAPTION_VIEWS, GEMMA_BYTES, H3_ENCODER_BYTES, STREAMED_ENCODER_HOST_BYTES, STREAMED_ENCODER_GPU_BYTES, STREAMED_VRAM_LIMIT_GIB = 4, 20 * GIB, 66 * GIB, 66 * GIB, 6 * GIB, 4.0
+MAX_CAPTION_VIEWS: int = 4
+GEMMA_BYTES: int = 20 * GIB
+H3_ENCODER_BYTES: int = 66 * GIB
+STREAMED_ENCODER_HOST_BYTES: int = 66 * GIB
+STREAMED_ENCODER_GPU_BYTES: int = 6 * GIB
+STREAMED_VRAM_LIMIT_GIB: float = 4.0
 
 
 def cache_key(prompt: str | None, refs_key: str) -> str:

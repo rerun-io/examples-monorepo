@@ -1,4 +1,4 @@
-"""The fast route decodes extra views in one batch with its configured parameters, with or without the timing hook."""
+"""The fast route decodes extra views in one batch with its measured parameters, with or without the timing hook."""
 
 from typing import Any
 
@@ -45,8 +45,8 @@ def decode_calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     return calls
 
 
-def test_extra_views_decode_in_one_batch_with_the_configured_parameters(decode_calls: list[dict[str, Any]]) -> None:
-    fast_route.patch_batched_image_decode(max_batch=8, tile_overlap=32, image_repeat=4, image_frame=3)
+def test_extra_views_decode_in_one_batch_with_the_measured_parameters(decode_calls: list[dict[str, Any]]) -> None:
+    fast_route.patch_batched_image_decode()
     nvs = FakeNvs()
     out = nvs_mod.MiniMaxH3NVSPipeline.generate(nvs, [0], [0, 1, 2, 3], None)  # pyrefly: ignore[bad-argument-type]
     assert len(out) == 4
@@ -55,7 +55,7 @@ def test_extra_views_decode_in_one_batch_with_the_configured_parameters(decode_c
 
 def test_the_timing_hook_adds_time_and_leaves_the_decode_parameters_alone(decode_calls: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
-    fast_route.patch_batched_image_decode(max_batch=8, tile_overlap=32, image_repeat=4, image_frame=3)
+    fast_route.patch_batched_image_decode()
     nvs = FakeNvs()
     app: Any = type("App", (), {"PROFILE": {}, "NVS": nvs})()
     fast_route.hook_vae_decode_profile(app)

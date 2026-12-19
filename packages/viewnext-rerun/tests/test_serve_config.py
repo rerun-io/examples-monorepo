@@ -1,0 +1,24 @@
+"""`ServeConfig.from_env`: the three operator switches, read once at start."""
+
+import pytest
+
+from viewnext_rerun.apis.serve import ServeConfig
+from viewnext_rerun.runtime.memory import GIB
+from viewnext_rerun.runtime.placement import OFFLOAD_BUDGET_BYTES
+
+RTX_5090: tuple[int, tuple[int, int]] = (32 * GIB, (12, 0))
+
+
+def test_the_defaults_pick_the_fast_route_with_the_production_budget() -> None:
+    assert ServeConfig.from_env({}, *RTX_5090) == ServeConfig(route="bf16-fast", offload_budget_bytes=21 * GIB, preload_caption=False)
+    assert OFFLOAD_BUDGET_BYTES == 21 * GIB
+
+
+def test_the_switches_are_read() -> None:
+    env: dict[str, str] = {"VIEWNEXT_DIT_ROUTE": "bf16-offload", "VIEWNEXT_OFFLOAD_GIB": "16.5", "VIEWNEXT_PRELOAD_CAPTION": "1"}
+    assert ServeConfig.from_env(env, *RTX_5090) == ServeConfig(route="bf16-offload", offload_budget_bytes=round(16.5 * GIB), preload_caption=True)
+
+
+def test_a_preload_value_other_than_0_or_1_fails_at_start() -> None:
+    with pytest.raises(ValueError, match="VIEWNEXT_PRELOAD_CAPTION"):
+        ServeConfig.from_env({"VIEWNEXT_PRELOAD_CAPTION": "yes"}, *RTX_5090)

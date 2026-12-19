@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+from serde import SerdeError
 from serde.json import from_json, to_json
 
 from viewnext_rerun.records import CamerasPayload, GenerateResult, RenderSummary
@@ -31,12 +33,25 @@ def test_cameras_payload_roundtrip() -> None:
     assert to_json(parsed)
 
 
-def test_generate_result_and_summary_roundtrip() -> None:
+def test_the_job_view_ignores_fields_we_do_not_read() -> None:
     res: GenerateResult = from_json(
         GenerateResult,
-        '{"request_id": "r1", "status": "COMPLETED", "images": [{"url": "/v1/files/a.jpg"}], "timings": {"total_s": 5.4}}',
+        '{"request_id": "r1", "status": "COMPLETED", "created_at": 1.0, "charged_cents": 0, "notice": "n",'
+        ' "images": [{"url": "/v1/outputs/a.jpg", "content_type": "image/jpeg"}], "timings": {"profile": {"dit_s": 5.4}, "windows": []}}',
     )
-    assert res.request_id == "r1"
-    assert res.images[0].url == "/v1/files/a.jpg"
-    summary: RenderSummary = RenderSummary(template="courtyard-athens", mode="image", request_id="r1", status="COMPLETED", wall_s=5.4, outputs=["view-00.jpg"])
-    assert "courtyard-athens" in to_json(summary)
+    assert (res.request_id, res.status, res.images[0].url, res.video) == ("r1", "COMPLETED", "/v1/outputs/a.jpg", None)
+
+
+def test_an_unknown_job_status_is_refused() -> None:
+    with pytest.raises(SerdeError):
+        from_json(GenerateResult, '{"request_id": "r1", "status": "DONE"}')
+
+
+def test_the_summary_round_trips_and_refuses_unknown_fields() -> None:
+    summary = RenderSummary(
+        example="single-photo-image", template="courtyard-athens", mode="image", resolution="480p", request_id="r1",
+        status="COMPLETED", wall_s=5.4, prompt="a courtyard", error=None, timings={"profile": {"dit_s": 5.4}},
+    )
+    assert from_json(RenderSummary, to_json(summary)) == summary
+    with pytest.raises(SerdeError):
+        from_json(RenderSummary, to_json(summary)[:-1] + ', "extra": 1}')

@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from viewnext_rerun.runtime import fast_caption
-from viewnext_rerun.runtime.fast_route import DIT_RELEASE_FOR_GEMMA_BYTES, FastConfig, adapt_fast_caption, caption_dit_swap, resident_tail_blocks
+from viewnext_rerun.runtime.fast_route import DIT_RELEASE_FOR_GEMMA_BYTES, adapt_fast_caption, caption_dit_swap, resident_tail_blocks
 from viewnext_rerun.runtime.memory import HostSwap, MemoryManager, PartialHostSwap
 
 
@@ -37,7 +37,7 @@ def test_adapt_fast_caption_is_lazy_by_default(monkeypatch: pytest.MonkeyPatch, 
     monkeypatch.setattr(fast_caption.FastGemmaCaptioner, "ensure_loaded", lambda self: calls.append("gemma"))
     monkeypatch.setattr(fast_caption.FastRef2VAEncoder, "ensure_loaded", lambda self: calls.append("ref2va"))
     app = _fake_app()
-    adapt_fast_caption(app, tmp_path, MemoryManager(available_bytes=lambda: 200 * 2**30), FastConfig())
+    adapt_fast_caption(app, tmp_path, MemoryManager(available_bytes=lambda: 200 * 2**30), preload=False)
     assert calls == []
     assert app._embedding is not None
 
@@ -47,7 +47,7 @@ def test_adapt_fast_caption_preloads_only_when_requested(monkeypatch: pytest.Mon
     monkeypatch.setattr(fast_caption.FastGemmaCaptioner, "ensure_loaded", lambda self: calls.append("gemma"))
     monkeypatch.setattr(fast_caption.FastRef2VAEncoder, "ensure_loaded", lambda self: calls.append("ref2va"))
     app = _fake_app()
-    adapt_fast_caption(app, tmp_path, MemoryManager(available_bytes=lambda: 200 * 2**30), FastConfig(preload_caption=True))
+    adapt_fast_caption(app, tmp_path, MemoryManager(available_bytes=lambda: 200 * 2**30), preload=True)
     assert calls == ["gemma", "ref2va"]
 
 
@@ -100,7 +100,7 @@ def test_resident_tail_blocks_takes_blocks_from_the_end_until_the_target_is_cove
 def test_caption_dit_swap_releases_part_of_the_dit_when_the_resident_blocks_cover_gemma(monkeypatch: pytest.MonkeyPatch) -> None:
     dit = _FakeDiT()
     monkeypatch.setattr("viewnext_rerun.runtime.fast_route.DIT_RELEASE_FOR_GEMMA_BYTES", 128)
-    swap = caption_dit_swap(dit, FastConfig(), on_device=_resident(dit, 3))
+    swap = caption_dit_swap(dit, on_device=_resident(dit, 3))
     assert isinstance(swap, PartialHostSwap)
     assert isinstance(swap.primary, HostSwap) and swap.primary.keep_host_copy and swap.primary.pack_pinned
     assert isinstance(swap.primary.module, torch.nn.ModuleList) and list(swap.primary.module) == [dit.blocks[2], dit.blocks[1]]
@@ -111,19 +111,6 @@ def test_caption_dit_swap_keeps_the_plain_swap_when_the_resident_blocks_are_too_
     dit = _FakeDiT()
     logs: list[str] = []
     assert DIT_RELEASE_FOR_GEMMA_BYTES > 4 * 64
-    assert caption_dit_swap(dit, FastConfig(), on_device=_resident(dit, 3), log=logs.append) is None
+    swap = caption_dit_swap(dit, on_device=_resident(dit, 3), log=logs.append)
+    assert isinstance(swap, HostSwap) and swap.module is dit and not swap.keep_host_copy
     assert len(logs) == 1 and "keeping the full unpinned DiT swap" in logs[0]
-
-
-def test_caption_dit_swap_follows_the_switches() -> None:
-    dit = _FakeDiT()
-    assert caption_dit_swap(dit, FastConfig(pinned_swap=False), on_device=_resident(dit, 3)) is None
-    whole = caption_dit_swap(dit, FastConfig(gemma_cpu_ple=False), on_device=_resident(dit, 3))
-    assert isinstance(whole, HostSwap) and whole.module is dit and whole.keep_host_copy and whole.pack_pinned
-
-
-def test_fast_config_reads_the_caption_switches_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("VIEWNEXT_PINNED_SWAP", raising=False)
-    monkeypatch.setenv("VIEWNEXT_GEMMA_CPU_PLE", "0")
-    cfg = FastConfig.from_env()
-    assert cfg.pinned_swap is True and cfg.gemma_cpu_ple is False

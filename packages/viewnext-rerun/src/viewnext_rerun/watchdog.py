@@ -15,11 +15,16 @@ DEFAULT_FLOOR_MIB: int = 3072
 SAMPLE_EVERY_S: int = 60
 
 
-def mem_available_mib(meminfo: str) -> int:
+def meminfo_kib(meminfo: str, name: str) -> int:
+    """The kB value of the `name` line of /proc/meminfo text."""
     for line in meminfo.splitlines():
-        if line.startswith("MemAvailable:"):
-            return int(line.split()[1]) // 1024
-    raise ValueError("no MemAvailable line in /proc/meminfo")
+        if line.startswith(f"{name}:"):
+            return int(line.split()[1])
+    raise ValueError(f"no {name} line in /proc/meminfo")
+
+
+def mem_available_mib(meminfo: str) -> int:
+    return meminfo_kib(meminfo, "MemAvailable") // 1024
 
 
 def now_iso() -> str:

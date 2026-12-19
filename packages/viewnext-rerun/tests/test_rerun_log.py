@@ -5,10 +5,11 @@ from pathlib import Path
 
 import av
 import numpy as np
+import pytest
 import rerun as rr
 from PIL import Image
 
-from viewnext_rerun.rerun_log import default_blueprint, log_run, make_pinhole
+from viewnext_rerun.rerun_log import default_blueprint, image_media_type, log_run, logged_views, make_pinhole
 
 
 def _write_cameras(out_dir: Path, count: int) -> None:
@@ -60,9 +61,9 @@ def test_log_run_image_mode_writes_rrd(tmp_path: Path) -> None:
     rrd_path = tmp_path / "out_img.rrd"
     rec.save(str(rrd_path))
     logged: int = log_run(tmp_path, mode="image", prompt="courtyard view", recording=rec)
-    rec.flush()
+    rec.disconnect()
     assert logged == 3
-    assert rrd_path.is_file() and rrd_path.stat().st_size > 0
+    assert logged_views(rrd_path) == [(tmp_path / f"view-{i:02d}.jpg").read_bytes() for i in range(3)]
 
 
 def test_log_run_video_mode_writes_rrd(tmp_path: Path) -> None:
@@ -75,3 +76,15 @@ def test_log_run_video_mode_writes_rrd(tmp_path: Path) -> None:
     rec.flush()
     assert logged == 4
     assert rrd_path.is_file() and rrd_path.stat().st_size > 0
+
+
+def test_a_png_input_under_a_jpg_name_is_logged_as_png(tmp_path: Path) -> None:
+    _write_cameras(tmp_path, 1)
+    Image.new("RGB", (64, 64), (1, 2, 3)).save(tmp_path / "input-00.jpg", format="PNG")
+    assert image_media_type((tmp_path / "input-00.jpg").read_bytes()) == rr.MediaType.PNG
+    assert image_media_type(b"\xff\xd8\xff\xe0") == rr.MediaType.JPEG
+    with pytest.raises(ValueError, match="neither PNG nor JPEG"):
+        image_media_type(b"GIF89a")
+    rec = rr.RecordingStream("viewnext-test-png", recording_id="png-1")
+    rec.save(str(tmp_path / "png.rrd"))
+    log_run(tmp_path, mode="image", recording=rec)

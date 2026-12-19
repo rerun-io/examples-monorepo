@@ -1,11 +1,15 @@
-"""Typed pyserde records for ViewNeXt cameras payloads, HTTP API responses, and run summaries."""
+"""Typed pyserde records: the cameras payload we send, the job the Space returns, and the run summary we write."""
 
-from dataclasses import field
+from dataclasses import dataclass, field
+from typing import Any, Literal, TypeAlias
 
 from serde import serde
 
+JobStatus: TypeAlias = Literal["IN_PROGRESS", "COMPLETED", "FAILED"]
 
-@serde
+
+@serde(deny_unknown_fields=True)
+@dataclass(frozen=True, slots=True)
 class CameraInput:
     """Single reference view entry inside ``cameras.json``."""
 
@@ -27,7 +31,8 @@ class CameraInput:
     """Optional geometry estimator identifier."""
 
 
-@serde
+@serde(deny_unknown_fields=True)
+@dataclass(frozen=True, slots=True)
 class TargetPath:
     """Target camera trajectory specification inside ``cameras.json``."""
 
@@ -45,7 +50,8 @@ class TargetPath:
     """Relative guide image paths per target frame."""
 
 
-@serde
+@serde(deny_unknown_fields=True)
+@dataclass(frozen=True, slots=True)
 class CameraTargets:
     """Container for target trajectories."""
 
@@ -53,7 +59,8 @@ class CameraTargets:
     """Primary camera path."""
 
 
-@serde
+@serde(deny_unknown_fields=True)
+@dataclass(frozen=True, slots=True)
 class KeyframePose:
     """Authoring keyframe camera pose and vertical field of view."""
 
@@ -63,9 +70,10 @@ class KeyframePose:
     """Vertical field of view in degrees."""
 
 
-@serde
+@serde(deny_unknown_fields=True)
+@dataclass(frozen=True, slots=True)
 class CamerasPayload:
-    """Parsed ``cameras.json`` sent to ``/v1/generate`` and saved with outputs."""
+    """``cameras.json``: sent to ``/v1/generate`` and saved with the outputs."""
 
     convention: str
     """Coordinate system and scale description."""
@@ -80,23 +88,25 @@ class CamerasPayload:
 
 
 @serde
+@dataclass(frozen=True, slots=True)
 class GeneratedAsset:
-    """Rendered output file descriptor returned by ``/v1/requests/{id}``."""
+    """A rendered file in the Space's job view."""
 
     url: str
-    """Relative download URL on the ViewNeXt server."""
-    file_name: str | None = None
-    """Optional original filename."""
+    """Download URL relative to the server."""
+    content_type: str | None = None
+    """MIME type the Space reports."""
 
 
 @serde
+@dataclass(frozen=True, slots=True)
 class GenerateResult:
-    """Response payload from ``/v1/requests/{request_id}``."""
+    """The Space's job view from ``/v1/generate`` and ``/v1/requests/{request_id}``; fields we do not read are ignored."""
 
     request_id: str
     """Unique job identifier."""
-    status: str
-    """Execution status (``IN_PROGRESS``, ``COMPLETED``, or ``FAILED``)."""
+    status: JobStatus
+    """Execution status."""
     phase: str | None = None
     """Current pipeline stage while in progress."""
     prompt: str | None = None
@@ -104,26 +114,39 @@ class GenerateResult:
     error: str | None = None
     """Error message when status is ``FAILED``."""
     images: list[GeneratedAsset] = field(default_factory=list)
-    """Rendered novel view descriptors in image mode."""
+    """Rendered novel views in image mode."""
     video: GeneratedAsset | None = None
-    """Rendered MP4 descriptor in video mode."""
-    timings: dict[str, float] = field(default_factory=dict)
-    """Per-stage wall timings reported by the server."""
+    """Rendered MP4 in video mode."""
+    timings: dict[str, Any] | None = None
+    """Per-stage timings reported by the server (nested: a profile and per-window entries)."""
 
 
-@serde
+@serde(deny_unknown_fields=True)
+@dataclass(frozen=True, slots=True)
 class RenderSummary:
-    """Run metadata saved alongside rendered outputs."""
+    """``summary.json``: run metadata saved beside the rendered outputs."""
 
+    example: str
+    """Example name."""
     template: str
-    """Template name used for camera trajectory and conditioning views."""
-    mode: str
-    """Render mode (``image`` or ``video``)."""
+    """Studio template the cameras and inputs come from."""
+    mode: Literal["image", "video"]
+    """Render mode."""
+    resolution: str
+    """Resolution preset."""
     request_id: str
-    """Unique ViewNeXt job identifier."""
-    status: str
-    """Completion status."""
+    """ViewNeXt job identifier."""
+    status: JobStatus
+    """Final job status."""
     wall_s: float
     """End-to-end client wall time in seconds."""
-    outputs: list[str]
-    """Generated media file paths relative to the output directory."""
+    prompt: str | None
+    """Scene caption the server used."""
+    error: str | None
+    """Error message when status is ``FAILED``."""
+    timings: dict[str, Any] | None
+    """Per-stage timings reported by the server."""
+    min_mem_available_gib: float | None = None
+    """Lowest host MemAvailable during the run, when sampled."""
+    gpu_used_peak_mib: int | None = None
+    """Peak GPU memory used during the run, when sampled."""

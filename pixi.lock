@@ -106156,7 +106156,6 @@ environments:
       - conda: https://prefix.dev/conda-forge/linux-64/ruamel.yaml.clib-0.2.15-py312h1b36aeb_6.conda
       - conda: https://prefix.dev/conda-forge/linux-64/s2n-1.7.7-ha5dc4ae_0.conda
       - conda: https://prefix.dev/conda-forge/linux-64/safetensors-0.8.0-py312hc767a74_3.conda
-      - conda: https://prefix.dev/conda-forge/linux-64/scikit-image-0.26.0-np2py312hd613345_1.conda
       - conda: https://prefix.dev/conda-forge/linux-64/scipy-1.18.1-py312he827f4e_5.conda
       - conda: https://prefix.dev/conda-forge/linux-64/sdl2-2.32.56-hee9eb32_1.conda
       - conda: https://prefix.dev/conda-forge/linux-64/sdl3-3.4.22-h8e1bbd5_0.conda
@@ -106283,7 +106282,6 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/jupyter-ui-poll-1.2.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/jupyterlab_widgets-3.0.17-pyhcf101f3_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/kernel-headers_linux-64-5.14.0-he073ed8_3.conda
-      - conda: https://prefix.dev/conda-forge/noarch/lazy-loader-0.6-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/libgcc-devel_linux-64-15.3.0-h2b852eb_108.conda
       - conda: https://prefix.dev/conda-forge/noarch/libnvptxcompiler-dev_linux-64-13.0.88-ha770c72_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/libstdcxx-devel_linux-64-15.3.0-hb2c5482_108.conda
@@ -106345,7 +106343,6 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/starlette-1.11.0-pyh5ded981_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/sympy-1.14.0-pyh2585a3b_106.conda
       - conda: https://prefix.dev/conda-forge/noarch/sysroot_linux-64-2.34-h087de78_3.conda
-      - conda: https://prefix.dev/conda-forge/noarch/tifffile-2026.12.12-pyhc364b38_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/timm-1.0.32-pyh5ded981_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/toml-0.10.2-pyhcf101f3_3.conda
       - conda: https://prefix.dev/conda-forge/noarch/tomli-w-1.2.0-pyhd8ed1ab_0.conda
@@ -106713,7 +106710,6 @@ environments:
       - conda: https://prefix.dev/conda-forge/linux-aarch64/ruamel.yaml.clib-0.2.15-py312h898233f_6.conda
       - conda: https://prefix.dev/conda-forge/linux-aarch64/s2n-1.7.7-h4ec5ce7_0.conda
       - conda: https://prefix.dev/conda-forge/linux-aarch64/safetensors-0.8.0-py312h67c44d3_3.conda
-      - conda: https://prefix.dev/conda-forge/linux-aarch64/scikit-image-0.26.0-np2py312hb143fb1_1.conda
       - conda: https://prefix.dev/conda-forge/linux-aarch64/scipy-1.18.1-py312hfb93532_5.conda
       - conda: https://prefix.dev/conda-forge/linux-aarch64/sdl2-2.32.56-h4125222_1.conda
       - conda: https://prefix.dev/conda-forge/linux-aarch64/sdl3-3.4.22-h1a7223b_0.conda
@@ -106842,7 +106838,6 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/jupyter-ui-poll-1.2.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/jupyterlab_widgets-3.0.17-pyhcf101f3_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/kernel-headers_linux-aarch64-5.14.0-h05a177a_3.conda
-      - conda: https://prefix.dev/conda-forge/noarch/lazy-loader-0.6-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/libgcc-devel_linux-aarch64-15.3.0-h6e7e4e0_108.conda
       - conda: https://prefix.dev/conda-forge/noarch/libnvptxcompiler-dev_linux-aarch64-13.0.88-h579c4fd_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/libstdcxx-devel_linux-aarch64-15.3.0-h0e8df58_108.conda
@@ -106904,7 +106899,6 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/starlette-1.11.0-pyh5ded981_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/sympy-1.14.0-pyh2585a3b_106.conda
       - conda: https://prefix.dev/conda-forge/noarch/sysroot_linux-aarch64-2.34-h96c1060_3.conda
-      - conda: https://prefix.dev/conda-forge/noarch/tifffile-2026.12.12-pyhc364b38_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/timm-1.0.32-pyh5ded981_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/toml-0.10.2-pyhcf101f3_3.conda
       - conda: https://prefix.dev/conda-forge/noarch/tomli-w-1.2.0-pyhd8ed1ab_0.conda
@@ -107290,7 +107284,6 @@ environments:
       - conda: https://prefix.dev/conda-forge/linux-64/ruff-0.17.8-hf19af3b_0.conda
       - conda: https://prefix.dev/conda-forge/linux-64/s2n-1.7.7-ha5dc4ae_0.conda
       - conda: https://prefix.dev/conda-forge/linux-64/safetensors-0.8.0-py312hc767a74_3.conda
-      - conda: https://prefix.dev/conda-forge/linux-64/scikit-image-0.26.0-np2py312hd613345_1.conda
       - conda: https://prefix.dev/conda-forge/linux-64/scipy-1.18.1-py312he827f4e_5.conda
       - conda: https://prefix.dev/conda-forge/linux-64/sdl2-2.32.56-hee9eb32_1.conda
       - conda: https://prefix.dev/conda-forge/linux-64/sdl3-3.4.22-h8e1bbd5_0.conda
@@ -107419,7 +107412,6 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/jupyter-ui-poll-1.2.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/jupyterlab_widgets-3.0.17-pyhcf101f3_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/kernel-headers_linux-64-5.14.0-he073ed8_3.conda
-      - conda: https://prefix.dev/conda-forge/noarch/lazy-loader-0.6-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/libgcc-devel_linux-64-15.3.0-h2b852eb_108.conda
       - conda: https://prefix.dev/conda-forge/noarch/libnvptxcompiler-dev_linux-64-13.0.88-ha770c72_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/libstdcxx-devel_linux-64-15.3.0-hb2c5482_108.conda
@@ -107485,7 +107477,6 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/starlette-1.11.0-pyh5ded981_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/sympy-1.14.0-pyh2585a3b_106.conda
       - conda: https://prefix.dev/conda-forge/noarch/sysroot_linux-64-2.34-h087de78_3.conda
-      - conda: https://prefix.dev/conda-forge/noarch/tifffile-2026.12.12-pyhc364b38_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/timm-1.0.32-pyh5ded981_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/toml-0.10.2-pyhcf101f3_3.conda
       - conda: https://prefix.dev/conda-forge/noarch/tomli-2.5.0-pyh5ded981_0.conda
@@ -107859,7 +107850,6 @@ environments:
       - conda: https://prefix.dev/conda-forge/linux-aarch64/ruff-0.17.8-h328a733_0.conda
       - conda: https://prefix.dev/conda-forge/linux-aarch64/s2n-1.7.7-h4ec5ce7_0.conda
       - conda: https://prefix.dev/conda-forge/linux-aarch64/safetensors-0.8.0-py312h67c44d3_3.conda
-      - conda: https://prefix.dev/conda-forge/linux-aarch64/scikit-image-0.26.0-np2py312hb143fb1_1.conda
       - conda: https://prefix.dev/conda-forge/linux-aarch64/scipy-1.18.1-py312hfb93532_5.conda
       - conda: https://prefix.dev/conda-forge/linux-aarch64/sdl2-2.32.56-h4125222_1.conda
       - conda: https://prefix.dev/conda-forge/linux-aarch64/sdl3-3.4.22-h1a7223b_0.conda
@@ -107990,7 +107980,6 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/jupyter-ui-poll-1.2.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/jupyterlab_widgets-3.0.17-pyhcf101f3_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/kernel-headers_linux-aarch64-5.14.0-h05a177a_3.conda
-      - conda: https://prefix.dev/conda-forge/noarch/lazy-loader-0.6-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/libgcc-devel_linux-aarch64-15.3.0-h6e7e4e0_108.conda
       - conda: https://prefix.dev/conda-forge/noarch/libnvptxcompiler-dev_linux-aarch64-13.0.88-h579c4fd_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/libstdcxx-devel_linux-aarch64-15.3.0-h0e8df58_108.conda
@@ -108056,7 +108045,6 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/starlette-1.11.0-pyh5ded981_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/sympy-1.14.0-pyh2585a3b_106.conda
       - conda: https://prefix.dev/conda-forge/noarch/sysroot_linux-aarch64-2.34-h96c1060_3.conda
-      - conda: https://prefix.dev/conda-forge/noarch/tifffile-2026.12.12-pyhc364b38_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/timm-1.0.32-pyh5ded981_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/toml-0.10.2-pyhcf101f3_3.conda
       - conda: https://prefix.dev/conda-forge/noarch/tomli-2.5.0-pyh5ded981_0.conda
@@ -142908,39 +142896,6 @@ packages:
   run_exports: {}
   size: 18546003
   timestamp: 1766684359934
-- conda: https://prefix.dev/conda-forge/linux-64/scikit-image-0.26.0-np2py312hd613345_1.conda
-  sha256: a7907bdb833f21fe1a26bd1a58e2255ab7ff5c0274e18fb00e0991da09e72a60
-  md5: ce319ff6bff3b5bd171567ab4bb1e462
-  depends:
-  - imageio >=2.33,!=2.35.0
-  - lazy-loader >=0.4
-  - networkx >=3.0
-  - numpy >=1.24
-  - packaging >=21.0
-  - pillow >=10.1
-  - python
-  - scipy >=1.11.4
-  - tifffile >=2022.8.12
-  - __glibc >=2.17,<3.0.a0
-  - libgcc >=15
-  - libstdcxx >=15
-  - python_abi 3.12.* *_cp312
-  - numpy >=1.25,<3
-  constrains:
-  - astropy-base >=6.0
-  - dask-core >=2023.2.0,!=2024.8.0
-  - matplotlib-base >=3.7
-  - pooch >=1.6.0
-  - pyamg >=5.2
-  - pywavelets >=1.6
-  - scikit-learn >=1.2
-  license: BSD-3-Clause
-  license_family: BSD
-  purls:
-  - pkg:pypi/scikit-image?source=hash-mapping
-  run_exports: {}
-  size: 18649598
-  timestamp: 1796102427969
 - conda: https://prefix.dev/conda-forge/linux-64/scikit-learn-1.9.0-np2py312h3226591_0.conda
   sha256: 8c0cd0326b5a17ddcf189fc4f119bf6871b7853595c088075847c484a3ed567e
   md5: e6e9b5795bb495325c3b4ebd451519aa
@@ -171595,39 +171550,6 @@ packages:
   run_exports: {}
   size: 11003934
   timestamp: 1729814516669
-- conda: https://prefix.dev/conda-forge/linux-aarch64/scikit-image-0.26.0-np2py312hb143fb1_1.conda
-  sha256: 61b5a71792a0568baefa37d6f441ef34cd1c60fe07f5aa23e50bdc36bb9f4045
-  md5: 7eb50eaf065baa35bfdcbdaee525199c
-  depends:
-  - imageio >=2.33,!=2.35.0
-  - lazy-loader >=0.4
-  - networkx >=3.0
-  - numpy >=1.24
-  - packaging >=21.0
-  - pillow >=10.1
-  - python
-  - scipy >=1.11.4
-  - tifffile >=2022.8.12
-  - libgcc >=15
-  - python 3.12.* *_cpython
-  - libstdcxx >=15
-  - numpy >=1.25,<3
-  - python_abi 3.12.* *_cp312
-  constrains:
-  - astropy-base >=6.0
-  - dask-core >=2023.2.0,!=2024.8.0
-  - matplotlib-base >=3.7
-  - pooch >=1.6.0
-  - pyamg >=5.2
-  - pywavelets >=1.6
-  - scikit-learn >=1.2
-  license: BSD-3-Clause
-  license_family: BSD
-  purls:
-  - pkg:pypi/scikit-image?source=hash-mapping
-  run_exports: {}
-  size: 18596530
-  timestamp: 1796102432868
 - conda: https://prefix.dev/conda-forge/linux-aarch64/scikit-image-0.26.0-np2py312hf5fa608_0.conda
   sha256: abf1568e90f5e56ab7b18a5a5e06512b916130d57d11d8830d3c586bd522f868
   md5: 945d9071782edf0ad2ba765feaccc53f
@@ -184629,23 +184551,6 @@ packages:
   run_exports: {}
   size: 238143
   timestamp: 1795777469479
-- conda: https://prefix.dev/conda-forge/noarch/tifffile-2026.12.12-pyhc364b38_0.conda
-  sha256: 517ed6e5523f132e255694425688474c692ccf7e2662c427f4831105ea386b26
-  md5: 72ce5cf10b3ab0bb38986f6c48ed1268
-  depends:
-  - python >=3.12
-  - numpy >=2.1
-  - python
-  constrains:
-  - imagecodecs >=2026.8.16
-  - matplotlib-base >=3.3
-  license: BSD-3-Clause
-  license_family: BSD
-  purls:
-  - pkg:pypi/tifffile?source=hash-mapping
-  run_exports: {}
-  size: 239163
-  timestamp: 1797158402045
 - conda: https://prefix.dev/conda-forge/noarch/timm-1.0.28-pyhcf101f3_0.conda
   sha256: 586a8cc9f29538695c6cb7e1efbe10b53adf4a14657e8f7aaf024f79c3e44aa2
   md5: 9a9a5936ff817212c9f3f143a116db7a

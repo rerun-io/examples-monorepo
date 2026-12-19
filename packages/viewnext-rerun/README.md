@@ -30,15 +30,24 @@ scores a run's views against a reference run (PSNR, SSIM, LPIPS and a contact sh
 | `VIEWNEXT_DATA` | `data/outputs` | Uploads and rendered outputs |
 | `VIEWNEXT_PORT` | `7871` | Server port |
 | `VIEWNEXT_DIT_ROUTE` | `auto` | `bf16-fast`, `bf16-offload` (the upstream baseline) or `bf16-resident` (90 GiB or more) |
-| `VIEWNEXT_OFFLOAD_GIB` | | GPU budget for resident DiT blocks |
-| `VIEWNEXT_PRELOAD_CAPTION` | `0` | Load the caption models at start instead of on the first new photo |
+| `VIEWNEXT_OFFLOAD_GIB` | `21` | GPU budget for resident DiT blocks on `bf16-fast` and `bf16-offload` |
+| `VIEWNEXT_PRELOAD_CAPTION` | `0` | `1` loads the fast route's caption models at start instead of on the first new photo |
 | `VIEWNEXT_MEMORY_MAX` | `130G` | `MemoryMax` of the app unit (`viewnext-start`) |
 | `VIEWNEXT_FLOOR_MIB` | `3072` | The watchdog stops the app below this `MemAvailable` |
 
-The other `VIEWNEXT_*` switches turn single parts of the fast route on or off (`FastConfig.from_env` in
-`runtime/fast_route.py`); a value other than `0`, `1` or empty fails at start.
+`src/spaces` stands in for Hugging Face's `spaces` package: the Space's `app.py` imports it first, and locally its
+`GPU` decorator only has to run the function.
 
 ## Tests
 
-`pixi run -e viewnext-rerun-dev --frozen gate`. The golden tier renders `single-photo-image` on the GPU and compares
-every view with `$VIEWNEXT_GOLDEN_REF`, a directory of accepted `view-*.jpg`.
+`pixi run -e viewnext-rerun-dev --frozen gate`. The golden tier renders `single-photo-image` (seed 0) on the GPU and
+requires every view to match, pixel for pixel, the views in `$VIEWNEXT_GOLDEN_REF`: the `.rrd` that `viewnext-run` saved
+for an accepted render of that example, e.g.
+
+```bash
+pixi run -e viewnext-rerun --frozen viewnext-run --template courtyard-athens --mode image --count 8 --seed 0 --rr-config.save golden.rrd
+VIEWNEXT_GOLDEN_REF=$PWD/golden.rrd pixi run -e viewnext-rerun-dev --frozen tests-golden
+```
+
+The views are JPEGs from the server, stored unchanged in the `.rrd` (`/world/targets/view_NN/pinhole`); a new
+reference is needed only when a change is meant to alter the render.

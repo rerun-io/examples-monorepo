@@ -31,9 +31,9 @@ def test_settings_forward_the_weights_data_and_route_variables_when_set() -> Non
     assert Settings.from_env(env, PROJECT).forwarded == (("VIEWNEXT_DIT_ROUTE", "bf16-offload"), ("VIEWNEXT_MODELS", "/data/models"))
 
 
-def test_settings_forward_the_offload_budget_and_attention_switches() -> None:
-    env: dict[str, str] = {"VIEWNEXT_OFFLOAD_GIB": "16", "VIEWNEXT_ATTENTION": "sage"}
-    assert Settings.from_env(env, PROJECT).forwarded == (("VIEWNEXT_ATTENTION", "sage"), ("VIEWNEXT_OFFLOAD_GIB", "16"))
+def test_settings_forward_the_offload_budget_and_preload_switches() -> None:
+    env: dict[str, str] = {"VIEWNEXT_OFFLOAD_GIB": "16", "VIEWNEXT_PRELOAD_CAPTION": "1"}
+    assert Settings.from_env(env, PROJECT).forwarded == (("VIEWNEXT_OFFLOAD_GIB", "16"), ("VIEWNEXT_PRELOAD_CAPTION", "1"))
 
 
 def test_settings_forward_every_viewnext_variable_and_nothing_else() -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -188,6 +189,13 @@ def _batched_decode_temporal_streaming(vae: MiniMaxH3VideoVAE, z: torch.Tensor, 
 
 
 def install_fast_vae_attention(vae: MiniMaxH3VideoVAE, mode: VaeAttentionMode = "sdpa") -> None:
+    """Replace the decoder blocks' forwards with the Triton kernels. Raises when the decoder does not fit them."""
+    if not _HAS_TRITON:
+        raise RuntimeError("the fast VAE kernels need Triton")
+    for index, block in enumerate(vae.decoder.transformer_blocks):
+        attn: Any = block.attn
+        if attn.norm_q is None or attn.norm_k is None or attn.norm_q.weight is not None or int(attn.dim_head) != 64:
+            raise ValueError(f"VAE decoder block {index}: the fused QK-norm kernel needs non-affine q/k norms and 64-wide heads")
     sageattn_fn: Any = __import__("sageattention").sageattn if mode == "sage" else None
     # One entry: (key tensor, cos half, sin half). Holding the key tensor means its address cannot be reused by a new table.
     rope_cache: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
@@ -198,33 +206,36 @@ def install_fast_vae_attention(vae: MiniMaxH3VideoVAE, mode: VaeAttentionMode = 
             B, S, _ = x.shape
             qkv, D = _a.to_qkv(x), int(_a.dim_head)
             H: int = int(qkv.shape[-1]) // (3 * D)
-            if _HAS_TRITON and qkv.is_cuda and qkv.dtype == torch.bfloat16 and qkv.is_contiguous() and rope is not None and _a.norm_q is not None and _a.norm_q.weight is None and D == 64:
+            if qkv.is_cuda and qkv.dtype == torch.bfloat16 and qkv.is_contiguous() and rope is not None:
                 cos, sin = rope
                 if not rope_cache or rope_cache[0][0] is not cos:
                     half = cos.shape[-1] // 2
                     rope_cache[:] = [(cos, cos[0, :, 0, :half].to(torch.float32).contiguous(), sin[0, :, 0, :half].to(torch.float32).contiguous())]
                 pair = rope_cache[0][1:]
-                q, k, v = torch.empty((B, S, H, D), device=qkv.device, dtype=qkv.dtype), torch.empty((B, S, H, D), device=qkv.device, dtype=qkv.dtype), torch.empty((B, S, H, D), device=qkv.device, dtype=qkv.dtype)
+                q, k, v = [torch.empty((B, S, H, D), device=qkv.device, dtype=qkv.dtype) for _ in range(3)]
                 qkv_kernel: Any = _vae_qkv_norm_rope_split_kernel
                 qkv_kernel[(B * S * H,)](qkv, pair[0], pair[1], q, k, v, float(_a.norm_q.eps), S, H=H, D=D, HALF_ROT=pair[0].shape[-1], num_warps=2)
             else:
                 q, k, v = torch.chunk(qkv.view(B, S, H, 3 * D), 3, dim=-1)
-                q, k = (_a.norm_q(q) if _a.norm_q is not None else q), (_a.norm_k(k) if _a.norm_k is not None else k)
+                q, k = _a.norm_q(q), _a.norm_k(k)
                 if rope is not None:
                     q, k = apply_rotary_pos_emb(q, rope), apply_rotary_pos_emb(k, rope)
-            out = sageattn_fn(q, k, v, tensor_layout="NHD", is_causal=False) if (sageattn_fn is not None and q.is_cuda and q.dtype in (torch.bfloat16, torch.float16)) else F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
+            if sageattn_fn is not None and q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
+                out = sageattn_fn(q, k, v, tensor_layout="NHD", is_causal=False)
+            else:
+                out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
             return _a.to_out(out.reshape(B, S, -1))
 
         def fast_ff(x: torch.Tensor, *, _f: Any = ff) -> torch.Tensor:
             gu = _f.w1(x)
-            if _HAS_TRITON and gu.is_cuda and gu.dtype == torch.bfloat16 and isinstance(_f.w2, Mxfp8Linear):
+            if gu.is_cuda and gu.dtype == torch.bfloat16 and isinstance(_f.w2, Mxfp8Linear):
                 with torch.autocast(device_type="cuda", enabled=False):
                     return _f.w2.forward_quantized(*swiglu_quant_mxfp8_triton(gu.reshape(-1, gu.shape[-1]))).view(*x.shape[:-1], _f.w2.out_features)
             g, up = gu.chunk(2, dim=-1)
             return _f.w2(F.silu(g) * up)
 
         def fast_blk(x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor] | None = None, *, _b: Any = block, _o: Any = orig_blk) -> torch.Tensor:
-            if not (_HAS_TRITON and x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous()):
+            if not (x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous()):
                 return _o(x, rope)
             B, S, C = x.shape
             bp2 = 1 << (C - 1).bit_length()
@@ -250,5 +261,5 @@ def install_fast_vae(vae: MiniMaxH3VideoVAE, *, attention_mode: VaeAttentionMode
             vae.tile_overlap_min = tile_overlap_override
         return batched_tiled_decode(vae, z, only_frame_index=None, max_batch=max_batch)
 
-    vae.tiled_decode = _tiled_or_direct  # type: ignore[method-assign]
-    vae._decode_temporal_streaming = lambda z, n, p: _batched_decode_temporal_streaming(vae, z, n, p, max_batch=max_batch)  # type: ignore[method-assign]
+    patch.object(vae, "tiled_decode", _tiled_or_direct).start()
+    patch.object(vae, "_decode_temporal_streaming", lambda z, n, p: _batched_decode_temporal_streaming(vae, z, n, p, max_batch=max_batch)).start()

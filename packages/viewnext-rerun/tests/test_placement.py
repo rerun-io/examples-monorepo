@@ -1,4 +1,4 @@
-"""Route choice and the bf16-offload streaming plan (pure parts; the GPU parts are checked in the bake-off)."""
+"""Route choice and the bf16-offload streaming plan (pure parts; the golden test runs the GPU parts)."""
 
 import pytest
 

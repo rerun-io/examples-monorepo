@@ -4847,11 +4847,11 @@ rich = "*"
 pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
 orjson = ">=3.11,<4"
+# simplecv requires hf-transfer; the conda build keeps it off PyPI.
 hf-transfer = "*"
 jaxtyping = "*"
 httpx = "*"
 torchmetrics = "*"
-scikit-image = "*"
 
 [feature.viewnext-rerun.target.linux-64.dependencies]
 sageattention = { version = "==2.2.0.d1a57a5", build = "py312_torch212_cuda130_*", channel = "https://prefix.dev/ai-demos" }

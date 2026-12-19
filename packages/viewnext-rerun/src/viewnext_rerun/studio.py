@@ -2,7 +2,6 @@
 
 import base64
 import math
-import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,13 +10,21 @@ from typing import Any, Literal, TypeAlias
 import numpy as np
 from jaxtyping import Float64
 
+from viewnext_rerun.records import CameraInput, CamerasPayload, CameraTargets, KeyframePose, TargetPath
+
 DEFAULT_PORT: int = 7871
 Mode: TypeAlias = Literal["image", "video"]
 Pose: TypeAlias = dict[str, Any]
 
 FLIP: Float64[np.ndarray, "4 4"] = np.diag([1.0, -1.0, -1.0, 1.0])
 ASPECTS: dict[str, tuple[int, int]] = {"16:9": (1280, 720), "9:16": (720, 1280), "4:3": (1024, 768), "3:4": (768, 1024), "1:1": (1024, 1024)}
-MIN_FRAMES, MAX_FRAMES, MIN_VIEWS, MAX_VIEWS, MAX_REFS, FPS, ARC_LENGTH_DIVISIONS = 22, 145, 6, 16, 8, 24, 200
+MIN_FRAMES: int = 22
+MAX_FRAMES: int = 145
+MIN_VIEWS: int = 6
+MAX_VIEWS: int = 16
+MAX_REFS: int = 8
+FPS: int = 24
+ARC_LENGTH_DIVISIONS: int = 200
 CONVENTION: str = "OpenCV c2w (x right, y down, z forward); world = the first input view's camera frame; metres (MoGe metric scale)"
 
 
@@ -25,10 +32,11 @@ def js_round(x: float) -> int:
     return math.floor(x + 0.5)
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class StudioRequest:
     images: list[bytes]
-    cameras: dict[str, Any]
+    """The visible input photos, as the template stores them."""
+    cameras: CamerasPayload
     aspect_ratio: str
 
 
@@ -82,9 +90,7 @@ def as_pose(key: dict[str, Any]) -> Pose:
     return {"position": np.asarray(key["position"], np.float64), "quaternion": np.asarray(key["quaternion"], np.float64), "fov": float(key["fov"])}
 
 
-def interpolate(keys: list[dict[str, Any]], n: int, face_forward: bool = False) -> tuple[list[Pose], list[int]]:
-    if face_forward:
-        raise NotImplementedError("faceForward paths are not ported (no studio template uses them)")
+def interpolate(keys: list[dict[str, Any]], n: int) -> tuple[list[Pose], list[int]]:
     poses: list[Pose] = [as_pose(k) for k in keys]
     if not poses:
         return [], []
@@ -133,7 +139,11 @@ def image_targets(keys: list[dict[str, Any]], frames: list[Pose], key_frames: li
 
 def quaternion_matrix(quaternion: Float64[np.ndarray, "4"]) -> Float64[np.ndarray, "3 3"]:
     x, y, z, w = quaternion / np.linalg.norm(quaternion)
-    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)], [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ])
 
 
 def cv_pose(position: Float64[np.ndarray, "3"], quaternion: Float64[np.ndarray, "4"]) -> Float64[np.ndarray, "4 4"]:
@@ -179,24 +189,26 @@ def studio_request(project: dict[str, Any], mode: Mode, count: int | None = None
     aspect: str = settings.get("aspect", "4:3")
     width, height = ASPECTS[aspect]
     views: list[dict[str, Any]] = project["views"]
-    inputs = [{"image": f"inputs/{i:02d}.png", "name": v["name"], "c2w": rows(view_pose(v["c2w"])), "K": v["header"]["K"], "width": v["header"]["width"], "height": v["header"]["height"], "scale": v.get("scale"), "model": v["header"].get("model")} for i, v in enumerate(views)]
     chosen: list[int] = [i for i, v in enumerate(views) if v.get("visible", True)]
     if len(chosen) > MAX_REFS:
         raise NotImplementedError(f"more than {MAX_REFS} visible views: the studio's nearest-view choice is not ported")
-    cameras: dict[str, Any] = {
-        "convention": CONVENTION, "fps": FPS, "inputs": [inputs[i] for i in chosen],
-        "targets": {"path": {"kind": "views", "width": width, "height": height, "c2w": [rows(cv_pose(t["position"], t["quaternion"])) for t in targets], "K": [intrinsics(t["fov"], width, height) for t in targets], "guide": [f"guide/{i:04d}.png" for i in range(len(targets))]}},
-        "keyframes": [{"c2w": rows(cv_pose(p["position"], p["quaternion"])), "vfov": p["fov"]} for p in map(as_pose, keys)],
-    }
+    inputs: list[CameraInput] = [
+        CameraInput(
+            image=f"inputs/{i:02d}.png", name=v["name"], c2w=rows(view_pose(v["c2w"])), K=[[float(x) for x in row] for row in v["header"]["K"]],
+            width=v["header"]["width"], height=v["header"]["height"], scale=None if v.get("scale") is None else float(v["scale"]), model=v["header"].get("model"),
+        )
+        for i, v in enumerate(views)
+    ]
+    path = TargetPath(
+        kind="views", width=width, height=height,
+        c2w=[rows(cv_pose(t["position"], t["quaternion"])) for t in targets],
+        K=[intrinsics(t["fov"], width, height) for t in targets],
+        guide=[f"guide/{i:04d}.png" for i in range(len(targets))],
+    )
+    keyframes: list[KeyframePose] = [KeyframePose(c2w=rows(cv_pose(p["position"], p["quaternion"])), vfov=p["fov"]) for p in map(as_pose, keys)]
+    cameras = CamerasPayload(convention=CONVENTION, fps=FPS, inputs=[inputs[i] for i in chosen], targets=CameraTargets(path=path), keyframes=keyframes)
     return StudioRequest(images=[base64.b64decode(views[i]["dataURL"].split(",", 1)[1]) for i in chosen], cameras=cameras, aspect_ratio=aspect)
 
 
 def space_dir() -> Path:
     return Path(sys.prefix) / "share" / "viewnext-space"
-
-
-def local_file(url: str) -> str:
-    m: re.Match[str] | None = re.search(r"/v1/files/([0-9a-f]{32}\.\w+)$", url)
-    if m is None:
-        raise ValueError(f"not an upload URL: {url}")
-    return m.group(1)

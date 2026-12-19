@@ -20,7 +20,10 @@ import tyro
 from viewnext_rerun.studio import DEFAULT_PORT
 from viewnext_rerun.watchdog import APP_UNIT, DEFAULT_FLOOR_MIB, mem_available_mib
 
-WATCHDOG_UNIT, TAILNET_UNIT, UNIT_GLOB, FORWARDED_PREFIX = "viewnext-rerun-watchdog", "viewnext-rerun-tailnet", "viewnext-rerun-*", "VIEWNEXT_"
+WATCHDOG_UNIT: str = "viewnext-rerun-watchdog"
+TAILNET_UNIT: str = "viewnext-rerun-tailnet"
+UNIT_GLOB: str = "viewnext-rerun-*"
+FORWARDED_PREFIX: str = "VIEWNEXT_"
 DEFAULT_MEMORY_MAX: str = "130G"
 LAUNCHER_ONLY: frozenset[str] = frozenset({"VIEWNEXT_PORT", "VIEWNEXT_MEMORY_MAX", "VIEWNEXT_FLOOR_MIB"})
 
@@ -40,7 +43,13 @@ class Settings:
 
     @staticmethod
     def from_env(env: Mapping[str, str], project: Path) -> "Settings":
-        return Settings(project, int(env.get("VIEWNEXT_PORT", str(DEFAULT_PORT))), env.get("VIEWNEXT_MEMORY_MAX", DEFAULT_MEMORY_MAX), int(env.get("VIEWNEXT_FLOOR_MIB", str(DEFAULT_FLOOR_MIB))), tuple(sorted((k, v) for k, v in env.items() if k.startswith(FORWARDED_PREFIX) and k not in LAUNCHER_ONLY)))
+        return Settings(
+            project=project,
+            port=int(env.get("VIEWNEXT_PORT", str(DEFAULT_PORT))),
+            memory_max=env.get("VIEWNEXT_MEMORY_MAX", DEFAULT_MEMORY_MAX),
+            floor_mib=int(env.get("VIEWNEXT_FLOOR_MIB", str(DEFAULT_FLOOR_MIB))),
+            forwarded=tuple(sorted((k, v) for k, v in env.items() if k.startswith(FORWARDED_PREFIX) and k not in LAUNCHER_ONLY)),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,13 +60,20 @@ class UnitState:
 
 
 def watchdog_argv(python: str, settings: Settings) -> list[str]:
-    return ["systemd-run", "--user", f"--unit={WATCHDOG_UNIT}", "-p", "MemoryMax=256M", "--collect", python, "-m", "viewnext_rerun.watchdog", "--floor-mib", str(settings.floor_mib), "--log", str(settings.data_dir / "logs" / "watchdog.log")]
+    return [
+        "systemd-run", "--user", f"--unit={WATCHDOG_UNIT}", "-p", "MemoryMax=256M", "--collect",
+        python, "-m", "viewnext_rerun.watchdog", "--floor-mib", str(settings.floor_mib), "--log", str(settings.data_dir / "logs" / "watchdog.log"),
+    ]
 
 
 def app_argv(pixi: str, settings: Settings) -> list[str]:
     forwarded = [a for k, v in settings.forwarded for a in ("-E", f"{k}={v}")]
     log_path: str = shlex.quote(str(settings.data_dir / "logs" / "app.log"))
-    return ["systemd-run", "--user", f"--unit={APP_UNIT}", "-p", f"MemoryMax={settings.memory_max}", "-p", "MemorySwapMax=1G", "--collect", f"--working-directory={settings.project}", "-E", f"VIEWNEXT_PORT={settings.port}", *forwarded, "-E", f"PATH={Path(pixi).parent}:/usr/bin:/bin", "/usr/bin/bash", "-c", f"exec {shlex.quote(pixi)} run -e viewnext-rerun --frozen viewnext-serve > {log_path} 2>&1"]
+    return [
+        "systemd-run", "--user", f"--unit={APP_UNIT}", "-p", f"MemoryMax={settings.memory_max}", "-p", "MemorySwapMax=1G", "--collect",
+        f"--working-directory={settings.project}", "-E", f"VIEWNEXT_PORT={settings.port}", *forwarded, "-E", f"PATH={Path(pixi).parent}:/usr/bin:/bin",
+        "/usr/bin/bash", "-c", f"exec {shlex.quote(pixi)} run -e viewnext-rerun --frozen viewnext-serve > {log_path} 2>&1",
+    ]
 
 
 def find_pixi(env: Mapping[str, str], which: Callable[[str], str | None]) -> str:

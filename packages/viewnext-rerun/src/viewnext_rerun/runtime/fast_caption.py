@@ -13,7 +13,8 @@ import torch.nn as nn
 from PIL import Image
 from safetensors import safe_open
 
-from viewnext_rerun.runtime.memory import GIB, HostSwap, empty_cache, module_bytes, pin_slots, point_slots, tensor_slots
+from viewnext_rerun.runtime.memory import HostSwap, empty_cache, pin_slots, tensor_slots
+from viewnext_rerun.runtime.placement import BlockStreamer
 
 
 def load_ref2va_text_layers_only(ref2va_root: Path, *, num_layers: int = 50) -> tuple[Any, Any]:
@@ -50,15 +51,14 @@ def unloaded_parameters(module: nn.Module) -> list[str]:
 
 
 class FastRef2VAEncoder:
-    """Warm exact-BF16 MiniMax-H3 Ref2VA text encoder (pinned host RAM, ephemeral 2-slot async DMA)."""
+    """Warm exact-BF16 MiniMax-H3 Ref2VA text encoder: layers in pinned host RAM, streamed through 2 GPU slots per call."""
 
     def __init__(self, ref2va_root: Path, *, device: str = "cuda") -> None:
         self.ref2va_root, self.device = ref2va_root, torch.device(device)
         self._lock: threading.Lock = threading.Lock()
         self._encoder: Any = None
         self._processor: Any = None
-        self._layout: list[list[tuple[nn.Module, str, bool]]] = []
-        self._host: list[list[torch.Tensor]] = []
+        self._host: dict[int, list[torch.Tensor]] = {}
 
     def ensure_loaded(self) -> None:
         if self._encoder is not None:
@@ -72,11 +72,7 @@ class FastRef2VAEncoder:
             layers: nn.ModuleList = encoder.model.language_model.layers
             encoder.model.language_model.rotary_emb.to(self.device)
             empty_cache()
-            self._layout, self._host = [], []
-            for layer in layers:
-                slots = tensor_slots(layer)
-                self._layout.append(slots)
-                self._host.append(pin_slots(slots))
+            self._host = {i: pin_slots(tensor_slots(layer)) for i, layer in enumerate(layers)}
             self._encoder, self._processor = encoder, processor
             print(f"fast_caption: Ref2VA (bf16, pinned-ephemeral, 50 layers) ready in {time.perf_counter() - t0:.1f} s", flush=True)
 
@@ -88,51 +84,19 @@ class FastRef2VAEncoder:
         assert self._processor is not None and self._encoder is not None
         token_ids, _tags = presentation_t2va(self._processor.tokenizer, text or " ")
         lm = self._encoder.model.language_model
-        layers: nn.ModuleList = lm.layers
-        dev, n_layers, n_slots = self.device, len(layers), 2
-        bufs = [[torch.empty_like(t, device=dev) for t in self._host[0]] for _ in range(n_slots)]
-        ready, free = [torch.cuda.Event() for _ in range(n_slots)], [torch.cuda.Event() for _ in range(n_slots)]
-        copy_stream = torch.cuda.Stream(dev)
-
-        def fetch(idx: int) -> None:
-            if idx >= n_layers:
-                return
-            slot = idx % n_slots
-            copy_stream.wait_event(free[slot])
-            with torch.cuda.stream(copy_stream):
-                for tgt, src in zip(bufs[slot], self._host[idx], strict=True):
-                    tgt.copy_(src, non_blocking=True)
-                ready[slot].record(copy_stream)
-
-        handles: list[Any] = []
-        for idx in range(n_layers):
-            def _pre(_m: nn.Module, _a: Any, i: int = idx) -> None:
-                torch.cuda.current_stream(dev).wait_event(ready[i % n_slots])
-                point_slots(self._layout[i], bufs[i % n_slots])
-
-            def _post(_m: nn.Module, _a: Any, _o: Any, i: int = idx) -> None:
-                free[i % n_slots].record(torch.cuda.current_stream(dev))
-                point_slots(self._layout[i], self._host[i])
-                fetch(i + n_slots)
-
-            handles.append(layers[idx].register_forward_pre_hook(_pre))
-            handles.append(layers[idx].register_forward_hook(_post))
-
+        dev: torch.device = self.device
+        streamer: BlockStreamer = BlockStreamer(lm.layers, tuple(range(len(lm.layers))), dev, host=self._host, wrap=False)
         try:
-            for idx in range(min(n_slots, n_layers)):
-                fetch(idx)
             inputs_embeds: torch.Tensor = lm.embed_tokens(token_ids.unsqueeze(0)).to(device=dev, dtype=torch.bfloat16)
             seq_len: int = inputs_embeds.shape[1]
             pos_ids: torch.Tensor = torch.arange(seq_len, device=dev, dtype=torch.long).view(1, 1, seq_len).expand(3, 1, seq_len)
-            hidden: torch.Tensor = lm(inputs_embeds=inputs_embeds, attention_mask=torch.ones((1, seq_len), device=dev, dtype=torch.long), position_ids=pos_ids, use_cache=False, output_hidden_states=False, return_dict=True).last_hidden_state[0]
+            mask: torch.Tensor = torch.ones((1, seq_len), device=dev, dtype=torch.long)
+            out = lm(inputs_embeds=inputs_embeds, attention_mask=mask, position_ids=pos_ids, use_cache=False, output_hidden_states=False, return_dict=True)
+            hidden: torch.Tensor = out.last_hidden_state[0]
             return hidden.detach().cpu().to(torch.bfloat16).contiguous()
         finally:
-            torch.cuda.synchronize(dev)
-            for h in handles:
-                h.remove()
-            for idx in range(n_layers):
-                point_slots(self._layout[idx], self._host[idx])
-            del bufs, copy_stream, ready, free
+            streamer.close()
+            del streamer
             empty_cache()
 
 
@@ -153,11 +117,10 @@ def keep_per_layer_embeddings_on_cpu(model: nn.Module, device: torch.device) -> 
 
 
 class FastGemmaCaptioner:
-    """Warm exact-BF16 Gemma 4 E4B captioner: strips unused audio tower and swaps cleanly to host."""
+    """Warm exact-BF16 Gemma 4 E4B captioner: no audio tower, per-layer table on the CPU, pinned swap to host between captions."""
 
-    def __init__(self, model_dir: Path, *, device: str = "cuda", keep_resident: bool = False, pinned_swap: bool = True, cpu_per_layer_table: bool = True) -> None:
-        self.model_dir, self.device, self.keep_resident = model_dir, torch.device(device), keep_resident
-        self.pinned_swap, self.cpu_per_layer_table = pinned_swap, cpu_per_layer_table
+    def __init__(self, model_dir: Path, *, device: str = "cuda") -> None:
+        self.model_dir, self.device = model_dir, torch.device(device)
         self._lock: threading.Lock = threading.Lock()
         self._processor: Any = None
         self._model: Any = None
@@ -174,44 +137,48 @@ class FastGemmaCaptioner:
             t0: float = time.perf_counter()
             self._processor = AutoProcessor.from_pretrained(str(self.model_dir))
             model = AutoModelForImageTextToText.from_pretrained(str(self.model_dir), dtype=torch.bfloat16).eval()
-            if (inner := getattr(model, "model", None)) is not None:
-                for attr in ("audio_tower", "embed_audio", "audio_projector"):
-                    if hasattr(inner, attr):
-                        setattr(inner, attr, None)
-            if self.keep_resident:
-                free_bytes, _ = torch.cuda.mem_get_info(self.device)
-                if module_bytes(model) + 3 * GIB <= free_bytes:
-                    model.to(self.device)
-                else:
-                    self.keep_resident = False
-            swap: HostSwap | None = None
-            if not self.keep_resident:
-                table: tuple[nn.Module, ...] = (keep_per_layer_embeddings_on_cpu(model, self.device),) if self.cpu_per_layer_table else ()
-                swap = HostSwap(model, on_device=lambda _t: True, to_device=lambda t: t.to(self.device, non_blocking=True), keep_host_copy=True, exclude=table, pack_pinned=self.pinned_swap)
-                swap.release()
+            for attr in ("audio_tower", "embed_audio", "audio_projector"):
+                setattr(model.model, attr, None)
+            table: nn.Module = keep_per_layer_embeddings_on_cpu(model, self.device)
+            swap: HostSwap = HostSwap(
+                model, on_device=lambda _t: True, to_device=lambda t: t.to(self.device, non_blocking=True),
+                keep_host_copy=True, exclude=(table,), pack_pinned=True,
+            )
+            swap.release()
             # Assigned last: a first release that fails (it pins about 9 GiB) leaves the captioner unloaded, so the next call tries again.
             self._swap, self._model = swap, model
-            print(f"fast_caption: Gemma 4 E4B (bf16, resident={self.keep_resident}) ready in {time.perf_counter() - t0:.1f} s", flush=True)
+            print(f"fast_caption: Gemma 4 E4B (bf16) ready in {time.perf_counter() - t0:.1f} s", flush=True)
 
     @torch.inference_mode()
     def __call__(self, images: list[Image.Image], *, attempts: int = 3, max_new_tokens: int = 768) -> str:
         from inference.captions import INSTRUCTION, WORDS, caption_problem, revision_instruction
 
         self.ensure_loaded()
+        assert self._swap is not None
+        self._swap.restore()
         try:
-            if self._swap is not None:
-                self._swap.restore()
-            views: list[Image.Image] = [img.convert("RGB").resize((max(1, round(img.size[0] * 384 / min(img.size))), max(1, round(img.size[1] * 384 / min(img.size))))) for img in images]
+            views: list[Image.Image] = [img.convert("RGB").resize(_short_side(img.size, 384)) for img in images]
             conv = [{"role": "user", "content": [*({"type": "image", "image": v} for v in views), {"type": "text", "text": INSTRUCTION.format(**WORDS)}]}]
             caption: str = ""
             for attempt in range(attempts):
-                turns = conv if not attempt else conv + [{"role": "assistant", "content": [{"type": "text", "text": caption}]}, {"role": "user", "content": [{"type": "text", "text": revision_instruction(caption)}]}]
-                inputs = self._processor.apply_chat_template([turns], tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt", padding=True, enable_thinking=False).to(self.device, dtype=torch.bfloat16)
+                revision = [
+                    {"role": "assistant", "content": [{"type": "text", "text": caption}]},
+                    {"role": "user", "content": [{"type": "text", "text": revision_instruction(caption)}]},
+                ]
+                turns = conv if not attempt else conv + revision
+                inputs = self._processor.apply_chat_template(
+                    [turns], tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt", padding=True, enable_thinking=False,
+                ).to(self.device, dtype=torch.bfloat16)
                 out = self._model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False, use_cache=True)
-                caption = " ".join(self._processor.batch_decode(out[:, inputs.input_ids.shape[1] :], skip_special_tokens=True)[0].strip().strip('"').split())
+                decoded: str = self._processor.batch_decode(out[:, inputs.input_ids.shape[1] :], skip_special_tokens=True)[0]
+                caption = " ".join(decoded.strip().strip('"').split())
                 if caption_problem(caption) is None:
                     break
             return caption
         finally:
-            if self._swap is not None:
-                self._swap.release()
+            self._swap.release()
+
+
+def _short_side(size: tuple[int, int], short: int) -> tuple[int, int]:
+    """`size` scaled so its short side is `short` pixels."""
+    return max(1, round(size[0] * short / min(size))), max(1, round(size[1] * short / min(size)))

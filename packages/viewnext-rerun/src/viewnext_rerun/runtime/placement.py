@@ -7,14 +7,18 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, TypeAlias, get_args
 
 import torch
+from torch.utils.hooks import RemovableHandle
 
 from viewnext_rerun.runtime.adaln import AdalnReport, reduce_adaln
-from viewnext_rerun.runtime.fast_route import FAST_ROUTES, FastConfig, place_fast
+from viewnext_rerun.runtime.fast_route import FAST_ROUTES, prepare_fast_vae
 from viewnext_rerun.runtime.memory import GIB, module_bytes, pin_slots, point_slots, tensor_slots
 
 Route: TypeAlias = Literal["bf16-resident", "bf16-offload", "bf16-fast"]
 ROUTES: tuple[Route, ...] = get_args(Route)
-RESIDENT_MIN_BYTES, SMALL_GPU_ROUTE, OFFLOAD_BUDGET_BYTES, STREAM_SLOTS = 90 * GIB, "bf16-fast", 21 * GIB, 2
+RESIDENT_MIN_BYTES: int = 90 * GIB
+SMALL_GPU_ROUTE: Route = "bf16-fast"
+OFFLOAD_BUDGET_BYTES: int = 21 * GIB
+STREAM_SLOTS: int = 2
 # The fast routes decode with MXFP8 `F.scaled_mm`, which only Blackwell (sm_120) and later GPUs run.
 FAST_MIN_CAPABILITY: tuple[int, int] = (12, 0)
 
@@ -70,22 +74,30 @@ class HostCopy:
 
 
 class BlockStreamer:
-    """Stream DiT blocks from pinned host memory through `slots` GPU buffers ahead of compute."""
+    """Stream blocks from pinned host memory through `slots` GPU buffers ahead of compute.
 
-    def __init__(self, blocks: torch.nn.ModuleList, streamed: tuple[int, ...], device: torch.device, slots: int = STREAM_SLOTS) -> None:
-        if len(streamed) % slots:
+    With `wrap`, the last blocks prefetch the first ones for the next forward pass and the hooks stay for good
+    (the DiT). Without it, the stream ends at the last block and the caller calls `close()` after one pass.
+    """
+
+    def __init__(
+        self, blocks: torch.nn.ModuleList, streamed: tuple[int, ...], device: torch.device, slots: int = STREAM_SLOTS,
+        *, host: dict[int, list[torch.Tensor]] | None = None, wrap: bool = True,
+    ) -> None:
+        if wrap and len(streamed) % slots:
             raise ValueError(f"{len(streamed)} streamed blocks are not a multiple of {slots} slots")
-        self.order, self.device, self.slots = streamed, device, slots
+        self.order, self.device, self.slots, self.wrap = streamed, device, slots, wrap
         self.layout = {i: tensor_slots(blocks[i]) for i in streamed}
-        self.host = {i: pin_slots(self.layout[i]) for i in streamed}
+        self.host = host if host is not None else {i: pin_slots(self.layout[i]) for i in streamed}
         self.buffers = [[torch.empty_like(t, device=device) for t in self.host[streamed[0]]] for _ in range(slots)]
         self.owner: list[int | None] = [None] * slots
         self.ready, self.free = [torch.cuda.Event() for _ in range(slots)], [torch.cuda.Event() for _ in range(slots)]
         self.copy_stream, self.position = torch.cuda.Stream(device), {idx: p for p, idx in enumerate(streamed)}
+        self.handles: list[RemovableHandle] = []
         for idx in streamed:
-            blocks[idx].register_forward_pre_hook(functools.partial(self._before, idx))
+            self.handles.append(blocks[idx].register_forward_pre_hook(functools.partial(self._before, idx)))
             # always_call: after a block raises, its parameters must point back at host memory, not at the shared GPU buffer.
-            blocks[idx].register_forward_hook(functools.partial(self._after, idx), always_call=True)
+            self.handles.append(blocks[idx].register_forward_hook(functools.partial(self._after, idx), always_call=True))
         for idx in streamed[:slots]:
             self._fetch(idx)
 
@@ -109,7 +121,18 @@ class BlockStreamer:
         slot = self.position[index] % self.slots
         self.free[slot].record(torch.cuda.current_stream(self.device))
         point_slots(self.layout[index], self.host[index])
-        self._fetch(self.order[(self.position[index] + self.slots) % len(self.order)])
+        upcoming: int = self.position[index] + self.slots
+        if self.wrap or upcoming < len(self.order):
+            self._fetch(self.order[upcoming % len(self.order)])
+
+    def close(self) -> None:
+        """Remove the hooks, point every block back at host memory and drop the GPU buffers."""
+        torch.cuda.synchronize(self.device)
+        for handle in self.handles:
+            handle.remove()
+        for idx in self.order:
+            point_slots(self.layout[idx], self.host[idx])
+        self.handles, self.buffers = [], []
 
 
 @dataclass(slots=True)
@@ -120,12 +143,10 @@ class Placement:
     resident_blocks: int = 0
     streamed_blocks: int = 0
     gpu_weight_bytes: int = 0
+    vae_quant_linears: int = 0
     seconds: float = 0.0
     vae: HostCopy | None = field(default=None, repr=False)
     streamer: BlockStreamer | None = field(default=None, repr=False)
-
-    def summary(self) -> dict[str, float | int | str]:
-        return {"route": self.route, "adaln_rank": self.adaln_rank, "adaln_error": self.adaln_error, "resident_blocks": self.resident_blocks, "streamed_blocks": self.streamed_blocks, "gpu_weight_gib": round(self.gpu_weight_bytes / GIB, 2), "place_s": round(self.seconds, 1)}
 
 
 def _move_non_block(dit: torch.nn.Module, device: torch.device) -> None:
@@ -174,26 +195,17 @@ def attach_vae_host_copy(pipe: Any, vae: torch.nn.Module, device: torch.device) 
     return host_copy
 
 
-def place(nvs: Any, route: Route, device: torch.device, offload_budget_bytes: int = OFFLOAD_BUDGET_BYTES, log: Callable[[str], None] = print) -> Placement:
+def place(nvs: Any, route: Route, device: torch.device, offload_budget_bytes: int, log: Callable[[str], None] = print) -> Placement:
     started: float = time.time()
-    if route in FAST_ROUTES:
-        fi = place_fast(nvs, FastConfig.from_env(route), device, log=log, offload_budget_bytes=offload_budget_bytes)
-        s = fi["summary"]
-        return Placement(
-            route=route,
-            adaln_rank=int(s["adaln_rank"]),
-            adaln_error=float(s["adaln_error"]),
-            resident_blocks=int(s["resident_blocks"]),
-            streamed_blocks=int(s["streamed_blocks"]),
-            gpu_weight_bytes=int(s["dit_weight_bytes"]),
-            seconds=float(s["place_s"]),
-            vae=fi["vae_host"],
-            streamer=fi["streamer"],
-        )
     pipe = nvs.pipe
     adaln, plan, streamer = place_dit_and_children(nvs, device, offload_budget_bytes)
     log(f"placement: AdaLN rank {adaln.rank} (curve error {adaln.error:.1e}), {adaln.freed_bytes / GIB:.1f} GiB of dense AdaLN dropped")
-    vae: HostCopy = attach_vae_host_copy(pipe, pipe.video_vae, device)
+    vae: HostCopy | None = None
+    vae_quant_linears: int = 0
+    if route in FAST_ROUTES:
+        vae_quant_linears = prepare_fast_vae(pipe, device)
+    else:
+        vae = attach_vae_host_copy(pipe, pipe.video_vae, device)
     torch.cuda.empty_cache()
     placement = Placement(
         route=route,
@@ -202,15 +214,16 @@ def place(nvs: Any, route: Route, device: torch.device, offload_budget_bytes: in
         resident_blocks=len(plan.resident),
         streamed_blocks=len(plan.streamed),
         gpu_weight_bytes=plan.gpu_bytes,
+        vae_quant_linears=vae_quant_linears,
         seconds=time.time() - started,
         vae=vae,
         streamer=streamer,
     )
-    log(f"placement: {placement.summary()}, GPU allocated {torch.cuda.memory_allocated(device) / GIB:.1f} GiB")
+    log(f"placement: {placement}, GPU allocated {torch.cuda.memory_allocated(device) / GIB:.1f} GiB")
     return placement
 
 
-def install(route: Route, offload_budget_bytes: int = OFFLOAD_BUDGET_BYTES, log: Callable[[str], None] = print) -> None:
+def install(route: Route, offload_budget_bytes: int, log: Callable[[str], None] = print) -> None:
     if route == "bf16-resident":
         raise ValueError("bf16-resident keeps app.py's own .to; install() is for the small-GPU routes")
     from diffsynth.diffusion.base_pipeline import BasePipeline

@@ -11,6 +11,8 @@ from typing import Literal, Protocol, TypeAlias, runtime_checkable
 import torch
 from safetensors.torch import load_file, save_file
 
+from viewnext_rerun.watchdog import meminfo_kib
+
 GIB: int = 2**30
 COMPLETE: str = "COMPLETE"
 _PIN_ALIGN: int = 256
@@ -74,16 +76,11 @@ def cgroup_headroom(limit: str, stat: str) -> int | None:
 
 
 def system_available_bytes() -> int:
-    free: int | None = None
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith("MemAvailable:"):
-            free = int(line.split()[1]) * 1024
-            break
-    if free is None:
-        raise ValueError("no MemAvailable line in /proc/meminfo")
-    if (folder := _cgroup_dir()) is not None and (hr := cgroup_headroom((folder / "memory.max").read_text().strip(), (folder / "memory.stat").read_text())) is not None:
-        free = min(free, hr)
-    return free
+    free: int = meminfo_kib(Path("/proc/meminfo").read_text(), "MemAvailable") * 1024
+    if (folder := _cgroup_dir()) is None:
+        return free
+    headroom: int | None = cgroup_headroom((folder / "memory.max").read_text().strip(), (folder / "memory.stat").read_text())
+    return free if headroom is None else min(free, headroom)
 
 
 def cuda_free_bytes() -> int:

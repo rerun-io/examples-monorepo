@@ -5,14 +5,16 @@ import importlib.util
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from unittest.mock import patch
 
 from viewnext_rerun.download import models_dir
-from viewnext_rerun.kernels.attention import install as install_attention
-from viewnext_rerun.runtime.fast_route import FAST_ROUTES, FastConfig, adapt_fast_caption, hook_vae_decode_profile, with_step_cache
+from viewnext_rerun.kernels.attention import UPSTREAM_ATTENTION, install_sdpa
+from viewnext_rerun.runtime.fast_route import FAST_ROUTES, adapt_fast_caption, caption_dit_swap, hook_vae_decode_profile, with_step_cache
 from viewnext_rerun.runtime.hub import LocalHub, pinned_torch_hub_load
 from viewnext_rerun.runtime.memory import GIB, HostSwap, MemoryManager, ModuleSwap, discrete_gpu_probe
 from viewnext_rerun.runtime.placement import OFFLOAD_BUDGET_BYTES, Route, resolve_route
@@ -23,13 +25,37 @@ from viewnext_rerun.runtime.text_encoder import LocalTextEncoder, gemma_captione
 from viewnext_rerun.studio import DEFAULT_PORT, space_dir
 
 
+@dataclass(frozen=True, slots=True)
+class ServeConfig:
+    """The operator switches, read once at start."""
+
+    route: Route
+    """`VIEWNEXT_DIT_ROUTE`: `auto` picks by GPU memory and compute capability."""
+    offload_budget_bytes: int = OFFLOAD_BUDGET_BYTES
+    """`VIEWNEXT_OFFLOAD_GIB`: the GPU budget for resident DiT blocks on the small-GPU routes."""
+    preload_caption: bool = False
+    """`VIEWNEXT_PRELOAD_CAPTION=1`: load the fast route's caption models at start, not on the first new photo."""
+
+    @staticmethod
+    def from_env(env: Mapping[str, str], gpu_total_bytes: int, gpu_capability: tuple[int, int]) -> "ServeConfig":
+        gib: str = env.get("VIEWNEXT_OFFLOAD_GIB", "").strip()
+        preload: str = env.get("VIEWNEXT_PRELOAD_CAPTION", "0").strip()
+        if preload not in ("0", "1"):
+            raise ValueError(f"VIEWNEXT_PRELOAD_CAPTION must be 0 or 1, got {preload!r}")
+        return ServeConfig(
+            route=resolve_route(env.get("VIEWNEXT_DIT_ROUTE", "auto"), gpu_total_bytes, gpu_capability),
+            offload_budget_bytes=round(float(gib) * GIB) if gib else OFFLOAD_BUDGET_BYTES,
+            preload_caption=preload == "1",
+        )
+
+
 def pin_torch_hub() -> None:
     import torch.hub
 
     tree: Path = Path(sys.prefix) / "share" / "dinov2"
     if not (tree / "hubconf.py").is_file():
         raise FileNotFoundError(f"{tree}/hubconf.py is missing: dinov2-src is not installed")
-    torch.hub.load = pinned_torch_hub_load({"facebookresearch/dinov2": tree}, torch.hub.load)
+    patch.object(torch.hub, "load", pinned_torch_hub_load({"facebookresearch/dinov2": tree}, torch.hub.load)).start()
 
 
 def load_h3_on(device: str) -> None:
@@ -37,23 +63,23 @@ def load_h3_on(device: str) -> None:
 
     nvs_cls: Any = MiniMaxH3VideoNVSPipeline
     orig = nvs_cls.from_pretrained.__func__
-    nvs_cls.from_pretrained = classmethod(lambda cls, *a, **kw: orig(cls, *a, **{**kw, "device": device}))
+    patch.object(nvs_cls, "from_pretrained", classmethod(lambda cls, *a, **kw: orig(cls, *a, **{**kw, "device": device}))).start()
 
 
 def load_space_app(space: Path, hub: LocalHub) -> Any:
     import huggingface_hub
 
-    hf: Any = huggingface_hub
-    hf.hf_hub_download, hf.snapshot_download = hub.hf_hub_download, hub.snapshot_download
+    patch.object(huggingface_hub, "hf_hub_download", hub.hf_hub_download).start()
+    patch.object(huggingface_hub, "snapshot_download", hub.snapshot_download).start()
     sys.path.insert(0, str(space))
-    from viewnext import multiview as _mv  # pyrefly: ignore[missing-import]
+    from viewnext import multiview  # pyrefly: ignore[missing-import]
 
-    def _cpu_mv_init(self: Any, model_path: str, lifter: Any, device: str = "cuda") -> None:
+    def cpu_multiview_init(self: Any, model_path: str, lifter: Any, device: str = "cuda") -> None:
         from mapanything.models import MapAnything
 
         self.model, self.lifter, self.device = MapAnything.from_pretrained(model_path).eval(), lifter, device
 
-    _mv.MultiView.__init__ = _cpu_mv_init
+    patch.object(multiview.MultiView, "__init__", cpu_multiview_init).start()
     spec = importlib.util.spec_from_file_location("app", space / "app.py")
     assert spec is not None and spec.loader is not None
     module: Any = importlib.util.module_from_spec(spec)
@@ -87,7 +113,8 @@ def peak_logged(name: str, function: Callable[..., Any]) -> Callable[..., Any]:
         try:
             return function(*args, **kwargs)
         finally:
-            print(f"{name}: GPU peak reserved {torch.cuda.max_memory_reserved() / GIB:.2f} GiB, allocated {torch.cuda.max_memory_allocated() / GIB:.2f} GiB", flush=True)
+            reserved, allocated = torch.cuda.max_memory_reserved() / GIB, torch.cuda.max_memory_allocated() / GIB
+            print(f"{name}: GPU peak reserved {reserved:.2f} GiB, allocated {allocated:.2f} GiB", flush=True)
 
     return wrapper
 
@@ -108,6 +135,7 @@ def on_gpu_while(weights: Any, function: Callable[..., Any]) -> Callable[..., An
 
 
 def vae_offloaded_on_error(nvs: Any, function: Callable[..., Any]) -> Callable[..., Any]:
+    """On an error, send the VAE back to host memory (it has a host copy only on `bf16-offload`)."""
     import torch
 
     @functools.wraps(function)
@@ -115,63 +143,73 @@ def vae_offloaded_on_error(nvs: Any, function: Callable[..., Any]) -> Callable[.
         try:
             return function(*args, **kwargs)
         except Exception:
-            if hasattr(nvs, "placement") and nvs.placement.vae is not None:
+            if nvs.placement.vae is not None:
                 nvs.placement.vae.offload()
-            elif hasattr(nvs, "pipe"):
-                nvs.pipe.load_models_to_device([])
             torch.cuda.empty_cache()
             raise
 
     return wrapper
 
 
-def offload_budget_bytes() -> int:
-    gib: str | None = os.environ.get("VIEWNEXT_OFFLOAD_GIB")
-    return round(float(gib) * GIB) if gib else OFFLOAD_BUDGET_BYTES
+def caption_encoder(app: Any, models: Path, memory: MemoryManager, *, streamed: bool) -> LocalTextEncoder:
+    """The upstream Gemma captioner and Ref2VA encoder; `streamed` streams Ref2VA beside the DiT."""
+    ref2va: Path = models / "MiniMax-H3" / "Ref2VA"
+    return LocalTextEncoder(
+        memory=memory, caption=gemma_captioner(models / "gemma-4-E4B-it", memory),
+        encode=h3_streamed_text_encoder(ref2va, memory) if streamed else h3_text_encoder(ref2va, memory),
+        cache_get=app._cache_get, cache_put=app._cache_put, fallback=(app.EMBEDDINGS["scene"], app.DEFAULT_PROMPT),
+        caption_view=app._caption_view, encode_beside_dit=streamed,
+    )
 
 
-def dit_route() -> Route:
+def hold_multiview_on_cpu(app: Any, memory: MemoryManager) -> None:
+    """Keep MapAnything on the CPU and give it the GPU only while it holds the DiT's slot."""
     import torch
 
-    return resolve_route(os.environ.get("VIEWNEXT_DIT_ROUTE", "auto"), torch.cuda.get_device_properties(0).total_memory, torch.cuda.get_device_capability(0))
+    app.MULTIVIEW.model.to("cpu")
+    torch.cuda.empty_cache()
+    for name in ("reconstruct", "reconstruct_posed"):
+        patch.object(app.MULTIVIEW, name, holding(memory, "dit", on_gpu_while(app.MULTIVIEW.model, getattr(app.MULTIVIEW, name)))).start()
+    patch.object(app, "_lift_gpu", holding(memory, "dit", app._lift_gpu)).start()
 
 
-def adapt(app: Any, models: Path, route: Route) -> None:
-    small_gpu: bool = route != "bf16-resident"
-    cfg: FastConfig | None = FastConfig.from_env(route) if route in FAST_ROUTES else None
-    memory: MemoryManager = MemoryManager(gpu_available_bytes=discrete_gpu_probe())
-    ref2va: Path = models / "MiniMax-H3" / "Ref2VA"
-    if small_gpu:
-        import torch
-
-        memory.register("dit", HostSwap(app.NVS.pipe.dit))
-        app.MULTIVIEW.model.to("cpu")
-        torch.cuda.empty_cache()
-        for m in ("reconstruct", "reconstruct_posed"):
-            setattr(app.MULTIVIEW, m, holding(memory, "dit", on_gpu_while(app.MULTIVIEW.model, getattr(app.MULTIVIEW, m))))
-        app._lift_gpu = holding(memory, "dit", app._lift_gpu)
-    else:
-        adapter: str = Path(app.ADAPTER_FILE).stem
-        memory.register("dit", ModuleSwap(app.NVS.pipe.dit, models / "cache" / f"h3-fl2va-dit-{adapter}-merged", device="cuda"))
-    if cfg is not None and cfg.fast_caption:
-        adapt_fast_caption(app, models, memory, cfg)
-    else:
-        encode: Callable[[str], Any] = h3_streamed_text_encoder(ref2va, memory) if small_gpu else h3_text_encoder(ref2va, memory)
-        app._embedding = LocalTextEncoder(
-            memory=memory, caption=gemma_captioner(models / "gemma-4-E4B-it", memory), encode=encode,
-            cache_get=app._cache_get, cache_put=app._cache_put, fallback=(app.EMBEDDINGS["scene"], app.DEFAULT_PROMPT),
-            caption_view=app._caption_view, encode_beside_dit=small_gpu,
-        )
-    cached_dit: Any | None = app.NVS.pipe.dit if cfg is not None and cfg.step_cache else None
+def wrap_gpu_entries(app: Any, memory: MemoryManager, *, offloaded: bool, step_cache_dit: Any | None = None) -> None:
     for name, label in (("_render_gpu", "render"), ("_window_gpu", "video window")):
-        fn: Callable[..., Any] = peak_logged(label, getattr(app, name))
-        setattr(app, name, gpu_entry(memory, vae_offloaded_on_error(app.NVS, fn) if small_gpu else fn, step_cache_dit=cached_dit))
-    if cfg is not None:
-        from viewnext_rerun.runtime.fast_postprocess import install_fast_postprocess
+        function: Callable[..., Any] = peak_logged(label, getattr(app, name))
+        if offloaded:
+            function = vae_offloaded_on_error(app.NVS, function)
+        patch.object(app, name, gpu_entry(memory, function, step_cache_dit=step_cache_dit)).start()
 
-        hook_vae_decode_profile(app)
-        if cfg.fast_postprocess:
-            install_fast_postprocess(app)
+
+def adapt_resident(app: Any, models: Path) -> None:
+    """`bf16-resident`: the merged DiT stays on the GPU and swaps out only from its saved merge."""
+    memory: MemoryManager = MemoryManager(gpu_available_bytes=discrete_gpu_probe())
+    adapter: str = Path(app.ADAPTER_FILE).stem
+    memory.register("dit", ModuleSwap(app.NVS.pipe.dit, models / "cache" / f"h3-fl2va-dit-{adapter}-merged", device="cuda"))
+    patch.object(app, "_embedding", caption_encoder(app, models, memory, streamed=False)).start()
+    wrap_gpu_entries(app, memory, offloaded=False)
+
+
+def adapt_offload(app: Any, models: Path) -> None:
+    """`bf16-offload`: the upstream kernels with streamed DiT blocks and a host-swapped DiT for captions."""
+    memory: MemoryManager = MemoryManager(gpu_available_bytes=discrete_gpu_probe())
+    memory.register("dit", HostSwap(app.NVS.pipe.dit))
+    hold_multiview_on_cpu(app, memory)
+    patch.object(app, "_embedding", caption_encoder(app, models, memory, streamed=True)).start()
+    wrap_gpu_entries(app, memory, offloaded=True)
+
+
+def adapt_fast(app: Any, models: Path, *, preload_caption: bool) -> None:
+    """`bf16-fast`: pinned partial DiT swaps, the warm captioner, the step cache and the fast watermark."""
+    from viewnext_rerun.runtime.fast_postprocess import install_fast_postprocess
+
+    memory: MemoryManager = MemoryManager(gpu_available_bytes=discrete_gpu_probe())
+    memory.register("dit", caption_dit_swap(app.NVS.pipe.dit))
+    hold_multiview_on_cpu(app, memory)
+    adapt_fast_caption(app, models, memory, preload=preload_caption)
+    wrap_gpu_entries(app, memory, offloaded=True, step_cache_dit=app.NVS.pipe.dit)
+    hook_vae_decode_profile(app)
+    install_fast_postprocess(app)
 
 
 def main() -> None:
@@ -184,18 +222,24 @@ def main() -> None:
     os.environ.setdefault("H3_ROOT", str(models / "MiniMax-H3"))
     os.environ.setdefault("DEMO_DATA", str(data))
     started: float = time.time()
+    config: ServeConfig = ServeConfig.from_env(os.environ, torch.cuda.get_device_properties(0).total_memory, torch.cuda.get_device_capability(0))
     pin_torch_hub()
     without_safety_checker(sys.modules)
-    route: Route = dit_route()
     # The fast route is measured pixel-exact with the SDPA kernel only; the other routes keep upstream's.
-    print(f"viewnext-rerun: DiT route {route}, attention {install_attention('sdpa' if route in FAST_ROUTES else None)}", flush=True)
-    if route == "bf16-resident":
+    attention: str = install_sdpa() if config.route in FAST_ROUTES else UPSTREAM_ATTENTION
+    print(f"viewnext-rerun: DiT route {config.route}, attention {attention}", flush=True)
+    if config.route == "bf16-resident":
         load_h3_on("cuda")
     else:
-        install_placement(route, offload_budget_bytes())
+        install_placement(config.route, config.offload_budget_bytes)
     app: ModuleType = load_space_app(space_dir(), LocalHub(models))
-    adapt(app, models, route)
-    localize(app.app, device=local_device(torch.cuda.get_device_name(0), route))
+    if config.route == "bf16-resident":
+        adapt_resident(app, models)
+    elif config.route == "bf16-offload":
+        adapt_offload(app, models)
+    else:
+        adapt_fast(app, models, preload_caption=config.preload_caption)
+    localize(app.app, device=local_device(torch.cuda.get_device_name(0), config.route))
     print(f"viewnext-rerun: app loaded in {time.time() - started:.0f} s, startup {app.STARTUP}", flush=True)
     print(f"Running on local URL: http://127.0.0.1:{port}", flush=True)
     uvicorn.run(app.app, host="127.0.0.1", port=port, proxy_headers=True, forwarded_allow_ips="127.0.0.1")

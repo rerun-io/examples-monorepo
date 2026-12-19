@@ -6,7 +6,7 @@ import math
 import numpy as np
 import pytest
 
-from viewnext_rerun.studio import CatmullRomCurve3, image_targets, interpolate, local_file, studio_request
+from viewnext_rerun.studio import CatmullRomCurve3, image_targets, interpolate, studio_request
 
 JPEG = b"\xff\xd8\xff\xe0fake-jpeg"
 
@@ -122,22 +122,22 @@ def test_hidden_views_are_not_sent_and_order_is_kept() -> None:
     views = [view("a.jpg"), view("b.jpg", visible=False), view("c.jpg")]
     request = studio_request(project(THREE_KEYS, views=views), mode="image", count=8)
     assert request.images == [JPEG + b"a.jpg", JPEG + b"c.jpg"]
-    assert [i["name"] for i in request.cameras["inputs"]] == ["a.jpg", "c.jpg"]
+    assert [i.name for i in request.cameras.inputs] == ["a.jpg", "c.jpg"]
 
 
 def test_inputs_carry_the_view_camera_like_cameras_json() -> None:
     request = studio_request(project(THREE_KEYS), mode="image", count=8)
-    (inp,) = request.cameras["inputs"]
-    assert inp["c2w"] == np.eye(4).tolist()
-    assert (inp["width"], inp["height"], inp["scale"], inp["model"]) == (768, 536, 1.25, "moge-2-vitl-normal")
-    assert inp["image"] == "inputs/00.png"
-    assert inp["K"][0][0] == 657.8
+    (inp,) = request.cameras.inputs
+    assert inp.c2w == np.eye(4).tolist()
+    assert (inp.width, inp.height, inp.scale, inp.model) == (768, 536, 1.25, "moge-2-vitl-normal")
+    assert inp.image == "inputs/00.png"
+    assert inp.K[0][0] == 657.8
 
 
 def test_a_three_js_keyframe_becomes_an_opencv_camera() -> None:
     keys = [key([1, 2, 3]), key([1, 2, 3])]
     request = studio_request(project(keys), mode="video", count=22)
-    first = np.asarray(request.cameras["targets"]["path"]["c2w"][0])
+    first = np.asarray(request.cameras.targets.path.c2w[0])
     np.testing.assert_allclose(first[:3, 3], [1, -2, -3])
     np.testing.assert_allclose(first[:3, :3], np.eye(3))
 
@@ -146,42 +146,38 @@ def test_a_half_turn_about_y_flips_x_and_z() -> None:
     half_turn = [0.0, 1.0, 0.0, 0.0]   # three.js quaternion (x, y, z, w): 180 degrees about y
     request = studio_request(project([key([0, 0, 0], quaternion=half_turn), key([1, 0, 0], quaternion=half_turn)]),
                              mode="video", count=22)
-    rotation = np.asarray(request.cameras["targets"]["path"]["c2w"][0])[:3, :3]
+    rotation = np.asarray(request.cameras.targets.path.c2w[0])[:3, :3]
     np.testing.assert_allclose(rotation, np.diag([-1.0, 1.0, -1.0]), atol=1e-12)
 
 
 def test_the_path_is_on_the_studio_output_size_with_its_vertical_fov() -> None:
     request = studio_request(project(THREE_KEYS), mode="video", count=49)
-    path = request.cameras["targets"]["path"]
-    assert (path["width"], path["height"]) == (1024, 768)   # the studio's 4:3 output size; the app rescales K
+    path = request.cameras.targets.path
+    assert (path.width, path.height) == (1024, 768)   # the studio's 4:3 output size; the app rescales K
     assert request.aspect_ratio == "4:3"
-    assert len(path["c2w"]) == len(path["K"]) == len(path["guide"]) == 49
+    assert len(path.c2w) == len(path.K) == len(path.guide) == 49
     focal = 768 / 2 / math.tan(math.radians(60) / 2)
-    np.testing.assert_allclose(path["K"][0], [[focal, 0, 512], [0, focal, 384], [0, 0, 1]])
-    assert request.cameras["fps"] == 24
-    assert len(request.cameras["keyframes"]) == 3
+    np.testing.assert_allclose(path.K[0], [[focal, 0, 512], [0, focal, 384], [0, 0, 1]])
+    assert request.cameras.fps == 24
+    assert len(request.cameras.keyframes) == 3
 
 
 def test_sixteen_by_nine_uses_1280_by_720() -> None:
-    path = studio_request(project(THREE_KEYS, aspect="16:9"), mode="image", count=8).cameras["targets"]["path"]
-    assert (path["width"], path["height"]) == (1280, 720)
-    assert len(path["c2w"]) == 8
+    path = studio_request(project(THREE_KEYS, aspect="16:9"), mode="image", count=8).cameras.targets.path
+    assert (path.width, path.height) == (1280, 720)
+    assert len(path.c2w) == 8
 
 
 def test_a_video_without_a_count_uses_the_projects_frame_setting() -> None:
     request = studio_request(project(THREE_KEYS, frames=97), mode="video", count=None)
-    assert len(request.cameras["targets"]["path"]["c2w"]) == 97
+    assert len(request.cameras.targets.path.c2w) == 97
 
 
 def test_an_image_render_without_a_count_is_the_studio_default_of_six() -> None:
     request = studio_request(project(THREE_KEYS), mode="image", count=None)
-    assert len(request.cameras["targets"]["path"]["c2w"]) == 6
+    assert len(request.cameras.targets.path.c2w) == 6
 
 
 def test_video_frames_stay_in_the_studio_range() -> None:
     with pytest.raises(ValueError):
         studio_request(project(THREE_KEYS), mode="video", count=200)
-
-
-def test_upload_urls_name_the_uploaded_file() -> None:
-    assert local_file("/v1/files/0123456789abcdef0123456789abcdef.json") == "0123456789abcdef0123456789abcdef.json"

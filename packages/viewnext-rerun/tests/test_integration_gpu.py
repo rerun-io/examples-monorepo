@@ -65,24 +65,29 @@ def served(data: Path) -> Generator[str, None, None]:
 
 @pytest.mark.golden
 def test_single_photo_render_matches_the_golden_views(tmp_path: Path) -> None:
-    golden: Path = Path(os.environ.get("VIEWNEXT_GOLDEN_REF") or tmp_path / "unset")
-    if not any(golden.glob("view-*.jpg")):
-        pytest.skip(f"needs the reference views (view-*.jpg) of an accepted {GOLDEN_SCENE} render in $VIEWNEXT_GOLDEN_REF (got {os.environ.get('VIEWNEXT_GOLDEN_REF')!r})")
+    golden: Path = Path(os.environ.get("VIEWNEXT_GOLDEN_REF") or tmp_path / "unset.rrd")
+    if not golden.is_file():
+        pytest.skip(f"needs the .rrd that viewnext-run saved for an accepted {GOLDEN_SCENE} render in $VIEWNEXT_GOLDEN_REF (got {os.environ.get('VIEWNEXT_GOLDEN_REF')!r})")
+    import io
+
     import numpy as np
     import torch
     from PIL import Image
 
     from viewnext_rerun.client import EXAMPLES, render
-    from viewnext_rerun.compare import pair_views
     from viewnext_rerun.download import models_dir
+    from viewnext_rerun.rerun_log import logged_views
 
     if not models_dir().is_dir():
         pytest.skip(f"needs the model weights in $VIEWNEXT_MODELS ({models_dir()}); fetch them with tools/download.py")
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA GPU: the reference views come from the GPU route")
+    reference: list[bytes] = logged_views(golden)
     views: Path = tmp_path / "views"
     with served(tmp_path / "data") as base:
         job = render(base, next(e for e in EXAMPLES if e.name == GOLDEN_SCENE), views, seed=GOLDEN_SEED, prompt=None, timeout_s=RENDER_TIMEOUT_S)
-    assert job["status"] == "COMPLETED", job.get("error")
-    for pair in pair_views(views, golden):
-        assert np.array_equal(np.asarray(Image.open(pair.ours)), np.asarray(Image.open(pair.ref))), f"{pair.name} differs from the golden view in {golden}"
+    assert job.status == "COMPLETED", job.error
+    ours: list[Path] = sorted(views.glob("view-*.jpg"))
+    assert len(ours) == len(reference) > 0
+    for path, blob in zip(ours, reference, strict=True):
+        assert np.array_equal(np.asarray(Image.open(path)), np.asarray(Image.open(io.BytesIO(blob)))), f"{path.name} differs from the golden view in {golden}"

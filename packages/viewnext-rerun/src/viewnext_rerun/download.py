@@ -19,11 +19,20 @@ class Repo:
 
 
 REPOS: tuple[Repo, ...] = (
-    Repo("ViewNeXt", "viewnext-6step.safetensors", "Journey9ni/ViewNeXt", "69d1526038127d394c117e144a4e578c9c10754f", ("viewnext-6step.safetensors", "viewnext.safetensors", "SHA256SUMS", "*.md", "LICENSE", "NOTICE")),
+    Repo(
+        "ViewNeXt", "viewnext-6step.safetensors", "Journey9ni/ViewNeXt", "69d1526038127d394c117e144a4e578c9c10754f",
+        ("viewnext-6step.safetensors", "viewnext.safetensors", "SHA256SUMS", "*.md", "LICENSE", "NOTICE"),
+    ),
     Repo("moge-2-vitl-normal", "model.pt", "Ruicheng/moge-2-vitl-normal", "cb0e8bbd6b1e243589717c78e750b1ba4c093acf"),
     Repo("map-anything-apache", "model.safetensors", "facebook/map-anything-apache", "00f9c245bbcb60522d1ed7f9e9d88462c6e3f38a", ("config.json", "model.safetensors", "README.md")),
     Repo("gemma-4-E4B-it", "config.json", "google/gemma-4-E4B-it", "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c"),
-    Repo("MiniMax-H3", "FL2VA/transformer/model.safetensors.index.json", "MiniMaxAI/MiniMax-H3", "42ed227ee7df40d41602854ae760620d6eb651fe", ("FL2VA/transformer/*", "FL2VA/video_vae/source/*", "FL2VA/processor/*", "FL2VA/tokenizer/*", "Ref2VA/text_encoder/*", "Ref2VA/processor/*", "Ref2VA/tokenizer/*", "LICENSE")),
+    Repo(
+        "MiniMax-H3", "FL2VA/transformer/model.safetensors.index.json", "MiniMaxAI/MiniMax-H3", "42ed227ee7df40d41602854ae760620d6eb651fe",
+        (
+            "FL2VA/transformer/*", "FL2VA/video_vae/source/*", "FL2VA/processor/*", "FL2VA/tokenizer/*",
+            "Ref2VA/text_encoder/*", "Ref2VA/processor/*", "Ref2VA/tokenizer/*", "LICENSE",
+        ),
+    ),
 )
 
 

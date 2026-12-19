@@ -3,11 +3,12 @@
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from simplecv.rerun_log_utils import RerunTyroConfig
 
 from viewnext_rerun.client import Example, render
+from viewnext_rerun.records import GenerateResult
 from viewnext_rerun.rerun_log import log_run
 from viewnext_rerun.studio import DEFAULT_PORT, Mode
 
@@ -60,14 +61,9 @@ def main(config: Config) -> Path:
         resolution=config.resolution,
         fresh_caption=config.fresh_caption,
     )
-    job: dict[str, Any] = render(config.url.rstrip("/"), example, out_dir, config.seed, config.prompt, config.timeout_s)
-    if job.get("status") != "COMPLETED":
-        raise RuntimeError(f"ViewNeXt render failed ({job.get('status')}): {job.get('error')}")
-    logged: int = log_run(
-        out_dir,
-        mode=config.mode,
-        prompt=job.get("prompt"),
-        recording=config.rr_config.rec_stream,
-    )
+    job: GenerateResult = render(config.url.rstrip("/"), example, out_dir, config.seed, config.prompt, config.timeout_s)
+    if job.status != "COMPLETED":
+        raise RuntimeError(f"ViewNeXt render failed ({job.status}): {job.error}")
+    logged: int = log_run(out_dir, mode=config.mode, prompt=job.prompt, recording=config.rr_config.rec_stream)
     print(f"rerun: logged {logged} {'frames' if config.mode == 'video' else 'views'} from {out_dir}", flush=True)
     return out_dir
