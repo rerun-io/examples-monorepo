@@ -1,4 +1,4 @@
-"""Convert one Claude or Codex session to a recording."""
+"""Convert one Claude, Codex or Antigravity session file to a recording."""
 
 from collections import Counter
 from dataclasses import dataclass, replace
@@ -10,7 +10,7 @@ from agent_traces.errors import SkipSession
 from agent_traces.events import Session
 from agent_traces.providers import session_source
 from agent_traces.rerun_log import WrittenRecording, write_session_rrd
-from agent_traces.sources import SessionSource, fingerprint, parse_fingerprinted
+from agent_traces.sources import SessionSource, parse_fingerprinted, source_fingerprint
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,7 +50,7 @@ def main(config: Config) -> Summary:
     """
     try:
         source: SessionSource = session_source(config.session)
-        transcript_hash: str = fingerprint(source.inputs)
+        transcript_hash: str = source_fingerprint(source)
         session: Session = parse_fingerprinted(source, transcript_hash)
     except SkipSession as error:
         print(f"skipped reason={error}")

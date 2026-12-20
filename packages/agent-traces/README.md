@@ -1,6 +1,6 @@
 # agent-traces
 
-Convert Claude Code and Codex session transcripts into Rerun recordings: one `.rrd` per session.
+Convert Claude Code, Codex, Antigravity CLI (`agy`) and opencode sessions into Rerun recordings: one `.rrd` per session.
 You can then open a session in the Rerun viewer, or register many sessions on a Rerun catalog and query them together.
 
 Recordings hold full transcripts and tool outputs, which may include secrets. Treat converted files as sensitive.
@@ -28,7 +28,7 @@ Read the catalog with `event` to retain repeated `wall` timestamps; use `wall` f
 | `turns` | TextLog; strings `turn_id`, `model`, `effort`, `agent_id`; int64 `turn_index`, `n_tool_calls`, `n_assistant_messages`, `n_images`, all token counters; float64 `elapsed_ms` | One row per human prompt; only human prompts start or name turns. Elapsed time runs from the prompt to the last assistant, thinking, tool or usage activity. Rows at or after the next human prompt join the next turn; injected/context rows do not extend elapsed time. Source line and prompt ID stay in `metadata_json`. Missing turn model/effort is an empty string. |
 | `turns/elapsed_ms`, `turns/output_tokens`, `turns/tool_calls` | Float scalar; shared facts | Main-session turn summaries. |
 | `agents` property table | `n`, `agent_id`, `agent_type`, `description` | Static child inventory; time-ordered `n` maps `[a<n>]` to the source identity. Claude discovers workflow subagents recursively; `.meta.json` labels enter the inventory and fingerprint. |
-| Session properties | Typed session ID, agent (`claude` or `codex`), profile, host, working directory, git branch, CLI versions, models, counts | Static, like scalar series labels. Start time is the first session event. Claude replays increment `property:skipped:replayed_record`. Codex totals come from the last available thread snapshot and are null when unknown. |
+| Session properties | Typed session ID, agent (`claude`, `codex`, `antigravity` or `opencode`), profile, host, working directory, git branch, CLI versions, models, counts | Static, like scalar series labels. Start time is the first session event. Claude replays increment `property:skipped:replayed_record`. Codex totals come from the last available thread snapshot and are null when unknown. |
 
 Claude tool references retain their names. Offloaded text is read without newline translation; missing files leave the preview and increment `property:skipped:offloaded_output_missing`.
 
@@ -53,6 +53,24 @@ Filter with `--project`, `--session-id`, or `--since YYYY-MM-DD`. `--project` ma
 `convert-all` exits 1 if any session fails; policy skips and unchanged inputs do not cause failure. `register` exits 1 if a registration fails or a recording is missing. Successful work remains saved in either case.
 
 To convert one transcript, use `agent-traces-convert --session <file>.jsonl --out <file>.rrd`. Single-file Codex conversion reads every rollout header in the home to find children. Invalid input layouts return exit status 1 without creating output files.
+
+## Antigravity CLI and opencode
+
+Both readers map their sessions onto the same entities as Claude and Codex; `convert-all` detects them by home layout.
+
+- **Antigravity CLI** (`agy`, which also runs Neon): pass `--home ~/.gemini/antigravity-cli --profile antigravity`.
+  Each conversation is read from `brain/<id>/.system_generated/logs/transcript_full.jsonl`; the protobuf
+  `conversations/<id>.db` is not read, and a conversation without that log is skipped as `no_transcript`.
+  Subagents fold under their parent through `conversation_summaries.db`, which also gives the title and workspace.
+  Tool calls carry no ID: each result step answers the oldest open call of the preceding response, so calls get IDs
+  `<step>.<n>`. Steps have whole-second timestamps and no execution time, so tool elapsed is unknown.
+  Media references in steps are counted as `property:skipped:media_reference`, not inlined.
+- **opencode**: pass `--home ~/.local/share/opencode --profile opencode`. All sessions share `opencode.db`; the reader
+  copies it with its WAL files and reads `session_v2`, `session_message` and `session_part` from the copy. A database
+  with only the older `session` tables is skipped as `opencode_v1_schema`. Each session is fingerprinted by its own rows,
+  so a change to one session converts only that one again. Child sessions fold under their root. Tool elapsed runs
+  from execution start to completion; file outputs are counted as `property:skipped:tool_file_output`.
+  `agent-traces-convert` cannot select one session from the shared database: use `convert-all --session-id`.
 
 ## Profiles
 

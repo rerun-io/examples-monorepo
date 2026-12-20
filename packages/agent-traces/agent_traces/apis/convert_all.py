@@ -1,4 +1,4 @@
-"""Convert a Claude or Codex home incrementally using a content-hash manifest."""
+"""Convert a Claude, Codex, Antigravity or opencode home incrementally using a content-hash manifest."""
 
 import socket
 from collections import Counter
@@ -26,10 +26,10 @@ from agent_traces.sources import (
     PARENT_FAILED,
     PARENT_SKIPPED,
     Discovery,
-    fingerprint,
     fingerprint_with_extras,
     input_digest,
     parse_fingerprinted,
+    source_fingerprint,
 )
 
 
@@ -38,7 +38,7 @@ class Config:
     """Batch conversion arguments."""
 
     home: Path
-    """Claude or Codex home directory; a leading tilde is expanded."""
+    """Claude, Codex, Antigravity or opencode home directory; a leading tilde is expanded."""
     out: Path
     """Required output directory."""
     profile: str | None = None
@@ -109,7 +109,7 @@ def main(config: Config) -> Summary:
                 continue
             started: float = perf_counter()
             try:
-                transcript_hash: str = fingerprint(source.inputs)
+                transcript_hash: str = source_fingerprint(source)
                 entry: ManifestEntry | None = manifest.sessions.get(session_id)
                 source_hash: str = fingerprint_with_extras(
                     transcript_hash, {image: input_digest(Path(image)) for image in entry.extra_inputs} if entry is not None else {},
