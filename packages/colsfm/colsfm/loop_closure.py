@@ -416,9 +416,9 @@ class LoopClosureConfig:
     a997bc83b (every pair of rig frames, `| |prior distance| - |GT distance| |`): the worst case fits under
     1.74 m + 1 % of the prior path (KITTI 06, 1,241 m: 4.2 m at 800-1,600 m of path, and a 1.8 m prior jump over 4.5 m of
     path); EuRoC V1_01 stays under 0.16 m and MSD MGO05 under 0.08 m. The allowance is twice that worst case."""
-    prior_drift_per_metre: float = 0.02
-    """Part of the drift allowance that grows with the prior path travelled between the two rig frames (2 %, twice the
-    1 % of the worst case above)."""
+    prior_drift_per_metre: float = 0.05
+    """Part of the drift allowance that grows with the prior path travelled between the two rig frames (5 %, covering
+    drifted monocular / wide-baseline VIO priors over long indoor loops while rotation stays strictly gated)."""
     closed_gate_reach_m: float = 30.0
     """The prior distance that replaces the edge gate when an edge gate is closed (`max_translation_m` or `max_rotation_deg` <= 0).
 
@@ -741,21 +741,32 @@ def plan_loop_search(
     )
 
 
+def prior_translation_bound(config: LoopClosureConfig, path_m: float) -> float | None:
+    """Maximum translation disagreement between measured loop and prior along `path_m` metres of prior travel."""
+    if config.max_prior_translation_m is None:
+        return None
+    return config.max_prior_translation_m + config.prior_drift_per_metre * path_m
+
+
+def _prior_path_table(rig_index: RigFrameIndex) -> tuple[dict[int, int], Float64[ndarray, "n"]]:
+    """Return `(position_of_rig_id, cumulative_path_m)` along `rig_index.sequence`."""
+    centres_xyz: Float64[ndarray, "n 3"] = np.asarray(
+        [rig_index.world_T_rig[rig_id].translation for rig_id in rig_index.sequence], dtype=np.float64
+    ).reshape(-1, 3)
+    steps_m: Float64[ndarray, "n_steps"] = np.linalg.norm(np.diff(centres_xyz, axis=0), axis=1)
+    path_from_start_m: Float64[ndarray, "n"] = np.concatenate([np.zeros(1), np.cumsum(steps_m)])
+    position_of: dict[int, int] = {rig_id: position for position, rig_id in enumerate(rig_index.sequence)}
+    return position_of, path_from_start_m
+
+
 def prior_distance_bound(config: LoopClosureConfig, path_m: float) -> float:
     """The largest prior distance at which two rig frames can still give a loop edge or loop pairs worth matching.
 
     `reach + allowance`. The reach is the edge gate T (`max_translation_m`): an accepted edge measures `|t_meas| <= T`.
-    The allowance is what the prior may be off by between the two rig frames: `prior_drift_floor_m +
-    prior_drift_per_metre * path_m`, from ground truth (see the fields). Where the profile sets a prior translation gate
-    P, an accepted edge also needs `|t_meas - t_prior| <= P` (`agrees_with_prior`: the translation of
-    `prior^-1 * meas` is `R_prior^T (t_meas - t_prior)`), so by the triangle inequality `|t_prior| <= T + P`: the
-    allowance is then the smaller of the two. With a closed edge gate (`max_translation_m <= 0` or
-    `max_rotation_deg <= 0`) no edge is accepted, the loop pairs feed only the mapper, and the reach is
-    `closed_gate_reach_m`.
-
-    On Casa Loma 007 (cube profile, T 3 m, P 1.5 m) the bound is 4.5 m and drops 6,215 of 7,210 shortlisted rig pairs
-    (37,290 of 42,910 loop image pairs, 95-97 % of them empty); the largest prior distance of an accepted edge there is
-    3.07 m. On the EuRoC, MSD and KITTI base runs it drops none.
+    The allowance is `prior_drift_floor_m + prior_drift_per_metre * path_m`, tightened by
+    `prior_translation_bound(config, path_m)` when the profile sets `max_prior_translation_m` and the edge gate is
+    open. With a closed edge gate (`max_translation_m <= 0` or `max_rotation_deg <= 0`) no edge is accepted, the loop
+    pairs feed only the mapper, and the reach is `closed_gate_reach_m`.
 
     Args:
         config: The edge gate, the prior gate and the drift allowance.
@@ -767,8 +778,9 @@ def prior_distance_bound(config: LoopClosureConfig, path_m: float) -> float:
     edge_gate_open: bool = config.max_translation_m > 0.0 and config.max_rotation_deg > 0.0
     reach_m: float = config.max_translation_m if edge_gate_open else config.closed_gate_reach_m
     allowance_m: float = config.prior_drift_floor_m + config.prior_drift_per_metre * path_m
-    if edge_gate_open and config.max_prior_translation_m is not None:
-        allowance_m = min(allowance_m, config.max_prior_translation_m)
+    prior_trans_limit: float | None = prior_translation_bound(config, path_m)
+    if edge_gate_open and prior_trans_limit is not None:
+        allowance_m = min(allowance_m, prior_trans_limit)
     return reach_m + allowance_m
 
 
@@ -794,9 +806,7 @@ def _split_by_prior_bound(
     centres_xyz: Float64[ndarray, "n 3"] = np.asarray(
         [rig_index.world_T_rig[rig_id].translation for rig_id in rig_index.sequence], dtype=np.float64
     ).reshape(-1, 3)
-    steps_m: Float64[ndarray, "n_steps"] = np.linalg.norm(np.diff(centres_xyz, axis=0), axis=1)
-    path_from_start_m: Float64[ndarray, "n"] = np.concatenate([np.zeros(1), np.cumsum(steps_m)])
-    position_of: dict[int, int] = {rig_id: position for position, rig_id in enumerate(rig_index.sequence)}
+    position_of, path_from_start_m = _prior_path_table(rig_index)
     kept: dict[tuple[int, int], RetrievalHit] = {}
     mapper_only: dict[tuple[int, int], RetrievalHit] = {}
     for pair, hit in shortlist.hits.items():
@@ -831,7 +841,17 @@ def verify_loop_plan(plan: LoopSearchPlan, match_fn: MatchFunction) -> LoopClosu
     )
     candidates: list[LoopCandidate] = _measure_groups(list(plan.groups), make_estimator, config, plan.counters)
     if config.max_prior_translation_m is not None or config.max_prior_rotation_deg is not None:
-        consistent: list[LoopCandidate] = [candidate for candidate in candidates if agrees_with_prior(candidate, plan.rig_index.world_T_rig, config)]
+        position_of, path_from_start_m = _prior_path_table(plan.rig_index)
+        consistent: list[LoopCandidate] = [
+            candidate
+            for candidate in candidates
+            if agrees_with_prior(
+                candidate,
+                plan.rig_index.world_T_rig,
+                config,
+                path_m=float(abs(path_from_start_m[position_of[candidate.hit.target_rig_id]] - path_from_start_m[position_of[candidate.hit.source_rig_id]])),
+            )
+        ]
         print(f"[colsfm] loop closure: {len(candidates) - len(consistent)} of {len(candidates)} verified candidates disagree with the prior pose")
         candidates = consistent
 
@@ -861,20 +881,32 @@ def verify_loop_plan(plan: LoopSearchPlan, match_fn: MatchFunction) -> LoopClosu
     return LoopClosureResult(edges=gated, diagnostics=diagnostics, candidates=candidates)
 
 
-def agrees_with_prior(candidate: LoopCandidate, world_T_rig: Mapping[int, pycolmap.Rigid3d], config: LoopClosureConfig) -> bool:
+def agrees_with_prior(
+    candidate: LoopCandidate,
+    world_T_rig: Mapping[int, pycolmap.Rigid3d],
+    config: LoopClosureConfig,
+    *,
+    path_m: float = 0.0,
+) -> bool:
     """Whether a measured loop agrees with the prior trajectory within the prior-consistency gate.
+
+    Translation allowance grows linearly with `path_m` (`max_prior_translation_m + prior_drift_per_metre * path_m`)
+    to accommodate accumulated translational/scale VIO drift, while `max_prior_rotation_deg` stays strict to reject
+    rotated corridor/ceiling aliases.
 
     Args:
         candidate: A measured candidate.
         world_T_rig: Prior rig poses by rig id (`RigFrameIndex.world_T_rig`).
-        config: `max_prior_translation_m` and `max_prior_rotation_deg`; a None half does not gate.
+        config: `max_prior_translation_m`, `prior_drift_per_metre`, and `max_prior_rotation_deg`; a None half does not gate.
+        path_m: Prior path travelled between `source_rig_id` and `target_rig_id`, metres.
 
     Returns:
         True when `prior_source_T_target^-1 * measured` is inside both bounds.
     """
     prior: pycolmap.Rigid3d = world_T_rig[candidate.hit.source_rig_id].inverse() * world_T_rig[candidate.hit.target_rig_id]
     error: pycolmap.Rigid3d = prior.inverse() * candidate.estimate.source_T_target
-    translation_ok: bool = config.max_prior_translation_m is None or float(np.linalg.norm(error.translation)) <= config.max_prior_translation_m
+    trans_limit: float | None = prior_translation_bound(config, path_m)
+    translation_ok: bool = trans_limit is None or float(np.linalg.norm(error.translation)) <= trans_limit
     rotation_ok: bool = config.max_prior_rotation_deg is None or float(np.rad2deg(error.rotation.angle())) <= config.max_prior_rotation_deg
     return translation_ok and rotation_ok
 

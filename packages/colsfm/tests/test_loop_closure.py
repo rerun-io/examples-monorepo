@@ -541,18 +541,33 @@ def _prior_path_m(plan: LoopSearchPlan, rig_pair: tuple[int, int]) -> float:
 
 
 def test_the_prior_bound_is_the_edge_gate_plus_the_tighter_of_the_prior_gate_and_the_drift_allowance() -> None:
-    """Edge gate T plus min(P, 3.5 m + 2 % of the prior path); a closed edge gate (KITTI's T = 0) reaches 30 m instead of T."""
-    assert prior_distance_bound(LoopClosureConfig(max_translation_m=3.0, max_prior_translation_m=1.5), path_m=0.0) == 4.5
-    assert prior_distance_bound(LoopClosureConfig(max_translation_m=3.0, max_prior_translation_m=1.5), path_m=1000.0) == 4.5
+    """Edge gate T plus min(P, 3.5 m) + 5 % of the prior path; a closed edge gate (KITTI's T = 0) reaches 30 m instead of T."""
+    assert prior_distance_bound(LoopClosureConfig(max_translation_m=3.0, max_prior_translation_m=1.5), path_m=0.0) == pytest.approx(4.5)
+    assert prior_distance_bound(LoopClosureConfig(max_translation_m=3.0, max_prior_translation_m=1.5), path_m=100.0) == pytest.approx(9.5)
     assert prior_distance_bound(LoopClosureConfig(max_translation_m=3.0), path_m=0.0) == pytest.approx(6.5)
-    assert prior_distance_bound(LoopClosureConfig(max_translation_m=1.0), path_m=100.0) == pytest.approx(6.5)
-    assert prior_distance_bound(LoopClosureConfig(max_translation_m=3.0, max_prior_rotation_deg=10.0), path_m=50.0) == pytest.approx(7.5)
-    assert prior_distance_bound(LoopClosureConfig(max_translation_m=0.0), path_m=600.0) == pytest.approx(45.5)
+    assert prior_distance_bound(LoopClosureConfig(max_translation_m=1.0), path_m=100.0) == pytest.approx(9.5)
+    assert prior_distance_bound(LoopClosureConfig(max_translation_m=3.0, max_prior_rotation_deg=10.0), path_m=50.0) == pytest.approx(9.0)
+    assert prior_distance_bound(LoopClosureConfig(max_translation_m=0.0), path_m=600.0) == pytest.approx(63.5)
     # A zero rotation gate rejects every edge as well (`gate_loop_edges` needs both), so the reach is the closed one.
-    assert prior_distance_bound(LoopClosureConfig(max_translation_m=1.0, max_rotation_deg=0.0), path_m=600.0) == pytest.approx(45.5)
-    assert prior_distance_bound(LoopClosureConfig(max_translation_m=0.0, max_prior_translation_m=1.5), path_m=600.0) == pytest.approx(45.5), (
+    assert prior_distance_bound(LoopClosureConfig(max_translation_m=1.0, max_rotation_deg=0.0), path_m=600.0) == pytest.approx(63.5)
+    assert prior_distance_bound(LoopClosureConfig(max_translation_m=0.0, max_prior_translation_m=1.5), path_m=600.0) == pytest.approx(63.5), (
         "with closed edge gates no edge is accepted, so the prior gate bounds nothing: the drift allowance applies"
     )
+
+
+def test_agrees_with_prior_scales_translation_with_path_while_keeping_rotation_strict() -> None:
+    """Long-loop translation drift passes the path-scaled bound while rotated false corridors stay rejected."""
+    config = LoopClosureConfig(max_prior_translation_m=1.5, max_prior_rotation_deg=10.0)
+    prior_poses = {1: pycolmap.Rigid3d(), 2: pycolmap.Rigid3d()}
+    # 6 m translation and 4 deg rotation error: rejected at path_m=0, accepted after 150 m of travel.
+    drifted_pose = rigid3d_from_matrix(Rotation.from_euler("z", 4.0, degrees=True).as_matrix(), np.array([6.0, 0.0, 0.0]))
+    drifted = replace(_candidate(1, 2, 200), estimate=replace(_candidate(1, 2, 200).estimate, source_T_target=drifted_pose))
+    assert not agrees_with_prior(drifted, prior_poses, config, path_m=0.0)
+    assert agrees_with_prior(drifted, prior_poses, config, path_m=150.0)
+    # 25 deg rotated corridor stays rejected even after 300 m of travel.
+    rotated_pose = rigid3d_from_matrix(Rotation.from_euler("z", 25.0, degrees=True).as_matrix(), np.array([0.5, 0.0, 0.0]))
+    rotated = replace(_candidate(1, 2, 200), estimate=replace(_candidate(1, 2, 200).estimate, source_T_target=rotated_pose))
+    assert not agrees_with_prior(rotated, prior_poses, config, path_m=300.0)
 
 
 @settings(max_examples=300, deadline=None)
@@ -594,7 +609,10 @@ def test_a_rig_pair_the_prior_puts_beyond_the_bound_is_never_matched(scene: Squa
     """
     unbounded: LoopSearchPlan = plan_loop_search(scene.frames_meta, scene.database_path, scene.index, LoopClosureConfig())
     bounded: LoopSearchPlan = plan_loop_search(
-        scene.frames_meta, scene.database_path, scene.index, LoopClosureConfig(max_translation_m=0.5, max_prior_translation_m=0.5)
+        scene.frames_meta,
+        scene.database_path,
+        scene.index,
+        LoopClosureConfig(max_translation_m=0.5, max_prior_translation_m=0.5, prior_drift_per_metre=0.0),
     )
     far: list[tuple[int, int]] = [pair for pair in unbounded.rig_pairs if _prior_distance_m(unbounded, pair) > 1.0]
     assert len(far) >= 10, "the scene must shortlist pairs beyond 1 m for the test to mean anything"
@@ -657,7 +675,10 @@ def test_the_bound_drops_after_the_cap(scene: SquareRigScene) -> None:
     """Pure subtraction: no rig pair takes a slot the bound freed, and the measurement order stays."""
     unbounded: LoopSearchPlan = plan_loop_search(scene.frames_meta, scene.database_path, scene.index, LoopClosureConfig())
     bounded: LoopSearchPlan = plan_loop_search(
-        scene.frames_meta, scene.database_path, scene.index, LoopClosureConfig(max_translation_m=0.5, max_prior_translation_m=0.5)
+        scene.frames_meta,
+        scene.database_path,
+        scene.index,
+        LoopClosureConfig(max_translation_m=0.5, max_prior_translation_m=0.5, prior_drift_per_metre=0.0),
     )
     assert list(bounded.rig_pairs) == [pair for pair in unbounded.rig_pairs if _prior_distance_m(unbounded, pair) <= 1.0]
     kept: set[tuple[int, int]] = {(min(pair), max(pair)) for pair in bounded.rig_pairs}
