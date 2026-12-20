@@ -377,3 +377,68 @@ def test_the_face_encoder_is_nvenc_only_where_nvenc_encodes_av1(monkeypatch: pyt
 
     monkeypatch.setattr(insta360, "av1_nvenc_encodes", lambda: nvenc_encodes_av1)
     assert insta360.av1_codec() == codec
+
+
+def test_kb4_lens_projector_joins_cubemap_faces_and_rejects_folded_rays() -> None:
+    """A dual-KB4 200-deg fisheye pair joins into all six faces with no seam step and rejects rays past its fold."""
+    import torch
+
+    from dataforge.datasets.insta360_cube import CubeJoin, Kb4Camera, cube_faces, face_table
+
+    # Pure equidistant (k1..k4 = 0) so inverse unprojection is closed form: theta = r / f.
+    f: float = 115.0
+    centre: float = (LENS - 1) / 2.0
+    kb4 = Kb4Camera(fx=f, fy=f, cx=centre, cy=centre, k=(0.0, 0.0, 0.0, 0.0))
+
+    u, v = np.meshgrid(np.arange(LENS, dtype=np.float64), np.arange(LENS, dtype=np.float64))
+    dx, dy = (u - centre) / f, (v - centre) / f
+    theta: Float64[ndarray, "h w"] = np.hypot(dx, dy)
+    sin_over_theta: Float64[ndarray, "h w"] = np.where(theta > 1e-12, np.sin(theta) / np.where(theta > 1e-12, theta, 1.0), 1.0)
+    rays_local: Float64[ndarray, "h w 3"] = np.stack([dx * sin_over_theta, dy * sin_over_theta, np.cos(theta)], axis=-1)
+    lens0: UInt8[ndarray, "h w 3"] = np.clip(np.round(colour(rays_local)), 0, 255).astype(np.uint8)
+    lens1: UInt8[ndarray, "h w 3"] = np.clip(np.round(colour(rays_local @ LENS1_FROM_LENS0)), 0, 255).astype(np.uint8)
+
+    faces = cube_faces(FACE)
+    tables = [face_table(face, [kb4, kb4], LENS1_FROM_LENS0, (LENS, LENS)) for face in faces]
+    join = CubeJoin(tables, (LENS, LENS), torch.device("cpu"))
+    pair = [torch.from_numpy(image).permute(2, 0, 1)[None] for image in (lens0, lens1)]
+    joined: UInt8[ndarray, "f n n 3"] = join.faces(pair[0], pair[1])[:, 0].permute(0, 2, 3, 1).numpy()
+    for face, face_img in zip(faces, joined, strict=True):
+        expected: Float64[ndarray, "n n 3"] = colour(face.rays() @ face.cube_from_face.T)
+        assert np.abs(face_img.astype(np.float64) - expected).max() < 2.0, face.name
+
+    # A strongly negative k1 folds well before 90 deg; rays past the fold must be invalid.
+    folded = Kb4Camera(fx=f, fy=f, cx=centre, cy=centre, k=(-0.5, 0.0, 0.0, 0.0))
+    _, valid = folded.project(np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64))
+    assert valid.tolist() == [True, False, False]
+
+
+def test_cameras_from_recording_reads_kb4_lenses(tmp_path: Path) -> None:
+    """``insta360.cameras_from_recording`` decodes KB4 dual-fisheye bases into ``Kb4Camera`` projectors."""
+    from simplecv.camera_parameters import Extrinsics, Fisheye62Parameters, Intrinsics, KannalaBrandtDistortion
+
+    from dataforge import writing
+    from dataforge.datasets.insta360 import cameras_from_recording
+    from dataforge.datasets.insta360_cube import Kb4Camera
+    from dataforge.logging_toolkit import log_camera_node
+
+    base: Path = tmp_path / "kb4_base.rrd"
+    cam_t_rig = [np.eye(4, dtype=np.float64), np.diag([-1.0, 1.0, -1.0, 1.0])]
+    with writing.atomic_recording(base, recording_id="kb4__seg") as rec:
+        for idx, pose in enumerate(cam_t_rig):
+            params = Fisheye62Parameters(
+                name=f"cam{idx}",
+                intrinsics=Intrinsics.from_focal_principal_point(camera_conventions="RDF", fl_x=465.0, fl_y=465.5, cx=730.0, cy=720.0, width=1472, height=1440),
+                extrinsics=Extrinsics(cam_R_world=pose[:3, :3], cam_t_world=pose[:3, 3]),
+                distortion=KannalaBrandtDistortion(k1=0.025, k2=-0.01, k3=-0.001, k4=0.0001),
+            )
+            log_camera_node(rec, 0, idx, params, name=f"cam{idx}", kind="rgb", image_plane_distance=0.05, camera_model="kb4")
+
+    lenses = cameras_from_recording(base)
+    assert lenses.size == (1472, 1440)
+    assert all(isinstance(cam, Kb4Camera) for cam in lenses.cameras)
+    cam0 = lenses.cameras[0]
+    assert isinstance(cam0, Kb4Camera)
+    assert cam0.fx == pytest.approx(465.0)
+    assert cam0.k == pytest.approx((0.025, -0.01, -0.001, 0.0001))
+    np.testing.assert_allclose(lenses.lens1_from_lens0, np.diag([-1.0, 1.0, -1.0]), atol=1e-6)

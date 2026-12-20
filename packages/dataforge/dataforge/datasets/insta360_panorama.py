@@ -28,11 +28,11 @@ On ``cpu`` (no NVOF there: tests, non-NVIDIA hosts) the band is the plain feathe
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, TypeAlias
 
 import cv2
-import insta360_io
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -40,7 +40,7 @@ from jaxtyping import Bool, Float32, Float64, Int64, UInt8
 from numpy import ndarray
 from torch import Tensor
 
-from dataforge.datasets.insta360_cube import ALIGN, lens1_row, project_pair, stack_pair, stack_pair_hwc, stacked_grid
+from dataforge.datasets.insta360_cube import ALIGN, LensProjector, lens1_row, project_pair, stack_pair, stack_pair_hwc, stacked_grid
 from dataforge.nvof import OpticalFlow, PerfLevel
 
 SEAM_BAND_DEG: float = 5.0
@@ -121,7 +121,7 @@ class PanoramaTable:
 
 
 def panorama_table(
-    cameras: list[insta360_io.MeiCamera], lens1_from_lens0: Float64[ndarray, "3 3"], lens_size: tuple[int, int], width: int, band_deg: float
+    cameras: Sequence[LensProjector], lens1_from_lens0: Float64[ndarray, "3 3"], lens_size: tuple[int, int], width: int, band_deg: float
 ) -> PanoramaTable:
     """The table of a ``width``-pixel panorama with a ``band_deg`` seam band on the two lens cameras (built once per clip).
 

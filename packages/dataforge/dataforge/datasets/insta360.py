@@ -110,7 +110,7 @@ RUN_SOURCE: str = schema.SLAM_RS_SOURCE
 class LensCameras:
     """The two lens cameras of a base recording as written (float32 statics)."""
 
-    cameras: list[insta360_io.MeiCamera]
+    cameras: list[cube.LensProjector]
     """Lens 0 and lens 1."""
     lens_from_rig: list[Float64[ndarray, "4 4"]]
     """``T_lens_imu`` of each lens, as the ``ChildFromParent`` ``Transform3D`` states it."""
@@ -124,22 +124,37 @@ class LensCameras:
 
 
 def cameras_from_recording(base: Path) -> LensCameras:
-    """A base recording's ``cam_00`` and ``cam_01``, read through simplecv's calibration decoder: each its Mei model
-    (either name, ``simplecv.camera_parameters.MEI_CATALOG_MODELS``) and pose.
+    """A base recording's ``cam_00`` and ``cam_01``, read through simplecv's calibration decoder: each its Mei or KB4
+    model and pose.
 
     Raises:
-        ValueError: If a camera is not a Mei camera or its statics are missing.
+        ValueError: If a camera is neither Mei nor KB4 or its statics are missing.
     """
     nodes: list[str] = [schema.cam_path(RIG, cam) for cam in range(2)]
     models: dict[str, CatalogCameraCalibration] = read_camera_models_from_store(rrc.RrdReader(base).store(), nodes, str(base))
-    cameras: list[insta360_io.MeiCamera] = []
+    cameras: list[cube.LensProjector] = []
     for node in nodes:
+        cal: CatalogCameraCalibration = models[node]
         # The typed model reads either Mei name: gamma from the Pinhole (mei_v6) or from the coefficients (mei_v6_unified,
         # whose Pinhole is the viewer's paraxial focal).
-        mei: MeiParameters | None = models[node].mei
-        if mei is None:
-            raise ValueError(f"{base}: {node} has no Mei distortion model, so it is not a Mei camera")
-        cameras.append(insta360_io.MeiCamera(mei.model, mei.gamma_x, mei.gamma_y, mei.cx, mei.cy, mei.sphere_coefficients()))
+        mei: MeiParameters | None = cal.mei
+        if mei is not None:
+            cameras.append(insta360_io.MeiCamera(mei.model, mei.gamma_x, mei.gamma_y, mei.cx, mei.cy, mei.sphere_coefficients()))
+            continue
+        if cal.distortion is not None and cal.distortion.model in {"kannala_brandt", "kb4"} and cal.distortion.coefficients.size >= 4:
+            k_mat: Float64[ndarray, "3 3"] = np.asarray(cal.pinhole.intrinsics.k_matrix, dtype=np.float64)
+            c = cal.distortion.coefficients
+            cameras.append(
+                cube.Kb4Camera(
+                    fx=float(k_mat[0, 0]),
+                    fy=float(k_mat[1, 1]),
+                    cx=float(k_mat[0, 2]),
+                    cy=float(k_mat[1, 2]),
+                    k=(float(c[0]), float(c[1]), float(c[2]), float(c[3])),
+                )
+            )
+            continue
+        raise ValueError(f"{base}: {node} has neither a Mei nor a KB4 distortion model")
     lens_from_rig: list[Float64[ndarray, "4 4"]] = [np.asarray(models[node].pinhole.extrinsics.cam_T_world, dtype=np.float64) for node in nodes]
     intrinsics = models[nodes[0]].pinhole.intrinsics
     return LensCameras(cameras=cameras, lens_from_rig=lens_from_rig, size=(int(intrinsics.width), int(intrinsics.height)))
