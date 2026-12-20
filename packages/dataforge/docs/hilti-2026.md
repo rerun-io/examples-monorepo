@@ -61,7 +61,8 @@ bottom-to-top readout consistently.
 | ✅ | `groundtruth/<sequence>.txt`: dense 6-DoF `cam0 -> map` poses in TUM format (`t tx ty tz qx qy qz qw`) | 30 Hz | gt | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `LineStrips3D` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `ViewCoordinates` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | Rebased to the IMU rig frame (`world_T_rig = world_T_cam0_raw @ cam0_raw_T_imu`) on `/world/rig_00`; path `/world/runs/gt/trajectory` and trail `/world/runs/gt/trail`; `+z` world up verified against IMU gravity (`property:gt:measured_world_up_*`); `property:gt:eval_start_ns` marks `start + 5 s` per challenge rules |
 | ✅ | `SEQUENCES.md`: per-sequence challenge difficulty table | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | Boolean capture properties `dynamic_init`, `low_light`, `clutter`, `aggressive_motion`, and `poor_texture` |
 | ❌ | `data/floor_<N>/<date>/run_<k>/rosbag/metadata.yaml`: ROS 2 rosbag2 metadata | static | — | — | Bag container bookkeeping; stream counts and timing are read directly from `rosbag.db3` |
-| ❌ | `calibration_bags/*.db3`: four optional Kalibr calibration bags | static | — | — | Raw calibration captures; the solved Kalibr chains are already shipped and logged |
+| ❌ | `camera_calibration/{cam0_cam1,cam0_imu,cam1_imu}/rosbag/*.db3`: four raw Kalibr AprilTag calibration bags | static | — | — | Not converted; the solved Kalibr chains are already shipped and logged |
+| ❌ | `floorplans/`: map-frame-aligned architectural floor plans (DXF, PNG, binary masks) | static | — | — | Not converted (left out by decision; no floorplan layer) |
 
 Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
 *italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
@@ -91,3 +92,5 @@ Recording id `hilti2026__floor_<N>_<YYYY-MM-DD>_run_<k>`, one rig `rig_00` whose
 - `cube`: derived 6-face upright pinhole cubemap (`cam_02..cam_07`, `608×608`, full 30 Hz camera rate / stride 1, AV1 CQ 14 GOP 30,
   matching `insta360`'s cube layout for `colsfm`) plus projected static masks.
 - `preview`: low-resolution card copy built by `dataforge-preview` for the catalog table view.
+
+Not converted: the map-frame-aligned floor plans in `floorplans/` (DXF, PNG, binary masks) and the four raw calibration bags in `camera_calibration/{cam0_cam1,cam0_imu,cam1_imu}/rosbag/*.db3`.

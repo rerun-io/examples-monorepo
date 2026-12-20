@@ -23,7 +23,7 @@ prints the counts, and `tests/test_doc_inventory.py` checks this table against t
 | [Gen-HumanWholeBody](genrobot.md#raw-inventory) | ✅ 6 fisheye | — | ✅ | ✅ VIO | ✅ 21 joints, MANO | ⚠️ positions, no rotations | — | ✅ annotations | 14 of 18 |
 | [GSI RoboCap-10k](gsi-robocap.md#raw-inventory) | ✅ 6 views | — | — | ✅ SLAM | ✅ 21 joints, MANO, SOMA-X mesh | — | — | ✅ captions | 16 of 21 |
 | [Harmony4D](harmony4d.md#raw-inventory) | ✅ about 20 GoPros, Aria | — | — | ✅ Aria per frame | — | ✅ SMPL, COCO-17 | — | — | 11 of 16 |
-| [Hilti × Trimble 2026](hilti-2026.md#raw-inventory) | ✅ 2 fisheye + 6 cube faces | — | ✅ 1 kHz | ✅ 30 Hz LiDAR-SLAM | — | — | — | — | 8 of 10 |
+| [Hilti × Trimble 2026](hilti-2026.md#raw-inventory) | ✅ 2 fisheye + 6 cube faces | — | ✅ 1 kHz | ✅ 30 Hz LiDAR-SLAM | — | — | — | — | 8 of 11 |
 | [HO-Cap](hocap.md#raw-inventory) | ✅ 8 RealSense, HoloLens | ✅ RealSense depth (AV1 video) | — | ✅ HoloLens | ✅ MANO, 3D and 2D keypoints | — | ✅ 6-DoF pose, textured mesh, masks | ⚠️ task ID only | 16 of 19 |
 | [HOT3D](hot3d.md#raw-inventory) | ✅ Aria or Quest 3 | — | ✅ Aria IMUs | ✅ headset | ✅ UmeTrack, MANO | — | ✅ 6-DoF pose, meshes | — | 17 of 28 |
 | [Insta360](insta360.md#raw-inventory) | ✅ 2 fisheye lenses | — | ✅ | — | — | — | — | — | 9 of 17 |
@@ -183,7 +183,7 @@ Handheld Insta360 ONE RS 1-Inch 360 dual-fisheye captures across active construc
 **Logged:** both upright AV1 fisheye streams, rotated KB4 calibration, rolling shutter, static lens masks, 1 kHz IMU
 with Kalibr noise model and camera–IMU time offset, dense 30 Hz LiDAR-SLAM ground truth, and derived 6-face pinhole
 cubemap (`cube`).
-**Not logged yet:** ROS 2 bag `metadata.yaml` sidecars and the four optional raw calibration bags.
+**Not logged yet:** floor plans (`floorplans/`), the four raw calibration bags, and ROS 2 bag `metadata.yaml` sidecars.
 Inventory: [hilti-2026.md](hilti-2026.md#raw-inventory).
 
 ## HO-Cap

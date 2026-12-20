@@ -8,4 +8,7 @@ camera_calibration/rs_config.yaml
 camera_calibration/mask_cam*.png
 groundtruth/floor_*.txt
 SEQUENCES.md
-calibration_bags/*.db3
+camera_calibration/cam*_*/rosbag/*.db3
+floorplans/dxf_format/floor_*.dxf
+floorplans/png_format/floor_*.png
+floorplans/binary_masks/masks_*/*.png
