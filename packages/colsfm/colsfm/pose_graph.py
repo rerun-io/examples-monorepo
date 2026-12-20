@@ -63,6 +63,8 @@ QuaternionXYZW: TypeAlias = Float[np.ndarray, "4"]
 
 _IDENTITY_3: Matrix3 = np.eye(3, dtype=np.float64)
 _SMALL_ANGLE_RAD: float = 1e-8
+_LOOP_OUTLIER_RESIDUAL_THRESHOLD: float = 2.5
+_LOOP_ROBUST_CAUCHY_SCALE: float = 1.0
 
 
 # ======================================================================================
@@ -475,50 +477,73 @@ def solve_pose_graph(
     if anchor not in node_by_id:
         raise ValueError(f"anchor rig id {anchor} has no node")
 
-    # The blob sign-flips every quaternion so that `w >= 0`; harmless, kept for parity.
-    poses: dict[int, PoseBlocks] = {rig_id: pose_parameter_blocks(node.world_T_rig, canonical_sign=True) for rig_id, node in node_by_id.items()}
-    quaternions: dict[int, QuaternionXYZW] = {rig_id: blocks.quat_xyzw for rig_id, blocks in poses.items()}
-
-    problem: pyceres.Problem = pyceres.Problem()
-    manifold: pyceres.EigenQuaternionManifold = pyceres.EigenQuaternionManifold()
-    for edge in edges:
-        cost: RelativePoseCost = RelativePoseCost(edge.source_T_target, edge.information)
-        problem.add_residual_block(
-            cost,
-            None,
-            [
-                poses[edge.source].quat_xyzw,
-                poses[edge.source].translation,
-                poses[edge.target].quat_xyzw,
-                poses[edge.target].translation,
-            ],
-        )
-    attach_quaternion_manifolds(problem, quaternions, manifold)
-    if not problem.has_parameter_block(quaternions[anchor]):
-        raise ValueError(f"anchor rig id {anchor} takes part in no edge")
-    problem.set_parameter_block_constant(poses[anchor].quat_xyzw)
-    problem.set_parameter_block_constant(poses[anchor].translation)
-
-    summary: pyceres.SolverSummary = pyceres.SolverSummary()
-    pyceres.solve(solver_options(solve_options), problem, summary)
-    if not summary.IsSolutionUsable():
-        raise SolverFailure(f"pose graph solve ended {summary.termination_type} without a usable solution: {summary.message}")
-
-    optimised: dict[int, pycolmap.Rigid3d] = {
-        rig_id: rigid3d_from_parameter_blocks(blocks.quat_xyzw, blocks.translation) for rig_id, blocks in poses.items()
-    }
-
-    residual_norms: Float[np.ndarray, "n_edges"] = np.array(
-        [
-            float(
-                np.linalg.norm(
-                    _sqrt_information(edge.information) @ relative_pose_error(optimised[edge.source], optimised[edge.target], edge.source_T_target)
-                )
+    def _run_solve(active_edges: Sequence[PoseGraphEdge], *, robust_loops: bool) -> tuple[dict[int, pycolmap.Rigid3d], pyceres.SolverSummary]:
+        poses: dict[int, PoseBlocks] = {
+            rig_id: pose_parameter_blocks(node.world_T_rig, canonical_sign=True) for rig_id, node in node_by_id.items()
+        }
+        quaternions: dict[int, QuaternionXYZW] = {rig_id: blocks.quat_xyzw for rig_id, blocks in poses.items()}
+        problem: pyceres.Problem = pyceres.Problem()
+        manifold: pyceres.EigenQuaternionManifold = pyceres.EigenQuaternionManifold()
+        for edge in active_edges:
+            cost: RelativePoseCost = RelativePoseCost(edge.source_T_target, edge.information)
+            loss: pyceres.LossFunction | None = pyceres.CauchyLoss(_LOOP_ROBUST_CAUCHY_SCALE) if (robust_loops and edge.kind == "loop") else None
+            problem.add_residual_block(
+                cost,
+                loss,
+                [
+                    poses[edge.source].quat_xyzw,
+                    poses[edge.source].translation,
+                    poses[edge.target].quat_xyzw,
+                    poses[edge.target].translation,
+                ],
             )
-            for edge in edges
-        ],
-        dtype=np.float64,
+        attach_quaternion_manifolds(problem, quaternions, manifold)
+        if not problem.has_parameter_block(quaternions[anchor]):
+            raise ValueError(f"anchor rig id {anchor} takes part in no edge")
+        problem.set_parameter_block_constant(poses[anchor].quat_xyzw)
+        problem.set_parameter_block_constant(poses[anchor].translation)
+        summary: pyceres.SolverSummary = pyceres.SolverSummary()
+        pyceres.solve(solver_options(solve_options), problem, summary)
+        if not summary.IsSolutionUsable():
+            raise SolverFailure(f"pose graph solve ended {summary.termination_type} without a usable solution: {summary.message}")
+        optimised_poses: dict[int, pycolmap.Rigid3d] = {
+            rig_id: rigid3d_from_parameter_blocks(blocks.quat_xyzw, blocks.translation) for rig_id, blocks in poses.items()
+        }
+        return optimised_poses, summary
+
+    def _edge_residuals(optimised_poses: dict[int, pycolmap.Rigid3d]) -> Float[np.ndarray, "n_edges"]:
+        return np.array(
+            [
+                float(
+                    np.linalg.norm(
+                        _sqrt_information(edge.information)
+                        @ relative_pose_error(optimised_poses[edge.source], optimised_poses[edge.target], edge.source_T_target)
+                    )
+                )
+                for edge in edges
+            ],
+            dtype=np.float64,
+        )
+
+    optimised, summary = _run_solve(edges, robust_loops=False)
+    residual_norms: Float[np.ndarray, "n_edges"] = _edge_residuals(optimised)
+
+    # If any loop edge exhibits a large whitened residual after L2 solve, run a robust Cauchy pass on loop edges
+    # to identify and drop inconsistent outlier loops before a clean L2 re-solve.
+    has_outlier_loop: bool = any(
+        edge.kind == "loop" and residual_norms[idx] > _LOOP_OUTLIER_RESIDUAL_THRESHOLD for idx, edge in enumerate(edges)
     )
+    if has_outlier_loop:
+        robust_poses, _ = _run_solve(edges, robust_loops=True)
+        robust_residuals: Float[np.ndarray, "n_edges"] = _edge_residuals(robust_poses)
+        inlier_edges: list[PoseGraphEdge] = [
+            edge
+            for idx, edge in enumerate(edges)
+            if edge.kind != "loop" or robust_residuals[idx] <= _LOOP_OUTLIER_RESIDUAL_THRESHOLD
+        ]
+        if len(inlier_edges) < len(edges) and inlier_edges:
+            optimised, summary = _run_solve(inlier_edges, robust_loops=False)
+            residual_norms = _edge_residuals(optimised)
 
     solved: SolverStats = solver_stats(summary)
     return PoseGraphResult(

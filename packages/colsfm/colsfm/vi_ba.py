@@ -27,7 +27,7 @@ BIAS_PRIOR_SIGMA_GYRO: Final[float] = 0.05
 BIAS_PRIOR_SIGMA_ACCEL: Final[float] = 0.5
 """Weak Gaussian prior standard deviation on initial chain accelerometer bias, m/s^2."""
 
-DEFAULT_MAX_ITERATIONS: Final[int] = 60
+DEFAULT_MAX_ITERATIONS: Final[int] = 100
 """Default Ceres iteration budget for the joint visual-inertial solve."""
 
 VI_BA_CAUCHY_SCALE_PX: Final[float] = 1.0
@@ -438,6 +438,7 @@ def refine_visual_inertial(
         raise SolverFailure(summary.BriefReport())
     if use_sub:
         _sync_full_reconstruction_after_sub_solve(rec, target_rec, orig_to_sub, refine_camera_model=refine_any_camera)
+        manager.filter_all_points3D(10.0, 0.5)
     filter_after_bundle_adjustment(manager, rec, depth_threshold)
     bias: Float64[ndarray, "6"] = np.mean([s.params[3:] for s in states.values()], axis=0)
     iterations: int = max(0, int(summary.num_successful_steps + summary.num_unsuccessful_steps) - 1)
