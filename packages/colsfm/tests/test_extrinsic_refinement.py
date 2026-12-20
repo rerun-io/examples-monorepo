@@ -160,16 +160,17 @@ def _pinhole_camera(camera_params_id: int) -> pycolmap.Camera:
     return camera
 
 
-def build_rig_scene(num_frames: int = NUM_FRAMES) -> RigScene:
+def build_rig_scene(num_frames: int = NUM_FRAMES, truth: dict[int, pycolmap.Rigid3d] | None = None) -> RigScene:
     """Build the four-camera rig with exact projections and triangulated points.
 
     Args:
         num_frames: Rig instants along the trajectory.
+        truth: The extrinsics that generate the observations; `_truth_extrinsics` when None.
 
     Returns:
         The populated `RigScene`.
     """
-    truth: dict[int, pycolmap.Rigid3d] = _truth_extrinsics()
+    truth = _truth_extrinsics() if truth is None else truth
     reference: RigReference = RigReference(
         camera_params_id=REFERENCE_CAMERA_PARAMS_ID,
         vehicle_T_reference=truth[REFERENCE_CAMERA_PARAMS_ID],
@@ -539,6 +540,32 @@ def test_strong_priors_hold_a_miscalibrated_camera_at_its_calibration() -> None:
     moved_mm, moved_deg = _shift(calibration[camera_params_id], refined[camera_params_id])
     assert moved_mm < 1.0
     assert moved_deg < 0.05
+
+
+def test_a_rig_whose_cameras_share_one_centre_keeps_them_there() -> None:
+    """Cube faces sit at one centre by construction (dataforge's Insta360 cube): the imagery cannot tell a face's
+    translation from the map's scale, so the solve holds every translation and still recovers a rotation error.
+
+    Left free, the solve gave the X4 Air faces 0.2-0.6 mm offsets, and the bundle adjustment after it shrank the map
+    21x so that those offsets explained the lens-seam parallax (2026-12-19, VID_20261207_152048_00_001).
+    """
+    centre = np.array([0.10, 0.0, 0.20])
+    truth = {camera_params_id: _look_at(centre, yaw_deg) for camera_params_id, yaw_deg in enumerate((0.0, 90.0, 180.0, 270.0))}
+    scene = build_rig_scene(truth=truth)
+    calibration = dict(truth)
+    calibration[2] = pycolmap.Rigid3d(perturb(truth[2], 0.0, 0.5).rotation, truth[2].translation)
+    apply_extrinsics(scene.reconstruction, scene.rig_reference, calibration)
+
+    refined, _ = solve_extrinsics(
+        scene.reconstruction,
+        scene.rig_reference,
+        calibration,
+        ExtrinsicRefinementOptions(extrinsic_translation_sigma_m=10.0, extrinsic_rotation_sigma_deg=180.0, verbose=False),
+    )
+    for vehicle_T_cam in refined.values():
+        np.testing.assert_array_equal(np.asarray(vehicle_T_cam.translation), centre)
+    _, recovered_deg = _shift(truth[2], refined[2])
+    assert recovered_deg < 0.05
 
 
 def test_the_reference_camera_never_moves() -> None:
