@@ -315,12 +315,15 @@ def discover(home: Path) -> Discovery:
             max((row.time_updated if row.time_updated is not None else row.time_created) for row in tree_rows),
             max((latest_msg.get(sid, 0) for sid in tree), default=0),
         )
-        result.sessions.append(SessionSource(
-            root_id, database, (database,),
-            lambda tree=tree, rows=tree_rows: parse_tree(database, rows, load(tree)),
-            lambda tree=tree, rows=tree_rows: _tree_digest(rows, load(tree)),
-            latest_ms / 1000.0 if latest_ms > 0 else db_mtime, project=sessions[root_id].directory, folded_count=len(tree) - 1,
-        ))
+        try:
+            result.sessions.append(SessionSource(
+                root_id, database, (database,),
+                lambda tree=tree, rows=tree_rows: parse_tree(database, rows, load(tree)),
+                lambda tree=tree, rows=tree_rows: _tree_digest(rows, load(tree)),
+                latest_ms / 1000.0 if latest_ms > 0 else db_mtime, project=sessions[root_id].directory, folded_count=len(tree) - 1,
+            ))
+        except ValueError as error:  # every session shares the database path, so key the failure by session
+            result.failed[database / root_id] = str(error)
     return result
 
 

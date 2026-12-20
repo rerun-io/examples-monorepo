@@ -567,7 +567,7 @@ def discover(home: Path) -> Discovery:
         if path not in result.skipped and path not in result.failed:
             try:
                 result.sessions.append(rollout_source(inputs, index, result, folded))
-            except OSError as error:
+            except (OSError, ValueError) as error:
                 result.failed[path] = str(error)
                 result.skipped.update(dict.fromkeys(folded, PARENT_FAILED))
         else:

@@ -315,3 +315,11 @@ def test_sqlite_snapshot_accepts_wal_growth_and_retries_torn_copies(db: Opencode
     monkeypatch.setattr(sources, "_snapshot_stamp", always_mutating)
     with pytest.raises(ValueError, match="database changed during snapshot"):
         sources.SqliteSnapshot(db.path, max_attempts=2, backoff_s=0.0)
+
+
+def test_one_bad_session_id_fails_only_that_session(db: OpencodeDb) -> None:
+    """A session whose id cannot name an output file is reported; the other sessions still convert."""
+    db.session("bad/id")
+    discovery = opencode.discover(db.path.parent)
+    assert [source.session_id for source in discovery.sessions] == ["ses_main"]
+    assert any("bad/id" in reason for reason in discovery.failed.values())

@@ -168,6 +168,7 @@ def main(config: Config) -> Summary:
         table_path: Path = (profile / f"agent-traces-table-{stamp}.rbl").resolve()
         unpublished: list[Path] = []
         renamed: list[tuple[RegisteredBlueprint, str]] = []
+        registered_new: RegisteredBlueprint | None = None
         try:
             with atomic_write(recording_path) as temporary:
                 catalog_blueprint().save("agent_traces", temporary)
@@ -179,13 +180,18 @@ def main(config: Config) -> Summary:
                 if (holder := entry.get_blueprint_by_name(blueprint_name)) is not None:
                     holder.rename(f"{blueprint_name} (retiring {holder.id})")
                     renamed.append((holder, blueprint_name))
-            entry.register_blueprint(recording_path.as_uri(), BLUEPRINT_NAME, set_default=True)
+            registered_new = entry.register_blueprint(recording_path.as_uri(), BLUEPRINT_NAME, set_default=True)
             unpublished.remove(recording_path)
             entry.register_table_blueprint(table_path.as_uri(), TABLE_BLUEPRINT_NAME, set_default=True)
             unpublished.remove(table_path)
         except Exception:
             for path in unpublished:
                 path.unlink(missing_ok=True)
+            if registered_new is not None:
+                # It holds BLUEPRINT_NAME and the default now: give both back before the previous holder takes its name again.
+                registered_new.rename(f"{BLUEPRINT_NAME} (failed {registered_new.id})")
+                if (previous_default := next((holder for holder, name in renamed if name == BLUEPRINT_NAME), None)) is not None:
+                    entry.set_default_blueprint(previous_default)
             for holder, original_name in reversed(renamed):
                 holder.rename(original_name)
             raise

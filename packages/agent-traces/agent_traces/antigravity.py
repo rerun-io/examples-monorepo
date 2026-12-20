@@ -188,7 +188,10 @@ def discover(home: Path) -> Discovery:
         result.failed[transcripts[cycle_id]] = "parent cycle in conversation summaries"
     profile: str = home.name.lstrip(".")
     for tree in forest.trees.values():
-        result.sessions.append(conversation_source(tree, transcripts, summaries, profile))
+        try:
+            result.sessions.append(conversation_source(tree, transcripts, summaries, profile))
+        except (OSError, ValueError) as error:  # one vanished transcript fails its own tree, not the home
+            result.failed[transcripts[tree[0]]] = str(error)
     return result
 
 
@@ -215,7 +218,7 @@ def conversation_source(tree: tuple[str, ...], transcripts: dict[str, Path],
     return SessionSource(
         conversation_id, inputs[0], inputs,
         lambda: parse_conversation(tree, inputs, tree_summaries, profile),
-        _fingerprint, inputs[0].stat().st_mtime,
+        _fingerprint, max(path.stat().st_mtime for path in inputs),
         project=summary.workspace, folded_count=len(inputs) - 1,
     )
 
@@ -261,12 +264,14 @@ def parse_conversation(tree: tuple[str, ...], inputs: tuple[Path, ...], summarie
     root_id: str = tree[0]
     summary: Summary = summaries.get(root_id, Summary())
     subagents: dict[str, list[ev.TimedRecord]] = dict(zip(tree[1:], parsed[1:], strict=True))
+    # Call ids repeat across transcripts, so a child's spawn call counts only from its summary parent's own transcript.
+    batches: dict[str, list[ev.TimedRecord]] = dict(zip(tree, parsed, strict=True))
     spawn_calls: dict[str, str] = {}
-    for records_batch in parsed:
+    for parent_key, records_batch in batches.items():
         for record in records_batch:
             if isinstance(record.payload, ev.ToolResult) and record.payload.name == "invoke_subagent" and record.payload.call_id:
                 child_id: str = _extract_spawned_conversation_id(record.payload.text)
-                if child_id in subagents:
+                if child_id in subagents and summaries.get(child_id, Summary()).parent == parent_key:
                     spawn_calls.setdefault(child_id, record.payload.call_id)
     agent_metadata: dict[str, ev.AgentMetadata] = {}
     for child_id in tree[1:]:

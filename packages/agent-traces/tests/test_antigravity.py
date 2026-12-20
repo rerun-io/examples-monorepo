@@ -1,5 +1,6 @@
 """Antigravity CLI (agy) conversations from synthetic brain transcripts."""
 
+import os
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
@@ -243,3 +244,29 @@ def test_antigravity_lineage_properties_spawn_call_and_nested_parent(tmp_path: P
     first_turn: str = entities["/turns"]["turn_id"].to_pylist()[0][0]
     assert agent_rows(entities["/conversation/user"], "conv-child")["turn_id"].to_pylist() == [[first_turn]]
     assert agent_rows(entities["/conversation/user"], "conv-grand")["turn_id"].to_pylist() == [[first_turn]]
+
+
+def test_spawn_call_comes_from_the_summary_parent_and_mtime_covers_the_tree(tmp_path: Path) -> None:
+    """A child's spawn call is looked up only in its summary parent's transcript; --since sees subagent writes."""
+    home: Path = tmp_path / "antigravity"
+    main: StepWriter = StepWriter(home, "conv-main")
+    main.add("USER_INPUT", source="USER_EXPLICIT", content="turn one")
+    main.add("PLANNER_RESPONSE", model="m", tool_calls=[{"name": "run_command", "args": {"CommandLine": "true"}}])
+    main.add("GENERIC", content="ok", exit_code=0)
+    main.add("USER_INPUT", source="USER_EXPLICIT", content="turn two")
+    main.add("PLANNER_RESPONSE", model="m", tool_calls=[{"name": "invoke_subagent", "args": {"Role": "Scout"}}])
+    main.add("GENERIC", content='{"conversationId": "conv-child"}', exit_code=0)
+    child: StepWriter = StepWriter(home, "conv-child")
+    child.add("USER_INPUT", source="USER_EXPLICIT", content="child task")
+    child.add("PLANNER_RESPONSE", model="m", tool_calls=[{"name": "invoke_subagent", "args": {"Role": "Helper"}}])
+    child.add("GENERIC", content='{"conversationId": "conv-grand"}', exit_code=0)
+    StepWriter(home, "conv-grand").add("USER_INPUT", source="USER_EXPLICIT", content="grand task")
+    # The summaries name the root as conv-grand's parent; conv-child's call id "1.0" also names the root's shell call.
+    write_summaries(home, [("conv-main", "Main", "", ""), ("conv-child", "", "", "conv-main"), ("conv-grand", "", "", "conv-main")])
+    os.utime(main.path, (1_000_000, 1_000_000))
+    os.utime(child.path, (2_000_000, 2_000_000))
+    source = antigravity.discover(home).sessions[0]
+    assert source.updated_at >= 2_000_000
+    agents = read_entities(write_session_rrd(source.parse(), tmp_path / "out.rrd").path)["/__properties/agents"]
+    assert agents["agent_id"].to_pylist() == [["conv-child", "conv-grand"]]
+    assert agents["spawn_call_id"].to_pylist() == [["4.0", ""]]
