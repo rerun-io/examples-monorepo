@@ -54,6 +54,10 @@ class Config:
         if self.dataset is not None and not self.dataset.strip():
             raise ValueError("dataset must not be empty")
 
+    @property
+    def catalog_dataset(self) -> str:
+        return self.dataset if self.dataset is not None else tiers.catalog_name(self.segment.split("__", 1)[0], "full")
+
 
 def face_statics(faces: Path) -> dict[int, dict[str, object]]:
     """Each face camera's static components, ``{cam: {component: value}}``."""
@@ -167,8 +171,7 @@ def main(config: Config) -> None:
         ValueError: If the catalog lacks one of the three layers as a file, or the output is another layer's file.
     """
     run: RunStart = start_run(config, source=Path(__file__))
-    dataset: str = config.dataset if config.dataset is not None else tiers.catalog_name(config.segment.split("__", 1)[0], "full")
-    entry: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(name=dataset)
+    entry: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(name=config.catalog_dataset)
     files: dict[str, Path] = registered_layer_files(entry, config.segment)
     needed: tuple[str, ...] = (paths.BASE_LAYER, CUBE_LAYER, LENS_MASK_LAYER)
     missing: list[str] = [layer for layer in needed if layer not in files]

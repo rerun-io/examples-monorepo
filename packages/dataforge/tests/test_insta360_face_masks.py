@@ -193,8 +193,27 @@ def test_a_scale_that_does_not_reach_the_lens_size_is_an_error(tmp_path: Path) -
         write_face_masks(base, masks, faces, output, _run(), device="cpu")
 
 
+def test_an_empty_catalog_name_cannot_redirect_writes_to_the_full_dataset(tmp_path: Path) -> None:
+    from dataforge.apis.insta360_face_masks import Config
+
+    with pytest.raises(ValueError, match="dataset"):
+        Config(segment="insta360__clip", catalog_url="rerun+http://catalog", output_dir=tmp_path, dataset="")
+
+
+CATALOG_NAMES: list[tuple[str, str | None]] = [("dataforge-insta360", None), ("dataforge-insta360-small", "dataforge-insta360-small")]
+
+
+@pytest.mark.parametrize(("catalog_dataset", "config_dataset"), CATALOG_NAMES)
+def test_face_mask_catalog_name(tmp_path: Path, catalog_dataset: str, config_dataset: str | None) -> None:
+    from dataforge.apis.insta360_face_masks import Config
+
+    config = Config(segment="insta360__clip", catalog_url="rerun+http://catalog", output_dir=tmp_path, dataset=config_dataset)
+    assert config.catalog_dataset == catalog_dataset
+
+
 @pytest.mark.integration
-def test_the_catalog_names_the_input_layers_and_gets_the_face_mask_layer(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("catalog_dataset", "config_dataset"), CATALOG_NAMES)
+def test_the_catalog_names_the_input_layers_and_gets_the_face_mask_layer(tmp_path: Path, catalog_dataset: str, config_dataset: str | None) -> None:
     """From the catalog: the files of base, cube and lens_mask; the masks equal the file route's; the layer is registered."""
     from simplecv.catalog_layers import ensure_dataset, register_layer, registered_layer_files
 
@@ -206,11 +225,11 @@ def test_the_catalog_names_the_input_layers_and_gets_the_face_mask_layer(tmp_pat
     write_masks(masks, STAMPS)
     write_face_masks(base, masks, faces, by_file, _run(), device="cpu")
     with rr.server.Server() as server:
-        entry = ensure_dataset(server.client(), "dataforge-insta360")
+        entry = ensure_dataset(server.client(), catalog_dataset)
         register_layer(entry, [base], None)
         register_layer(entry, [faces], "cube")
         register_layer(entry, [masks], "lens_mask")
-        main(Config(segment="insta360__clip", catalog_url=server.url(), output_dir=tmp_path / "out", device="cpu"))
+        main(Config(segment="insta360__clip", catalog_url=server.url(), dataset=config_dataset, output_dir=tmp_path / "out", device="cpu"))
         registered = registered_layer_files(entry, "insta360__clip")
         # An output directory holding another layer's file under the segment's name would replace it: the base (a link
         # to it), or a later step's layer such as slam_rs.
@@ -219,13 +238,13 @@ def test_the_catalog_names_the_input_layers_and_gets_the_face_mask_layer(tmp_pat
         same.hardlink_to(base)
         register_layer(entry, [same], None)
         with pytest.raises(ValueError, match="file of layer base"):
-            main(Config(segment="insta360__clip", catalog_url=server.url(), output_dir=same.parent, device="cpu"))
+            main(Config(segment="insta360__clip", catalog_url=server.url(), dataset=config_dataset, output_dir=same.parent, device="cpu"))
         slam: Path = tmp_path / "slam_rs" / "insta360__clip.rrd"
         slam.parent.mkdir()
         slam.write_bytes(faces.read_bytes())
         register_layer(entry, [slam], "slam_rs")
         with pytest.raises(ValueError, match="file of layer slam_rs"):
-            main(Config(segment="insta360__clip", catalog_url=server.url(), output_dir=slam.parent, device="cpu"))
+            main(Config(segment="insta360__clip", catalog_url=server.url(), dataset=config_dataset, output_dir=slam.parent, device="cpu"))
         assert slam.read_bytes() == faces.read_bytes()
     output: Path = tmp_path / "out" / "insta360__clip.rrd"
     assert registered["masks"] == output.resolve()
@@ -233,34 +252,3 @@ def test_the_catalog_names_the_input_layers_and_gets_the_face_mask_layer(tmp_pat
     assert sorted(by_catalog) == sorted(read_masks(by_file))
     for entity, rows in read_masks(by_file).items():
         assert [(stamp, mask.tobytes()) for stamp, mask in rows] == [(stamp, mask.tobytes()) for stamp, mask in by_catalog[entity]]
-
-
-@pytest.mark.integration
-def test_a_segment_in_a_dataset_of_another_name_is_found_by_its_name(tmp_path: Path) -> None:
-    """A tier's dataset (``dataforge-insta360-small``) is not ``dataforge-<prefix>``: ``dataset`` names it, and the face
-    mask layer lands there (the 2026-12-19 X4 Air run had to copy ``main`` to reach it)."""
-    from simplecv.catalog_layers import ensure_dataset, register_layer, registered_layer_files
-
-    from dataforge.apis.insta360_face_masks import Config, main
-
-    base, faces, masks = (tmp_path / f"{name}.rrd" for name in ("base", "faces", "masks"))
-    write_base(base)
-    write_faces(faces)
-    write_masks(masks, STAMPS)
-    with rr.server.Server() as server:
-        entry = ensure_dataset(server.client(), "dataforge-insta360-small")
-        register_layer(entry, [base], None)
-        register_layer(entry, [faces], "cube")
-        register_layer(entry, [masks], "lens_mask")
-        main(
-            Config(segment="insta360__clip", catalog_url=server.url(), output_dir=tmp_path / "out", device="cpu", dataset="dataforge-insta360-small")
-        )
-        registered = registered_layer_files(entry, "insta360__clip")
-    assert registered["masks"] == (tmp_path / "out" / "insta360__clip.rrd").resolve()
-
-
-def test_an_empty_catalog_name_cannot_redirect_writes_to_the_full_dataset(tmp_path: Path) -> None:
-    from dataforge.apis.insta360_face_masks import Config
-
-    with pytest.raises(ValueError, match="dataset"):
-        Config(segment="insta360__clip", catalog_url="rerun+http://catalog", output_dir=tmp_path, dataset="")
