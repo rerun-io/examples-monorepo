@@ -32,9 +32,8 @@ Conventions (export.md §2, keypoints_mapper_main.md §4.3):
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Mapping, MutableMapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Final, Literal, TypeAlias
 
@@ -184,6 +183,8 @@ class FramesMeta:
 
     It carries the fields above as they were read plus the ones this module does not
     model; the typed fields win wherever the two disagree (see `current_message`)."""
+    _synced_keyframes_id: int = field(default=0, repr=False, compare=False)
+    """Object `id` of `keyframes` when `message.keyframes_metadata` already matches `keyframes`."""
 
     def keyframe_by_id(self) -> dict[int, KeyframeMeta]:
         """Index the keyframes by their `id`.
@@ -241,6 +242,12 @@ class FramesMeta:
             )
         return tuple(rig_frames)
 
+    def _clone_message(self) -> Message:
+        """Clone `self.message` via protobuf's C++ `CopyFrom` (~10x faster than `copy.deepcopy`)."""
+        cloned: Message = type(self.message)()
+        cloned.CopyFrom(self.message)
+        return cloned
+
     def current_message(self) -> Message:
         """The source message with the typed fields written over it.
 
@@ -257,8 +264,9 @@ class FramesMeta:
         Returns:
             A fresh copy of `message`, never `message` itself.
         """
-        message: Message = copy.deepcopy(self.message)
-        _apply_keyframes(message, self.keyframes)
+        message: Message = self._clone_message()
+        if self._synced_keyframes_id != id(self.keyframes):
+            _apply_keyframes(message, self.keyframes)
         _apply_cameras(message, self.cameras)
         _apply_stereo_pairs(message, self.stereo_pairs)
         _apply_collection_fields(message, self)
@@ -298,16 +306,28 @@ class FramesMeta:
             A new `FramesMeta`.
         """
         message: Message = self.current_message()
-        for entry in message.keyframes_metadata:
-            pose: pycolmap.Rigid3d | None = world_T_cam_by_keyframe_id.get(int(entry.id))
+        updated_keyframes: list[KeyframeMeta] = []
+        for entry, kf in zip(message.keyframes_metadata, self.keyframes, strict=True):
+            pose: pycolmap.Rigid3d | None = world_T_cam_by_keyframe_id.get(kf.keyframe_id)
             if pose is None:
+                updated_keyframes.append(kf)
                 continue
             write_rigid_transform(entry.camera_to_world, pose)
+            updated_keyframes.append(replace(kf, world_T_cam=pose))
+        resolved_pose_type: InitialPoseType = self.initial_pose_type
         if initial_pose_type is not None:
+            resolved_pose_type = initial_pose_type
             message.initial_pose_type = message.DESCRIPTOR.fields_by_name["initial_pose_type"].enum_type.values_by_name[
                 initial_pose_type
             ].number
-        return parse_message(message)
+        new_keyframes: tuple[KeyframeMeta, ...] = tuple(updated_keyframes)
+        return replace(
+            self,
+            keyframes=new_keyframes,
+            initial_pose_type=resolved_pose_type,
+            message=message,
+            _synced_keyframes_id=id(new_keyframes),
+        )
 
     def with_extrinsics(self, vehicle_T_cam_by_camera_params_id: Mapping[int, pycolmap.Rigid3d]) -> FramesMeta:
         """Replace rig extrinsics, keeping every other field byte-identical.
@@ -527,8 +547,8 @@ def _apply_keyframes(message: Message, keyframes: Sequence[KeyframeMeta]) -> Non
         message: The collection message to update.
         keyframes: The typed keyframes, in the order they should appear.
     """
-    template_by_id: dict[int, bytes] = {int(entry.id): entry.SerializeToString() for entry in message.keyframes_metadata}
     if [int(entry.id) for entry in message.keyframes_metadata] != [keyframe.keyframe_id for keyframe in keyframes]:
+        template_by_id: dict[int, bytes] = {int(entry.id): entry.SerializeToString() for entry in message.keyframes_metadata}
         del message.keyframes_metadata[:]
         for keyframe in keyframes:
             entry: Message = message.keyframes_metadata.add()
@@ -721,6 +741,7 @@ def parse_message(message: Message, schema: CusfmSchema | None = None) -> Frames
         keypoint_feature_has_depth=bool(message.keypoint_feature_has_depth),
         local_sector_key=message.local_sector_key,
         message=message,
+        _synced_keyframes_id=id(keyframes),
     )
 
 

@@ -195,3 +195,18 @@ def test_an_untouched_collection_still_serialises_byte_for_byte(galileo_input: F
     assert galileo_input.to_json() == json_format.MessageToJson(
         galileo_input.message, indent=2, preserving_proto_field_name=True
     )
+
+
+def test_with_camera_to_world_stays_synced_without_reparsing(galileo_input: FramesMeta) -> None:
+    """Fast `with_camera_to_world` keeps typed keyframes and protobuf message in sync through `to_json`."""
+    target_kf: KeyframeMeta = galileo_input.keyframes[0]
+    moved: pycolmap.Rigid3d = rigid3d_from_axis_angle_degrees(
+        axis_xyz=np.array([0.0, 1.0, 0.0]), angle_degrees=15.0, translation_xyz=np.array([1.2, -3.4, 5.6])
+    )
+    updated: FramesMeta = galileo_input.with_camera_to_world({target_kf.keyframe_id: moved}, "ALIGNMENT")
+    assert updated.initial_pose_type == "ALIGNMENT"
+    assert np.allclose(updated.keyframes[0].world_T_cam.translation, [1.2, -3.4, 5.6], atol=1e-12)
+    reparsed: FramesMeta = parse_message(json_format.Parse(updated.to_json(), type(updated.message)()))
+    assert reparsed.initial_pose_type == "ALIGNMENT"
+    assert np.allclose(reparsed.keyframes[0].world_T_cam.translation, [1.2, -3.4, 5.6], atol=1e-9)
+    assert np.allclose(reparsed.keyframes[0].world_T_cam.rotation.matrix(), moved.rotation.matrix(), atol=1e-9)
