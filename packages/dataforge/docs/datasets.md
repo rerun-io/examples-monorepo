@@ -23,6 +23,7 @@ prints the counts, and `tests/test_doc_inventory.py` checks this table against t
 | [Gen-HumanWholeBody](genrobot.md#raw-inventory) | ✅ 6 fisheye | — | ✅ | ✅ VIO | ✅ 21 joints, MANO | ⚠️ positions, no rotations | — | ✅ annotations | 14 of 18 |
 | [GSI RoboCap-10k](gsi-robocap.md#raw-inventory) | ✅ 6 views | — | — | ✅ SLAM | ✅ 21 joints, MANO, SOMA-X mesh | — | — | ✅ captions | 16 of 21 |
 | [Harmony4D](harmony4d.md#raw-inventory) | ✅ about 20 GoPros, Aria | — | — | ✅ Aria per frame | — | ✅ SMPL, COCO-17 | — | — | 11 of 16 |
+| [Hilti × Trimble 2026](hilti-2026.md#raw-inventory) | ✅ 2 fisheye + 6 cube faces | — | ✅ 1 kHz | ✅ 30 Hz LiDAR-SLAM | — | — | — | — | 8 of 10 |
 | [HO-Cap](hocap.md#raw-inventory) | ✅ 8 RealSense, HoloLens | ✅ RealSense depth (AV1 video) | — | ✅ HoloLens | ✅ MANO, 3D and 2D keypoints | — | ✅ 6-DoF pose, textured mesh, masks | ⚠️ task ID only | 16 of 19 |
 | [HOT3D](hot3d.md#raw-inventory) | ✅ Aria or Quest 3 | — | ✅ Aria IMUs | ✅ headset | ✅ UmeTrack, MANO | — | ✅ 6-DoF pose, meshes | — | 17 of 28 |
 | [Insta360](insta360.md#raw-inventory) | ✅ 2 fisheye lenses | — | ✅ | — | — | — | — | — | 9 of 17 |
@@ -169,6 +170,21 @@ Close human-human interaction, recorded by about 20 GoPros and Aria glasses.
 **Logged:** all cameras, calibration, Aria poses, SMPL parameters and vertices, COCO-17 keypoints and boxes.
 **Not logged yet:** the 2D poses, the COLMAP points and the authors' leftover files.
 Inventory: [harmony4d.md](harmony4d.md#raw-inventory).
+
+## Hilti × Trimble 2026
+
+![Hilti × Trimble 2026: the rig path, upright dual fisheye lenses with static masks, and 1 kHz IMU plots](media/datasets/hilti-2026.webp)
+
+*`hilti2026__floor_6_2025-06-18_run_1` at 22.3 s: the LiDAR-SLAM ground-truth path (top left), the rig following it
+(bottom left), both 180°-rotated Insta360 fisheye lenses with static corner masks (right), and 1 kHz IMU plots
+(bottom).*
+
+Handheld Insta360 ONE RS 1-Inch 360 dual-fisheye captures across active construction floors (CC BY-NC-SA 3.0).
+**Logged:** both upright AV1 fisheye streams, rotated KB4 calibration, rolling shutter, static lens masks, 1 kHz IMU
+with Kalibr noise model and camera–IMU time offset, dense 30 Hz LiDAR-SLAM ground truth, and derived 6-face pinhole
+cubemap (`cube`).
+**Not logged yet:** ROS 2 bag `metadata.yaml` sidecars and the four optional raw calibration bags.
+Inventory: [hilti-2026.md](hilti-2026.md#raw-inventory).
 
 ## HO-Cap
 

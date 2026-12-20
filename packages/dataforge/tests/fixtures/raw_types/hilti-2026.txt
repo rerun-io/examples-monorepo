@@ -1,0 +1,11 @@
+# Pinned raw file types shipped by Hilti-Research/hilti-trimble-slam-challenge-2026
+# (HF commit 8c6404da6cec3d1e2a32bf3ab1bb2f7f9f483aa3 + GitHub 655df637120786621be8ffb14c4ee367abfee85a).
+rosbag/rosbag.db3
+rosbag/metadata.yaml
+camera_calibration/kalibr_imucam_chain.yaml
+camera_calibration/kalibr_imu_chain.yaml
+camera_calibration/rs_config.yaml
+camera_calibration/mask_cam*.png
+groundtruth/floor_*.txt
+SEQUENCES.md
+calibration_bags/*.db3
