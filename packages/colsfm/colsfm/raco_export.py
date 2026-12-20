@@ -55,6 +55,8 @@ class ExportConfig:
     """Maximum batch accepted by a dynamic extractor."""
     portable_deform_conv: bool = True
     """Decompose DeformConv into GridSample nodes instead of its native ONNX operator."""
+    ranker_mode: RankerMode = RankerMode.bypass
+    """Keypoint score ranking mode; ``bypass`` skips the 9-block boundary ranker (~1.9x faster on TensorRT)."""
     dynamic_shape: bool = False
     """When set, also mark height and width dynamic so one engine serves every frame size.
 
@@ -77,7 +79,7 @@ class CusfmExtractor(nn.Module):
             num_keypoints=config.num_keypoints,
             portable_deform_conv=config.portable_deform_conv,
             topk_chunk_size=65536,
-            ranker_mode=RankerMode.boundary,
+            ranker_mode=config.ranker_mode,
         )
         image_size_xy: torch.Tensor = torch.tensor([config.image_width, processing_height], dtype=torch.float32)
         self.register_buffer("image_size_xy", image_size_xy, persistent=False)

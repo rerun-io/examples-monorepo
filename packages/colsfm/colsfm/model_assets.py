@@ -31,13 +31,13 @@ from colsfm.features import FeatureBackend
 from colsfm.inference import InferenceRuntime
 from colsfm.matching import FLEXGLUE_FP8_COMMAND, FLEXGLUE_MODEL_DIR, FLEXGLUE_MODEL_FILES, FlexGlueOptions, MatchingBackend, gpu_has_fp8
 
-RACO_ONNX_PATH: Final[Path] = MODEL_DIR / "raco-aliked-b1-16.onnx"
+RACO_ONNX_PATH: Final[Path] = MODEL_DIR / "raco-aliked-bypass-b1-16.onnx"
 """The batch-dynamic RaCo-ALIKED graph; its engine is cached beside it.
 
 Not committed (8.9 MB of weights; `colsfm.MODEL_DIR`). Produce it with
 `pixi run -e colsfm colsfm-raco-export`."""
 
-RACO_DYNAMIC_ONNX_PATH: Final[Path] = MODEL_DIR / "raco-aliked-dyn.onnx"
+RACO_DYNAMIC_ONNX_PATH: Final[Path] = MODEL_DIR / "raco-aliked-bypass-dyn.onnx"
 """The batch- **and** shape-dynamic RaCo-ALIKED graph; its engine is cached beside it.
 
 Also not committed. Produce it with
