@@ -173,3 +173,27 @@ def test_a_frame_between_keyframes_follows_a_map_at_another_scale(synthetic_rig:
         expected = _matrix(transform_pose(similarity, rig_frames[index].world_T_vehicle))
         np.testing.assert_allclose(poses[index][:3, 3], expected[:3, 3], atol=1e-9)
         np.testing.assert_allclose(poses[index][:3, :3], expected[:3, :3], atol=1e-9)
+
+
+def test_collapsed_anchors_preserve_motion_between_anchors() -> None:
+    from colsfm.frame_poses import reanchor
+
+    times = np.arange(5, dtype=np.int64)
+    prior = np.tile(np.eye(4), (5, 1, 1))
+    prior[:, 0, 3] = times
+    prior[1, 1, 3] = 0.25
+    anchors = np.tile(np.eye(4), (3, 1, 1))
+    poses = reanchor(times, prior, times[::2], anchors, times)
+    np.testing.assert_allclose(poses[1, :3, 3], [0.0, 0.25, 0.0])
+
+
+def test_two_anchors_scale_the_turn_between_them() -> None:
+    from colsfm.frame_poses import reanchor
+
+    times = np.arange(3, dtype=np.int64)
+    prior = np.tile(np.eye(4), (3, 1, 1))
+    prior[:, :3, 3] = [[0, 0, 0], [1, 1, 0], [4, 0, 0]]
+    anchors = prior[::2].copy()
+    anchors[1, 0, 3] = 1.0
+    poses = reanchor(times, prior, times[::2], anchors, times)
+    np.testing.assert_allclose(poses[1, :3, 3], [0.25, 0.25, 0.0])

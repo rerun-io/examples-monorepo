@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, TypeAlias
 
 import numpy as np
-from jaxtyping import Float64, Int64
+from jaxtyping import Bool, Float64, Int64
 from numpy import ndarray
 from simplecv.ops.umeyama import SimilarityTransform, umeyama_alignment
 
@@ -160,6 +160,22 @@ def align_rigid(source_xyz: Positions, target_xyz: Positions, *, estimate_scale:
         would_be_scale=similarity.scale,
         scale=fit.scale,
     )
+
+
+def robust_similarity(source_xyz: Positions, target_xyz: Positions) -> tuple[RigidAlignment, Bool[ndarray, " n"]]:
+    """Refit once without residuals above three times the median. A collapsed map cannot set a scale."""
+    def fit(source: Positions, target: Positions) -> RigidAlignment:
+        result: RigidAlignment = align_rigid(source, target, estimate_scale=True)
+        if not np.isfinite(result.scale) or result.scale <= 0.0:
+            return align_rigid(source, target)
+        return result
+
+    first: RigidAlignment = fit(source_xyz, target_xyz)
+    residual: Float64[ndarray, " n"] = np.linalg.norm(first.apply(source_xyz) - target_xyz, axis=1)
+    keep: Bool[ndarray, " n"] = residual <= 3.0 * max(float(np.median(residual)), 1e-9)
+    if 3 <= keep.sum() < len(source_xyz):
+        return fit(source_xyz[keep], target_xyz[keep]), keep
+    return first, np.ones(len(source_xyz), dtype=bool)
 
 
 def path_length_meters(positions: Positions) -> float:
