@@ -159,8 +159,12 @@ class ExtrinsicSolveStats:
 def shares_one_centre(calibration_vehicle_T_cam: Mapping[int, pycolmap.Rigid3d]) -> bool:
     """Whether every camera of the calibration sits at one centre (within `ONE_CENTRE_TOLERANCE_M`), as the faces of a
     cubemap do; such a rig has no baseline, so its extrinsic translations are not refined."""
-    centres: Float64[ndarray, "n 3"] = np.asarray([np.asarray(pose.translation) for pose in calibration_vehicle_T_cam.values()], dtype=np.float64)
-    return len(centres) > 1 and float(np.ptp(centres, axis=0).max()) <= ONE_CENTRE_TOLERANCE_M
+    if len(calibration_vehicle_T_cam) < 2:
+        return False
+    centres: Float64[ndarray, "n 3"] = np.asarray(
+        [np.asarray(pose.translation) for pose in calibration_vehicle_T_cam.values()], dtype=np.float64
+    )
+    return float(np.ptp(centres, axis=0).max()) <= ONE_CENTRE_TOLERANCE_M
 
 
 def _add_reprojection_blocks(
