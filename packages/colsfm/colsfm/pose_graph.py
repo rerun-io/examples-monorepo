@@ -63,8 +63,9 @@ QuaternionXYZW: TypeAlias = Float[np.ndarray, "4"]
 
 _IDENTITY_3: Matrix3 = np.eye(3, dtype=np.float64)
 _SMALL_ANGLE_RAD: float = 1e-8
-_LOOP_OUTLIER_RESIDUAL_THRESHOLD: float = 2.5
-_LOOP_ROBUST_CAUCHY_SCALE: float = 1.0
+_LOOP_OUTLIER_TRIGGER_COST: float = 0.5
+_LOOP_OUTLIER_RESIDUAL_THRESHOLD: float = 1.0
+_LOOP_ROBUST_CAUCHY_SCALE: float = 0.3
 
 
 # ======================================================================================
@@ -528,12 +529,14 @@ def solve_pose_graph(
     optimised, summary = _run_solve(edges, robust_loops=False)
     residual_norms: Float[np.ndarray, "n_edges"] = _edge_residuals(optimised)
 
-    # If any loop edge exhibits a large whitened residual after L2 solve, run a robust Cauchy pass on loop edges
+    # If any loop edge leaves high cost or residual after L2 solve, run a robust Cauchy pass on loop edges
     # to identify and drop inconsistent outlier loops before a clean L2 re-solve.
-    has_outlier_loop: bool = any(
-        edge.kind == "loop" and residual_norms[idx] > _LOOP_OUTLIER_RESIDUAL_THRESHOLD for idx, edge in enumerate(edges)
+    has_loops: bool = any(edge.kind == "loop" for edge in edges)
+    has_suspicious_loop: bool = has_loops and (
+        summary.final_cost > _LOOP_OUTLIER_TRIGGER_COST
+        or any(edge.kind == "loop" and residual_norms[idx] > _LOOP_OUTLIER_RESIDUAL_THRESHOLD for idx, edge in enumerate(edges))
     )
-    if has_outlier_loop:
+    if has_suspicious_loop:
         robust_poses, _ = _run_solve(edges, robust_loops=True)
         robust_residuals: Float[np.ndarray, "n_edges"] = _edge_residuals(robust_poses)
         inlier_edges: list[PoseGraphEdge] = [
