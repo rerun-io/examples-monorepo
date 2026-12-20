@@ -356,3 +356,11 @@ def test_options_with_no_frames_left_are_refused_on_construction() -> None:
         FeedOptions(downscale=0)
     with pytest.raises(ValueError, match="downscale must be at least 1; got -3"):
         replace(FeedOptions(downscale=3), downscale=-3)
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_only_base_cameras_set_the_frameset_rate(count: int) -> None:
+    """Derived videos share the rig but can run at a different cadence."""
+    statics: pa.Table = pa.table({"/world/rig_00:num_cameras": [[count]]})
+    assert select_cameras(statics, CAMERAS, None) == tuple(range(count))
+    assert select_cameras(statics, CAMERAS, ("cam_05",)) == (5,)

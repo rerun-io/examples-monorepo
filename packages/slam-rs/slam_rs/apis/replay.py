@@ -100,7 +100,7 @@ class Config:
     """Cameras fed black images instead of their frames: a mono-inertial proxy on a stereo recording (:attr:`SegmentFeed.blank_cameras`)."""
     cameras: tuple[str, ...] | None = None
     """Cameras to feed, by ``name`` static or ``cam_NN`` id, in this order (e.g. ``cam_00`` for one camera of a rig, mono
-    with its IMU); None feeds slam.toml's choice for the dataset, else every video camera."""
+    with its IMU); None feeds slam.toml's choice for the dataset, else the base rig's video cameras."""
     decode_threads: int = 1
     """PyAV decoder threads per camera stream (CPU decode); the Insta360 lenses decode at about 2.6x real time with 4."""
     map: Literal["off", "offline", "realtime"] | None = None

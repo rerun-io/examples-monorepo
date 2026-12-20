@@ -21,7 +21,7 @@ class FeedOptions:
     """Caller replay choices (never dataset properties)."""
 
     camera_names: tuple[str, ...] | None = None
-    """Cameras by ``name`` static or ``cam_NN`` id; None feeds every video camera in rig order."""
+    """Cameras by ``name`` static or ``cam_NN`` id; None uses the base rig's video cameras in rig order."""
     downscale: int = 1
     """Integer factor applied to decoded frames and intrinsics."""
     decode_threads: int = 1
@@ -58,12 +58,10 @@ class DatasetProperties:
     """Catalog dataset name."""
     vio_config: Path
     """Dataset configuration path, relative to slam.toml."""
-    cameras: tuple[str, ...] | None = None
-    """The cameras replay feeds, by ``name`` static or ``cam_NN`` id, in feed order; None feeds every video camera."""
 
     @property
     def feed_options(self) -> FeedOptions:
-        return FeedOptions(camera_names=self.cameras)
+        return FeedOptions()
 
 
 @serde(type_check=coerce, deny_unknown_fields=True)

@@ -574,6 +574,12 @@ def _video_time_offset_ns(first_video_ns: int, capture_start_ns: int | None) -> 
 
 def select_cameras(statics: pa.Table, cameras: Sequence[str], camera_names: tuple[str, ...] | None) -> tuple[int, ...]:
     if camera_names is None:
+        # Derived layers append cameras at their own cadence beyond the base rig's numbered slots.
+        if cameras and (column := f"{cameras[0].rsplit('/', 1)[0]}:num_cameras") in statics.column_names:
+            count: int = _static_int(statics, column)
+            if count < 1:
+                raise ValueError(f"{column} must be positive, got {count}")
+            return tuple(i for i, camera in enumerate(cameras) if int(camera.rsplit("_", 1)[1]) < count)
         return tuple(range(len(cameras)))
     names: list[str | None] = [
         _static_string(statics, col) if (col := f"{camera}:name") in statics.column_names else None for camera in cameras

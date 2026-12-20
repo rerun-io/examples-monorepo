@@ -48,7 +48,7 @@ class Config:
     from the same single run; ``poses``: both runs' paths alone."""
     cameras: tuple[str, ...] | None = None
     """Cameras to feed, by ``name`` static or ``cam_NN`` id, in this order (e.g. ``cam_00`` for one camera of a rig, mono
-    with its IMU); None feeds slam.toml's choice for the dataset, else every video camera."""
+    with its IMU); None feeds slam.toml's choice for the dataset, else the base rig's video cameras."""
     mask_entity: str | None = None
     """Segmentation masks, read from a layer of the segment: the name of each camera's mask entity under its ``pinhole``
     (e.g. ``people_mask`` reads ``<camera>/pinhole/people_mask``). The frontend neither detects nor keeps tracks where a

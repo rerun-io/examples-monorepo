@@ -282,25 +282,33 @@ def test_drop_reasons_keep_their_serialized_strings() -> None:
 
 
 class _Resolved(Exception):
-    """Raised by the stand-in resolver so ``main`` stops once it knows which dataset to read."""
+    """Stop before decoding the resolved feed."""
 
 
-def test_the_tool_reads_the_named_catalog_dataset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """``--dataset`` names the catalog dataset that holds the segment when the catalog names it differently from
-    slam.toml (e.g. a ``-small`` copy); the VIO config still follows the segment's prefix."""
-    requested: list[CatalogSegment] = []
+@pytest.mark.parametrize("prefix", ["euroc", "insta360"])
+def test_the_tool_reads_the_named_catalog_dataset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prefix: str) -> None:
+    """A tier changes the catalog address while the segment prefix selects the feed."""
+    from slam_rs.catalog_feed import FeedOptions
+
+    dataset_name: str = f"dataforge-{prefix}-small"
+    segment_id: str = f"{prefix}__clip"
 
     def resolve(sources: tuple[CatalogSegment, ...]) -> tuple[CatalogSegment, ...]:
-        requested.extend(sources)
+        source, = sources
+        assert (source.dataset_name, source.segment_id) == (dataset_name, segment_id)
+        return (replace(source, dataset=MagicMock(spec=DatasetEntry)),)
+
+    def open_segment(source: CatalogSegment, *, options: FeedOptions, **kwargs: object) -> None:
+        assert options == FeedOptions()
         raise _Resolved
 
     monkeypatch.setattr(catalog_layer_api, "resolve_catalog_segments", resolve)
-    segment_id: str = "euroc__MH_01_easy"
+    monkeypatch.setattr(catalog_layer_api, "select_decode_device", lambda _request: "cpu")
+    monkeypatch.setattr(catalog_layer_api, "open_segment", open_segment)
     with pytest.raises(_Resolved):
         catalog_layer_api.main(
-            catalog_layer_api.Config(segment=segment_id, output_dir=tmp_path, catalog="rerun+http://catalog", dataset="dataforge-euroc-small")
+            catalog_layer_api.Config(segment=segment_id, output_dir=tmp_path, catalog="rerun+http://catalog", dataset=dataset_name)
         )
-    assert [(source.dataset_name, source.segment_id) for source in requested] == [("dataforge-euroc-small", segment_id)]
 
 
 def test_the_tools_share_one_feed_choice() -> None:
@@ -315,18 +323,6 @@ def test_the_tools_share_one_feed_choice() -> None:
     assert settings.feed_options("dataforge-arkitscenes", ("cam_01",), decode_threads=4) == FeedOptions(
         camera_names=("cam_01",), downscale=3, decode_threads=4, imu_noise=settings.arkitscenes.imu_noise, imu_time_shift_ns=0, capture_start_time_ns=0
     )
-
-
-def test_an_insta360_segment_feeds_its_two_lenses() -> None:
-    """An Insta360 segment also holds the six cube faces (cam_02-cam_07, at the cube's own rate) once its cube layer is
-    registered; fed every video camera, replay found 9,261 of 10,291 framesets incomplete and stopped
-    (VID_20261207_152048_00_001, 2026-12-19). slam.toml's ``[[dataset]]`` names the two lenses, ``--cameras`` still wins."""
-    from slam_rs.config import load_slam_config
-
-    settings = load_slam_config()
-    assert settings.feed_options("dataforge-insta360").camera_names == ("cam_00", "cam_01")
-    assert settings.feed_options("dataforge-insta360", ("cam_00",)).camera_names == ("cam_00",)
-    assert settings.feed_options("dataforge-euroc").camera_names is None
 
 
 def test_unknown_feed_does_not_silently_select_every_camera() -> None:
