@@ -160,11 +160,12 @@ def _pinhole_camera(camera_params_id: int) -> pycolmap.Camera:
     return camera
 
 
-def build_rig_scene(num_frames: int = NUM_FRAMES, truth: dict[int, pycolmap.Rigid3d] | None = None) -> RigScene:
+def build_rig_scene(num_frames: int = NUM_FRAMES, truth: dict[int, pycolmap.Rigid3d] | None = None, *, lens_offset_m: float = 0.0) -> RigScene:
     """Build the four-camera rig with exact projections and triangulated points.
 
     Args:
         num_frames: Rig instants along the trajectory.
+        lens_offset_m: Distance from the face centre to each lens along the vehicle X axis.
         truth: The extrinsics that generate the observations; `_truth_extrinsics` when None.
 
     Returns:
@@ -220,6 +221,11 @@ def build_rig_scene(num_frames: int = NUM_FRAMES, truth: dict[int, pycolmap.Rigi
         points_in_cam: Float[ndarray, "n_points 3"] = points_xyz @ np.asarray(cam_from_world.rotation.matrix()).T + np.asarray(
             cam_from_world.translation
         )
+        if lens_offset_m:
+            # Each hemisphere sees the scene from its own lens, but the stitched faces share one origin.
+            cam_R_vehicle: Matrix3 = truth[image.camera_id].rotation.matrix().T
+            axis: Vector3 = cam_R_vehicle[:, 0]
+            points_in_cam -= lens_offset_m * np.sign(points_in_cam @ axis)[:, None] * axis
         projected: Float[ndarray, "n_points 2"] = img_from_cam(camera, points_in_cam)
         visible: ndarray = (
             np.isfinite(projected).all(axis=1)
@@ -552,16 +558,12 @@ def test_a_rig_whose_cameras_share_one_centre_keeps_them_there(extra_lens: bool)
     """
     centre = np.array([0.10, 0.0, 0.20])
     truth = {camera_params_id: _look_at(centre, yaw_deg) for camera_params_id, yaw_deg in enumerate((0.0, 90.0, 180.0, 270.0))}
-    scene = build_rig_scene(truth=truth)
+    scene = build_rig_scene(truth=truth, lens_offset_m=0.0166)
     calibration = dict(truth)
     calibration[2] = pycolmap.Rigid3d(perturb(truth[2], 0.0, 0.5).rotation, truth[2].translation)
     apply_extrinsics(scene.reconstruction, scene.rig_reference, calibration)
     if extra_lens:
         calibration[99] = _look_at(centre + np.array([0.0166, 0.0, 0.0]), 0.0)
-    for image in scene.reconstruction.images.values():
-        if image.camera_id == 2:
-            for point in image.points2D:
-                point.xy = point.xy + np.array([1.0, 0.0])
 
     refined, _ = solve_extrinsics(
         scene.reconstruction,

@@ -154,6 +154,12 @@ def test_a_frame_between_keyframes_follows_a_map_at_another_scale(synthetic_rig:
     )
     meta = synthetic_rig.frames_meta
     by_id = meta.keyframe_by_id()
+    curved: dict[int, pycolmap.Rigid3d] = {}
+    for i, frame in enumerate(sorted(meta.rig_frames(), key=lambda rig: rig.timestamp_microseconds)):
+        offset = pycolmap.Rigid3d(pycolmap.Rotation3d(), np.array([0.0, 0.03 * i**2, 0.0]))
+        for key in frame.keyframe_ids:
+            curved[key] = offset * by_id[key].world_T_cam
+    meta = meta.with_camera_to_world(curved)
     rig_frames = sorted(meta.rig_frames(), key=lambda rig: rig.timestamp_microseconds)
     world_T_cam: dict[int, pycolmap.Rigid3d] = {}
     for rig_frame in rig_frames[::2]:
@@ -166,8 +172,6 @@ def test_a_frame_between_keyframes_follows_a_map_at_another_scale(synthetic_rig:
     _, poses = every_frame_world_T_vehicle(meta, optimised, set(world_T_cam))
     step = np.linalg.norm(np.asarray(rig_frames[1].world_T_vehicle.translation) - np.asarray(rig_frames[0].world_T_vehicle.translation))
     assert step > 0.05, "the synthetic rig must move between rig frames for this case to mean anything"
-    # The synthetic rig drives straight at constant speed, where a time blend is exact whatever the scale; the frame
-    # past the last mapped one has a single neighbour and shows the step.
     assert len(rig_frames) % 2 == 0
     for index in (0, 1, 5, len(rig_frames) - 1):
         expected = _matrix(transform_pose(similarity, rig_frames[index].world_T_vehicle))
@@ -197,3 +201,18 @@ def test_two_anchors_scale_the_turn_between_them() -> None:
     anchors[1, 0, 3] = 1.0
     poses = reanchor(times, prior, times[::2], anchors, times)
     np.testing.assert_allclose(poses[1, :3, 3], [0.25, 0.25, 0.0])
+
+
+def test_one_bad_anchor_does_not_change_scale_on_other_turns() -> None:
+    from colsfm.frame_poses import reanchor
+
+    times = np.arange(21, dtype=np.int64)
+    prior = np.tile(np.eye(4), (len(times), 1, 1))
+    prior[:, 0, 3] = times
+    prior[:, 1, 3] = 0.1 * times**2
+    anchors = prior[::2].copy()
+    anchors[:, :3, 3] *= 0.1
+    anchors[5, 0, 3] += 10.0
+    poses = reanchor(times, prior, times[::2], anchors, times)
+    np.testing.assert_allclose(poses[3, :3, 3], [0.3, 0.09, 0.0], atol=1e-10)
+    np.testing.assert_allclose(poses[10], anchors[5])
