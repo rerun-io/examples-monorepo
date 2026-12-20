@@ -29,7 +29,7 @@ import numpy as np
 import pycolmap
 from jaxtyping import Float64, Int64
 from numpy import ndarray
-from scipy.spatial.transform import Rotation, Slerp
+from scipy.spatial.transform import Rotation
 
 from colsfm.frames_meta import FramesMeta, KeyframeMeta, RigFrame
 from colsfm.geometry import interpolate_poses, rigid3d_from_matrix
@@ -94,9 +94,22 @@ def reanchor(
     from_right: Float64[ndarray, "m 4 4"] = corrections[right] @ prior
     poses: Float64[ndarray, "m 4 4"] = from_left.copy()
     poses[:, :3, 3] = (1.0 - alpha)[:, None] * from_left[:, :3, 3] + alpha[:, None] * from_right[:, :3, 3]
-    for row in np.flatnonzero((alpha > 0.0) & (alpha < 1.0)):
-        pair: Rotation = Rotation.from_matrix(np.stack([from_left[row, :3, :3], from_right[row, :3, :3]]))
-        poses[row, :3, :3] = Slerp([0.0, 1.0], pair)([float(alpha[row])]).as_matrix()[0]
+    interior: Int64[ndarray, " k"] = np.flatnonzero((alpha > 0.0) & (alpha < 1.0))
+    if len(interior) > 0:
+        q0: Float64[ndarray, "k 4"] = Rotation.from_matrix(from_left[interior, :3, :3]).as_quat()
+        q1: Float64[ndarray, "k 4"] = Rotation.from_matrix(from_right[interior, :3, :3]).as_quat()
+        dot: Float64[ndarray, " k"] = np.einsum("ij,ij->i", q0, q1)
+        q1 = np.where((dot < 0.0)[:, None], -q1, q1)
+        dot = np.clip(np.abs(dot), 0.0, 1.0)
+        t: Float64[ndarray, " k"] = alpha[interior]
+        close = dot > 1.0 - 1e-6
+        theta: Float64[ndarray, " k"] = np.arccos(np.where(close, 0.0, dot))
+        sin_theta: Float64[ndarray, " k"] = np.where(close, 1.0, np.sin(theta))
+        w0: Float64[ndarray, " k"] = np.where(close, 1.0 - t, np.sin((1.0 - t) * theta) / sin_theta)
+        w1: Float64[ndarray, " k"] = np.where(close, t, np.sin(t * theta) / sin_theta)
+        blended: Float64[ndarray, "k 4"] = w0[:, None] * q0 + w1[:, None] * q1
+        blended /= np.linalg.norm(blended, axis=1, keepdims=True)
+        poses[interior, :3, :3] = Rotation.from_quat(blended).as_matrix()
     return poses
 
 

@@ -216,3 +216,26 @@ def test_one_bad_anchor_does_not_change_scale_on_other_turns() -> None:
     poses = reanchor(times, prior, times[::2], anchors, times)
     np.testing.assert_allclose(poses[3, :3, 3], [0.3, 0.09, 0.0], atol=1e-10)
     np.testing.assert_allclose(poses[10], anchors[5])
+
+
+def test_reanchor_vectorized_slerp_matches_scipy_across_large_rotations() -> None:
+    """Vectorized quaternion SLERP matches scipy Slerp on both tiny and large rotations."""
+    from scipy.spatial.transform import Slerp
+
+    from colsfm.frame_poses import reanchor
+
+    times = np.arange(11, dtype=np.int64) * 100
+    prior = np.tile(np.eye(4), (len(times), 1, 1))
+    prior[:, 0, 3] = np.arange(len(times), dtype=np.float64)
+    anchors = np.tile(np.eye(4), (3, 1, 1))
+    anchors[0, :3, :3] = Rotation.from_euler("xyz", [5.0, -10.0, 20.0], degrees=True).as_matrix()
+    anchors[1, :3, :3] = Rotation.from_euler("xyz", [5.0, -10.0, 20.0001], degrees=True).as_matrix()
+    anchors[2, :3, :3] = Rotation.from_euler("xyz", [-120.0, 45.0, 150.0], degrees=True).as_matrix()
+    anchors[:, 0, 3] = [0.0, 5.0, 10.0]
+
+    poses = reanchor(times, prior, times[[0, 5, 10]], anchors, times)
+    for seg_start, seg_end, a0, a1 in ((0, 5, anchors[0], anchors[1]), (5, 10, anchors[1], anchors[2])):
+        slerp = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([a0[:3, :3], a1[:3, :3]])))
+        for idx in range(seg_start + 1, seg_end):
+            alpha = (idx - seg_start) / (seg_end - seg_start)
+            np.testing.assert_allclose(poses[idx, :3, :3], slerp([alpha]).as_matrix()[0], atol=1e-12)
