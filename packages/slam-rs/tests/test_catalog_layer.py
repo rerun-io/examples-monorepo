@@ -316,3 +316,16 @@ def test_the_tools_share_one_feed_choice() -> None:
     assert feed_options(settings, "dataforge-arkitscenes", ("cam_01",), decode_threads=4) == FeedOptions(
         camera_names=("cam_01",), downscale=3, decode_threads=4, imu_noise=settings.arkitscenes.imu_noise, imu_time_shift_ns=0, capture_start_time_ns=0
     )
+
+
+def test_an_insta360_segment_feeds_its_two_lenses() -> None:
+    """An Insta360 segment also holds the six cube faces (cam_02-cam_07, at the cube's own rate) once its cube layer is
+    registered; fed every video camera, replay found 9,261 of 10,291 framesets incomplete and stopped
+    (VID_20261207_152048_00_001, 2026-12-19). slam.toml's ``[[dataset]]`` names the two lenses, ``--cameras`` still wins."""
+    from slam_rs.catalog_layer import feed_options
+    from slam_rs.config import load_slam_config
+
+    settings = load_slam_config()
+    assert feed_options(settings, "dataforge-insta360").camera_names == ("cam_00", "cam_01")
+    assert feed_options(settings, "dataforge-insta360", ("cam_00",)).camera_names == ("cam_00",)
+    assert feed_options(settings, "dataforge-euroc").camera_names is None
