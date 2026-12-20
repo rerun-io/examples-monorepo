@@ -20,7 +20,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-import rerun.experimental as rrx
+import rerun.chunk as rrx
 from serde.json import from_json
 
 from colsfm.export import RUNTIME_CSV_NAME, RuntimeRecord, read_runtime_records
