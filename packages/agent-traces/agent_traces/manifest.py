@@ -13,7 +13,7 @@ from serde.json import from_json, to_json
 
 from agent_traces.writing import atomic_write
 
-CONVERSION_REVISION: int = 19  # Bump when the recording layout or content changes.
+CONVERSION_REVISION: int = 20  # Bump when the recording layout or content changes.
 
 
 @serde(deny_unknown_fields=True)

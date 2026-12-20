@@ -77,6 +77,10 @@ class FakeEntry:
     """Successful segment hidden from listing to simulate a catalog fault."""
     fail: str | None = None
     """Segment whose registration fails."""
+    reject_table: bool = False
+    """Fail table-blueprint registration after the recording blueprint registered."""
+    default: str | None = None
+    """Default recording blueprint id."""
     def register(self, uris: list[str], *, layer_name: str, on_duplicate: OnDuplicateSegmentLayer) -> FakeRegistration:
         self.calls.append((uris, layer_name, on_duplicate))
         results: list[SegmentRegistrationResult] = []
@@ -121,21 +125,28 @@ class FakeEntry:
     def get_blueprint_by_name(self, name: str) -> FakeBlueprint | None:
         return next((FakeBlueprint(uri, self) for uri in self.blueprints if self.names.get(uri) == name), None)
 
-    def register_blueprint(self, uri: str, name: str, *, set_default: bool) -> None:
+    def register_blueprint(self, uri: str, name: str, *, set_default: bool) -> FakeBlueprint:
         assert set_default
         assert "table-" not in uri
-        self._add(uri, name)
+        self.default = uri
+        return self._add(uri, name)
 
-    def register_table_blueprint(self, uri: str, name: str, *, set_default: bool) -> None:
+    def register_table_blueprint(self, uri: str, name: str, *, set_default: bool) -> FakeBlueprint:
         assert set_default
         assert "table-" in uri
-        self._add(uri, name)
+        if self.reject_table:
+            raise RuntimeError("table blueprint rejected")
+        return self._add(uri, name)
 
-    def _add(self, uri: str, name: str) -> None:
+    def set_default_blueprint(self, blueprint: FakeBlueprint) -> None:
+        self.default = blueprint.id
+
+    def _add(self, uri: str, name: str) -> FakeBlueprint:
         if name in {self.names.get(registered) for registered in self.blueprints}:
             raise AssertionError(f"blueprint name {name!r} is taken")  # rerun.catalog.AlreadyExistsError on a real catalog
         self.blueprints.append(uri)
         self.names[uri] = name
+        return FakeBlueprint(uri, self)
 
 
 @dataclass
@@ -362,3 +373,17 @@ def test_multiple_roots_share_one_batch_per_profile(converted: Path, catalog: di
     assert not list((second / "x").glob("*.rbl"))
     assert len(list((second / "z").glob("*.rbl"))) == 2
     assert register.main(register.Config(catalog_url="catalog", out=(converted, second), profile="z")) == register.Summary(0, 1, 0, 0)
+
+
+def test_failed_table_blueprint_restores_previous_names(converted: Path, catalog: dict[str, FakeEntry]) -> None:
+    """A rejected table blueprint surfaces its own error; the previous blueprints get their names and default back."""
+    config: register.Config = register.Config(catalog_url="catalog", out=(converted,), profile="x")
+    register.main(config)
+    entry: FakeEntry = catalog["agent-traces-x"]
+    before: dict[str, str] = dict(entry.names)
+    previous_default: str | None = entry.default
+    entry.reject_table = True
+    with pytest.raises(RuntimeError, match="table blueprint rejected"):
+        register.main(config)
+    assert {uri: entry.names[uri] for uri in before} == before
+    assert entry.default == previous_default

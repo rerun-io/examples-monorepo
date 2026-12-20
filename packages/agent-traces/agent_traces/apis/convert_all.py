@@ -19,7 +19,7 @@ from agent_traces.manifest import (
     manifest_lock,
     save_manifest,
 )
-from agent_traces.providers import discover
+from agent_traces.providers import Provider, provider_for_home
 from agent_traces.rerun_log import WrittenRecording, write_session_rrd
 from agent_traces.sources import (
     FOLDED_SUBAGENT,
@@ -29,7 +29,6 @@ from agent_traces.sources import (
     fingerprint_with_extras,
     input_digest,
     parse_fingerprinted,
-    source_fingerprint,
 )
 
 
@@ -81,12 +80,17 @@ def main(config: Config) -> Summary:
     profile: str = config.profile if config.profile is not None else home.name.lstrip(".")
     out: Path = config.out.expanduser() / profile
     try:
-        discovery: Discovery = discover(home)
+        provider: Provider = provider_for_home(home)
     except (ValueError, OSError) as error:
         print(f"FAILED {home}: {error}")
         return Summary(0, 0, 1)
     out.mkdir(parents=True, exist_ok=True)
     with manifest_lock(out):
+        try:
+            discovery: Discovery = provider.discover(home)
+        except (ValueError, OSError) as error:
+            print(f"FAILED {home}: {error}")
+            return Summary(0, 0, 1)
         manifest_path: Path = out / "manifest.json"
         manifest: Manifest = load_manifest(manifest_path)
         converted: int = 0
@@ -105,27 +109,27 @@ def main(config: Config) -> Summary:
                 continue
             if config.session_id is not None and config.session_id != session_id:
                 continue
-            if since is not None and path.stat().st_mtime < since:
-                continue
             started: float = perf_counter()
+            session: Session | None = None
             try:
-                transcript_hash: str = source_fingerprint(source)
+                if since is not None and source.updated_at < since:
+                    continue
+                transcript_hash: str = source.fingerprint()
                 entry: ManifestEntry | None = manifest.sessions.get(session_id)
-                source_hash: str = fingerprint_with_extras(
-                    transcript_hash, {image: input_digest(Path(image)) for image in entry.extra_inputs} if entry is not None else {},
-                )
                 if (
                     entry is not None
-                    and entry.source_sha256 == source_hash
                     and entry.host == host
                     and entry.revision == manifest_contract.CONVERSION_REVISION
                     and (out / entry.rrd).is_file()
+                    and entry.source_sha256 == fingerprint_with_extras(
+                        transcript_hash, {image: input_digest(Path(image)) for image in entry.extra_inputs}
+                    )
                 ):
                     reasons["unchanged"] += 1
-                    reasons.update([FOLDED_SUBAGENT] * len(source.folded))
+                    reasons.update([FOLDED_SUBAGENT] * source.folded_count)
                     print(f"skipped {session_id} rows={entry.n_rows} seconds={perf_counter() - started:.3f}")
                     continue
-                session: Session = replace(parse_fingerprinted(source, transcript_hash), profile=profile)
+                session = replace(parse_fingerprinted(source, transcript_hash), profile=profile)
                 written: WrittenRecording = write_session_rrd(session, out / f"{session_id}.rrd", host=host)
                 n_rows: int = sum(written.entity_rows.values())
                 manifest.sessions[session_id] = ManifestEntry(
@@ -135,17 +139,18 @@ def main(config: Config) -> Summary:
                 save_manifest(manifest, manifest_path)
             except SkipSession as error:
                 reasons[str(error)] += 1
-                reasons.update([PARENT_SKIPPED] * len(source.folded))
+                reasons.update([PARENT_SKIPPED] * source.folded_count)
                 continue
             except (ValueError, OSError, RuntimeError) as error:
                 failed += 1
-                reasons.update([PARENT_FAILED] * len(source.folded))
+                reasons.update([PARENT_FAILED] * source.folded_count)
                 print(f"FAILED {path}: {error} session_id={session_id} rows=0 seconds={perf_counter() - started:.3f}")
                 continue
+            finally:
+                session = None  # Release this recording tree on both success and failure.
             converted += 1
-            reasons.update([FOLDED_SUBAGENT] * len(source.folded))
+            reasons.update([FOLDED_SUBAGENT] * source.folded_count)
             print(f"converted {session_id} rows={n_rows} seconds={perf_counter() - started:.3f}")
-            del session  # Release this recording tree before parsing the next one.
         print(f"skip_reasons={orjson.dumps(dict(sorted(reasons.items()))).decode()}")
         print(f"converted={converted} skipped={sum(reasons.values())} failed={failed} out={out}")
         return Summary(converted, sum(reasons.values()), failed)
