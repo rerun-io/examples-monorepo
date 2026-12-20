@@ -459,3 +459,97 @@ def test_shared_cube_defaults_match_base_camera_rate_for_insta360_and_hilti() ->
     idx = cube_indices(stamps.size, insta.cube_stride, None)
     assert idx.size == stamps.size
     np.testing.assert_array_equal(stamps[idx], stamps)
+
+
+def test_rotated_kb4_dual_fisheye_far_points_agree_across_all_straddling_seams() -> None:
+    """Synthetic far points projected through both 180-deg-rotated KB4 lenses land at the same cube face pixel (< 1e-6 px)."""
+    from scipy.spatial.transform import Rotation
+
+    from dataforge.basalt import CalibratedCamera, Kb4Intrinsics, camera_parameters, rig_pose, rotate_camera_cw
+    from dataforge.datasets.insta360_cube import Kb4Camera, cube_faces, face_from_rig, face_table, project_pair
+
+    resolution: tuple[int, int] = (1472, 1440)
+    width, height = resolution
+    # Non-ideal back-to-back extrinsics (~1 deg roll, ~0.5 deg yaw/pitch) and asymmetric off-centre KB4 intrinsics.
+    cam0_T_imu: Float64[ndarray, "4 4"] = np.eye(4, dtype=np.float64)
+    cam0_T_imu[:3, :3] = Rotation.from_euler("xyz", [0.4, -0.3, 0.8], degrees=True).as_matrix()
+    cam0_T_imu[:3, 3] = np.array([0.02, 0.015, -0.015], dtype=np.float64)
+    cam1_T_imu: Float64[ndarray, "4 4"] = np.eye(4, dtype=np.float64)
+    cam1_T_imu[:3, :3] = Rotation.from_euler("xyz", [-0.2, 0.5, -1.1], degrees=True).as_matrix() @ np.diag([-1.0, 1.0, -1.0]) @ cam0_T_imu[:3, :3]
+    cam1_T_imu[:3, 3] = np.array([-0.02, 0.015, -0.024], dtype=np.float64)
+
+    raw_models: tuple[Kb4Intrinsics, Kb4Intrinsics] = (
+        Kb4Intrinsics(fx=465.30, fy=465.32, cx=730.05, cy=720.14, k1=0.0258, k2=-0.0109, k3=-0.0017, k4=0.00015),
+        Kb4Intrinsics(fx=465.44, fy=465.47, cx=733.44, cy=718.74, k1=0.0247, k2=-0.0108, k3=-0.0016, k4=0.00014),
+    )
+    raw_kb4: list[Kb4Camera] = [
+        Kb4Camera(fx=m.fx, fy=m.fy, cx=m.cx, cy=m.cy, k=(m.k1, m.k2, m.k3, m.k4)) for m in raw_models
+    ]
+
+    rot_kb4: list[Kb4Camera] = []
+    lens_from_rig: list[Float64[ndarray, "4 4"]] = []
+    for idx, (cam_T_imu, model) in enumerate(zip((cam0_T_imu, cam1_T_imu), raw_models, strict=True)):
+        raw_cam = CalibratedCamera(index=idx, rig_pose=rig_pose(np.linalg.inv(cam_T_imu)), resolution=resolution, model=model)
+        rot_cam = rotate_camera_cw(raw_cam, 2)
+        params = camera_parameters(rot_cam, name=f"cam{idx}")
+        assert isinstance(rot_cam.model, Kb4Intrinsics)
+        rot_kb4.append(
+            Kb4Camera(
+                fx=rot_cam.model.fx,
+                fy=rot_cam.model.fy,
+                cx=rot_cam.model.cx,
+                cy=rot_cam.model.cy,
+                k=(rot_cam.model.k1, rot_cam.model.k2, rot_cam.model.k3, rot_cam.model.k4),
+            )
+        )
+        lens_from_rig.append(np.asarray(params.extrinsics.cam_T_world, dtype=np.float64))
+
+    lens1_from_lens0: Float64[ndarray, "3 3"] = lens_from_rig[1][:3, :3] @ lens_from_rig[0][:3, :3].T
+    faces = cube_faces(608)
+    for face in faces[2:]:
+        # Verify the table builds cleanly and check far directions right along and straddling the seam.
+        table = face_table(face, rot_kb4, lens1_from_lens0, resolution)
+        assert table.map_x.shape == (608, 608)
+
+        face_T_rig: Float64[ndarray, "4 4"] = face_from_rig(face, lens_from_rig)
+        k_face: Float64[ndarray, "3 3"] = face.intrinsics
+        # Sample 21 directions along the face's centre seam (z0 == 0) plus offsets ±1 px across the seam.
+        span: Float64[ndarray, "21"] = np.linspace(-0.75, 0.75, 21, dtype=np.float64)
+        is_vertical_seam: bool = face.name in {"cube6_left", "cube6_right"}
+        face_dirs: list[Float64[ndarray, "3"]] = []
+        for offset in (-1.0 / k_face[0, 0], 0.0, 1.0 / k_face[0, 0]):
+            for coord in span:
+                face_dirs.append(np.array([offset, coord, 1.0] if is_vertical_seam else [coord, offset, 1.0], dtype=np.float64))
+        dirs_face: Float64[ndarray, "n 3"] = np.stack(face_dirs)
+        dirs_rig: Float64[ndarray, "n 3"] = dirs_face @ face_T_rig[:3, :3]
+        dirs_lens0: Float64[ndarray, "n 3"] = dirs_rig @ lens_from_rig[0][:3, :3].T
+
+        # 1. Both rotated lenses' project_pair coordinates must match raw-lens projection + 180-deg pixel flip to < 1e-6 px.
+        pair_uv, held = project_pair(rot_kb4, lens1_from_lens0, resolution, dirs_lens0)
+        assert held.all(), f"{face.name}: seam directions must lie inside both lenses' 200-deg FOV"
+        for idx, (cam_T_imu, kb_raw) in enumerate(zip((cam0_T_imu, cam1_T_imu), raw_kb4, strict=True)):
+            uv_raw, valid_raw = kb_raw.project(np.ascontiguousarray(dirs_rig @ cam_T_imu[:3, :3].T))
+            assert valid_raw.all()
+            uv_flipped: Float64[ndarray, "n 2"] = np.stack([(width - 1) - uv_raw[:, 0], (height - 1) - uv_raw[:, 1]], axis=-1)
+            err_lens: float = float(np.linalg.norm(pair_uv[idx] - uv_flipped, axis=-1).max())
+            assert err_lens < 1e-6, f"{face.name} cam{idx}: rotated projection disagreed with 180-deg pixel flip by {err_lens:.3e} px"
+
+        # 2. Unprojecting each lens's pixel back into cube/face coordinates must land on the exact same face pixel (< 1e-6 px).
+        expected_face_uv: Float64[ndarray, "n 2"] = (dirs_face @ k_face.T)[:, :2]
+        for idx, (cam, pose) in enumerate(zip(rot_kb4, lens_from_rig, strict=True)):
+            dx: Float64[ndarray, " n"] = (pair_uv[idx, :, 0] - cam.cx) / cam.fx
+            dy: Float64[ndarray, " n"] = (pair_uv[idx, :, 1] - cam.cy) / cam.fy
+            theta_d: Float64[ndarray, " n"] = np.hypot(dx, dy)
+            theta: Float64[ndarray, " n"] = theta_d.copy()
+            k1, k2, k3, k4 = cam.k
+            for _ in range(12):
+                t2: Float64[ndarray, " n"] = theta * theta
+                poly: Float64[ndarray, " n"] = theta * (1.0 + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4)))) - theta_d
+                dpoly: Float64[ndarray, " n"] = 1.0 + t2 * (3.0 * k1 + t2 * (5.0 * k2 + t2 * (7.0 * k3 + t2 * 9.0 * k4)))
+                theta -= poly / dpoly
+            scale: Float64[ndarray, " n"] = np.where(theta_d > 1e-12, np.sin(theta) / np.where(theta_d > 1e-12, theta_d, 1.0), 1.0)
+            rays_cam: Float64[ndarray, "n 3"] = np.stack([dx * scale, dy * scale, np.cos(theta)], axis=-1)
+            rays_face: Float64[ndarray, "n 3"] = (rays_cam @ pose[:3, :3]) @ face_T_rig[:3, :3].T
+            recovered_face_uv: Float64[ndarray, "n 2"] = (rays_face / rays_face[:, 2:3] @ k_face.T)[:, :2]
+            face_err: float = float(np.linalg.norm(recovered_face_uv - expected_face_uv, axis=-1).max())
+            assert face_err < 1e-6, f"{face.name} cam{idx}: face pixel round-trip error {face_err:.3e} px"

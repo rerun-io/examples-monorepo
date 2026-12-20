@@ -94,3 +94,31 @@ Recording id `hilti2026__floor_<N>_<YYYY-MM-DD>_run_<k>`, one rig `rig_00` whose
 - `preview`: low-resolution card copy built by `dataforge-preview` for the catalog table view.
 
 Not converted: the map-frame-aligned floor plans in `floorplans/` (DXF, PNG, binary masks) and the four raw calibration bags in `camera_calibration/{cam0_cam1,cam0_imu,cam1_imu}/rosbag/*.db3`.
+
+## Known calibration bias
+
+dataforge keeps Hilti's published `kalibr_imucam_chain.yaml` calibration verbatim (rotated 180° to match the upright
+video) so `base`, `cube`, and `slam-rs` stay consistent with upstream. Upstream calibrated `cam0` and `cam1`
+independently against `imu0` (`cam_overlaps: []`, no cross-lens overlap constraint), which leaves a systematic
+~4–5 px (~0.8°) horizontal principal-point bias at the 90° lens equator where the `cube` layer joins the two lenses:
+
+- **Physical FOV circle vs Kalibr `cx`:** Measuring the bright outdoor fisheye FOV circle symmetry on `floor_6` gives
+  `cx = 735.50 ± 0.5 px` (exact `(1472 - 1) / 2` image centre) on both lenses, whereas upstream Kalibr reports
+  `cx = 730.05` (`cam0`) and `733.44` (`cam1`) raw (`740.95` and `737.56` after 180° rotation).
+- **Epipolar / parallax check (`floor_6`, 5 static outdoor keyframes, 643 SIFT seam matches):** Under verbatim Kalibr,
+  the parallax-free epipolar error is `0.231°` median (`p90 = 0.451°`) and `39.3%` of matches show impossible negative
+  baseline parallax (`p10 = -0.505°`, `right` face far-point `dx > 0`). Substituting `cx = 735.5` on both lenses cuts
+  the epipolar error in half (`0.124°`, `p90 = 0.336°`), drops negative parallax to `11.2%` (`p10 = -0.012°`), and
+  removes the uniform `+2–4 px` horizontal shift and `±1.2 px` top-to-bottom vertical slope across all four straddling
+  faces. Running `insta360_cube` on unrotated raw frames + raw Kalibr yields the exact 180° mirror, confirming the bias
+  is upstream rather than in the rotation or cube projector.
+- **Cross-dataset seam summary (SIFT across 5 keyframes × 4 straddling faces per segment):**
+
+| Dataset | Segments | Face size | `left` med `dx` / `dy` | `right` med `dx` / `dy` | `up` / `down` med `dx` | Median angular err |
+| --- | --- | --- | --- | --- | --- | --- |
+| `dataforge-hilti2026-small` | 30 | 608 px (`0.189°/px`) | `+7.5 px` (`+1.41°`) / `-0.7 px` (`-0.12°`) | `+2.4 px` (`+0.44°`) / `-0.9 px` (`-0.17°`) | `+2.2 px` / `+2.6 px` | `0.92°` |
+| `dataforge-insta360-small` | 23 | 800 px (`0.143°/px`) | `-1.1 px` (`-0.15°`) / `-0.7 px` (`-0.10°`) | `-0.7 px` (`-0.10°`) / `-0.1 px` (`-0.02°`) | `-0.1 px` / `-0.8 px` | `0.27°` (`0.13°` outdoor) |
+
+Close indoor ceilings (~1–1.5 m) combine the 40 mm inter-lens parallax (~8–10 px) with this ~5 px Kalibr `cx` bias;
+when a cable tray or duct crosses the vertical seam at a steep angle (~55°), the ~15 px horizontal offset appears as a
+~20–25 px vertical step across the seam.
