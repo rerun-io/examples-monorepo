@@ -161,6 +161,8 @@ class SlamConfig:
         """
         return self._config_text(self.dataset(dataset_name).vio_config, profile)
 
+    dataset_config_text = vio_config_text
+
     def robocap_config_text(self, profile: str = "reference") -> str:
         """The VIO config RoboCap sessions run with, overlaid like :meth:`vio_config_text`."""
         return self.vio_config_text("robocap", profile)
