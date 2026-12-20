@@ -45,6 +45,21 @@ VI_BA_RIG_OBSERVATION_CAP: Final[int] = 600
 WARM_SCALE_BOUNDS: Final[tuple[float, float]] = (0.2, 5.0)
 """Sanity bounds on the inertial-only monocular metric scale warm-start."""
 
+CUBE_CAMERA_PRIOR_SIGMA_PX: Final[float] = 15.0
+"""Regularising Gaussian prior standard deviation (px) on (fx, fy, cx, cy) for shared-centre pinhole rigs."""
+
+CUBE_MIN_CAMERAS_FOR_INTRINSIC_REFINE: Final[int] = 4
+"""Minimum camera count on a shared-centre pinhole rig to enable regularised intrinsic and face-rotation refinement."""
+
+
+def _is_shared_centre_pinhole_rig(rec: pycolmap.Reconstruction) -> bool:
+    """Whether `rec` is a multi-face shared-centre pinhole rig (e.g. 6-face 360 cube)."""
+    return (
+        len(rec.cameras) >= CUBE_MIN_CAMERAS_FOR_INTRINSIC_REFINE
+        and shares_one_centre(rec)
+        and all(cam.model.name == "PINHOLE" for cam in rec.cameras.values())
+    )
+
 
 def initial_inertial_states(
     rec: pycolmap.Reconstruction,
@@ -284,8 +299,17 @@ def _sync_full_reconstruction_after_sub_solve(
             rec.points3D[orig_pid].xyz = sub.points3D[sub_pid].xyz
             solved_pids.add(orig_pid)
 
-    # Optimize all 3D points at fixed poses on GPU via CASPAR when every camera model is supported;
-    # otherwise shift unselected points by their first observing frame's rigid delta.
+    # Always rigidly transport unselected points into the updated frame poses first so fixed-pose
+    # refinement starts near the optimum even when VI-BA corrects multi-metre prior drift.
+    img_to_fid: dict[int, int] = {iid: rec.image(iid).frame_id for iid in rec.reg_image_ids()}
+    for pid, pt in rec.points3D.items():
+        if pid not in solved_pids and pt.track.length() > 0:
+            fid = img_to_fid.get(pt.track.elements[0].image_id)
+            if fid is not None and fid in deltas:
+                rot, trans = deltas[fid]
+                pt.xyz = rot @ pt.xyz + trans
+
+    # Refine all 3D points at fixed poses on GPU via CASPAR when every camera model is supported.
     models: frozenset[str] = frozenset(cam.model.name for cam in rec.cameras.values())
     capability = detect_caspar_capability()
     if capability.availability == "available" and models <= capability.supported_camera_models:
@@ -295,19 +319,14 @@ def _sync_full_reconstruction_after_sub_solve(
         for fid in rec.reg_frame_ids():
             cfg.set_constant_rig_from_world_pose(fid)
         ba = pycolmap.BundleAdjustmentOptions(
-            refine_focal_length=False, refine_extra_params=False, refine_sensor_from_rig=False
+            refine_focal_length=False,
+            refine_principal_point=False,
+            refine_extra_params=False,
+            refine_sensor_from_rig=False,
         )
         ba.backend = pycolmap.BundleAdjustmentBackend.CASPAR
-        ba.caspar.solver_iter_max = 10
+        ba.caspar.solver_iter_max = 20
         pycolmap.create_default_bundle_adjuster(ba, cfg, rec).solve()
-    else:
-        img_to_fid: dict[int, int] = {iid: rec.image(iid).frame_id for iid in rec.reg_image_ids()}
-        for pid, pt in rec.points3D.items():
-            if pid not in solved_pids and pt.track.length() > 0:
-                fid = img_to_fid.get(pt.track.elements[0].image_id)
-                if fid is not None and fid in deltas:
-                    rot, trans = deltas[fid]
-                    pt.xyz = rot @ pt.xyz + trans
 
 
 def vi_ba_solver_options(
@@ -381,28 +400,44 @@ def refine_visual_inertial(
     _warm_start_and_reintegrate(edges, frames, imu_from_ref, poses, states, gravity, num_threads)
     log_scale: Float64[ndarray, "1"] = np.zeros(1)
     cfg: pycolmap.BundleAdjustmentConfig = ba_config(target_rec, frames[0])
+    auto_refine_cube: bool = not refine_camera_model and _is_shared_centre_pinhole_rig(target_rec)
+    refine_any_camera: bool = refine_camera_model or auto_refine_cube
     ba = pycolmap.BundleAdjustmentOptions(
-        refine_focal_length=refine_camera_model, refine_extra_params=False, refine_sensor_from_rig=refine_camera_model
+        refine_focal_length=refine_any_camera,
+        refine_principal_point=auto_refine_cube,
+        refine_extra_params=False,
+        refine_sensor_from_rig=refine_any_camera,
     )
     ba.ceres.loss_function_type = pycolmap.LossFunctionType.CAUCHY
     ba.ceres.loss_function_scale = VI_BA_CAUCHY_SCALE_PX
     ba.ceres.solver_options.num_threads = num_threads
+    init_cam_params: dict[int, Float64[ndarray, " p"]] = (
+        {cid: np.asarray(cam.params, dtype=np.float64).copy() for cid, cam in target_rec.cameras.items()} if auto_refine_cube else {}
+    )
     summary = pyceres.SolverSummary()
     with fixed_sensor_poses_preserved(target_rec, ba), ceres_rig_adjuster(ba, cfg, target_rec) as adjuster:
         problem: pyceres.Problem = adjuster.problem
         add_imu_factors(problem, edges, frames, imu_from_ref, poses, states, gravity, log_scale)
+        if auto_refine_cube:
+            for cid, cam in target_rec.cameras.items():
+                if problem.has_parameter_block(cam.params):
+                    prior_mean: Float64[ndarray, " p"] = init_cam_params[cid]
+                    prior_cov: Float64[ndarray, "p p"] = np.diag(np.full(len(prior_mean), CUBE_CAMERA_PRIOR_SIGMA_PX**2, dtype=np.float64))
+                    problem.add_residual_block(pyceres.factors.NormalPrior(prior_mean, prior_cov), None, [cam.params])
         solver: pyceres.SolverOptions = vi_ba_solver_options(
             ba, cfg, problem, num_threads=num_threads, max_num_iterations=max_num_iterations
         )
         if refine_camera_model:
             solver.function_tolerance = 1e-6
+        elif auto_refine_cube:
+            solver.function_tolerance = 1e-5
         start: float = time.perf_counter()
         pyceres.solve(solver, problem, summary)
         seconds: float = time.perf_counter() - start
     if not summary.IsSolutionUsable():
         raise SolverFailure(summary.BriefReport())
     if use_sub:
-        _sync_full_reconstruction_after_sub_solve(rec, target_rec, orig_to_sub, refine_camera_model=refine_camera_model)
+        _sync_full_reconstruction_after_sub_solve(rec, target_rec, orig_to_sub, refine_camera_model=refine_any_camera)
     filter_after_bundle_adjustment(manager, rec, depth_threshold)
     bias: Float64[ndarray, "6"] = np.mean([s.params[3:] for s in states.values()], axis=0)
     iterations: int = max(0, int(summary.num_successful_steps + summary.num_unsuccessful_steps) - 1)
