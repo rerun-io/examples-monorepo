@@ -174,6 +174,12 @@ class ImuEdge:
     """Extracted preintegrated delta, Jacobian, and covariance fed to Ceres."""
 
 
+def has_usable_sqrt_info(data: inertial.PreintegratedImuData) -> bool:
+    """Whether `data.sqrt_info` is finite and above Eigen's `isZero()` dummy precision."""
+    mat: Float64[ndarray, "15 15"] = np.asarray(data.sqrt_info, dtype=np.float64)
+    return bool(np.all(np.isfinite(mat)) and float(np.max(np.abs(mat))) > 1e-6)
+
+
 def preintegrate_rig_frames(track: ImuTrack, frame_ns: dict[int, int]) -> list[ImuEdge]:
     """Integrate in time order. Each edge owns both the measurements and the live factor data."""
     times: Int64[ndarray, " n"] = track.t_ns
@@ -224,7 +230,7 @@ def preintegrate_rig_frames(track: ImuTrack, frame_ns: dict[int, int]) -> list[I
         integrator = inertial.ImuPreintegrator(settings, calib, start, end)
         integrator.integrate(measurements.extract_measurements_in_range(start, end))
         data: inertial.PreintegratedImuData = integrator.extract()
-        if not np.any(data.sqrt_info != 0):
+        if not has_usable_sqrt_info(data):
             continue
         edges.append(ImuEdge(i, j, integrator, data))
     return edges

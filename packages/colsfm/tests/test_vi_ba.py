@@ -344,3 +344,22 @@ def test_shared_centre_pinhole_rig_refines_principal_point_and_focal_with_subsam
     for _sensor, pose in rec.rig(1).non_ref_sensors.items():
         assert pose is not None
         np.testing.assert_allclose(pose.translation, np.zeros(3), atol=1e-9)
+
+
+def test_has_usable_sqrt_info_rejects_near_zero_and_non_finite() -> None:
+    """Guard rejects matrices Eigen's `isZero()` would reject as well as NaN/Inf."""
+    import pycolmap.inertial as inertial
+
+    from colsfm.imu import has_usable_sqrt_info
+
+    data = inertial.PreintegratedImuData()
+    data.sqrt_info = np.zeros((15, 15), dtype=np.float64)
+    assert not has_usable_sqrt_info(data)
+    data.sqrt_info = np.full((15, 15), 1e-13, dtype=np.float64)
+    assert not has_usable_sqrt_info(data)
+    data.sqrt_info = np.eye(15, dtype=np.float64)
+    assert has_usable_sqrt_info(data)
+    bad = np.eye(15, dtype=np.float64)
+    bad[0, 0] = np.nan
+    data.sqrt_info = bad
+    assert not has_usable_sqrt_info(data)

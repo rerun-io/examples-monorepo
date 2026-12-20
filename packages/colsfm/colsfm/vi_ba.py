@@ -15,7 +15,7 @@ from jaxtyping import Bool, Float64, Int64
 from numpy import ndarray
 
 from colsfm.ba_backend import detect_caspar_capability
-from colsfm.imu import ImuEdge, ImuTrack, preintegrate_rig_frames
+from colsfm.imu import ImuEdge, ImuTrack, has_usable_sqrt_info, preintegrate_rig_frames
 from colsfm.mapping import SolverFailure, ba_config, ceres_rig_adjuster, fixed_sensor_poses_preserved
 from colsfm.point_filters import filter_after_bundle_adjustment, filter_past_rational_pole
 from colsfm.reconstruction import RigReference, rig_from_world, shares_one_centre
@@ -93,7 +93,8 @@ def add_imu_factors(
     log_scale: Float64[ndarray, "1"],
 ) -> None:
     """Attach preintegrated IMU factors, pose/sphere manifolds, fixed constants, and chain-root bias priors."""
-    for edge in edges:
+    usable_edges: list[ImuEdge] = [edge for edge in edges if has_usable_sqrt_info(edge.data)]
+    for edge in usable_edges:
         i: int = edge.start
         j: int = edge.end
         cost = inertial.AnalyticalVisualCentricImuPreintegrationCost(edge.data, True)
@@ -113,7 +114,7 @@ def add_imu_factors(
     # One prior per connected chain. Random-walk residuals propagate it along that chain.
     sigma: list[float] = [1e6] * 3 + [BIAS_PRIOR_SIGMA_GYRO] * 3 + [BIAS_PRIOR_SIGMA_ACCEL] * 3
     cov: Float64[ndarray, "9 9"] = np.diag(np.square(sigma))
-    for k in set(frames) - {e.end for e in edges}:
+    for k in set(frames) - {e.end for e in usable_edges}:
         problem.add_residual_block(pyceres.factors.NormalPrior(np.zeros(9), cov), None, [states[k].params])
 
 
@@ -157,7 +158,7 @@ def _warm_start_and_reintegrate(
         ):
             edge.integrator.reintegrate(bias)
             updated: inertial.PreintegratedImuData = edge.integrator.extract()
-            if np.any(updated.sqrt_info != 0):
+            if has_usable_sqrt_info(updated):
                 edge.integrator.update(edge.data)
                 reintegrated += 1
     if reintegrated > 0:
