@@ -93,6 +93,53 @@ def test_joint_solve(camera_reference: bool, model: str, count: int) -> None:
     np.testing.assert_allclose(report.accel_bias, BA, atol=0.022)
 
 
+def test_monocular_scale_warm_start_and_subsampling_recover_metric_scale() -> None:
+    """Shared-centre rigs recover large initial scale error (1.20x) and stay accurate under track subsampling."""
+    track, truth = motion()
+    rng = np.random.default_rng(19)
+    rec = c.Reconstruction()
+    rig = c.Rig(rig_id=1)
+    cam = c.Camera.create_from_model_name(1, "PINHOLE", 350, 640, 480)
+    mount = c.Rigid3d(c.Rotation3d(np.array([0.0, 0.0, 0.0, 1.0])), np.array([0.12, 0.02, 0.0]))
+    ref = RigReference(1, mount)
+    rig.add_ref_sensor(camera_sensor_id(1))
+    rec.add_camera(cam)
+    rec.add_rig(rig)
+    xyz = rng.uniform([-1, -0.6, 4], [1, 0.6, 6], (80, 3))
+    tracks = [c.Track() for _ in xyz]
+    for i, pose in truth.items():
+        frame = c.Frame(frame_id=i, rig_id=1, rig_from_world=(pose * ref.vehicle_T_reference).inverse())
+        k = i + 1
+        frame.add_data_id(c.data_t(camera_sensor_id(1), k))
+        uv = cam.img_from_cam((pose * mount).inverse() * xyz)
+        assert uv is not None
+        rec.add_frame(frame)
+        rec.register_frame(i)
+        image = c.Image(name=str(k), camera_id=1, image_id=k, keypoints=uv + rng.normal(0, 0.15, uv.shape))
+        image.frame_id = i
+        rec.add_image(image)
+        for j, point in enumerate(tracks):
+            point.add_element(k, j)
+    for point, obs in zip(xyz, tracks, strict=True):
+        rec.add_point3D(point, obs)
+
+    # Corrupt visual reconstruction scale by +20% (like drifted monocular VIO prior).
+    rec.transform(c.Sim3d(1.20, c.Rotation3d(), np.zeros(3)))
+    stamps = {i: i * 200_000_000 for i in truth}
+    report = refine_visual_inertial(rec, ref, track, stamps, depth_threshold=300.0, subsample_threshold_points=40)
+    assert report is not None and report.termination == "CONVERGENCE"
+    from colsfm.rigid_fit import align_rigid
+
+    poses = ref.world_T_vehicle_by_frame_id(rec)
+    fids = sorted(truth)
+    est = np.asarray([poses[i].translation for i in fids], dtype=np.float64)
+    gt = np.asarray([truth[i].translation for i in fids], dtype=np.float64)
+    fit = align_rigid(est, gt, estimate_scale=False)
+    assert fit.rmse_meters < 0.02
+    assert abs(fit.would_be_scale - 1.0) < 0.015
+    assert rec.compute_mean_reprojection_error() < 0.5
+
+
 def test_vi_ba_solver_options_selects_sparse_schur_above_1000_frames() -> None:
     """VI-BA explicitly uses SPARSE_SCHUR + TRADITIONAL_DOGLEG even past COLMAP's 1,000-image iterative fallback."""
     import pyceres

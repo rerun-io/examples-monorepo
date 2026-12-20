@@ -35,17 +35,20 @@ SKIPPED_ENTRIES: Final[frozenset[str]] = frozenset({"database.db", "colsfm.rrd"}
 """Not copied into a new run directory: the database is linked (GBs on a long run), the layer is rewritten."""
 
 
-def fit_prior_alignment(estimate_xyz: Float64[ndarray, "n 3"], prior_xyz: Float64[ndarray, "n 3"]) -> PriorAlignment:
-    """Fit the similarity taking estimated camera centres onto their prior ones, refit once without outliers.
+def fit_prior_alignment(
+    estimate_xyz: Float64[ndarray, "n 3"], prior_xyz: Float64[ndarray, "n 3"], *, estimate_scale: bool = True
+) -> PriorAlignment:
+    """Fit the similarity (or rigid SE(3) when `estimate_scale=False`) onto prior camera centres, refit once without outliers.
 
     Args:
         estimate_xyz: Camera centres in the run's frame.
         prior_xyz: The same cameras' centres in the prior's frame.
+        estimate_scale: Estimate scale (Sim(3)) when True; hold scale at 1.0 (SE(3)) when metric scale is already solved.
 
     Returns:
         The fit and its residuals.
     """
-    fit, keep = robust_similarity(estimate_xyz, prior_xyz)
+    fit, keep = robust_similarity(estimate_xyz, prior_xyz, estimate_scale=estimate_scale)
     kept_residual: Float64[ndarray, " k"] = np.linalg.norm(fit.apply(estimate_xyz[keep]) - prior_xyz[keep], axis=1)
     rotation: pycolmap.Rotation3d = rigid3d_from_matrix(fit.target_R_source, np.zeros(3)).rotation
     return PriorAlignment(
@@ -72,8 +75,10 @@ def transform_frames_meta(frames_meta: FramesMeta, alignment: pycolmap.Sim3d) ->
     )
 
 
-def align_reconstruction(reconstruction: pycolmap.Reconstruction, prior_meta: FramesMeta) -> PriorAlignment:
-    """Fit the prior similarity on registered centres and apply it in place."""
+def align_reconstruction(
+    reconstruction: pycolmap.Reconstruction, prior_meta: FramesMeta, *, estimate_scale: bool = True
+) -> PriorAlignment:
+    """Fit the prior alignment on registered centres and apply it in place."""
     prior: dict[str, pycolmap.Rigid3d] = {keyframe.image_name: keyframe.world_T_cam for keyframe in prior_meta.keyframes}
     names: list[str] = [image.name for image in reconstruction.images.values() if image.has_pose and image.name in prior]
     if len(names) < 3:
@@ -81,7 +86,7 @@ def align_reconstruction(reconstruction: pycolmap.Reconstruction, prior_meta: Fr
     by_name: dict[str, pycolmap.Image] = {image.name: image for image in reconstruction.images.values()}
     estimate_xyz: Float64[ndarray, "n 3"] = np.asarray([by_name[name].projection_center() for name in names], dtype=np.float64)
     prior_xyz: Float64[ndarray, "n 3"] = np.asarray([prior[name].translation for name in names], dtype=np.float64)
-    alignment: PriorAlignment = fit_prior_alignment(estimate_xyz, prior_xyz)
+    alignment: PriorAlignment = fit_prior_alignment(estimate_xyz, prior_xyz, estimate_scale=estimate_scale)
     reconstruction.transform(alignment.sim3d())
     return alignment
 

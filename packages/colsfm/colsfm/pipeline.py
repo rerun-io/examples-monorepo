@@ -462,7 +462,9 @@ def _run_stages(
 
     # ── 8. export ────────────────────────────────────────────────────────────────────
     with timed_stage(ledger, "export"), watcher.stage_scope("export"):
-        export: ExportStageResult = run_export_stage(staged, selection.frames_meta, mapped_meta, mapping, frames)
+        export: ExportStageResult = run_export_stage(
+            staged, selection.frames_meta, mapped_meta, mapping, frames, estimate_scale=vi_report is None
+        )
     watcher.on_export(export, mapping)
 
     summary: PipelineSummary = PipelineSummary(

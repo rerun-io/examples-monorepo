@@ -162,10 +162,13 @@ def align_rigid(source_xyz: Positions, target_xyz: Positions, *, estimate_scale:
     )
 
 
-def robust_similarity(source_xyz: Positions, target_xyz: Positions) -> tuple[RigidAlignment, Bool[ndarray, " n"]]:
+def robust_similarity(
+    source_xyz: Positions, target_xyz: Positions, *, estimate_scale: bool = True
+) -> tuple[RigidAlignment, Bool[ndarray, " n"]]:
     """Refit once without residuals above three times the median. A collapsed map cannot set a scale."""
+
     def fit(source: Positions, target: Positions) -> RigidAlignment:
-        result: RigidAlignment = align_rigid(source, target, estimate_scale=True)
+        result: RigidAlignment = align_rigid(source, target, estimate_scale=estimate_scale)
         if not np.isfinite(result.scale) or result.scale <= 0.0:
             return align_rigid(source, target)
         return result

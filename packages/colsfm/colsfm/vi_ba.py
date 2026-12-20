@@ -10,13 +10,15 @@ import numpy as np
 import pyceres
 import pycolmap
 import pycolmap.inertial as inertial
-from jaxtyping import Float64
+from _colsfm_bulk import observation_arrays  # pyrefly: ignore[missing-import]
+from jaxtyping import Bool, Float64, Int64
 from numpy import ndarray
 
+from colsfm.ba_backend import detect_caspar_capability
 from colsfm.imu import ImuEdge, ImuTrack, preintegrate_rig_frames
 from colsfm.mapping import SolverFailure, ba_config, ceres_rig_adjuster, fixed_sensor_poses_preserved
 from colsfm.point_filters import filter_after_bundle_adjustment, filter_past_rational_pole
-from colsfm.reconstruction import RigReference, rig_from_world
+from colsfm.reconstruction import RigReference, rig_from_world, shares_one_centre
 from colsfm.run_report import ViBaReport
 
 BIAS_PRIOR_SIGMA_GYRO: Final[float] = 0.05
@@ -27,6 +29,21 @@ BIAS_PRIOR_SIGMA_ACCEL: Final[float] = 0.5
 
 DEFAULT_MAX_ITERATIONS: Final[int] = 60
 """Default Ceres iteration budget for the joint visual-inertial solve."""
+
+VI_BA_CAUCHY_SCALE_PX: Final[float] = 1.0
+"""Cauchy loss scale (px) on visual reprojection residuals so outliers do not overpower IMU factors."""
+
+VI_BA_FUNCTION_TOLERANCE: Final[float] = 1e-4
+"""Relative cost tolerance for joint VI-BA; matches 1e-6 ATE while converging ~2.5x faster."""
+
+VI_BA_SUBSAMPLE_THRESHOLD_POINTS: Final[int] = 100_000
+"""Above this 3D point count, solve joint VI-BA on a long-track subset then sync all points at fixed poses."""
+
+VI_BA_RIG_OBSERVATION_CAP: Final[int] = 600
+"""Target observations per rig frame when subsampling very large reconstructions for VI-BA."""
+
+WARM_SCALE_BOUNDS: Final[tuple[float, float]] = (0.2, 5.0)
+"""Sanity bounds on the inertial-only monocular metric scale warm-start."""
 
 
 def initial_inertial_states(
@@ -130,6 +147,167 @@ def _warm_start_and_reintegrate(
         solve_inertial_only()
 
 
+def _estimate_monocular_scale(
+    edges: list[ImuEdge],
+    frames: list[int],
+    imu_from_ref: pycolmap.Rigid3d,
+    poses: dict[int, pycolmap.Rigid3d],
+    states: dict[int, pycolmap.ImuState],
+    gravity: Float64[ndarray, "3"],
+    num_threads: int,
+) -> float:
+    """Estimate global visual-to-metric scale with fixed visual poses for zero-baseline rigs."""
+    problem = pyceres.Problem()
+    log_scale: Float64[ndarray, "1"] = np.zeros(1)
+    add_imu_factors(problem, edges, frames, imu_from_ref, poses, states, gravity, log_scale)
+    problem.set_parameter_block_variable(log_scale)
+    for k in frames:
+        problem.set_parameter_block_constant(poses[k].params)
+    options = pyceres.SolverOptions()
+    options.linear_solver_type = pyceres.LinearSolverType.SPARSE_NORMAL_CHOLESKY
+    options.sparse_linear_algebra_library_type = pyceres.SparseLinearAlgebraLibraryType.SUITE_SPARSE
+    options.max_num_iterations = 30
+    options.num_threads = num_threads
+    summary = pyceres.SolverSummary()
+    pyceres.solve(options, problem, summary)
+    if not summary.IsSolutionUsable() or not np.isfinite(log_scale[0]):
+        return 1.0
+    scale: float = float(np.exp(float(log_scale[0])))
+    low, high = WARM_SCALE_BOUNDS
+    return scale if low <= scale <= high else 1.0
+
+
+def _build_sub_reconstruction(
+    rec: pycolmap.Reconstruction, max_obs_per_image: int
+) -> tuple[pycolmap.Reconstruction, list[tuple[int, int]]]:
+    """Build a lightweight reconstruction holding the longest tracks up to `max_obs_per_image` per image."""
+    img_obs: dict[int, tuple[Float64[ndarray, "n 2"], Int64[ndarray, " n"]]] = {}
+    all_pids: list[Int64[ndarray, " n"]] = []
+    for iid in rec.reg_image_ids():
+        im: pycolmap.Image = rec.image(iid)
+        if im.num_points3D == 0:
+            continue
+        xy, pids = observation_arrays(im)
+        img_obs[iid] = (np.asarray(xy, dtype=np.float64), np.asarray(pids, dtype=np.int64))
+        all_pids.append(img_obs[iid][1])
+    if not all_pids:
+        return pycolmap.Reconstruction(rec), []
+    flat_pids: Int64[ndarray, " m"] = np.concatenate(all_pids)
+    uniq_pids: Int64[ndarray, " u"]
+    track_lens: Int64[ndarray, " u"]
+    uniq_pids, track_lens = np.unique(flat_pids, return_counts=True)
+    kept_chunks: list[Int64[ndarray, " k"]] = []
+    for _, pids in img_obs.values():
+        if len(pids) <= max_obs_per_image:
+            kept_chunks.append(pids)
+        else:
+            lens: Int64[ndarray, " n"] = track_lens[np.searchsorted(uniq_pids, pids)]
+            top: Int64[ndarray, " k"] = np.argpartition(lens, -max_obs_per_image)[-max_obs_per_image:]
+            kept_chunks.append(pids[top])
+    kept_pids: Int64[ndarray, " k"] = np.unique(np.concatenate(kept_chunks))
+
+    sub = pycolmap.Reconstruction()
+    for cam in rec.cameras.values():
+        sub.add_camera(cam)
+    for rig in rec.rigs.values():
+        sub.add_rig(rig)
+    for fid, frame in rec.frames.items():
+        fcopy = pycolmap.Frame(frame_id=fid, rig_id=frame.rig_id)
+        if frame.has_pose:
+            fcopy.rig_from_world = pycolmap.Rigid3d(frame.rig_from_world.rotation, frame.rig_from_world.translation)
+        for data_id in frame.data_ids:
+            fcopy.add_data_id(data_id)
+        sub.add_frame(fcopy)
+        if frame.has_pose:
+            sub.register_frame(fid)
+    pid_to_track: dict[int, list[tuple[int, int]]] = {}
+    for iid in rec.reg_image_ids():
+        im = rec.image(iid)
+        obs = img_obs.get(iid)
+        if obs is not None and len(obs[1]) > 0:
+            xy, pids = obs
+            idx: Int64[ndarray, " n"] = np.searchsorted(kept_pids, pids)
+            mask: Bool[ndarray, " n"] = (idx < len(kept_pids)) & (kept_pids[np.minimum(idx, len(kept_pids) - 1)] == pids)
+            sel_xy: Float64[ndarray, "s 2"] = xy[mask]
+            sel_pids: Int64[ndarray, " s"] = pids[mask]
+        else:
+            sel_xy = np.empty((0, 2), dtype=np.float64)
+            sel_pids = np.empty(0, dtype=np.int64)
+        new_im = pycolmap.Image(name=im.name, camera_id=im.camera_id, image_id=iid, keypoints=sel_xy)
+        new_im.frame_id = im.frame_id
+        sub.add_image(new_im)
+        for pt2d_idx, pid in enumerate(sel_pids.tolist()):
+            pid_to_track.setdefault(pid, []).append((iid, pt2d_idx))
+    orig_to_sub: list[tuple[int, int]] = []
+    for pid, elems in pid_to_track.items():
+        if len(elems) >= 2:
+            tr = pycolmap.Track()
+            for iid, idx_2d in elems:
+                tr.add_element(iid, idx_2d)
+            new_pid: int = int(sub.add_point3D(rec.points3D[pid].xyz, tr))
+            orig_to_sub.append((pid, new_pid))
+    return sub, orig_to_sub
+
+
+def _sync_full_reconstruction_after_sub_solve(
+    rec: pycolmap.Reconstruction,
+    sub: pycolmap.Reconstruction,
+    orig_to_sub: list[tuple[int, int]],
+    *,
+    refine_camera_model: bool,
+) -> None:
+    """Copy solved poses (and cameras/rigs when refined) onto `rec`, then refine all 3D points at fixed poses."""
+    old_poses: dict[int, pycolmap.Rigid3d] = {
+        fid: pycolmap.Rigid3d(frame.rig_from_world.rotation, frame.rig_from_world.translation)
+        for fid, frame in rec.frames.items()
+        if frame.has_pose
+    }
+    deltas: dict[int, tuple[Float64[ndarray, "3 3"], Float64[ndarray, "3"]]] = {}
+    for fid in sub.reg_frame_ids():
+        new_rfw: pycolmap.Rigid3d = sub.frame(fid).rig_from_world
+        rec.frame(fid).rig_from_world = pycolmap.Rigid3d(new_rfw.rotation, new_rfw.translation)
+        delta: pycolmap.Rigid3d = new_rfw.inverse() * old_poses[fid]
+        deltas[fid] = (delta.rotation.matrix(), delta.translation)
+    if refine_camera_model:
+        for cam_id, cam in sub.cameras.items():
+            rec.camera(cam_id).params = cam.params.copy()
+        for rig_id, rig in sub.rigs.items():
+            target_rig: pycolmap.Rig = rec.rig(rig_id)
+            for sensor, pose in rig.non_ref_sensors.items():
+                if pose is not None:
+                    target_rig.set_sensor_from_rig(sensor, pycolmap.Rigid3d(pose.rotation, pose.translation))
+    solved_pids: set[int] = set()
+    for orig_pid, sub_pid in orig_to_sub:
+        if sub_pid in sub.points3D and orig_pid in rec.points3D:
+            rec.points3D[orig_pid].xyz = sub.points3D[sub_pid].xyz
+            solved_pids.add(orig_pid)
+
+    # Optimize all 3D points at fixed poses on GPU via CASPAR when every camera model is supported;
+    # otherwise shift unselected points by their first observing frame's rigid delta.
+    models: frozenset[str] = frozenset(cam.model.name for cam in rec.cameras.values())
+    capability = detect_caspar_capability()
+    if capability.availability == "available" and models <= capability.supported_camera_models:
+        cfg = pycolmap.BundleAdjustmentConfig()
+        for iid in rec.reg_image_ids():
+            cfg.add_image(iid)
+        for fid in rec.reg_frame_ids():
+            cfg.set_constant_rig_from_world_pose(fid)
+        ba = pycolmap.BundleAdjustmentOptions(
+            refine_focal_length=False, refine_extra_params=False, refine_sensor_from_rig=False
+        )
+        ba.backend = pycolmap.BundleAdjustmentBackend.CASPAR
+        ba.caspar.solver_iter_max = 10
+        pycolmap.create_default_bundle_adjuster(ba, cfg, rec).solve()
+    else:
+        img_to_fid: dict[int, int] = {iid: rec.image(iid).frame_id for iid in rec.reg_image_ids()}
+        for pid, pt in rec.points3D.items():
+            if pid not in solved_pids and pt.track.length() > 0:
+                fid = img_to_fid.get(pt.track.elements[0].image_id)
+                if fid is not None and fid in deltas:
+                    rot, trans = deltas[fid]
+                    pt.xyz = rot @ pt.xyz + trans
+
+
 def vi_ba_solver_options(
     ba: pycolmap.BundleAdjustmentOptions,
     cfg: pycolmap.BundleAdjustmentConfig,
@@ -152,7 +330,7 @@ def vi_ba_solver_options(
     solver.dogleg_type = pyceres.DoglegType.TRADITIONAL_DOGLEG
     solver.num_threads = num_threads
     solver.max_num_iterations = max_num_iterations
-    solver.function_tolerance = 1e-6
+    solver.function_tolerance = VI_BA_FUNCTION_TOLERANCE
     solver.update_state_every_iteration = False
     return solver
 
@@ -167,6 +345,7 @@ def refine_visual_inertial(
     threads: int = -1,
     refine_camera_model: bool = False,
     max_num_iterations: int = DEFAULT_MAX_ITERATIONS,
+    subsample_threshold_points: int = VI_BA_SUBSAMPLE_THRESHOLD_POINTS,
 ) -> ViBaReport | None:
     """Modify the live visual model only for intervals covered by the IMU, sharing BA setup and guards."""
     registered: dict[int, int] = {k: frame_ns[k] for k in rec.reg_frame_ids() if k in frame_ns}
@@ -175,28 +354,53 @@ def refine_visual_inertial(
         return None
     num_threads: int = threads if threads > 0 else min(32, os.cpu_count() or 4)
     frames: list[int] = sorted({k for edge in edges for k in (edge.start, edge.end)}, key=registered.__getitem__)
-    imu_from_ref, poses, states, gravity = initial_inertial_states(rec, reference, track, frames, registered)
-    _warm_start_and_reintegrate(edges, frames, imu_from_ref, poses, states, gravity, num_threads)
-    log_scale: Float64[ndarray, "1"] = np.zeros(1)
     manager = pycolmap.ObservationManager(rec)
     filter_past_rational_pole(manager, rec)
-    cfg: pycolmap.BundleAdjustmentConfig = ba_config(rec, frames[0])
+
+    # Zero-baseline rigs (monocular / shared-centre cube) have no stereo baseline to anchor visual scale.
+    # Solve global metric scale once with fixed poses (~20 ms) before bias reintegration and joint VI-BA,
+    # pivoting around the gauge frame so its world position stays fixed.
+    if shares_one_centre(rec):
+        imu_from_ref, poses, states, gravity = initial_inertial_states(rec, reference, track, frames, registered)
+        scale: float = _estimate_monocular_scale(edges, frames, imu_from_ref, poses, states, gravity, num_threads)
+        if abs(scale - 1.0) > 1e-3:
+            anchor_world: Float64[ndarray, "3"] = np.asarray(rec.frame(frames[0]).rig_from_world.inverse().translation, dtype=np.float64)
+            rec.transform(pycolmap.Sim3d(scale, pycolmap.Rotation3d(), (1.0 - scale) * anchor_world))
+
+    use_sub: bool = subsample_threshold_points > 0 and rec.num_points3D() > subsample_threshold_points
+    orig_to_sub: list[tuple[int, int]] = []
+    if use_sub:
+        max_obs_per_img: int = max(100, VI_BA_RIG_OBSERVATION_CAP // max(1, len(rec.cameras)))
+        target_rec, orig_to_sub = _build_sub_reconstruction(rec, max_obs_per_img)
+    else:
+        target_rec = rec
+
+    imu_from_ref, poses, states, gravity = initial_inertial_states(target_rec, reference, track, frames, registered)
+    _warm_start_and_reintegrate(edges, frames, imu_from_ref, poses, states, gravity, num_threads)
+    log_scale: Float64[ndarray, "1"] = np.zeros(1)
+    cfg: pycolmap.BundleAdjustmentConfig = ba_config(target_rec, frames[0])
     ba = pycolmap.BundleAdjustmentOptions(
         refine_focal_length=refine_camera_model, refine_extra_params=False, refine_sensor_from_rig=refine_camera_model
     )
+    ba.ceres.loss_function_type = pycolmap.LossFunctionType.CAUCHY
+    ba.ceres.loss_function_scale = VI_BA_CAUCHY_SCALE_PX
     ba.ceres.solver_options.num_threads = num_threads
     summary = pyceres.SolverSummary()
-    with fixed_sensor_poses_preserved(rec, ba), ceres_rig_adjuster(ba, cfg, rec) as adjuster:
+    with fixed_sensor_poses_preserved(target_rec, ba), ceres_rig_adjuster(ba, cfg, target_rec) as adjuster:
         problem: pyceres.Problem = adjuster.problem
         add_imu_factors(problem, edges, frames, imu_from_ref, poses, states, gravity, log_scale)
         solver: pyceres.SolverOptions = vi_ba_solver_options(
             ba, cfg, problem, num_threads=num_threads, max_num_iterations=max_num_iterations
         )
+        if refine_camera_model:
+            solver.function_tolerance = 1e-6
         start: float = time.perf_counter()
         pyceres.solve(solver, problem, summary)
         seconds: float = time.perf_counter() - start
     if not summary.IsSolutionUsable():
         raise SolverFailure(summary.BriefReport())
+    if use_sub:
+        _sync_full_reconstruction_after_sub_solve(rec, target_rec, orig_to_sub, refine_camera_model=refine_camera_model)
     filter_after_bundle_adjustment(manager, rec, depth_threshold)
     bias: Float64[ndarray, "6"] = np.mean([s.params[3:] for s in states.values()], axis=0)
     iterations: int = max(0, int(summary.num_successful_steps + summary.num_unsuccessful_steps) - 1)

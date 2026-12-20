@@ -726,7 +726,13 @@ class ExportStageResult:
 
 
 def run_export_stage(
-    options: PipelineOptions, input_meta: FramesMeta, mapped_meta: FramesMeta, mapping: MappingResult, frames: FrameSource
+    options: PipelineOptions,
+    input_meta: FramesMeta,
+    mapped_meta: FramesMeta,
+    mapping: MappingResult,
+    frames: FrameSource,
+    *,
+    estimate_scale: bool = True,
 ) -> ExportStageResult:
     """Colour the points and write `sparse/`, `kpmap/` and `output_poses/`.
 
@@ -750,7 +756,9 @@ def run_export_stage(
     optimised: FramesMeta = mapped_meta.with_camera_to_world(optimised_camera_poses(mapping.reconstruction), "ALIGNMENT")
     registered: set[int] = {int(image_id) for image_id, image in mapping.reconstruction.images.items() if image.has_pose}
     every_frame: FramesMeta = every_frame_meta(input_meta, optimised, registered)
-    alignment: PriorAlignment | None = align_reconstruction(mapping.reconstruction, input_meta) if options.align_to_prior else None
+    alignment: PriorAlignment | None = (
+        align_reconstruction(mapping.reconstruction, input_meta, estimate_scale=estimate_scale) if options.align_to_prior else None
+    )
     transform: pycolmap.Sim3d | None = alignment.sim3d() if alignment is not None else None
     # Align vehicle poses separately because a similarity scales offsets but calibration stays metric.
     written: list[Path] = write_pose_files(options.output_dir, every_frame, alignment=transform)

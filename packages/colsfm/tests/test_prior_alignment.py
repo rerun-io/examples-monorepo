@@ -46,3 +46,15 @@ def test_tum_poses_move_with_the_similarity_and_keep_their_stamps(tmp_path: Path
     np.testing.assert_allclose(fields[1:4], [1.0, 2.0, 0.0], atol=1e-12)  # 2 * Rz(90) @ (1, 0, 0) + (1, 0, 0)
     rotated = pycolmap.Rotation3d(np.asarray(fields[4:8])).matrix()
     np.testing.assert_allclose(rotated, rigid3d_from_matrix(_yaw(90.0), np.zeros(3)).rotation.matrix(), atol=1e-12)
+
+
+def test_rigid_prior_alignment_preserves_metric_scale() -> None:
+    """When VI-BA already anchored metric scale, estimate_scale=False keeps scale fixed at 1.0."""
+    rng = np.random.default_rng(7)
+    estimate = rng.uniform(-10.0, 10.0, size=(100, 3))
+    prior = 1.15 * estimate @ _yaw(20.0).T + np.array([2.0, -1.0, 0.5])
+
+    alignment: PriorAlignment = fit_prior_alignment(estimate, prior, estimate_scale=False)
+
+    assert alignment.scale == 1.0
+    assert abs(alignment.rotation_deg - 20.0) < 1e-6
