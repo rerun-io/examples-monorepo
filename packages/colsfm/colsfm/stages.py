@@ -253,6 +253,7 @@ def run_keyframe_selection_stage(options: SelectionOptions) -> KeyframeSelection
         min_inter_frame_distance_m=config.keyframe_selection.min_inter_frame_distance_m,
         min_inter_frame_rotation_degrees=config.keyframe_selection.min_inter_frame_rotation_degrees,
         sample_sync_threshold_microseconds=config.keyframe_selection.sample_sync_threshold_microseconds,
+        max_inter_frame_seconds=2.0 if config.keyframe_selection.min_inter_frame_distance_m > 0.0 else None,
     )
     selected: FramesMeta = apply_selection(frames_meta, selection)
     if not selected.keyframes:

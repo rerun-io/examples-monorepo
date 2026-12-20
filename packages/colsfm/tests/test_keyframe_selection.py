@@ -58,3 +58,16 @@ def test_isaac_defaults_keep_thirty_four_frames_over_five_rig_samples(galileo_in
     assert selection.kept_synced_sample_ids == (1, 8, 15, 22, 29)
 
 
+def test_max_inter_frame_seconds_bridges_stationary_holds(galileo_input: FramesMeta) -> None:
+    """A stationary hold with huge distance/rotation gates still emits periodic keyframes when capped in time."""
+    held = select_keyframes(galileo_input, min_inter_frame_distance_m=99.0, min_inter_frame_rotation_degrees=999.0)
+    assert len(held.kept_synced_sample_ids) == 1
+    bridged = select_keyframes(
+        galileo_input,
+        min_inter_frame_distance_m=99.0,
+        min_inter_frame_rotation_degrees=999.0,
+        max_inter_frame_seconds=0.3,
+    )
+    assert len(bridged.kept_synced_sample_ids) >= 3
+
+

@@ -141,8 +141,10 @@ def _warm_start_and_reintegrate(
             or float(np.linalg.norm(delta[3:])) > thresholds.reintegrate_vel_norm_thres
         ):
             edge.integrator.reintegrate(bias)
-            edge.integrator.update(edge.data)
-            reintegrated += 1
+            updated: inertial.PreintegratedImuData = edge.integrator.extract()
+            if np.any(updated.sqrt_info != 0):
+                edge.integrator.update(edge.data)
+                reintegrated += 1
     if reintegrated > 0:
         solve_inertial_only()
 

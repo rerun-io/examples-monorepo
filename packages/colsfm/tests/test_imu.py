@@ -110,3 +110,20 @@ def test_pure_static_imu_table_parsers() -> None:
     assert mount is not None
     np.testing.assert_allclose(mount.matrix(), np.column_stack((np.eye(3), [0.1, -0.2, 0.3])))
     assert applied_shift(legacy) == -12
+
+
+def test_preintegrate_skips_ill_conditioned_edges() -> None:
+    """Long intervals that fail COLMAP's condition-number check are skipped rather than crashing Ceres."""
+    from simplecv.imu_calibration import ImuCalibration
+
+    track, _ = motion()
+    # Tiny bias random walk over a long 4 s gap produces an ill-conditioned covariance (>1e12).
+    extreme_noise = ImuCalibration(
+        gyro_noise_density=0.05,
+        accel_noise_density=1.0,
+        gyro_bias_random_walk=1e-12,
+        accel_bias_random_walk=1e-12,
+    )
+    track = ImuTrack(track.t_ns, track.gyro, track.accel, noise=extreme_noise)
+    edges = preintegrate_rig_frames(track, {0: 0, 1: 4_000_000_000})
+    assert all(np.any(edge.data.sqrt_info != 0) for edge in edges)

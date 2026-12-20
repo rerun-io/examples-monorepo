@@ -110,6 +110,7 @@ def select_keyframes(
     min_inter_frame_distance_m: float,
     min_inter_frame_rotation_degrees: float,
     sample_sync_threshold_microseconds: int = DEFAULT_SAMPLE_SYNC_THRESHOLD_MICROSECONDS,
+    max_inter_frame_seconds: float | None = None,
 ) -> KeyframeSelection:
     """Run cuSFM's keyframe selection over a metadata collection.
 
@@ -118,6 +119,8 @@ def select_keyframes(
         min_inter_frame_distance_m: Displacement gate in metres; 0.0 keeps every sample.
         min_inter_frame_rotation_degrees: Rotation gate in degrees; 0.0 keeps every sample.
         sample_sync_threshold_microseconds: Rig grouping window in microseconds.
+        max_inter_frame_seconds: Optional maximum time gap between kept rig frames, ensuring
+            long stationary holds stay bridged inside the IMU preintegration gap limit.
 
     Returns:
         The kept keyframe ids and the dense rig renumbering.
@@ -126,18 +129,24 @@ def select_keyframes(
     keyframes_by_id: dict[int, KeyframeMeta] = frames_meta.keyframe_by_id()
     kept_sample_ids: list[int] = []
     last_kept_pose: pycolmap.Rigid3d | None = None
+    last_kept_us: int = 0
+    max_gap_us: int | None = None if max_inter_frame_seconds is None else int(round(max_inter_frame_seconds * 1e6))
     for synced_sample_id in sorted(samples.keyframe_ids_by_synced_sample_id):
         reference_id: int = samples.keyframe_ids_by_synced_sample_id[synced_sample_id][0]
-        world_T_vehicle: pycolmap.Rigid3d = frames_meta.world_T_vehicle(keyframes_by_id[reference_id])
+        ref_keyframe: KeyframeMeta = keyframes_by_id[reference_id]
+        world_T_vehicle: pycolmap.Rigid3d = frames_meta.world_T_vehicle(ref_keyframe)
         if last_kept_pose is None:
             kept_sample_ids.append(synced_sample_id)
             last_kept_pose = world_T_vehicle
+            last_kept_us = ref_keyframe.timestamp_microseconds
             continue
         displacement_m: float = float(np.linalg.norm(world_T_vehicle.translation - last_kept_pose.translation))
         rotation_degrees: float = relative_rotation_degrees(last_kept_pose, world_T_vehicle)
-        if displacement_m >= min_inter_frame_distance_m or rotation_degrees >= min_inter_frame_rotation_degrees:
+        time_gap_hit: bool = max_gap_us is not None and (ref_keyframe.timestamp_microseconds - last_kept_us) >= max_gap_us
+        if displacement_m >= min_inter_frame_distance_m or rotation_degrees >= min_inter_frame_rotation_degrees or time_gap_hit:
             kept_sample_ids.append(synced_sample_id)
             last_kept_pose = world_T_vehicle
+            last_kept_us = ref_keyframe.timestamp_microseconds
     kept: set[int] = set(kept_sample_ids)
     kept_keyframe_ids: tuple[int, ...] = tuple(
         keyframe.keyframe_id

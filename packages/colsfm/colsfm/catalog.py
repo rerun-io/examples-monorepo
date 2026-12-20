@@ -651,6 +651,13 @@ def refuse_unscaled_calibration(dataset: DatasetEntry, segment: str, calibration
         )
 
 
+MAX_PRE_INIT_BACKFILL_NS: Final[int] = 30_000_000_000
+"""Keep up to 30 s of pre-initialization frames before the prior trajectory starts, clamped to its first pose."""
+
+MAX_POST_TAIL_BACKFILL_NS: Final[int] = 2_000_000_000
+"""Keep up to 2 s of trailing frames after the prior trajectory ends, clamped to its last pose."""
+
+
 def prepare_catalog_input(config: CatalogInputConfig, *, view_rig: bool = False) -> PreparedInput:
     """Read the segment and write the pipeline's input directory: `frames_meta.json`, `frame_source.json`, ground truth.
 
@@ -689,14 +696,16 @@ def prepare_catalog_input(config: CatalogInputConfig, *, view_rig: bool = False)
     times: Int64[ndarray, " n"] = reference.t_ns
     first: int = int(np.searchsorted(times, times[0] + int(config.trim_start_seconds * 1e9)))
     last: int = int(np.searchsorted(times, times[-1] - int(config.trim_end_seconds * 1e9), side="right"))
-    candidates: list[int] = [index for index in range(first, last, config.frame_stride) if trajectory.t_ns[0] <= times[index] <= trajectory.t_ns[-1]]
+    span_start_ns: int = int(trajectory.t_ns[0]) - MAX_PRE_INIT_BACKFILL_NS
+    span_end_ns: int = int(trajectory.t_ns[-1]) + MAX_POST_TAIL_BACKFILL_NS
+    candidates: list[int] = [index for index in range(first, last, config.frame_stride) if span_start_ns <= times[index] <= span_end_ns]
     if config.max_samples is not None:
         candidates = candidates[: config.max_samples]
     if not candidates:
         raise ValueError(f"{config.segment}: no reference frame inside the trajectory span")
 
     selection: list[dict[int, int]] = nearest_packets(
-        videos, [int(times[index]) for index in candidates], config.sync_tolerance_ns, (int(trajectory.t_ns[0]), int(trajectory.t_ns[-1]))
+        videos, [int(times[index]) for index in candidates], config.sync_tolerance_ns, (span_start_ns, span_end_ns)
     )
 
     rig_frames: list[dict[str, tuple[int, Transform]]] = [{} for _ in candidates]
@@ -704,7 +713,8 @@ def prepare_catalog_input(config: CatalogInputConfig, *, view_rig: bool = False)
     written: int = 0
     for camera, video, chosen in zip(cameras, videos, selection, strict=True):
         frame_times: Int64[ndarray, " m"] = np.asarray([video.t_ns[index] for index in chosen.values()], dtype=np.int64)
-        world_T_rig: Float64[ndarray, "m 4 4"] = trajectory.at(frame_times) if len(frame_times) else np.zeros((0, 4, 4))
+        clamped_times: Int64[ndarray, " m"] = np.clip(frame_times, int(trajectory.t_ns[0]), int(trajectory.t_ns[-1]))
+        world_T_rig: Float64[ndarray, "m 4 4"] = trajectory.at(clamped_times) if len(clamped_times) else np.zeros((0, 4, 4))
         for (sample, packet_index), pose in zip(chosen.items(), world_T_rig, strict=True):
             rig_frames[sample][camera.name] = (int(video.t_ns[packet_index]), pose @ camera.rig_T_cam)
             written += 1

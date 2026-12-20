@@ -25,7 +25,7 @@ IMU: Final[str] = "/world/rig_00/imu_00"
 INTEGRATION_NOISE_DENSITY: Final[float] = 0.001
 """Continuous-time integration noise density passed to COLMAP's RK4 IMU preintegrator (m/s^2 / sqrt(Hz))."""
 
-MAX_CONDITION_NUMBER: Final[float] = 1e10
+MAX_CONDITION_NUMBER: Final[float] = 1e12
 """Maximum covariance condition number tolerated by COLMAP's IMU preintegrator before dropping an edge."""
 
 MAX_IMU_GAP_S: Final[float] = 5.0
@@ -223,5 +223,8 @@ def preintegrate_rig_frames(track: ImuTrack, frame_ns: dict[int, int]) -> list[I
     for i, start, j, end, _, _ in intervals:
         integrator = inertial.ImuPreintegrator(settings, calib, start, end)
         integrator.integrate(measurements.extract_measurements_in_range(start, end))
-        edges.append(ImuEdge(i, j, integrator, integrator.extract()))
+        data: inertial.PreintegratedImuData = integrator.extract()
+        if not np.any(data.sqrt_info != 0):
+            continue
+        edges.append(ImuEdge(i, j, integrator, data))
     return edges
