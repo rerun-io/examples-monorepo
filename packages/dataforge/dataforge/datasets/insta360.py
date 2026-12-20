@@ -64,7 +64,11 @@ from __future__ import annotations
 import contextlib
 import functools
 import io
-from collections.abc import Callable, Iterable
+import os
+import shutil
+import tempfile
+from collections.abc import Callable, Generator, Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, Literal
@@ -82,6 +86,7 @@ from simplecv.camera_parameters import MeiParameters
 from simplecv.catalog_calibration import CatalogCameraCalibration, read_camera_models_from_store
 from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 from simplecv.ops.gpu_image import area_downscale_uint8
+from simplecv.video_io import bind_cuda_device
 from torch import Tensor
 
 from dataforge import blueprints, paths, schema, writing
@@ -97,7 +102,15 @@ from dataforge.video_encoding import AV1_CQ, AV1_GOP, NVENC_PRESET, nvenc_av1_op
 PANORAMA_LAYER: str = "panorama"
 """The derived panorama, written only under ``--panorama``: an AV1 ``VideoStream`` at ``PANO_ENTITY`` on the frame times."""
 CUBE_LAYER: str = "cube"
-"""The cubemap, written only under ``--cube``: six faces per sampled frameset, ``cam_02 .. cam_07``."""
+"""The cubemap, written only under ``--cube``: six faces per frameset, ``cam_02 .. cam_07``."""
+CUBE_STRIDE: int = 1
+"""Default cube frameset stride shared by Insta360 and Hilti: 1 keeps every base frameset at the true camera rate."""
+CUBE_GOP: int = 30
+"""Default cube keyframe interval in framesets: ~1 second at 30 Hz."""
+SHM_DIR: Path = Path("/dev/shm")
+"""RAM-backed scratch directory for transient encoded face MP4s when available (avoids NFS and root-disk I/O)."""
+SHM_MIN_FREE_BYTES: int = 4 * 1024**3
+"""Minimum free space required in ``/dev/shm`` before staging transient face MP4s there."""
 CUBE_VIEW_LAYER: str = "cube_view"
 """The viewing faces, written only under ``--cube-view``: the same six faces at every frameset, on ``video_view``."""
 LENS_BATCH_PIXELS: int = 16 * 1920 * 1920
@@ -278,17 +291,52 @@ def encode_videos(
     )
     feed: torch.device = device if codec == "av1_nvenc" else torch.device("cpu")
     fed: int = 0
+    parallel_nvenc: bool = codec == "av1_nvenc" and len(videos) > 1
     with nvenc_slot(len(videos)) if codec == "av1_nvenc" else contextlib.nullcontext(), contextlib.ExitStack() as opened:
         video_streams = []
         for video in videos:
             encoder = Encoder()
             video_streams.append(encoder.add_video(height=height, width=width, frame_rate=LENS_FPS, device=feed, codec=codec, **settings))  # pyrefly: ignore[bad-argument-type]
             opened.enter_context(encoder.open_file(video))
-        for batch in batches:
-            for video_stream, pictures in zip(video_streams, batch, strict=True):
-                video_stream.add_frames(pictures.to(feed))
-            fed += batch.shape[1]
+        if parallel_nvenc:
+            pool_ctx: ThreadPoolExecutor = (
+                ThreadPoolExecutor(len(video_streams), initializer=bind_cuda_device, initargs=(str(feed),))
+                if feed.type == "cuda"
+                else ThreadPoolExecutor(len(video_streams))
+            )
+            # Overlap the producer's decode+projection of batch t+1 with 6-way parallel NVENC of batch t.
+            with pool_ctx as pool:
+                pending: list[Future[None]] | None = None
+                for batch in batches:
+                    batch_on_feed: UInt8[Tensor, "f b 3 h w"] = batch.to(feed)
+                    if feed.type == "cuda":
+                        # Ensure producer GPU kernels finish writing batch_on_feed before encoder threads read it.
+                        torch.cuda.current_stream(feed).synchronize()
+                    if pending is not None:
+                        for fut in pending:
+                            fut.result()
+                    pending = [pool.submit(stream.add_frames, pictures) for stream, pictures in zip(video_streams, batch_on_feed, strict=True)]
+                    fed += batch_on_feed.shape[1]
+                if pending is not None:
+                    for fut in pending:
+                        fut.result()
+        else:
+            for batch in batches:
+                for video_stream, pictures in zip(video_streams, batch, strict=True):
+                    video_stream.add_frames(pictures.to(feed))
+                fed += batch.shape[1]
     return fed
+
+
+@contextlib.contextmanager
+def _encode_scratch(prefix: str) -> Generator[Path, None, None]:
+    """Use ``/dev/shm`` for transient MP4s when plenty of RAM tmpfs is free, else fall back to ``work_dir``."""
+    if SHM_DIR.is_dir() and os.access(SHM_DIR, os.W_OK) and shutil.disk_usage(SHM_DIR).free >= SHM_MIN_FREE_BYTES:
+        with tempfile.TemporaryDirectory(prefix=prefix, dir=SHM_DIR) as scratch:
+            yield Path(scratch)
+        return
+    with work_dir(prefix) as work:
+        yield work
 
 
 def encode_and_log(
@@ -309,7 +357,7 @@ def encode_and_log(
     Raises:
         ValueError: If an encoder takes or a stream holds another number of pictures than ``times_ns`` has stamps.
     """
-    with work_dir("insta360-encode-") as work:
+    with _encode_scratch("insta360-encode-") as work:
         videos: list[Path] = [work / f"stream{k}.mp4" for k in range(len(entities))]
         fed: int = encode_videos(batches, videos, width=width, height=height, gop=gop, cq=cq, device=device, codec=av1_codec())
         if fed != times_ns.size:
@@ -358,16 +406,16 @@ class Insta360Config(FrameLimitedConfig):
     """Panorama keyframe interval in frames, about one second."""
     cube: bool = False
     """Also write the cube layer: the six-face cubemap per sampled frameset (RGB remap + AV1 NVENC)."""
-    cube_stride: int = 10
-    """The cube layer samples every this-many framesets, from frameset 0."""
+    cube_stride: int = CUBE_STRIDE
+    """The cube layer samples every this-many framesets, from frameset 0 (default 1: every base frame at the true camera rate)."""
     cube_max_framesets: int | None = None
     """Keep only the first this-many sampled framesets (a sample pack); None keeps all."""
     cube_face_size: int | None = None
     """Face side ``N`` (a multiple of 32); None = ``lens_size * 800 / 1920``."""
     cube_cq: int = 14
     """NVENC constant-quality target of the faces: they feed SfM and splat training, so near visually lossless."""
-    cube_gop: int = 10
-    """Face keyframe interval in sampled framesets."""
+    cube_gop: int = CUBE_GOP
+    """Face keyframe interval in sampled framesets (default 30: ~1 s at 30 Hz)."""
     cube_view: bool = False
     """Also write the cube_view layer: the six faces for viewing, at ``cube_view_stride``, on ``pinhole/video_view``."""
     cube_view_stride: int = 1

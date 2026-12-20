@@ -88,6 +88,6 @@ Recording id `hilti2026__floor_<N>_<YYYY-MM-DD>_run_<k>`, one rig `rig_00` whose
 - `gt`: `world_T_rig` on `/world/rig_00`, `/world/runs/gt/trajectory`, `/world/runs/gt/trail`, `+z` world up,
   gravity-up verification properties, and `eval_start_ns`.
 - `sensor_metadata`: `ImuCalibration`, `ImuTimeShift`, and per-camera `CameraImuTimeOffset`.
-- `cube`: derived 6-face upright pinhole cubemap (`cam_02..cam_07`, `608×608`, 3 Hz / stride 10, AV1 CQ 14 GOP 10,
+- `cube`: derived 6-face upright pinhole cubemap (`cam_02..cam_07`, `608×608`, full 30 Hz camera rate / stride 1, AV1 CQ 14 GOP 30,
   matching `insta360`'s cube layout for `colsfm`) plus projected static masks.
 - `preview`: low-resolution card copy built by `dataforge-preview` for the catalog table view.

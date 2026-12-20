@@ -173,8 +173,27 @@ def _read_static_columns(rrd_path: Path) -> dict[str, list[object]]:
     return out
 
 
+def _video_sample_times(rrd_path: Path, entity: str) -> np.ndarray:
+    """Sorted ``video_time`` stamps (int64 ns) for every non-null ``VideoStream:sample`` row at ``entity``."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    parts: list[np.ndarray] = []
+    for chunk in rrc.RrdReader(rrd_path).stream():
+        if chunk.is_static or str(chunk.entity_path) != entity:
+            continue
+        batch = chunk.to_record_batch()
+        if "VideoStream:sample" not in batch.schema.names:
+            continue
+        valid = pc.is_valid(batch.column("VideoStream:sample"))
+        times = pc.filter(batch.column("video_time").cast(pa.int64()), valid).to_numpy(zero_copy_only=False)
+        if times.size:
+            parts.append(times)
+    return np.sort(np.concatenate(parts)) if parts else np.empty(0, dtype=np.int64)
+
+
 def test_hilti2026_converts_all_four_layers_without_sidecars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Synthetic end-to-end conversion writes base, gt, sensor_metadata, and cube RRDs on CPU with zero sidecars."""
+    """Synthetic end-to-end conversion writes base, gt, sensor_metadata, and full-rate cube RRDs on CPU with zero sidecars."""
     import torch
 
     from dataforge import paths
@@ -202,7 +221,9 @@ def test_hilti2026_converts_all_four_layers_without_sidecars(tmp_path: Path, mon
     monkeypatch.setattr(hilti2026, "encode_frames_to_mp4", fake_encode)
     monkeypatch.setattr(insta360, "av1_nvenc_encodes", lambda: False)
 
-    cfg = Hilti2026Config(root=raw, cube_stride=5, cube_face_size=32, cube_device="cpu")
+    cfg = Hilti2026Config(root=raw, cube_face_size=32, cube_device="cpu")
+    assert cfg.cube_stride == 1
+    assert cfg.cube_gop == 30
     ds = cfg.setup()
     pairs = ds.discover()
     assert len(pairs) == 1
@@ -240,10 +261,16 @@ def test_hilti2026_converts_all_four_layers_without_sidecars(tmp_path: Path, mon
     assert gt_statics["/__properties/gt:measured_world_up_axis"][0][0] == "+z"
     assert gt_statics["/__properties/gt:num_poses"][0][0] == 10
 
-    # Check cube layer contents.
+    # Check cube layer contents: full base camera rate (1:1 frames & timestamps).
     cube_statics = _read_static_columns(targets["cube"])
+    base_times = _video_sample_times(targets["base"], "/world/rig_00/cam_00/pinhole/video")
+    assert base_times.size == 12
     for cam in range(2, 8):
-        assert f"/world/rig_00/cam_{cam:02d}/pinhole/video:VideoStream:codec" in cube_statics
+        entity = f"/world/rig_00/cam_{cam:02d}/pinhole/video"
+        assert f"{entity}:VideoStream:codec" in cube_statics
         assert f"/world/rig_00/cam_{cam:02d}/pinhole/static_mask:SegmentationImage:buffer" in cube_statics
+        face_times = _video_sample_times(targets["cube"], entity)
+        np.testing.assert_array_equal(face_times, base_times)
     assert cube_statics["/__properties/cube:face_size"][0][0] == 32
-    assert cube_statics["/__properties/cube:framesets"][0][0] == 3  # indices 0, 5, 10 of 12
+    assert cube_statics["/__properties/cube:stride"][0][0] == 1
+    assert cube_statics["/__properties/cube:framesets"][0][0] == 12

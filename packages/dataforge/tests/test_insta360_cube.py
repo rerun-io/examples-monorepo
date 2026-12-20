@@ -442,3 +442,20 @@ def test_cameras_from_recording_reads_kb4_lenses(tmp_path: Path) -> None:
     assert cam0.fx == pytest.approx(465.0)
     assert cam0.k == pytest.approx((0.025, -0.01, -0.001, 0.0001))
     np.testing.assert_allclose(lenses.lens1_from_lens0, np.diag([-1.0, 1.0, -1.0]), atol=1e-6)
+
+
+def test_shared_cube_defaults_match_base_camera_rate_for_insta360_and_hilti() -> None:
+    """Both Insta360 and Hilti cube layers default to stride 1 (every base frame) and 1-second GOP."""
+    from dataforge.datasets.hilti2026 import Hilti2026Config
+    from dataforge.datasets.insta360 import CUBE_GOP, CUBE_STRIDE, Insta360Config, cube_indices
+
+    assert CUBE_STRIDE == 1
+    assert CUBE_GOP == 30
+    insta = Insta360Config()
+    hilti = Hilti2026Config()
+    assert insta.cube_stride == 1 and insta.cube_gop == 30
+    assert hilti.cube_stride == 1 and hilti.cube_gop == 30
+    stamps = np.arange(10_000_000_000_000, 10_000_000_000_000 + 37 * 33_333_333, 33_333_333, dtype=np.int64)
+    idx = cube_indices(stamps.size, insta.cube_stride, None)
+    assert idx.size == stamps.size
+    np.testing.assert_array_equal(stamps[idx], stamps)
