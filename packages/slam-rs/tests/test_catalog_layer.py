@@ -306,14 +306,13 @@ def test_the_tool_reads_the_named_catalog_dataset(monkeypatch: pytest.MonkeyPatc
 def test_the_tools_share_one_feed_choice() -> None:
     """replay and catalog-layer read a dataset alike: slam.toml's section where one exists, ``--cameras`` over it."""
     from slam_rs.catalog_feed import FeedOptions
-    from slam_rs.catalog_layer import feed_options
     from slam_rs.config import load_slam_config
 
     settings = load_slam_config()
-    assert feed_options(settings, "dataforge-euroc") == FeedOptions()
-    assert feed_options(settings, "robocap") == FeedOptions(camera_names=settings.robocap.cameras, downscale=settings.robocap.downscale)
-    assert feed_options(settings, "dataforge-arkitscenes").imu_noise == settings.arkitscenes.imu_noise
-    assert feed_options(settings, "dataforge-arkitscenes", ("cam_01",), decode_threads=4) == FeedOptions(
+    assert settings.feed_options("dataforge-euroc") == FeedOptions()
+    assert settings.feed_options("robocap") == FeedOptions(camera_names=settings.robocap.cameras, downscale=settings.robocap.downscale)
+    assert settings.feed_options("dataforge-arkitscenes").imu_noise == settings.arkitscenes.imu_noise
+    assert settings.feed_options("dataforge-arkitscenes", ("cam_01",), decode_threads=4) == FeedOptions(
         camera_names=("cam_01",), downscale=3, decode_threads=4, imu_noise=settings.arkitscenes.imu_noise, imu_time_shift_ns=0, capture_start_time_ns=0
     )
 
@@ -322,10 +321,16 @@ def test_an_insta360_segment_feeds_its_two_lenses() -> None:
     """An Insta360 segment also holds the six cube faces (cam_02-cam_07, at the cube's own rate) once its cube layer is
     registered; fed every video camera, replay found 9,261 of 10,291 framesets incomplete and stopped
     (VID_20261207_152048_00_001, 2026-12-19). slam.toml's ``[[dataset]]`` names the two lenses, ``--cameras`` still wins."""
-    from slam_rs.catalog_layer import feed_options
     from slam_rs.config import load_slam_config
 
     settings = load_slam_config()
-    assert feed_options(settings, "dataforge-insta360").camera_names == ("cam_00", "cam_01")
-    assert feed_options(settings, "dataforge-insta360", ("cam_00",)).camera_names == ("cam_00",)
-    assert feed_options(settings, "dataforge-euroc").camera_names is None
+    assert settings.feed_options("dataforge-insta360").camera_names == ("cam_00", "cam_01")
+    assert settings.feed_options("dataforge-insta360", ("cam_00",)).camera_names == ("cam_00",)
+    assert settings.feed_options("dataforge-euroc").camera_names is None
+
+
+def test_unknown_feed_does_not_silently_select_every_camera() -> None:
+    from slam_rs.config import load_slam_config
+
+    with pytest.raises(ValueError, match="dataforge-insta360-small"):
+        load_slam_config().feed_options("dataforge-insta360-small")

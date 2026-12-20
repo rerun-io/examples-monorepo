@@ -20,9 +20,9 @@ from numpy import ndarray
 from simplecv.rerun_walk_path import ENDPOINTS, TRAIL, segments, send_endpoints, send_trail, walk_colors
 
 from slam_rs import _core
-from slam_rs.catalog_feed import RIG_ENTITY, TIMELINE, CameraCalib, FeedOptions, SegmentFeed
+from slam_rs.catalog_feed import RIG_ENTITY, TIMELINE, CameraCalib, SegmentFeed
 from slam_rs.columns import ColumnLog
-from slam_rs.config import ARKITSCENES_DATASET, SlamConfig, config_text_sha256
+from slam_rs.config import config_text_sha256
 from slam_rs.follow_frame import follow_entity, follow_yaw, yaw_quaternion_xyzw
 from slam_rs.gba_log import GBA_RIG_ENTITY
 from slam_rs.tracking import Lockstep, SegmentRun, drive
@@ -50,38 +50,6 @@ class LayerRun:
     stage: VioStage | None
     """The estimator stage and its logger (stage times, keypoint counts, the bootstrap); None with ``poses`` detail."""
 
-
-
-def feed_options(settings: SlamConfig, dataset_name: str, cameras: tuple[str, ...] | None = None, decode_threads: int = 1) -> FeedOptions:
-    """How the tools read one dataset's segments: slam.toml's section where the segments leave choices open (RoboCap's
-    four of six cameras; ARKitScenes' camera and IMU model; a ``[[dataset]]``'s cameras, Insta360's two lenses), and
-    ``cameras`` (``--cameras``) over its camera choice.
-
-    Args:
-        settings: Runtime settings.
-        dataset_name: The slam.toml dataset (``robocap`` for RoboCap sessions).
-        cameras: Cameras by ``name`` static or ``cam_NN`` id, in feed order; None keeps the dataset's choice.
-        decode_threads: PyAV decoder threads per camera stream.
-
-    Returns:
-        The feed options.
-    """
-    options: FeedOptions = FeedOptions(decode_threads=decode_threads)
-    if dataset_name == "robocap":
-        options = dataclasses.replace(options, camera_names=settings.robocap.cameras, downscale=settings.robocap.downscale)
-    elif dataset_name == ARKITSCENES_DATASET:
-        arkit = settings.arkitscenes
-        options = dataclasses.replace(
-            options,
-            camera_names=arkit.cameras,
-            downscale=arkit.downscale,
-            imu_noise=arkit.imu_noise,
-            imu_time_shift_ns=arkit.imu_time_shift_ns,
-            capture_start_time_ns=arkit.capture_start_time_ns,
-        )
-    else:
-        options = dataclasses.replace(options, camera_names=settings.dataset_cameras(dataset_name))
-    return options if cameras is None else dataclasses.replace(options, camera_names=cameras)
 
 def track_layer(
     rec: rr.RecordingStream,

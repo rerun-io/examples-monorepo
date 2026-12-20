@@ -36,6 +36,7 @@ from slam_rs.catalog_calibration import (
     scale_principal_point,
 )
 from slam_rs.catalog_timing import ImuStream, _frame_nearest_anchor, match_framesets, pair_accel_onto_gyro
+from slam_rs.config import FeedOptions
 from slam_rs.frame_masks import FrameMasks, MaskCursor
 from slam_rs.prefetch import prefetch
 from slam_rs.rig import IMU_ENTITY, RIG_ENTITY, TIMELINE, WORLD_ENTITY
@@ -143,36 +144,6 @@ def resolve_catalog_segments(sources: Sequence[CatalogSegment], require_ground_t
 
 
 SegmentSource: TypeAlias = LocalSegment | CatalogSegment
-
-
-@dataclass(slots=True, frozen=True)
-class FeedOptions:
-    """Caller replay choices (never dataset properties)."""
-
-    camera_names: tuple[str, ...] | None = None
-    """Cameras by ``name`` static or ``cam_NN`` id; None feeds every video camera in rig order."""
-    downscale: int = 1
-    """Integer factor applied to decoded frames and intrinsics."""
-    decode_threads: int = 1
-    """PyAV decoder threads per camera stream (1 is single-threaded reference)."""
-    rig: str | None = None
-    """Disambiguating ``rig_NN`` when multiple VIO rigs exist."""
-    imu: str | None = None
-    """Disambiguating ``imu_NN`` when a rig has multiple IMUs."""
-    imu_noise: tuple[float, float, float, float] | None = None
-    """For a segment that states no noise model: gyro and accel noise densities, gyro and accel bias random walks. The
-    segment's own values win, field by field (the Rust reader's ``--imu-noise``)."""
-    imu_time_shift_ns: int | None = None
-    """For a segment that states no applied IMU time shift. The segment's own value wins."""
-    capture_start_time_ns: int | None = None
-    """For a segment that states no ``capture:start_time_ns``, the capture start on its ``video_time`` clock (0 when
-    ``video_time`` counts from the start). The segment's own value wins."""
-
-    def __post_init__(self) -> None:
-        if self.downscale < 1:
-            raise ValueError(f"downscale must be at least 1; got {self.downscale}")
-        if self.decode_threads < 1:
-            raise ValueError(f"decode_threads must be at least 1; got {self.decode_threads}")
 
 
 DEFAULT_OPTIONS: FeedOptions = FeedOptions()

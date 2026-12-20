@@ -49,4 +49,4 @@ def test_arkitscenes_reads_with_its_own_section() -> None:
     assert settings.arkitscenes.imu_time_shift_ns == 0
     assert settings.arkitscenes.capture_start_time_ns == 0
     assert ARKITSCENES_DATASET not in {dataset.name for dataset in settings.datasets}, "the mono config is no gate config"
-    _core.VioConfig.from_json(settings.dataset_config_text(ARKITSCENES_DATASET, "fast"))
+    _core.VioConfig.from_json(settings.vio_config_text(ARKITSCENES_DATASET, "fast"))

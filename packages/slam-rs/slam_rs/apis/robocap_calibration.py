@@ -14,7 +14,7 @@ from pathlib import Path
 from rerun.catalog import CatalogClient
 
 from slam_rs import _core
-from slam_rs.catalog_feed import CatalogSegment, FeedOptions, open_segment
+from slam_rs.catalog_feed import CatalogSegment, open_segment
 from slam_rs.config import SlamConfig, load_slam_config
 
 ROBOCAP_CALIBRATION_DIR: Path = Path("configs/robocap")
@@ -69,7 +69,7 @@ def catalog_calibrations(settings: SlamConfig, catalog: str, dataset: str) -> di
     """
 
     def documents() -> Iterator[tuple[str, str]]:
-        options = FeedOptions(camera_names=settings.robocap.cameras, downscale=settings.robocap.downscale)
+        options = settings.feed_options("robocap")
         for segment_id in sorted(CatalogClient(catalog).get_dataset(dataset).segment_ids()):
             cap_serial(segment_id)
             with open_segment(CatalogSegment(catalog, dataset, segment_id), options=options) as feed:

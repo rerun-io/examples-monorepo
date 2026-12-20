@@ -26,7 +26,7 @@ from slam_rs.catalog_feed import (
     SegmentSource,
     open_segment,
 )
-from slam_rs.catalog_layer import LayerDetail, LayerRun, feed_options, track_layer
+from slam_rs.catalog_layer import LayerDetail, LayerRun, track_layer
 from slam_rs.config import SlamConfig, load_slam_config, overlay_config_text, segment_dataset
 from slam_rs.reference import SMOKE_SEGMENTS, Benchmarks, ReferenceSegment, load_benchmarks, resolved_flow_config
 from slam_rs.tracking import SegmentRun
@@ -140,7 +140,7 @@ def main(config: Config) -> None:
         vio_config, config_text = resolved_flow_config(settings, listed, profile=config.profile)
     else:
         # RoboCap and ARKitScenes have their own slam.toml sections; any other unknown dataset is refused.
-        config_text = settings.dataset_config_text(dataset_name, profile=config.profile)
+        config_text = settings.vio_config_text(dataset_name, profile=config.profile)
         vio_config = _core.VioConfig.from_json(config_text)
     if config.config_overlay is not None:
         config_text = overlay_config_text(config_text, config.config_overlay)
@@ -175,7 +175,7 @@ def main(config: Config) -> None:
     feed: SegmentFeed
     with open_segment(
         source,
-        options=feed_options(settings, dataset_name, config.cameras, config.decode_threads),
+        options=settings.feed_options(dataset_name, config.cameras, config.decode_threads),
         frame_stride=config.frame_stride,
         window_s=config.window_s,
         decode_device=select_decode_device(config.decode_device),
