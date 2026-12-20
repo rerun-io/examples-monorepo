@@ -25,7 +25,7 @@ IMU: Final[str] = "/world/rig_00/imu_00"
 INTEGRATION_NOISE_DENSITY: Final[float] = 0.001
 """Continuous-time integration noise density passed to COLMAP's RK4 IMU preintegrator (m/s^2 / sqrt(Hz))."""
 
-MAX_CONDITION_NUMBER: Final[float] = 1e10
+MAX_CONDITION_NUMBER: Final[float] = 1e12
 """Maximum covariance condition number tolerated by COLMAP's IMU preintegrator before dropping an edge."""
 
 MAX_IMU_GAP_S: Final[float] = 5.0
@@ -174,6 +174,12 @@ class ImuEdge:
     """Extracted preintegrated delta, Jacobian, and covariance fed to Ceres."""
 
 
+def has_usable_sqrt_info(data: inertial.PreintegratedImuData) -> bool:
+    """Whether `data.sqrt_info` is finite and above Eigen's `isZero()` dummy precision."""
+    mat: Float64[ndarray, "15 15"] = np.asarray(data.sqrt_info, dtype=np.float64)
+    return bool(np.all(np.isfinite(mat)) and float(np.max(np.abs(mat))) > 1e-6)
+
+
 def preintegrate_rig_frames(track: ImuTrack, frame_ns: dict[int, int]) -> list[ImuEdge]:
     """Integrate in time order. Each edge owns both the measurements and the live factor data."""
     times: Int64[ndarray, " n"] = track.t_ns
@@ -223,5 +229,8 @@ def preintegrate_rig_frames(track: ImuTrack, frame_ns: dict[int, int]) -> list[I
     for i, start, j, end, _, _ in intervals:
         integrator = inertial.ImuPreintegrator(settings, calib, start, end)
         integrator.integrate(measurements.extract_measurements_in_range(start, end))
-        edges.append(ImuEdge(i, j, integrator, integrator.extract()))
+        data: inertial.PreintegratedImuData = integrator.extract()
+        if not has_usable_sqrt_info(data):
+            continue
+        edges.append(ImuEdge(i, j, integrator, data))
     return edges

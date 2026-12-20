@@ -669,3 +669,28 @@ def test_default_sigmas_are_the_shipped_configs_own(repo_root: Path) -> None:
     assert defaults.reprojection_sigma_px == ba_config.reprojection_error_standard_deviation
     assert ba_config.loss_type == "CAUCHY"
     assert ba_config.loss_function_scale == 1.0
+
+
+def test_pinhole_projection_and_analytic_jacobian_match_colmap(rig_scene: RigScene) -> None:
+    """Direct pinhole projection and its analytic Jacobian must match COLMAP's numeric derivative."""
+    observations = camera_observations(rig_scene.reconstruction, rig_scene.rig_reference)[3]
+    assert observations.camera.model == pycolmap.CameraModelId.PINHOLE
+    cost: RigReprojectionCost = RigReprojectionCost(observations, reprojection_sigma_px=4.0)
+    truth: pycolmap.Rigid3d = rig_scene.truth_vehicle_T_cam[3]
+    quat: Float[ndarray, "4"] = np.asarray(truth.rotation.quat, dtype=np.float64)
+    trans: Float[ndarray, "3"] = np.asarray(truth.translation, dtype=np.float64)
+    points_in_cam: Float[ndarray, "n 3"] = (observations.points_in_vehicle - trans) @ truth.rotation.matrix()
+    expected_proj = observations.camera.img_from_cam(points_in_cam)
+    assert expected_proj is not None
+    np.testing.assert_allclose(cost._project(points_in_cam), expected_proj, atol=1e-12, rtol=0)
+    analytic: Float[ndarray, "n 2 3"] = cost._projection_jacobian(points_in_cam)
+    step: float = 1e-6
+    for axis in range(3):
+        delta: Float[ndarray, "n 3"] = np.zeros_like(points_in_cam)
+        delta[:, axis] = step
+        plus_proj = observations.camera.img_from_cam(points_in_cam + delta)
+        minus_proj = observations.camera.img_from_cam(points_in_cam - delta)
+        assert plus_proj is not None and minus_proj is not None
+        numeric = (plus_proj - minus_proj) / (2.0 * step)
+        np.testing.assert_allclose(analytic[:, :, axis], numeric, rtol=1e-6, atol=1e-6)
+    assert cost.finite_observations(quat, trans).all()

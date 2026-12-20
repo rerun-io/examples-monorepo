@@ -33,6 +33,7 @@ from typing import TypeAlias
 
 import numpy as np
 import pycolmap
+from _colsfm_bulk import observation_arrays  # pyrefly: ignore[missing-import]
 from jaxtyping import Float64, Int64
 from numpy import ndarray
 
@@ -190,20 +191,16 @@ def build_observation_index(reconstruction: pycolmap.Reconstruction) -> Observat
     images_by_camera: dict[int, list[ImageObservationIndex]] = {}
     for image_id in sorted(reconstruction.images):
         image: pycolmap.Image = reconstruction.image(image_id)
-        point3D_ids: list[int] = []
-        observed: list[Vector3] = []
-        for point2D in image.points2D:
-            if not point2D.has_point3D():
-                continue
-            point3D_ids.append(int(point2D.point3D_id))
-            observed.append(point2D.xy)
-        if not point3D_ids:
+        if image.num_points3D == 0:
+            continue
+        observed_px, point3D_ids = observation_arrays(image)
+        if len(point3D_ids) == 0:
             continue
         images_by_camera.setdefault(image.camera_id, []).append(
             ImageObservationIndex(
                 frame_id=image.frame_id,
-                rows=np.searchsorted(sorted_ids, np.asarray(point3D_ids, dtype=np.int64)).astype(np.int64),
-                observed_px=np.asarray(observed, dtype=np.float64),
+                rows=np.searchsorted(sorted_ids, point3D_ids).astype(np.int64, copy=False),
+                observed_px=np.asarray(observed_px, dtype=np.float64),
             )
         )
     return ObservationIndex(

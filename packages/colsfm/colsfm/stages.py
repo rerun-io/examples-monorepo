@@ -50,7 +50,12 @@ from colsfm.frames import colour_points
 from colsfm.frames_meta import FRAMES_META_NAME, FramesMeta, RigFrame, read_frames_meta, write_frames_meta
 from colsfm.geometry import TumPose
 from colsfm.imu import ImuTrack
-from colsfm.keyframe_selection import KeyframeSelection, apply_selection, select_keyframes
+from colsfm.keyframe_selection import (
+    DEFAULT_MAX_SHARED_CENTRE_RIG_FRAMES,
+    KeyframeSelection,
+    apply_selection,
+    select_keyframes,
+)
 from colsfm.loop_closure import (
     LoopClosureConfig,
     LoopClosureDiagnostics,
@@ -253,6 +258,8 @@ def run_keyframe_selection_stage(options: SelectionOptions) -> KeyframeSelection
         min_inter_frame_distance_m=config.keyframe_selection.min_inter_frame_distance_m,
         min_inter_frame_rotation_degrees=config.keyframe_selection.min_inter_frame_rotation_degrees,
         sample_sync_threshold_microseconds=config.keyframe_selection.sample_sync_threshold_microseconds,
+        max_inter_frame_seconds=2.0 if config.keyframe_selection.min_inter_frame_distance_m > 0.0 else None,
+        max_shared_centre_rig_frames=DEFAULT_MAX_SHARED_CENTRE_RIG_FRAMES if config.keyframe_selection.min_inter_frame_distance_m > 0.0 else None,
     )
     selected: FramesMeta = apply_selection(frames_meta, selection)
     if not selected.keyframes:
@@ -726,7 +733,13 @@ class ExportStageResult:
 
 
 def run_export_stage(
-    options: PipelineOptions, input_meta: FramesMeta, mapped_meta: FramesMeta, mapping: MappingResult, frames: FrameSource
+    options: PipelineOptions,
+    input_meta: FramesMeta,
+    mapped_meta: FramesMeta,
+    mapping: MappingResult,
+    frames: FrameSource,
+    *,
+    estimate_scale: bool = True,
 ) -> ExportStageResult:
     """Colour the points and write `sparse/`, `kpmap/` and `output_poses/`.
 
@@ -750,7 +763,9 @@ def run_export_stage(
     optimised: FramesMeta = mapped_meta.with_camera_to_world(optimised_camera_poses(mapping.reconstruction), "ALIGNMENT")
     registered: set[int] = {int(image_id) for image_id, image in mapping.reconstruction.images.items() if image.has_pose}
     every_frame: FramesMeta = every_frame_meta(input_meta, optimised, registered)
-    alignment: PriorAlignment | None = align_reconstruction(mapping.reconstruction, input_meta) if options.align_to_prior else None
+    alignment: PriorAlignment | None = (
+        align_reconstruction(mapping.reconstruction, input_meta, estimate_scale=estimate_scale) if options.align_to_prior else None
+    )
     transform: pycolmap.Sim3d | None = alignment.sim3d() if alignment is not None else None
     # Align vehicle poses separately because a similarity scales offsets but calibration stays metric.
     written: list[Path] = write_pose_files(options.output_dir, every_frame, alignment=transform)

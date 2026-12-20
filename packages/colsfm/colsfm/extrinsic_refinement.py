@@ -384,24 +384,32 @@ def refine_extrinsics(
         )
         # `solve_extrinsics` raises on an unusable solve, so only accepted extrinsics are applied.
         apply_extrinsics(reconstruction, rig_reference, refined)
-        solve: BundleAdjustmentSolve = solve_bundle_adjustment(
-            reconstruction, ba_options, gauge_frame_id, None, observation_manager, mapping_config.depth_threshold
-        )
-        # The new extrinsics can move an observation past a pole, so the boundary's pre-solve guard can remove some too.
-        if solve.num_removed:
-            observation_index = build_observation_index(reconstruction)
-            pair_counts = co_observed_camera_pairs(reconstruction)
         after: dict[int, pycolmap.Rigid3d] = rig_reference.vehicle_T_cam_by_camera_params_id(reconstruction)
         translation_mm, rotation_deg = extrinsic_deltas(before, after)
+        step_converged: bool = translation_mm < resolved.translation_tolerance_mm and rotation_deg < resolved.rotation_tolerance_deg
+        ba_seconds: float = 0.0
+        num_diverged: int = 0
+        num_past_pole: int = 0
+        if not step_converged:
+            solve: BundleAdjustmentSolve = solve_bundle_adjustment(
+                reconstruction, ba_options, gauge_frame_id, None, observation_manager, mapping_config.depth_threshold
+            )
+            ba_seconds = solve.seconds
+            num_diverged = solve.num_diverged
+            num_past_pole = solve.num_past_pole
+            # The new extrinsics can move an observation past a pole, so the boundary's pre-solve guard can remove some too.
+            if solve.num_removed:
+                observation_index = build_observation_index(reconstruction)
+                pair_counts = co_observed_camera_pairs(reconstruction)
         rounds.append(
             ExtrinsicRefinementRound(
                 round_index=round_index,
                 solve=stats,
                 max_translation_change_mm=translation_mm,
                 max_rotation_change_deg=rotation_deg,
-                bundle_adjustment_seconds=solve.seconds,
-                num_diverged=solve.num_diverged,
-                num_past_pole=solve.num_past_pole,
+                bundle_adjustment_seconds=ba_seconds,
+                num_diverged=num_diverged,
+                num_past_pole=num_past_pole,
                 mean_reprojection_error_px=reconstruction.compute_mean_reprojection_error(),
                 seconds=time.perf_counter() - round_started,
             )
@@ -419,7 +427,7 @@ def refine_extrinsics(
                 f"BA removed {latest.num_diverged} diverged and {latest.num_past_pole} past the pole, "
                 f"{latest.seconds:.2f}s"
             )
-        if translation_mm < resolved.translation_tolerance_mm and rotation_deg < resolved.rotation_tolerance_deg:
+        if step_converged:
             converged = True
             break
 

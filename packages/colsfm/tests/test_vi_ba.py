@@ -93,6 +93,53 @@ def test_joint_solve(camera_reference: bool, model: str, count: int) -> None:
     np.testing.assert_allclose(report.accel_bias, BA, atol=0.022)
 
 
+def test_monocular_scale_warm_start_and_subsampling_recover_metric_scale() -> None:
+    """Shared-centre rigs recover large initial scale error (1.20x) and stay accurate under track subsampling."""
+    track, truth = motion()
+    rng = np.random.default_rng(19)
+    rec = c.Reconstruction()
+    rig = c.Rig(rig_id=1)
+    cam = c.Camera.create_from_model_name(1, "PINHOLE", 350, 640, 480)
+    mount = c.Rigid3d(c.Rotation3d(np.array([0.0, 0.0, 0.0, 1.0])), np.array([0.12, 0.02, 0.0]))
+    ref = RigReference(1, mount)
+    rig.add_ref_sensor(camera_sensor_id(1))
+    rec.add_camera(cam)
+    rec.add_rig(rig)
+    xyz = rng.uniform([-1, -0.6, 4], [1, 0.6, 6], (80, 3))
+    tracks = [c.Track() for _ in xyz]
+    for i, pose in truth.items():
+        frame = c.Frame(frame_id=i, rig_id=1, rig_from_world=(pose * ref.vehicle_T_reference).inverse())
+        k = i + 1
+        frame.add_data_id(c.data_t(camera_sensor_id(1), k))
+        uv = cam.img_from_cam((pose * mount).inverse() * xyz)
+        assert uv is not None
+        rec.add_frame(frame)
+        rec.register_frame(i)
+        image = c.Image(name=str(k), camera_id=1, image_id=k, keypoints=uv + rng.normal(0, 0.15, uv.shape))
+        image.frame_id = i
+        rec.add_image(image)
+        for j, point in enumerate(tracks):
+            point.add_element(k, j)
+    for point, obs in zip(xyz, tracks, strict=True):
+        rec.add_point3D(point, obs)
+
+    # Corrupt visual reconstruction scale by +20% (like drifted monocular VIO prior).
+    rec.transform(c.Sim3d(1.20, c.Rotation3d(), np.zeros(3)))
+    stamps = {i: i * 200_000_000 for i in truth}
+    report = refine_visual_inertial(rec, ref, track, stamps, depth_threshold=300.0, subsample_threshold_points=40)
+    assert report is not None and report.termination == "CONVERGENCE"
+    from colsfm.rigid_fit import align_rigid
+
+    poses = ref.world_T_vehicle_by_frame_id(rec)
+    fids = sorted(truth)
+    est = np.asarray([poses[i].translation for i in fids], dtype=np.float64)
+    gt = np.asarray([truth[i].translation for i in fids], dtype=np.float64)
+    fit = align_rigid(est, gt, estimate_scale=False)
+    assert fit.rmse_meters < 0.02
+    assert abs(fit.would_be_scale - 1.0) < 0.015
+    assert rec.compute_mean_reprojection_error() < 0.5
+
+
 def test_vi_ba_solver_options_selects_sparse_schur_above_1000_frames() -> None:
     """VI-BA explicitly uses SPARSE_SCHUR + TRADITIONAL_DOGLEG even past COLMAP's 1,000-image iterative fallback."""
     import pyceres
@@ -221,3 +268,98 @@ def test_resolve_run_rejects_imu_on_before_creating_workspace(tmp_path: Path) ->
     with pytest.raises(ValueError, match="unavailable: not a catalog input"):
         resolve_run(options)
     assert not output_dir.exists()
+
+
+def test_shared_centre_pinhole_rig_refines_principal_point_and_focal_with_subsampling() -> None:
+    """Shared-centre >=4-camera pinhole rigs recover perturbed (fx, cx) and keep unselected points clean."""
+    from scipy.spatial.transform import Rotation
+
+    track, truth = motion()
+    rng = np.random.default_rng(77)
+    rec = c.Reconstruction()
+    rig = c.Rig(rig_id=1)
+    yaws_deg: list[float] = [0.0, 90.0, 180.0, 270.0]
+    true_cams = [c.Camera.create_from_model_name(k + 1, "PINHOLE", 350.0, 640, 480) for k in range(4)]
+    perturbed_cams = [c.Camera.create_from_model_name(k + 1, "PINHOLE", 350.0, 640, 480) for k in range(4)]
+    perturbed_cams[0].params = [356.0, 350.0, 324.0, 240.0]
+    perturbed_cams[2].params = [345.0, 350.0, 316.0, 242.0]
+    origin = np.array([0.05, 0.01, 0.0], dtype=np.float64)
+    mounts = [
+        c.Rigid3d(c.Rotation3d(Rotation.from_euler("y", yaw, degrees=True).as_quat()), origin.copy())
+        for yaw in yaws_deg
+    ]
+    ref = RigReference(1, mounts[0])
+    rig.add_ref_sensor(camera_sensor_id(1))
+    for cam, mount in zip(perturbed_cams, mounts, strict=True):
+        rec.add_camera(cam)
+        if cam.camera_id != 1:
+            rig.add_sensor(camera_sensor_id(cam.camera_id), mount.inverse() * ref.vehicle_T_reference)
+    rec.add_rig(rig)
+
+    # Create 3D points surrounding the rig on all 4 sides.
+    pts_list: list[np.ndarray] = []
+    for yaw in yaws_deg:
+        r_mat = Rotation.from_euler("y", yaw, degrees=True).as_matrix()
+        local = rng.uniform([-1.5, -0.8, 3.5], [1.5, 0.8, 6.0], (30, 3))
+        pts_list.append(local @ r_mat.T)
+    xyz = np.vstack(pts_list)
+    tracks = [c.Track() for _ in xyz]
+
+    for i, pose in truth.items():
+        frame = c.Frame(frame_id=i, rig_id=1, rig_from_world=(pose * ref.vehicle_T_reference).inverse())
+        images: list[c.Image] = []
+        for tcam, mount in zip(true_cams, mounts, strict=True):
+            img_id = i * 4 + tcam.camera_id
+            frame.add_data_id(c.data_t(camera_sensor_id(tcam.camera_id), img_id))
+            cam_pts = (pose * mount).inverse() * xyz
+            in_front = cam_pts[:, 2] > 0.5
+            uv_all = tcam.img_from_cam(cam_pts[in_front])
+            assert uv_all is not None
+            in_img = (uv_all[:, 0] >= 10) & (uv_all[:, 0] <= 630) & (uv_all[:, 1] >= 10) & (uv_all[:, 1] <= 470)
+            pt_indices = np.flatnonzero(in_front)[in_img]
+            kps = uv_all[in_img] + rng.normal(0.0, 0.1, (int(np.sum(in_img)), 2))
+            img = c.Image(name=str(img_id), camera_id=tcam.camera_id, image_id=img_id, keypoints=kps)
+            img.frame_id = i
+            images.append(img)
+            for kp_idx, pt_idx in enumerate(pt_indices.tolist()):
+                tracks[pt_idx].add_element(img_id, kp_idx)
+        rec.add_frame(frame)
+        rec.register_frame(i)
+        for img in images:
+            rec.add_image(img)
+    for pt, tr in zip(xyz, tracks, strict=True):
+        if tr.length() >= 2:
+            rec.add_point3D(pt, tr)
+
+    # Perturb global scale by +15% to exercise both warm-start and unselected-point rigid sync.
+    rec.transform(c.Sim3d(1.15, c.Rotation3d(), np.zeros(3)))
+    stamps = {i: i * 200_000_000 for i in truth}
+    report = refine_visual_inertial(rec, ref, track, stamps, depth_threshold=300.0, subsample_threshold_points=40)
+    assert report is not None and report.termination == "CONVERGENCE"
+    # Perturbed cx/fx should move strongly back toward truth (350, 320), and all points stay clean.
+    assert abs(float(rec.camera(1).params[2]) - 320.0) < 1.5
+    assert abs(float(rec.camera(1).params[0]) - 350.0) < 2.0
+    assert rec.compute_mean_reprojection_error() < 1.0
+    # Shared-centre translations must remain zero.
+    for _sensor, pose in rec.rig(1).non_ref_sensors.items():
+        assert pose is not None
+        np.testing.assert_allclose(pose.translation, np.zeros(3), atol=1e-9)
+
+
+def test_has_usable_sqrt_info_rejects_near_zero_and_non_finite() -> None:
+    """Guard rejects matrices Eigen's `isZero()` would reject as well as NaN/Inf."""
+    import pycolmap.inertial as inertial
+
+    from colsfm.imu import has_usable_sqrt_info
+
+    data = inertial.PreintegratedImuData()
+    data.sqrt_info = np.zeros((15, 15), dtype=np.float64)
+    assert not has_usable_sqrt_info(data)
+    data.sqrt_info = np.full((15, 15), 1e-13, dtype=np.float64)
+    assert not has_usable_sqrt_info(data)
+    data.sqrt_info = np.eye(15, dtype=np.float64)
+    assert has_usable_sqrt_info(data)
+    bad = np.eye(15, dtype=np.float64)
+    bad[0, 0] = np.nan
+    data.sqrt_info = bad
+    assert not has_usable_sqrt_info(data)

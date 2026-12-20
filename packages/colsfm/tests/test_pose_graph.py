@@ -645,3 +645,25 @@ def test_an_unusable_solve_raises_instead_of_returning_its_poses() -> None:
     )
     with pytest.raises(SolverFailure, match="pose graph"):
         solve_pose_graph(loop.odometry, [*edges, poisoned])
+
+
+def test_solve_pose_graph_rejects_isolated_outlier_loop_edge() -> None:
+    """A grossly inconsistent outlier loop edge is dropped via the robust Cauchy pass without corrupting the trajectory."""
+    loop: SquareLoop = make_square_loop(n_nodes=40)
+    edges: list[PoseGraphEdge] = sequential_edges(loop.odometry, connected_keyframe_num=1)
+    # Add 5 consistent true loops plus 1 grossly wrong outlier loop (10 m off).
+    for idx in range(5):
+        edges.append(truth_loop_edge(loop, source=39 - idx, target=idx, information=np.eye(6)))
+    outlier = PoseGraphEdge(
+        source=20,
+        target=5,
+        source_T_target=pycolmap.Rigid3d(pycolmap.Rotation3d(), np.array([10.0, -8.0, 4.0])),
+        information=np.eye(6),
+        kind="loop",
+    )
+    clean = solve_pose_graph(loop.odometry, edges)
+    with_outlier = solve_pose_graph(loop.odometry, [*edges, outlier])
+    clean_err = position_errors(clean.world_T_rig, loop.truth).max()
+    outlier_err = position_errors(with_outlier.world_T_rig, loop.truth).max()
+    assert outlier_err < clean_err + 0.05
+    assert with_outlier.edge_residual_norms[-1] > 5.0

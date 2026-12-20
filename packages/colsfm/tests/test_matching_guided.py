@@ -58,6 +58,8 @@ def test_anchor_partition() -> None:
     }
     pairs = [(9, 0), (0, 2), (3, 1), (2, 8)]
     assert select_revisit_anchors([], frames, rig_stride=2, min_per_camera_pair=0) == ([], [])
+    assert select_revisit_anchors(pairs, frames, rig_stride=0, min_per_camera_pair=0) == ([], pairs)
+    assert select_revisit_anchors(pairs, frames) == ([], pairs)
     assert select_revisit_anchors(pairs, frames, rig_stride=1, min_per_camera_pair=0) == (pairs, [])
     assert select_revisit_anchors(pairs, frames, rig_stride=2, min_per_camera_pair=0) == (pairs[:2], pairs[2:])
 

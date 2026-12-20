@@ -44,8 +44,8 @@ from colsfm.tensorrt_runtime import ShapeProfile, resolve_engine
 from colsfm.verification import ChunkedVerifier, PairToVerify
 
 ROLL_THRESHOLD_DEG: Final[float] = 30.0
-ANCHOR_RIG_STRIDE: Final[int] = 6
-ANCHOR_MIN_PER_CAMERA_PAIR: Final[int] = 12
+ANCHOR_RIG_STRIDE: Final[int] = 0
+ANCHOR_MIN_PER_CAMERA_PAIR: Final[int] = 0
 HIGH_ROLL_TOP_K: Final[int] = RACO_BATCHED_LIGHTGLUE_TOP_K
 EPIPOLAR_TOLERANCE_DEG: Final[float] = 5.0
 MNN_RATIO: Final[float] = 0.92
@@ -109,7 +109,9 @@ def select_revisit_anchors(
     min_per_camera_pair: int = ANCHOR_MIN_PER_CAMERA_PAIR,
 ) -> tuple[list[ImagePair], list[ImagePair]]:
     """Pick one overlapping view per rig-time cell, then cover underrepresented camera pairs."""
-    if not pairs or rig_stride <= 1:
+    if not pairs or rig_stride <= 0:
+        return [], list(pairs)
+    if rig_stride == 1:
         return list(pairs), []
     indices: dict[int, int] = {ts: idx for idx, ts in enumerate(sorted({f.timestamp_microseconds for f in keyframes.values()}))}
     best: dict[tuple[int, int], tuple[float, ImagePair]] = {}

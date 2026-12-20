@@ -420,3 +420,14 @@ def test_a_caspar_plan_that_cannot_free_the_rig_refuses_a_free_rig_request(isaac
     assert plan.capability.refines_sensor_from_rig is False
     with pytest.raises(ValueError, match="sensor_from_rig"):
         bundle_adjustment_options(isaac_config.vision_mapping.bundle_adjustment, quiet_options(ba_plan=plan, optimize_extrinsics=True))
+
+
+def test_intermediate_caspar_rounds_cap_iterations_while_final_round_keeps_full_budget() -> None:
+    """Intermediate loose-gate CASPAR rounds cap iterations unless user overrides exist; final round stays full."""
+    from colsfm.mapping import CASPAR_INTERMEDIATE_ROUND_ITER_MAX, _round_caspar_iter_max
+
+    assert _round_caspar_iter_max(0, 5, 100, is_caspar=True, has_user_overrides=False) == CASPAR_INTERMEDIATE_ROUND_ITER_MAX
+    assert _round_caspar_iter_max(3, 5, 100, is_caspar=True, has_user_overrides=False) == CASPAR_INTERMEDIATE_ROUND_ITER_MAX
+    assert _round_caspar_iter_max(4, 5, 100, is_caspar=True, has_user_overrides=False) == 100
+    assert _round_caspar_iter_max(0, 5, 100, is_caspar=True, has_user_overrides=True) == 100
+    assert _round_caspar_iter_max(0, 1, 100, is_caspar=True, has_user_overrides=False) == 100

@@ -54,3 +54,14 @@ def test_a_missing_graph_names_the_model_dir_and_the_tasks_that_create_it() -> N
     assert MODEL_DIR_ENV in message
     for task in ("colsfm-raco-export", "colsfm-download-flexglue", "colsfm-flexglue-fp8"):
         assert f"pixi run -e colsfm {task}" in message
+
+
+def test_raco_export_defaults_to_bypass_ranker() -> None:
+    """RaCo-ALIKED defaults to RankerMode.bypass and distinct bypass graph filenames."""
+    from lightglue_dynamo.config import RankerMode
+
+    from colsfm.raco_export import ExportConfig
+
+    assert ExportConfig().ranker_mode is RankerMode.bypass
+    assert "bypass" in RACO_ONNX_PATH.name
+    assert "bypass" in RACO_DYNAMIC_ONNX_PATH.name
