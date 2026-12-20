@@ -71,3 +71,59 @@ def test_max_inter_frame_seconds_bridges_stationary_holds(galileo_input: FramesM
     assert len(bridged.kept_synced_sample_ids) >= 3
 
 
+def test_adaptive_shared_centre_budget_thins_long_360_walks_only(galileo_input: FramesMeta) -> None:
+    """Adaptive 360 rig budget leaves multi-baseline rigs untouched and thins long shared-centre >=4-cam walks."""
+    from dataclasses import replace
+
+    import numpy as np
+    import pycolmap
+
+    # Multi-baseline rig (Galileo): unaffected even when cap is below its count.
+    galileo_capped = select_keyframes(
+        galileo_input,
+        min_inter_frame_distance_m=0.02,
+        min_inter_frame_rotation_degrees=5.0,
+        max_shared_centre_rig_frames=3,
+    )
+    galileo_plain = select_keyframes(
+        galileo_input, min_inter_frame_distance_m=0.02, min_inter_frame_rotation_degrees=5.0
+    )
+    assert galileo_capped.kept_keyframe_ids == galileo_plain.kept_keyframe_ids
+
+    # Shared-centre 4-camera rig over a 25 m walk (250 rigs at 0.1 m spacing).
+    base_cams = list(galileo_input.cameras.values())[:4]
+    shared_cams = {
+        idx: replace(cam, camera_params_id=idx, vehicle_T_cam=pycolmap.Rigid3d(cam.vehicle_T_cam.rotation, np.zeros(3)))
+        for idx, cam in enumerate(base_cams)
+    }
+    base_kf = galileo_input.keyframes[0]
+    kfs = []
+    kid = 1
+    for step in range(250):
+        pos = np.array([0.1 * step, 0.0, 0.0], dtype=np.float64)
+        for cam_id, cam in shared_cams.items():
+            w_T_c = pycolmap.Rigid3d(pycolmap.Rotation3d(), pos) * cam.vehicle_T_cam
+            kfs.append(
+                replace(
+                    base_kf,
+                    keyframe_id=kid,
+                    camera_params_id=cam_id,
+                    timestamp_microseconds=step * 100_000,
+                    synced_sample_id=step + 1,
+                    world_T_cam=w_T_c,
+                )
+            )
+            kid += 1
+    shared_meta = replace(galileo_input, cameras=shared_cams, keyframes=tuple(kfs))
+    # Within budget (300 >= 250): exact same count as plain selection.
+    within = select_keyframes(
+        shared_meta, min_inter_frame_distance_m=0.1, min_inter_frame_rotation_degrees=15.0, max_shared_centre_rig_frames=300
+    )
+    assert len(within.kept_synced_sample_ids) == 250
+    # Over budget (cap 50): adaptively thins down to <= 50 rig frames.
+    thinned = select_keyframes(
+        shared_meta, min_inter_frame_distance_m=0.1, min_inter_frame_rotation_degrees=15.0, max_shared_centre_rig_frames=50
+    )
+    assert 35 <= len(thinned.kept_synced_sample_ids) <= 50
+
+

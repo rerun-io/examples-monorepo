@@ -32,6 +32,30 @@ from colsfm.geometry import relative_rotation_degrees
 DEFAULT_SAMPLE_SYNC_THRESHOLD_MICROSECONDS: Final[int] = 100
 """The isaac demo's `--sample_sync_threshold_microseconds` (the gflag default is 50)."""
 
+SHARED_CENTRE_MIN_CAMERAS: Final[int] = 4
+"""Minimum cameras for a multi-face shared-centre rig (e.g. 6-face 360 cube)."""
+
+SHARED_CENTRE_TOLERANCE_M: Final[float] = 0.01
+"""Maximum offset (m) between camera centres for a rig to count as shared-centre."""
+
+DEFAULT_MAX_SHARED_CENTRE_RIG_FRAMES: Final[int] = 350
+"""Target rig-frame budget when adaptively spacing long captures on shared-centre 360 rigs."""
+
+ADAPTIVE_SHARED_CENTRE_ROTATION_DEG: Final[float] = 60.0
+"""Minimum rotation gate (deg) used when adaptively thinning a long 360 rig capture (pure turns give zero parallax)."""
+
+ADAPTIVE_SHARED_CENTRE_MAX_DISTANCE_M: Final[float] = 0.85
+"""Upper cap (m) on adaptive keyframe displacement so consecutive 360 keyframes preserve multi-view overlap."""
+
+
+def is_shared_centre_multi_camera(frames_meta: FramesMeta) -> bool:
+    """Whether `frames_meta` describes a shared-centre multi-camera rig (e.g. 360 cube)."""
+    if len(frames_meta.cameras) < SHARED_CENTRE_MIN_CAMERAS:
+        return False
+    centres: list[np.ndarray] = [np.asarray(cam.vehicle_T_cam.translation, dtype=np.float64) for cam in frames_meta.cameras.values()]
+    origin: np.ndarray = centres[0]
+    return all(float(np.linalg.norm(c - origin)) <= SHARED_CENTRE_TOLERANCE_M for c in centres[1:])
+
 
 @dataclass(frozen=True, slots=True)
 class SyncedSamples:
@@ -104,6 +128,32 @@ def synchronise_samples(
     )
 
 
+def _greedy_select_sample_ids(
+    ordered_samples: list[tuple[int, pycolmap.Rigid3d, int]],
+    min_distance_m: float,
+    min_rotation_deg: float,
+    max_gap_us: int | None,
+) -> list[int]:
+    """Run the greedy distance/rotation/time walk over precomputed `(sample_id, world_T_vehicle, timestamp_us)`."""
+    kept_sample_ids: list[int] = []
+    last_kept_pose: pycolmap.Rigid3d | None = None
+    last_kept_us: int = 0
+    for synced_sample_id, world_T_vehicle, timestamp_us in ordered_samples:
+        if last_kept_pose is None:
+            kept_sample_ids.append(synced_sample_id)
+            last_kept_pose = world_T_vehicle
+            last_kept_us = timestamp_us
+            continue
+        displacement_m: float = float(np.linalg.norm(world_T_vehicle.translation - last_kept_pose.translation))
+        rotation_degrees: float = relative_rotation_degrees(last_kept_pose, world_T_vehicle)
+        time_gap_hit: bool = max_gap_us is not None and (timestamp_us - last_kept_us) >= max_gap_us
+        if displacement_m >= min_distance_m or rotation_degrees >= min_rotation_deg or time_gap_hit:
+            kept_sample_ids.append(synced_sample_id)
+            last_kept_pose = world_T_vehicle
+            last_kept_us = timestamp_us
+    return kept_sample_ids
+
+
 def select_keyframes(
     frames_meta: FramesMeta,
     *,
@@ -111,6 +161,7 @@ def select_keyframes(
     min_inter_frame_rotation_degrees: float,
     sample_sync_threshold_microseconds: int = DEFAULT_SAMPLE_SYNC_THRESHOLD_MICROSECONDS,
     max_inter_frame_seconds: float | None = None,
+    max_shared_centre_rig_frames: int | None = None,
 ) -> KeyframeSelection:
     """Run cuSFM's keyframe selection over a metadata collection.
 
@@ -121,32 +172,44 @@ def select_keyframes(
         sample_sync_threshold_microseconds: Rig grouping window in microseconds.
         max_inter_frame_seconds: Optional maximum time gap between kept rig frames, ensuring
             long stationary holds stay bridged inside the IMU preintegration gap limit.
+        max_shared_centre_rig_frames: Optional rig-frame budget for long shared-centre multi-camera
+            captures (>=4 cameras). Left untouched when the requested gates already stay within budget.
 
     Returns:
         The kept keyframe ids and the dense rig renumbering.
     """
     samples: SyncedSamples = synchronise_samples(frames_meta, sample_sync_threshold_microseconds)
     keyframes_by_id: dict[int, KeyframeMeta] = frames_meta.keyframe_by_id()
-    kept_sample_ids: list[int] = []
-    last_kept_pose: pycolmap.Rigid3d | None = None
-    last_kept_us: int = 0
     max_gap_us: int | None = None if max_inter_frame_seconds is None else int(round(max_inter_frame_seconds * 1e6))
+    ordered_samples: list[tuple[int, pycolmap.Rigid3d, int]] = []
     for synced_sample_id in sorted(samples.keyframe_ids_by_synced_sample_id):
         reference_id: int = samples.keyframe_ids_by_synced_sample_id[synced_sample_id][0]
         ref_keyframe: KeyframeMeta = keyframes_by_id[reference_id]
-        world_T_vehicle: pycolmap.Rigid3d = frames_meta.world_T_vehicle(ref_keyframe)
-        if last_kept_pose is None:
-            kept_sample_ids.append(synced_sample_id)
-            last_kept_pose = world_T_vehicle
-            last_kept_us = ref_keyframe.timestamp_microseconds
-            continue
-        displacement_m: float = float(np.linalg.norm(world_T_vehicle.translation - last_kept_pose.translation))
-        rotation_degrees: float = relative_rotation_degrees(last_kept_pose, world_T_vehicle)
-        time_gap_hit: bool = max_gap_us is not None and (ref_keyframe.timestamp_microseconds - last_kept_us) >= max_gap_us
-        if displacement_m >= min_inter_frame_distance_m or rotation_degrees >= min_inter_frame_rotation_degrees or time_gap_hit:
-            kept_sample_ids.append(synced_sample_id)
-            last_kept_pose = world_T_vehicle
-            last_kept_us = ref_keyframe.timestamp_microseconds
+        ordered_samples.append((synced_sample_id, frames_meta.world_T_vehicle(ref_keyframe), ref_keyframe.timestamp_microseconds))
+
+    kept_sample_ids: list[int] = _greedy_select_sample_ids(
+        ordered_samples, min_inter_frame_distance_m, min_inter_frame_rotation_degrees, max_gap_us
+    )
+    if (
+        max_shared_centre_rig_frames is not None
+        and min_inter_frame_distance_m > 0.0
+        and len(kept_sample_ids) > max_shared_centre_rig_frames
+        and is_shared_centre_multi_camera(frames_meta)
+    ):
+        rot_gate: float = max(min_inter_frame_rotation_degrees, ADAPTIVE_SHARED_CENTRE_ROTATION_DEG)
+        lo: float = min_inter_frame_distance_m
+        hi: float = max(min_inter_frame_distance_m, ADAPTIVE_SHARED_CENTRE_MAX_DISTANCE_M)
+        if len(_greedy_select_sample_ids(ordered_samples, hi, rot_gate, max_gap_us)) >= max_shared_centre_rig_frames:
+            kept_sample_ids = _greedy_select_sample_ids(ordered_samples, hi, rot_gate, max_gap_us)
+        else:
+            for _ in range(12):
+                mid: float = 0.5 * (lo + hi)
+                if len(_greedy_select_sample_ids(ordered_samples, mid, rot_gate, max_gap_us)) > max_shared_centre_rig_frames:
+                    lo = mid
+                else:
+                    hi = mid
+            kept_sample_ids = _greedy_select_sample_ids(ordered_samples, hi, rot_gate, max_gap_us)
+
     kept: set[int] = set(kept_sample_ids)
     kept_keyframe_ids: tuple[int, ...] = tuple(
         keyframe.keyframe_id

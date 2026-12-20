@@ -50,7 +50,12 @@ from colsfm.frames import colour_points
 from colsfm.frames_meta import FRAMES_META_NAME, FramesMeta, RigFrame, read_frames_meta, write_frames_meta
 from colsfm.geometry import TumPose
 from colsfm.imu import ImuTrack
-from colsfm.keyframe_selection import KeyframeSelection, apply_selection, select_keyframes
+from colsfm.keyframe_selection import (
+    DEFAULT_MAX_SHARED_CENTRE_RIG_FRAMES,
+    KeyframeSelection,
+    apply_selection,
+    select_keyframes,
+)
 from colsfm.loop_closure import (
     LoopClosureConfig,
     LoopClosureDiagnostics,
@@ -254,6 +259,7 @@ def run_keyframe_selection_stage(options: SelectionOptions) -> KeyframeSelection
         min_inter_frame_rotation_degrees=config.keyframe_selection.min_inter_frame_rotation_degrees,
         sample_sync_threshold_microseconds=config.keyframe_selection.sample_sync_threshold_microseconds,
         max_inter_frame_seconds=2.0 if config.keyframe_selection.min_inter_frame_distance_m > 0.0 else None,
+        max_shared_centre_rig_frames=DEFAULT_MAX_SHARED_CENTRE_RIG_FRAMES if config.keyframe_selection.min_inter_frame_distance_m > 0.0 else None,
     )
     selected: FramesMeta = apply_selection(frames_meta, selection)
     if not selected.keyframes:
