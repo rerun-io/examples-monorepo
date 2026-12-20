@@ -307,8 +307,8 @@ class Hilti2026Dataset(DataforgeDataset[Hilti2026Config, Hilti2026Source]):
 
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.GT_LAYER, paths.SENSOR_METADATA_LAYER, CUBE_LAYER)
     download_selects = True
-    final_per_raw: ClassVar[float] = 0.072
-    """Measured ratio on smoke (390 MB base+gt+sensor_metadata+cube for 5.54 GB raw = 0.0704, plus preview); all 30 bags ≈ 9.5 GB."""
+    final_per_raw: ClassVar[float] = 0.21
+    """Measured ratio across all 30 bags (27.41 GB base+gt+sensor_metadata+30Hz cube+preview for 132.08 GB raw = 0.2075 << 100 GB small tier)."""
 
     def _shared_files(self) -> tuple[Path, ...]:
         return (
