@@ -257,3 +257,10 @@ def test_a_segment_in_a_dataset_of_another_name_is_found_by_its_name(tmp_path: P
         )
         registered = registered_layer_files(entry, "insta360__clip")
     assert registered["masks"] == (tmp_path / "out" / "insta360__clip.rrd").resolve()
+
+
+def test_an_empty_catalog_name_cannot_redirect_writes_to_the_full_dataset(tmp_path: Path) -> None:
+    from dataforge.apis.insta360_face_masks import Config
+
+    with pytest.raises(ValueError, match="dataset"):
+        Config(segment="insta360__clip", catalog_url="rerun+http://catalog", output_dir=tmp_path, dataset="")
