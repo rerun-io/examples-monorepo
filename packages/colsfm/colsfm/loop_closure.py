@@ -852,6 +852,7 @@ def verify_loop_plan(plan: LoopSearchPlan, match_fn: MatchFunction) -> LoopClosu
                 path_m=float(abs(path_from_start_m[position_of[candidate.hit.target_rig_id]] - path_from_start_m[position_of[candidate.hit.source_rig_id]])),
             )
         ]
+        consistent = _corroborate_extended_drift_candidates(consistent, plan.rig_index.world_T_rig, position_of, config)
         print(f"[colsfm] loop closure: {len(candidates) - len(consistent)} of {len(candidates)} verified candidates disagree with the prior pose")
         candidates = consistent
 
@@ -879,6 +880,68 @@ def verify_loop_plan(plan: LoopSearchPlan, match_fn: MatchFunction) -> LoopClosu
         edges=len(gated),
     )
     return LoopClosureResult(edges=gated, diagnostics=diagnostics, candidates=candidates)
+
+
+_EXTENDED_DRIFT_NEIGHBOUR_WINDOW: Final[int] = 20
+"""Rig-sequence window within which another verified loop candidate may corroborate an extended-drift candidate."""
+
+_EXTENDED_DRIFT_CONSISTENCY_M: Final[float] = 1.5
+"""Maximum disagreement (m) between two neighbouring extended-drift candidates' prior translation errors."""
+
+
+def _corroborate_extended_drift_candidates(
+    candidates: Sequence[LoopCandidate],
+    world_T_rig: Mapping[int, pycolmap.Rigid3d],
+    position_of: Mapping[int, int],
+    config: LoopClosureConfig,
+) -> list[LoopCandidate]:
+    """Require temporal corroboration for candidates surviving only via path-scaled translation drift.
+
+    Candidates within `config.max_prior_translation_m` always pass. Candidates beyond that floor
+    (accepted only because of accumulated `prior_drift_per_metre * path_m`) must agree within
+    `_EXTENDED_DRIFT_CONSISTENCY_M` with at least one other verified candidate whose endpoints lie
+    within `_EXTENDED_DRIFT_NEIGHBOUR_WINDOW` rig frames, rejecting isolated parallel-corridor aliases.
+    """
+    floor_m: float | None = config.max_prior_translation_m
+    if floor_m is None or not candidates:
+        return list(candidates)
+
+    # Precompute each candidate's (low_pos, high_pos, prior_error_norm_m, world_drift_vec_m).
+    meta: list[tuple[int, int, float, Float64[ndarray, "3"]]] = []
+    for cand in candidates:
+        s_id: int = cand.hit.source_rig_id
+        t_id: int = cand.hit.target_rig_id
+        w_T_s: pycolmap.Rigid3d = world_T_rig[s_id]
+        w_T_t: pycolmap.Rigid3d = world_T_rig[t_id]
+        prior: pycolmap.Rigid3d = w_T_s.inverse() * w_T_t
+        err: pycolmap.Rigid3d = prior.inverse() * cand.estimate.source_T_target
+        err_m: float = float(np.linalg.norm(err.translation))
+        # Express translational discrepancy in world frame (signed from low->high rig position) so nearby candidates compare directly.
+        p_s: int = position_of[s_id]
+        p_t: int = position_of[t_id]
+        measured_w_T_t: pycolmap.Rigid3d = w_T_s * cand.estimate.source_T_target
+        drift_vec: Float64[ndarray, "3"] = np.asarray(measured_w_T_t.translation - w_T_t.translation, dtype=np.float64)
+        if p_s > p_t:
+            p_s, p_t = p_t, p_s
+            drift_vec = -drift_vec
+        meta.append((p_s, p_t, err_m, drift_vec))
+
+    kept: list[LoopCandidate] = []
+    for i, cand in enumerate(candidates):
+        lo_i, hi_i, err_i, vec_i = meta[i]
+        if err_i <= floor_m:
+            kept.append(cand)
+            continue
+        corroborated: bool = any(
+            j != i
+            and abs(lo_j - lo_i) <= _EXTENDED_DRIFT_NEIGHBOUR_WINDOW
+            and abs(hi_j - hi_i) <= _EXTENDED_DRIFT_NEIGHBOUR_WINDOW
+            and float(np.linalg.norm(vec_j - vec_i)) <= _EXTENDED_DRIFT_CONSISTENCY_M
+            for j, (lo_j, hi_j, _, vec_j) in enumerate(meta)
+        )
+        if corroborated:
+            kept.append(cand)
+    return kept
 
 
 def agrees_with_prior(

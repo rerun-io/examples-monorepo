@@ -570,6 +570,40 @@ def test_agrees_with_prior_scales_translation_with_path_while_keeping_rotation_s
     assert not agrees_with_prior(rotated, prior_poses, config, path_m=300.0)
 
 
+def test_extended_drift_candidates_require_temporal_corroboration() -> None:
+    """Isolated extended-drift aliases (>max_prior_translation_m) are dropped while consistent clusters survive."""
+    from colsfm.loop_closure import _corroborate_extended_drift_candidates
+
+    config = LoopClosureConfig(max_prior_translation_m=1.5, max_prior_rotation_deg=10.0)
+    world_T_rig = {i: pycolmap.Rigid3d(pycolmap.Rotation3d(), np.array([0.5 * i, 0.0, 0.0])) for i in range(1, 101)}
+    pos_of = {i: i - 1 for i in range(1, 101)}
+    # Two nearby candidates agreeing on a +5 m drift: both survive.
+    c1 = replace(
+        _candidate(10, 90, 200),
+        estimate=replace(
+            _candidate(10, 90, 200).estimate,
+            source_T_target=pycolmap.Rigid3d(pycolmap.Rotation3d(), np.array([45.0, 0.0, 0.0])),
+        ),
+    )
+    c2 = replace(
+        _candidate(12, 92, 200),
+        estimate=replace(
+            _candidate(12, 92, 200).estimate,
+            source_T_target=pycolmap.Rigid3d(pycolmap.Rotation3d(), np.array([45.2, 0.0, 0.0])),
+        ),
+    )
+    # Isolated false parallel hallway at (30, 70) with +8 m drift: dropped.
+    c_bad = replace(
+        _candidate(30, 70, 200),
+        estimate=replace(
+            _candidate(30, 70, 200).estimate,
+            source_T_target=pycolmap.Rigid3d(pycolmap.Rotation3d(), np.array([28.0, 0.0, 0.0])),
+        ),
+    )
+    kept = _corroborate_extended_drift_candidates([c1, c2, c_bad], world_T_rig, pos_of, config)
+    assert kept == [c1, c2]
+
+
 @settings(max_examples=300, deadline=None)
 @given(
     measured_xyz=hypothesis_arrays(np.float64, 3, elements=st.floats(-4.0, 4.0)),
