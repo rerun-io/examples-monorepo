@@ -139,7 +139,10 @@ def read_summaries(home: Path) -> dict[str, Summary]:
         except sqlite3.OperationalError as error:
             raise ValueError(f"{database}: unexpected summaries schema ({error})") from None
     for conversation_id, title, uris, parent in rows:
-        decoded: object = orjson.loads(uris) if uris else []
+        try:
+            decoded: object = orjson.loads(uris) if uris else []
+        except orjson.JSONDecodeError:
+            decoded = []  # A damaged row loses only its workspace, not the whole home.
         first: str = decoded[0] if isinstance(decoded, list) and decoded and isinstance(decoded[0], str) else ""
         summaries[conversation_id] = Summary(title or "", unquote(urlparse(first).path) if first else "", parent or "")
     return summaries

@@ -164,3 +164,14 @@ def test_damaged_line_is_counted(tmp_path: Path) -> None:
     with pytest.warns(UserWarning, match="damaged-line"):
         session: events.Session = antigravity.discover(home).sessions[0].parse()
     assert session.skipped == {"damaged-line": 1}
+
+
+def test_malformed_workspace_uris_drop_only_the_workspace(tmp_path: Path) -> None:
+    """A summaries row whose workspace_uris is not JSON keeps its title and parent; other conversations still convert."""
+    home: Path = tmp_path / "antigravity"
+    basic_conversation(home)
+    basic_conversation(home, "conv-other")
+    write_summaries(home, [("conv-main", "Main", "file:///not-json", ""), ("conv-other", "Other", orjson.dumps(["file:///w"]).decode(), "")])
+    sources = {source.session_id: source for source in antigravity.discover(home).sessions}
+    assert sources["conv-main"].project == "" and sources["conv-other"].project == "/w"
+    assert sources["conv-main"].parse().properties["title"] == "Main"
