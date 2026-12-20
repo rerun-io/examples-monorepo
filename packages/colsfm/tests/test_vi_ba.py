@@ -281,8 +281,8 @@ def test_shared_centre_pinhole_rig_refines_principal_point_and_focal_with_subsam
     yaws_deg: list[float] = [0.0, 90.0, 180.0, 270.0]
     true_cams = [c.Camera.create_from_model_name(k + 1, "PINHOLE", 350.0, 640, 480) for k in range(4)]
     perturbed_cams = [c.Camera.create_from_model_name(k + 1, "PINHOLE", 350.0, 640, 480) for k in range(4)]
-    perturbed_cams[0].params = np.array([356.0, 350.0, 324.0, 240.0], dtype=np.float64)
-    perturbed_cams[2].params = np.array([345.0, 350.0, 316.0, 242.0], dtype=np.float64)
+    perturbed_cams[0].params = [356.0, 350.0, 324.0, 240.0]
+    perturbed_cams[2].params = [345.0, 350.0, 316.0, 242.0]
     origin = np.array([0.05, 0.01, 0.0], dtype=np.float64)
     mounts = [
         c.Rigid3d(c.Rotation3d(Rotation.from_euler("y", yaw, degrees=True).as_quat()), origin.copy())

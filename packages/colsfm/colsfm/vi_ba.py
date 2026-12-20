@@ -282,7 +282,8 @@ def _sync_full_reconstruction_after_sub_solve(
     }
     deltas: dict[int, tuple[Float64[ndarray, "3 3"], Float64[ndarray, "3"]]] = {}
     for fid in sub.reg_frame_ids():
-        new_rfw: pycolmap.Rigid3d = sub.frame(fid).rig_from_world
+        new_rfw: pycolmap.Rigid3d | None = sub.frame(fid).rig_from_world
+        assert new_rfw is not None
         rec.frame(fid).rig_from_world = pycolmap.Rigid3d(new_rfw.rotation, new_rfw.translation)
         delta: pycolmap.Rigid3d = new_rfw.inverse() * old_poses[fid]
         deltas[fid] = (delta.rotation.matrix(), delta.translation)
@@ -386,7 +387,9 @@ def refine_visual_inertial(
         imu_from_ref, poses, states, gravity = initial_inertial_states(rec, reference, track, frames, registered)
         scale: float = _estimate_monocular_scale(edges, frames, imu_from_ref, poses, states, gravity, num_threads)
         if abs(scale - 1.0) > 1e-3:
-            anchor_world: Float64[ndarray, "3"] = np.asarray(rec.frame(frames[0]).rig_from_world.inverse().translation, dtype=np.float64)
+            anchor_rfw: pycolmap.Rigid3d | None = rec.frame(frames[0]).rig_from_world
+            assert anchor_rfw is not None
+            anchor_world: Float64[ndarray, "3"] = np.asarray(anchor_rfw.inverse().translation, dtype=np.float64)
             rec.transform(pycolmap.Sim3d(scale, pycolmap.Rotation3d(), (1.0 - scale) * anchor_world))
 
     use_sub: bool = subsample_threshold_points > 0 and rec.num_points3D() > subsample_threshold_points

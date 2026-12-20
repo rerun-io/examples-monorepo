@@ -680,12 +680,17 @@ def test_pinhole_projection_and_analytic_jacobian_match_colmap(rig_scene: RigSce
     quat: Float[ndarray, "4"] = np.asarray(truth.rotation.quat, dtype=np.float64)
     trans: Float[ndarray, "3"] = np.asarray(truth.translation, dtype=np.float64)
     points_in_cam: Float[ndarray, "n 3"] = (observations.points_in_vehicle - trans) @ truth.rotation.matrix()
-    np.testing.assert_allclose(cost._project(points_in_cam), observations.camera.img_from_cam(points_in_cam), atol=1e-12, rtol=0)
+    expected_proj = observations.camera.img_from_cam(points_in_cam)
+    assert expected_proj is not None
+    np.testing.assert_allclose(cost._project(points_in_cam), expected_proj, atol=1e-12, rtol=0)
     analytic: Float[ndarray, "n 2 3"] = cost._projection_jacobian(points_in_cam)
     step: float = 1e-6
     for axis in range(3):
         delta: Float[ndarray, "n 3"] = np.zeros_like(points_in_cam)
         delta[:, axis] = step
-        numeric = (observations.camera.img_from_cam(points_in_cam + delta) - observations.camera.img_from_cam(points_in_cam - delta)) / (2.0 * step)
+        plus_proj = observations.camera.img_from_cam(points_in_cam + delta)
+        minus_proj = observations.camera.img_from_cam(points_in_cam - delta)
+        assert plus_proj is not None and minus_proj is not None
+        numeric = (plus_proj - minus_proj) / (2.0 * step)
         np.testing.assert_allclose(analytic[:, :, axis], numeric, rtol=1e-6, atol=1e-6)
     assert cost.finite_observations(quat, trans).all()

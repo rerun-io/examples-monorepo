@@ -181,7 +181,9 @@ class RigReprojectionCost(pyceres.CostFunction):
             projected[:, 0] = fx * points_in_cam[:, 0] * inv_z + cx
             projected[:, 1] = fy * points_in_cam[:, 1] * inv_z + cy
             return projected
-        return self._camera.img_from_cam(points_in_cam)
+        projected_colmap: PixelObservations | None = self._camera.img_from_cam(points_in_cam)
+        assert projected_colmap is not None
+        return projected_colmap
 
     def _projection_jacobian(self, points_in_cam: Float64[ndarray, "n_obs 3"]) -> Float64[ndarray, "n_obs 2 3"]:
         """`d img_from_cam / d p_cam`: analytic for pinhole cameras, central-difference for distorted models.

@@ -35,7 +35,7 @@ from __future__ import annotations
 from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Final, Literal, TypeAlias
+from typing import Any, Final, Literal, TypeAlias
 
 import numpy as np
 import pycolmap
@@ -537,7 +537,7 @@ def _set_string_map(message: Message, field_name: str, values: Mapping[int, str]
         entries[key] = value
 
 
-def _apply_keyframes(message: Message, keyframes: Sequence[KeyframeMeta]) -> None:
+def _apply_keyframes(message: Any, keyframes: Sequence[KeyframeMeta]) -> None:
     """Write the typed keyframes over `keyframes_metadata`.
 
     Membership and order come from the typed tuple; each surviving entry keeps
