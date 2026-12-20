@@ -155,6 +155,16 @@ class RigReprojectionCost(pyceres.CostFunction):
         self.set_num_residuals(2 * num_observations)
         self.set_parameter_block_sizes([4, 3])
         self._camera: pycolmap.Camera = observations.camera
+        self._pinhole_params: tuple[float, float, float, float] | None = (
+            (
+                float(self._camera.focal_length_x),
+                float(self._camera.focal_length_y),
+                float(self._camera.principal_point_x),
+                float(self._camera.principal_point_y),
+            )
+            if self._camera.model in (pycolmap.CameraModelId.PINHOLE, pycolmap.CameraModelId.SIMPLE_PINHOLE)
+            else None
+        )
         self._points_in_vehicle: PointsInVehicle = observations.points_in_vehicle
         self._observed_px: PixelObservations = observations.observed_px
         self._inverse_sigma: float = 1.0 / reprojection_sigma_px
@@ -162,8 +172,19 @@ class RigReprojectionCost(pyceres.CostFunction):
         self._vehicle_R_cam: Matrix3 = np.empty((3, 3), dtype=np.float64)
         self._plus_jacobian_t: Float64[ndarray, "3 4"] = np.empty((3, 4), dtype=np.float64)
 
+    def _project(self, points_in_cam: Float64[ndarray, "n_obs 3"]) -> PixelObservations:
+        """Project 3D camera-frame points to pixel coordinates, using direct pinhole algebra when exact."""
+        if self._pinhole_params is not None:
+            fx, fy, cx, cy = self._pinhole_params
+            inv_z: Float64[ndarray, " n_obs"] = 1.0 / points_in_cam[:, 2]
+            projected: PixelObservations = np.empty((self._num_observations, 2), dtype=np.float64)
+            projected[:, 0] = fx * points_in_cam[:, 0] * inv_z + cx
+            projected[:, 1] = fy * points_in_cam[:, 1] * inv_z + cy
+            return projected
+        return self._camera.img_from_cam(points_in_cam)
+
     def _projection_jacobian(self, points_in_cam: Float64[ndarray, "n_obs 3"]) -> Float64[ndarray, "n_obs 2 3"]:
-        """Central-difference `d img_from_cam / d p_cam`, six batched projections.
+        """`d img_from_cam / d p_cam`: analytic for pinhole cameras, central-difference for distorted models.
 
         Args:
             points_in_cam: The observed points in camera coordinates, metres.
@@ -171,8 +192,17 @@ class RigReprojectionCost(pyceres.CostFunction):
         Returns:
             A 2x3 Jacobian per observation, pixels per metre.
         """
+        jacobian: Float64[ndarray, "n_obs 2 3"] = np.zeros((self._num_observations, 2, 3), dtype=np.float64)
+        if self._pinhole_params is not None:
+            fx, fy, _, _ = self._pinhole_params
+            inv_z: Float64[ndarray, " n_obs"] = 1.0 / points_in_cam[:, 2]
+            inv_z2: Float64[ndarray, " n_obs"] = inv_z * inv_z
+            jacobian[:, 0, 0] = fx * inv_z
+            jacobian[:, 0, 2] = -fx * points_in_cam[:, 0] * inv_z2
+            jacobian[:, 1, 1] = fy * inv_z
+            jacobian[:, 1, 2] = -fy * points_in_cam[:, 1] * inv_z2
+            return jacobian
         step: Float64[ndarray, " n_obs"] = _PROJECTION_STEP_SCALE * np.maximum(1.0, np.abs(points_in_cam).max(axis=1))
-        jacobian: Float64[ndarray, "n_obs 2 3"] = np.empty((self._num_observations, 2, 3), dtype=np.float64)
         for axis in range(3):
             offset: Float64[ndarray, "n_obs 3"] = np.zeros_like(points_in_cam)
             offset[:, axis] = step
@@ -191,6 +221,14 @@ class RigReprojectionCost(pyceres.CostFunction):
         Returns:
             One flag per observation.
         """
+        if self._pinhole_params is not None:
+            vehicle_R_cam: Matrix3 = rotation_matrix_from_quat_xyzw(quat_xyzw, self._vehicle_R_cam)
+            points_in_cam: Float64[ndarray, "n_obs 3"] = (self._points_in_vehicle - vehicle_t_cam) @ vehicle_R_cam
+            return (
+                np.isfinite(points_in_cam).all(axis=1)
+                & np.isfinite(self._observed_px).all(axis=1)
+                & (np.abs(points_in_cam[:, 2]) > 1e-12)
+            )
         residuals: Float64[ndarray, " n_res"] = np.empty(2 * self._num_observations, dtype=np.float64)
         rotation: Float64[ndarray, " n_rot"] = np.empty(2 * self._num_observations * 4, dtype=np.float64)
         translation: Float64[ndarray, " n_trans"] = np.empty(2 * self._num_observations * 3, dtype=np.float64)
@@ -207,7 +245,7 @@ class RigReprojectionCost(pyceres.CostFunction):
         quat_xyzw, vehicle_t_cam = parameters
         vehicle_R_cam: Matrix3 = rotation_matrix_from_quat_xyzw(quat_xyzw, self._vehicle_R_cam)
         points_in_cam: Float64[ndarray, "n_obs 3"] = (self._points_in_vehicle - vehicle_t_cam) @ vehicle_R_cam
-        error: PixelObservations = (self._camera.img_from_cam(points_in_cam) - self._observed_px) * self._inverse_sigma
+        error: PixelObservations = (self._project(points_in_cam) - self._observed_px) * self._inverse_sigma
         squared_norm: Float64[ndarray, " n_obs"] = np.einsum("ij,ij->i", error, error)
         scale, ratio_derivative = cauchy_square_root_scale(squared_norm)
         residuals[:] = (scale[:, None] * error).ravel()
