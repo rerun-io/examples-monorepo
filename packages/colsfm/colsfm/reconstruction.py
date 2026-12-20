@@ -71,6 +71,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final
 
+import numpy as np
 import pycolmap
 
 from colsfm.cameras import colmap_cameras
@@ -344,6 +345,21 @@ def rig_sensor_from_rig(rig: pycolmap.Rig, sensor: pycolmap.sensor_t) -> pycolma
     if pose is None:
         raise ValueError(f"sensor {sensor} is on the rig without a sensor_from_rig: the rig is not calibrated")
     return pose
+
+
+ONE_CENTRE_TOLERANCE_M: Final[float] = 1e-6
+
+
+def shares_one_centre(reconstruction: pycolmap.Reconstruction) -> bool:
+    """Cube faces have no baseline. Unused calibration lenses must not give them one."""
+    if len(reconstruction.cameras) < 2:
+        return False
+    rig: pycolmap.Rig = reconstruction.rig(RIG_ID)
+    centres = [
+        np.zeros(3) if sensor == rig.ref_sensor_id else rig_sensor_from_rig(rig, sensor).inverse().translation
+        for sensor in map(camera_sensor_id, reconstruction.cameras)
+    ]
+    return float(np.ptp(centres, axis=0).max()) <= ONE_CENTRE_TOLERANCE_M
 
 
 def rig_from_world(reconstruction: pycolmap.Reconstruction, frame_id: int) -> pycolmap.Rigid3d:

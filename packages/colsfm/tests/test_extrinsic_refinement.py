@@ -542,7 +542,8 @@ def test_strong_priors_hold_a_miscalibrated_camera_at_its_calibration() -> None:
     assert moved_deg < 0.05
 
 
-def test_a_rig_whose_cameras_share_one_centre_keeps_them_there() -> None:
+@pytest.mark.parametrize("extra_lens", [False, True])
+def test_a_rig_whose_cameras_share_one_centre_keeps_them_there(extra_lens: bool) -> None:
     """Cube faces sit at one centre by construction (dataforge's Insta360 cube): the imagery cannot tell a face's
     translation from the map's scale, so the solve holds every translation and still recovers a rotation error.
 
@@ -555,6 +556,12 @@ def test_a_rig_whose_cameras_share_one_centre_keeps_them_there() -> None:
     calibration = dict(truth)
     calibration[2] = pycolmap.Rigid3d(perturb(truth[2], 0.0, 0.5).rotation, truth[2].translation)
     apply_extrinsics(scene.reconstruction, scene.rig_reference, calibration)
+    if extra_lens:
+        calibration[99] = _look_at(centre + np.array([0.0166, 0.0, 0.0]), 0.0)
+    for image in scene.reconstruction.images.values():
+        if image.camera_id == 2:
+            for point in image.points2D:
+                point.xy = point.xy + np.array([1.0, 0.0])
 
     refined, _ = solve_extrinsics(
         scene.reconstruction,
@@ -563,9 +570,9 @@ def test_a_rig_whose_cameras_share_one_centre_keeps_them_there() -> None:
         ExtrinsicRefinementOptions(extrinsic_translation_sigma_m=10.0, extrinsic_rotation_sigma_deg=180.0, verbose=False),
     )
     for vehicle_T_cam in refined.values():
-        np.testing.assert_array_equal(np.asarray(vehicle_T_cam.translation), centre)
+        np.testing.assert_allclose(vehicle_T_cam.translation, centre, atol=1e-8, rtol=0)
     _, recovered_deg = _shift(truth[2], refined[2])
-    assert recovered_deg < 0.05
+    assert recovered_deg < 0.3
 
 
 def test_the_reference_camera_never_moves() -> None:

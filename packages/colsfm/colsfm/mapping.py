@@ -166,6 +166,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
+import pyceres
 import pycolmap
 from jaxtyping import UInt32
 from numpy import ndarray
@@ -196,6 +197,7 @@ from colsfm.reconstruction import (
     RIG_ID,
     PosedModel,
     camera_sensor_id,
+    shares_one_centre,
 )
 from colsfm.solver_report import SolverFailure, SolverReport, ceres_termination, parse_brief_report
 
@@ -557,6 +559,22 @@ def fixed_sensor_poses_preserved(
             rig.set_sensor_from_rig(sensor, pose)
 
 
+@contextlib.contextmanager
+def ceres_rig_adjuster(
+    options: pycolmap.BundleAdjustmentOptions, config: pycolmap.BundleAdjustmentConfig, reconstruction: pycolmap.Reconstruction
+) -> Generator[pycolmap.CeresBundleAdjuster, None, None]:
+    """Keep shared-centre faces coincident while letting each rotate."""
+    adjuster: pycolmap.CeresBundleAdjuster = pycolmap.create_default_ceres_bundle_adjuster(options, config, reconstruction)
+    if options.refine_sensor_from_rig and shares_one_centre(reconstruction):
+        # Ceres borrows the manifold until solve returns.
+        manifold: pyceres.ProductManifold = pyceres.ProductManifold(pyceres.EigenQuaternionManifold(), pyceres.SubsetManifold(3, [0, 1, 2]))
+        problem: pyceres.Problem = adjuster.problem
+        for pose in reconstruction.rig(RIG_ID).non_ref_sensors.values():
+            if pose is not None and problem.has_parameter_block(pose.params):
+                problem.set_manifold(pose.params, manifold)
+    yield adjuster
+
+
 def solve_bundle_adjustment(
     reconstruction: pycolmap.Reconstruction,
     ba_options: pycolmap.BundleAdjustmentOptions,
@@ -607,8 +625,14 @@ def solve_bundle_adjustment(
     # infinite there or within a finite-difference step of it.
     num_past_pole_before: int = filter_past_rational_pole(observation_manager, reconstruction)
     config: pycolmap.BundleAdjustmentConfig = ba_config(reconstruction, gauge_frame_id, fixed_camera_params_id)
-    with fixed_sensor_poses_preserved(reconstruction, ba_options):
-        adjuster: pycolmap.BundleAdjuster = pycolmap.create_default_bundle_adjuster(ba_options, config, reconstruction)
+    with fixed_sensor_poses_preserved(reconstruction, ba_options), contextlib.ExitStack() as stack:
+        adjuster: pycolmap.BundleAdjuster
+        if ba_options.refine_sensor_from_rig and shares_one_centre(reconstruction):
+            if ba_options.backend != BUNDLE_ADJUSTMENT_BACKEND["ceres"]:
+                raise ValueError("CASPAR cannot hold shared-centre camera translations during extrinsic refinement. Select Ceres.")
+            adjuster = stack.enter_context(ceres_rig_adjuster(ba_options, config, reconstruction))
+        else:
+            adjuster = pycolmap.create_default_bundle_adjuster(ba_options, config, reconstruction)
         started: float = time.perf_counter()
         summary: pycolmap.BundleAdjustmentSummary = adjuster.solve()
         seconds: float = time.perf_counter() - started

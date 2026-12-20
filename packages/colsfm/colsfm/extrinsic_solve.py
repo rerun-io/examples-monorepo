@@ -45,7 +45,7 @@ from typing import Final
 import numpy as np
 import pyceres
 import pycolmap
-from jaxtyping import Bool, Float64
+from jaxtyping import Bool
 from numpy import ndarray
 
 from colsfm.ceres_pose import (
@@ -64,11 +64,8 @@ from colsfm.extrinsic_observations import CameraObservations, CameraPairKey, cam
 from colsfm.geometry import Matrix3
 from colsfm.point_filters import before_rational_pole, rational_pole_angle
 from colsfm.pose_graph import Information6, RelativePoseCost, default_information, rotation_matrix_from_quat_xyzw
-from colsfm.reconstruction import RigReference
+from colsfm.reconstruction import RigReference, shares_one_centre
 from colsfm.solver_report import CeresTermination, SolverFailure
-
-ONE_CENTRE_TOLERANCE_M: Final[float] = 1e-6
-"""Camera centres closer than this count as one centre (`shares_one_centre`); cube faces are exactly at one."""
 
 EXTRINSIC_LINEAR_SOLVER: Final[LinearSolver] = "SPARSE_NORMAL_CHOLESKY"
 """The extrinsics-only problem has a handful of pose blocks and no Schur structure."""
@@ -154,17 +151,6 @@ class ExtrinsicSolveStats:
     """How the solve ended."""
     seconds: float
     """Wall-clock seconds, problem construction included."""
-
-
-def shares_one_centre(calibration_vehicle_T_cam: Mapping[int, pycolmap.Rigid3d]) -> bool:
-    """Whether every camera of the calibration sits at one centre (within `ONE_CENTRE_TOLERANCE_M`), as the faces of a
-    cubemap do; such a rig has no baseline, so its extrinsic translations are not refined."""
-    if len(calibration_vehicle_T_cam) < 2:
-        return False
-    centres: Float64[ndarray, "n 3"] = np.asarray(
-        [np.asarray(pose.translation) for pose in calibration_vehicle_T_cam.values()], dtype=np.float64
-    )
-    return float(np.ptp(centres, axis=0).max()) <= ONE_CENTRE_TOLERANCE_M
 
 
 def _add_reprojection_blocks(
@@ -431,7 +417,7 @@ def solve_extrinsics(
     if problem.has_parameter_block(reference_blocks.quat_xyzw):
         problem.set_parameter_block_constant(reference_blocks.quat_xyzw)
         problem.set_parameter_block_constant(reference_blocks.translation)
-    if shares_one_centre(calibration_vehicle_T_cam):
+    if shares_one_centre(reconstruction):
         # Without a baseline the imagery measures a camera's offset only against the map's scale, which the bundle
         # adjustment after this solve leaves free: a free offset of a fraction of a millimetre let it shrink the map
         # until the offsets explained the lens-seam parallax (21x on an Insta360 X4 Air cube rig).
