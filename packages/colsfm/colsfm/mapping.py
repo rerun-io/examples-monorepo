@@ -317,6 +317,23 @@ class MappingOptions:
 TRIANGULATION_MIN_GAIN_RATIO: Final[float] = 1e-4
 """Stop triangulation after a pass adds less than this fraction of the first pass's observations."""
 
+CASPAR_INTERMEDIATE_ROUND_ITER_MAX: Final[int] = 30
+"""CASPAR iteration cap for intermediate loose-gate rounds; the final tight round keeps full `solver_iter_max`."""
+
+
+def _round_caspar_iter_max(
+    round_index: int,
+    num_rounds: int,
+    full_iter_max: int,
+    *,
+    is_caspar: bool,
+    has_user_overrides: bool,
+) -> int:
+    """Return CASPAR's `solver_iter_max` for `round_index`: capped on loose warm-up rounds, full on the final round."""
+    if is_caspar and num_rounds > 1 and not has_user_overrides and round_index < num_rounds - 1:
+        return min(full_iter_max, CASPAR_INTERMEDIATE_ROUND_ITER_MAX)
+    return full_iter_max
+
 
 def pixel_error_schedule(mapping_config: VisionMappingConfig) -> tuple[float, ...]:
     """The linear per-round reprojection gate, `initial` to `final` (§5.6).
@@ -877,9 +894,18 @@ def run_mapping(
         )
 
     ba_options: pycolmap.BundleAdjustmentOptions = bundle_adjustment_options(ba_config, resolved_options)
+    full_caspar_iters: int = int(ba_options.caspar.solver_iter_max)
     rounds: list[RoundStats] = []
     bundle_adjustment_seconds: float = 0.0
     for round_index, max_pixel_error in enumerate(schedule):
+        if plan.backend == "caspar":
+            ba_options.caspar.solver_iter_max = _round_caspar_iter_max(
+                round_index,
+                len(schedule),
+                full_caspar_iters,
+                is_caspar=True,
+                has_user_overrides=bool(plan.caspar_options),
+            )
         round_started: float = time.perf_counter()
         round_options: pycolmap.IncrementalTriangulatorOptions = triangulator_options(mapping_config, max_pixel_error)
         num_merged: int = triangulator.merge_all_tracks(round_options)
