@@ -32,6 +32,7 @@ def test_a_segment_reads_from_the_catalog_dataset_dataforge_register_names() -> 
     from slam_rs.config import segment_dataset
 
     assert segment_dataset("euroc__V1_01_easy") == "dataforge-euroc"
+    assert segment_dataset("hilti2026__floor_7_2025-12-02_run_2") == "dataforge-hilti2026"
     assert segment_dataset("msd-g2__MGO_others__MGO09_short_1_updown") == "dataforge-msd-g2"
     assert segment_dataset("robocap__f408193e6447b3b0__s00000001") == "robocap"
 
