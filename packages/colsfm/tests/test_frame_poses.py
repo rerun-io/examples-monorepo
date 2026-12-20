@@ -136,13 +136,6 @@ def test_no_registered_keyframe_means_no_poses(synthetic_rig: SyntheticRig) -> N
     assert times_us.shape == (0,) and poses.shape == (0, 4, 4)
 
 
-def _similar(similarity: np.ndarray, scale: float, pose: np.ndarray) -> np.ndarray:
-    """`pose` moved by a similarity: rotation `similarity[:3, :3]`, scale `scale`, translation `similarity[:3, 3]`."""
-    moved = similarity @ pose
-    moved[:3, 3] = scale * similarity[:3, :3] @ pose[:3, 3] + similarity[:3, 3]
-    return moved
-
-
 def test_a_frame_between_keyframes_follows_a_map_at_another_scale(synthetic_rig: SyntheticRig) -> None:
     """The map came out at a tenth of the start trajectory's scale (a zero-baseline rig leaves bundle adjustment's
     scale free): the frame between two mapped rig frames lies on that scaled trajectory, not one start-sized step off it.
@@ -152,27 +145,31 @@ def test_a_frame_between_keyframes_follows_a_map_at_another_scale(synthetic_rig:
     alignment, put 70 of 78 dropped rig frames 0.2-1.95 m off the trajectory.
     """
     from colsfm.frame_poses import every_frame_world_T_vehicle
-    from colsfm.geometry import rigid3d_from_matrix
+    from colsfm.geometry import transform_pose
 
-    similarity, scale = _shift([0.4, -0.1, 0.2], yaw_deg=10.0), 0.1
+    similarity = pycolmap.Sim3d(
+        0.1,
+        pycolmap.Rotation3d(Rotation.from_euler("z", 10.0, degrees=True).as_quat()),
+        np.array([0.4, -0.1, 0.2]),
+    )
     meta = synthetic_rig.frames_meta
+    by_id = meta.keyframe_by_id()
     rig_frames = sorted(meta.rig_frames(), key=lambda rig: rig.timestamp_microseconds)
     world_T_cam: dict[int, pycolmap.Rigid3d] = {}
     for rig_frame in rig_frames[::2]:
-        world_T_rig = _similar(similarity, scale, _matrix(rig_frame.world_T_vehicle))
+        world_T_rig = transform_pose(similarity, rig_frame.world_T_vehicle)
         for keyframe_id in rig_frame.keyframe_ids:
-            # The rig's cameras share one centre here, as the cube faces do, so the scale leaves every extrinsic as is.
-            moved = world_T_rig @ _matrix(meta.cameras[meta.keyframe_by_id()[keyframe_id].camera_params_id].vehicle_T_cam)
-            world_T_cam[keyframe_id] = rigid3d_from_matrix(moved[:3, :3], moved[:3, 3])
+            # Keep `meta`'s extrinsics unchanged so `optimised.world_T_vehicle` recovers `world_T_rig` directly.
+            world_T_cam[keyframe_id] = world_T_rig * meta.cameras[by_id[keyframe_id].camera_params_id].vehicle_T_cam
     optimised = meta.filtered(sorted(world_T_cam)).with_camera_to_world(world_T_cam)
 
     _, poses = every_frame_world_T_vehicle(meta, optimised, set(world_T_cam))
-    step = np.linalg.norm(_matrix(rig_frames[1].world_T_vehicle)[:3, 3] - _matrix(rig_frames[0].world_T_vehicle)[:3, 3])
+    step = np.linalg.norm(np.asarray(rig_frames[1].world_T_vehicle.translation) - np.asarray(rig_frames[0].world_T_vehicle.translation))
     assert step > 0.05, "the synthetic rig must move between rig frames for this case to mean anything"
     # The synthetic rig drives straight at constant speed, where a time blend is exact whatever the scale; the frame
     # past the last mapped one has a single neighbour and shows the step.
     assert len(rig_frames) % 2 == 0
     for index in (0, 1, 5, len(rig_frames) - 1):
-        expected = _similar(similarity, scale, _matrix(rig_frames[index].world_T_vehicle))
+        expected = _matrix(transform_pose(similarity, rig_frames[index].world_T_vehicle))
         np.testing.assert_allclose(poses[index][:3, 3], expected[:3, 3], atol=1e-9)
         np.testing.assert_allclose(poses[index][:3, :3], expected[:3, :3], atol=1e-9)
