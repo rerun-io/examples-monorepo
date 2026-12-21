@@ -30,7 +30,7 @@ class Config:
     profile: str | None = None
     """Register only this profile; by default discover all manifests."""
     dataset: str | None = None
-    """Override the default agent-traces-<profile> dataset name."""
+    """Override the default agent-traces.<profile> dataset name."""
     replace: bool = False
     """Replace registered layers instead of skipping duplicates.
 
@@ -123,7 +123,7 @@ def main(config: Config) -> Summary:
         skipped_duplicates: int
         missing: int
         sessions_by_uri, skipped_duplicates, missing = profile_sessions(profile_paths)
-        name: str = config.dataset if config.dataset is not None else f"agent-traces-{profile.name}"
+        name: str = config.dataset if config.dataset is not None else f"agent-traces.{profile.name}"
         if client is None:
             client = CatalogClient(config.catalog_url)
             known_datasets = set(client.dataset_names())

@@ -89,14 +89,14 @@ def test_catalog_register_skip_replace_and_missing_file(tmp_path: Path, rerun_bi
             config: register.Config = register.Config(catalog_url=f"rerun+http://127.0.0.1:{catalog_port}", out=(out, second_out))
             assert register.main(config) == register.Summary(3, 1, 0, 0)
             client = CatalogClient(config.catalog_url)
-            assert set(client.dataset_names()) == {"agent-traces-synthetic", "agent-traces-extra"}
-            assert set(client.get_dataset("agent-traces-extra").segment_ids()) == {"known"}
+            assert set(client.dataset_names()) == {"agent-traces.synthetic", "agent-traces.extra"}
+            assert set(client.get_dataset("agent-traces.extra").segment_ids()) == {"known"}
             assert len(list(profile.glob("*.rbl"))) == 2
             assert not list(second_profile.glob("*.rbl"))
             assert len(list(extra_profile.glob("*.rbl"))) == 2
-            assert_readme_queries(config.catalog_url, "agent-traces-synthetic")
+            assert_readme_queries(config.catalog_url, "agent-traces.synthetic")
             initial_entries = {str(entry.id) for entry in client.entries(include_hidden=True)}
-            entry = client.get_dataset("agent-traces-synthetic")
+            entry = client.get_dataset("agent-traces.synthetic")
             external = tmp_path / "external.rbl"
             catalog_blueprint().save("external", external)
             entry.register_blueprint(external.as_uri(), "external", set_default=False)
@@ -106,7 +106,7 @@ def test_catalog_register_skip_replace_and_missing_file(tmp_path: Path, rerun_bi
             assert table_default is not None and table_default.kind == "table"
             assert register.main(replace(config, out=(second_out, out))) == register.Summary(0, 4, 0, 0)
             assert {str(entry.id) for entry in client.entries(include_hidden=True)} == initial_entries
-            entry = client.get_dataset("agent-traces-synthetic")
+            entry = client.get_dataset("agent-traces.synthetic")
             assert len(entry.blueprints()) == 2
             assert not list(profile.glob("*.rbl"))
             assert len(list(second_profile.glob("*.rbl"))) == 2
@@ -119,7 +119,7 @@ def test_catalog_register_skip_replace_and_missing_file(tmp_path: Path, rerun_bi
             assert register.main(replace(config, replace=True)) == register.Summary(3, 1, 0, 0)
             assert len(list(profile.glob("*.rbl"))) == 2
             assert not list(second_profile.glob("*.rbl"))
-            entry = CatalogClient(config.catalog_url).get_dataset("agent-traces-synthetic")
+            entry = CatalogClient(config.catalog_url).get_dataset("agent-traces.synthetic")
             assert set(entry.segment_ids()) == {"known", "unknown"}
             assert len(list(extra_profile.glob("*.rbl"))) == 2
             (profile / "known.rrd").unlink()
