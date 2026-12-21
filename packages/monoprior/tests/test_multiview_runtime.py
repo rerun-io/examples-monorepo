@@ -181,7 +181,7 @@ def test_predictor_cache_distinguishes_effective_cuda_compilation() -> None:
     assert created == [eager, compiled]
 
 
-def test_predictor_cache_reloads_loopmap_only_when_its_settings_change() -> None:
+def test_predictor_cache_reloads_loopmap_only_for_load_time_settings() -> None:
     created: list[MultiviewPredictorConfig] = []
 
     class FakePredictor(MultiviewPredictor):
@@ -194,15 +194,23 @@ def test_predictor_cache_reloads_loopmap_only_when_its_settings_change() -> None
 
     cache = MultiviewPredictorCache(factory=FakePredictor)
     four_loops = MultiviewPredictorConfig(model_name="loopmap", device="cuda")
-    eight_loops = MultiviewPredictorConfig(model_name="loopmap", device="cuda", loopmap=LoopMapConfig(loops=8))
+    eight_adaptive_loops = MultiviewPredictorConfig(
+        model_name="loopmap", device="cuda", loopmap=LoopMapConfig(loops=8, adaptive_stopping=True)
+    )
+    fp32_weights = MultiviewPredictorConfig(model_name="loopmap", device="cuda", loopmap=LoopMapConfig(memory_efficient="off"))
     vggt = MultiviewPredictorConfig(model_name="vggt", device="cuda")
-    vggt_other_loopmap = MultiviewPredictorConfig(model_name="vggt", device="cuda", loopmap=LoopMapConfig(loops=8))
+    vggt_other_loopmap = MultiviewPredictorConfig(model_name="vggt", device="cuda", loopmap=LoopMapConfig(memory_efficient="off"))
 
-    for config in (four_loops, four_loops, eight_loops, vggt, vggt_other_loopmap):
+    with cache.acquire(four_loops):
+        pass
+    with cache.acquire(eight_adaptive_loops) as predictor:
+        # The pass count is read per call, so the loaded model is reused with the new settings.
+        assert predictor.config.loopmap.loops == 8
+    for config in (fp32_weights, vggt, vggt_other_loopmap):
         with cache.acquire(config):
             pass
 
-    assert created == [four_loops, eight_loops, vggt]
+    assert created == [four_loops, fp32_weights, vggt]
 
 
 def test_predictor_cache_cannot_replace_a_backend_while_a_run_uses_it() -> None:

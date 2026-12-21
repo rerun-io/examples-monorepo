@@ -29,6 +29,7 @@ class FakeLoopMapper(LoopMapper):
     """
 
     def __init__(self) -> None:
+        self.model = torch.nn.Identity()
         self.load_kwargs: dict[str, object] = {}
         self.image_shapes: list[tuple[int, ...]] = []
 
@@ -59,7 +60,7 @@ def fake_mapper(monkeypatch: pytest.MonkeyPatch) -> FakeLoopMapper:
     mapper = FakeLoopMapper()
 
     def load(_cls: type[LoopMapper], repo_id: str, **kwargs: object) -> FakeLoopMapper:
-        assert repo_id == "facebook/loopmap"
+        assert repo_id == LOOPMAP_REPO_ID
         mapper.load_kwargs = kwargs
         return mapper
 
@@ -149,3 +150,26 @@ def test_loopmap_checkpoint_reconstructs_a_shifted_view_pair_on_cuda() -> None:
         predictions[0].pinhole_param.extrinsics.world_t_cam - predictions[1].pinhole_param.extrinsics.world_t_cam
     )
     assert camera_distance > 1e-3
+
+
+def test_loopmap_warns_when_auto_acceleration_falls_back_from_triton(
+    fake_mapper: FakeLoopMapper, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from loopmap import AcceleratedInference
+
+    fake_mapper.model.accelerated_inference = AcceleratedInference(backend="pytorch")
+
+    with pytest.warns(RuntimeWarning, match="pixi run"):
+        MultiviewPredictor(MultiviewPredictorConfig(model_name="loopmap", device="cuda"))
+
+    assert "resolved to backend 'pytorch'" in capsys.readouterr().out
+
+
+def test_loopmap_on_triton_loads_without_a_warning(fake_mapper: FakeLoopMapper, recwarn: pytest.WarningsRecorder) -> None:
+    from loopmap import AcceleratedInference
+
+    fake_mapper.model.accelerated_inference = AcceleratedInference(backend="triton")
+
+    MultiviewPredictor(MultiviewPredictorConfig(model_name="loopmap", device="cuda"))
+
+    assert not [warning for warning in recwarn if issubclass(warning.category, RuntimeWarning)]

@@ -1,17 +1,19 @@
 """Typed multi-view predictor with backend-owned model and pose conventions."""
 
 import gc
+import warnings
 from _thread import LockType
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Hashable
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from threading import Lock
 from timeit import default_timer as timer
 from typing import ClassVar, Literal, TypeAlias, TypeGuard, get_args
 
 import numpy as np
 import torch
+from einops import rearrange
 from jaxtyping import Bool, Float, Float32, UInt8
 from numpy import ndarray
 from simplecv.camera_orient_utils import auto_orient_and_center_poses, rotation_matrix_between
@@ -34,7 +36,6 @@ from monopriors.third_party.g3t.utils.pose_enc import pose_encoding_to_extri_int
 MultiviewModelName: TypeAlias = Literal["vggt", "g3t", "loopmap"]
 CenterMethod: TypeAlias = Literal["poses", "focus", "none"]
 ImagePreprocessingMode: TypeAlias = Literal["crop", "pad"]
-BackendFactory: TypeAlias = Callable[["MultiviewPredictorConfig"], "MultiviewBackend"]
 LoopMapAccelerate: TypeAlias = Literal["auto", "balanced", "sparse", "low_vram", "off"]
 LoopMapMemoryEfficient: TypeAlias = Literal["auto", "on", "offload", "low_vram", "off"]
 
@@ -62,13 +63,13 @@ class LoopMapConfig:
     """LoopMap settings; only the ``loopmap`` backend reads them."""
 
     loops: int = 4
-    """Aggregator passes; with adaptive stopping, the most passes it may run."""
+    """Aggregator passes; with adaptive stopping, the most passes it may run. Read per call: no reload."""
     adaptive_stopping: bool = False
-    """Stop before ``loops`` once the latent tokens settle (LoopMap's rule, cutoff 0.2)."""
+    """Stop before ``loops`` once the latent tokens settle (LoopMap's rule, cutoff 0.2). Read per call: no reload."""
     accelerate: LoopMapAccelerate = "auto"
-    """LoopMap compute preset: Triton kernels and sparse global attention for long sequences."""
+    """LoopMap compute preset: Triton kernels and sparse global attention for long sequences. Set at load."""
     memory_efficient: LoopMapMemoryEfficient = "auto"
-    """LoopMap memory preset: chunking, host offload and INT8 trunk weights ("off" keeps FP32 weights)."""
+    """LoopMap memory preset: chunking, host offload and INT8 trunk weights ("off" keeps FP32 weights). Set at load."""
 
     def __post_init__(self) -> None:
         if self.loops < 1:
@@ -92,12 +93,11 @@ class MultiviewPredictorConfig:
 
     @property
     def cache_key(self) -> "MultiviewPredictorKey":
-        """Return the settings that change the resident predictor."""
+        """Return the settings that change the resident predictor; per-call settings are left out."""
         return MultiviewPredictorKey(
             model_name=self.model_name,
             device=self.device,
-            g3t_compile=self.model_name == "g3t" and self.device == "cuda" and self.g3t_compile,
-            loopmap=self.loopmap if self.model_name == "loopmap" else None,
+            load_settings=BACKENDS[self.model_name].load_settings(self),
         )
 
 
@@ -107,40 +107,8 @@ class MultiviewPredictorKey:
 
     model_name: MultiviewModelName
     device: Literal["cuda", "cpu"]
-    g3t_compile: bool
-    loopmap: LoopMapConfig | None
-
-
-@dataclass(slots=True)
-class DecodedBackendOutput:
-    """Depth and decoded camera tensors from one backend."""
-
-    depth: Float32[Tensor, "batch num_cams H W 1"]
-    """Per-camera depth maps."""
-    depth_conf: Float32[Tensor, "batch num_cams H W"] | None
-    """Per-pixel depth confidence; None for a backend without a confidence head."""
-    cam_T_world_b34: Float32[Tensor, "batch num_cams 3 4"]
-    """Decoded RDF world-to-camera extrinsics."""
-    intrinsic_b33: Float32[Tensor, "batch num_cams 3 3"]
-    """Decoded per-camera pinhole intrinsics."""
-    valid_mask: Bool[Tensor, "batch num_cams H W"] | None = None
-    """Pixels the backend vouches for; None keeps every pixel."""
-
-
-@dataclass(slots=True)
-class MultiviewBackendPredictions:
-    """Backend-neutral predictions at the Torch-to-NumPy boundary."""
-
-    depth: Float32[Tensor, "batch num_cams H W 1"]
-    """Per-camera depth maps."""
-    depth_conf: Float32[Tensor, "batch num_cams H W"] | None
-    """Per-pixel depth confidence; None for a backend without a confidence head."""
-    intrinsic: Float32[ndarray, "batch num_cams 3 3"]
-    """Per-camera pinhole intrinsics."""
-    cam_T_world_b34: Float32[ndarray, "batch num_cams 3 4"]
-    """World-to-camera extrinsics in Monopriors' canonical +Z-up frame."""
-    valid_mask: Bool[Tensor, "batch num_cams H W"] | None = None
-    """Pixels the backend vouches for; None keeps every pixel."""
+    load_settings: Hashable
+    """The selected backend's own load-time settings (``MultiviewBackend.load_settings``)."""
 
 
 class MultiviewBackend(ABC):
@@ -151,48 +119,72 @@ class MultiviewBackend(ABC):
     patch_size: ClassVar[int] = 14
     """The image encoder's patch size; both input sides are multiples of it."""
 
+    @abstractmethod
+    def __init__(self, config: "MultiviewPredictorConfig") -> None:
+        """Load the model that ``config`` selects."""
+
+    @classmethod
+    def load_settings(cls, config: "MultiviewPredictorConfig") -> Hashable:
+        """The settings fixed when the model loads; a change to them reloads the predictor."""
+        return None
+
     def predict(
         self,
         images: Float32[Tensor, "num_cams 3 H W"],
         *,
         center_method: CenterMethod,
-    ) -> MultiviewBackendPredictions:
+        config: "MultiviewPredictorConfig",
+    ) -> MultiviewModelPredictions:
         """Predict the common depth and camera contract in the canonical +Z-up frame."""
-        decoded: DecodedBackendOutput = self._run_and_decode(images)
-        world_T_cam_gl: Float[ndarray, "num_cams 4 4"] = _world_poses_from_camera_extrinsics(
-            decoded.cam_T_world_b34
-        )
+        decoded: MultiviewModelPredictions = self._run_and_decode(images, config)
+        world_T_cam_gl: Float[ndarray, "num_cams 4 4"] = _world_poses_from_camera_extrinsics(decoded.cam_T_world_b34)
         canonical_world_T_cam_b34: Float[ndarray, "num_cams 3 4"] = self._canonicalize_world_poses(
             world_T_cam_gl,
             center_method=center_method,
         )
-        return MultiviewBackendPredictions(
-            depth=decoded.depth,
-            depth_conf=decoded.depth_conf,
-            intrinsic=decoded.intrinsic_b33.numpy(force=True).astype(np.float32),
-            cam_T_world_b34=_camera_extrinsics_from_world_poses(canonical_world_T_cam_b34),
-            valid_mask=decoded.valid_mask,
-        )
+        return replace(decoded, cam_T_world_b34=_camera_extrinsics_from_world_poses(canonical_world_T_cam_b34))
 
     @abstractmethod
     def _run_and_decode(
         self,
         images: Float32[Tensor, "num_cams 3 H W"],
-    ) -> DecodedBackendOutput:
-        """Run a backend and decode its native camera heads."""
+        config: "MultiviewPredictorConfig",
+    ) -> MultiviewModelPredictions:
+        """Run a backend and decode its native camera heads into the NumPy contract, poses still in the model's frame."""
 
-    @abstractmethod
     def _canonicalize_world_poses(
         self,
         world_T_cam_gl: Float[ndarray, "num_cams 4 4"],
         *,
         center_method: CenterMethod,
     ) -> Float[ndarray, "num_cams 3 4"]:
-        """Apply the backend's world-orientation policy."""
+        """Rotate a gravity-free reconstruction so the up direction estimated from its cameras is +Z."""
+        oriented_world_T_cam_b34, _ = auto_orient_and_center_poses(
+            world_T_cam_gl.astype(np.float64), method="up", center_method=center_method
+        )
+        return oriented_world_T_cam_b34
 
     @abstractmethod
     def close(self) -> None:
         """Release model-owned accelerator memory."""
+
+
+def _numpy_predictions(
+    *,
+    depth: Float32[Tensor, "batch num_cams H W 1"],
+    depth_conf: Float32[Tensor, "batch num_cams H W"] | None,
+    cam_T_world_b34: Float32[Tensor, "batch num_cams 3 4"],
+    intrinsics: Float32[Tensor, "batch num_cams 3 3"],
+    valid_mask: Bool[ndarray, "batch num_cams H W"] | None = None,
+) -> MultiviewModelPredictions:
+    """Move a backend's decoded tensors to the NumPy prediction contract."""
+    return MultiviewModelPredictions(
+        depth=depth.numpy(force=True),
+        depth_conf=None if depth_conf is None else depth_conf.numpy(force=True),
+        intrinsic=intrinsics.numpy(force=True).astype(np.float32),
+        cam_T_world_b34=cam_T_world_b34.numpy(force=True).astype(np.float32),
+        valid_mask=valid_mask,
+    )
 
 
 def decode_g3t_camera_heads(
@@ -236,10 +228,9 @@ def _inference_dtype(device: Literal["cuda", "cpu"]) -> torch.dtype:
 
 
 def _world_poses_from_camera_extrinsics(
-    cam_T_world_b34: Float32[Tensor, "batch num_cams 3 4"],
+    cam_T_world_np: Float32[ndarray, "batch num_cams 3 4"],
 ) -> Float[ndarray, "num_cams 4 4"]:
     """Convert a singleton batch of RDF world-to-camera poses to RUB camera-to-world poses."""
-    cam_T_world_np: Float32[ndarray, "batch num_cams 3 4"] = cam_T_world_b34.numpy(force=True).astype(np.float32)
     if cam_T_world_np.shape[0] != 1:
         raise ValueError("Only batch size 1 is supported for multi-view inference.")
     num_cams: int = cam_T_world_np.shape[1]
@@ -252,18 +243,6 @@ def _world_poses_from_camera_extrinsics(
     )
     world_T_cam_cv: Float32[ndarray, "num_cams 4 4"] = np.linalg.inv(cam_T_world_b44).astype(np.float32)
     return convert_pose(world_T_cam_cv, CameraConventions.CV, CameraConventions.GL)
-
-
-def _orient_up_from_cameras(
-    world_T_cam_gl: Float[ndarray, "num_cams 4 4"],
-    *,
-    center_method: CenterMethod,
-) -> Float[ndarray, "num_cams 3 4"]:
-    """Rotate a gravity-free reconstruction so the up direction estimated from its cameras is +Z."""
-    oriented_world_T_cam_b34, _ = auto_orient_and_center_poses(
-        world_T_cam_gl.astype(np.float64), method="up", center_method=center_method
-    )
-    return oriented_world_T_cam_b34
 
 
 def _camera_extrinsics_from_world_poses(
@@ -299,7 +278,8 @@ class VGGTBackend(MultiviewBackend):
     def _run_and_decode(
         self,
         images: Float32[Tensor, "num_cams 3 H W"],
-    ) -> DecodedBackendOutput:
+        config: MultiviewPredictorConfig,
+    ) -> MultiviewModelPredictions:
         with torch.no_grad(), amp_autocast(device_type=self.device, dtype=self.dtype):
             raw_predictions: dict[str, Tensor] = self.model(images)
         image_size_hw: tuple[int, int] = (images.shape[-2], images.shape[-1])
@@ -307,21 +287,12 @@ class VGGTBackend(MultiviewBackend):
         cam_T_world_b34: Float32[Tensor, "batch num_cams 3 4"] = decoded[0]
         intrinsic_b33: Float32[Tensor, "batch num_cams 3 3"] | None = decoded[1]
         assert intrinsic_b33 is not None
-        return DecodedBackendOutput(
+        return _numpy_predictions(
             depth=raw_predictions["depth"],
             depth_conf=raw_predictions["depth_conf"],
             cam_T_world_b34=cam_T_world_b34,
-            intrinsic_b33=intrinsic_b33,
+            intrinsics=intrinsic_b33,
         )
-
-    def _canonicalize_world_poses(
-        self,
-        world_T_cam_gl: Float[ndarray, "num_cams 4 4"],
-        *,
-        center_method: CenterMethod,
-    ) -> Float[ndarray, "num_cams 3 4"]:
-        """Estimate VGGT's up direction from its camera poses."""
-        return _orient_up_from_cameras(world_T_cam_gl, center_method=center_method)
 
     def close(self) -> None:
         self.model.cpu()
@@ -329,6 +300,11 @@ class VGGTBackend(MultiviewBackend):
 
 class G3TBackend(MultiviewBackend):
     """G3T adapter that preserves predicted gravity and normalizes it to +Z up."""
+
+    @classmethod
+    def load_settings(cls, config: "MultiviewPredictorConfig") -> Hashable:
+        """Whether the model is compiled, which only happens on CUDA."""
+        return config.device == "cuda" and config.g3t_compile
 
     def __init__(self, config: MultiviewPredictorConfig) -> None:
         self.device: Literal["cuda", "cpu"] = config.device
@@ -363,7 +339,8 @@ class G3TBackend(MultiviewBackend):
     def _run_and_decode(
         self,
         images: Float32[Tensor, "num_cams 3 H W"],
-    ) -> DecodedBackendOutput:
+        config: MultiviewPredictorConfig,
+    ) -> MultiviewModelPredictions:
         inference_model: Callable[[Tensor], dict[str, Tensor]] = self.model
         if self._compiled_model is not None:
             self._warm_position_caches(images)
@@ -379,11 +356,11 @@ class G3TBackend(MultiviewBackend):
         )
         cam_T_world_b34: Float32[Tensor, "batch num_cams 3 4"] = decoded[0]
         intrinsic_b33: Float32[Tensor, "batch num_cams 3 3"] = decoded[1]
-        return DecodedBackendOutput(
+        return _numpy_predictions(
             depth=raw_predictions["depth"],
             depth_conf=raw_predictions["depth_conf"],
             cam_T_world_b34=cam_T_world_b34,
-            intrinsic_b33=intrinsic_b33,
+            intrinsics=intrinsic_b33,
         )
 
     def _canonicalize_world_poses(
@@ -421,11 +398,15 @@ class LoopMapBackend(MultiviewBackend):
     input_size: ClassVar[int] = 512
     patch_size: ClassVar[int] = 16
 
+    @classmethod
+    def load_settings(cls, config: "MultiviewPredictorConfig") -> Hashable:
+        """The compute and memory presets; LoopMap quantizes its weights at load under ``memory_efficient``."""
+        return (config.loopmap.accelerate, config.loopmap.memory_efficient)
+
     def __init__(self, config: MultiviewPredictorConfig) -> None:
         # Imported here so environments without LoopMap (exo-calib, vistadream) still import this module.
-        from loopmap import LoopMapper
+        from loopmap import AcceleratedInference, LoopMapper
 
-        self.config: LoopMapConfig = config.loopmap
         self.mapper: LoopMapper = LoopMapper.from_pretrained(
             LOOPMAP_REPO_ID,
             revision=LOOPMAP_CHECKPOINT_REVISION,
@@ -434,54 +415,61 @@ class LoopMapBackend(MultiviewBackend):
             accelerate=config.loopmap.accelerate,
             memory_efficient=config.loopmap.memory_efficient,
         )
+        # LoopMapper resolves "auto" at construction and keeps the result on its model.
+        accelerated: object = getattr(self.mapper.model, "accelerated_inference", None)
+        resolved_backend: str = accelerated.backend if isinstance(accelerated, AcceleratedInference) else "off"
+        print(f"LoopMap accelerate={config.loopmap.accelerate!r} resolved to backend {resolved_backend!r}.")
+        if config.device == "cuda" and config.loopmap.accelerate != "off" and resolved_backend != "triton":
+            warnings.warn(
+                "LoopMap fell back from its Triton kernels to a slower backend. Triton could not compile on this GPU; "
+                "on Blackwell this happens when the environment is not activated (run through `pixi run`), "
+                "because Triton then finds no ptxas.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     def _run_and_decode(
         self,
         images: Float32[Tensor, "num_cams 3 H W"],
-    ) -> DecodedBackendOutput:
+        config: MultiviewPredictorConfig,
+    ) -> MultiviewModelPredictions:
+        from loopmap import LoopResult, Reconstruction
         from loopmap.utils.edges import non_edge_masks
 
+        loops: int = config.loopmap.loops
         # adaptive_stopping=None is LoopMap's default rule with max_steps as its bound; False disables the
         # rule, so the loop runs exactly max_steps passes.
-        result = self.mapper.loop(
+        result: LoopResult = self.mapper.loop(
             images,
-            max_steps=self.config.loops,
-            adaptive_stopping=None if self.config.adaptive_stopping else False,
+            max_steps=loops,
+            adaptive_stopping=None if config.loopmap.adaptive_stopping else False,
         )
-        reconstruction = result.stop_result
+        reconstruction: Reconstruction | None = result.stop_result
         if reconstruction is None:
             raise RuntimeError("LoopMap returned no reconstruction for its stop pass.")
-        print(f"LoopMap ran {result.stop_step} of at most {self.config.loops} passes.")
+        print(f"LoopMap ran {result.stop_step} of at most {loops} passes.")
 
-        camera_to_world: Float32[Tensor, "num_cams 4 4"] = reconstruction.camera_to_world
-        intrinsic_b33: Float32[Tensor, "batch num_cams 3 3"] = reconstruction.intrinsics.clone()[None]
+        world_T_cam: Float32[Tensor, "num_cams 4 4"] = reconstruction.camera_to_world
+        intrinsics: Float32[Tensor, "num_cams 3 3"] = reconstruction.intrinsics.clone()
         # LoopMap puts the first pixel centre at (0, 0); our pinholes put it at (0.5, 0.5).
-        intrinsic_b33[..., :2, 2] += 0.5
+        intrinsics[:, :2, 2] += 0.5
         valid_mask: Bool[ndarray, "num_cams H W"] = non_edge_masks(
-            reconstruction.points.numpy(force=True), camera_to_world.numpy(force=True)
+            reconstruction.points.numpy(force=True), world_T_cam.numpy(force=True)
         )
-        return DecodedBackendOutput(
-            depth=reconstruction.depth[None, ..., None],
+        return _numpy_predictions(
+            depth=rearrange(reconstruction.depth, "num_cams h w -> 1 num_cams h w 1"),
             depth_conf=None,
-            cam_T_world_b34=torch.linalg.inv(camera_to_world)[None, :, :3, :],
-            intrinsic_b33=intrinsic_b33,
-            valid_mask=torch.from_numpy(valid_mask)[None],
+            cam_T_world_b34=rearrange(torch.linalg.inv(world_T_cam)[:, :3, :], "num_cams r c -> 1 num_cams r c"),
+            intrinsics=rearrange(intrinsics, "num_cams r c -> 1 num_cams r c"),
+            valid_mask=rearrange(valid_mask, "num_cams h w -> 1 num_cams h w"),
         )
-
-    def _canonicalize_world_poses(
-        self,
-        world_T_cam_gl: Float[ndarray, "num_cams 4 4"],
-        *,
-        center_method: CenterMethod,
-    ) -> Float[ndarray, "num_cams 3 4"]:
-        """Estimate LoopMap's up direction from its camera poses; it predicts no gravity."""
-        return _orient_up_from_cameras(world_T_cam_gl, center_method=center_method)
 
     def close(self) -> None:
+        # LoopMapper has no public release call; moving its model off the GPU is what VGGT and G3T do too.
         self.mapper.model.cpu()
 
 
-BACKEND_FACTORIES: dict[MultiviewModelName, BackendFactory] = {
+BACKENDS: dict[MultiviewModelName, type[MultiviewBackend]] = {
     "vggt": VGGTBackend,
     "g3t": G3TBackend,
     "loopmap": LoopMapBackend,
@@ -495,7 +483,7 @@ class MultiviewPredictor:
         self.config: MultiviewPredictorConfig = config
         load_start: float = timer()
         print(f"Loading {config.model_name.upper()} model...")
-        self.backend: MultiviewBackend = BACKEND_FACTORIES[config.model_name](config)
+        self.backend: MultiviewBackend = BACKENDS[config.model_name](config)
         print("Model loaded in", timer() - load_start, "seconds")
 
     def __call__(
@@ -513,16 +501,10 @@ class MultiviewPredictor:
         )
         images: Float32[Tensor, "num_cams 3 H W"] = preprocess_results.images.to(self.config.device)
         print("Running inference...")
-        backend_predictions: MultiviewBackendPredictions = self.backend.predict(
+        predictions: MultiviewModelPredictions = self.backend.predict(
             images,
             center_method=center_method,
-        )
-        predictions: MultiviewModelPredictions = MultiviewModelPredictions(
-            depth=backend_predictions.depth.numpy(force=True),
-            depth_conf=None if backend_predictions.depth_conf is None else backend_predictions.depth_conf.numpy(force=True),
-            intrinsic=backend_predictions.intrinsic,
-            cam_T_world_b34=backend_predictions.cam_T_world_b34,
-            valid_mask=None if backend_predictions.valid_mask is None else backend_predictions.valid_mask.numpy(force=True),
+            config=self.config,
         )
         return generate_multiview_pred(
             predictions,
@@ -562,4 +544,6 @@ class MultiviewPredictorCache:
                 self._key = requested_key
             if self._predictor is None:
                 raise RuntimeError("Predictor cache failed to construct a predictor.")
+            # Same key, so the same loaded model; the requested config carries the per-call settings.
+            self._predictor.config = config
             yield self._predictor
