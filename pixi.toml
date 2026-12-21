@@ -417,9 +417,6 @@ loopmap = { git = "https://github.com/facebookresearch/loopmap.git", rev = "7f17
 
 [feature.monoprior.activation.env]
 PACKAGE_DIR = "packages/monoprior"
-# Triton 3.7 looks for ptxas-blackwell on SM 12.x and finds none here; CUDA 13's ptxas supports sm_120.
-# Without it LoopMap's accelerate="auto" falls back to its slower PyTorch kernels on Blackwell.
-TRITON_PTXAS_BLACKWELL_PATH = "$CONDA_PREFIX/bin/ptxas"
 PYREFLY_TARGET = "monopriors/apis monopriors/data monopriors/gradio_ui monopriors/models monopriors/dc_utils.py monopriors/depth_utils.py monopriors/rr_logging_utils.py monopriors/scale_utils.py monopriors/__init__.py monopriors/third_party/zipdepth monopriors/third_party/liteanystereo monopriors/third_party/fast_foundationstereo monopriors/third_party/xlens"
 
 # ── Download tasks (hidden, used as depends-on) ─────────────────────────
