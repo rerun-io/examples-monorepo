@@ -173,3 +173,19 @@ def test_loopmap_on_triton_loads_without_a_warning(fake_mapper: FakeLoopMapper, 
     MultiviewPredictor(MultiviewPredictorConfig(model_name="loopmap", device="cuda"))
 
     assert not [warning for warning in recwarn if issubclass(warning.category, RuntimeWarning)]
+
+
+def test_missing_gated_checkpoint_names_the_repo_and_the_way_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    def missing(_cls: type[LoopMapper], repo_id: str, **_kwargs: object) -> LoopMapper:
+        raise LocalEntryNotFoundError(f"{repo_id} is not in the local cache")
+
+    monkeypatch.setattr(LoopMapper, "from_pretrained", classmethod(missing))
+
+    with pytest.raises(RuntimeError, match="gated") as raised:
+        MultiviewPredictor(MultiviewPredictorConfig(device="cpu", local_files_only=True))
+
+    message = str(raised.value)
+    assert LOOPMAP_REPO_ID in message
+    assert "model-name vggt" in message

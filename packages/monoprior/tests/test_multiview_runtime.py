@@ -54,11 +54,21 @@ def _prediction() -> MultiviewPred:
     )
 
 
-def test_gradio_apps_default_to_pure_g3t() -> None:
-    assert DEFAULT_CALIBRATOR_CONFIG.predictor_config.model_name == "g3t"
+def test_loopmap_is_the_default_backend_of_the_config_and_both_gradio_apps() -> None:
+    assert MultiviewPredictorConfig().model_name == "loopmap"
+    assert DEFAULT_CALIBRATOR_CONFIG.predictor_config.model_name == "loopmap"
     assert DEFAULT_CALIBRATOR_CONFIG.refine_depth_maps is False
     assert DEFAULT_CALIBRATOR_CONFIG.segment_people is False
-    assert DEFAULT_PREDICTOR_CONFIG.model_name == "g3t"
+    assert DEFAULT_PREDICTOR_CONFIG.model_name == "loopmap"
+
+
+def test_synced_video_calibration_takes_model_gravity_only_from_g3t(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="model-name g3t"):
+        CalibConfig(videos_dir=tmp_path, gravity="model")
+
+    calib = CalibConfig(videos_dir=tmp_path, gravity="model", predictor_config=MultiviewPredictorConfig(model_name="g3t"))
+
+    assert calib.predictor_config.model_name == "g3t"
 
 
 def test_geometry_has_one_config_source_and_forwards_center_method() -> None:

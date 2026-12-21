@@ -80,8 +80,8 @@ class LoopMapConfig:
 class MultiviewPredictorConfig:
     """Construction settings requested for a predictor instance."""
 
-    model_name: MultiviewModelName = "vggt"
-    """Model backend: standard VGGT, gravity-aligned G3T, or looped LoopMap."""
+    model_name: MultiviewModelName = "loopmap"
+    """Model backend: looped LoopMap (default; gated weights), standard VGGT, or gravity-aligned G3T."""
     device: Literal["cuda", "cpu"] = "cuda"
     """Torch execution device."""
     local_files_only: bool = False
@@ -405,16 +405,25 @@ class LoopMapBackend(MultiviewBackend):
 
     def __init__(self, config: MultiviewPredictorConfig) -> None:
         # Imported here so environments without LoopMap (exo-calib, vistadream) still import this module.
+        from huggingface_hub.errors import LocalEntryNotFoundError, RepositoryNotFoundError
         from loopmap import AcceleratedInference, LoopMapper
 
-        self.mapper: LoopMapper = LoopMapper.from_pretrained(
-            LOOPMAP_REPO_ID,
-            revision=LOOPMAP_CHECKPOINT_REVISION,
-            local_files_only=config.local_files_only,
-            device=config.device,
-            accelerate=config.loopmap.accelerate,
-            memory_efficient=config.loopmap.memory_efficient,
-        )
+        try:
+            self.mapper: LoopMapper = LoopMapper.from_pretrained(
+                LOOPMAP_REPO_ID,
+                revision=LOOPMAP_CHECKPOINT_REVISION,
+                local_files_only=config.local_files_only,
+                device=config.device,
+                accelerate=config.loopmap.accelerate,
+                memory_efficient=config.loopmap.memory_efficient,
+            )
+        except (RepositoryNotFoundError, LocalEntryNotFoundError) as error:  # GatedRepoError is a RepositoryNotFoundError
+            raise RuntimeError(
+                f"Could not load the LoopMap checkpoint {LOOPMAP_REPO_ID}@{LOOPMAP_CHECKPOINT_REVISION[:7]}. "
+                f"Access to it is gated: request it at https://huggingface.co/{LOOPMAP_REPO_ID}, log in with "
+                "`hf auth login`, and download it once without local_files_only. To use another backend instead, "
+                "pass --predictor-config.model-name vggt (or model_name='vggt' / 'g3t' in MultiviewPredictorConfig)."
+            ) from error
         # LoopMapper resolves "auto" at construction and keeps the result on its model.
         accelerated: object = getattr(self.mapper.model, "accelerated_inference", None)
         resolved_backend: str = accelerated.backend if isinstance(accelerated, AcceleratedInference) else "off"
