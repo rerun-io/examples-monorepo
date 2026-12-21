@@ -44,6 +44,7 @@ from monopriors.gradio_ui._multiview_runtime import PREDICTOR_CACHE
 from monopriors.models.multiview.multiview_predictor import (
     IMAGE_PREPROCESSING_MODES,
     MULTIVIEW_MODEL_NAMES,
+    CheckpointUnavailableError,
     MultiviewPredictorConfig,
 )
 
@@ -215,12 +216,16 @@ def multiview_geometry_fn(
         rr.set_time(TIMELINE, duration=0)
 
         # Run the exact backend captured in this request.
-        with PREDICTOR_CACHE.acquire(request.predictor_config) as multiview_predictor:
-            result: MultiviewGeometryResult = run_multiview_geometry(
-                rgb_list=request.rgb_list,
-                multiview_predictor=multiview_predictor,
-                config=request.geometry_config,
-            )
+        try:
+            with PREDICTOR_CACHE.acquire(request.predictor_config) as multiview_predictor:
+                result: MultiviewGeometryResult = run_multiview_geometry(
+                    rgb_list=request.rgb_list,
+                    multiview_predictor=multiview_predictor,
+                    config=request.geometry_config,
+                )
+        except CheckpointUnavailableError as error:
+            # Gradio shows only a gr.Error's message; any other exception becomes a bare "Error" toast.
+            raise gr.Error(str(error)) from error
 
         # Log per-camera results: pinhole + filtered depth (auto-unprojected to 3D by Rerun)
         for mv_pred, depth_conf in zip(result.mv_pred_list, result.depth_confidences, strict=True):

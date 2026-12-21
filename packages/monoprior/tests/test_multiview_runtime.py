@@ -445,3 +445,25 @@ def test_geometry_keeps_valid_pixels_when_the_backend_has_no_confidence() -> Non
 
     np.testing.assert_array_equal(result.depth_confidences[0], [[255, 0], [255, 255]])
     np.testing.assert_array_equal(result.depth_confidences[1], [[255, 255], [255, 255]])
+
+
+def test_geometry_app_shows_the_unavailable_checkpoint_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    import uuid
+
+    import gradio as gr
+
+    from monopriors.gradio_ui import multiview_geometry_ui
+    from monopriors.models.multiview.multiview_predictor import CheckpointUnavailableError
+
+    def unavailable(_config: MultiviewPredictorConfig) -> MultiviewPredictor:
+        raise CheckpointUnavailableError("facebook/loopmap is gated; pick vggt")
+
+    monkeypatch.setattr(multiview_geometry_ui, "PREDICTOR_CACHE", MultiviewPredictorCache(factory=unavailable))
+    request = multiview_geometry_ui.MultiviewGeometryRequest(
+        rgb_list=[np.zeros((2, 2, 3), dtype=np.uint8)],
+        predictor_config=MultiviewPredictorConfig(device="cpu"),
+        geometry_config=MultiviewGeometryConfig(),
+    )
+
+    with pytest.raises(gr.Error, match="facebook/loopmap is gated; pick vggt"):
+        list(multiview_geometry_ui.multiview_geometry_fn(uuid.uuid4(), request))

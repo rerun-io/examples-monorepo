@@ -58,6 +58,10 @@ def is_image_preprocessing_mode(value: str) -> TypeGuard[ImagePreprocessingMode]
     return value in IMAGE_PREPROCESSING_MODES
 
 
+class CheckpointUnavailableError(RuntimeError):
+    """A backend's checkpoint cannot be loaded: no access to a gated repo, or not in the local cache."""
+
+
 @dataclass(frozen=True, slots=True)
 class LoopMapConfig:
     """LoopMap settings; only the ``loopmap`` backend reads them."""
@@ -78,7 +82,13 @@ class LoopMapConfig:
 
 @dataclass(frozen=True, slots=True)
 class MultiviewPredictorConfig:
-    """Construction settings requested for a predictor instance."""
+    """Load-time and per-call settings for a predictor; ``cache_key`` selects the load-time part.
+
+    Per-call settings (LoopMap's ``loops`` and ``adaptive_stopping``) are read from ``MultiviewPredictor.config``
+    on every call. ``MultiviewPredictorCache.acquire`` rebinds that attribute to the requested config; a
+    directly built ``MultiviewPredictor`` changes them only by assigning a new config (``dataclasses.replace``)
+    with the same ``cache_key``.
+    """
 
     model_name: MultiviewModelName = "loopmap"
     """Model backend: looped LoopMap (default; gated weights), standard VGGT, or gravity-aligned G3T."""
@@ -418,11 +428,15 @@ class LoopMapBackend(MultiviewBackend):
                 memory_efficient=config.loopmap.memory_efficient,
             )
         except (RepositoryNotFoundError, LocalEntryNotFoundError) as error:  # GatedRepoError is a RepositoryNotFoundError
-            raise RuntimeError(
-                f"Could not load the LoopMap checkpoint {LOOPMAP_REPO_ID}@{LOOPMAP_CHECKPOINT_REVISION[:7]}. "
-                f"Access to it is gated: request it at https://huggingface.co/{LOOPMAP_REPO_ID}, log in with "
-                "`hf auth login`, and download it once without local_files_only. To use another backend instead, "
-                "pass --predictor-config.model-name vggt (or model_name='vggt' / 'g3t' in MultiviewPredictorConfig)."
+            raise CheckpointUnavailableError(
+                f"Could not load the LoopMap checkpoint {LOOPMAP_REPO_ID}@{LOOPMAP_CHECKPOINT_REVISION[:7]}: "
+                "it is gated, or not in the local Hugging Face cache (offline or local_files_only). "
+                f"Request access at https://huggingface.co/{LOOPMAP_REPO_ID}, run `hf auth login`, and download it once. "
+                "To use another backend instead, set the predictor config's model_name to 'vggt' (or 'g3t'): "
+                "pick it in the app's model dropdown, or pass the CLI flag that ends in `predictor-config.model-name`, "
+                "e.g. --predictor-config.model-name vggt (multiview_geometry), "
+                "--mv-calibrator-config.predictor-config.model-name vggt (multiview_calibration), "
+                "--calib-config.predictor-config.model-name vggt (mv-api)."
             ) from error
         # LoopMapper resolves "auto" at construction and keeps the result on its model.
         accelerated: object = getattr(self.mapper.model, "accelerated_inference", None)
@@ -553,6 +567,7 @@ class MultiviewPredictorCache:
                 self._key = requested_key
             if self._predictor is None:
                 raise RuntimeError("Predictor cache failed to construct a predictor.")
-            # Same key, so the same loaded model; the requested config carries the per-call settings.
+            # Same key, so the same loaded model. Rebinding config is how per-call settings reach the run;
+            # the lock is held for the whole yield, so no other request sees this config.
             self._predictor.config = config
             yield self._predictor
