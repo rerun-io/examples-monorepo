@@ -41,6 +41,13 @@ class LinearCodes:
 
 @dataclass(frozen=True, slots=True)
 class LogCodes:
+    """10-bit log codes over ``[depth_min, depth_max]`` metres: an option for near-range depth; linear codes stay the first choice.
+
+    Measured on lossless libaom (2026-11-30, PR #907), log codes over the clip's own range halve the error below 1 m
+    (table-top 0.26-1.6 m: p99 2.0 mm against 4.8 mm). But on ARKitScenes, HO-Cap and outdoor LeRobot depth, linear codes
+    give about the same or a lower p99 error, and log files are up to 2x larger on noisy sensors.
+    """
+
     depth_min: float
     depth_max: float
 
@@ -100,6 +107,11 @@ def to_log_codes(depth_m: Float64[ndarray, "n h w"], log: LogCodes) -> UInt16[nd
 
 
 def encode_av1(codes: UInt16[ndarray, "n h w"], gop: int = 10, *, threads: int = 8, crf: int | None = None) -> list[bytes]:
+    """Encode codes with libaom, lossless unless ``crf`` is given.
+
+    Not NVENC: ``av1_nvenc`` has no lossless mode, and at QP 1 it changes 4-15 % of the codes and turns holes into small
+    codes that show as false points at the camera. ``simplecv.depth_video`` accepts that loss (NVENC, ``DEPTH_QP``).
+    """
     require(int(codes.max(initial=0)) <= MAX_CODE, f"codes must fit 10 bits (max {MAX_CODE})")
     require(1 <= gop <= MAX_GOP and threads >= 1 and (crf is None or 0 <= crf <= 63), f"gop must be in [1, {MAX_GOP}], threads>=1, crf in [0,63]")
     n, h, w = codes.shape
