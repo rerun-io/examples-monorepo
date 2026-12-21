@@ -111,14 +111,19 @@ says nothing beyond ``has_pose``; a missing pose is a gap in the mocap labels, n
 also needs HOT3D's own ``qa_pass`` for that camera and frame."""
 
 
+def dataset_stem(dataset: str) -> str:
+    """The dataset without its catalog prefix: ``show3d`` for ``dataforge.<tier>.show3d`` and for the dashed
+    ``dataforge-show3d[-<tier>]`` that track sidecars written before the dotted names hold. Only the camera layout reads it;
+    the spec tables are keyed by the full catalog name."""
+    return dataset.removeprefix("dataforge-").split(".")[-1]
+
+
 def is_show3d(dataset: str) -> bool:
-    """Any tier of SHOW3D: the name after ``dataforge.<tier>.``."""
-    return dataset.split(".")[-1].startswith("show3d")
+    return dataset_stem(dataset).startswith("show3d")
 
 
 def is_hot3d(dataset: str) -> bool:
-    """Any tier of HOT3D (Aria or Quest 3): the name after ``dataforge.<tier>.``."""
-    return dataset.split(".")[-1].startswith("hot3d")
+    return dataset_stem(dataset).startswith("hot3d")
 
 
 def layout_for(dataset: str) -> DatasetLayout:

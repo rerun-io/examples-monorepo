@@ -22,7 +22,7 @@ from simplecv.testing import encode_depth_av1  # noqa: E402
 
 GOP: int = 10
 METER: float = 1000.0 / 6.0
-ARKIT_DEPTH_AV1: Path = Path("/mnt/nas/datasets/arkitscenes/dataforge.full.arkitscenes.2026.12/depth")
+ARKIT_DEPTH_AV1: Path = Path("/mnt/nas/datasets/arkitscenes/dataforge-arkitscenes.2026.12/depth")
 """dataforge ARKitScenes depth layers (read only); the integration test skips without them."""
 
 

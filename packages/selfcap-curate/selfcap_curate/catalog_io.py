@@ -36,7 +36,7 @@ from selfcap_curate.links import SpeedSeries, pose_speed
 from selfcap_curate.records import CatalogHands, EpisodeKey, PhoneDetections, SelfcapLayout, TimeSync, read_frozen_sync
 
 CATALOG_URL: str = "rerun+http://127.0.0.1:51235"
-DATASET_NAME: str = "dataforge.full.selfcap"
+DATASET_NAME: str = catalog_name("selfcap", "full")
 
 
 @dataclass(frozen=True, slots=True)
