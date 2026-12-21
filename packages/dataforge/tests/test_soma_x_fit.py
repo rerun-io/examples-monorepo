@@ -79,7 +79,7 @@ def test_the_step_reads_ahead_and_writes_behind_and_keeps_one_timing_record_per_
     out: Path = tmp_path / "out"
     converted(bucket, tmp_path / "raw", out, monkeypatch)
     step.main(step.Config(dataset="gsi-robocap", output_root=out))
-    assert (out / f"hand_mesh/gsi-robocap__{EPISODE}.rrd").is_file()
+    assert (out / f"hand_mesh/{EPISODE}.rrd").is_file()
     [record] = load_records(out / "timing/soma_x.jsonl", ConvertRecord)
     assert record.error is None and {"read", "fit:left", "fit:right"} <= set(record.stage_s)
 

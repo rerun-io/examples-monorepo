@@ -11,7 +11,8 @@
   sign-in. `https://public.rrd.store/RoboCap-10k/manifest.parquet` (202 MB) lists every episode with its
   `rrd_key`, `rrd_bytes`, `rrd_sha256`, `duration_s`, `task`, `hf_shard` and `hf_episode_index`; each episode is one
   rrd at `https://public.rrd.store/<rrd_key>` (plain GET; the bucket cannot be listed).
-- Catalog dataset `dataforge-gsi-robocap`; one segment per episode, recording id `gsi-robocap__<episode_id>`.
+- Catalog dataset `dataforge-gsi-robocap`; one segment per episode, recording id `<episode_id>` (`ep_<id>`, GSI's own: a bucket
+  prefix of any layer registers into the same segments as GSI's `episodes/`). Layers written before 2026-12-14 carry `gsi-robocap__<episode_id>`.
 - An episode rrd (rerun-sdk 0.38, application `gsi-oss-six-view`, recording id = episode id) holds six H.265 views
   with their pinholes and rig extrinsics, GSI's SLAM pose, both hands' keypoints and MANO parameters (no vertices),
   timed captions, a dense-caption record, a per-frame yield index, provenance and calibration JSON and a SLAM clip
@@ -205,8 +206,9 @@ the rotations at the mid level of detail; the mesh is posed again at XLO (134 ve
   rather than a lens: in Rerun 0.44 no lens or chunk call reads, renames or drops a timeline. GSI's H.265 makes ffmpeg
   skip SEI NALUs (type 39) and, after a seek, an IDR slice header (type 5); GSI's untouched files log the same
   warnings, and every view still renders.
-- `pose`: `/world/gt/coco133_xyz` (GSI's 21 joints per hand in COCO-133 slots, nothing derived, confidence 1.0 for
-  every finite joint: GSI ships no score), `/world/gt/hands/<side>/{confidence,wrist,mano}`. `confidence` is GSI's
+- `pose`: `/world/gt/coco133_xyz` (GSI's 21 joints per hand in COCO-133 slots, nothing derived; GSI ships no joint
+  score, so every joint's confidence is its hand's `is_usable`: 1.0 usable, 0.0 not, and the same in `projections`),
+  `/world/gt/hands/<side>/{confidence,wrist,mano}`. `confidence` is GSI's
   `is_usable`; `wrist` puts joint 0 at the MANO `global_orient`; `mano` keeps GSI's record (rig frame). Plus
   `property:pose:mano_*` (the encoding above).
 - `projections`: `coco133_uv_projected` of every view, through its pinhole, NaN off the image.

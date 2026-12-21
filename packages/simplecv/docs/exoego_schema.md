@@ -771,11 +771,11 @@ copy of an entity the other layers write.
   /<child>                               the source pinhole's other children the card draws, 2D positions scaled the same way
 ```
 
-- **Layer** `preview`; **timeline** `preview_time` (duration). Its values are the `video_time` values of the copied
-  rows; only rows inside the window exist, and the layer has no other timeline. A card set to `preview_time` loops over
-  the window.
-- **Window**: the whole segment if it lasts 15 s or less, else its middle 15 s, on `video_time` of the source camera's
-  video. Video samples are decoded from the keyframe before the window. The latest row before the window of each copied component is kept at the
+- **Layer** `preview`; **timeline** `preview_time` (duration). Its values are the copied rows' values of the dataset's
+  video clock: `video_time`, or the clock the video pointers name (§18; `capture_time` for GSI in place). Only rows
+  inside the window exist, and the layer has no other timeline. A card set to `preview_time` loops over the window.
+- **Window**: the whole segment if it lasts 15 s or less, else its middle 15 s, on that clock of the source camera's
+  video; a pointed camera's video is read at the stream its pointer names. Video samples are decoded from the keyframe before the window. The latest row before the window of each copied component is kept at the
   window start, so state set before the window holds in it. `window_start_ns` (inclusive) and
   `window_end_ns` (exclusive) record it.
 - **Source camera**: the reference camera (§4) of the ego rig (`kind = "ego"`) if there is one, else of `rig_00`; if

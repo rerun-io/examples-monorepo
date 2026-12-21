@@ -163,6 +163,23 @@ def episode_streams(rrd: Path) -> Streams:
         return reader.stream
 
 
+SHIPPED_TEMPORAL: tuple[str, ...] = ("/hand/**", "/slam/rig", "/captions")
+"""The temporal entities ``shipped_store`` reads."""
+RIG_ENTITIES: tuple[str, ...] = ("/slam/index", "/slam/meta")
+"""The SLAM entities ``rig_stream`` copies, static or temporal."""
+VIDEO_SUBTREE: str = "/camera"
+"""GSI's videos and its own rig pose: the only temporal chunks no reader takes (video samples, keyframe flags, the pose on
+``/camera`` itself). Every reader above stays outside it, which ``fetched`` relies on."""
+
+
+def fetched(entity_path: str, *, is_static: bool) -> bool:
+    """Whether a ranged read of an episode takes a chunk (``dataforge.gsi.range_source``): every static chunk and every temporal
+    one outside ``VIDEO_SUBTREE``. A superset of what the converter reads (``SHIPPED_TEMPORAL``, ``RIG_ENTITIES``, the static
+    pinholes and properties): about 2.3 % of an episode's bytes. A chunk this skips stays a hole in the sparse file, so a reader
+    that ever reads one must change this rule in the same edit (``tests/test_gsi_range_source.py`` holds them together)."""
+    return is_static or not (entity_path == VIDEO_SUBTREE or entity_path.startswith(f"{VIDEO_SUBTREE}/"))
+
+
 def shipped_store(streams: Streams) -> rrc.ChunkStore:
     """Every chunk of the episode but its videos, in memory: what ``read_episode``, ``read_extras`` and the base layer's
     properties and calibration read.
@@ -172,7 +189,7 @@ def shipped_store(streams: Streams) -> rrc.ChunkStore:
     on disk.
     """
     static: rrc.LazyChunkStream = streams().filter(is_static=True)
-    temporal: rrc.LazyChunkStream = streams().filter(content=["/hand/**", "/slam/rig", "/captions"], is_static=False)
+    temporal: rrc.LazyChunkStream = streams().filter(content=list(SHIPPED_TEMPORAL), is_static=False)
     return rrc.LazyChunkStream.merge(static, temporal).collect()
 
 
@@ -197,7 +214,7 @@ def rig_stream(streams: Streams, t0_ns: int) -> rrc.LazyChunkStream:
     )
     run: str = schema.run_path(RUN_SOURCE)
     # GSI's /slam/path is not copied: write_base_layer draws the whole path from the pose track, a point per camera frame.
-    slam: rrc.LazyChunkStream = streams().filter(content=["/slam/index", "/slam/meta"]).flat_map(Retimer(t0_ns))
+    slam: rrc.LazyChunkStream = streams().filter(content=list(RIG_ENTITIES)).flat_map(Retimer(t0_ns))
     slam = slam.map(renamed({"/slam/index": f"{run}/index", "/slam/meta": f"{run}/meta"}))
     return rrc.LazyChunkStream.merge(pinholes, cameras, slam)
 

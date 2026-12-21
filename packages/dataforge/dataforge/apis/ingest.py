@@ -63,7 +63,7 @@ from dataforge import forkserver, paths, registration, soma_x, tiers, transports
 from dataforge.apis import ingest_worker
 from dataforge.conversion import converter_version, start_worker
 from dataforge.datasets.base import RUN_ENVIRONMENT, DataforgeDataset
-from dataforge.datasets.gsi_robocap import GsiRobocapConfig, GsiRobocapDataset
+from dataforge.datasets.gsi_robocap import GsiRobocapConfig, GsiRobocapDataset, episode_identity
 from dataforge.datasets.gsi_robocap_source import DownloadedEpisode, ManifestRow
 from dataforge.gsi.layers import POSE_LAYER
 from dataforge.identity import SequenceIdentity
@@ -193,9 +193,10 @@ def cli(args: list[str]) -> Config:
 
 @runtime_checkable
 class EpisodeDownload(Protocol):
-    """Lands the episodes of ``rows`` in ``dest_dir`` as ``<episode_id>.rrd``, each verified against its row (size and sha256),
-    and returns once each one has gone to ``landed`` or ``failed``. ``admit(row)`` is asked, never blocking, before an episode
-    starts; False means not yet."""
+    """Lands the episodes of ``rows`` in ``dest_dir`` as ``<episode_id>.rrd``, each checked against its row (``HedgedDownload``:
+    size and sha256; ``gsi.range_source.RangeDownload``: size and one ETag, a sparse file of the chunks the converter reads), and
+    returns once each one has gone to ``landed`` or ``failed``. ``admit(row)`` is asked, never blocking, before an episode starts;
+    False means not yet."""
 
     def __call__(
         self,
@@ -447,7 +448,7 @@ class Pipeline:
         """One state per episode, largest first: its targets on the output root and the layers still to write there."""
         states: list[EpisodeState] = []
         for row in sorted(rows, key=lambda row: row.rrd_bytes, reverse=True):
-            identity: SequenceIdentity = SequenceIdentity(DATASET, (row.episode_id,))
+            identity: SequenceIdentity = episode_identity(row.episode_id)
             targets: dict[str, Path] = {
                 layer: paths.write_target(paths.rrd_path(self.output_root, layer=layer, identity=identity), force=self.config.force) for layer in LAYERS
             }
@@ -785,6 +786,38 @@ class CatalogRegistrar:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class Pools:
+    """The worker processes of a pipeline, started (``start_pools``)."""
+
+    convert: forkserver.RestartingPool
+    fit: forkserver.RestartingPool
+    startup: dict[str, list[Future[object]]]
+    """Each stage's start-up tasks, for ``Pipeline(startup=...)``."""
+
+
+def start_pools(config: Config, dataset_config: GsiRobocapConfig, run_start: RunStart) -> Pools:
+    """Fork ``config.processes`` convert workers and ``config.fit_processes`` fit workers from the forkserver (started here when
+    ``tools/apps/ingest.py`` did not start it before the imports). One no-op task per worker starts the workers (each waits for the
+    forkserver's imports), and builds the fitters, while the caller goes on; the pipeline stops the run when one of them fails.
+    Pools outlive a pipeline: a caller may run many on them (the Modal release worker runs one per unit)."""
+    forkserver.start(PRELOAD)
+    context = get_context("forkserver")
+    convert_pool: forkserver.RestartingPool = forkserver.RestartingPool(
+        config.processes,
+        partial(ProcessPoolExecutor, 1, mp_context=context, initializer=start_worker, initargs=(dataset_config, run_start)),
+    )
+    fit_pool: forkserver.RestartingPool = forkserver.RestartingPool(
+        config.fit_processes,
+        partial(ProcessPoolExecutor, 1, mp_context=context, initializer=forkserver.call, initargs=("dataforge.apis.ingest_fit_worker:start", config.device, run_start)),
+    )
+    startup: dict[str, list[Future[object]]] = {
+        "convert": [convert_pool.submit(ingest_worker.ready) for _ in range(config.processes)],
+        "fit": [fit_pool.submit(forkserver.call, "dataforge.apis.ingest_fit_worker:ready") for _ in range(config.fit_processes)],
+    }
+    return Pools(convert_pool, fit_pool, startup)
+
+
 def stage_spans(records: list[IngestRecord], blueprints: dict[str, Span | None]) -> dict[str, Span]:
     """Each stage's first start and last end over the episodes, plus the blueprints' spans that happened."""
     spans: dict[str, Span] = {}
@@ -813,23 +846,9 @@ def main(config: Config) -> None:
     config.staging_root.mkdir(parents=True, exist_ok=True)
     staging: Path = Path(tempfile.mkdtemp(prefix="dataforge-ingest-", dir=config.staging_root))
     (staging / "raw").mkdir()
-    forkserver.start(PRELOAD)  # a no-op when tools/apps/ingest.py started it before the imports
-    context = get_context("forkserver")
     dataset_config: GsiRobocapConfig = replace(config.dataset, root=staging / "raw", sequences=None, episodes_file=None)  # its rows go to the workers
-    convert_pool: forkserver.RestartingPool = forkserver.RestartingPool(
-        config.processes,
-        partial(ProcessPoolExecutor, 1, mp_context=context, initializer=start_worker, initargs=(dataset_config, run_start)),
-    )
-    fit_pool: forkserver.RestartingPool = forkserver.RestartingPool(
-        config.fit_processes,
-        partial(ProcessPoolExecutor, 1, mp_context=context, initializer=forkserver.call, initargs=("dataforge.apis.ingest_fit_worker:start", config.device, run_start)),
-    )
-    # One no-op task per worker starts the workers (each waits for the forkserver's imports), and builds the fitters, while the
-    # catalog connects and the manifest downloads; the pipeline stops the run when one of them fails.
-    startup: dict[str, list[Future[object]]] = {
-        "convert": [convert_pool.submit(ingest_worker.ready) for _ in range(config.processes)],
-        "fit": [fit_pool.submit(forkserver.call, "dataforge.apis.ingest_fit_worker:ready") for _ in range(config.fit_processes)],
-    }
+    pools: Pools = start_pools(config, dataset_config, run_start)
+    convert_pool, fit_pool, startup = pools.convert, pools.fit, pools.startup
     try:
         try:
             registrar: CatalogRegistrar = CatalogRegistrar(config.catalog_url, catalog_name, output_root, config.replace, config.blueprints)

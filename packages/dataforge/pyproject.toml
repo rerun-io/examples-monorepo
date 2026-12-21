@@ -53,6 +53,10 @@ ignore_names = [
     "stage_spans_s",
     "staging_peak_bytes",
     "raw_bytes",
+    # GSI release unit manifests (dataforge/gsi/release.py): serialised FitError and EpisodeOutcome fields.
+    "median_mm", "p95_mm", "max_mm", "source_fetched_bytes",
+    "fit_staged",  # Called by name through forkserver.call ("dataforge.apis.gsi_release:fit_staged").
+    "place_assets",  # Modal @enter hook of the release UnitWorker.
     "close_connection",  # BaseHTTPRequestHandler reads it: a test server ends a broken response by closing the connection.
     # Fixture the Insta360 golden test reaches through request.getfixturevalue.
     "insv_x5_clip",

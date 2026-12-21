@@ -411,7 +411,7 @@ def test_convert_in_worker_processes_writes_the_layers_and_one_timing_record_per
     assert all(targets[layer].is_file() for layer in ("base", "pose", "projections", "actions"))
     assert (raw / f"episodes/{EPISODE}.rrd").is_file(), "the converted episode stays: it is the gsi layer (source_layer)"
     [record] = load_records(tmp_path / "out/timing/convert.jsonl", ConvertRecord)
-    assert record.error is None and record.recording_id == f"gsi-robocap__{EPISODE}" and record.stage_s["write:base"] > 0
+    assert record.error is None and record.recording_id == EPISODE and record.stage_s["write:base"] > 0
 
 
 def test_discover_reads_the_manifest_once_and_convert_never_reopens_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -462,8 +462,8 @@ def test_every_layer_carries_gsis_capture_time_and_frame_beside_our_clocks(bucke
 def test_the_gsi_layer_is_the_downloaded_episode_else_its_object_in_the_bucket(tmp_path: Path) -> None:
     dataset = GsiRobocapConfig(root=local_raw(tmp_path / "raw", episode_rrd()), url="https://bucket.example").setup()
     assert dataset.source_layer == "gsi"
-    assert dataset.source_uri(f"gsi-robocap__{EPISODE}") == (tmp_path / f"raw/episodes/{EPISODE}.rrd").resolve().as_uri()
-    assert dataset.source_uri("gsi-robocap__ep_elsewhere") == "https://bucket.example/RoboCap-10k/episodes/ep_elsewhere.rrd"
+    assert dataset.source_uri(EPISODE) == (tmp_path / f"raw/episodes/{EPISODE}.rrd").resolve().as_uri()
+    assert dataset.source_uri("ep_elsewhere") == "https://bucket.example/RoboCap-10k/episodes/ep_elsewhere.rrd"
 
 
 # ── The shared GSI reader and writers (dataforge.gsi): frames, world hands, projections, a SLAM dropout ──
@@ -537,6 +537,20 @@ def test_the_hands_reach_the_world_and_every_view_through_its_pinhole(bucket: Pu
         assert np.isnan(pixels[91:112][~inside]).all()
         off_image += int((~inside).sum())
     assert 0 < off_image < 21 * len(VIEWS), "the views see joints both on and off the image"
+
+
+def test_every_joint_of_a_hand_carries_its_is_usable_flag_as_its_confidence(bucket: PublicBucket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    targets: dict[str, Path] = converted(bucket, tmp_path / "raw", tmp_path / "out", monkeypatch)
+    pose: Float32[ndarray, "f 133"] = np.asarray(rows(read_back(targets["pose"]), schema.coco133_xyz_path(), ":confidences"), dtype=np.float32)
+    pixels: Float32[ndarray, "f 133"] = np.asarray(rows(read_back(targets["projections"]), schema.coco133_uv_projected_path(0, 0), ":confidences"), dtype=np.float32)
+
+    for confidence in (pose, pixels):
+        assert set(np.unique(confidence[:, 91:133])) == {0.0, 1.0}, "both values, nothing invented"
+        np.testing.assert_array_equal(confidence[1, 91:112], 0.0, err_msg="the left hand is not usable on frame 1")
+        np.testing.assert_array_equal(confidence[[0, 2], 91:112], 1.0)
+        np.testing.assert_array_equal(confidence[:, 112:133], 1.0, err_msg="the right hand is usable on every frame")
+        np.testing.assert_array_equal(confidence[:, :91], 0.0, err_msg="GSI has no body or face joints")
+    assert np.isfinite(pose).all() and np.isfinite(pixels).all()
 
 
 def test_a_slam_dropout_hides_the_rig_and_the_world_hands_for_that_frame(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

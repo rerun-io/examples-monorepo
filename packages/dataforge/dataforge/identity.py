@@ -28,6 +28,9 @@ class SequenceIdentity:
     """Dataset name, a single path part (e.g. ``robocap``)."""
     parts: tuple[str, ...]
     """Sequence parts within the dataset (e.g. ``(device, session, segment)``)."""
+    scoped: bool = True
+    """False: the recording id is the parts alone, for a source whose own files already carry that id and whose layers
+    must share it (GSI RoboCap-10k's ``ep_<id>``: a bucket prefix registers by recording id, with no segment id given)."""
 
     def __post_init__(self) -> None:
         dataset_parts: tuple[str, ...] = _normalize_part(self.dataset)
@@ -48,5 +51,13 @@ class SequenceIdentity:
 
     @property
     def recording_id(self) -> str:
-        """Stable Rerun recording/segment ID; includes dataset to avoid cross-dataset collisions."""
-        return "__".join((self.dataset, *self.parts))
+        """Stable Rerun recording/segment ID; includes the dataset to avoid cross-dataset collisions, unless unscoped."""
+        return "__".join((self.dataset, *self.parts) if self.scoped else self.parts)
+
+    @classmethod
+    def from_recording_id(cls, dataset: str, recording_id: str) -> SequenceIdentity:
+        """The identity a layer file's stem names: ``<dataset>__<part>__...`` is scoped, any other stem is one unscoped part."""
+        prefix: str = f"{dataset}__"
+        if recording_id.startswith(prefix):
+            return cls(dataset, tuple(recording_id.removeprefix(prefix).split("__")))
+        return cls(dataset, (recording_id,), scoped=False)
