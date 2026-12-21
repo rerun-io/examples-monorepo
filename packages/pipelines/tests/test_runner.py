@@ -136,16 +136,16 @@ def test_each_step_is_checked_on_the_dataset_and_segment_it_publishes_to(tmp_pat
     from pipelines.step import Step, Task
 
     client = CatalogClient(catalog.url)
-    ensure_dataset(client, "dataforge-runs")
+    ensure_dataset(client, "dataforge.full.runs")
     out: Path = tmp_path / "layers"
     steps = (
         Step("masks", "lens_mask", "dataforge.full.insta360", SEGMENT, (Task("posekit", "posekit-lens-masks",
              ("--segment", SEGMENT, "--catalog-url", catalog.url, "--output-dir", str(out / "lens_mask"))),)),
-        Step("train", "slam_rs", "dataforge-runs", "runs__r1", (Task("slam-rs-cuda", "slam-rs-catalog-layer",
+        Step("train", "slam_rs", "dataforge.full.runs", "runs__r1", (Task("slam-rs-cuda", "slam-rs-catalog-layer",
              ("--segment", "runs__r1", "--catalog", catalog.url, "--output-dir", str(out / "slam_rs"))),)),
     )
     assert run_flow(steps, _launch(tmp_path), client=client, logs=tmp_path / "logs") == 0
-    assert read_run_record(client.get_dataset(name="dataforge-runs"), "runs__r1", "slam_rs").command.endswith("--segment runs__r1 --catalog " + catalog.url + " --output-dir " + str(out / "slam_rs"))
+    assert read_run_record(client.get_dataset(name="dataforge.full.runs"), "runs__r1", "slam_rs").command.endswith("--segment runs__r1 --catalog " + catalog.url + " --output-dir " + str(out / "slam_rs"))
 
 
 def test_a_step_runs_its_tasks_in_order_and_only_the_last_publishes(tmp_path: Path, catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
