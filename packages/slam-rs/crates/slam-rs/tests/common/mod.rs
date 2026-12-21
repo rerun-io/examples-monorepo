@@ -202,9 +202,9 @@ pub fn config_for(dataset_name: &str) -> VioConfig {
         return VioConfig::from_json_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     }
     let file: &str = match dataset_name {
-        // clip.json files dumped before the dataforge- catalog prefix name the unprefixed dataset
-        "dataforge.full.msd-index" | "msd-index" => "msdmi_config.json",
-        "dataforge.full.msd-g2" | "msd-g2" => "msdmg_config.json",
+        // clip.json files name the dataset as the catalog did when they were dumped: unprefixed, dataforge-<name>, then dataforge.full.<name>
+        "dataforge.full.msd-index" | "dataforge-msd-index" | "msd-index" => "msdmi_config.json",
+        "dataforge.full.msd-g2" | "dataforge-msd-g2" | "msd-g2" => "msdmg_config.json",
         other => panic!("no VIO config is pinned for {other}"),
     };
     VioConfig::from_json_str(&std::fs::read_to_string(configs().join(file)).unwrap()).unwrap()

@@ -141,7 +141,10 @@ CATALOG_URL_ENV: str = "SLAM_RS_CATALOG_URL"
 
 def segment_dataset(segment_id: str) -> str:
     """The catalog dataset of a segment: ``dataforge.full.<prefix>``, the name ``dataforge-register`` gives its full tier; RoboCap's
-    ``robocap`` is the shared catalog's own, read through slam.toml's ``[robocap]`` section."""
+    ``robocap`` is the shared catalog's own, read through slam.toml's ``[robocap]`` section.
+
+    Twin of ``dataforge.tiers.catalog_name(prefix, "full")``, restated because this module also runs on macOS, without dataforge.
+    """
     prefix: str = segment_id.split("__", 1)[0]
     return prefix if prefix == "robocap" else f"dataforge.full.{prefix}"
 

@@ -18,7 +18,7 @@ masks, colsfm on the six faces). ``robocap``: the cap's fisheye cameras, no mask
 
 def dataset_of(segment: str) -> str:
     """The catalog dataset of a segment: ``dataforge.full.<prefix>``, as ``dataforge-register`` names it; RoboCap keeps the
-    shared catalog's ``robocap``."""
+    shared catalog's ``robocap``. Twin of ``slam_rs.config.segment_dataset``; pipelines does not depend on dataforge."""
     prefix: str = segment.split("__", 1)[0]
     return prefix if prefix == "robocap" else f"dataforge.full.{prefix}"
 

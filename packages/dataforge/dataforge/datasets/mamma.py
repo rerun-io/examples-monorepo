@@ -111,7 +111,7 @@ class MammaConfig(FrameLimitedConfig):
 
     @property
     def name(self) -> str:
-        """Identity ``dataset`` part, and the catalog dataset after the ``dataforge-`` prefix: one per family."""
+        """Identity ``dataset`` part, and the catalog dataset after the ``dataforge.<tier>.`` prefix: one per family."""
         return f"{self.command}-{self.family}"
 
     @property

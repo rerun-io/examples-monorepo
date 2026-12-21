@@ -98,6 +98,15 @@ def test_a_tier_refuses_another_tiers_output_root(tmp_path: Path) -> None:
     )
 
 
+def test_arkitscenes_download_restates_the_full_tier_catalog_name() -> None:
+    """arkitscenes-download cannot import dataforge (dataforge imports it), so it restates the name; a rename must reach it."""
+    from arkitscenes_download import paths as contract
+
+    from dataforge.tiers import catalog_name
+
+    assert catalog_name(contract.DATASET, "full") == contract.CATALOG_NAME
+
+
 def test_a_budget_tier_row_selects_every_segment_it_holds() -> None:
     """A budget tier names listed rows; a Harmony4D row (one zip) holds several segments, and register / preview found none of
     them (``No sequence matches 'test/01_hugging'``), so ``dataforge-tier --tier small`` stopped at register."""

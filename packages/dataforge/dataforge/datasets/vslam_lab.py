@@ -325,7 +325,7 @@ class VslamLabConfig(DataforgeDatasetConfig):
 
     @property
     def name(self) -> str:
-        """Identity ``dataset`` part, and the catalog dataset after the ``dataforge-`` prefix: one per benchmark."""
+        """Identity ``dataset`` part, and the catalog dataset after the ``dataforge.<tier>.`` prefix: one per benchmark."""
         return f"{self.command}-{self.benchmark}"
 
     @property

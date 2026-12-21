@@ -250,7 +250,7 @@ class TartanAirConfig(FrameLimitedConfig):
 
     @property
     def name(self) -> str:
-        """Identity ``dataset`` part, and the catalog dataset after the ``dataforge-`` prefix: one per camera set, since one dataset holds one layout."""
+        """Identity ``dataset`` part, and the catalog dataset after the ``dataforge.<tier>.`` prefix: one per camera set, since one dataset holds one layout."""
         return f"{self.command}-{self.camera_set}"
 
     @property
