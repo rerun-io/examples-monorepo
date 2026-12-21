@@ -14,21 +14,25 @@ from colsfm.vi_ba import refine_visual_inertial
 
 
 @pytest.mark.parametrize(
-    ("model", "count", "camera_reference"),
+    ("model", "count", "camera_reference", "shared"),
     [
-        ("PINHOLE", 1, False),
-        ("PINHOLE", 1, True),
-        ("OPENCV_FISHEYE", 2, False),
-        ("OPENCV_FISHEYE", 2, True),
+        ("PINHOLE", 1, False, False),
+        ("PINHOLE", 1, True, False),
+        ("PINHOLE", 2, True, True),
+        ("OPENCV_FISHEYE", 2, False, False),
+        ("OPENCV_FISHEYE", 2, True, False),
     ],
 )
-def test_joint_solve(camera_reference: bool, model: str, count: int) -> None:
+def test_joint_solve(camera_reference: bool, model: str, count: int, shared: bool) -> None:
+    """``shared`` mounts both cameras at one centre and refines the rig: their rotations move, their translations do not."""
     track, truth = motion()
     rng = np.random.default_rng(32)
     rec = c.Reconstruction()
     rig = c.Rig(rig_id=1)
     cameras = [c.Camera.create_from_model_name(k, model, 350, 640, 480) for k in range(1, count + 1)]
     mounts = [c.Rigid3d(c.Rotation3d(np.array([0.0, 0.0, 0.0, 1.0])), np.array([0.12 * k, 0.02, 0.0])) for k in range(1, count + 1)]
+    if shared:
+        mounts[1] = mounts[0]
     ref = RigReference(1, mounts[0]) if camera_reference else RigReference(None, c.Rigid3d())
     rig.add_ref_sensor(camera_sensor_id(1) if camera_reference else vehicle_sensor_id())
     for cam, mount in zip(cameras, mounts, strict=True):
@@ -75,12 +79,13 @@ def test_joint_solve(camera_reference: bool, model: str, count: int) -> None:
     limited = refine_visual_inertial(c.Reconstruction(rec), ref, track, stamps, depth_threshold=300.0, max_num_iterations=1)
     assert limited and limited.termination == "NO_CONVERGENCE"
     assert limited.iterations == 1
-    report = refine_visual_inertial(rec, ref, track, stamps, depth_threshold=300.0)
+    report = refine_visual_inertial(rec, ref, track, stamps, depth_threshold=300.0, refine_camera_model=shared)
     assert report and report.termination == "CONVERGENCE" and report.iterations > 0
     for (rig_id, sensor), (quat, trans) in before_sensors.items():
         after_pose = rec.rig(rig_id).sensor_from_rig(sensor)
         assert after_pose is not None
-        np.testing.assert_array_equal(after_pose.rotation.quat, quat)
+        if not shared:
+            np.testing.assert_array_equal(after_pose.rotation.quat, quat)
         np.testing.assert_array_equal(after_pose.translation, trans)
     assert ate() < min(0.02, before * 0.5)
     np.testing.assert_allclose(report.gravity, G / 9.81, atol=0.003)

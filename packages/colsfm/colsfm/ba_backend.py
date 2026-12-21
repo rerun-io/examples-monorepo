@@ -645,6 +645,13 @@ them fixed in every pycolmap solve. What reaches this sentence is
 `--no-regularised-extrinsics`, whose refinement *is*
 `run_mapping(..., optimize_extrinsics=True)`."""
 
+SHARED_CENTRE_FALLBACK_REASON: Final[str] = (
+    "this rig's cameras share one centre (no baseline) and the solve frees `sensor_from_rig`: only Ceres holds their "
+    "translations while their rotations move (`colsfm.mapping.ceres_rig_adjuster`)"
+)
+"""Why a shared-centre rig (dataforge's Insta360 cube) refines its extrinsics on Ceres: freed translations let the map
+shrink until they explain the lens-seam parallax."""
+
 MIXED_MODEL_RIG_FALLBACK_REASON: Final[str] = (
     "a rig of this model holds cameras of more than one camera model, and CASPAR keys a frame's pose by camera "
     "model (one pose per model instead of one rig pose; a free `sensor_from_rig` stops the solve)"
@@ -777,6 +784,7 @@ class BaExecutionPlan:
         *,
         refine_intrinsics: bool = False,
         rig_camera_models: Iterable[frozenset[str]] = (),
+        shared_centre_rig_refined: bool = False,
     ) -> BaExecutionPlan:
         """The same plan, narrowed by the camera models the reconstruction turned out to hold.
 
@@ -789,10 +797,13 @@ class BaExecutionPlan:
                 about to be adjusted.
             refine_intrinsics: Whether the solves free the focal length; CASPAR throws
                 mid-run for a model it projects with fixed intrinsics only (FULL_OPENCV).
+            rig_camera_models: The camera models of each rig.
+            shared_centre_rig_refined: Whether the solves free `sensor_from_rig` of a rig whose cameras share one
+                centre, which only Ceres can hold at that centre.
 
         Returns:
-            This plan when nothing changes, or the Ceres plan with the camera-model
-            reason when CASPAR would drop a model's observations or cannot free its intrinsics.
+            This plan when nothing changes, or the Ceres plan with the reason when CASPAR would drop a model's
+            observations, cannot free its intrinsics, or cannot hold a shared centre.
         """
         if self.backend != "caspar":
             return self
@@ -807,6 +818,8 @@ class BaExecutionPlan:
             )
         if any(len(models) > 1 for models in rig_camera_models):
             return replace(self, backend="ceres", ceres_polish=False, fallback_reason=MIXED_MODEL_RIG_FALLBACK_REASON)
+        if shared_centre_rig_refined:
+            return replace(self, backend="ceres", ceres_polish=False, fallback_reason=SHARED_CENTRE_FALLBACK_REASON)
         fixed: frozenset[str] = self.capability.fixed_intrinsics_only(names) if refine_intrinsics else frozenset()
         if not fixed:
             return self

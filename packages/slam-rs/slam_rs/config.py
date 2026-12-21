@@ -28,6 +28,8 @@ class DatasetProperties:
     """Catalog dataset name."""
     vio_config: Path
     """Dataset configuration path, relative to slam.toml."""
+    cameras: tuple[str, ...] | None = None
+    """The cameras replay feeds, by ``name`` static or ``cam_NN`` id, in feed order; None feeds every video camera."""
 
 
 @serde(type_check=coerce, deny_unknown_fields=True)
@@ -86,6 +88,10 @@ class SlamConfig:
     """ARKitScenes camera choice and IMU model."""
     package_root: Path = field(skip=True, default=SLAM_CONFIG_PATH.parent, compare=False)
     """Directory containing slam.toml; estimator file paths are relative to it."""
+
+    def dataset_cameras(self, name: str) -> tuple[str, ...] | None:
+        """The cameras a ``[[dataset]]`` names for its segments; None when it names none or is not a ``[[dataset]]``."""
+        return next((dataset.cameras for dataset in self.datasets if dataset.name == name), None)
 
     def dataset(self, name: str) -> DatasetProperties:
         """The dataset with this name.

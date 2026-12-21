@@ -71,7 +71,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final
 
+import numpy as np
 import pycolmap
+from jaxtyping import Float64
+from numpy import ndarray
 
 from colsfm.cameras import colmap_cameras
 from colsfm.frames_meta import FramesMeta, KeyframeMeta, RigFrame
@@ -344,6 +347,31 @@ def rig_sensor_from_rig(rig: pycolmap.Rig, sensor: pycolmap.sensor_t) -> pycolma
     if pose is None:
         raise ValueError(f"sensor {sensor} is on the rig without a sensor_from_rig: the rig is not calibrated")
     return pose
+
+
+ONE_CENTRE_TOLERANCE_M: Final[float] = 1e-6
+"""Largest spread (m, per axis) of the camera centres of a rig that `shares_one_centre`."""
+
+
+def shares_one_centre(reconstruction: pycolmap.Reconstruction) -> bool:
+    """Whether the rig's cameras sit at one centre (dataforge's Insta360 cube faces): it has no baseline.
+
+    Only the cameras in the reconstruction count, so a calibration's other lenses cannot give the faces a baseline.
+
+    Args:
+        reconstruction: The model whose rig `RIG_ID` holds the cameras.
+
+    Returns:
+        True when two or more cameras have centres within `ONE_CENTRE_TOLERANCE_M` of each other.
+    """
+    if len(reconstruction.cameras) < 2:
+        return False
+    rig: pycolmap.Rig = reconstruction.rig(RIG_ID)
+    centres: list[Float64[ndarray, "3"]] = [
+        np.zeros(3) if sensor == rig.ref_sensor_id else rig_sensor_from_rig(rig, sensor).inverse().translation
+        for sensor in map(camera_sensor_id, reconstruction.cameras)
+    ]
+    return float(np.ptp(centres, axis=0).max()) <= ONE_CENTRE_TOLERANCE_M
 
 
 def rig_from_world(reconstruction: pycolmap.Reconstruction, frame_id: int) -> pycolmap.Rigid3d:

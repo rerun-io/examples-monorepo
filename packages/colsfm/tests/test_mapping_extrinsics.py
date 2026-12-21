@@ -356,3 +356,19 @@ def test_the_unregularised_refinement_runs_on_an_already_mapped_model(
     assert refinement.mapping.refined_extrinsics is not None
     assert refinement.mapping.num_points3D >= 0.9 * num_points
     assert refinement.mapping.mean_reprojection_error_px < 1.0
+
+
+def test_camera_model_refinement_keeps_one_centre(synthetic_rig: SyntheticRig, synthetic_database: Path, isaac_config: CusfmConfig) -> None:
+    meta: FramesMeta = synthetic_rig.frames_meta
+    ref: int = gauge_camera_params_id(meta)
+    centre = meta.cameras[ref].vehicle_T_cam.translation
+    faces: FramesMeta = meta.with_extrinsics({k: pycolmap.Rigid3d(cam.vehicle_T_cam.rotation, centre) for k, cam in meta.cameras.items()})
+    mapped: MappingResult = run_mapping(
+        build_reconstruction(faces, reference_camera_params_id=ref),
+        synthetic_database,
+        isaac_config.vision_mapping,
+        quiet_options(num_threads=1, optimize_extrinsics=True, refine_focal_length=True),
+    )
+    assert mapped.refined_extrinsics is not None
+    for pose in mapped.refined_extrinsics.values():
+        np.testing.assert_allclose(pose.translation, centre, atol=1e-8, rtol=0)

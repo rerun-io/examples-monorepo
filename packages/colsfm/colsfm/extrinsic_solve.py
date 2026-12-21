@@ -64,7 +64,7 @@ from colsfm.extrinsic_observations import CameraObservations, CameraPairKey, cam
 from colsfm.geometry import Matrix3
 from colsfm.point_filters import before_rational_pole, rational_pole_angle
 from colsfm.pose_graph import Information6, RelativePoseCost, default_information, rotation_matrix_from_quat_xyzw
-from colsfm.reconstruction import RigReference
+from colsfm.reconstruction import RigReference, shares_one_centre
 from colsfm.solver_report import CeresTermination, SolverFailure
 
 EXTRINSIC_LINEAR_SOLVER: Final[LinearSolver] = "SPARSE_NORMAL_CHOLESKY"
@@ -417,6 +417,13 @@ def solve_extrinsics(
     if problem.has_parameter_block(reference_blocks.quat_xyzw):
         problem.set_parameter_block_constant(reference_blocks.quat_xyzw)
         problem.set_parameter_block_constant(reference_blocks.translation)
+    if shares_one_centre(reconstruction):
+        # Without a baseline the imagery measures a camera's offset only against the map's scale, which the bundle
+        # adjustment after this solve leaves free: a free offset of a fraction of a millimetre let it shrink the map
+        # until the offsets explained the lens-seam parallax (21x on an Insta360 X4 Air cube rig).
+        for blocks in poses.values():
+            if problem.has_parameter_block(blocks.translation):
+                problem.set_parameter_block_constant(blocks.translation)
 
     summary: pyceres.SolverSummary = pyceres.SolverSummary()
     pyceres.solve(

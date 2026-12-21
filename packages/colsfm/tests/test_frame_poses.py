@@ -134,3 +134,89 @@ def test_no_registered_keyframe_means_no_poses(synthetic_rig: SyntheticRig) -> N
     optimised, _ = _optimised(synthetic_rig, 3, lambda index: np.eye(4))
     times_us, poses = every_frame_world_T_vehicle(synthetic_rig.frames_meta, optimised, set())
     assert times_us.shape == (0,) and poses.shape == (0, 4, 4)
+
+
+def test_a_frame_between_keyframes_follows_a_map_at_another_scale(synthetic_rig: SyntheticRig) -> None:
+    """The map came out at a tenth of the start trajectory's scale (a zero-baseline rig leaves bundle adjustment's
+    scale free): the frame between two mapped rig frames lies on that scaled trajectory, not one start-sized step off it.
+
+    The Insta360 X4 Air run (2026-12-19) mapped at 1/17.76 of its slam_rs start; the start's metric step between a
+    keyframe and its dropped neighbour, pasted unscaled onto the small map and then scaled up 17.76x by the prior
+    alignment, put 70 of 78 dropped rig frames 0.2-1.95 m off the trajectory.
+    """
+    from colsfm.frame_poses import every_frame_world_T_vehicle
+    from colsfm.geometry import transform_pose
+
+    similarity = pycolmap.Sim3d(
+        0.1,
+        pycolmap.Rotation3d(Rotation.from_euler("z", 10.0, degrees=True).as_quat()),
+        np.array([0.4, -0.1, 0.2]),
+    )
+    meta = synthetic_rig.frames_meta
+    by_id = meta.keyframe_by_id()
+    curved: dict[int, pycolmap.Rigid3d] = {}
+    for i, frame in enumerate(sorted(meta.rig_frames(), key=lambda rig: rig.timestamp_microseconds)):
+        offset = pycolmap.Rigid3d(pycolmap.Rotation3d(), np.array([0.0, 0.03 * i**2, 0.0]))
+        for key in frame.keyframe_ids:
+            curved[key] = offset * by_id[key].world_T_cam
+    meta = meta.with_camera_to_world(curved)
+    rig_frames = sorted(meta.rig_frames(), key=lambda rig: rig.timestamp_microseconds)
+    world_T_cam: dict[int, pycolmap.Rigid3d] = {}
+    for rig_frame in rig_frames[::2]:
+        world_T_rig = transform_pose(similarity, rig_frame.world_T_vehicle)
+        for keyframe_id in rig_frame.keyframe_ids:
+            # Keep `meta`'s extrinsics unchanged so `optimised.world_T_vehicle` recovers `world_T_rig` directly.
+            world_T_cam[keyframe_id] = world_T_rig * meta.cameras[by_id[keyframe_id].camera_params_id].vehicle_T_cam
+    optimised = meta.filtered(sorted(world_T_cam)).with_camera_to_world(world_T_cam)
+
+    _, poses = every_frame_world_T_vehicle(meta, optimised, set(world_T_cam))
+    step = np.linalg.norm(np.asarray(rig_frames[1].world_T_vehicle.translation) - np.asarray(rig_frames[0].world_T_vehicle.translation))
+    assert step > 0.05, "the synthetic rig must move between rig frames for this case to mean anything"
+    assert len(rig_frames) % 2 == 0
+    for index in (0, 1, 5, len(rig_frames) - 1):
+        expected = _matrix(transform_pose(similarity, rig_frames[index].world_T_vehicle))
+        np.testing.assert_allclose(poses[index][:3, 3], expected[:3, 3], atol=1e-9)
+        np.testing.assert_allclose(poses[index][:3, :3], expected[:3, :3], atol=1e-9)
+
+
+def test_collapsed_anchors_preserve_motion_between_anchors() -> None:
+    """Three anchors at one point give no scale (1.0): the frame between two keeps the prior's 0.25 m side step."""
+    from colsfm.frame_poses import reanchor
+
+    times = np.arange(5, dtype=np.int64)
+    prior = np.tile(np.eye(4), (5, 1, 1))
+    prior[:, 0, 3] = times
+    prior[1, 1, 3] = 0.25
+    anchors = np.tile(np.eye(4), (3, 1, 1))
+    poses = reanchor(times, prior, times[::2], anchors, times)
+    np.testing.assert_allclose(poses[1, :3, 3], [0.0, 0.25, 0.0])
+
+
+def test_two_anchors_scale_the_turn_between_them() -> None:
+    """Anchors 4 m apart in the prior and 1 m apart in the map: scale 0.25, so the prior's (1, 1, 0) lands at (0.25, 0.25, 0)."""
+    from colsfm.frame_poses import reanchor
+
+    times = np.arange(3, dtype=np.int64)
+    prior = np.tile(np.eye(4), (3, 1, 1))
+    prior[:, :3, 3] = [[0, 0, 0], [1, 1, 0], [4, 0, 0]]
+    anchors = prior[::2].copy()
+    anchors[1, 0, 3] = 1.0
+    poses = reanchor(times, prior, times[::2], anchors, times)
+    np.testing.assert_allclose(poses[1, :3, 3], [0.25, 0.25, 0.0])
+
+
+def test_one_bad_anchor_does_not_change_scale_on_other_turns() -> None:
+    """The map is the prior at 0.1 with one anchor 10 m off: the robust fit drops it, so frame 3 lands at 0.1 x (3, 0.9, 0)
+    and the bad anchor still keeps its own pose."""
+    from colsfm.frame_poses import reanchor
+
+    times = np.arange(21, dtype=np.int64)
+    prior = np.tile(np.eye(4), (len(times), 1, 1))
+    prior[:, 0, 3] = times
+    prior[:, 1, 3] = 0.1 * times**2
+    anchors = prior[::2].copy()
+    anchors[:, :3, 3] *= 0.1
+    anchors[5, 0, 3] += 10.0
+    poses = reanchor(times, prior, times[::2], anchors, times)
+    np.testing.assert_allclose(poses[3, :3, 3], [0.3, 0.09, 0.0], atol=1e-10)
+    np.testing.assert_allclose(poses[10], anchors[5])
