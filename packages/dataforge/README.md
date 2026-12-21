@@ -71,7 +71,7 @@ pixi run -e dataforge --frozen dataforge-convert  wildcap --corpus <corpus> --ro
 pixi run -e dataforge --frozen dataforge-register wildcap --corpus <corpus> --root data/raw/wildcap-<corpus>
 ```
 
-That registers dataset `dataforge-wildcap-<corpus>`. `.mov` is skipped with a warning
+That registers dataset `dataforge.<tier>.wildcap-<corpus>`. `.mov` is skipped with a warning
 (remux: `ffmpeg -i in.mov -c copy out.mp4`).
 
 ### Monado SLAM Datasets (msd)
@@ -117,9 +117,9 @@ blueprint and the three headsets have different camera counts:
 
 | `--device` | catalog dataset | cameras | magnetometer |
 | --- | --- | --- | --- |
-| `index` | `dataforge-msd-index` | 2 × 960×960 @ ~54 fps, `kb4` fisheye | no |
-| `g2` | `dataforge-msd-g2` | 4 × 640×480 @ ~30 fps, `pinhole-radtan8`, all four mounted rolled a quarter turn | yes |
-| `odyssey` | `dataforge-msd-odyssey` | 2 × 640×480, `pinhole-radtan8` | yes |
+| `index` | `dataforge.<tier>.msd-index` | 2 × 960×960 @ ~54 fps, `kb4` fisheye | no |
+| `g2` | `dataforge.<tier>.msd-g2` | 4 × 640×480 @ ~30 fps, `pinhole-radtan8`, all four mounted rolled a quarter turn | yes |
+| `odyssey` | `dataforge.<tier>.msd-odyssey` | 2 × 640×480, `pinhole-radtan8` | yes |
 
 Every device keeps upstream's default calibration — `kb4` on the Index, the
 `pinhole-radtan8` rational model on the G2 and Odyssey+ — so each camera node
@@ -347,7 +347,7 @@ cleared), so the base layer is about the size of the MCAP.
 # rrds go to data/dataforge/rrd in the package, on local disk (DATAFORGE_OUTPUT_ROOT overrides it); copy them to shared storage afterwards
 pixi run -e dataforge --frozen dataforge-download genrobot
 pixi run -e dataforge --frozen dataforge-convert --tier small genrobot   # 100 GB of rrds, stratified over the task domains (Tiers)
-pixi run -e dataforge --frozen dataforge-register --tier small genrobot   # dataforge-genrobot-small
+pixi run -e dataforge --frozen dataforge-register --tier small genrobot   # dataforge.small.genrobot
 ```
 
 | Layer | Contents |
@@ -373,7 +373,7 @@ export DATAFORGE_OUTPUT_ROOT="$HOME/datasets/gen-humanego/rrd"   # pipeline outp
 pixi run -e dataforge --frozen dataforge-download gen-humanego --root "$RAW"
 pixi run -e dataforge --frozen dataforge-convert --tier 1000gb gen-humanego --root "$RAW" \
   --shard-index 0 --num-shards 8   # one process per shard
-pixi run -e dataforge --frozen dataforge-register --tier 1000gb gen-humanego   # dataforge-gen-humanego-1000gb; --catalog-url for a remote catalog
+pixi run -e dataforge --frozen dataforge-register --tier 1000gb gen-humanego   # dataforge.1000gb.gen-humanego; --catalog-url for a remote catalog
 ```
 
 | Layer | Contents |
@@ -689,11 +689,11 @@ Every dataset shares the same tiers, and `download`, `convert`, `register` and `
 
 | `--tier` | segments | output root (NAS SSD `datasets/`) | catalog dataset |
 | --- | --- | --- | --- |
-| `smoke` | the dataset's 2 pinned `smoke_segments`, the same every run | `dataforge-smoke/<name>` | `dataforge-<name>-smoke` |
-| `bench` | The stratified order up to the first row that would pass 25 GB of listed raw or 32 segments (whole archives); the smallest archive alone when the first already does | `dataforge-bench/<name>` | `dataforge-<name>-bench` |
-| `small` | the smoke segments, then the stratified order up to 100 GB of final rrds | `dataforge-small/<name>` | `dataforge-<name>-small` |
-| `<N>gb` | the same rule with an N GB budget (`1000gb`: a 1 TB training set) | `dataforge-<N>gb/<name>` | `dataforge-<name>-<N>gb` |
-| `full` (default) | every segment | `dataforge-rrd/<name>` | `dataforge-<name>` |
+| `smoke` | the dataset's 2 pinned `smoke_segments`, the same every run | `dataforge-smoke/<name>` | `dataforge.smoke.<name>` |
+| `bench` | The stratified order up to the first row that would pass 25 GB of listed raw or 32 segments (whole archives); the smallest archive alone when the first already does | `dataforge-bench/<name>` | `dataforge.bench.<name>` |
+| `small` | the smoke segments, then the stratified order up to 100 GB of final rrds | `dataforge-small/<name>` | `dataforge.small.<name>` |
+| `<N>gb` | the same rule with an N GB budget (`1000gb`: a 1 TB training set) | `dataforge-<N>gb/<name>` | `dataforge.<N>gb.<name>` |
+| `full` (default) | every segment | `dataforge-rrd/<name>` | `dataforge.full.<name>` |
 
 Each dataset config pins its 2 smoke segments by hand (`smoke_segments`, one reason per id): cheap ones from different archives that still carry
 the variants that break a converter, so smoke loops compare like for like and need no listing.
@@ -767,7 +767,7 @@ is a nominal-rate fiction for such a file.
 | `insta360` | one Insta360 dual-fisheye `.insv` clip in `--root` | `base` with both lenses as AV1 `VideoStream`s at most 1920 wide, each lens a `mei_v6` camera with its readout and exposure, the IMU as the rig reference; on a body with a device profile `sensor_metadata`, the IMU noise model and time shift; with `--panorama` also `panorama`, the RGB AV1 equirectangular panorama at twice the lens width (3840x1920 at 1920), flow seam on CUDA, on the frame times |
 
 A config's `command` is its CLI subcommand; its `name` is the prefix of every
-recording id, and `dataforge-register` names the catalog dataset `dataforge-<name>`
+recording id, and `dataforge-register` names the catalog dataset `dataforge.<tier>.<name>`
 (`--catalog-name` overrides). `command` and `name` are equal for robocap, selfcap and
 lamaria; wildcap derives `wildcap-<corpus>`, msd `msd-<device>` and mamma `mamma-<family>`.
 
@@ -788,7 +788,7 @@ For a bounded replacement without `REPLACE`, supply one layer and explicit
 files named `<recording_id>.rrd`:
 
 ```bash
-pixi run -e dataforge --frozen dataforge-swap-layer --catalog-url <url> --catalog-name dataforge-selfcap --layer calib --files /stage/<recording_id>.rrd
+pixi run -e dataforge --frozen dataforge-swap-layer --catalog-url <url> --catalog-name dataforge.full.selfcap --layer calib --files /stage/<recording_id>.rrd
 ```
 
 Before any mutation, every file must contain exactly one recording whose ID

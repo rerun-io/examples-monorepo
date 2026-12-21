@@ -16,7 +16,7 @@ eye cameras (right); the GoPros with the projected body (bottom; GoPro 5 has no 
 - Body models: `pablovela5620/mamma-streaming-data` at `0a961eed` (private): `body_models/smplh/SMPLH_MALE.npz` (the AMASS
   "extended SMPL+H" male model, 16 betas, the file SLAHMR ships) and `body_models/smplx/SMPLX_NEUTRAL.npz` (only its MANO hand
   PCA basis is read).
-- Catalog `dataforge-egoexo4d`, sample `dataforge-egoexo4d-sample`. Identity: `egoexo4d__<take_name>`.
+- Catalog `dataforge.<tier>.egoexo4d`, sample `dataforge.full.egoexo4d-sample`. Identity: `egoexo4d__<take_name>`.
 - Rig 0 is the wearer's Aria; rigs 1..N are the localized GoPros in `gopro_calibs.csv` order (HM's view order).
 - `property:episode:{take_uid,activity,task,university,capture}` from `takes.json`; `property:capture:clock_source`,
   `clock_filled_frames` (frames whose timesync stamp was missing), `source_resolution`, `image_rotation_cw_deg` (90, the Aria

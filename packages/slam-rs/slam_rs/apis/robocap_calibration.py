@@ -23,7 +23,7 @@ ROBOCAP_CALIBRATION_DIR: Path = Path("configs/robocap")
 
 @dataclass(frozen=True, slots=True)
 class Config:
-    dataset: str = "dataforge-robocap-small"
+    dataset: str = "dataforge.small.robocap"
     """Catalog dataset with RoboCap segments (``robocap__<serial>__<session>``); the small tier holds both caps."""
     catalog: str | None = None
     """Catalog URL; defaults to slam.toml's."""

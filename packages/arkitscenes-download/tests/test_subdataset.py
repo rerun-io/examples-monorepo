@@ -35,19 +35,19 @@ def test_copy_blueprints_keeps_names_kinds_and_defaults(tmp_path: Path) -> None:
 
     from arkitscenes_download.subdataset import copy_blueprints
 
-    files: dict[str, Path] = {name: tmp_path / f"{name.replace(' ', '-')}.rbl" for name in ("dataforge-x", "dataforge-x portrait")}
+    files: dict[str, Path] = {name: tmp_path / f"{name.replace(' ', '-')}.rbl" for name in ("dataforge.full.x", "dataforge.full.x portrait")}
     for path in files.values():
-        rrb.Blueprint(rrb.Spatial3DView(origin="/world")).save("dataforge-x", path)
+        rrb.Blueprint(rrb.Spatial3DView(origin="/world")).save("dataforge.full.x", path)
     with rr.server.Server() as server:
         client = server.client()
         source = client.create_dataset("source")
-        register_named_blueprint(source, files["dataforge-x"].as_uri(), "dataforge-x")
-        register_named_blueprint(source, files["dataforge-x portrait"].as_uri(), "dataforge-x portrait", set_default=False)
+        register_named_blueprint(source, files["dataforge.full.x"].as_uri(), "dataforge.full.x")
+        register_named_blueprint(source, files["dataforge.full.x portrait"].as_uri(), "dataforge.full.x portrait", set_default=False)
         target = client.create_dataset("target")
-        assert sorted(copy_blueprints(source, target)) == ["dataforge-x", "dataforge-x portrait"]
-        assert {blueprint.name for blueprint in target.blueprints()} == {"dataforge-x", "dataforge-x portrait"}
+        assert sorted(copy_blueprints(source, target)) == ["dataforge.full.x", "dataforge.full.x portrait"]
+        assert {blueprint.name for blueprint in target.blueprints()} == {"dataforge.full.x", "dataforge.full.x portrait"}
         default = target.default_blueprint()
-        assert default is not None and default.name == "dataforge-x"
+        assert default is not None and default.name == "dataforge.full.x"
 
 
 @pytest.mark.integration
@@ -59,17 +59,17 @@ def test_the_sub_datasets_blueprints_survive_a_source_republish(tmp_path: Path) 
 
     from arkitscenes_download.subdataset import copy_blueprints
 
-    source_file: Path = tmp_path / "dataforge-x-20261207.rbl"
-    rrb.Blueprint(rrb.Spatial3DView(origin="/world")).save("dataforge-x", source_file)
+    source_file: Path = tmp_path / "dataforge.full.x-20261207.rbl"
+    rrb.Blueprint(rrb.Spatial3DView(origin="/world")).save("dataforge.full.x", source_file)
     with rr.server.Server() as server:
         client = server.client()
-        source = client.create_dataset("dataforge-x")
-        register_named_blueprint(source, source_file.as_uri(), "dataforge-x")
-        target = client.create_dataset("dataforge-x-gt-clean")
+        source = client.create_dataset("dataforge.full.x")
+        register_named_blueprint(source, source_file.as_uri(), "dataforge.full.x")
+        target = client.create_dataset("dataforge.full.x-gt-clean")
         copy_blueprints(source, target)
         source_file.unlink()  # what the source's next republish does (register.republish_blueprints)
         blueprint_dataset = target.blueprint_dataset()
         assert blueprint_dataset is not None
         rows = blueprint_dataset.segment_table().select("rerun_storage_urls").to_arrow_table().to_pylist()
         target_files: list[Path] = [Path(urlparse(row["rerun_storage_urls"][0]).path) for row in rows]
-        assert target_files and all(path.is_file() and path.parent == tmp_path / "dataforge-x-gt-clean" for path in target_files)
+        assert target_files and all(path.is_file() and path.parent == tmp_path / "dataforge.full.x-gt-clean" for path in target_files)

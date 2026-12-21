@@ -47,7 +47,7 @@ class RobocapConfig:
     """Integer downscale replay applies to frames and intrinsics."""
 
 
-ARKITSCENES_DATASET: str = "dataforge-arkitscenes"
+ARKITSCENES_DATASET: str = "dataforge.full.arkitscenes"
 """The dataset whose segments run with :class:`ArkitscenesConfig` (``arkitscenes__<video id>`` segments)."""
 
 
@@ -146,10 +146,13 @@ CATALOG_URL_ENV: str = "SLAM_RS_CATALOG_URL"
 
 
 def segment_dataset(segment_id: str) -> str:
-    """The catalog dataset of a segment: ``dataforge-<prefix>``, the name ``dataforge-register`` gives it; RoboCap's
-    ``robocap`` is the shared catalog's own, read through slam.toml's ``[robocap]`` section."""
+    """The catalog dataset of a segment: ``dataforge.full.<prefix>``, the name ``dataforge-register`` gives its full tier; RoboCap's
+    ``robocap`` is the shared catalog's own, read through slam.toml's ``[robocap]`` section.
+
+    Twin of ``dataforge.tiers.catalog_name(prefix, "full")``, restated because this module also runs on macOS, without dataforge.
+    """
     prefix: str = segment_id.split("__", 1)[0]
-    return prefix if prefix == "robocap" else f"dataforge-{prefix}"
+    return prefix if prefix == "robocap" else f"dataforge.full.{prefix}"
 
 
 def load_slam_config(path: Path = SLAM_CONFIG_PATH) -> SlamConfig:

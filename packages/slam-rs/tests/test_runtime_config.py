@@ -23,16 +23,16 @@ def test_runtime_configuration_needs_no_benchmarks(tmp_path: Path, benchmark_tex
     flow: _core.VioConfig
     text: str
     flow, text = robocap_vio_config(settings, "fast")
-    assert text == settings.vio_config_text("dataforge-msd-odyssey", "fast")
+    assert text == settings.vio_config_text("dataforge.full.msd-odyssey", "fast")
     assert flow.optical_flow_image_safe_radius == 388.0
 
 
 def test_a_segment_reads_from_the_catalog_dataset_dataforge_register_names() -> None:
-    """dataforge-register names a dataset dataforge-<segment prefix>; RoboCap keeps the legacy shared catalog's name."""
+    """dataforge-register names a dataset dataforge.full.<segment prefix>; RoboCap keeps the legacy shared catalog's name."""
     from slam_rs.config import segment_dataset
 
-    assert segment_dataset("euroc__V1_01_easy") == "dataforge-euroc"
-    assert segment_dataset("msd-g2__MGO_others__MGO09_short_1_updown") == "dataforge-msd-g2"
+    assert segment_dataset("euroc__V1_01_easy") == "dataforge.full.euroc"
+    assert segment_dataset("msd-g2__MGO_others__MGO09_short_1_updown") == "dataforge.full.msd-g2"
     assert segment_dataset("robocap__f408193e6447b3b0__s00000001") == "robocap"
 
 

@@ -91,11 +91,20 @@ def test_a_tier_refuses_another_tiers_output_root(tmp_path: Path) -> None:
         catalog_name("gsi-robocap", "small"),
         catalog_name("gsi-robocap", "1000gb"),
     ) == (
-        "dataforge-gsi-robocap",
-        "dataforge-gsi-robocap-bench",
-        "dataforge-gsi-robocap-small",
-        "dataforge-gsi-robocap-1000gb",
+        "dataforge.full.gsi-robocap",
+        "dataforge.bench.gsi-robocap",
+        "dataforge.small.gsi-robocap",
+        "dataforge.1000gb.gsi-robocap",
     )
+
+
+def test_arkitscenes_download_restates_the_full_tier_catalog_name() -> None:
+    """arkitscenes-download cannot import dataforge (dataforge imports it), so it restates the name; a rename must reach it."""
+    from arkitscenes_download import paths as contract
+
+    from dataforge.tiers import catalog_name
+
+    assert catalog_name(contract.DATASET, "full") == contract.CATALOG_NAME
 
 
 def test_a_budget_tier_row_selects_every_segment_it_holds() -> None:

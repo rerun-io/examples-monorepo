@@ -12,7 +12,7 @@ stereo pair and the Quest pair (top right); the four phones (bottom).*
 - The converter reads the `cut` subset: `<date>/<session>/episodes/episode-<NNN>/`. One episode is one segment.
 - `dataforge-download selfcap` fetches the `cut` tree from a private Hub mirror at a pinned commit, then verifies it.
   The mirror holds the 26-episode hard set for now.
-- Catalog name `dataforge-selfcap`. Recording identity: `(date, first 8 characters of the session id, ep<NNN>)`.
+- Catalog name `dataforge.<tier>.selfcap`. Recording identity: `(date, first 8 characters of the session id, ep<NNN>)`.
 - `--tier smoke|small|<N>gb` (`dataforge.tiers`) lists the readable episodes on the local root with their folder bytes,
   grouped by capture day; the base is about 0.88 of the raw episode. Download fetches the whole mirror, so narrow
   `dataforge-convert`, not the download. The full corpus is in `/mnt/nas/datasets/exoego-self-collected/main` (`--root`).

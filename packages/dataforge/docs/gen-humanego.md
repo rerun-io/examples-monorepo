@@ -21,7 +21,7 @@ the IMU mounting, the H.264 pass-through and the MANO check.
   `Sewing_kit_assembly`); the shared path pattern accepts both.
 - Besides `data/`: `README.md`, `assets/banner.jpg` and `egov4_urdf.zip` (the DAS-Ego link structure;
   not ingested: the shipped `T_b_c` already places every camera).
-- Catalog name `dataforge-gen-humanego`; the subset registers as `dataforge-gen-humanego-subset`. The recording id is
+- Catalog name `dataforge.<tier>.gen-humanego`; the subset registers as `dataforge.full.gen-humanego-subset`. The recording id is
   `gen-humanego__<uuid>`. Properties are the whole-body ones (`property:capture:*`, `property:episode:*`).
 
 ## Access
@@ -213,7 +213,7 @@ for i in 0 1 2 3 4 5 6 7; do              # one transient user unit per shard, e
   pixi run -e dataforge --frozen dataforge-convert gen-humanego \
     --tier 1000gb --shard-index $i --num-shards 8
 done
-pixi run -e dataforge --frozen dataforge-register --catalog-url <catalog-url> --catalog-name dataforge-gen-humanego-subset gen-humanego
+pixi run -e dataforge --frozen dataforge-register --catalog-url <catalog-url> --catalog-name dataforge.full.gen-humanego-subset gen-humanego
 ```
 
 - Each worker fetches one MCAP (the next in the background) into the scratch root with `local_dir`, so the

@@ -141,7 +141,7 @@ fn catalog_inputs_match_python_fixture() -> anyhow::Result<()> {
 fn a_malformed_catalog_url_is_refused_before_connecting() {
     let Err(error) = catalog::load(&catalog::CatalogRequest {
         url: "not-a-url".into(),
-        dataset: "dataforge-euroc-small".into(),
+        dataset: "dataforge.small.euroc".into(),
         segment: "euroc__MH_01_easy".into(),
         options: catalog::ReadOptions::default(),
     }) else {

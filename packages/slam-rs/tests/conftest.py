@@ -125,7 +125,7 @@ def smoke_dataset(benchmarks: Benchmarks) -> str:
     small tier, the only tier :51235 registers (it keeps every segment whole)."""
     from slam_rs.reference import SMOKE_SEGMENTS
 
-    return f"{benchmarks.by_id(SMOKE_SEGMENTS[1]).dataset_name}-small"
+    return benchmarks.by_id(SMOKE_SEGMENTS[1]).dataset_name.replace("dataforge.full.", "dataforge.small.", 1)
 
 
 @pytest.fixture(scope="session")

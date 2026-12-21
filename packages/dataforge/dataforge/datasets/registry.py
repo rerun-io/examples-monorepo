@@ -36,7 +36,7 @@ dataset_defaults: dict[str, DataforgeDatasetConfig] = {
 }
 """Every dataset dataforge knows about, keyed by its CLI subcommand (``config.command``).
 
-``config.name`` — the recording-id prefix; the catalog dataset is ``dataforge-<name>`` — equals the command for fixed datasets and
+``config.name`` — the recording-id prefix; the catalog dataset is ``dataforge.<tier>.<name>`` — equals the command for fixed datasets and
 is derived per instance where one command serves several layouts: wildcap
 (``wildcap-<corpus>``), msd (``msd-<device>``), mamma (``mamma-<family>``), vslam-lab
 (``vslam-lab-<benchmark>``) and tartanair (``tartanair-<camera set>``)."""
