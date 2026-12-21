@@ -196,6 +196,8 @@ class PipelineSummary:
     """Wall-clock seconds per stage, in stage order; the same rows as `runtime.csv`."""
     total_seconds: float
     """Wall-clock seconds for the whole run."""
+    extrinsic_translations_held: bool = False
+    """Whether the rig shares one centre and refinement held its translations fixed."""
     extrinsic_changes: tuple[ExtrinsicChange, ...] = ()
     """Per-camera extrinsic movement the extrinsic stage (or, under `--refine-camera-model`, the mapper) produced; empty
     when neither freed the rig."""

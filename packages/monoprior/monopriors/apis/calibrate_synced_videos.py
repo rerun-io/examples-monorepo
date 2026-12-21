@@ -60,13 +60,21 @@ class CalibConfig:
     """Per-run multi-view preprocessing, centering, and confidence settings."""
     gravity: Literal["ground", "model"] = "ground"
     """How to set the world up-axis. ``ground``: RANSAC the reconstructed floor
-    (pose-independent, recommended). ``model``: trust the selected backend's +Z orientation."""
+    (pose-independent, recommended). ``model``: G3T's predicted gravity; requires ``predictor_config.model_name='g3t'``."""
     ground_dist: float = 0.06
     """RANSAC inlier distance (meters) for the ground-plane fit."""
     stride: int = 24
     """Pixel stride when unprojecting depth to the ground-fit point cloud."""
     force: bool = False
     """Recompute even if ``meta/`` already exists."""
+
+    def __post_init__(self) -> None:
+        # Only G3T predicts gravity; LoopMap and VGGT estimate up from the cameras, which is no gravity reference.
+        if self.gravity == "model" and self.predictor_config.model_name != "g3t":
+            raise ValueError(
+                f"gravity='model' needs a backend that predicts gravity; {self.predictor_config.model_name} does not. "
+                "Pass --predictor-config.model-name g3t, or use gravity='ground'."
+            )
 
 
 def _unproject(depth: Float64[ndarray, "h w"], k_33: Float64[ndarray, "3 3"], w2c: Float64[ndarray, "4 4"], valid: ndarray, stride: int) -> Float64[ndarray, "n 3"]:

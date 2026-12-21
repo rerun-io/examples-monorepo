@@ -21,7 +21,7 @@ import pycolmap
 import pytest
 import rerun as rr
 import rerun.blueprint as rrb
-import rerun.experimental as rrx
+import rerun.chunk as rrx
 from conftest import BLOB_RUNTIMES, COLSFM_RUNTIMES, SYNTHETIC_ERROR_PX, transform_rig_trajectory, write_synthetic_run
 from jaxtyping import Float64, Int64, UInt8, UInt32
 from numpy import ndarray

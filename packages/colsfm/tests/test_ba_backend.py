@@ -24,6 +24,7 @@ from colsfm.ba_backend import (
     CASPAR_PROBE_FAILED_REASON,
     EXTRINSICS_FALLBACK_REASON,
     MIXED_MODEL_RIG_FALLBACK_REASON,
+    SHARED_CENTRE_FALLBACK_REASON,
     BaExecutionPlan,
     CasparCapability,
     CasparOptions,
@@ -228,6 +229,18 @@ def test_a_rig_that_mixes_camera_models_falls_back_to_ceres() -> None:
     assert not narrowed.ceres_polish
     assert narrowed.fallback_reason == MIXED_MODEL_RIG_FALLBACK_REASON
     assert plan.for_camera_models(names, rig_camera_models=[frozenset({"PINHOLE"}), frozenset({"SIMPLE_RADIAL"})]) is plan
+
+
+def test_refining_a_shared_centre_rig_falls_back_to_ceres() -> None:
+    """Cube faces at one centre refine on Ceres, which holds their translations; CASPAR would free them and let the map
+    shrink (21x on an Insta360 X4 Air, 2026-12-19). Up front and recorded, not a mid-run error."""
+    plan: BaExecutionPlan = resolve_ba_plan("caspar", (), ceres_polish=True, optimize_extrinsics=True, capability=FIXED_INTRINSICS_CAPABILITY)
+    assert plan.backend == "caspar"
+    narrowed: BaExecutionPlan = plan.for_camera_models(["PINHOLE"], shared_centre_rig_refined=True)
+    assert narrowed.backend == "ceres"
+    assert not narrowed.ceres_polish
+    assert narrowed.fallback_reason == SHARED_CENTRE_FALLBACK_REASON
+    assert plan.for_camera_models(["PINHOLE"], shared_centre_rig_refined=False) is plan
 
 
 def test_free_extrinsics_stay_on_caspar_when_the_build_refines_the_rig() -> None:

@@ -109,7 +109,7 @@ from colsfm.matching import (
     MatchingOptions,
     MatchReport,
 )
-from colsfm.reconstruction import PosedModel
+from colsfm.reconstruction import PosedModel, shares_one_centre
 from colsfm.run_config import PipelineOptions, ResolvedRun, SelectionOptions, plan_runs_extrinsic_stage, resolve_run
 from colsfm.run_lifecycle import (
     EXTRINSIC_REFINEMENT_STAGE,
@@ -419,6 +419,9 @@ def _run_stages(
         reconstruction: MappingResult = run_reconstruction_stage(staged, pose_graph.frames_meta, config, mapping_options)
     # Before 7b: the refinement adjusts this very reconstruction in place.
     watcher.on_reconstruction(reconstruction)
+    translations_held: bool = (options.optimize_extrinsics or options.refine_camera_model) and shares_one_centre(reconstruction.reconstruction)
+    if translations_held:
+        print("[colsfm] cameras share one centre, holding extrinsic translations fixed")
 
     # ── 7b. extrinsic refinement ─────────────────────────────────────────────────────
     mapping: MappingResult = reconstruction
@@ -475,6 +478,7 @@ def _run_stages(
         num_pose_graph_edges=len(pose_graph.edges),
         pose_graph_translation_change_m=pose_graph.translation_change_m,
         mapping=MappingStats.of(mapping),
+        extrinsic_translations_held=translations_held,
         stage_seconds=ledger.seconds_by_stage,
         total_seconds=time.perf_counter() - started,
         extrinsic_changes=changes,

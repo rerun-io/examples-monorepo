@@ -15,7 +15,7 @@ from colsfm.alignment import RigTrack
 from colsfm.benchmark import compute_pose_delta
 from colsfm.catalog import CatalogTrajectory
 from colsfm.overview import trajectory_error
-from colsfm.rigid_fit import align_rigid
+from colsfm.rigid_fit import align_rigid, similarity_scale
 from colsfm.trajectory import score_positions
 
 
@@ -73,3 +73,18 @@ def test_a_small_moving_trajectory_keeps_its_scale() -> None:
     fit = align_rigid(source, 3.0 * source + 1.0, estimate_scale=True)
     assert fit.scale == pytest.approx(3.0)
     assert fit.rmse_meters == pytest.approx(0.0, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "scale"),
+    [
+        ([[0.0, 0.0, 0.0]], [[5.0, 5.0, 5.0]], 1.0),
+        ([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], [[1.0, 1.0, 1.0], [1.0, 1.5, 1.0]], 0.25),
+        ([[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]], [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]], 1.0),
+        ([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], [[2.0, 2.0, 2.0], [2.0, 2.0, 2.0]], 1.0),
+    ],
+    ids=["one point", "two points", "two coincident sources", "two coincident targets"],
+)
+def test_too_few_points_for_a_fit_still_give_a_scale(source: list[list[float]], target: list[list[float]], scale: float) -> None:
+    """Fewer than three points determine no rotation, but two that move apart fix the scale; anything less gives 1.0."""
+    assert similarity_scale(np.array(source), np.array(target)) == pytest.approx(scale)

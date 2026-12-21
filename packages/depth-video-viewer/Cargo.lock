@@ -8379,7 +8379,7 @@ dependencies = [
  "re_viewer_context",
  "re_web",
  "re_workspace_hack",
- "rfd",
+ "rfd-ios-stub",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -8742,7 +8742,7 @@ dependencies = [
  "puffin_http",
  "re_log",
  "re_workspace_hack",
- "rfd",
+ "rfd-ios-stub",
  "wayland-sys",
 ]
 
@@ -9314,7 +9314,7 @@ dependencies = [
  "re_viewport_blueprint",
  "re_web",
  "re_workspace_hack",
- "rfd",
+ "rfd-ios-stub",
  "ron",
  "serde",
  "serde-wasm-bindgen",
@@ -9402,7 +9402,7 @@ dependencies = [
  "re_video",
  "re_web",
  "re_workspace_hack",
- "rfd",
+ "rfd-ios-stub",
  "serde",
  "slotmap",
  "smallvec",
@@ -9778,6 +9778,13 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rfd-ios-stub"
+version = "0.1.0"
+dependencies = [
+ "rfd",
 ]
 
 [[package]]

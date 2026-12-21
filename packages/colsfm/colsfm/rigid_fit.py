@@ -25,9 +25,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, TypeAlias
 
 import numpy as np
-from jaxtyping import Float64, Int64
+from jaxtyping import Bool, Float64, Int64
 from numpy import ndarray
-from simplecv.ops.umeyama import SimilarityTransform, umeyama_alignment
+from simplecv.ops.umeyama import MIN_CORRESPONDENCES, SimilarityTransform, umeyama_alignment
 
 if TYPE_CHECKING:
     import pycolmap
@@ -50,6 +50,9 @@ Timestamps: TypeAlias = Int64[ndarray, "n"]
 DEGENERATE_VARIANCE: Final[float] = 1e-15
 """Source variance (m^2) at or below which a trajectory counts as not moving: the fit holds the scale at 1.0 instead of
 estimating it. Far below simplecv's default (1e-9, a 32 µm spread), so a small but moving trajectory keeps its scale."""
+
+OUTLIER_FACTOR: Final[float] = 3.0
+"""`robust_similarity` refits without the points whose first-fit residual exceeds this many times the median residual."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +163,58 @@ def align_rigid(source_xyz: Positions, target_xyz: Positions, *, estimate_scale:
         would_be_scale=similarity.scale,
         scale=fit.scale,
     )
+
+
+def robust_similarity(source_xyz: Positions, target_xyz: Positions) -> tuple[RigidAlignment, Bool[ndarray, " n"]]:
+    """A similarity fit, refit once without the points whose residual exceeds `OUTLIER_FACTOR` times the median.
+
+    A target that collapsed to a point gives no usable scale; the fit is then rigid (scale 1.0).
+
+    Args:
+        source_xyz: Float64 positions to move, shape `[n, 3]`, at least `MIN_CORRESPONDENCES`.
+        target_xyz: Float64 positions to move onto, shape `[n, 3]`.
+
+    Returns:
+        The fit, and which points it kept: all of them when the cut would leave fewer than `MIN_CORRESPONDENCES`.
+    """
+
+    def fit(source: Positions, target: Positions) -> RigidAlignment:
+        result: RigidAlignment = align_rigid(source, target, estimate_scale=True)
+        if result.scale <= 0.0:
+            return align_rigid(source, target)
+        return result
+
+    first: RigidAlignment = fit(source_xyz, target_xyz)
+    residual: Float64[ndarray, " n"] = np.linalg.norm(first.apply(source_xyz) - target_xyz, axis=1)
+    keep: Bool[ndarray, " n"] = residual <= OUTLIER_FACTOR * max(float(np.median(residual)), 1e-9)
+    if MIN_CORRESPONDENCES <= keep.sum() < len(source_xyz):
+        return fit(source_xyz[keep], target_xyz[keep]), keep
+    return first, np.ones(len(source_xyz), dtype=bool)
+
+
+def similarity_scale(source_xyz: Positions, target_xyz: Positions) -> float:
+    """The scale that takes the source positions onto the target positions.
+
+    `MIN_CORRESPONDENCES` or more points take `robust_similarity`'s scale. Two points take the ratio of their distances: the roll about
+    their line stays ambiguous, the scale does not. One point, or two that do not move apart (their variance, chord² / 4,
+    at most `DEGENERATE_VARIANCE`), gives 1.0.
+
+    Args:
+        source_xyz: Float64 positions to move, shape `[n, 3]`.
+        target_xyz: Float64 positions to move onto, shape `[n, 3]`.
+
+    Returns:
+        The scale, positive for finite input.
+    """
+    if len(source_xyz) >= MIN_CORRESPONDENCES:
+        return robust_similarity(source_xyz, target_xyz)[0].scale
+    if len(source_xyz) == 2:
+        chord: float = float(np.linalg.norm(source_xyz[1] - source_xyz[0]))
+        if chord > 2.0 * np.sqrt(DEGENERATE_VARIANCE):
+            ratio: float = float(np.linalg.norm(target_xyz[1] - target_xyz[0])) / chord
+            if ratio > 0.0:
+                return ratio
+    return 1.0
 
 
 def path_length_meters(positions: Positions) -> float:
