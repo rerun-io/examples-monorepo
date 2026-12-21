@@ -563,7 +563,11 @@ def fixed_sensor_poses_preserved(
 def ceres_rig_adjuster(
     options: pycolmap.BundleAdjustmentOptions, config: pycolmap.BundleAdjustmentConfig, reconstruction: pycolmap.Reconstruction
 ) -> Generator[pycolmap.CeresBundleAdjuster, None, None]:
-    """Keep shared-centre faces coincident while letting each rotate."""
+    """A Ceres adjuster that keeps shared-centre faces coincident while letting each rotate.
+
+    It is Ceres whatever `options.backend` says: `run_mapping`'s plan moves such a rig's solves to Ceres up front
+    (`BaExecutionPlan.for_camera_models`).
+    """
     adjuster: pycolmap.CeresBundleAdjuster = pycolmap.create_default_ceres_bundle_adjuster(options, config, reconstruction)
     if options.refine_sensor_from_rig and shares_one_centre(reconstruction):
         # Ceres borrows the manifold until solve returns.
@@ -625,14 +629,13 @@ def solve_bundle_adjustment(
     # infinite there or within a finite-difference step of it.
     num_past_pole_before: int = filter_past_rational_pole(observation_manager, reconstruction)
     config: pycolmap.BundleAdjustmentConfig = ba_config(reconstruction, gauge_frame_id, fixed_camera_params_id)
-    with fixed_sensor_poses_preserved(reconstruction, ba_options), contextlib.ExitStack() as stack:
-        adjuster: pycolmap.BundleAdjuster
-        if ba_options.refine_sensor_from_rig and shares_one_centre(reconstruction):
-            if ba_options.backend != BUNDLE_ADJUSTMENT_BACKEND["ceres"]:
-                raise ValueError("CASPAR cannot hold shared-centre camera translations during extrinsic refinement. Select Ceres.")
-            adjuster = stack.enter_context(ceres_rig_adjuster(ba_options, config, reconstruction))
-        else:
-            adjuster = pycolmap.create_default_bundle_adjuster(ba_options, config, reconstruction)
+    held: bool = ba_options.refine_sensor_from_rig and shares_one_centre(reconstruction)
+    with (
+        fixed_sensor_poses_preserved(reconstruction, ba_options),
+        ceres_rig_adjuster(ba_options, config, reconstruction)
+        if held
+        else contextlib.nullcontext(pycolmap.create_default_bundle_adjuster(ba_options, config, reconstruction)) as adjuster,
+    ):
         started: float = time.perf_counter()
         summary: pycolmap.BundleAdjustmentSummary = adjuster.solve()
         seconds: float = time.perf_counter() - started
@@ -827,6 +830,7 @@ def run_mapping(
         (camera.model.name for camera in reconstruction.cameras.values()),
         refine_intrinsics=given_options.refine_focal_length,
         rig_camera_models=rig_camera_models(reconstruction),
+        shared_centre_rig_refined=given_options.optimize_extrinsics and shares_one_centre(reconstruction),
     )
     if plan.fallback_reason != given_options.ba_plan.fallback_reason:
         plan.announce()
