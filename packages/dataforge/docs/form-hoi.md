@@ -2,7 +2,7 @@
 
 ![FORM-HOI](media/datasets/form-hoi.webp)
 
-- **Source**: [nvidia/form-hoi](https://huggingface.co/datasets/nvidia/form-hoi) (CC-BY-4.0, pinned `46e25c0583db24d3d95e01a126170e8032f84bf5`, `HF_TOKEN` required). 4 static Hawk left cameras (`rig_00..03/cam_00`: front/back/left/right, 1536x1152, 30 Hz), 4,135 episodes (4.5 TB), 61 objects, 22 persons. Catalog `dataforge-form-hoi` (`-smoke`, `-small`).
+- **Source**: [nvidia/form-hoi](https://huggingface.co/datasets/nvidia/form-hoi) (CC-BY-4.0, pinned `46e25c0583db24d3d95e01a126170e8032f84bf5`, `HF_TOKEN` required). 4 static Hawk left cameras (`rig_00..03/cam_00`: front/back/left/right, 1536x1152, 30 Hz), 4,135 episodes (4.5 TB), 61 objects, 22 persons. Catalog `dataforge.<tier>.form-hoi` (`-smoke`, `-small`).
 - **Smoke**: `2026-04-07_13-27-49_big_fish_hook_rotate_01` (163 f) and `2026-02-20_17-04-41_blue_trash_can_drag_003` (1,071 f, 4 failure segments).
 - **Clocks & GPU step**: 30 Hz frame index (`i / 30 s`, depth `.h5` `frame_pts` verified <= 1 ms). `soma` reads raw (`gpu_reads_raw`), so `dataforge-tier` holds raw until `dataforge-form-hoi-body` succeeds and verifies completeness (`final_per_raw = 0.12`).
 - **Measured (RTX 5090, smoke)**: depth median mm (front/back/left/right) floor 2.7/11.5/5.2/46.7, hook 5.9/8.5/8.7/9.4, SOMA -9.5/-3.0/-3.8/-3.3. `dataforge-form-hoi-check` stride 10: SOMA `xlo` (9.3 KB/f) surface 10.6/14.4 mm, IoU 0.740/0.680; `low` (56.7 KB/f) 2.4/4.8 mm, IoU 0.840/0.774; MHR `lod1` IoU 0.842/0.794. Base 2.4/7.2 s, depth+masks 57 s, `soma` `xlo` ~2 s (519 MB peak GPU).

@@ -96,7 +96,7 @@ class MammaConfig(FrameLimitedConfig):
     """Registry key and CLI subcommand; ``--family`` picks the catalog dataset."""
     _target: type = field(default_factory=lambda: MammaDataset)
     family: Family | SynFamily = "eval"
-    """Catalog family to work on; also the catalog dataset (``dataforge-mamma-<family>``). ``syn`` and ``syn-bedlam`` are MammaSyn."""
+    """Catalog family to work on; also the catalog dataset (``dataforge.<tier>.mamma-<family>``). ``syn`` and ``syn-bedlam`` are MammaSyn."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "mamma")
     """Release root, read only."""
     model_root: Path = field(default_factory=lambda: paths.raw_root() / "mamma-body-models")

@@ -14,7 +14,9 @@ the next segment would pass the budget.
 Each tier has its own output root and catalog dataset, so tiers never mix:
 
     output root   /mnt/nas/ssd-8tb/datasets/dataforge-<tier>/<name>   (full: dataforge-rrd/<name>)
-    catalog       dataforge-<name>-<tier>                              (full: dataforge-<name>)
+    catalog       dataforge.<tier>.<name>                              (full: dataforge.full.<name>)
+
+The viewer groups dotted catalog names as folders, so the catalog shows one folder per tier, like the NAS.
 """
 
 from __future__ import annotations
@@ -63,8 +65,8 @@ def tier_dir(tier: str) -> str:
 
 
 def catalog_name(name: str, tier: str) -> str:
-    """The tier's catalog dataset: ``dataforge-<name>`` for full, else ``dataforge-<name>-<tier>``."""
-    return f"dataforge-{name}" if check_tier(tier) == "full" else f"dataforge-{name}-{tier}"
+    """The tier's catalog dataset: ``dataforge.<tier>.<name>`` (full too: ``dataforge.full.<name>``)."""
+    return f"dataforge.{check_tier(tier)}.{name}"
 
 
 def require_tier_root(tier: str, output_root: Path) -> None:

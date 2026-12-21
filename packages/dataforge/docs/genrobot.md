@@ -16,7 +16,7 @@ and the action lanes (bottom left), the six fisheye views with the projected bod
   `data/<a>/<b>/<shard>/<uuid>.mcap` (17 top-level domains) and
   `data/<a>/<b>/<c>/<d>/<shard>/<uuid>.mcap` (6). The shard is the uuid's first two characters.
   There are no calibration or annotation sidecars: everything is inside the MCAP.
-- Catalog name `dataforge-genrobot`; review subsets register with `--catalog-name dataforge-genrobot-sample`.
+- Catalog name `dataforge.<tier>.genrobot`; review subsets register with `--catalog-name dataforge.full.genrobot-sample`.
   The recording id is `genrobot__<uuid>`. The domain directories are properties, so a later
   change to the folder tree does not change an id.
 - `property:capture:*`: `hf_revision`, `clock_source`, `source_resolution`,
@@ -53,7 +53,7 @@ Manual; Hugging Face grants access per account, sometimes after a review.
 pixi run -e dataforge --frozen dataforge-download genrobot      # writes data/raw/genrobot/manifest.json
 # rrds go to data/dataforge/rrd in the package, on local disk, never the NAS; DATAFORGE_OUTPUT_ROOT overrides it.
 pixi run -e dataforge --frozen dataforge-convert --tier small genrobot   # or --tier <N>gb, --sequences <uuid> ...
-pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-genrobot-sample genrobot
+pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge.full.genrobot-sample genrobot
 ```
 
 - `download` reads only the pinned listing and writes `manifest.json` (path, size and LFS

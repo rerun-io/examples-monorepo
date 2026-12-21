@@ -91,10 +91,10 @@ def test_a_tier_refuses_another_tiers_output_root(tmp_path: Path) -> None:
         catalog_name("gsi-robocap", "small"),
         catalog_name("gsi-robocap", "1000gb"),
     ) == (
-        "dataforge-gsi-robocap",
-        "dataforge-gsi-robocap-bench",
-        "dataforge-gsi-robocap-small",
-        "dataforge-gsi-robocap-1000gb",
+        "dataforge.full.gsi-robocap",
+        "dataforge.bench.gsi-robocap",
+        "dataforge.small.gsi-robocap",
+        "dataforge.1000gb.gsi-robocap",
     )
 
 

@@ -64,7 +64,7 @@ HF_REPO: str = "theairlabcmu/tartanair2"
 HF_REVISION: str = "0d2d145e973832742a2aaa04b7d2ebffc8d82817"
 """The ``theairlabcmu/tartanair2`` revision COLMAP's TartanAir V2 benchmark pins."""
 CameraSet: TypeAlias = Literal["pinhole", "fisheye", "equirect"]
-"""``--camera-set``: which cameras one recording carries; also the catalog dataset (``dataforge-tartanair-<set>``)."""
+"""``--camera-set``: which cameras one recording carries; also the catalog dataset (``dataforge.<tier>.tartanair-<set>``)."""
 RIG: int = 0
 """One rig per trajectory."""
 FRAME_PERIOD_NS: int = 100_000_000
@@ -242,7 +242,7 @@ class TartanAirConfig(FrameLimitedConfig):
     _target: type = field(default_factory=lambda: TartanAirDataset)
     """Dataset class instantiated by ``setup()``."""
     camera_set: CameraSet = "fisheye"
-    """Cameras the recordings carry; also the catalog dataset (``dataforge-tartanair-<set>``)."""
+    """Cameras the recordings carry; also the catalog dataset (``dataforge.<tier>.tartanair-<set>``)."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "tartanair-v2")
     """Raw tree, ``<root>/<Env>/Data_<difficulty>/P0NN/``, as the zips name their members."""
     trajectories: tuple[str, ...] = DEFAULT_TRAJECTORIES

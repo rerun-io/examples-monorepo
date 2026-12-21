@@ -10,7 +10,7 @@ the Overview and the chase view (left); wide, ultrawide, ARKit depth and confide
 - Apple's ARKitScenes release (raw part), `https://docs-assets.developer.apple.com/ml-research/datasets/arkitscenes/v1/raw/`:
   5,071 captures of an iPad Pro listed in `metadata.csv`, public, no access gate. No revision pin exists: the CDN serves
   one version (`property:capture:source_revision` names it).
-- Catalog `dataforge-arkitscenes`; recording and segment id `arkitscenes__<video_id>`. Moved from
+- Catalog `dataforge.<tier>.arkitscenes`; recording and segment id `arkitscenes__<video_id>`. Moved from
   `packages/arkitscenes-download` (ingest), whose segments used the bare `<video_id>` and catalog `arkitscenes-v2`.
 - Capture properties (`property:capture:*`): `video_id`, `visit_id` (absent where `metadata.csv` says `NA`), `split`,
   `orientation` (`portrait`/`landscape` after the bake), `orientation_quarter_turns_ccw`, `pose_source`,

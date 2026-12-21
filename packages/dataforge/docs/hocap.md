@@ -170,7 +170,7 @@ On the shared server, use the gated swap in place of registration, pointing `--f
 version while keeping the layer name `masks`:
 
 ```sh
-dataforge-swap-layer --catalog-url "$CATALOG_URL" --catalog-name dataforge-hocap --layer masks --files "$NEW_MASK_RRD"
+dataforge-swap-layer --catalog-url "$CATALOG_URL" --catalog-name dataforge.full.hocap --layer masks --files "$NEW_MASK_RRD"
 ```
 
 After replacement, verify the registered `masks` layer holds `EncodedSegmentationImage:blob` rather than

@@ -121,11 +121,11 @@ class Config:
     ``--root`` is not used."""
     tier: str = "full"
     """smoke, small or ``<N>gb`` selects the episodes by the shared tier rule (``dataforge.tiers``) and names the catalog
-    ``dataforge-gsi-robocap-<tier>``; full takes the episodes named with ``--sequences`` or ``--episodes-file``."""
+    ``dataforge.<tier>.gsi-robocap``; full takes the episodes named with ``--sequences`` or ``--episodes-file``."""
     confirm_over_1tb: bool = False
     """Start a selection whose estimated final output passes 1 TB."""
     catalog_name: str | None = None
-    """Catalog dataset name; ``dataforge-<dataset>[-<tier>]`` by default."""
+    """Catalog dataset name; ``dataforge.<tier>.<dataset>`` by default."""
     processes: int = 12
     """Convert worker processes: an episode converts from RAM in well under a second of CPU, so 12 keep up with ~600 MB/s."""
     fit_processes: int = 2

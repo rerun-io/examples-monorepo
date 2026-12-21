@@ -2,7 +2,7 @@
 
 VSLAM-LAB fetches each benchmark and rewrites it into one per-sequence layout (``vslam_lab_source``), so this
 module reads that layout and nothing benchmark-specific: ``--benchmark`` picks the VSLAM-LAB directory and the
-catalog dataset (``dataforge-vslam-lab-<benchmark>``), and ``BENCHMARKS`` declares each one's sensor layout (every
+catalog dataset (``dataforge.<tier>.vslam-lab-<benchmark>``), and ``BENCHMARKS`` declares each one's sensor layout (every
 calibration.yaml is checked against it), its ground truth, and the two claims the files do not make, the world's up
 axis and where the rig looks. VSLAM-LAB's own ``download-sequence`` task fetches the tree (``set-benchmark-path
 <dir>`` puts it at ``<dir>/VSLAM-LAB-Benchmark``, this config's default ``--root`` under ``DATAFORGE_RAW_ROOT=<dir>``);
@@ -319,7 +319,7 @@ class VslamLabConfig(DataforgeDatasetConfig):
     _target: type = field(default_factory=lambda: VslamLabDataset)
     """Dataset class instantiated by ``setup()``."""
     benchmark: BenchmarkChoice = "rgbdtum"
-    """VSLAM-LAB benchmark to convert; also the catalog dataset (``dataforge-vslam-lab-<benchmark>``)."""
+    """VSLAM-LAB benchmark to convert; also the catalog dataset (``dataforge.<tier>.vslam-lab-<benchmark>``)."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "VSLAM-LAB-Benchmark")
     """The VSLAM-LAB benchmark tree, ``<root>/<BENCHMARK>/<sequence>/``."""
 

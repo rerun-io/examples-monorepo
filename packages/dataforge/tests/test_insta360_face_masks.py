@@ -206,7 +206,7 @@ def test_the_catalog_names_the_input_layers_and_gets_the_face_mask_layer(tmp_pat
     write_masks(masks, STAMPS)
     write_face_masks(base, masks, faces, by_file, _run(), device="cpu")
     with rr.server.Server() as server:
-        entry = ensure_dataset(server.client(), "dataforge-insta360")
+        entry = ensure_dataset(server.client(), "dataforge.full.insta360")
         register_layer(entry, [base], None)
         register_layer(entry, [faces], "cube")
         register_layer(entry, [masks], "lens_mask")
