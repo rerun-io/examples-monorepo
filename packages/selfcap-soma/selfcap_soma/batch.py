@@ -11,7 +11,6 @@ from time import perf_counter
 from typing import Literal
 
 import numpy as np
-from dataforge.tiers import catalog_name
 from dataforge.writing import atomic_write
 from rerun.catalog import CatalogClient
 from serde import SerdeError, serde
@@ -27,7 +26,9 @@ from selfcap_soma.overlay import layer_fit, write_layer
 from selfcap_soma.shape_frames import InsufficientBodyObservation, select_shape_frames
 from selfcap_soma.temporal import group_jitter
 
-PROTECTED_DATASETS: frozenset[str] = frozenset({"selfcap-post-ep1", catalog_name("selfcap", "full")})
+PROTECTED_DATASETS: frozenset[str] = frozenset({"selfcap-post-ep1", "dataforge.full.selfcap"})
+"""``dataforge.full.selfcap`` restates ``dataforge.tiers.catalog_name("selfcap", "full")``: importing ``dataforge.tiers``
+pulls in ``av``, which this environment lacks."""
 
 VERSION = "soma-batch-v9-direct-layer"
 SEGMENT = re.compile(r"selfcap__(\d{4}-\d{2}-\d{2})__([a-f0-9]{8})__ep(\d{3})")

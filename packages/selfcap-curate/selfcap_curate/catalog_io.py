@@ -25,6 +25,7 @@ from dataforge.schema import (
     video_path,
 )
 from dataforge.selfcap_schema import HeadConvention, oak_rig_of, rdf_head
+from dataforge.tiers import catalog_name
 from jaxtyping import Float64, Int64
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
